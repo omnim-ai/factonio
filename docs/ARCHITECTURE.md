@@ -125,7 +125,8 @@ decides what it means. An `integration_sighting` row binds nothing: it keeps tha
 sighting. A reserved `publish_intent` row precedes the writes to the fork, and another one the request for the Change. The
 `publish_change` row with their `attempt_id` is the outcome.
 Direct publishing to GitHub ([`repos/publish_direct.py`](../src/factonio/repos/publish_direct.py)) records its stages the same
-way, plus the number GitHub answers with before it is read back.
+way, plus the number GitHub answers with before it is read back. Without an answer, a marker in the description, recorded before
+the request, identifies the pull request.
 [`repos/publish_attempt.py`](../src/factonio/repos/publish_attempt.py) (pure) decides from them which step may follow. They are
 evidence only: every call is authorized afresh.
 [`repos/land_fork.py`](../src/factonio/repos/land_fork.py) gates and lands a published Unit there. Its `land_change` row names the

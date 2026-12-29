@@ -34,6 +34,7 @@ from tests._repo_fixtures import (
     _git,
     _git_env,
     _register,
+    _sent_body,
     _set_repo_field,
     _store,
     _task_count,
@@ -283,7 +284,7 @@ class TestPublishPr(unittest.TestCase):
                  "--title", "Add x second line", "--body-file", gh.body_path],
             )
             self.assertNotIn("--draft", create)
-            self.assertEqual(gh.body_text, "## Why\nbecause\n")
+            self.assertEqual(gh.body_text, _sent_body("## Why\nbecause\n"))
             self.assertFalse(Path(gh.body_path).exists())
             view = next(c for c in gh.calls if c[:2] == ["pr", "view"])
             self.assertEqual(view[-1], "number,url,headRefOid,baseRefName,state,isDraft")
@@ -319,7 +320,7 @@ class TestPublishPr(unittest.TestCase):
             create = next(c for c in gh.calls if c[:2] == ["pr", "create"])
             self.assertIn("--draft", create)
             self.assertEqual(create[create.index("--base") + 1], "release")
-            self.assertEqual(gh.body_text, "Ünïcode body `$(rm -rf /)`\n")
+            self.assertEqual(gh.body_text, _sent_body("Ünïcode body `$(rm -rf /)`\n"))
             self.assertFalse(Path(gh.body_path).exists())
             self.assertTrue(body.exists())
 
@@ -671,7 +672,7 @@ class TestPublishPr(unittest.TestCase):
             gh = PublishGh(head=fx.sha)
             res, _ = self._publish(fx, gh, body=None, body_file="docs/pr.md")
             self.assertTrue(res["published"], res)
-            self.assertEqual(gh.body_text, "## Why\nok\n")
+            self.assertEqual(gh.body_text, _sent_body("## Why\nok\n"))
             if Path("/proc/self/fd").is_dir():
                 from factonio.repos.publish_merge import _read_confined_body_file
 

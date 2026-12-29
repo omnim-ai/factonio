@@ -17,7 +17,9 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._repo_fixtures import PublishFixture, _cli, _commit, _git, _git_env, _trail_rows, seed_local_verification
+from tests._repo_fixtures import (
+    PublishFixture, _cli, _commit, _git, _git_env, _sent_body, _trail_rows, seed_local_verification,
+)
 
 URL = "https://github.com/acme/sample/pull/"
 LOST = subprocess.TimeoutExpired(["gh"], 60)
@@ -63,10 +65,19 @@ class _World:
         return self.on["create"](effect) if "create" in self.on else effect()
 
     def _read(self, args: list[str]) -> Any:
+        self.assert_reads_only(args)
         if args[1] == "list":
-            return subprocess.CompletedProcess(args, 0, json.dumps([p for p in self.prs if p["state"] == "OPEN"]), "")
+            head, state = args[args.index("--head") + 1], args[args.index("--state") + 1]
+            fields = args[args.index("--json") + 1].split(",")
+            rows = [{key: p[key] for key in fields if key in p} for p in self.prs
+                    if p["headRefName"] == head and (state == "all" or p["state"] == state.upper())]
+            return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
         found = [p for p in self.prs if str(p["number"]) == args[2]]
         return subprocess.CompletedProcess(args, 0 if found else 1, json.dumps(found[0]) if found else "", "not found")
+
+    @staticmethod
+    def assert_reads_only(args: list[str]) -> None:
+        assert args[:2] in (["pr", "list"], ["pr", "view"]), f"unexpected write {args}"
 
     def gh(self, args: list[str], **_kw: Any) -> Any:
         if args[1] == "create":
@@ -300,12 +311,12 @@ class TestSettlement(_Case):
 
 
 class TestUncertainty(_Case):
-    def test_a_creation_without_an_answer_stays_pending_whatever_shows_up(self) -> None:
+    def test_a_creation_that_its_marker_does_not_prove_stays_pending_whatever_shows_up(self) -> None:
+        """Nothing opened yet, or an answer that names something else than what the marker shows."""
         silent: dict[str, Callable[[Callable[[], Any]], Any]] = {
-            "never sent back": _then(LOST), "not visible yet": lambda _: _raise(LOST),
-            "killed": _then(_Killed()), "server error": lambda _: subprocess.CompletedProcess([], 1, "", "HTTP 502"),
+            "not visible yet": lambda _: _raise(LOST), "killed": lambda _: _raise(_Killed()), "server error": lambda _: subprocess.CompletedProcess([], 1, "", "HTTP 502"),
             "unknown failure": lambda _: subprocess.CompletedProcess([], 1, "", "pull request already exists"),
-            "no address": lambda e: subprocess.CompletedProcess([], 0, "", str(e())),
+            "an unreadable address": lambda e: subprocess.CompletedProcess([], 0, str(e()), ""),
             "another repository": lambda e: subprocess.CompletedProcess([], 0, e().stdout.replace("acme", "evil"), ""),
             "two addresses": lambda e: subprocess.CompletedProcess([], 0, e().stdout + f"{URL}7\n", "")}
         for name, create in silent.items():
@@ -495,11 +506,13 @@ class TestUncertainty(_Case):
             fork = {"attempt_id": "d_1", "target_repo": "me/sample", "base_branch": "integ", "unconfirmed": True}
             old = {"repo": "acme/sample", "branch": "feat/x", "base_branch": "main", "head_sha": world.fx.sha,
                    "gate": {"check": "create_failed", "pushed": True, "created": False, "published": False}}
+            refused = "Kept origin/feat/x. GitHub denied permission to open a pull request on acme/sample."
             for decision, slug, result, evidence in (
                     ("publish_intent", "acme-sample", "started", fork), ("publish_change", "acme-sample", "error", fork),
                     ("publish_change", "acme-sample", "error", old), ("publish_change", "acme-sample", "refused", {}),
                     ("publish_intent", "acme-other", "started", {})):
-                trail.log_decision(decision, workstream="t-pub", repo_slug=slug, result=result, evidence=evidence)
+                trail.log_decision(decision, workstream="t-pub", repo_slug=slug, result=result,
+                                   evidence={**evidence, "remote": "origin"}, why=refused)
             self.assertRecovered(world, world.publish())
 
     def test_a_push_without_an_answer_is_not_repeated_until_it_shows(self) -> None:
@@ -528,7 +541,291 @@ class TestUncertainty(_Case):
             self.assertStopped(world, "change_unconfirmed", sent=(1, 0))
 
 
+    def test_an_older_creation_that_may_have_arrived_is_not_requested_again(self) -> None:
+        from factonio import trail
+        from factonio.repos.publish_rules import CREATE_CAUSES, NOT_OPENED, create_failed_error
+
+        def old(world: _World, why: Optional[str]) -> None:
+            trail.log_decision("publish_change", workstream="t-pub", repo_slug="acme-sample", result="error", why=why, evidence={
+                "repo": "acme/sample", "branch": "feat/x", "base_branch": "main", "head_sha": world.fx.sha, "remote": "origin",
+                "gate": {"check": "create_failed", "pushed": True, "created": False, "published": False}})
+
+        def said(code: str) -> str:
+            return create_failed_error((code, 422), github=True, repo="acme/sample", base="main", remote="origin", branch="feat/x")
+
+        with _world() as world:
+            for code in sorted(NOT_OPENED):
+                old(world, said(code))
+            self.assertRecovered(world, world.publish())
+        for why in (*(said(code) for code in sorted(set(CREATE_CAUSES) - NOT_OPENED)), None, "gh pr create failed: denied",
+                    said("denied") + " " + said("timeout")):
+            with self.subTest(why=why), _world() as world:
+                old(world, why)
+                self.assertStopped(world, "change_unconfirmed", sent=(0, 0))
+                world.open()
+                self.assertStopped(world, "change_unconfirmed", sent=(0, 0))
+
+
+class TestAttribution(_Case):
+    """The creation took effect, its answer never arrived, and only the marker it carried can tell which one it is."""
+
+    def _lost(self, world: _World, answer: Any = None, **terms: Any) -> dict[str, Any]:
+        world.on["create"] = answer or _then(LOST)
+        with contextlib.suppress(_Killed):
+            self.assertFalse(world.publish(**terms)["published"])
+        world.on.clear()
+        self.assertEqual((world.sent, world.receipts(), len(world.prs)), ((1, 1), [], 1))
+        return world.prs[0]
+
+    def assertConfirmedOnce(self, world: _World, **terms: Any) -> None:
+        earlier, live = _trail_rows("publish_change"), json.dumps(world.prs)
+        res = world.publish(**terms)
+        self.assertRecovered(world, res)
+        self.assertEqual((res["pushed"], res["created"]), (False, False), "it wrote nothing itself")
+        newest, *rest = _trail_rows("publish_change")
+        self.assertEqual((rest, newest["evidence"]["direct_publish"]["recovered"]), (earlier, True))
+        self.assertRecovered(world, world.publish(**terms))
+        self.assertEqual((_trail_rows("publish_change"), json.dumps(world.prs)), ([newest, *rest], live))
+
+    def test_a_lost_answer_is_recovered_by_the_marker_once(self) -> None:
+        answers: dict[str, Any] = {
+            "timeout": _then(LOST), "killed": _then(_Killed()),
+            "server error": lambda e: (e(), subprocess.CompletedProcess([], 1, "", "HTTP 502"))[1],
+            "unknown failure": lambda e: (e(), subprocess.CompletedProcess([], 1, "", "odd"))[1],
+            "empty answer": lambda e: (e(), subprocess.CompletedProcess([], 0, "\n", ""))[1],
+            "an answer outside the output": lambda e: subprocess.CompletedProcess([], 0, "", str(e()))}
+        for name, answer in answers.items():
+            with self.subTest(name), _world() as world:
+                self._lost(world, answer)
+                self.assertConfirmedOnce(world)
+
+    def test_drafts_delays_and_later_edits_are_recovered_too(self) -> None:
+        with self.subTest("draft"), _world() as world:
+            self._lost(world, draft=True)
+            self.assertConfirmedOnce(world, draft=True)
+        with self.subTest("delayed"), _world() as world:
+            pr = self._lost(world)
+            world.prs.clear()
+            for _ in range(2):
+                self.assertStopped(world, "change_unconfirmed", sent=(1, 1))
+            world.prs.append(pr)
+            self.assertConfirmedOnce(world)
+        copied = "Why\n\n<!-- factonio-publish: " + "0" * 32 + " -->"  # the text of an earlier pull request, reused
+        edits: dict[str, tuple[str, Callable[[str], str]]] = {
+            "bot footer": ("Why", lambda b: b + "\n\n<!-- bot:footer -->\n---\n<a href='https://x.example'>x</a>\n"),
+            "bot header": ("Why", lambda b: "> summary\n\n" + b), "prose": ("Why", lambda b: b.replace("Why", "Because")),
+            "prose removed": ("Why", lambda b: b.replace("Why\n\n", "")), "line ends": ("Why", lambda b: b.replace("\n", "\r\n")),
+            "a marker in the text": (copied, lambda b: b), "the text's marker removed": (copied, lambda b: b.replace(copied, ""))}
+        for name, (body, edit) in edits.items():
+            with self.subTest(name), _world() as world:
+                pr = self._lost(world, body=body)
+                pr.update(title="Edited on GitHub", body=edit(pr["body"]))
+                self.assertConfirmedOnce(world, body=body)
+
+    def test_the_whole_description_is_the_text_a_blank_line_and_a_link_recorded_before(self) -> None:
+        for from_file, body in ((False, "Why"), (False, ""), (True, "# Ünï\r\n\n<!-- kept -->  \n"), (True, "no line end"),
+                                (True, "```\nopen fence"), (True, "<!-- factonio-publish: caller -->\n")):
+            with self.subTest(body=body, from_file=from_file), _world() as world:
+                (world.fx.local / "body.md").write_bytes(body.encode("utf-8"))
+                terms = {"body": None, "body_file": "body.md"} if from_file else {"body": body}
+                recorded: list[str] = []
+
+                def create(effect: Callable[[], Any], body: str = body, recorded: list[str] = recorded) -> Any:
+                    recorded.append(_sent_body(body))  # already in the Trail when the request leaves
+                    effect()
+                    raise LOST
+
+                self._lost(world, create, **terms)
+                self.assertEqual(world.creates, [{"title": "Add x", "body": recorded[0]}])
+                self.assertRegex(recorded[0].removeprefix(body), r"\A\n\n<!-- factonio-publish: [0-9a-f]{32} -->\Z")
+                self.assertConfirmedOnce(world, **terms)
+
+    def test_every_request_has_a_link_of_its_own(self) -> None:
+        with _world() as world:
+            world.on["create"] = lambda _: subprocess.CompletedProcess([], 1, "", "HTTP 403: denied")
+            world.publish()
+            world.on.clear()
+            world.publish()
+            self.assertEqual(len({create["body"] for create in world.creates}), 2)
+
+    def test_evidence_that_does_not_prove_the_pull_request_stops(self) -> None:
+        with _world() as world:
+            right = dict(self._lost(world))
+            sent, marker = right["body"], right["body"].removeprefix("Why\n\n")
+            other = {**right, "number": 43, "url": f"{URL}43"}
+            fork = {**other, "isCrossRepository": True, "headRepository": {"name": "sample", "nameWithOwner": "evil/sample"},
+                    "headRepositoryOwner": {"login": "evil"}}
+            changed = marker[:-5] + ("0" if marker[-5] != "0" else "1") + marker[-4:]
+            unproven: dict[str, list[dict[str, Any]]] = {
+                "missing": [{**right, "body": "Why"}], "changed": [{**right, "body": f"Why\n\n{changed}"}],
+                "upper case": [{**right, "body": sent.replace(marker, marker.upper())}],
+                "cut": [{**right, "body": sent[:-4]}], "twice": [{**right, "body": f"{sent}\n\n{marker}"}],
+                "twice, once cut": [{**right, "body": f"{sent}\n\n{marker[:-4]}"}],
+                "beside another": [{**right, "body": f"{sent}\n\n{changed}"}],
+                "copied": [right, {**other, "body": f"Mine\n\n{marker}"}],
+                "copied to another base": [right, {**other, "baseRefName": "release"}], "copied to a fork": [right, fork],
+                "only on a fork": [fork],
+                "a lookalike beside it": [right, {**other, "body": "Why"}], "only a lookalike": [{**other, "body": "Why"}],
+                "an earlier closed one": [{**other, "state": "CLOSED", "body": ""}, right],
+                "an earlier merged one to another base": [{**other, "state": "MERGED", "baseRefName": "release", "body": ""}, right],
+                "closed, its text gone and copied": [{**right, "state": "CLOSED", "body": ""}, {**other, "body": sent}],
+                "copied, both on other bases": [{**right, "baseRefName": "a"}, {**other, "baseRefName": "b"}]}
+            wrong: dict[str, dict[str, Any]] = {
+                "closed": {"state": "CLOSED"}, "merged": {"state": "MERGED"}, "other base": {"baseRefName": "release"},
+                "other commit": {"headRefOid": "0" * 40}, "draft": {"isDraft": True}, "no address": {"url": None},
+                "other host": {"url": right["url"].replace("github.com", "ghe.example")},
+                "other repository": {"url": right["url"].replace("acme", "evil")},
+                "other source": {"headRepository": {"name": "sample", "nameWithOwner": "evil/sample"}}}
+            unread: dict[str, list[dict[str, Any]]] = {
+                "no description": [{k: v for k, v in right.items() if k != "body"}], "null description": [{**right, "body": None}],
+                "no description elsewhere": [right, {**fork, "body": None}], "unknown state": [{**right, "state": "?"}],
+                "too many": [right, *({**fork, "number": n, "body": ""} for n in range(100, 1100))]}
+            for check, cases in (("change_unconfirmed", unproven), ("change_check_failed", unread),
+                                 ("readback_mismatch", {name: [{**right, **fields}] for name, fields in wrong.items()})):
+                for name, prs in cases.items():
+                    with self.subTest(name):
+                        world.prs[:] = [dict(pr) for pr in prs]
+                        self.assertStopped(world, check, sent=(1, 1))
+            world.prs[:] = [right]
+            self.assertConfirmedOnce(world)
+
+    def test_reads_that_fail_or_disagree_stop(self) -> None:
+        with _world() as world:
+            right = dict(self._lost(world))
+
+            def answers(text: str, code: int = 0) -> Any:
+                return lambda _: subprocess.CompletedProcess([], code, text, "")
+
+            for step, check, answer in (
+                    ("list", "change_check_failed", answers("[]", 1)), ("list", "change_check_failed", answers("[{")),
+                    ("list", "change_check_failed", lambda _: _raise(LOST)), ("view", "readback_failed", answers("", 1)),
+                    ("view", "readback_failed", lambda _: _raise(LOST)),
+                    ("view", "readback_mismatch", answers(json.dumps({**right, "number": 43}))),
+                    ("view", "readback_mismatch", answers(json.dumps({**right, "state": "CLOSED"}))),
+                    ("view", "readback_mismatch", answers(json.dumps({**right, "body": "Why"}))),
+                    ("view", "readback_mismatch", answers(json.dumps({k: v for k, v in right.items() if k != "body"})))):
+                with self.subTest(step=step, check=check):
+                    world.on = {step: answer}
+                    self.assertStopped(world, check, sent=(1, 1))
+            world.on.clear()
+            self.assertConfirmedOnce(world)
+
+    def test_only_the_same_request_to_the_same_target_is_confirmed(self) -> None:
+        with _world() as world:
+            self._lost(world)
+            for changed in ({"title": "Other"}, {"body": "Why "}, {"body": world.creates[0]["body"]}, {"draft": True}):
+                with self.subTest(changed=changed):
+                    self.assertStopped(world, "change_unconfirmed", sent=(1, 1), **changed)
+            moved = world.fx.origin.with_name("moved.git")
+            _git(world.fx.local, "clone", "-q", "--bare", str(world.fx.origin), str(moved))
+            _git(world.fx.local, "remote", "set-url", "origin", str(moved))
+            self.assertStopped(world, "change_unconfirmed", sent=(1, 1))
+            _git(world.fx.local, "remote", "set-url", "origin", str(world.fx.origin))
+            self.assertConfirmedOnce(world)
+
+    def test_a_recovery_that_cannot_be_recorded_is_no_publication(self) -> None:
+        with _world() as world:
+            self._lost(world)
+            world.row = _failing(("publish_change", "published"))
+            res = self.assertStopped(world, "unrecorded", sent=(1, 1))
+            self.assertIn(f"{URL}42", res["error"])
+            world.row = _failing()
+            self.assertConfirmedOnce(world)
+
+
 class TestResumption(_Case):
+    def test_a_step_that_was_announced_but_never_sent_is_made_once(self) -> None:
+        """The Trail stored the intent and failed to say so, so the call stopped before the write and recorded that."""
+        from factonio import trail
+
+        for step, sent in (("push", (0, 0)), ("create", (1, 0))):
+            for outcome_kept in (True, False):
+                with self.subTest(step, outcome_kept=outcome_kept), _world() as world:
+                    append = trail.log_decision
+
+                    def lost_ack(decision: str, step: str = step, kept: bool = outcome_kept, append: Any = append, **kw: Any) -> Any:
+                        if decision == "publish_change" and not kept:
+                            raise OSError("disk I/O error")
+                        row = append(decision, **kw)
+                        return _raise(OSError("disk I/O error")) if kw["evidence"]["direct_publish"]["step"] == step else row
+
+                    with mock.patch.object(trail, "log_decision", lost_ack):
+                        self.assertEqual((world.publish()["check"], world.sent), ("unrecorded", sent))
+                    self.assertEqual(_stages()[-1], step)
+                    if outcome_kept:
+                        self.assertRecovered(world, world.publish())
+                    else:  # nothing durable tells this from a call that died after the write
+                        self.assertStopped(world, f"{step}_unconfirmed".replace("create", "change"), sent=sent)
+
+    def test_a_push_announced_but_never_sent_leaves_the_push_before_it_in_force(self) -> None:
+        from factonio.repos import publish_attempt as core
+
+        terms = core.Terms("t", "d", "r", "h")
+        known = {**terms._asdict(), "receipt_id": None}
+        rows = [{"decision": "publish_change" if step in ("pushed", "unsettled") else "publish_intent", "repo_slug": "a-b", "result": "x",
+                 "evidence": {"direct_publish": {**known, "attempt_id": attempt, "step": step, "sent": sent}}}
+                for attempt, step, sent in (("a", "push", []), ("a", "pushed", ["push"]), ("b", "push", []), ("b", "unsettled", []))]
+        push = core.read_history(rows, terms, {"slug": "a-b", "repo": "a/b", "branch": "b", "base_branch": "m", "head_sha": "h"}).push
+        assert push is not None
+        self.assertEqual((push.attempt_id, push.state), ("a", core.PUSHED))
+
+    def test_a_push_that_never_reached_a_server_is_sent_again(self) -> None:
+        lookup = "fatal: unable to access 'https://github.com/acme/sample.git/': Could not resolve host: github.com"
+        for said, recovers in ((lookup, True), ("error: failed to push some refs to 'origin'", False)):
+            with self.subTest(said), _world() as world:
+                world.on["push"] = lambda _, said=said: subprocess.CompletedProcess([], 128, "", said + "\n")
+                self.assertEqual(world.publish()["check"], "push_failed")
+                world.on.clear()
+                if recovers:
+                    self.assertRecovered(world, world.publish(), sent=(2, 1))
+                else:
+                    self.assertStopped(world, "push_unconfirmed", sent=(1, 0))
+
+    def test_only_a_failed_name_lookup_alone_proves_that_nothing_was_pushed(self) -> None:
+        from factonio.repos.publish_rules import push_never_sent
+
+        https = "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com"
+        ssh = ("ssh: Could not resolve hostname github.com: Name or service not known\r\nfatal: Could not read from remote "
+               "repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n")
+        for text in (https, f"\n{https}\n", https.replace("host:", "proxy:"), f"{https} (Could not contact DNS servers)", ssh):
+            self.assertTrue(push_never_sent(128, text), text)
+            self.assertFalse(push_never_sent(1, text), text)
+            self.assertFalse(push_never_sent(-9, text), text)
+        for text in ("", "Could not resolve host: github.com", f"remote: {https}", f"{https}\nerror: failed to push some refs to 'x'",
+                     f"remote: ok\n{https}", "error: RPC failed; curl 6 Could not resolve host: github.com", ssh.split("\r\n")[0],
+                     f"To origin\n{ssh}", https.replace("Could not resolve host: github.com", "Connection timed out"),
+                     https.replace("Could not resolve host: github.com", "Failed to connect to github.com port 443")):
+            self.assertFalse(push_never_sent(128, text), text)
+
+    def test_a_refused_draft_can_be_requested_as_an_ordinary_pull_request(self) -> None:
+        said = "Draft pull requests are not supported in this repository. (createPullRequest)"
+        for text, recovers in ((said, True), (f"{said}\nPost: unexpected EOF", False)):
+            with self.subTest(text), _world() as world:
+                world.on["create"] = lambda _, text=text: subprocess.CompletedProcess([], 1, "", text)
+                self.assertEqual(world.publish(draft=True)["check"], "create_failed")
+                world.on.clear()
+                if recovers:
+                    self.assertRecovered(world, world.publish(), sent=(1, 2))
+                else:
+                    self.assertStopped(world, "change_unconfirmed", sent=(1, 1))
+
+    def test_only_the_exact_refusal_of_the_terms_proves_that_none_was_opened(self) -> None:
+        from factonio.repos.publish_attempt import creation_cause
+        from factonio.repos.publish_rules import NOT_OPENED, failed_cause
+
+        draft, prefix = "Draft pull requests are not supported in this repository. (createPullRequest)", "pull request create failed: GraphQL: "
+        for text, code in ((draft, "no_drafts"), (f"{prefix}{draft}\n", "no_drafts"),
+                           (f"{prefix}Body is too long (maximum is 65536 characters) (createPullRequest)", "too_long"),
+                           (f"{prefix}Title is too long (maximum is 256 characters) (createPullRequest)", "too_long")):
+            self.assertEqual(creation_cause(1, "", text), (code, None))
+            self.assertEqual(failed_cause(1, text), ("unknown", 1), "the other routes read it as before")
+            for returncode, stdout in ((1, f"{URL}42"), (2, ""), (-15, "")):
+                self.assertNotIn(creation_cause(returncode, stdout, text)[0], NOT_OPENED)
+        for text in (draft.replace("Request)", "Request.pullRequest)"), draft.replace(" (createPullRequest)", ""), f"warning: {draft}",
+                     f"{draft}\n{draft}", f"{prefix}Something went wrong, {draft}", "Draft pull requests failed (createPullRequest)"):
+            self.assertNotIn(creation_cause(1, "", text)[0], NOT_OPENED, text)
+        self.assertEqual(creation_cause(1, "", "HTTP 403: denied"), ("denied", 403))
+
     def _pushed_only(self, world: _World) -> None:
         world.on["push"] = _then(_Killed())
         world.interrupted()
@@ -544,7 +841,7 @@ class TestResumption(_Case):
                 res = world.publish(draft=draft, body=body)
                 self.assertRecovered(world, res)
                 self.assertEqual((res["pushed"], res["created"], res["draft"]), (False, True, draft))
-                self.assertEqual(world.creates, [{"title": "Add x", "body": body}])
+                self.assertEqual(world.creates, [{"title": "Add x", "body": _sent_body(body)}])
 
     def test_a_definite_refusal_allows_the_missing_step_again(self) -> None:
         for step, sent in (("push", (2, 1)), ("create", (1, 2))):
@@ -599,7 +896,7 @@ class TestResumption(_Case):
         for name, change, terms, check in (
                 ("verification", rejected, {}, "local_verification"), ("approval", lambda _: None, spent, "publish_policy"),
                 ("pause", lambda _: pause_workstream("t-pub"), {}, "workstream_paused")):
-            for step in ("push", "view"):
+            for step in ("push", "create", "view"):
                 with self.subTest(name, step=step), _world() as world:
                     world.on[step] = _then(_Killed())
                     world.interrupted()
@@ -706,7 +1003,18 @@ class TestRecords(unittest.TestCase):
                 self.assertEqual(core.resume(read(*steps), terms), core.UNCLEAR)
         self.assertIsNone(core.resume(read({**asked, "target": "another branch"}), terms))
         self.assertIsNone(core.resume(read(asked, {"step": "not_opened"}), terms))
-        self.assertEqual(core.resume(read(asked, {"step": "unsettled"}), terms), core.PENDING)
+        self.assertEqual(core.resume(read(asked, {"step": "unsettled", "sent": ["create"]}), terms), core.PENDING)
+        self.assertIsNone(core.resume(read(asked, {"step": "unsettled"}), terms), "it was announced and never sent")
+        linked = {**asked, "link": "a" * 32}
+        again = {**linked, "attempt_id": "b"}
+        self.assertEqual(core.resume(read(linked), terms), core.Creation("a", "r", "p", "a" * 32))
+        for steps, stop in (([linked, {**again, "link": "b" * 32}], core.PENDING), ([linked, again], core.UNCLEAR),
+                            ([{**linked, "request": "other"}], core.PENDING), ([{**asked, "link": "A" * 32}], core.UNCLEAR),
+                            ([{**asked, "link": 7}], core.UNCLEAR), ([{**asked, "link": "a" * 31}], core.UNCLEAR),
+                            ([linked, {"step": "misnamed", "sent": ["create"]}], core.PENDING),
+                            ([linked, {"step": "unsettled"}, named], core.UNCLEAR)):
+            with self.subTest(steps=steps):
+                self.assertEqual(core.resume(read(*steps), terms), stop)
         settled = core.resume(read(asked, named, {"step": "confirmed", "change_id": 1}), terms)
         assert isinstance(settled, core.Creation)
         self.assertEqual((settled.change_id, settled.state), (1, "confirmed"))

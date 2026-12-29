@@ -101,11 +101,13 @@ CREATE_CAUSES: Mapping[str, str] = {
     "denied": "{forge} denied permission to open a {change} on {repo}.",
     "not_found": _COULD_NOT + "it did not find {repo}, or this account cannot see it.",
     "rejected": "{forge} rejected the {change} (HTTP {status}).",
+    "no_drafts": _COULD_NOT + "{repo} does not support drafts.",
+    "too_long": _COULD_NOT + "its title or description is too long.",
 }
 # The causes that prove that no Change was opened. After any other the request may have arrived, or may still.
 NOT_OPENED = frozenset({
     "not_installed", "not_started", "not_prepared", "signed_out", "rate_limited", "existing", "missing_ref", "no_commits",
-    "denied", "not_found", "rejected",
+    "denied", "not_found", "rejected", "no_drafts", "too_long",
 })
 Cause = tuple[str, Optional[int]]  # a `CREATE_CAUSES` code and its HTTP status or exit code
 
@@ -206,3 +208,16 @@ def push_refused(returncode: int, output: str) -> bool:
     if status is not None:
         return _REF_WAS_THERE.search(status.group(1)) is None
     return returncode > 0 and _PUSH_LOST.search(output) is None and _PUSH_DENIED.search(output) is not None
+
+
+# What Git prints, and nothing else, when it cannot even find the server: over HTTPS on its first request, over SSH before
+# it connects. Part of it, or more around it, can come from a hook or a later request.
+_NEVER_CONNECTED_RE = re.compile(
+    r"fatal: unable to access '[^'\n]+': Could not resolve (?:host|proxy): \S+(?: \([^()\n]*\))?"
+    r"|ssh: Could not resolve hostname [^\r\n]+\r?\nfatal: Could not read from remote repository\.\s+"
+    r"Please make sure you have the correct access rights\s+and the repository exists\.")
+
+
+def push_never_sent(returncode: int, output: str) -> bool:
+    """Whether a failed ``git push`` that printed ``output`` proves that it never reached a server."""
+    return returncode == 128 and _NEVER_CONNECTED_RE.fullmatch(output.strip()) is not None

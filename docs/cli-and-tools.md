@@ -69,13 +69,24 @@ This covers direct publishing to GitHub from the CLI, the Dashboard or an agent.
   missing. A commit that is already on the branch is not pushed again.
 - A pull request whose number GitHub returned is read back and recorded, never requested again. It must still be open with
   the same branches, commit and draft state. Until it is confirmed, other terms for the branch are refused.
-- If GitHub never answered with a number, the request stays pending, possibly for good (`change_unconfirmed`). Nothing more
-  is sent for that branch. A pull request that looks identical does not count, because nothing shows who opened it. To go on,
-  publish the commit from a branch with another name.
+- The description sent to GitHub is your text, a blank line and one HTML comment, `<!-- factonio-publish: … -->`. Its random
+  value is recorded before the request and differs for every request. It is public and grants nothing. GitHub does not
+  display it, except after a code block that your text leaves open. It counts toward GitHub's length limit, and it reaches the
+  commit message if the Repository merges with the pull request description.
+- If GitHub's answer never arrived, repeat the same command. It confirms the pull request only if that comment is in it once
+  and unchanged, and if no other pull request ever came from this branch, whatever its state or base. The title and the rest
+  of the description may have been edited, and stay as they are.
+- Until then the request stays pending, possibly for good (`change_unconfirmed`), and nothing more is sent for that branch. A
+  pull request that only looks the same does not count. An answer that names something else than one pull request of this
+  Repository cannot be resolved this way. To go on, publish the commit from a branch with another name.
 - A push without an answer is not repeated either (`push_unconfirmed`). Publish again once the commit is on the remote, or
-  push it there by hand.
-- `unrecorded` means that the Decision Trail could not take a row. Before a write, that write is not made. After the pull
-  request was confirmed, the error names it, and it counts as published only once a repeat has recorded it.
+  push it there by hand. If Git only reports that it could not find the server's address, nothing was sent, and a repeat
+  pushes again.
+- A creation that failed under an older version counts as pending for the same commit and base, unless its recorded error says
+  that no pull request was opened. It carried no comment, so it cannot be confirmed later.
+- `unrecorded` means that the Decision Trail could not take a row. Before a write, that write is not made, and a repeat makes
+  it if the Trail could at least record that outcome. After the pull request was confirmed, the error names it, and it counts
+  as published only once a repeat has recorded it.
 - An intent row that cannot be read stops direct publishing for the whole Repository (`state_unknown`), because it may
   have announced a write to any branch. Restore the Decision Trail first.
 - Repeating a request that is already published confirms the pull request again and records nothing.

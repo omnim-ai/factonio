@@ -480,6 +480,12 @@ def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[st
     return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
 
 
+def _sent_body(body: str) -> str:
+    """The whole description that the newest direct GitHub publication of ``body`` sends, by the link it recorded for it."""
+    link = next(r["evidence"]["direct_publish"]["link"] for r in _trail_rows("publish_intent") if r["result"] == "started")
+    return f"{body}\n\n<!-- factonio-publish: {link} -->"
+
+
 # ---------------------------------------------------------------------------
 # In-process CLI / Agent Tools
 # ---------------------------------------------------------------------------

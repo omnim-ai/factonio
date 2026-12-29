@@ -66,11 +66,13 @@ def push_destination(entry: Mapping[str, Any], cwd: Path, remote: str) -> Option
 
 class Pushed(NamedTuple):
     """``error``: why the push failed, else ``None``. ``refused``: that failure proves that the commit did not arrive and
-    will not; without it the push may have arrived, or may still (`publish_rules.push_refused`)."""
+    will not; without it the push may have arrived, or may still (`publish_rules.push_refused`). ``unsent``: it proves that
+    no server was reached (`publish_rules.push_never_sent`)."""
 
     error: Optional[str]
     printed: str = ""
     refused: bool = False
+    unsent: bool = False
 
 
 def push_commit(cwd: Path, destination: str, remote: str, sha: str, branch: str, *options: str) -> Pushed:
@@ -82,8 +84,9 @@ def push_commit(cwd: Path, destination: str, remote: str, sha: str, branch: str,
     except (OSError, subprocess.SubprocessError) as exc:
         return Pushed(f"git push failed: {exc}", refused=isinstance(exc, OSError))  # Git was never started
     if push.returncode != 0:
-        return Pushed(git_err(push, "push").replace(destination, remote),
-                      refused=core.push_refused(push.returncode, f"{push.stdout or ''}\n{push.stderr or ''}"))
+        output = f"{push.stdout or ''}\n{push.stderr or ''}"
+        return Pushed(git_err(push, "push").replace(destination, remote), refused=core.push_refused(push.returncode, output),
+                      unsent=core.push_never_sent(push.returncode, output))
     return Pushed(None, push.stdout or "")
 
 

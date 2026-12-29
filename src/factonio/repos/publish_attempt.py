@@ -2,9 +2,10 @@
 follow. A record is evidence of an effect, never permission for one: the shell (`repos.publish_direct`) runs only after
 `land_gate.publish_authorization` allowed this very call.
 
-Each write has a record of its own before it is sent, so a write without a recorded answer may still arrive. Only the number
-that the forge gave in answer to a request ties a pull request to it. Without that number the request stays pending, however
-long and whatever is open meanwhile: a pull request of the same branches, commit and text can be somebody else's.
+Each write has a record of its own before it is sent, so a write without a recorded answer may still arrive. Two things tie a
+pull request to the request for it: the number that the forge answered with or, when no answer came, the marker that only
+this request carried, on the only pull request its branch ever had. Without either the request stays pending, however long
+and whatever is open meanwhile: a pull request of the same branches, commit and text can be somebody else's.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
@@ -19,12 +21,14 @@ from ..foundation.validators import (
     DEFAULT_GITHUB_HOST, PRESENT, UNKNOWN, is_network_remote_url, validate_branch_field,
 )
 from ..foundation.vocabulary import PUBLISH_INTENT_DECISION, stored_text
+from .publish_rules import NOT_OPENED as REFUSALS, Cause, create_failed_error, failed_cause
 
 RECORD_KEY = "direct_publish"  # the evidence key of every row of this route
 # ``step`` of a record. Before a write, and the answer to a creation:
 PUSH, CREATE, CREATED = "push", "create", "created"
 # What the outcome of a call settles; ``UNSETTLED`` nothing.
 PUSHED, PUSH_REFUSED, NOT_OPENED, CONFIRMED, UNSETTLED = "pushed", "push_refused", "not_opened", "confirmed", "unsettled"
+MISNAMED = "misnamed"  # the answer named something else than one pull request of this repository
 
 _PR_URL_RE = re.compile(r"https://([^/\s]+)/([^/\s]+/[^/\s]+)/pull/([1-9][0-9]{0,17})")
 LIST_LIMIT, NAME_LIMIT = 1000, 20
@@ -56,6 +60,30 @@ def request_terms(*, host: Optional[str], repo: str, branch: str, destination: s
                                                  (workstream or "").strip()), head_sha)
 
 
+# --- marker -------------------------------------------------------------------------------------------------------------
+
+# The marker of a creation is public and no permission. Its random link is recorded before the request is sent.
+_LINK_RE = re.compile(r"[0-9a-f]{32}")
+_MARKERS_RE = re.compile(r"<!--[ \t]*factonio-publish\b[^\n]*?-->", re.IGNORECASE)
+
+
+def _marker(link: str) -> str:
+    return f"<!-- factonio-publish: {link} -->"
+
+
+def outgoing_body(body: str, link: str) -> str:
+    """The description as sent: ``body`` untouched, a blank line, and the marker as an HTML comment of its own."""
+    return f"{body}\n\n{_marker(link)}"
+
+
+def carries_link(live: Any, link: str, body: str) -> bool:
+    """Whether the description ``live`` holds the marker of ``link`` once and intact, and no other marker than those that the
+    published ``body`` had itself. The text around it may have been edited."""
+    if not isinstance(live, str) or live.lower().count(link) != 1:
+        return False
+    return Counter(_MARKERS_RE.findall(live)) - Counter(_MARKERS_RE.findall(body)) == Counter([_marker(link)])
+
+
 # --- history ------------------------------------------------------------------------------------------------------------
 
 
@@ -65,6 +93,7 @@ class Push:
     destination: str
     head_sha: str
     state: str = UNSETTLED
+    before: Optional[Push] = None
 
 
 @dataclass
@@ -72,47 +101,67 @@ class Creation:
     attempt_id: str
     request: str
     receipt_id: str
+    link: Optional[str] = None
     change_id: Optional[int] = None
     state: str = UNSETTLED
 
 
 @dataclass
 class History:
-    """The newest push and every creation of one branch. ``announced``: every ``(attempt, write)`` with an intent.
-    ``unclear``: a record is unreadable, contradicts another or names an intent that is not there."""
+    """The newest push and every creation of one branch. ``announced``: every ``(attempt, write)`` with an intent; ``sent``:
+    those a later row says were sent. ``unclear``: a record is unreadable, contradicts another or names an intent that is not
+    there."""
 
     push: Optional[Push] = None
     creations: dict[str, Creation] = field(default_factory=dict)
     announced: set[tuple[str, str]] = field(default_factory=set)
+    sent: set[tuple[str, str]] = field(default_factory=set)
     unclear: bool = False
     unattributed: bool = False
 
     def add(self, record: Mapping[str, Any]) -> bool:
         """Apply one record; ``False`` when it cannot follow the ones before it."""
         step, attempt_id = record["step"], record["attempt_id"]
-        if not self.announced.issuperset((attempt_id, write) for write in record["sent"]):
+        self.sent.update((attempt_id, write) for write in record["sent"])
+        if not self.announced >= self.sent:
             return False
         if step in (PUSH, CREATE):
             self.announced.add((attempt_id, step))
         if step == PUSH:
-            self.push = Push(attempt_id, record["destination"], record["head_sha"])
+            self.push = Push(attempt_id, record["destination"], record["head_sha"], before=self.push)
         elif step == CREATE:
             return self._requested(record)
-        elif step in (PUSHED, PUSH_REFUSED):
+        if step in (UNSETTLED, PUSHED):
+            self._withdraw(attempt_id)
+        if step in (PUSHED, PUSH_REFUSED):
             if self.push is not None and self.push.attempt_id == attempt_id:
                 self.push.state = step
-        elif step != UNSETTLED:
+        elif step not in (PUSH, UNSETTLED):
             return self._answered(self.creations.get(attempt_id), step, record.get("change_id"))
         return True
 
+    def _withdraw(self, attempt_id: str) -> None:
+        """The outcome of a call names every write it sent. One that it only announced (the row was written, but the Trail did
+        not say so) was never sent and never will be."""
+        creation, unsent = self.creations.get(attempt_id), self.announced - self.sent
+        if (attempt_id, PUSH) in unsent and self.push is not None \
+                and (self.push.attempt_id, self.push.state) == (attempt_id, UNSETTLED):
+            self.push = self.push.before
+        if (attempt_id, CREATE) in unsent and creation is not None and creation.state == UNSETTLED:
+            creation.state = NOT_OPENED
+
     def _requested(self, record: Mapping[str, Any]) -> bool:
-        attempt_id, receipt_id = record["attempt_id"], record.get("receipt_id")
-        if attempt_id in self.creations or not isinstance(receipt_id, str):
+        attempt_id, receipt_id, link = record["attempt_id"], record.get("receipt_id"), record.get("link")
+        if attempt_id in self.creations or not isinstance(receipt_id, str) or not self._is_new(link):
             return False
         # A creation is only requested once its commit was seen on the remote.
         self.push = Push(attempt_id, record["destination"], record["head_sha"], PUSHED)
-        self.creations[attempt_id] = Creation(attempt_id, record["request"], receipt_id)
+        self.creations[attempt_id] = Creation(attempt_id, record["request"], receipt_id, link)
         return True
+
+    def _is_new(self, link: Any) -> bool:
+        return link is None or isinstance(link, str) and _LINK_RE.fullmatch(link) is not None \
+            and all(creation.link != link for creation in self.creations.values())
 
     @staticmethod
     def _answered(creation: Optional[Creation], step: str, change_id: Any) -> bool:
@@ -120,6 +169,9 @@ class History:
             return False
         if step == NOT_OPENED:
             creation.state = NOT_OPENED
+            return creation.change_id is None
+        if step == MISNAMED:
+            creation.link = None  # an answer that contradicts the marker leaves nothing to go by
             return creation.change_id is None
         if step not in (CREATED, CONFIRMED) or not _is_number(change_id) or creation.change_id not in (None, change_id):
             return False
@@ -152,12 +204,23 @@ def _is_unreadable(row: Mapping[str, Any], evidence: Mapping[str, Any]) -> bool:
         isinstance(evidence.get(key), str) for key in ("attempt_id", "target_repo"))
 
 
-def _is_unattributed(evidence: Mapping[str, Any], branch: Mapping[str, Any]) -> bool:
-    """A creation that an older version saw succeed and never confirmed: it kept nothing that says which one it was."""
+def _is_unattributed(row: Mapping[str, Any], evidence: Mapping[str, Any], branch: Mapping[str, Any]) -> bool:
+    """A creation that an older version sent and never confirmed, unless its error says that none was opened: that version
+    kept nothing that says which one it was."""
     gate = evidence.get("gate")
-    return isinstance(gate, Mapping) and gate.get("created") is True and gate.get("published") is not True \
+    return isinstance(gate, Mapping) and gate.get("published") is not True \
         and "target" not in evidence and str(evidence.get("repo")).lower() == str(branch["repo"]).lower() \
-        and all(evidence.get(key) == branch[key] for key in ("branch", "base_branch", "head_sha"))
+        and all(evidence.get(key) == branch[key] for key in ("branch", "base_branch", "head_sha")) \
+        and (gate.get("created") is True or gate.get("check") == "create_failed" and not _says_refused(row, evidence))
+
+
+def _says_refused(row: Mapping[str, Any], evidence: Mapping[str, Any]) -> bool:
+    """Whether the error of a failed creation is, word for word, one that Factonio gives only when none was opened."""
+    names = {key: str(evidence.get(key)) for key in ("repo", "remote", "branch")}
+    status = re.search(r"\(HTTP (4\d\d)\)\.$", str(row.get("why")))
+    return any(row.get("why") == stored_text(create_failed_error(
+        (code, int(status[1]) if status else None), github=True, base=str(evidence.get("base_branch")), **names))
+        for code in REFUSALS)
 
 
 def read_history(rows: Iterable[Mapping[str, Any]], terms: Terms, branch: Mapping[str, Any]) -> History:
@@ -173,7 +236,7 @@ def read_history(rows: Iterable[Mapping[str, Any]], terms: Terms, branch: Mappin
                 history.unclear = True
         elif _is_unreadable(row, evidence):
             history.unclear |= row["repo_slug"] in (None, "", stored_text(branch["slug"]))
-        elif row["decision"] != PUBLISH_INTENT_DECISION and _is_unattributed(evidence, branch):
+        elif row["decision"] != PUBLISH_INTENT_DECISION and _is_unattributed(row, evidence, branch):
             history.unattributed = True
     return history
 
@@ -191,10 +254,15 @@ _NEW_BRANCH = "To go on without it, publish the commit from a branch with anothe
 UNCLEAR = Stop("state_unknown", "state_unknown: the recorded publications of this branch contradict each other or cannot be "
                                 "read, so what they did is unknown. Nothing was sent. Restore the Decision Trail first.")
 PENDING = Stop("change_unconfirmed", "An earlier request for a pull request from this branch got no answer that names one. It "
-                                     "may still open one, so no second one is requested, and a pull request that looks the "
-                                     f"same is not taken for it. Nothing was sent. {_NEW_BRANCH}")
-UNATTRIBUTED = Stop("change_unconfirmed", "An earlier publication opened a pull request for this commit without recording "
-                                          f"which one. No second one is requested. Nothing was sent. {_NEW_BRANCH}")
+                                     "may still open one, so no second one is requested. Nothing was sent. Only repeating "
+                                     "exactly that request can confirm it, once the marker it sent shows which one it opened. "
+                                     f"{_NEW_BRANCH}")
+UNPROVEN = Stop("change_unconfirmed", "An earlier request for a pull request from this branch got no answer that names one. What "
+                                      "GitHub shows does not prove which pull request it opened: exactly one may ever have "
+                                      "come from this branch, and only that one may carry the unchanged marker of the request. "
+                                      f"No second one is requested. Nothing was sent. {_NEW_BRANCH}")
+UNATTRIBUTED = Stop("change_unconfirmed", "An earlier publication may have opened a pull request for this commit without "
+                                          f"recording which one. No second one is requested. Nothing was sent. {_NEW_BRANCH}")
 
 
 def _other_request(number: Optional[int]) -> Stop:
@@ -204,13 +272,14 @@ def _other_request(number: Optional[int]) -> Stop:
 
 
 def resume(history: History, terms: Terms) -> Stop | Creation | None:
-    """Why nothing may be sent, or the creation to confirm instead (``CONFIRMED``: it has its receipt already), or ``None``
-    when no earlier creation stands in the way."""
+    """Why nothing may be sent, or the creation to confirm instead (``CONFIRMED``: it has its receipt already; without a
+    number: `linked_change` has to find it), or ``None`` when no earlier creation stands in the way."""
     if history.unclear:
         return UNCLEAR
     unsettled = [c for c in history.creations.values() if c.state == UNSETTLED]
     if any(c.change_id is None for c in unsettled):
-        return PENDING
+        only = unsettled[0]
+        return only if len(unsettled) == 1 and only.link is not None and only.request == terms.request else PENDING
     foreign = next((c for c in unsettled if c.request != terms.request), None)
     if foreign is not None:
         return _other_request(foreign.change_id)
@@ -274,6 +343,26 @@ def listing_stop(listed: Optional[list[dict[str, Any]]], branch: str, base: str)
                            "request opened it. It was not taken for it, and no second one was requested.")
 
 
+def linked_change(listed: Optional[list[dict[str, Any]]], link: str, body: str, branch: str, base: str) -> Stop | int:
+    """The number of the pull request that the request with ``link`` opened, given every one ``listed`` for ``branch`` in any
+    state and to any base (``None``: not all usable). The marker alone proves nothing, since anybody can copy it: the pull
+    request must also be the only one that ever came from the branch."""
+    if listed is None or not all(isinstance(pr.get("body"), str) for pr in listed):
+        return Stop("change_check_failed", "The pull requests of this branch could not all be read, so which one an earlier "
+                                           "request opened is unknown. Nothing was sent.", failed=True)
+    own = [pr for pr in listed if not pr["isCrossRepository"] and pr["headRefName"] == branch]
+    marked = [pr for pr in listed if link in pr["body"].lower()]
+    if not own and not marked:
+        return PENDING
+    if len(own) != 1 or marked != own or not carries_link(own[0]["body"], link, body):
+        return UNPROVEN
+    number, state, live_base = own[0]["number"], own[0]["state"], own[0]["baseRefName"]
+    if (state, live_base) != ("OPEN", base):
+        return Stop("readback_mismatch", f"Pull request #{number}, opened by an earlier request, does not match the verified "
+                                         f"publish (base {live_base} vs {base}, state {state} vs OPEN). Nothing was sent.")
+    return int(number)
+
+
 def _is_listed(pr: Any) -> bool:
     if not isinstance(pr, dict) or not _is_number(pr.get("number")) or not isinstance(pr.get("isCrossRepository"), bool) \
             or pr.get("state") not in ("OPEN", "CLOSED", "MERGED"):
@@ -286,6 +375,24 @@ def _is_listed(pr: Any) -> bool:
 
 # --- the pull request ---------------------------------------------------------------------------------------------------
 
+# Refusals that GitHub gives in these words, for the mutation as a whole. Anything around them leaves the outcome open.
+_REFUSED_TERMS = tuple(
+    (re.compile(rf"(?:pull request create failed: )?(?:GraphQL: )?{said} \(createPullRequest\)"), code)
+    for said, code in ((r"Draft pull requests are not supported in this repository\.", "no_drafts"),
+                       (r"(?:Title|Body) is too long \(maximum is \d+ characters\)", "too_long")))
+
+
+def creation_cause(returncode: int, stdout: str, stderr: str) -> Cause:
+    """`publish_rules.failed_cause` of ``gh pr create``, plus the refusals of the terms that only this route tells apart."""
+    refused = next((code for said, code in _REFUSED_TERMS if said.fullmatch(stderr.strip())), None)
+    if returncode == 1 and not stdout.strip() and refused is not None:
+        return refused, None
+    return failed_cause(returncode, f"{stderr}\n{stdout}".strip())
+
+
+def names_address(printed: str) -> bool:
+    return "://" in printed
+
 
 def _named(url: str, host: Optional[str], repo: str) -> Optional[int]:
     found = _PR_URL_RE.fullmatch(url)
@@ -296,7 +403,7 @@ def _named(url: str, host: Optional[str], repo: str) -> Optional[int]:
 
 def created_number(printed: str, host: Optional[str], repo: str) -> Optional[int]:
     """The pull request ``gh pr create`` printed: ``None`` unless it names exactly one, on this host and repository."""
-    urls = {line.strip() for line in printed.splitlines() if "://" in line}
+    urls = {line.strip() for line in printed.splitlines() if names_address(line)}
     return _named(urls.pop(), host, repo) if len(urls) == 1 else None
 
 
