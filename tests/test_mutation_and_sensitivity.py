@@ -1060,7 +1060,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_findings_ledger"] if p.endswith("/findings_ledger.py") else
                           ["tests.test_verify_reuse.TestDecideRound", "tests.test_governing_round.TestSubjectSelection",
                            "tests.test_verify_identity.TestReviewKeyCore",
-                           "tests.test_findings_ledger", "tests.test_specialist_attempts.TestAttemptFold"]
+                           "tests.test_specialist_attempts.TestAttemptFold", "tests.test_findings_ledger"]
                           if p.endswith("/rounds.py") else
                           ["tests.review_correction_cases", "tests.test_findings_ledger"]
                           if p.endswith("/review_correction.py") else
