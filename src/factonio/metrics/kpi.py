@@ -8,6 +8,7 @@ Patchable seams (``record_metric_snapshot``, ``compute_metrics``, ``default_kanb
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import statistics
 import sys
@@ -16,14 +17,13 @@ from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Collection, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, resolve_kanban_db_path, table_columns,
+    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, read_snapshot, resolve_kanban_db_path, table_columns,
 )
-from ..trail import BEST_EFFORT_BUDGET_S, merge_only_card_ids, query_decisions as _UNPATCHED_QUERY_DECISIONS
+from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
 from ..foundation.validators import is_full_sha
-from ..verification.merge_only import repair_cards
 from ..verification.panel import (
     PanelRoster,
     card_targets,
@@ -34,10 +34,10 @@ from ..verification.panel import (
     parse_panel_tag,
     parse_unit_slug,
     summarize_panel,
-    summarize_unit_retries,
     task_budgeted_runs,
     valid_mechanical_checks_receipt,
 )
+from ..verification.retry_charges import NO_RECORDS, RetryRecords, fold_retries
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INCONCLUSIVE_VERDICTS,
@@ -48,6 +48,7 @@ from ..foundation.vocabulary import (
     WORKER_PROFILE,
     canonical_or_legacy,
 )
+from .card_scope import read_retry_records
 
 
 def _facade() -> ModuleType:
@@ -346,9 +347,25 @@ def _empty_kanban_metrics(range_key: str, workstream: Optional[str]) -> dict[str
     }
 
 
+def _metric_rows(conn: sqlite3.Connection, where: list[str], params: list[Any]) -> list[dict[str, Any]]:
+    """Chronological, and in board order within one second: a Retry charge depends on it."""
+    return [dict(r) for r in conn.execute(
+        f"""
+        SELECT id, title, status, {WORKSTREAM_SELECT}, skills, created_at, completed_at, consecutive_failures, result, body
+          FROM tasks
+         WHERE {' AND '.join(where)}
+         ORDER BY created_at ASC, rowid ASC
+        """,
+        params,
+    )]
+
+
 def metric_tasks(
-    conn: sqlite3.Connection, *, assignee: str, workstream: Optional[str], cutoff: Optional[float]
+    conn: sqlite3.Connection, *, assignee: str, workstream: Optional[str], cutoff: Optional[float],
+    history: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
+    """The Cards the metrics count. ``history`` receives the same read with its specialist Cards: evidence for
+    `build_charges`, never counted."""
     where = ["assignee = ?"]
     params: list[Any] = [assignee]
     if workstream:
@@ -358,17 +375,24 @@ def metric_tasks(
         where.append("created_at >= ?")
         params.append(cutoff)
 
+    rows = _metric_rows(conn, where, params)
+    if history is not None:
+        history += rows
     # Existing metrics ignore specialist Cards: drop them by skill identity before any total, phase or Workstream tally.
-    rows = conn.execute(
-        f"""
-        SELECT id, title, status, {WORKSTREAM_SELECT}, skills, created_at, completed_at, consecutive_failures, result, body
-          FROM tasks
-         WHERE {' AND '.join(where)}
-         ORDER BY created_at ASC
-        """,
-        params,
-    ).fetchall()
-    return [t for t in map(dict, rows) if classify_phase(t) != SPECIALIST_PHASE]
+    return [t for t in rows if classify_phase(t) != SPECIALIST_PHASE]
+
+
+def _earlier_cards(conn: sqlite3.Connection, tasks: list[dict[str, Any]], *, assignee: str,
+                   cutoff: Optional[float]) -> list[dict[str, Any]]:
+    """Every Card created before ``cutoff`` in the Workstreams with a named Build among ``tasks``, in one read: what a
+    Build inside the window followed. Evidence for `build_charges`, never counted."""
+    keys = sorted({str(t.get("workstream") or "") for t in tasks
+                   if classify_phase(t) == "build" and parse_unit_slug(t.get("body")) is not None})
+    if cutoff is None or not keys:
+        return []
+    unassigned = f" OR {KANBAN_WORKSTREAM_COLUMN} IS NULL" if "" in keys else ""
+    return _metric_rows(conn, ["assignee = ?", "created_at < ?", f"({KANBAN_WORKSTREAM_COLUMN} IN "
+                               f"(SELECT value FROM json_each(?)){unassigned})"], [assignee, cutoff, json.dumps(keys)])
 
 
 def metric_runs(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
@@ -492,17 +516,49 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dic
     }
 
 
-def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
-    """Budgeted executions per Build Unit (`summarize_unit_retries`): a stamped ``(workstream, unit)`` group that ran
-    or holds repeat cards (every counted card in it), else one Unit per unstamped Build card that ran (unstarted
-    singletons never count)."""
-    stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
-    groups = summarize_unit_retries(stamped, runs_by_task)["by_unit"].values()
-    executions = [e["executions"] for e in groups if e["run_count"] > 0 or e["card_count"] > 1]
-    stamped_ids = {t["id"] for t in stamped}
-    executions += [task_budgeted_runs(runs_by_task, t["id"]) for t in impl_tasks
-                   if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
-    return executions
+def build_charges(history: Sequence[Mapping[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+                  records: RetryRecords = NO_RECORDS) -> dict[str, int]:
+    """The Retries each counted Build of ``history`` (complete, chronological, specialists included) cost by itself, by
+    Card id: `retry_charges.fold_retries` decides, per Workstream as in its status. A merge-only Build and one cancelled
+    before it ran are absent. What specialist reruns spend is no Build's charge."""
+    boards: dict[str, list[Mapping[str, Any]]] = {}
+    for card in history:
+        boards.setdefault(str(card.get("workstream") or ""), []).append(card)
+    charges: dict[str, int] = {}
+    for cards in boards.values():
+        runs = {c["id"]: runs_by_task[c["id"]] for c in cards if c["id"] in runs_by_task}
+        fold = fold_retries(cards, runs, records._replace(reruns=()), implicit_unit=True)
+        charges.update((cid, charge.retries) for cid, charge in fold.builds.items())
+    return charges
+
+
+def executed_units(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+                   charges: Optional[Mapping[str, int]] = None) -> list[tuple[list[dict[str, Any]], int]]:
+    """``(its counted Builds, budgeted executions)`` per Unit among ``builds``: a stamped ``(workstream, unit)`` group
+    that ran or holds repeat Cards costs one execution plus its Builds' ``charges`` (`build_charges`), an unstamped Card
+    that ran its budgeted runs; unstarted singletons never count. Without ``charges``, ``builds`` alone decide them, which
+    shows no pass."""
+    charges = build_charges(builds, runs_by_task) if charges is None else charges
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for task in builds:
+        if str(task["id"]) in charges:
+            slug = parse_unit_slug(task.get("body"))
+            key: tuple[str, ...] = (str(task["id"]),) if slug is None else (str(task.get("workstream") or ""), slug)
+            groups.setdefault(key, []).append(task)
+    units = []
+    for key, group in groups.items():
+        ran = any(runs_by_task.get(t["id"]) for t in group)
+        if len(key) > 1 and (ran or len(group) > 1):
+            units.append((group, 1 + sum(charges[str(t["id"])] for t in group)))
+        elif ran:
+            units.append((group, task_budgeted_runs(runs_by_task, group[0]["id"])))
+    return units
+
+
+def unit_executions(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+                    charges: Optional[Mapping[str, int]] = None) -> list[int]:
+    """The budgeted executions of each of the `executed_units`."""
+    return [executions for _, executions in executed_units(builds, runs_by_task, charges)]
 
 
 def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]], rosters: Mapping[str, PanelRoster]) -> dict[str, int]:
@@ -519,9 +575,8 @@ def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]], rosters: Mapping[
 
 def _tally_metric_tasks(
     tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any],
-    merge_only: Collection[str] = (),
 ) -> dict[str, Any]:
-    """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes."""
+    """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, Builds and escapes."""
     phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
     phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
     verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("code", "behavior")}
@@ -557,7 +612,7 @@ def _tally_metric_tasks(
         "phase_counts": phase_counts,
         "verdicts": verdicts,
         "impl_run_counts": impl_run_counts,
-        "unit_executions": unit_executions(repair_cards(impl_tasks, merge_only), runs_by_task),
+        "builds": impl_tasks,
         "escape_count": escape_count,
         "panel_lanes": panel_lanes,
     }
@@ -586,14 +641,16 @@ def _compute_kanban_metrics(
         return empty
 
     try:
-        with closing(conn):
-            tasks = metric_tasks(conn, assignee=assignee, workstream=workstream, cutoff=cutoff)
+        with closing(conn), read_snapshot(conn):
+            history: list[dict[str, Any]] = []
+            tasks = metric_tasks(conn, assignee=assignee, workstream=workstream, cutoff=cutoff, history=history)
             if not tasks:
                 return empty
 
-            runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
+            history = _earlier_cards(conn, tasks, assignee=assignee, cutoff=cutoff) + history
+            runs_by_task = metric_runs(conn, [t["id"] for t in history])
 
-            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"], merge_only_card_ids(db_path=trail_db))
+            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"])
             phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
             impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]
 
@@ -601,7 +658,8 @@ def _compute_kanban_metrics(
             _fill_phases(empty["phases"], phase_durations, phase_counts)
             empty["verification"] = _verification_block(verdicts)
 
-            empty["rework"] = _rework_block(impl_run_counts, acc["unit_executions"])
+            charges = build_charges(history, runs_by_task, read_retry_records(db_path=trail_db))
+            empty["rework"] = _rework_block(impl_run_counts, unit_executions(acc["builds"], runs_by_task, charges))
 
             verified_total = max(verdicts["code"]["pass"], verdicts["behavior"]["pass"])
             empty["escapes"] = {

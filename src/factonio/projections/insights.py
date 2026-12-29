@@ -20,7 +20,7 @@ import math
 import re
 import sqlite3
 from datetime import date
-from collections.abc import Collection, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.store_kanban import (
@@ -35,12 +35,12 @@ from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, 
 from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
 from ..metrics.observation import RunSummary, finite_number, summary_matches
 from ..metrics.observation_store import read_run_calls, read_run_summaries
-from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
+from ..metrics.card_scope import read_retry_records
+from ..metrics.kpi import build_charges, executed_units, metric_runs, metric_tasks, percentile, phase_active_seconds, verdict_key
 from .. import trail
-from ..trail import merge_only_card_ids
 from ..trail.decisions import workstream_repos_on_conn
-from ..verification.merge_only import repair_cards
-from ..verification.panel import card_targets, card_verdict, classify_phase, parse_unit_slug
+from ..verification.panel import card_targets, card_verdict, classify_phase
+from ..verification.retry_charges import NO_RECORDS, RetryRecords
 from . import memo, performance
 from .repos import read_registry
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_kanban, open_trail, read_watermark
@@ -90,20 +90,13 @@ def _workstream(task: Mapping[str, Any]) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
-def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[Fact]:
-    """One ``unit`` fact per executed Build Unit (`kpi.unit_executions`), dated by its earliest counted Build card
-    (a cancelled card that never ran is not counted, as in `verification.panel.summarize_unit_retries`)."""
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for task in builds:
-        slug = parse_unit_slug(task.get("body"))
-        key = (str(task.get("workstream") or ""), slug) if slug is not None else ("#card", str(task["id"]))
-        groups.setdefault(key, []).append(task)
+def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+                charges: Optional[Mapping[str, int]]) -> list[Fact]:
+    """One ``unit`` fact per executed Build Unit (`kpi.executed_units`), dated by its earliest counted Build card."""
     out = []
-    for group in groups.values():
-        dated = [ms for ms in (_ms(t.get("created_at")) for t in group
-                               if str(t.get("status") or "").lower() != "cancelled" or runs_by_task.get(t["id"]))
-                 if ms is not None]
-        for executions in unit_executions(group, runs_by_task) if dated else []:
+    for group, executions in executed_units(builds, runs_by_task, charges):
+        dated = [ms for ms in (_ms(t.get("created_at")) for t in group) if ms is not None]
+        if dated:
             out.append(Fact("unit", min(dated), _workstream(group[0]), float(executions)))
     return out
 
@@ -131,9 +124,9 @@ def _card_fact(task: dict[str, Any], runs: list[dict[str, Any]]) -> list[Fact]:
 
 
 def card_facts(tasks: Iterable[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
-               merge_only: Collection[str] = ()) -> list[Fact]:
-    """Every fact of ``tasks`` (chronological Factonio cards, archived included) and their ``runs_by_task``; the
-    Decision Trail's ``merge_only`` Builds are no Unit execution."""
+               charges: Optional[Mapping[str, int]] = None) -> list[Fact]:
+    """Every fact of ``tasks`` (chronological Factonio cards, archived included) and their ``runs_by_task``;
+    ``charges`` (`kpi.build_charges`) are the Retries of their Builds."""
     facts: list[Fact] = []
     first: dict[Optional[str], int] = {}
     started: dict[str, int] = {}
@@ -147,7 +140,7 @@ def card_facts(tasks: Iterable[dict[str, Any]], runs_by_task: Mapping[str, list[
         if classify_phase(task) == "build":
             builds.append(task)
         facts += _card_fact(task, runs_by_task.get(task["id"], []))
-    facts += _unit_facts(repair_cards(builds, merge_only), runs_by_task)
+    facts += _unit_facts(builds, runs_by_task, charges)
     facts += [Fact("started", ms, ws, 1.0) for ws, ms in started.items()]
     facts += [Fact("first", ms, ws, 0.0) for ws, ms in first.items()]
     return facts
@@ -393,13 +386,14 @@ class PerformanceInputs(NamedTuple):
     receipts: ReceiptRows
 
 
-def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, str], ReceiptRows]:
+def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, str], ReceiptRows, RetryRecords]:
     """Each workstream's newest ``start_workstream`` repo slug (and, with ``receipts``, every Mechanical
     Verification decision row, unparsed) in one read transaction, read strictly: an absent `trail.db` (or one without a
-    ``decisions`` table) is empty, any read error on an existing one propagates."""
+    ``decisions`` table) is empty, any read error on an existing one propagates. Only the `RetryRecords` of the same
+    transaction degrade by themselves (`read_retry_records`)."""
     with open_trail() as conn:
         if conn is None or not has_table(conn, "decisions"):
-            return {}, []
+            return {}, [], NO_RECORDS
         with read_snapshot(conn):
             repos = workstream_repos_on_conn(conn, workstreams, fail_closed=True)
             rows = conn.execute("SELECT id, ts, repo_slug, "
@@ -407,7 +401,8 @@ def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, s
                                 "FROM decisions WHERE decision IN "
                                 f"({', '.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})",
                                 MECHANICAL_VERIFY_DECISIONS).fetchall() if receipts else []
-    return repos, [dict(r) for r in rows]
+            records = read_retry_records(conn=conn)
+    return repos, [dict(r) for r in rows], records
 
 
 def _admissions(conn: sqlite3.Connection, ids: list[Any]) -> list[dict[str, Any]]:
@@ -418,26 +413,27 @@ def _admissions(conn: sqlite3.Connection, ids: list[Any]) -> list[dict[str, Any]
               "AND task_id IN ({placeholders})", ids)]
 
 
-Board = tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]],
-              Optional[str]]
+Board = tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]],
+              list[dict[str, Any]], Optional[str]]
 
 
 def _read_board(with_performance: bool) -> Board:
-    """``(quality tasks, every Factonio Card with performance (specialists included), their runs, their
-    ``owner_admitted`` events, board generation)`` in one `kanban.db` read transaction."""
+    """``(quality tasks, the same read with its specialist Cards, every Factonio Card with performance (specialists
+    included), their runs, their ``owner_admitted`` events, board generation)`` in one `kanban.db` read transaction."""
     try:
         with open_kanban() as conn:
             if conn is None or not has_table(conn, "tasks"):
-                return [], [], {}, [], None
+                return [], [], [], {}, [], None
             generation = board_generation(resolve_kanban_db_path()) if with_performance else None
             with read_snapshot(conn):
-                tasks = metric_tasks(conn, assignee=WORKER_PROFILE, workstream=None, cutoff=None)
+                history: list[dict[str, Any]] = []
+                tasks = metric_tasks(conn, assignee=WORKER_PROFILE, workstream=None, cutoff=None, history=history)
                 workers = [dict(r) for r in conn.execute(
                     f"SELECT id, title, status, {WORKSTREAM_SELECT}, assignee, skills, created_at, body FROM tasks "
                     "WHERE assignee = ? ORDER BY created_at ASC", (WORKER_PROFILE,))] if with_performance else []
-                ids = [t["id"] for t in (workers if with_performance else tasks)]
+                ids = [t["id"] for t in history]
                 runs = metric_runs(conn, ids) if ids else {}
-                return tasks, workers, runs, _admissions(conn, ids if with_performance else []), generation
+                return tasks, history, workers, runs, _admissions(conn, ids if with_performance else []), generation
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
@@ -446,16 +442,16 @@ def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[Performance
     """The quality `Snapshot` and, ``with_performance``, its `PerformanceInputs`: the registry, `kanban.db` and
     `trail.db` are each read once, so both halves come from the same per-store revisions."""
     repos = read_registry()
-    tasks, workers, runs, events, generation = _read_board(with_performance)
+    tasks, history, workers, runs, events, generation = _read_board(with_performance)
     quality_runs = {t["id"]: runs[t["id"]] for t in tasks if t["id"] in runs}
     by_ws = _cards_by_workstream(tasks, quality_runs)
     worker_ws = _cards_by_workstream(workers, runs)
     try:
-        newest, receipts = _read_trail(sorted({*by_ws, *worker_ws}), with_performance)
+        newest, receipts, records = _read_trail(sorted({*by_ws, *worker_ws}), with_performance)
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
-    quality = (card_facts(tasks, quality_runs, merge_only_card_ids()), workstream_repos, repos)
+    quality = (card_facts(tasks, quality_runs, build_charges(history, runs, records)), workstream_repos, repos)
     if not with_performance:
         return quality, None
     cards = [c for group in worker_ws.values() for c in group]
