@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest import mock
 
-from tests._gate_retry_fixtures import ADVICE, FAILED, GateCase, Glab, note, pull
+from tests._gate_retry_fixtures import ADVICE, DIRTY, ELSEWHERE, FAILED, GateCase, Glab, note, pull
 from tests._harness_fixtures import _commit_all, _git, _write
 from tests._repo_fixtures import Gh, _check, _page, _pr_node, _proc, _status, _thread
 from tests.test_findings_ledger import REPO, WS, _bodies
@@ -180,6 +180,14 @@ class TestGateEvidence(GateCase):
             node = pull(**fields)
             with self.subTest(name), self.factory(), self.github(script=_pages(node)) as forge:
                 self.refused(self.passed(), step)
+                self.assertEqual(forge.graphql_calls(), 1)
+
+    def test_an_answer_for_another_repository_asks_for_a_refresh_whatever_it_says(self):
+        for name, fields in {"clean": GREEN, "conflict": {**GREEN, **DIRTY}, "failed check": FAILING, "closed": {**GREEN, "state": "CLOSED"},
+                             "moved": {**GREEN, "head_sha": OTHER}}.items():
+            with self.subTest(name), self.factory(max_retries=1), self.github(pull(**{**fields, **ELSEWHERE})) as forge:
+                said = self.refused(self.passed(), "Refresh it with `factonio_change_gate`")
+                self.assertNotIn("Integrate the base", said)
                 self.assertEqual(forge.graphql_calls(), 1)
 
     def test_a_clean_gate_keeps_the_ordinary_refusal(self):

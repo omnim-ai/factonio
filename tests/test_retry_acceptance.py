@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._gate_retry_fixtures import ADVICE, FAILED, GateCase, pull
+from tests._gate_retry_fixtures import ADVICE, DIRTY, ELSEWHERE, FAILED, GateCase, pull
 from tests._harness_fixtures import _commit_all, _git, _write
 from tests._repo_fixtures import _set_repo_field
 from tests.test_findings_ledger import REPO, WS, _bodies
@@ -285,6 +285,11 @@ OTHER_SECTIONS = ("Use cases", "Edge use cases", "Use cases and examples", "Use 
                   "Deferred to the Merge Gate", "Acceptance criteria (deferred)", "Merge Gate criteria", "Merge Gate acceptance criteria", "Unit `u2`",
                   "Unit u2", "Unit u2: release packaging", "Unit 2: u2", "Unit 2", "Unit 2 `u2`", "Unit 2 `u2` (note)", "Unit: billing", "`u2`", "`u2` — release", "Units u2 and u3",
                   *(f"Unit {name}{rest}" for name in ("billing", "`billing`", "u2") for rest in ("", ": release", " — release", " - release", " (release)")))
+# With a plan of `alpha` and `omega`: assigned to both, and not to be resolved as a whole.
+SHARED = ("Unit `alpha` and Unit `omega`", "Unit `omega` and Unit `alpha`", "Unit 1 (`alpha`) and Unit 2 (`omega`)", "Unit 2 (`omega`) and Unit 1 (`alpha`)",
+          "Units 1 and 2", "Units 2 and 1")
+UNRESOLVED = ("Units 1 and 7", "Unit 1 `missing`", "Units `alpha` and `missing`", "Unit `alpha` and Unit `missing`", "Units alpha and missing",
+              "Unit 1 (`omega`) and Unit 2 (`alpha`)")
 GOOD = {"change_id": 7, "head_sha": "a" * 40, "behavior_card_id": "t_beh", **ZIP}
 
 
@@ -529,6 +534,39 @@ class TestEvidence(AcceptanceCase):
             with self.subTest(text=text):
                 self.assertEqual([u for u in units if self.found(text, u, text.rpartition("- [ ] ")[2], units, plan)], owners.split())
 
+    def test_a_shared_assignment_starts_one_check_for_each_owner_and_an_unresolved_one_none_through_the_tool(self):
+        dag = "\n## Task DAG\n\n1. `alpha`: Contract (depends on: none)\n2. `omega`: Trail UI (depends on: 1)\n"
+        for assigned, owners in (*((text, "alpha omega") for text in SHARED), *((text, "") for text in UNRESOLVED), ("Unit 2 (needs Unit 1)", "omega")):
+            for unit in ("alpha", "omega"):
+                with self.subTest(assigned=assigned, unit=unit):
+                    self.assertEqual(self.started(assigned, dag, unit=unit), unit in owners.split())
+        for assigned, starts in ((SHARED[0], True), (SHARED[3], True), (UNRESOLVED[0], False), (UNRESOLVED[-1], False)):
+            with self.subTest(label=assigned):
+                claim = {**ZIP, "criterion": f"{assigned}: the ZIP lists NOTICE.txt."}
+                self.assertEqual(self.started("Packaging", dag, claim=claim, unit="omega"), starts)
+
+    def test_an_assignment_is_read_whole_and_ends_at_the_description(self):
+        units, plan = ("alpha", "omega", "gamma"), {"1": "alpha", "2": "omega", "3": "gamma"}
+        cases = {
+            "alpha omega": (*SHARED, "Unit 1 and Unit 2", "Units `alpha`, `omega`", "Unit alpha and Unit omega", "Unit 1: alpha and Unit 2: omega",
+                            "Units 1 `alpha`, 2 `omega`", "Units 1 and 2 (`alpha` and `omega`)", "Unit 1 (package) and Unit 2 (land)", "Unit 1 and `omega`",
+                            "Units 1–2", "Trail UI (Unit 1 and Unit 2)", "Release for Units 1 and 2", "`alpha` and Unit `omega`", "Unit 1 `alpha` and `omega`"),
+            "alpha omega gamma": ("Units 1, 2, and 3", "Unit 1, Unit 2, and Unit 3", "Units 1–3", "Unit conversion, metric", "alpha and friends",
+                                  "Unit `state` and `activity` fields", "Unit `state` deferred", "Price for unit 5"),
+            "": (*UNRESOLVED, "Units 7 and 1", "Unit 1 and Unit 7", "Units 1–7", "Unit 1 (`missing`)", "Unit 1: `missing`", "Units `missing` and `alpha`",
+                 "Unit 1 and Unit missing", "Units 1 and missing release", "Unit 1: omega and Unit 2: alpha", "Units 1 and 2 (`omega`, `alpha`)",
+                 "Unit 1 (`alpha`, `omega`)", "Unit 1 (`alpha`) and Unit 2 (`missing`)", "Unit `alpha` (Unit 2)", "Trail UI (Units 1 and 7)",
+                 "Trail UI (Unit 1 `missing`)", "Release for Units 1 and 7", "`alpha` and `missing`", "Unit 1 and Unit 2 deferred", "Unit 1 (`alpha`): examples"),
+            "omega": ("Unit 2, after Unit 1", "Unit 2 and later work", "Unit 2 and unit tests", "Unit 2 `state` field", "Unit 2 — `doctor`", "Unit 2, `config` cleanup",
+                      "Unit 2: alpha and friends", "Unit 2 `omega` (needs `alpha`)", "Unit 2 — trail and Unit 1 contract", "Unit `omega` (Unit 2)", "Price for unit 5 (`omega`)")}
+        for owners, texts in cases.items():
+            for text in texts:
+                for goals, criterion in ((f"### {text}\n\n- [ ] It greets.", "It greets."), (f"- [ ] {text}: it greets.", f"{text}: it greets.")):
+                    with self.subTest(goals=goals):
+                        self.assertEqual([u for u in units if self.found(goals, u, criterion, units, plan)], owners.split())
+        for text in ("Unit 1 (`alpha`) and Unit 2 (`other`)", "Unit `other` and Unit `alpha`"):  # without a plan another Unit may be unknown
+            self.assertEqual([self.found(f"### {text}\n\n- [ ] It greets.", u, units=units) for u in units], [True, False, False], text)
+
     def test_a_criterion_that_the_checker_cannot_apply_is_never_assessed(self):
         with self.world({**ZIP, "criterion": "The ZIP follows the rules of Unit 2. It lists: NOTICE.txt."}):
             card = self.pending()
@@ -630,14 +668,16 @@ class TestFreshness(AcceptanceCase):
     def test_a_changed_live_change_refuses_before_and_after_the_check(self):
         broken = {"moved head": ({"head_sha": "b" * 40}, "no longer at the head"), "retargeted": ({"base_branch": "next"}, "no longer at the head"),
                   "closed": ({"state": "CLOSED"}, "not open"), "failed check": ({"contexts": [FAILED], "rollup_state": "FAILURE"}, "ordinary Build"),
-                  "conflict": ({"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, "conflicts"),
-                  "another repository": ({"url": "https://github.com/acme/other/pull/7"}, "Merge Gate")}
+                  "conflict": (DIRTY, "conflicts"),
+                  "another repository": (ELSEWHERE, "Refresh it"), "a conflict in another repository": ({**ELSEWHERE, **DIRTY}, "Refresh it")}
         with self.world():
             for step in ("submission", "consumption"):
                 for name, (fields, needle) in broken.items():
                     with self.subTest(step=step, name=name):
                         self.change(**fields)
-                        self.stops(needle)
+                        reads = self.forge.graphql_calls()
+                        self.assertEqual("Integrate the base" in self.stops(needle), name == "conflict")
+                        self.assertEqual(self.forge.graphql_calls(), reads + 1)
                 self.change()
                 if step == "submission":
                     self.confirmed()

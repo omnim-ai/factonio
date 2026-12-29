@@ -15,6 +15,8 @@ from tests.test_orchestrator_unit_guards import _call_tool
 
 ADVICE = {**CODE, "severity": "non-blocking"}
 FAILED = _check("unit-linux", "FAILURE")
+DIRTY = {"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}
+ELSEWHERE = {"url": "https://github.com/acme/other/pull/7"}  # a successful answer for the same number in another repository
 REQUEST = {"repo": REPO, "workstream": WS, "unit": "u1", "title": "Repair", "body": "Continue this Unit"}
 
 

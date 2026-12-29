@@ -29,6 +29,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable, Mapping
+from itertools import takewhile
 from types import MappingProxyType
 from typing import Any, NamedTuple, Optional
 
@@ -358,17 +359,27 @@ _SEPARATOR = r"[:—–]|\s-\s"
 _BRACKETED = r"[\[(][^\])]*[\])]"
 _PIECE_RE = re.compile(rf"\s*({_BRACKETED})?(.*?)({_BRACKETED})?\s*", re.DOTALL)
 _NAME = r"[a-z0-9][a-z0-9-]*"
-_LISTED = r"(?:\s*[,&/+]\s*|\s+and\s+)"
-_NUMBERS = rf"\d+(?:{_LISTED}\d+)*(?![\w-])"
-# Numbers, names in code marks or bare names, each alone or listed ("1 and 2"). A list never mixes them: "Unit 2, after ..." is one Unit.
-_REFERENCE = rf"(?:(?P<numbers>{_NUMBERS})|(?P<coded>`{_NAME}`(?:{_LISTED}`{_NAME}`)*)|(?P<bare>{_NAME}(?:{_LISTED}{_NAME})*))"
-_UNIT_LEAD = rf"\W*(?:\d+[.)]\s+)?(?P<subject>(?:(?!units?\b)\w[\w-]*\s+)%s?for\s+)?units?[\s:]+{_REFERENCE}"
+_WORD = rf"(?!(?:units?|\d+)(?![\w-])){_NAME}"  # a bare name, never the word "Unit" or a number
+_LISTED = r"(?:\s*[,&/+]\s*(?:and\s+)?|\s+and\s+)"
+_NUMBER = r"\d+(?:–\d+)?(?![\w-])"  # one, or a range: "1–3"
+_NUMBERS = rf"{_NUMBER}(?:{_LISTED}{_NUMBER})*"
+# Numbers, names in code marks or bare names, each alone or listed ("1 and 2").
+_REFERENCE = rf"(?:(?P<numbers>{_NUMBERS})|(?P<coded>`{_NAME}`(?:{_LISTED}`{_NAME}`)*)|(?P<bare>{_WORD}(?:{_LISTED}{_WORD})*))"
+_ITEM = rf"(?:(?P<number>{_NUMBER})|`(?P<code>{_NAME})`|(?P<word>{_WORD}))"
+_ITEM_RE = re.compile(_ITEM, re.IGNORECASE)
+_JOINED_RE = re.compile(rf"{_LISTED}(?:(?P<marker>units?)[\s:]+)?{_ITEM}", re.IGNORECASE)
+_UNIT_LEAD = rf"\W*(?:\d+[.)]\s+)?(?P<subject>(?:(?!units?\b)\w[\w-]*\s+)%s?for\s+)?(?P<marker>units?)[\s:]+(?={_REFERENCE})"
 _HEADING_LEAD_RE = re.compile(_UNIT_LEAD % "*", re.IGNORECASE)  # "Unit 2", or what a whole title is for: "Release for Unit 2"
 _LABEL_LEAD_RE = re.compile(_UNIT_LEAD % "?", re.IGNORECASE)  # a sentence mentions more, so at most one word goes before "for"
 _WHOLE_RE = re.compile(r"\s*(?:\Z|[:—–()\[\]]|-\s|(?<=`)[,.])")  # nothing continues the reference
 _BESIDE_RE = re.compile(rf"(?P<gap>[\s:.(\[—–-]+){_REFERENCE}")
-_NAME_LEAD_RE = re.compile(rf"\W*?{_REFERENCE}(?=\s*(?:\Z|[:—–(]|-\s))")
-_TAG_RE = re.compile(rf"(?:[\[(]|{_SEPARATOR})[\s`]*(?P<unit>[Uu]nits?\s+)?{_REFERENCE}[`\s\])]*\Z")
+_STANDS_RE = re.compile(rf"{_WHOLE_RE.pattern}|{_LISTED}(?=units?\b|\d|`)", re.IGNORECASE)  # or only the next listed reference does
+_NOTE_RE = re.compile(rf"\s*{_BRACKETED}")  # a description within the list: "Unit 1 (package) and Unit 2"
+_NUMBERED_RE = re.compile(rf"\s*[\[(]\s*units?\s+({_NUMBER})\s*[\])]", re.IGNORECASE)  # the number of a name: "`u2` (Unit 2)"
+_NAME_LEAD_RE = re.compile(rf"\W*?(?={_ITEM})")
+_NAME_END_RE = re.compile(r"\s*(?:\Z|[:—–(]|-\s)")
+_TAG_RE = re.compile(rf"(?:[\[(]|{_SEPARATOR})\s*(?P<marker>[Uu]nits?\s+)?(?={_ITEM})")
+_TAG_END_RE = re.compile(r"[`\s\])]*\Z")
 _DIRECT_RE = re.compile(r"\s*(?:[:.,—–]|-\s)")  # what parts an opening assignment from the promise
 # A checkbox label ends at its first separator, within its first sentence.
 _LABEL_END_RE = re.compile(rf"(?:(?!{_SEPARATOR}|[.;!?]\s).)*(?={_SEPARATOR})")
@@ -497,52 +508,132 @@ def _boxes(goals: str) -> list[_Box]:
     return found
 
 
-def _owners(text: str, lead: Optional[re.Match[str]], units: frozenset[str], plan: Mapping[str, str]) -> Optional[set[str]]:
+class _Assignment(NamedTuple):
+    owners: Optional[set[str]]  # ``None``: it names no Unit; empty: it cannot be resolved as a whole
+    end: int  # where the text goes on after it
+
+
+def _names_beside(text: str, end: int, numbers: list[str], units: frozenset[str], plan: Mapping[str, str]
+                  ) -> tuple[Optional[list[str]], int]:
+    """``(the Unit names right beside the ``numbers`` that end at ``end``, where they end)``: ``None`` when one is unknown or
+    not the Unit of its number, empty when the text there is a description."""
+    ref = _BESIDE_RE.match(text, end)
+    if ref is None:
+        return [], end
+    said = [m for m in re.finditer(_NAME, text[:ref.end()][ref.end("gap"):]) if m[0] != "and"]
+    known = [m[0] for m in takewhile(lambda m: m[0] in units, said)]
+    spaced, alone = ref["gap"].isspace(), len(known) == len(said) and _STANDS_RE.match(text, ref.end())
+    if plan and ref["coded"] and len(known) < len(said) and not re.search(r"[.—–-]", ref["gap"]) and _STANDS_RE.match(text, ref.end()):
+        return None, ref.end()
+    if not known or not (spaced or alone or ref["coded"] and not plan):
+        return [], end
+    if spaced and len(known) != len(numbers):
+        known = known[:1]  # what follows it is the next item of the list
+    stop = ref.end("gap") + said[len(known) - 1].end()
+    stop += len(text[stop:]) - len(text[stop:].lstrip("`)]"))
+    agree = not plan or len(known) in (1, len(numbers)) and [plan.get(n) for n in numbers[-len(known):]] == known
+    return (known if agree else None), stop
+
+
+def _is_listed(item: re.Match[str], text: str, before: str, marker: str, second: bool, units: frozenset[str]) -> bool:
+    """Whether ``item``, joined to an assignment that ``marker`` opened and whose last item is of kind ``before``, belongs to
+    it. Otherwise a description begins there: "Unit 2, after Unit 1", "Unit 1 and unit tests"."""
+    kind = str(item.lastgroup)
+    known, plural = item[kind].lower() in units, marker.lower().startswith("units")
+    stands, alike = _STANDS_RE.match(text, item.end()) or _JOINED_RE.match(text, item.end()), plural or kind == before
+    if item["marker"]:
+        return kind == "number" or known or bool(stands) and (kind == "code" or item["marker"][0] == marker[:1])
+    if known or kind != "word":
+        return alike or bool(stands)
+    return alike and (bool(stands) or plural and second)
+
+
+def _numbered(number: str, plan: Mapping[str, str]) -> list[str]:
+    """The numbers that ``number`` stands for: itself, or each of a range within the ``plan``."""
+    first, _, last = number.partition("–")
+    return [str(n) for n in range(int(first), int(last) + 1)] or [number] if first in plan and last in plan else [number]
+
+
+def _read_item(text: str, item: re.Match[str], marked: bool, numbers: list[str], units: frozenset[str], plan: Mapping[str, str]
+               ) -> tuple[Optional[list[Optional[str]]], int]:
+    """``(the Unit of each number or name in ``item``, where it ends)``: ``None`` for an unknown one, and for all of it when
+    a number and its name disagree. ``numbers``: those before it that no name was given for; kept up to date."""
+    kind, end = str(item.lastgroup), item.end()
+    word = item[kind].lower() if marked else item[kind]
+    if kind == "number" and marked:
+        own = _numbered(word, plan)
+        numbers += own
+        names, end = _names_beside(text, end, numbers, units, plan)
+        if names:
+            numbers.clear()
+        return None if names is None else [plan.get(n) for n in own] if plan else [*names] or [None], end
+    numbers.clear()
+    beside = _NUMBERED_RE.match(text, end) if plan and marked and word in units else None
+    if beside or kind == "number" and plan and word in units:
+        return [word] if plan.get(beside[1] if beside else word) == word else None, beside.end() if beside else end
+    return [word if word in units else None], end
+
+
+def _read_assignment(text: str, at: int, marker: str, units: frozenset[str], plan: Mapping[str, str]) -> _Assignment:
+    """The whole assignment whose first item is at ``at``, after ``marker`` ("Unit", "Units" or nothing). It is every number
+    or name joined to that one, each number with the name beside it, up to the first descriptive word. One item that is
+    unknown or contradicts its name leaves no owner. Only without a ``plan`` may a Unit be unknown."""
+    item, found, agree, numbers = _ITEM_RE.match(text, at), list[Optional[str]](), True, list[str]()
+    first, marked, end = item and item.lastgroup, bool(marker), at
+    while item is not None:
+        marked = marked or bool(item.groupdict().get("marker"))
+        own, end = _read_item(text, item, marked, numbers, units, plan)
+        agree, found = agree and own is not None, found + (own or [])
+        note = _NOTE_RE.match(text, end)
+        after = _JOINED_RE.match(text, end) or note and _JOINED_RE.match(text, note.end())
+        item = after if after and _is_listed(after, text, str(item.lastgroup), marker, len(found) == 1, units) else None
+    owners = {name for name in found if name is not None}
+    if not agree or plan and owners and None in found:
+        return _Assignment(None if agree and not marker and first == "word" else set(), end)  # "packaging and signing" is a topic
+    return _Assignment(owners or None, end)
+
+
+def _tag(text: str, units: frozenset[str], plan: Mapping[str, str]) -> Optional[set[str]]:
+    """The owners in the assignment that ends ``text`` ("Landing page (`u2`)"), ``None`` without one."""
+    for opening in _TAG_RE.finditer(text):
+        owners, end = _read_assignment(text, opening.end(), opening["marker"] or "", units, plan)
+        if _TAG_END_RE.match(text, end):
+            return set() if owners is None and opening["marker"] and not opening["word"] else owners
+    return None
+
+
+def _owners(text: str, lead: Optional[re.Match[str]], units: frozenset[str], plan: Mapping[str, str]) -> _Assignment:
     """The Units a heading or label is assigned to: none of them when it cannot be resolved, ``None`` for a topic.
 
-    The reference that opens it decides, and a name right beside a number must agree with it. A later one is a mention that
-    adds and removes nothing; only a text that opens with no assignment can end in one ("Landing page (`u2`)"). Digits after
-    "Unit" are a number of the ``plan``, in code marks a name, and standing alone both. Where the plan names every Unit, another
-    word after "Unit" is a topic, unless it is in code marks and nothing continues it."""
-    def names(ref: re.Match[str]) -> set[str]:
-        return set(re.findall(_NAME, ref["numbers"] or ref["coded"] or ref["bare"])) & units
-
-    def numbered(ref: re.Match[str]) -> set[str]:
-        return {plan[n] for n in re.findall(r"\d+", ref["numbers"] or "") if n in plan}
-
-    def alone(ref: Optional[re.Match[str]]) -> Optional[set[str]]:
-        known = names(ref) if ref else None
-        return (known & numbered(ref) if ref and ref["numbers"] and plan else known) if known else None
-
-    tag = _TAG_RE.search(text)
-    last = alone(tag)
-    if tag and tag["unit"] and not tag["bare"]:
-        last = numbered(tag) if tag["numbers"] else names(tag)
+    The assignment that opens it decides. A later reference is a mention that adds and removes nothing; only a text that
+    opens with no assignment can end in one (`_tag`). Digits after "Unit" are a number of the ``plan``, in code marks a name,
+    and standing alone both. Where the plan names every Unit, another word after "Unit" is a topic, unless it is in code marks
+    and nothing continues it."""
+    last = _tag(text, units, plan)
     if lead is None:
         first = _NAME_LEAD_RE.match(text)
-        own = alone(first)
-        return own if own is not None else set() if first and first["coded"] and not plan else last
-    if not lead["numbers"]:
-        whole = _WHOLE_RE.match(text, lead.end())
-        unknown = (whole or not plan) if lead["coded"] else (whole and not plan and not lead["subject"])
-        return set(re.findall(_NAME, (lead["coded"] or lead["bare"]).lower())) & units or (set() if unknown else last)
-    if lead["subject"] and not numbered(lead) | names(lead):
-        return last  # "Price for unit 5"
-    beside = _BESIDE_RE.match(text, lead.end())
-    counts = beside and (beside["gap"].isspace() or _WHOLE_RE.match(text, beside.end()) or beside["coded"] and not plan)
-    said = names(beside) if beside and counts else set()
-    if plan:
-        return numbered(lead) & (said or units)
-    return said or last or set()
+        owners, end = _read_assignment(text, first.end(), "", units, plan) if first else (None, 0)
+        if first is None or not _NAME_END_RE.match(text, end):
+            return _Assignment(last, 0)
+        return _Assignment(owners if owners is not None else set() if first["code"] and not plan else last, 0)
+    owners, end = _read_assignment(text, lead.end(), lead["marker"], units, plan)
+    if not owners and lead["subject"] and lead["numbers"] and not set(re.findall(r"\d+", lead["numbers"])) & {*plan, *units}:
+        return _Assignment(last, 0)  # "Price for unit 5"
+    if owners is None:
+        whole = _WHOLE_RE.match(text, end)
+        unknown = plan or not last if lead["numbers"] else whole or not plan if lead["coded"] else whole and not plan and not lead["subject"]
+        return _Assignment(set() if unknown else last, 0)
+    return _Assignment(owners, end)
 
 
-def _label(text: str) -> str:
+def _label(text: str, units: frozenset[str], plan: Mapping[str, str]) -> str:
     """The explicit label that opens a checkbox, up to its separator; empty where a sentence begins."""
     if bracketed := re.match(rf"\s*{_BRACKETED}", text):
         return bracketed[0]
     lead = _LABEL_LEAD_RE.match(text)
-    direct = _DIRECT_RE.match(text, lead.end()) if lead else None
-    end = _LABEL_END_RE.match(text, direct.end() if direct else 0)
+    at = _read_assignment(text, lead.end(), lead["marker"], units, plan).end if lead else 0
+    direct = _DIRECT_RE.match(text, at) if lead else None
+    end = _LABEL_END_RE.match(text, direct.end() if direct else at)
     return text[:end.end()] if end else text[:direct.start()] if direct else ""
 
 
@@ -561,11 +652,11 @@ def _in_scope(box: _Box, unit: Optional[str], units: frozenset[str], plan: Mappi
     nothing, nor does the sentence of the box: whether the criterion applies is the checker's judgment."""
     known = units if unit is None else units | {unit}
     label, *sections = (re.sub(r"\*|(?<!\w)_+|_+(?!\w)", "", text) for text in (box.text, *box.sections))
-    label = _label(label)
-    owners = [_owners(label, _LABEL_LEAD_RE.match(label), known, plan),
-              *(_owners(title, _HEADING_LEAD_RE.match(title), known, plan) for title in sections)]
-    return all(own is None or unit in own for own in owners) \
-        and not any(_EXCLUDED_RE.fullmatch(part) for text in (label, *sections) for part in _titles(text, known)) \
+    label = _label(label, known, plan)
+    read = [(label, _owners(label, _LABEL_LEAD_RE.match(label), known, plan)),
+            *((title, _owners(title, _HEADING_LEAD_RE.match(title), known, plan)) for title in sections)]
+    return all(own.owners is None or unit in own.owners for _, own in read) \
+        and not any(_EXCLUDED_RE.fullmatch(part) for text, own in read for rest in (text, text[own.end:]) for part in _titles(rest, known)) \
         and not any(_EXAMPLES_RE.fullmatch(part) for title in sections for part in _titles(title, known))
 
 

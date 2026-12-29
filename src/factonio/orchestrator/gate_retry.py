@@ -114,16 +114,22 @@ def _names(gate: Mapping[str, Any], repo: Mapping[str, Any], number: int) -> boo
     return change_refs({"published_pr": gate["url"]}, repo) == ({registered_repo(repo)}, {number})
 
 
-def live_state(repo: Mapping[str, Any], target: ReviewTarget) -> tuple[str, str]:
-    """``(`repair_state` of the reviewed Change read now, the next step it asks for)``. A read that names another Change is
-    ``doubtful`` whatever it says. The base is compared by branch: a moved tip of the same base changes nothing."""
+def _observe(repo: Mapping[str, Any], target: ReviewTarget) -> tuple[Mapping[str, Any], str, str]:
+    """``(one fresh gate read of the reviewed Change, its `repair_state`, the next step that asks for)``. A read that names
+    another Change is ``doubtful`` whatever it says. The base is compared by branch: a moved tip of the same base changes
+    nothing."""
     number = target.pr_number
     assert number is not None
     gate = _read_gate(repo, number)
     state = repair_state(gate, number, target.head_sha, target.base_branch)
     if gate.get("ok") is True and not _names(gate, repo, number):
         state = "doubtful"
-    return state, _NEXT_STEP.get(state, "").format(change=f"Change `{repo['repo']}#{number}`")
+    return gate, state, _NEXT_STEP.get(state, "").format(change=f"Change `{repo['repo']}#{number}`")
+
+
+def live_state(repo: Mapping[str, Any], target: ReviewTarget) -> tuple[str, str]:
+    """The state and next step of `_observe`, for a caller that takes no repair from the read."""
+    return _observe(repo, target)[1:]
 
 
 def _route(build: Mapping[str, Any], target: ReviewTarget, asked: RetryRoute) -> RetryRoute:
@@ -170,12 +176,9 @@ def gate_repair(workstream: str, board: Optional[str], repo: Mapping[str, Any], 
         target, _ = _passed_target(facts, build, number)
     except (sqlite3.Error, OSError, ValueError):
         return _UNREVIEWED.format(change=f"Change `{where}`", build=build["id"])
-    gate = _read_gate(repo, number)
-    state = repair_state(gate, number, target.head_sha, target.base_branch)
-    if state == "repair" and not _names(gate, repo, number):
-        state = "doubtful"
+    gate, state, step = _observe(repo, target)
     if state != "repair":
-        return _NEXT_STEP[state].format(change=f"Change `{where}`")
+        return step
     try:
         route = _route(build, target, asked)
     except ValueError:
