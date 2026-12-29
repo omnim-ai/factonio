@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
@@ -27,6 +27,7 @@ from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
 from ..verification.delivery_target import VerifyRound, VerifyStage
+from ..verification.use_cases import assignment_evidence
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
 from .common import (
     facade,
@@ -40,11 +41,11 @@ from .common import (
 )
 from .verify_cards import (
     PANEL_LANE_NOTE,
+    assign_contract,
     behavior_entry,
     blackbox_card_body,
     diff_card_body,
     diff_forge_kwargs,
-    has_acceptance_file,
     mode_sections,
     panel_card_line,
     resolve_verify_target,
@@ -56,7 +57,7 @@ from .verify_cards import (
     verify_task_ids,
 )
 from .plan_design import design_files, design_for_verify
-from .run_documents import require_linked_documents, review_input_digests
+from .run_documents import require_specification, review_input_digests
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_summary, mechanical_verify_sections
@@ -192,7 +193,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "board": board,
         "holdout_dir": scoped_holdout_dir(workstream, unit),
         "zero_scope": zero,
-        "acceptance_path": has_acceptance_file(workstream),
+        "contract": None,  # set for a new round with a Behavior Check (`assign_contract`)
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
         "harness_path": str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None,
@@ -226,10 +227,11 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
 
 def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, Any]) -> dict[str, Any]:
     """Record the round's durable receipt and return its evidence: a Trail that refuses it fails the round (an ordinary
-    round's Cards roll back)."""
+    round's Cards roll back). A Behavior Check without its assigned contract, or the reverse, is refused the same way."""
+    contract = ctx["contract"]
     recorded = {"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("mv_evidence", {}),
                 "harness_present": ctx["harness_present"],
-                **({} if ctx["acceptance_path"] is None else {"acceptance_contract": True}),
+                **assignment_evidence(evidence, contract and contract.source, contract and contract.sha256),
                 **ctx["provenance"], **unit_field(ctx.get("unit"))}
     trail.log_decision(
         "spawn_verify",
@@ -279,8 +281,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     behavior_lane_model = None if receipt is not None else phase_model_kwargs("verify", ctx["slug"], subphase="verify_behavior")
     bb_id: Optional[str] = None
     diff_body = code_lane_body(ctx, diff_suffix)
-    bb_body = None if behavior_lane_model is None else behavior_lane_body(ctx, bb_suffix)
-    require_verify_unit_stamps(ctx, [diff_body] + ([bb_body] if bb_body is not None else []))
+    require_verify_unit_stamps(ctx, [diff_body])
     require_reasoning_effort_support([code_lane_model["reasoning_effort"], (behavior_lane_model or {}).get("reasoning_effort")])
     diff_mode = {"diff_mode": mode["diff_mode"]} if mode is not None else {}
     models = verify_models(code_lane_model["resolved"], behavior_lane_model["resolved"] if behavior_lane_model is not None else None)
@@ -289,6 +290,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
         active = active_round(ctx, conn, policy, specialists)
         if active is not None:
             return round_result(ctx, conn, active, mode=mode, panel=None, reused=True)
+        bb_body = None if behavior_lane_model is None else behavior_lane_body(ctx, bb_suffix)
         with staged_round(ctx, conn):
             diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
                                          skill="factonio:verify-code", model=code_lane_model, lane="code")
@@ -336,13 +338,16 @@ def code_lane_body(ctx: dict[str, Any], suffix: str, *, panel_line: str = "", pa
 
 
 def behavior_lane_body(ctx: dict[str, Any], suffix: str, *, panel_line: str = "", panel_note: str = "") -> str:
-    """The Behavior Check body, with its `## Verdict Report` and (after an earlier Behavior Check Verdict) its stamped
-    `## Prior Findings`; the stamp must parse back."""
-    return lane_body(ctx["round"], "behavior", lambda stamp: blackbox_card_body(
+    """The Behavior Check body of a new round, on the contract it assigns (`assign_contract`), with its `## Verdict
+    Report` and (after an earlier Behavior Check Verdict) its stamped `## Prior Findings`; the stamps must parse back."""
+    assign_contract(ctx)
+    body = lane_body(ctx["round"], "behavior", lambda stamp: blackbox_card_body(
         **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"], panel_line=panel_line,
-        acceptance_path=ctx["acceptance_path"], prior_line=stamp, head_sha=ctx["target_info"]["head_sha"],
+        contract=ctx["contract"], prior_line=stamp, head_sha=ctx["target_info"]["head_sha"],
         zero_scope=ctx["zero_scope"]),
         panel_note + suffix)
+    require_verify_unit_stamps(ctx, [body])
+    return body
 
 
 @dataclass(frozen=True)
@@ -353,22 +358,21 @@ class PanelLane:
     key: str
     entry: Mapping[str, Any]
     model: dict[str, Any]
-    body: str
+    body: str  # "" for the Behavior Check until a new round assigns its contract
 
 
-def plan_panel_lanes(ctx: dict[str, Any], panel: dict[str, Any], panel_id: str, code_suffix: str, bb_suffix: str) -> list[PanelLane]:
+def panel_stamp(panel_id: str, entry: Mapping[str, Any]) -> dict[str, str]:
+    return {"panel_line": panel_card_line(panel_id, entry), "panel_note": PANEL_LANE_NOTE}
+
+
+def plan_panel_lanes(ctx: dict[str, Any], panel: dict[str, Any], panel_id: str, code_suffix: str) -> list[PanelLane]:
     """One Code Check per panel member in configuration order, then the round's one Behavior Check on the Repository's
     Verify model (never a member's, nor a ``verify_behavior`` override)."""
-    def stamp(entry: Mapping[str, Any]) -> dict[str, str]:
-        return {"panel_line": panel_card_line(panel_id, entry), "panel_note": PANEL_LANE_NOTE}
-
     lanes = [PanelLane("code", f"panel:{member}:code", entry, panel_lane_model(panel, entry),
-                       code_lane_body(ctx, code_suffix, **stamp(entry)))
+                       code_lane_body(ctx, code_suffix, **panel_stamp(panel_id, entry)))
              for member, entry in enumerate(panel["entries"])]
     model = phase_model_kwargs("verify", ctx["slug"])
-    entry = behavior_entry(model["resolved"])
-    return [*lanes, PanelLane("behavior", "panel:behavior", entry, model,
-                              behavior_lane_body(ctx, bb_suffix, **stamp(entry)))]
+    return [*lanes, PanelLane("behavior", "panel:behavior", behavior_entry(model["resolved"]), model, "")]
 
 
 def spawn_panel_lane(ctx: dict[str, Any], conn: Any, lane: PanelLane) -> dict[str, Any]:
@@ -390,8 +394,8 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
     """One Code Check per panel member and one Behavior Check under a shared ``panel_id`` (rigor=high)."""
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
     diff_suffix, bb_suffix = mode_sections(mode, zero=ctx["zero_scope"])
-    plan = plan_panel_lanes(ctx, panel, panel_id, ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
-    require_verify_unit_stamps(ctx, [lane.body for lane in plan])
+    plan = plan_panel_lanes(ctx, panel, panel_id, ctx["mv_stamps"][0] + diff_suffix)
+    require_verify_unit_stamps(ctx, [lane.body for lane in plan[:-1]])
     require_reasoning_effort_support([lane.model["reasoning_effort"] for lane in plan])
     lane_models = [verify_models(lane.model["resolved"], None) if lane.role == "code"
                    else verify_models(None, lane.model["resolved"]) for lane in plan]
@@ -400,6 +404,8 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
         active = active_round(ctx, conn, policy, specialists)
         if active is not None:
             return round_result(ctx, conn, active, mode=mode, panel=panel, reused=True)
+        plan[-1] = replace(plan[-1], body=behavior_lane_body(ctx, ctx["mv_stamps"][1] + bb_suffix,
+                                                             **panel_stamp(panel_id, plan[-1].entry)))
         with staged_round(ctx, conn):
             lanes = [spawn_panel_lane(ctx, conn, lane) for lane in plan]
             lane_ids = [lane[k] for lane in lanes for k in LANE_ID_KEYS if lane[k]]
@@ -578,7 +584,7 @@ def spawn_verification_pair(
     with board_lock(board):
         require_stage(repo, workstream, verify_round.stage)  # an owner's binding change takes this lock too
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
-        require_linked_documents(ctx, behavior=receipt is None)
+        require_specification(ctx["common"]["spec_path"])
         ctx["review_inputs"] = review_input_digests(ctx)
         if panel is not None:
             return spawn_panel_verify(ctx, panel, mode, plan)

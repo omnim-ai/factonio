@@ -9,9 +9,23 @@ import stat
 from pathlib import Path
 from typing import Optional
 
-from .confined_fs import read_confined
+from .confined_fs import open_confined, read_confined
 
 DOCUMENT_MAX_BYTES = 1 << 20
+
+
+def intact_version(root: Path, path: Path) -> bool:
+    """Whether ``path`` below ``root`` is a private, unaliased regular file holding exactly the bytes its name digests,
+    in a private directory reached without following a symlink. Reads only; any failure is ``False``."""
+    try:
+        with open_confined(root, path.relative_to(root).as_posix()) as (parent, fd), \
+                os.fdopen(fd, "rb", closefd=False) as fh:
+            folder, info = os.fstat(parent), os.fstat(fd)
+            private = (folder.st_uid == info.st_uid == os.getuid() and not folder.st_mode & 0o077
+                       and stat.S_ISREG(info.st_mode) and not stat.S_IMODE(info.st_mode) & ~0o600 and info.st_nlink == 1)
+            return private and hashlib.file_digest(fh, "sha256").hexdigest() == path.stem
+    except (OSError, ValueError):
+        return False
 
 
 def document_text(raw: bytes) -> str:

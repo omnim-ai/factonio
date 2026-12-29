@@ -15,6 +15,7 @@ from types import MappingProxyType
 from typing import Any, Optional
 
 PLUGIN_ID = "factonio"
+CONTRACT_VERSIONS_DIR = "acceptance-versions"  # a run's assigned Acceptance Contracts, each `<sha256>.md`
 WORKER_PROFILE = "factonio"
 
 PHASES: tuple[str, ...] = ("define", "design", "build", "verify", "watchdog", "summary")

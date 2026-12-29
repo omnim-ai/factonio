@@ -10,7 +10,8 @@ from unittest import mock
 
 from tests._env import isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _register_repo, change_base_stub
-from tests._repo_fixtures import TWO_VENDORS, _cli, _complete, _get_task, _task_count, _tools, _trail_rows
+from tests._repo_fixtures import (TWO_VENDORS, _cli, _complete, _get_task, _task_count, _tools, _trail_rows,
+                                  assigned_contract)
 
 
 class TestDirectBuildSpec(unittest.TestCase):
@@ -33,8 +34,8 @@ class TestDirectBuildSpec(unittest.TestCase):
             self.assertEqual(code, 0, (out, err))
             result = json.loads(out)
             self.assertIn(f"Specification: `{spec}`", _get_task(result["verify_code_task_id"]).body)
-            self.assertIn(f"Acceptance Contract: `{spec}`", _get_task(result["verify_behavior_task_id"]).body)
-            self.assertIsNotNone(at_start, "Quick Verify linked spec.md on both Cards but start created no file")
+            self.assertIsNotNone(at_start, "Quick Verify linked spec.md on Code Check but start created no file")
+            assigned_contract(self, result, _goals(at_start).encode("utf-8"), "spec_goals")
             self.assertIn(request, at_start)
             self.assertEqual(spec.read_text(encoding="utf-8"), at_start)
 
@@ -51,9 +52,9 @@ def _start(run: Any, request: str, *argv: str) -> dict[str, Any]:
 
 
 def _goals(text: str) -> str:
-    """The Specification text between its Goals heading and the next top-level section outside the request fence."""
+    """The Specification text from its Goals heading up to the next top-level section outside the request fence."""
     start = text.index("## Goals and acceptance criteria")
-    return text[start:text.index("\n## Provenance", start)]
+    return text[start:text.index("\n## Provenance", start) + 1]
 
 
 def _verify(run: Any, workstream: str, head: str, *extra: str) -> tuple[int, dict[str, Any]]:
@@ -201,7 +202,7 @@ class TestVerifyLinkPreflight(unittest.TestCase):
             code, res = _verify(run, ws, head, "--rigor", "standard")
             self.assertEqual(code, 0, res)
             self.assertIn(f"Specification: `{spec}`", _get_task(res["verify_code_task_id"]).body)
-            self.assertIn(f"Acceptance Contract: `{spec}`", _get_task(res["verify_behavior_task_id"]).body)
+            assigned_contract(self, res, _goals(text).encode("utf-8"), "spec_goals")
             self.assertEqual(spec.read_text(encoding="utf-8"), text)
 
     def test_forge_target_and_legacy_contract_without_spec_refuse(self) -> None:
@@ -220,8 +221,7 @@ class TestVerifyLinkPreflight(unittest.TestCase):
             spec_file_path(ws).write_text("## Goals and acceptance criteria\n- Keep rows.\n", encoding="utf-8")
             res = spawn_verification_pair("acme/svc", ws, 7, head_sha=head, pr_gate_fn=_green(head))
             self.assertTrue(res["ok"], res)
-            self.assertIn(f"Acceptance Contract: `{acceptance_file_path(ws)}`",
-                          _get_task(res["verify_behavior_task_id"]).body)
+            assigned_contract(self, res, b"## Goals\n- Keep rows.\n", "acceptance_document")
 
 
 class TestSpecificationAboveDocumentLimit(unittest.TestCase):
@@ -230,13 +230,13 @@ class TestSpecificationAboveDocumentLimit(unittest.TestCase):
 
     BIG = "Keep every row of the exported report.\n" + "- Preserve row order and the final line.\n" * 26_000
 
-    def _verifies(self, run: Any, ws: str, head: str, spec: Path) -> None:
+    def _verifies(self, run: Any, ws: str, head: str, spec: Path, goals: str) -> None:
         before = _task_count()
         code, res = _verify(run, ws, head, "--rigor", "standard")
         self.assertEqual(code, 0, res.get("error"))
         self.assertEqual(_task_count(), before + 2)
         self.assertIn(f"Specification: `{spec}`", _get_task(res["verify_code_task_id"]).body)
-        self.assertIn(f"Acceptance Contract: `{spec}`", _get_task(res["verify_behavior_task_id"]).body)
+        assigned_contract(self, res, goals.encode("utf-8"), "spec_goals")
         for card in res["spawned_cards"]:  # an active round would be returned to the next request instead
             _complete(card, "pass", head_sha=head)
 
@@ -252,17 +252,19 @@ class TestSpecificationAboveDocumentLimit(unittest.TestCase):
                 with self.subTest(argv=argv):
                     first = _start(run, self.BIG, *argv, "--title", title)
                     spec, ws = Path(first["spec_path"]), first["workstream"]
-                    self.assertIn(self.BIG.strip(), _goals(spec.read_text(encoding="utf-8")))
-                    self._verifies(run, ws, head, spec)
+                    goals = _goals(spec.read_text(encoding="utf-8"))
+                    self.assertIn(self.BIG.strip(), goals)
+                    self._verifies(run, ws, head, spec, goals)
                     amended = spec.read_text(encoding="utf-8") + "\n## Amendment\n- Also keep the header row.\n"
                     spec.write_text(amended, encoding="utf-8")
                     retry = _start(run, self.BIG, *argv, "--title", title)  # a retried start keeps the amendment
                     self.assertEqual((retry["workstream"], spec.read_text(encoding="utf-8")), (ws, amended))
-                    self._verifies(run, ws, head, spec)
+                    self._verifies(run, ws, head, spec, goals)
             define = _start(run, "A Define-led feature.", "--title", "Big defined")
             spec = Path(define["spec_path"])
-            spec.write_text("# Defined\n\n## Goals and acceptance criteria\n" + self.BIG, encoding="utf-8")
-            self._verifies(run, define["workstream"], head, spec)
+            goals = "## Goals and acceptance criteria\n" + self.BIG
+            spec.write_text("# Defined\n\n" + goals, encoding="utf-8")
+            self._verifies(run, define["workstream"], head, spec, goals)
 
     def test_missing_empty_and_non_regular_specifications_refuse_with_their_reason(self) -> None:
         with isolated_hermes_home(stores=True) as home:

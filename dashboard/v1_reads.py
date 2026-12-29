@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from . import bootstrap, validation
 
 _metrics = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics")
+_assignments = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.assignments")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.forge")
 _summaries = importlib.import_module(f"{bootstrap.PKG_NAME}.summaries")
@@ -158,7 +159,7 @@ def trail(workstream: Optional[str], repo: Optional[str], phase: Optional[str], 
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(status_code=503, detail="trail.db unreadable") from exc
     kick_summary_drainer()
-    decisions = [_public_row(d) for d in payload.get("decisions") or []]
+    decisions = [_public_row(d) for d in _assignments.with_assignments(payload.get("decisions") or [])]
     return validation.scrub_public({**payload, "decisions": decisions, "workstream_names": names})
 
 
@@ -178,4 +179,4 @@ def trail_decision(decision_id: str) -> Any:
         raise HTTPException(status_code=503, detail="trail.db unreadable") from exc
     if row is None:
         raise HTTPException(status_code=404, detail=validation.scrub_public(f"Decision {decision_id!r} not found."))
-    return {"decision": validation.scrub_public(_public_row(row))}
+    return {"decision": validation.scrub_public(_public_row(_assignments.with_assignments([row])[0]))}

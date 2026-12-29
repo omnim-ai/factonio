@@ -89,6 +89,7 @@ from .settings import (
     PHASE_STALE_HEARTBEAT_MINUTES as PHASE_STALE_HEARTBEAT_MINUTES,
     UNSET,
     acceptance_file_path as acceptance_file_path,
+    contract_version_path as contract_version_path,
     design_dir_path as design_dir_path,
     holdout_dir_path as holdout_dir_path,
     investigation_report_path as investigation_report_path,

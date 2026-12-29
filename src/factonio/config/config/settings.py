@@ -14,7 +14,7 @@ from typing import Any, Mapping, Optional
 
 from ...foundation.store_kanban import get_root_hermes_home_path
 from ...foundation.validators import safe_workstream_dirname
-from ...foundation.vocabulary import PLUGIN_ID
+from ...foundation.vocabulary import CONTRACT_VERSIONS_DIR, PLUGIN_ID
 
 
 AUX_TASK_SPECS: tuple[dict[str, str], ...] = (
@@ -182,6 +182,12 @@ def spec_file_path(workstream: str) -> Path:
 def acceptance_file_path(workstream: str) -> Path:
     """Public acceptance contract for Black-Box cards (Goals, Acceptance Criteria, Non-goals, Verification)."""
     return run_data_dir(workstream) / "acceptance.md"
+
+
+def contract_version_path(workstream: str, sha256: str) -> Path:
+    """The assigned Acceptance Contract with these bytes (`run_files.intact_version`); no directory is created."""
+    return (get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream)
+            / CONTRACT_VERSIONS_DIR / f"{sha256}.md")
 
 
 def holdout_dir_path(workstream: str) -> Path:
