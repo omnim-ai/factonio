@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -30,6 +30,7 @@ from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import SPEC_MODES, StateUnknown
 from ..trail import log_decision, read_workstream_rows
 from ..verification.decision_host import Caller, caller_verdict
+from ..verification.define_outputs import contract_carried
 from ..verification.panel_parts.stamps import ARENA_TAG_RE, card_header_block
 from ..verification.plan_review import (
     SYNTHESIS, OwnerChoice, Plan, PlanRefused, PlanUnavailable, Producer, Target, request_due, revision_section,
@@ -53,6 +54,7 @@ class Brief:
     mode: str
     issue_number: Optional[int] = None
     escaped_from: Optional[str] = None
+    generated: bool = False  # the Workstream's Define Cards generate their `acceptance.md` (`contract_carried`)
 
 
 def _start_brief(row: Mapping[str, Any], cards: Mapping[str, Mapping[str, Any]]) -> Optional[Brief]:
@@ -89,6 +91,7 @@ def original_brief(plan: Plan) -> Brief:
                   if row["repo_slug"] == repo_slug]
         briefs = (_start_brief(row, cards) for row in reversed(starts))
         found = next((brief for brief in briefs if brief is not None), None) or _arena_brief(plan, cards)
+        found = found and replace(found, generated=contract_carried(rows))
     except (StateUnknown, sqlite3.Error, OSError, ValueError):
         raise PlanUnavailable("The board, the Decision Trail or the Repository registry could not be read, so the "
                               "Workstream's original request is unknown.") from None
@@ -143,7 +146,7 @@ def _create(conn: Any, plan: Plan, request: OwnerChoice, key: str, stamp: str) -
     card = start_card_plan(repo, target.workstream, brief.request, brief.mode, short_title=f"[revise] {brief.title}",
                            go_direct=False, read_only=False, escaped_from=brief.escaped_from,
                            issue_number=brief.issue_number, unit=None, publish_policy=resolve_publish_policy(repo=repo),
-                           revision=(stamp, revision_section(plan, request)))
+                           revision=(stamp, revision_section(plan, request)), generated=brief.generated)
     model = phase_model_kwargs("define", slug)
     session = resolve_calling_session_id(None)
     with board_txn(conn):

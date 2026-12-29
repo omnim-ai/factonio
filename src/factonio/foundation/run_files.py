@@ -1,15 +1,19 @@
 """Reads of a Workstream's run directory shared by its handoff, its plan review and its Card links: the public document
-rules and the names of the private scenarios a public document must never repeat."""
+rules, the names of the private scenarios a public document must never repeat, and the one atomic write of a generated
+document."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import stat
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
-from .confined_fs import open_confined, read_confined
+from .confined_fs import NotRegularFile, open_confined, open_parent, read_confined
 
 DOCUMENT_MAX_BYTES = 1 << 20
 
@@ -57,6 +61,89 @@ def confined_document(root: Path, path: Path) -> tuple[Optional[str], str]:
     except UnicodeDecodeError:
         text = None
     return text, hashlib.sha256(raw).hexdigest()
+
+
+def _beside(directory: Path, name: str) -> tuple[Path, str]:
+    return directory.parent, f"{directory.name}/{name}"
+
+
+def read_public_document(directory: Path, name: str) -> tuple[Optional[str], str]:
+    """``(exact text, "")`` of ``name`` in the run ``directory``, neither reached through a symlink, else ``(None, a fixed
+    public predicate)``, empty when the file is missing or empty. A file that changes while it is read has no text."""
+    try:
+        with open_confined(*_beside(directory, name)) as (_, fd), os.fdopen(fd, "rb", closefd=False) as fh:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                return None, "is not a readable regular file"
+            raw, after = fh.read(DOCUMENT_MAX_BYTES + 1), os.fstat(fd)
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, ValueError):
+        return None, "is not a readable regular file"
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) \
+            or len(raw) != min(before.st_size, DOCUMENT_MAX_BYTES + 1):
+        return None, "changed while it was read"
+    if not raw:
+        return None, ""
+    try:
+        text = document_text(raw)
+    except ValueError as exc:
+        return None, str(exc)
+    return (None, "holds a NUL character") if "\0" in text else (text, "")
+
+
+def private_names(root: Path) -> tuple[tuple[str, str], ...]:
+    """`scan_scenarios` of ``root`` for a decision that needs every name: ``()`` only when nothing is there. `OSError`, naming
+    no path, when ``root`` is anything but a real directory or holds a link or special file. No link's target is consulted."""
+    try:
+        real = stat.S_ISDIR(os.lstat(root).st_mode)
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        real = False
+    entries = scan_scenarios(root) if real else ()
+    if not real or any(kind == "other" for _, kind in entries):
+        raise OSError("the hidden scenario directory could not be read (it is or holds a link or special file)")
+    return entries
+
+
+def read_public_pair(directory: Path) -> tuple[tuple[Optional[str], str], tuple[Optional[str], str], tuple[tuple[str, str], ...]]:
+    """`spec.md` and `acceptance.md` of the run ``directory`` as one state (`read_public_document`), and its
+    `private_names`."""
+    entries = private_names(directory / "holdout")
+    spec, acceptance = (read_public_document(directory, name) for name in ("spec.md", "acceptance.md"))
+    if read_public_document(directory, "spec.md") != spec:
+        spec = None, "changed while it was read"
+    return spec, acceptance, entries
+
+
+def replace_public_document(directory: Path, name: str, text: str, current: Callable[[], bool]) -> None:
+    """Create or atomically replace the regular file ``name`` in the run ``directory`` with ``text``, once it is on disk
+    whole and ``current()`` still holds. Any other kind of entry is refused. `OSError`: nothing was replaced and no partial
+    file is left."""
+    parent, leaf = open_parent(*_beside(directory, name))
+    partial = f".{leaf}.{uuid.uuid4().hex}.partial"
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            if not stat.S_ISREG(os.stat(leaf, dir_fd=parent, follow_symlinks=False).st_mode):
+                raise NotRegularFile(f"{name} is not a regular file")
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(text.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            if not current():
+                raise OSError("the source changed")
+            os.replace(partial, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(partial, dir_fd=parent)
+            raise
+        with contextlib.suppress(OSError):  # the new file is already in place and whole
+            os.fsync(parent)
+    finally:
+        os.close(parent)
 
 
 def scan_scenarios(root: Optional[Path]) -> tuple[tuple[str, str], ...]:

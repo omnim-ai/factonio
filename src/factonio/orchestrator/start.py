@@ -36,11 +36,13 @@ from .integration_change import admit_start, prepare_start, registration_held, u
 from .plan_checkpoint import define_start_fields, direct_start_gate, refuse_direct_start
 from .run_documents import publish_direct_spec
 from .pause import board_errors, start_board_claim, start_bootstrap
+from ..verification.define_outputs import CONTRACT_STAMP
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
     forge_publication_section,
+    generated_contract_rule,
     integration_delivery_section,
     local_only_delivery_section,
     mode_contract_section,
@@ -197,6 +199,7 @@ def build_define_card(
         f"{mode_lines(mode)}"
         f"- Specification output path: `{spec_path}`\n"
         f"- Acceptance Contract output path: `{acceptance_path}`\n"
+        f"{CONTRACT_STAMP if ctx.get('generated') else ''}"
         f"- Hidden Holdout directory: `{holdout_dir}`\n"
         + (f"- Regression test artifact directory: `{repro_dir}`\n" if repro_dir is not None else "")
         + f"{ctx['issue_line']}{ctx['escape_line']}"
@@ -207,7 +210,7 @@ def build_define_card(
         f"A multi-unit Task DAG (>1 unit) puts each unit's scenarios in `{holdout_dir}/<unit-slug>/` (matching "
         f"`units[].slug`) so Behavior Check scopes to that unit; a single-unit DAG keeps them flat.\n"
         + PROSE_SCENARIO_INSTRUCTION
-        + acceptance_instructions(acceptance_path)
+        + (generated_contract_rule if ctx.get("generated") else acceptance_instructions)(acceptance_path)
     )
     if ctx["mode_section"]:
         body += "\n" + ctx["mode_section"]
@@ -238,11 +241,12 @@ def enqueue_start_summaries(ctx: Mapping[str, Any], task_id: str, card_title: st
 def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, canon_mode: str, *, short_title: str,
                     go_direct: bool, read_only: bool, escaped_from: Optional[str], issue_number: Optional[int],
                     unit: Optional[str], publish_policy: str, revision: tuple[str, str] = ("", ""),
-                    integration: Optional[BuildBase] = None) -> dict[str, Any]:
+                    integration: Optional[BuildBase] = None, generated: bool = True) -> dict[str, Any]:
     """The first Card of a start (title, body, skill, completion contract) and its run paths. It creates the
     Workstream's run directories, so start calls it only once the state check passed. ``revision`` is the
     ``(header stamp, section)`` of a Define Card that returns the plan for changes (`plan_revision`).
-    ``integration`` is the base of a direct Build whose Workstream is bound: that Card is local-only."""
+    ``integration`` is the base of a direct Build whose Workstream is bound: that Card is local-only.
+    ``generated``: a spec-writing Define Card generates its `acceptance.md`; only a revision of older work does not."""
     slug, full_repo, repo_path = str(repo["slug"]), str(repo["repo"]), str(repo["path"])
     spec_path = spec_file_path(workstream)
     holdout_dir = holdout_dir_path(workstream)
@@ -268,6 +272,7 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
         "escaped_from": escaped_from,
         "unit": unit,
         "integration": integration,
+        "generated": generated,
     }
     recall_count = 0
     if go_direct:

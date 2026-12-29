@@ -403,6 +403,18 @@ def _set_repo_field(slug: str, **fields: Any) -> None:
     save_repos_store(repos)
 
 
+def unstamp_define(task_id: str) -> str:
+    """Turn a new Define Card into one issued before `acceptance.md` was generated: the same body without the stamp."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from factonio.verification.define_outputs import CONTRACT_STAMP
+
+    with connect_closing() as conn:
+        conn.execute("UPDATE tasks SET body = replace(body, ?, '') WHERE id = ?", (CONTRACT_STAMP, task_id))
+        conn.commit()
+    return task_id
+
+
 def _get_task(task_id: str):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing

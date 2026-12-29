@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shlex
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -103,6 +104,21 @@ def phase_model_kwargs(phase: str, repo_slug: str, subphase: Optional[str] = Non
         "reasoning_effort": effort,
         "resolved": resolved,
     }
+
+
+def generated_contract_rule(acceptance_path: Path) -> str:
+    """How the worker of a Card stamped `define_outputs.CONTRACT_STAMP` delivers its Acceptance Contract. The command names
+    the installed plugin and this interpreter, so it runs from any checkout."""
+    tool = Path(__file__).resolve().parents[3] / "tools" / "define_outcomes.py"
+    command = shlex.join([sys.executable or "python3", "-B", str(tool), "render", str(acceptance_path.parent)])
+    return (
+        f"`{acceptance_path}` is the public Acceptance Contract Behavior Check reads instead of `spec.md`. It is generated: "
+        "edit only `spec.md`, then after its last edit run\n\n"
+        f"```sh\n{command}\n```\n\n"
+        "It then contains ONLY the Goals & Acceptance Criteria, the Non-goals and the Verification commands, copied exactly "
+        "(zero Technical approach), so everything there is public: Verification commands holds only runnable public checks, and engineering checks and design reasoning go "
+        "under Technical approach. `kanban_complete` is refused while the two files disagree.\n"
+    )
 
 
 def verification_gap_section(escaped_from: str) -> str:

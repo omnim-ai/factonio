@@ -54,6 +54,17 @@ def markdown_headings(text: str, *off: str) -> list[Heading]:
             for i, tok in enumerate(tokens) if tok.type == "heading_open" and tok.map]
 
 
+def shown_blocks(text: str) -> list[tuple[range, str, bool]]:
+    """``(source lines, content, whether it is code)`` of every paragraph and code block a reader sees; headings, HTML
+    blocks and link definitions are none. Raises `ImportError` without markdown-it-py."""
+    from markdown_it import MarkdownIt
+
+    tokens = MarkdownIt("commonmark").disable("inline").parse(text)
+    return [(range(*tok.map), tok.content, tok.type != "inline") for i, tok in enumerate(tokens)
+            if tok.map and (tok.type in ("fence", "code_block")
+                            or tok.type == "inline" and tokens[i - 1].type != "heading_open")]
+
+
 def _goals_section(headings: list[Heading], line_count: int) -> tuple[int, list[range]] | None:
     """The line index ending the first Goals section and the line ranges under each ``Use cases`` heading inside it,
     or None without a Goals section."""

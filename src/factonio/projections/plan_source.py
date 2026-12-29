@@ -17,13 +17,14 @@ from ..arena.arena import MANIFEST_NAME, canonical_changed
 from ..arena.arena.manifests import load_manifest, runs_root
 from ..config.config import PLAN_APPROVAL_INVALID, get_root_hermes_home_path, stored_plan_approval
 from ..foundation.confined_fs import observed_absent, read_confined
-from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text, scan_scenarios
+from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text, private_names, scan_scenarios
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import (
     ORIGIN_DECISIONS, PLAN_DECISION, WORKSTREAM_PAUSE_DECISIONS, contains_holdout_reference,
 )
 from ..verification.define_outputs import (
-    DefineCard, HandoffState, define_card_from_row, references_scenarios, spec_failures, use_case_failures,
+    CONTRACT_STAMP_INVALID, DefineCard, HandoffState, contract_failures, define_card_from_row, references_scenarios,
+    spec_failures, use_case_failures,
 )
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.plan_review import (
@@ -134,10 +135,16 @@ def _read_document(run_dir: Path, name: str) -> Union[Document, str]:
         return f"{name} {exc}"
 
 
-def _content_failure(documents: tuple[Document, ...], kind: str, run_dir: Path) -> Optional[str]:
-    """The first public handoff check the documents fail. An Arena judge's handoff never required use cases."""
+def _content_failure(documents: tuple[Document, ...], kind: str, generated: Optional[bool], run_dir: Path) -> Optional[str]:
+    """The first public handoff check the documents fail. An Arena judge's handoff never required use cases, and only a
+    Card stamped for it (``generated``) delivers a generated `acceptance.md`."""
     scenarios = run_dir / "holdout"
-    names = scan_scenarios(scenarios)
+    try:
+        names = private_names(scenarios) if generated else scan_scenarios(scenarios)
+    except OSError:
+        if not generated:
+            raise
+        return "the names of its private scenarios cannot be listed, so its documents cannot be checked against them"
     for doc in documents:
         if doc.text is None:
             if kind == DEFINE or doc.name == SPEC_NAME:
@@ -149,14 +156,19 @@ def _content_failure(documents: tuple[Document, ...], kind: str, run_dir: Path) 
     failures += use_case_failures(acceptance.name, acceptance.text or "")
     if kind == SYNTHESIS:
         failures = [line for line in failures if not line.startswith("use_cases_")]
+    elif generated is False:
+        failures.append(CONTRACT_STAMP_INVALID)
+    elif generated:
+        failures += contract_failures((spec.text, ""), (acceptance.text, ""), scenarios, names)
     return failures[0].partition(": ")[2].rstrip(".") if failures else None
 
 
-def _documents(producer: Producer, arena_id: Optional[str], runs: list[dict[str, Any]], run_dir: Path
-               ) -> Union[tuple[Document, ...], NotReady]:
+def _documents(producer: Producer, arena_id: Optional[str], generated: Optional[bool], runs: list[dict[str, Any]],
+               run_dir: Path) -> Union[tuple[Document, ...], NotReady]:
     read = [_read_document(run_dir, name) for name in (SPEC_NAME, ACCEPTANCE_NAME)]
     documents = tuple(d for d in read if isinstance(d, Document))
-    failure = next((d for d in read if isinstance(d, str)), None) or _content_failure(documents, producer.kind, run_dir)
+    failure = next((d for d in read if isinstance(d, str)), None) \
+        or _content_failure(documents, producer.kind, generated, run_dir)
     if failure is None:
         failure = _origin_failure(producer, arena_id, runs, documents, run_dir)
     if failure is None:
@@ -190,7 +202,8 @@ def observe_plan(repo: Mapping[str, Any], workstream: str, facts: StoreFacts) ->
         return Plan(target, NotReady(f"Define Card {producer.card_id} does not name this Repository and this "
                                      "Workstream's documents, so its result cannot be verified. Ask the Workstream's "
                                      "driving session for a new Define result."), checkpoint=checkpoint)
-    documents = _documents(producer, cards[producer.card_id].arena_id, facts.runs[producer.card_id], run_dir)
+    documents = _documents(producer, cards[producer.card_id].arena_id, defines[producer.card_id][1].generated,
+                           facts.runs[producer.card_id], run_dir)
     if isinstance(documents, NotReady):
         return Plan(target, documents, checkpoint=checkpoint)
     return Plan(target, producer, documents, _places(repo), checkpoint)

@@ -10,6 +10,7 @@ import os
 import sqlite3
 import sys
 import unittest
+from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
@@ -19,9 +20,10 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio import trail  # noqa: E402
+from factonio.foundation import run_files  # noqa: E402
 from factonio.foundation.shared_reads import StoreChangedError  # noqa: E402
 from factonio.orchestrator import current_plan, desktop_gates  # noqa: E402
-from factonio.projections import memo  # noqa: E402
+from factonio.projections import memo, owner_gate_reads  # noqa: E402
 from factonio.trail import store  # noqa: E402
 from factonio.verification import retry_assessment as ra  # noqa: E402
 from factonio.verification.plan_pins import plan_pins  # noqa: E402
@@ -213,6 +215,56 @@ class TestPlanGate(_Case):
             self.assertTrue(self.offers())
             (fx.dir / "acceptance.md").write_text("changed after the handoff\n", encoding="utf-8")
             self.assertEqual(self.offers(warm=True), {})
+
+    def test_a_warm_cache_agrees_with_the_live_plan_on_the_private_inventory(self) -> None:
+        """Each replacement lists the same names as what it replaces, so only the kind of the entry itself differs."""
+        def replaced(private: Path, away: Path, make: Any) -> None:
+            private.rename(away)
+            make(private)
+
+        with self.ready() as fx:
+            private, away = fx.dir / "holdout", fx.dir / "away"
+            for name in ("s1.md", ""):  # a listed scenario, then an empty inventory, listed like a missing one
+                if name:
+                    (private / name).write_text("Private steps.\n", encoding="utf-8")
+                else:
+                    (private / "s1.md").unlink()
+                for make in (lambda p: p.symlink_to(away), lambda p: p.write_text("Private steps.\n")):
+                    offers, files = self.offers(warm=True), self.stored(fx)
+                    self.assertEqual([*offers], ["approve", "hold", "request-changes"])
+                    with mock.patch.object(owner_gate_reads, "observe_plan", side_effect=AssertionError("a healthy hit reads again")):
+                        self.assertEqual(self.offers(warm=True), offers)
+                    replaced(private, away, make)
+                    self.assertEqual((fx.status()["state"], self.offers(warm=True), self.offers()), ("not_ready", {}, {}))
+                    private.unlink()
+                    if not name:
+                        self.assertEqual((fx.status()["state"], self.offers(warm=True)), ("awaiting", offers), "absent is healthy")
+                        make(private)
+                        self.assertEqual(self.offers(warm=True), {})
+                        private.unlink()
+                    away.rename(private)
+                    self.assertEqual((self.offers(warm=True), self.stored(fx)), (offers, files))
+            replaced(private, away, lambda p: p.symlink_to(away))
+            with mock.patch.object(run_files, "_walk_entries", side_effect=AssertionError("a linked inventory was walked")):
+                for _ in range(2):
+                    self.assertEqual(self.offers(warm=True), {})
+            pr.unstamp_define(fx.card)
+            self.assertEqual((fx.status()["state"], [*self.offers(warm=True)]), ("awaiting", [*offers]), "older plans keep their rule")
+
+    def test_an_older_plan_follows_the_names_of_a_linked_inventory_on_a_warm_cache(self) -> None:
+        with pr._owner() as fx:
+            card = pr.unstamp_define(fx.start())
+            fx.write(pr.SPEC.replace("Copy, then switch.", "Copy, then switch. See late-count.md."))
+            fx.complete(card)
+            fx.policy("ask")
+            private, away = fx.dir / "holdout", fx.dir / "away"
+            private.rename(away)
+            private.symlink_to(away)
+            for _ in range(2):
+                self.assertEqual([*self.offers(warm=True)], ["approve", "hold", "request-changes"])
+                (away / "late-count.md").write_text("Private steps.\n", encoding="utf-8")
+                self.assertEqual((fx.status()["state"], self.offers(warm=True)), ("not_ready", {}))
+                (away / "late-count.md").unlink()
 
     def test_a_build_of_another_repository_keeps_the_plan_waiting(self) -> None:
         def seen(warm: bool = True) -> tuple[list[str], set[str], list[str], int, int]:

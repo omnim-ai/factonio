@@ -10,6 +10,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
@@ -62,14 +64,26 @@ def _stat(path: Path) -> Optional[list[int]]:
     return [st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
+def _kind(path: Path) -> Optional[int]:
+    """What kind of entry ``path`` itself is, a link never followed: the live read refuses some that list the same names."""
+    try:
+        return stat.S_IFMT(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return None
+
+
 def _plan_files(name: str) -> Any:
     """What a plan is judged from in ``name``'s run directory, by identity and time only: both documents, the private
-    scenario names no document may repeat, and the Arena manifests."""
+    scenario names no document may repeat, and the Arena manifests. A linked scenario directory is not followed here: its
+    one-use token matches no memoized answer, so the live read decides each time (older plans still depend on its names)."""
     try:
         run_dir = runs_root() / safe_workstream_dirname(name)
+        inventory = _kind(run_dir / "holdout")
+        if inventory == stat.S_IFLNK:
+            return uuid.uuid4().hex
         arenas = sorted((run_dir / "arena").glob(f"*/{MANIFEST_NAME}"))
-        return [_stat(run_dir / SPEC_NAME), _stat(run_dir / ACCEPTANCE_NAME), scan_scenarios(run_dir / "holdout"),
-                [[str(path), _stat(path)] for path in arenas]]
+        return [_kind(run_dir), inventory, _stat(run_dir / SPEC_NAME), _stat(run_dir / ACCEPTANCE_NAME),
+                scan_scenarios(run_dir / "holdout"), [[str(path), _stat(path)] for path in arenas]]
     except (OSError, ValueError):
         return "unreadable"
 
