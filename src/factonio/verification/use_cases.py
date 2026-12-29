@@ -489,28 +489,40 @@ def _parts(text: str) -> list[str]:
     return [p for p in (part.strip(" \t*_") for part in _BREAK_RE.split(re.sub(r"(?i)\b(units?)\s*:", r"\1 ", text))) if p]
 
 
-def _unit_scope(text: str, units: frozenset[str]) -> tuple[set[str], bool]:
-    """``(the known Units that ``text`` names as identifiers, whether it is labelled for some Unit at all)``. An identifier
-    stands alone in its part or follows "Unit"; the same word in running text is only a topic."""
-    parts = _parts(text)
-    named, labelled = set(units.intersection(parts)), bool(_UNIT_CODE_RE.search(text) or _CODE_LABEL_RE.match(text))
-    for part in parts:
+class _Scope(NamedTuple):
+    named: set[str]  # the known Units it names as identifiers
+    labelled: bool  # whether it is labelled for some Unit at all
+    rest: list[str]  # its parts without those identifiers: only these can title a section
+
+
+def _unit_scope(text: str, units: frozenset[str]) -> _Scope:
+    """What a heading or label says about Units. An identifier stands alone in its part or follows "Unit"; the same word in
+    running text is only a topic."""
+    named, rest = set[str](), list[str]()
+    labelled = bool(_UNIT_CODE_RE.search(text) or _CODE_LABEL_RE.match(text))
+    for part in _parts(text):
+        left = part
         for found in _UNIT_RE.finditer(part):
-            named |= units & {found[1], *re.findall(_NAME, (found[2] or "").lower())}
+            known = units & {found[1], *re.findall(_NAME, (found[2] or "").lower())}
+            named |= known
+            left = left.replace(found[0], "", 1) if known else left
             labelled |= found.start() == 0 and (found[1] is not None or found[2] is not None and found.end() == len(part))
-    return named, labelled
+        named |= units & {part}
+        rest += [] if part in units else [left.strip()]
+    return _Scope(named, labelled, rest)
 
 
 def _in_scope(box: _Box, unit: Optional[str], units: frozenset[str]) -> bool:
     """Whether no enclosing heading and no label says the box is something else than a criterion of ``unit``. Knowing more
-    ``units`` only ever excludes more. A topic excludes nothing: whether the criterion applies is the checker's judgment."""
-    label = _LABEL_RE.match(box.text)
-    marks = [*box.sections, *([label[0]] if label else [])]
+    ``units`` never brings another Unit's in. A topic excludes nothing: whether the criterion applies is the checker's judgment."""
     known = units if unit is None else units | {unit}
-    scopes = [_unit_scope(text, known) for text in (*marks, *_UNIT_CODE_RE.findall(box.text))]
-    return all(unit in named or not named and not labelled for named, labelled in scopes) \
-        and not any(_EXCLUDED_RE.fullmatch(part) for text in marks for part in _parts(text)) \
-        and not any(_EXAMPLES_RE.fullmatch(part) for title in box.sections for part in _parts(title))
+    found = _LABEL_RE.match(box.text)
+    titles = [_unit_scope(title, known) for title in box.sections]
+    label = _unit_scope(found[0] if found else "", known)
+    mentions = [_unit_scope(text, known) for text in _UNIT_CODE_RE.findall(box.text)]
+    return all(unit in s.named or not s.named and not s.labelled for s in (*titles, label, *mentions)) \
+        and not any(_EXCLUDED_RE.fullmatch(part) for s in (*titles, label) for part in s.rest) \
+        and not any(_EXAMPLES_RE.fullmatch(part) for s in titles for part in s.rest)
 
 
 def find_criterion(contract: bytes, criterion: str, unit: Optional[str], units: frozenset[str] = frozenset()) -> None:

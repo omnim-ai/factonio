@@ -456,6 +456,20 @@ class TestEvidence(AcceptanceCase):
                 with self.subTest(title=title, unit=unit):
                     self.assertEqual(self.started(title, dag, unit=unit), unit in applies)
 
+    def test_a_unit_named_like_an_excluded_section_is_a_unit_through_the_tool(self):
+        own = {"define-use-cases": ("Unit 1 `define-use-cases`", "Unit `define-use-cases`", "Unit define-use-cases: packaging",
+                                    "Unit 1 `define-use-cases` (amended scope)"),
+               "worked-examples": ("Unit `worked-examples`",), "examples": ("Unit `examples`", "Unit examples: packaging")}
+        other = ("Unit 2 `define-cards`", "Use cases", "Worked example", "Edge use cases", "Unit `{0}`: Examples", "Unit {0} examples")
+        for slug, titles in own.items():
+            dag = f"\n## Task DAG\n\n1. `{slug}`: Package (depends on: none)\n2. `define-cards`: Land (depends on: 1)\n"
+            for title in (*titles, *(other if slug == "define-use-cases" else other[-2:])):
+                with self.subTest(slug=slug, title=title):
+                    self.assertEqual(self.started(title.format(slug), dag, unit=slug), title in titles)
+            self.assertFalse(self.found(f"### {titles[0]}\n\n- [ ] It greets.", "define-cards", units=(slug, "define-cards")))
+            self.assertFalse(self.found(f"### {titles[0]}\n\n#### Examples\n\n- [ ] It greets.", slug, units=(slug,)))
+            self.assertTrue(self.found(f"- [ ] Unit `{slug}`: it greets.", slug, f"Unit `{slug}`: it greets."))
+
     def test_an_excluded_word_in_a_topic_excludes_nothing_through_the_tool(self):
         receipt = {"criterion": "The customer receipt displays the transaction amount.", "input": "Open the receipt after checkout",
                    "expected": "The amount is visible", "observed": "The amount is blank"}
