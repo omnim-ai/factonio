@@ -34,7 +34,9 @@ KEPT = {
     "a comment": b"<!-- note\nkept -->\n", "preformatted": b"<pre>\nrow 1\n</pre>\n",
     "shell": b"```sh\n#!/bin/sh\n#build\nmake\n```\n", "a lower heading": b"````markdown\n### Totals\n```sh\nx\n```\n````\n",
     "documents in YAML": b"```yaml\n- a\n---\n- b\n```\n", "indented text": b"```\n    # x\n```\n\n    ## y\n",
-    "a rule below a list": b"1. a\n2. b\n---\n- c\n  wrapped\n  twice\n---\n", "a rule below a fence": b"```sh\nx\n```\n---\n"}
+    "a rule below a list": b"1. a\n2. b\n---\n- c\n  wrapped\n  twice\n---\n", "a rule below a fence": b"```sh\nx\n```\n---\n",
+    "a rule below an indented wrap": b"- a\n    wrapped\n---\n1. b\n   c\n\twrapped\n---\n> d\n    wrapped\n---\n",
+    "a rule below indented code": b"- a\n\ntext\n\n    code\n---\n"}
 QUOTED = {  # examples whose own text reads like the next section, so nothing tells them from a swallowed one
     "fenced headings": b"````\n```\n## Next\n````\n",
     "shell comments": b"```sh\n# build it\n#!/bin/sh\nmake\n```\n", "front matter": b"```yaml\n---\na: b\n---\n```\n",
@@ -68,6 +70,13 @@ def _hidden() -> list[bytes]:
     hidden += [HEADING + item + b"Implementation details\n" + line + b"\nsecret\n"  # absorbed by the item above it
                for item in (b"- a\n", b"1. a\n   b\n", b"> a\n", b"- a\nThe\n  ") for line in (b"---", b"===")]
     return hidden + [raw.replace(b"\n", b"\r\n") for raw in hidden]
+
+
+def _wrapped_titles() -> list[bytes]:
+    """Underlined titles with an indented last line, absorbed by the list or quote above them, bare or in an example."""
+    return [BODY + opener + item + b"Implementation\n" + indent + b"details\n" + line + b"\nsecret\n" + closer
+            for opener, closer in ((b"", b""), (b"```text\n", b"```\n"), (b"<!--\n", b"-->\n"))
+            for item in (b"- item\n", b"> item\n") for indent in (b"    ", b"\t", b"  \t") for line in (b"---", b"===")]
 
 
 def _sha(data: bytes) -> str:
@@ -323,7 +332,7 @@ class TestBehaviorAssignment(_Rounds):
                           TECHNICAL + b"\n<pre>\nnever closed\n"):
                 with self.subTest(quoted=case, later=later), self.assertRaisesRegex(ValueError, HIDES):
                     goals_span(BODY + block + later)
-        for raw in _hidden():
+        for raw in _hidden() + _wrapped_titles():
             with self.subTest(hidden=raw), self.assertRaisesRegex(ValueError, HIDES):
                 goals_span(raw)
         for edited in (direct.replace(b"Export reports", b"Import reports"), direct.replace(b"Export", b"Import").replace(b"````", b"``````")):
@@ -341,7 +350,8 @@ class TestBehaviorAssignment(_Rounds):
             hidden = _hidden()
             for raw, reason in ((longer, HIDES), (BODY + b"```\n## Technical approach\nsecret\n", "leaves a code fence or HTML block open"), (hidden[0], HIDES),
                                 (hidden[1], HIDES), (hidden[31], HIDES), (hidden[-1], HIDES), (swallowed, HIDES),
-                                (direct.replace(b"Export reports", b"secret"), HIDES), *((BODY + q, HIDES) for q in QUOTED.values())):
+                                (direct.replace(b"Export reports", b"secret"), HIDES), *((BODY + q, HIDES) for q in QUOTED.values()),
+                                *((raw, HIDES) for raw in _wrapped_titles())):
                 _replace("spec.md", raw)
                 for args in RIGORS.values():
                     refused = _tool(**args)

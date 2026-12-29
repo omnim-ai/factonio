@@ -106,8 +106,10 @@ _ROUND_KEYS = frozenset({*CODE_TASK_KEYS, *_BEHAVIOR_CARD_KEYS, "panel_lanes", "
 
 # The first line of a direct Build Specification: the digest of the request its Goals fence holds.
 REQUEST_RECORD = "<!-- factonio direct-build request sha256:{} -->"
-# The start of every line but a heading underline: a break put there keeps a list or quote from absorbing a title.
-_LINE_START_RE = re.compile(r"^(?! {0,3}(?:-+|=+)[ \t]*$)", re.MULTILINE)
+# The start of every line but a heading underline: a break put there keeps a list or quote from absorbing a title. The
+# second leaves lines indented like code (four columns) attached too, since one can continue the title above it.
+_LINE_STARTS = (re.compile(r"^(?! {0,3}(?:-+|=+)[ \t]*$)", re.MULTILINE),
+                re.compile(r"^(?! {4}| {0,3}(?:\t|(?:-+|=+)[ \t]*$))", re.MULTILINE))
 
 
 def _line_offsets(text: str) -> list[int]:
@@ -118,7 +120,7 @@ def _line_offsets(text: str) -> list[int]:
 def _holds_section(held: str) -> bool:
     """Whether any line inside a code fence or HTML block would start a level-1 or level-2 section if a closing marker
     were missing somewhere before it: nested fences, HTML, lists and quotes never hide one."""
-    return any(h.level <= 2 for text in (held, _LINE_START_RE.sub("***\n", held))
+    return any(h.level <= 2 for text in (held, *(starts.sub("***\n", held) for starts in _LINE_STARTS))
                for h in markdown_headings(text, "fence", "html_block", "inline"))
 
 
@@ -136,7 +138,7 @@ def _may_swallow_section(text: str, start: int, stop: int) -> bool:
         return text.startswith(REQUEST_RECORD.format(hashlib.sha256(held.encode("utf-8")).hexdigest()) + "\n")
 
     span = LINE_BREAK_RE.sub("\n", text[offsets[start]:offsets[stop]])
-    if sum(h.level <= 2 for h in markdown_headings(_LINE_START_RE.sub("\n", span))) > 1:
+    if any(sum(h.level <= 2 for h in markdown_headings(starts.sub("\n", span))) > 1 for starts in _LINE_STARTS):
         return True
     return any(_holds_section(tok.content) and (tok.type == "html_block" or not recorded(tok))
                for tok in MarkdownIt("commonmark").parse(text)
