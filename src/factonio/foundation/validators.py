@@ -59,6 +59,7 @@ SAFE_WORKSTREAM_RE = SLUG_RE
 WORKSTREAM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 ARENA_ID_RE = re.compile(r"\Aar_[0-9a-f]{6,32}\Z")
 UNIT_SLUG_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\Z")
+MAX_PLAN_UNITS = 200  # the Units one plan may declare
 # A toolkit tool id (`fullmatch`): a Stack Pack `toolkit` entry's `tool` and a harness.json `toolkit` list item.
 TOOLKIT_TOOL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", re.ASCII)
 

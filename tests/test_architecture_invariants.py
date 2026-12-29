@@ -1375,7 +1375,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "desktop_countersign_chromium", "desktop_countersign_dispatch", "desktop_worker_answer_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
-    **_domain("foundation", "architecture_invariants", "foundation_layer", "store_health_wal", "store_health_files",
+    **_domain("foundation", "architecture_invariants", "foundation_layer", "definition_format", "store_health_wal", "store_health_files",
               "glossary_canonical_writers",
               "glossary_read_compat", "round_charge", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports",

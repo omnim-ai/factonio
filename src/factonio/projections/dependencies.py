@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.validators import UNIT_SLUG_RE
+from ..foundation.validators import MAX_PLAN_UNITS, UNIT_SLUG_RE
 from ..foundation.vocabulary import contains_holdout_reference
 from ..metrics.workstream_summary.core import norm_phase
 from ..verification.rounds import card_age_key
@@ -24,7 +24,7 @@ UPSTREAM_ONE = "Waiting for this Unit to finish its Build:"
 UPSTREAM_MANY = "Waiting for these Units to finish their Build:"
 VERIFY_NOT_STARTED = "Its Build passed. Verify hasn't started yet."
 UNKNOWN = "We don't know why this Unit is queued."
-MAX_NODES = 200  # a larger Task DAG serves no plan (never a clipped prefix)
+MAX_NODES = MAX_PLAN_UNITS  # a larger Task DAG serves no plan (never a clipped prefix)
 
 _FENCE_RE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")  # a backtick later in the line makes it inline code
 _HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")

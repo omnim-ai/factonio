@@ -3655,6 +3655,46 @@ class TestEvalOutcomeProperties(unittest.TestCase):
         self.assertTrue(res["score"] < 1.0 or res["verdict"] == "acceptable")
 
 
+_UNIT_IDS = ("a", "b", "c", "1")
+
+
+class TestDefinitionProperties(unittest.TestCase):
+    """`verification.definition`: any accepted text is shown exactly, and only the declared scope picks a Unit's criteria."""
+
+    def _code_span(self, line: str) -> str:
+        """What CommonMark shows for a line that is one code span: closed by the first equally long run of backticks, one
+        space taken off each end when both have one."""
+        ticks = line[:len(line) - len(line.lstrip("`"))]
+        inside = line[len(ticks):-len(ticks)]
+        self.assertTrue(ticks and line.endswith(ticks) and ticks not in re.findall("`+", inside), line)
+        return inside[1:-1] if inside[0] == inside[-1] == " " and inside.strip(" ") else inside
+
+    @BOUNDED
+    @given(texts=st.lists(st.text(alphabet=st.sampled_from("a`#<>&|*_-[]()~\\ .:é漢"), min_size=1, max_size=25)
+                          .filter(str.strip), min_size=1, max_size=5, unique=True),
+           scopes=st.lists(st.one_of(st.none(), st.sets(st.sampled_from(_UNIT_IDS), min_size=1)), min_size=5, max_size=5),
+           order=st.permutations(_UNIT_IDS), edges=st.integers(0, 63))
+    def test_views_follow_the_declared_facts(self, texts: list[str], scopes: list[Optional[set[str]]], order: list[str],
+                                             edges: int) -> None:
+        definition = _load("verification.definition")
+        case = {"start": "s", "action": "a", "expected": "e"}
+        criteria = [{"id": f"k{i}", "kind": "local", "outcome": text, "cases": [case], "checks": ["run"],
+                     "scope": {"workstream": True} if scope is None else {"units": sorted(scope)}}
+                    for i, (text, scope) in enumerate(zip(texts, scopes, strict=False))]
+        criteria.append({"id": "base", "kind": "local", "outcome": "Base outcome 0.", "cases": [case], "checks": ["run"],
+                         "scope": {"workstream": True}})
+        pairs = [(i, j) for i in range(4) for j in range(i)]  # each only onto an earlier one, so never a cycle
+        units = [{"id": unit, "title": "Same", "depends_on": [order[j] for n, (k, j) in enumerate(pairs) if k == i and edges >> n & 1]}
+                 for i, unit in enumerate(order)]
+        plan = {"schema_version": 1, "title": "T", "has_ui": False, "units": units[::-1], "criteria": criteria,
+                "non_goals": ["n"], "approach": "p"}
+        found = definition.decode_definition(json.dumps(plan).encode())
+        for unit in _UNIT_IDS:
+            expected = [text for text, scope in zip(texts, scopes, strict=False) if scope is None or unit in scope]
+            shown = [line[6:] for line in definition.unit_acceptance_view(found, unit).split("\n") if line.startswith("- [ ] ")]
+            self.assertEqual([self._code_span(line) for line in shown], [*expected, "Base outcome 0."])
+
+
 from tests.test_projection_store import TestStoreProperties  # noqa: E402,F401  (collected by unittest)
 
 
