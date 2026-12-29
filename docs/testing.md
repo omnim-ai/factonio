@@ -20,6 +20,8 @@ Act once. Wait within a bound for the new selection, route, focus or response, t
 - Check pure decisions exhaustively in process, where a case costs little. Keep a representative case for each real boundary, such as Git, a store or a process start.
 - Keep every combination whose values interact, persist different state, depend on order or can race. Two values that pass separately can still fail together.
 - Before you cut, merge or share cases, show that a representative fault still fails the intended assertion and that the same case passes without the fault. Inject it in a disposable process or copy. Each case must still pass alone with its own state.
+- To find what decides an outcome, change one thing at a time. Reword the evidence and keep the facts: the outcome should stay. Then keep the wording and change the deciding fact: the outcome should follow. [The repeated-blocker contrast](../tests/test_repeat_verdict_parity.py) does both.
+- For a guarded write, change the decisive evidence after the last read before the write. Compare what was committed, such as Cards, branches and charges, with a run where nothing else differs and the evidence stays put. State the expected result in the test. Do not copy the rule into it.
 
 For example, [the corrected-evidence test](../tests/test_retry_continuation_proof.py) crosses the effect, the corrected field, the recorded form and the caller order. Each combination could store a different Card, branch or charge, so each gets its own stores and Git checkout. It skips the field that only one effect has. [The branch-seeding race](../tests/test_retry_continuation_binding.py) needs one checkout, because its fault is the moment of the commit.
 
