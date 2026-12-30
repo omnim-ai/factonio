@@ -211,6 +211,24 @@ def crash(card: str) -> None:
     sql("UPDATE tasks SET status = 'ready', current_run_id = NULL, claim_lock = NULL, claim_expires = NULL WHERE id = ?", card)
 
 
+@contextlib.contextmanager
+def hidden(card: str, how: str) -> Iterator[None]:
+    """The host reassigns ``card`` or archives and deletes it, then restores the board from its backup."""
+    with contextlib.closing(sqlite3.connect(":memory:")) as backup:
+        host(lambda _, conn: conn.backup(backup))
+        if how == "reassigned":
+            assert host(lambda kb, conn: kb.assign_task(conn, card, "someone-else"))
+        else:
+            assert host(lambda kb, conn: kb.archive_task(conn, card) and kb.delete_archived_task(conn, card))
+        try:
+            yield
+        finally:
+            host(lambda _, conn: backup.backup(conn))
+
+
+HIDDEN = ("reassigned", "deleted")
+
+
 def _hook(tool_name: str = "", args: Any = None, **_: Any) -> Any:
     from factonio.entrypoints.agent_tools_definition import definition_submission
 
@@ -333,7 +351,7 @@ class TestSubmission(_Evidence):
         self.assertEqual((judged(one.version), judged(one.version, two.version), judged(None, three.version)), (one, two, three))
         for reason, named in (("evidence_missing", (one.version, None)), ("evidence_missing", (one.version, "e" * 64)),
                               ("evidence_foreign", (one.version, one.version)), ("evidence_stale", (one.version, three.version)),
-                              ("evidence_stale", (None, two.version)), ("evidence_missing", (None,)),
+                              ("evidence_missing", (None, two.version)), ("evidence_missing", (None,)),
                               ("evidence_missing", ("e" * 64, two.version))):
             with self.refused(reason, named=named):
                 judged(*named)
@@ -358,6 +376,13 @@ class TestSubmission(_Evidence):
                             ("another run's, by a Card nobody issued", replace(done[2], origin=None, version=done[0].version))):
             with self.subTest(name):
                 self.assertEqual(sent.proven_chain([*done[:2], other, done[3]], stored.get), chain)
+        e = after(5, a, c)  # C had completed and B, an earlier run, had not
+        stored[e.submission.version] = sent.encode_submission(e.submission)
+        overlapped = [*done[:3], _done(e.submission.origin, e.submission.version)]
+        self.assertEqual(sent.proven_chain(overlapped, stored.get), chain[:2], "what it followed is known, and is not the last one")
+        for gone in ([done[1]], [done[1], done[3]], [done[0], done[3]]):
+            with self.refused("evidence_missing", case="what one of them followed is not there", gone=len(gone)):
+                sent.proven_chain(gone, stored.get)
         moved = replace(done[1], origin=replace(b.submission.origin, board="1" * 64))
         for reason, bad, receipts in (("evidence_missing", done[1], {**stored, b.submission.version: None}),
                                       ("evidence_damaged", done[1], {**stored, b.submission.version: b"{}"}),
@@ -537,6 +562,61 @@ class TestSubmission(_Evidence):
                 after = w.defined(plan_b)
                 self.assertEqual(w.current().submission.origin.run_id, after[1], "and the next one follows it")
 
+    def test_with_stores_a_submission_waits_until_every_recorded_predecessor_is_read(self) -> None:
+        rekeyed = fmt._plan()
+        rekeyed["criteria"][0]["id"] = "renamed"
+        for how, earlier in ((how, earlier) for how in HIDDEN for earlier in (1, 2)):
+            with self.subTest(how=how, earlier=earlier), world() as w:
+                first, _ = w.defined(fmt._plan())
+                self.assertIsNone(w.current().submission.predecessor, "nothing was there before it")
+                if earlier == 2:
+                    w.defined(fmt._plan())
+                newest = w.current().submission
+                card = w.define()
+                run = claim(card)
+                with hidden(first, how):
+                    before = w.receipts()
+                    for plan in (rekeyed, fmt._plan()):
+                        w.draft(card, run, plan)
+                        done = json.dumps(w.submit(card, run))
+                        for part in ("evidence_missing", first, "Assign it to factonio again or restore it"):
+                            self.assertIn(part, done)
+                    self.assertEqual(w.receipts(), before)
+                    past = store.definition_history(w.ws)
+                    self.assertEqual([(p.completion.card_id, p.completion.run_id, p.submission) for p in past[-1:]],
+                                     [(first, 0, "evidence_missing")])
+                    self.assertEqual([p.submission for p in past[:-1]], [newest] * (earlier - 1), "what is left stays readable")
+                w.draft(card, run, rekeyed)
+                with self.refused("definition_lineage"):
+                    store.retain_definition(card, run)
+                w.draft(card, run, fmt._plan())
+                self.assertTrue(w.submit(card, run)["ok"])
+                self.assertEqual(w.current().submission.predecessor, newest.version)
+
+    def test_with_stores_an_unread_arena_is_open_and_a_design_judge_delivers_no_plan(self) -> None:
+        from factonio.arena.arena import spawn_arena
+
+        with world() as w:
+            w.defined(fmt._plan())
+            result = w.current()
+
+            def arena(target: str, **judge: Any) -> dict[str, Any]:
+                return dict(spawn_arena(REPO, w.ws, "Compare.", target=target, session_id="s", judge_model="google/gemini-2.5-pro",
+                                        candidate_models=["openai/gpt-5", "anthropic/claude-opus-4"], **judge))
+            design = arena("design")
+            for how in HIDDEN:
+                with hidden(design["judge_task_id"], how):
+                    self.assertEqual(w.current(), result)
+            candidates = arena("define", auto_judge=False)["candidate_task_ids"]
+            with self.refused("evidence_unavailable", case="it waits for its judge"):
+                w.current()
+            for card in candidates:
+                assert host(lambda kb, conn, card=card: kb.assign_task(conn, card, "someone-else"))
+            with self.refused("evidence_missing"):
+                w.current()
+            w.defined(fmt._plan())
+            self.assertEqual(w.current().submission.predecessor, result.submission.version, "a later Define replaces it")
+
     def test_with_stores_no_failed_or_unchecked_attempt_counts_or_revives_an_older_one(self) -> None:
         with world() as w:
             card = w.define()
@@ -706,6 +786,13 @@ class TestSubmission(_Evidence):
             w.defined(fmt._plan())
             build = w.issue(BUILD)
             run = claim(build)
+            issued = w.home / "issued.db"
+            with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
+                conn.execute("VACUUM INTO ?", (str(issued),))
+            roles.verify_assignment(build, BUILD)
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(issued)}), self.refused("evidence_foreign", case="deliver"):
+                roles.deliver_assignment(build, run)
+            roles.deliver_assignment(build, run)
             card = w.define()
             drafting = claim(card)
             w.draft(card, drafting, fmt._plan())
@@ -714,12 +801,6 @@ class TestSubmission(_Evidence):
                 conn.execute("VACUUM INTO ?", (str(copied),))
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(copied)}), self.refused("evidence_foreign", case="submit"):
                 store.retain_definition(card, drafting)
-            sql("DELETE FROM task_runs WHERE task_id = ?", card)
-            sql("DELETE FROM tasks WHERE id = ?", card)
-            roles.verify_assignment(build, BUILD)
-            with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(copied)}), self.refused("evidence_foreign", case="deliver"):
-                roles.deliver_assignment(build, run)
-            roles.deliver_assignment(build, run)
 
     def test_with_stores_a_result_that_changes_while_it_is_read_is_refused(self) -> None:
         with world() as w:
@@ -1100,6 +1181,50 @@ class TestRoleBinding(_Evidence):
                 fresh = roles.verify_assignment(w.issue(request), request)
                 self.assertEqual(set(fresh.terms.criteria), {"pair", "quiet", "ci"})
                 self.assertEqual(fresh.terms.view_sha256 == old.terms.view_sha256, name != "wording")
+
+    def test_with_stores_an_unread_newer_plan_never_brings_the_older_one_back(self) -> None:
+        for how in HIDDEN:
+            with self.subTest(how=how), world() as w:
+                w.defined(fmt._plan())
+                old = w.current().submission
+                build, waiting = w.issue(BUILD), w.issue(BUILD)
+                run = claim(build)
+                made, _ = roles.deliver_assignment(build, run)
+                finish(build)
+                self.assertEqual(roles.credit_assignment(build, run, BUILD), made, "alone, it counts")
+                late, served = roles.prepare_assignment(w.ws, BUILD), claim(waiting)
+                newer = w.define()
+
+                def unread(late: Any = late, build: str = build, run: int = run, waiting: str = waiting, served: int = served,
+                           newer: str = newer, w: World = w, how: str = how) -> None:
+                    with hidden(newer, how):
+                        before = cards(), w.receipts()
+                        uses: dict[str, Callable[[], Any]] = {
+                            "current": w.current, "prepare": lambda: roles.prepare_assignment(w.ws, BUILD),
+                            "create": lambda: w.card(late, BUILD), "verify": lambda: roles.verify_assignment(waiting, BUILD),
+                            "deliver": lambda: roles.deliver_assignment(waiting, served),
+                            "credit": lambda: roles.credit_assignment(build, run, BUILD)}
+                        for use, call in uses.items():
+                            with self.refused("evidence_missing", use=use):
+                                call()
+                        self.assertEqual((cards(), w.receipts()), before)
+                        self.assertEqual(roles.assignment_history(build).received, {run: None}, "history stays readable")
+                unread()  # while it is still queued
+                with self.refused("evidence_unavailable", case="read again, it is open"):
+                    w.current()
+                drafting = claim(newer)
+                w.draft(newer, drafting, _reassigned(fmt._plan()))
+                self.assertTrue(w.submit(newer, drafting)["ok"])
+                unread()
+                assert host(lambda kb, conn, newer=newer: kb.archive_task(conn, newer))
+                self.assertEqual(w.current().submission.predecessor, old.version, "archived, it still counts")
+                with self.refused("evidence_stale", use="credit"):
+                    roles.credit_assignment(build, run, BUILD)
+                fresh = w.issue(BUILD)
+                again = claim(fresh)
+                roles.deliver_assignment(fresh, again)
+                finish(fresh)
+                self.assertEqual(set(roles.credit_assignment(fresh, again, BUILD).terms.criteria), {"pair", "quiet", "ci"})
 
     def test_with_stores_no_card_is_created_on_terms_that_no_longer_hold(self) -> None:
         with world() as w:

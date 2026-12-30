@@ -22,7 +22,7 @@ from ..foundation.confined_fs import open_confined
 from ..foundation.run_files import DOCUMENT_MAX_BYTES, confined_document, private_names, read_private
 from ..foundation.store_kanban import WORKSTREAM_SELECT, read_task_row, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import StateUnknown
+from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
 from ..projections.plan_source import DefineResults, StoreFacts, define_origins, observe_results, origin_slugs
 from ..repos.plan_policy import registered_repository
 from ..verification.define_outputs import references_scenarios
@@ -31,7 +31,7 @@ from ..verification.definition import (
     EvidenceRefused, Origin, PastResult, Submission, bind_submission, check_running, credit, damaged, encode_submission,
     named_version, open_result, past_result, proven_chain, recover, unprovable,
 )
-from ..verification.plan_review import DEFINE, SYNTHESIS, NotReady, PlanRefused
+from ..verification.plan_review import DEFINE, SYNTHESIS, NotReady, PlanRefused, unread_producers
 from .common import facade
 from .plan_review import read_stores
 from .run_documents import board_file_id, publish_private, store_version
@@ -100,6 +100,15 @@ class Observed:
     facts: StoreFacts
     results: DefineResults
     completions: tuple[Completion, ...]  # of every Card that delivers a plan, by run; the producer's is the last
+    unread: tuple[str, ...]  # the Cards that deliver a plan by the Decision Trail, but not by this board read
+
+    def require_whole(self) -> None:
+        """Refuse to say which result is current, or what came before one, while a recorded Define Card is not read."""
+        if self.unread:
+            raise EvidenceRefused(MISSING, f"the Decision Trail records Define Card {', '.join(self.unread)}, but the board does "
+                                           "not show it as it was issued, so the Define results are not all known. Assign it to "
+                                           f"{WORKER_PROFILE} again or restore it from a backup, then try again. If "
+                                           "neither is possible, start a new Workstream.")
 
     def origin(self, card_id: str, run_id: int) -> Origin:
         found = define_origins(self.repo, self.facts, self.results).get(card_id)
@@ -129,7 +138,8 @@ def observe(workstream: str) -> Observed:
                               named_version(run.get("metadata")))
                    for card_id, (_, _, card) in results.cards.items() if card.kind in (DEFINE, SYNTHESIS)
                    for run in facts.runs.get(card_id, []) if run.get("outcome") == "completed"]
-    return Observed(repo, facts, results, tuple(sorted(completions, key=lambda done: done.run_id)))
+    return Observed(repo, facts, results, tuple(sorted(completions, key=lambda done: done.run_id)),
+                    unread_producers(facts.rows, [found for _, _, found in results.cards.values()]))
 
 
 def _documents(submission: Submission) -> Documents:
@@ -207,6 +217,7 @@ def retain_definition(card_id: str, run_id: Optional[int]) -> str:
         workstream = _running_workstream(card_id, run_id)
         assert run_id is not None
         seen = observe(workstream)
+        seen.require_whole()
         origin = seen.origin(card_id, run_id)
         if origin.board != board_file_id(resolve_kanban_db_path()):
             raise EvidenceRefused(FOREIGN, "the Workstream lives on another board than this run.")
@@ -222,6 +233,7 @@ def retain_definition(card_id: str, run_id: Optional[int]) -> str:
 
 def current_result(seen: Observed) -> CheckedResult:
     """The one result of ``seen`` that counts now."""
+    seen.require_whole()
     producer = seen.results.producer
     if isinstance(producer, NotReady):
         raise EvidenceRefused(UNAVAILABLE, producer.next_step)
@@ -245,8 +257,9 @@ def current_definition(workstream: str) -> CheckedResult:
 
 
 def definition_history(workstream: str) -> tuple[PastResult, ...]:
-    """Every completed Define run of ``workstream`` (oldest first) and what it submitted, gaps included. It shows what
-    happened and permits nothing."""
+    """Every completed Define run of ``workstream`` (oldest first) and what it submitted, gaps included; last, as run 0, each
+    recorded Define Card whose runs cannot be read. It shows what happened and permits nothing."""
     with evidence_reads():
+        seen = observe(workstream)
         return tuple(past_result(done, lambda version: read_receipt(workstream, version), _documents)
-                     for done in observe(workstream).completions)
+                     for done in (*seen.completions, *(Completion(card_id, 0, None, None) for card_id in seen.unread)))

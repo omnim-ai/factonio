@@ -247,8 +247,9 @@ def unprovable(exc: EvidenceRefused) -> EvidenceRefused:
 def proven_chain(completions: Sequence[Completion], receipt: Callable[[str], Optional[bytes]]) -> list[Submission]:
     """The submissions among ``completions`` (in run order) that each follow the one before. A completion that names none,
     another run's, or one checked against an older result than was there is provably no part of it and is left out. Refused
-    when one that may be a part cannot be proven."""
+    when one that may be a part cannot be proven, or when one follows a submission that no completion before it names."""
     chain: list[Submission] = []
+    known: set[Optional[str]] = {None}
     for completion in completions:
         if completion.version is None:
             continue
@@ -260,6 +261,9 @@ def proven_chain(completions: Sequence[Completion], receipt: Callable[[str], Opt
             raise unprovable(exc) from None
         if submission.predecessor == (chain[-1].version if chain else None):
             chain.append(submission)
+        elif submission.predecessor not in known:
+            raise unprovable(EvidenceRefused(MISSING, ""))
+        known.add(submission.version)
     return chain
 
 

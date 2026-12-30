@@ -126,6 +126,35 @@ class DesktopPlanCases(unittest.TestCase):
         rows = [issued, {**issued, "id": "d_2"}, {**issued, "id": "d_3", "card_id": "t_2"}, {**issued, "id": "d_4", "result": "failed"}]
         self.assertEqual(core.producer_origins(rows, "acme-svc"), {("t_1", core.DEFINE): ["d_1", "d_2"], ("t_2", core.DEFINE): ["d_3"]})
 
+    def test_a_recorded_producer_that_was_not_read_is_named(self) -> None:
+        def row(decision: str, card: str, phase: str = "define", result: str = "spawned", **evidence: Any) -> dict[str, Any]:
+            return {"decision": decision, "result": result, "phase": phase, "card_id": card, "evidence": evidence}
+
+        def card(card_id: str, kind: str = core.DEFINE) -> core.DefineFacts:
+            return core.DefineFacts(card_id, "done", kind, None, ())
+        a, b = row("start_workstream", "a", mode="feature"), row("spawn_revision", "b", mode="feature")
+        judged = row("spawn_arena", "j", judge_task_id="j", candidate_task_ids=["c", "d"])
+        waiting = row("spawn_arena", "c", judge_task_id=None, candidate_task_ids=["c", "d"])
+        cases: tuple[tuple[str, list[dict[str, Any]], list[core.DefineFacts], tuple[str, ...]], ...] = (
+            ("no history", [], [], ()), ("all read", [a, b], [card("a"), card("b")], ()),
+            ("the newest", [a, b], [card("a")], ("b",)), ("the first", [a, b], [card("b")], ("a",)),
+            ("each once", [b, a, b], [], ("b", "a")), ("an amendment", [a, row("spawn_amendment", "m")], [card("a")], ("m",)),
+            ("read as a report", [a], [card("a", core.INVESTIGATION)], ("a",)),
+            ("unreadable evidence", [{**a, "evidence": None}], [], ("a",)),
+            ("a Card without a row", [a], [card("a"), card("hand")], ()),
+            ("no plan is due", [a, row("start_workstream", "q", "build", mode="quick"), row("start_workstream", "i", mode="investigate"),
+                                row("spawn_arena", "x", "design", judge_task_id="x"), row("spawn_arena_judge", "y", "design"),
+                                row("spawn_arena", "z", "design", candidate_task_ids=["z"]), row("spawn_build", "u"),
+                                row("start_workstream", "f", result="failed"), row("spawn_arena", "g", result="failed", candidate_task_ids=["g"])],
+             [card("a")], ()),
+            ("a judge", [a, judged], [card("a")], ("j",)), ("a judge, not its candidates", [judged], [card("j", core.SYNTHESIS)], ()),
+            ("an unjudged Arena", [a, waiting], [card("a"), card("c", core.CANDIDATE)], ("d",)),
+            ("a report does not end its wait", [a, waiting, row("start_workstream", "i", mode="investigate")], [card("a")], ("c", "d")),
+            ("its later judge", [waiting, row("spawn_arena_judge", "j")], [], ("j",)), ("a Define after it", [waiting, a], [card("a")], ()))
+        for name, rows, cards, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(core.unread_producers(rows, cards), expected)
+
     def test_a_typed_result_is_decided_on_its_own_version(self) -> None:
         def state(result: Any, chosen: str) -> tuple[Optional[str], str]:
             plan = core.Plan(TARGET, result, submitted="f" * 64,

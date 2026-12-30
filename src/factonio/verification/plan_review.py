@@ -203,15 +203,40 @@ def producer_origins(rows: Iterable[Mapping[str, Any]], repo_slug: str) -> dict[
     """The ids of the rows behind each of the `proven_producers`."""
     found: dict[tuple[str, str], list[str]] = {}
     for row in rows:
-        kind = ORIGIN_KINDS.get(str(row.get("decision")))
-        if kind is None or row.get("result") != "spawned" or row.get("repo_slug") != repo_slug:
-            continue
-        evidence = row.get("evidence")
-        card = evidence.get("judge_task_id") if row["decision"] == "spawn_arena" and isinstance(evidence, Mapping) \
-            else row.get("card_id")
-        if isinstance(card, str) and card:
-            found.setdefault((card, kind), []).append(str(row.get("id")))
+        producer = _spawned_producer(row)
+        if producer is not None and row.get("repo_slug") == repo_slug:
+            found.setdefault(producer, []).append(str(row.get("id")))
     return found
+
+
+def _spawned_producer(row: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+    kind = ORIGIN_KINDS.get(str(row.get("decision")))
+    if kind is None or row.get("result") != "spawned":
+        return None
+    evidence = row.get("evidence")
+    card = evidence.get("judge_task_id") if row["decision"] == "spawn_arena" and isinstance(evidence, Mapping) \
+        else row.get("card_id")
+    return (card, kind) if isinstance(card, str) and card else None
+
+
+def unread_producers(rows: Iterable[Mapping[str, Any]], cards: Sequence[DefineFacts]) -> tuple[str, ...]:
+    """The Cards a Workstream's ``rows`` (append order) record as spawned to deliver its plan that ``cards`` lacks or holds
+    as another kind. Until each is read, which result is current, or whether there was an earlier one, is unknown. The
+    candidates of an Arena count while no later producer is recorded: they alone show that it still waits for its judge."""
+    recorded: list[tuple[str, str]] = []
+    waiting: list[tuple[str, str]] = []
+    for row in rows:
+        evidence = row.get("evidence")
+        declared: Mapping[str, Any] = evidence if isinstance(evidence, Mapping) else {}
+        if row.get("phase") != "define" or declared.get("mode") == "investigate":
+            continue  # a direct Build, a Design or a report delivers no plan
+        producer = _spawned_producer(row)
+        if producer is not None:
+            recorded, waiting = [*recorded, producer], []
+        elif row.get("decision") == "spawn_arena" and row.get("result") == "spawned":
+            waiting += [(str(card), CANDIDATE) for card in declared.get("candidate_task_ids") or ()]
+    read = {(card.card_id, card.kind) for card in cards}
+    return tuple(dict.fromkeys(card_id for card_id, kind in (*recorded, *waiting) if (card_id, kind) not in read))
 
 
 def _unjudged_arena(newer: Sequence[DefineFacts]) -> bool:

@@ -106,7 +106,9 @@ the evidence layer below, which no online command, hook or spawn calls yet.
 A result follows the ones before it, and criterion IDs are checked along that chain. A completion is
 provably no part of it when it names another run's receipt or was checked against an older result than was there. It is never
 credited and no older result stands in for it, but the next Define run may follow the last proven one. A receipt that is missing, damaged or of an
-unclear origin may have been valid, so it blocks until it is restored. A draft counts only if its three files were there
+unclear origin may have been valid, so it blocks until it is restored. The board read returns only the Cards Factonio's worker
+is assigned, so `plan_review.unread_producers` compares it with the Define spawns in the Decision Trail. While a recorded
+Card is reassigned, deleted or changed, no result is current and none can follow, but history stays readable. A draft counts only if its three files were there
 together.
 
 `plan_review.current_producer` still decides which Define run is current, and `plan_review` alone decides owner consent, on the
