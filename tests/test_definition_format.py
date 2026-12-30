@@ -562,6 +562,36 @@ class TestCommand(unittest.TestCase):
                 code, out, err = self.run_command(*argv, stdin=stdin)
                 self.assertEqual((code, out, err.startswith("refused: "), "secret" in err), (1, "", True, False), err)
 
+    def test_a_unit_contract_is_printed_whole_up_to_the_document_limit(self):
+        def receipt(outcome: str) -> bytes:
+            return RECEIPT.replace("The receipt is visible.", outcome).encode()
+
+        too_large = (1, "", "refused: view_too_large: the contract of this Unit would be larger than 1 MiB.\n")
+        self.assertEqual(self.run_command("public", "print", stdin=receipt("Receipt " + "`" * 400_000)), too_large)
+        for wide, ticks in ((0, 340_000), (100_000, 280_000)):  # quoting repeats the run of ticks before and after the text
+            def contract(fill: int, wide: int = wide, ticks: int = ticks) -> tuple[str, str]:
+                text, quote = "a" + "é" * wide + "`" * ticks + "a" * fill, "`" * (ticks + 1)
+                return text, RECEIPT_CONTRACT.replace("`The receipt is visible.`", f"{quote}{text}{quote}")
+
+            for size in (1_048_575, 1_048_576, 1_048_577):
+                text, expected = contract(size - len(contract(0)[1].encode()))
+                with self.subTest(wide=wide, size=size):
+                    self.assertEqual(len(expected.encode()), size)
+                    found = self.run_command("public", "print", stdin=receipt(text))
+                    self.assertTrue(found == ((0, expected, "") if size <= 1_048_576 else too_large), found[::2])
+
+    def test_only_the_documents_a_command_generates_count_for_its_limit(self):
+        self.run_command("render-definition", str(self.dir))
+        plan = _edited(_set(C, 2, "outcome", "`" * 400_000))  # of `help` alone
+        self.write(plan)
+        for action in ("render-definition", "check-definition"):
+            self.refused(action, "view_too_large: spec.md would be larger than 1 MiB.")
+        stdin, small = json.dumps(plan).encode(), _views(_plan())
+        self.assertEqual(self.run_command("validate", stdin=stdin), (0, "valid\n", ""))
+        for unit in ("save", "load"):
+            self.assertEqual(self.run_command("public", unit, stdin=stdin), (0, small[unit], ""))
+        self.assertEqual(self.run_command("public", "help", stdin=stdin)[:2], (1, ""))
+
     def test_render_and_check_follow_the_definition_only(self):
         self.refused("check-definition", "view_differs: spec.md")
         for _ in range(2):

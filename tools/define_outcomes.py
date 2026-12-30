@@ -13,6 +13,7 @@ Usage, for a typed definition, which no Card or gate reads yet:
 
 Exit 0 on success, 1 with the reasons on stderr when refused, 2 on a usage error. A refusal leaves the previous documents
 as they were, or says `views_unrestored`. No command writes anything else, needs a board or a forge, runs a submitted check, or repeats what it refused.
+`validate` checks the definition alone: a document generated from it can still be refused as larger than 1 MiB.
 `render` and `check` decide with `verification.define_outputs`, as the Define handoff and the plan review do, and need
 markdown-it-py (the Hermes environment has it). The others decide with `verification.definition`.
 """
@@ -81,6 +82,13 @@ def _print(text: str) -> None:
     sys.stdout.buffer.flush()
 
 
+def _bounded(name: str, text: str) -> str:
+    """The generated document ``text``, refused when its UTF-8 bytes exceed the limit every public document has."""
+    if len(text.encode("utf-8")) > _load("foundation.run_files").DOCUMENT_MAX_BYTES:
+        raise _load("verification.definition").DefinitionRefused(f"view_too_large: {name} would be larger than 1 MiB.")
+    return text
+
+
 def _validate(_: str) -> list[str]:
     _load("verification.definition").decode_definition(_submitted())
     _print("valid\n")
@@ -89,7 +97,7 @@ def _validate(_: str) -> list[str]:
 
 def _public(unit: str) -> list[str]:
     typed = _load("verification.definition")
-    _print(typed.unit_acceptance_view(typed.decode_definition(_submitted()), unit))
+    _print(_bounded("the contract of this Unit", typed.unit_acceptance_view(typed.decode_definition(_submitted()), unit)))
     return []
 
 
@@ -103,9 +111,7 @@ def _views(directory: Path) -> tuple[str, dict[str, str]]:
     definition = typed.decode_definition(source.encode("utf-8"))
     texts = dict(zip(_VIEWS, (typed.specification_view(definition), typed.acceptance_view(definition)), strict=True))
     for name, text in texts.items():
-        if len(text.encode("utf-8")) > files.DOCUMENT_MAX_BYTES:
-            raise typed.DefinitionRefused(f"view_too_large: {name} would be larger than 1 MiB.")
-        if _load("verification.define_outputs").references_scenarios(text, directory / "holdout", entries):
+        if _load("verification.define_outputs").references_scenarios(_bounded(name, text), directory / "holdout", entries):
             raise typed.DefinitionRefused("definition_references_private_material: the definition names private verification "
                                           "material; describe the behaviour instead.")
     return source, texts
