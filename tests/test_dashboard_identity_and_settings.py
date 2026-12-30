@@ -1073,6 +1073,45 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
             self.assertEqual([c.kwargs["panel_id"] for c in ev.call_args_list], ["vp_abcdef", "vp_8c9d16e48b", "vp_" + "0" * 32])
 
 
+# Every name each `dashboard/schemas*.py` imports for type checkers only: one (sibling, names in order) per guard.
+_TYPE_ONLY_IMPORTS = {
+    "schemas": [
+        ("schemas_status", (
+            "DecisionHostChoiceResponse DecisionHostChoiceV1 DecisionHostProbeResponse DecisionHostProbeV1 "
+            "DecisionHostReceiptV1 DecisionSupportReportV1 DecisionSupportV1 StatusResponse")),
+        ("schemas_actions", (
+            "ActionInputV2 ActionV2 MergeOnlyLimitRequest MergeOnlyLimitResponse PlanDecisionRequest "
+            "PlanDecisionResponse PromiseApprovalRequest PromiseApprovalResponse SpecialistAttemptV2 "
+            "SpecialistRerunError SpecialistRerunErrorDetail SpecialistRerunRequest SpecialistRerunResponse")),
+        ("schemas_history", (
+            "CardV2 CrashStopV2 DisplayStatusV2 EarlierRunV2 StageHintV2 _check_stage_hints InterventionAnswerV2 "
+            "MechanicalRoundV2 MechanicalRunV2 RejectionChoiceV2 RejectionDecisionResponse RetryAssessmentV2 "
+            "RetryDecisionResponseV2 RunCountsV2 WorkerAnswerRequest WorkerAnswerResponse RetryDecisionV2 "
+            "RetryInventoryItemV2 RetryLimitDetailV2 RetryLimitV2 RetrySummaryV2 RoundV2")),
+        ("schemas_dependencies", (
+            "DependencyNodeV2 DependencyPlanV2 QueueParentV2 QueueReasonV2 _check_dependencies")),
+        ("schemas_resources", (
+            "ResourceConfirmRequest ResourceHolderV2 ResourceLimitV2 ResourcePoolV2 ResourcePreviewRequest "
+            "ResourceReplacementResponse ResourcesResponse ResourceWaiterV2")),
+        ("schemas_sidebar", (
+            "SidebarBoxV2 SidebarDiffV2 SidebarReviewersV2 SidebarReviewerV2 SidebarRoundsV2 SidebarStageV2 "
+            "UnitSidebarV2")),
+        ("schemas_work", (
+            "WorkActiveResponse WorkAllResponse WorkDoneEntryV2 WorkDoneRequest WorkDoneResponse WorkDoneResultV2 "
+            "WorkDoneReviewResponse WorkGroupV2 WorkItemRefV2 WorkOutsideV2 WorkPlannedV2 WorkProgressV2 WorkRowV2 "
+            "WorkUnitRefV2 WorkViewV2 WorkWeekV2 _check_work_view")),
+    ],
+    "schemas_history": [("schemas", "_FINITE_WIRE _UNIT_STAGES ActionV2 StageStatusV2 ToneV2 _non_blank_text _Wire")],
+    "schemas_dependencies": [("schemas", "_Wire")],
+    "schemas_insights": [],
+    "schemas_status": [("schemas", "AttentionSummaryV2 _Wire")],
+    "schemas_actions": [("schemas", "_check_disabled_reason _check_endpoint _non_blank_text _Wire")],
+    "schemas_resources": [("schemas", "_Wire")],
+    "schemas_sidebar": [("schemas", "_UNIT_STAGES UnitStageV2 _Wire")],
+    "schemas_work": [("schemas", "InboxLaneV2 WorkstreamStatusV2 _Wire _non_blank")],
+}
+
+
 class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
 
@@ -1274,26 +1313,36 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
             self.assertIs(sys.modules[fresh._schemas.__name__], fresh._schemas)
             self.assertEqual(Path(fresh._schemas.__file__).resolve(), schemas_path)
             self.assertEqual(fresh._schemas.API_VERSION, 1)
-        history_path = schemas_path.with_name("schemas_history.py")
         self.assertEqual(fresh._schemas.MechanicalRoundV2.__module__, fresh._schemas.__name__)  # run in its namespace
         self.assertEqual(fresh._schemas.DependencyPlanV2.__module__, fresh._schemas.__name__)
         self.assertEqual(fresh._schemas.StatusResponse.__module__, fresh._schemas.__name__)
         self.assertEqual(fresh._schemas.ResourcesResponse.__module__, fresh._schemas.__name__)
         self.assertTrue(fresh._schemas.__doc__.startswith("Pydantic wire schemas"))  # the sibling keeps its docstring
-        for path, typing_only, allowed in (
-                (schemas_path, ["dashboard.schemas_status", "dashboard.schemas_actions", "dashboard.schemas_history", "dashboard.schemas_dependencies", "dashboard.schemas_resources", "dashboard.schemas_sidebar", "dashboard.schemas_work"],
-                 {"importlib", "pathlib", "sys"}),
-                (history_path, ["dashboard.schemas"], set()), (schemas_path.with_name("schemas_dependencies.py"), ["dashboard.schemas"], set()),
-                (schemas_path.with_name("schemas_insights.py"), [], set()),
-                (schemas_path.with_name("schemas_status.py"), ["dashboard.schemas"], set()),
-                (schemas_path.with_name("schemas_actions.py"), ["dashboard.schemas"], set()),
-                (schemas_path.with_name("schemas_resources.py"), ["dashboard.schemas"], set()),
-                (schemas_path.with_name("schemas_sidebar.py"), ["dashboard.schemas"], set()),
-                (schemas_path.with_name("schemas_work.py"), ["dashboard.schemas"], set())):
+        for stem, type_only in _TYPE_ONLY_IMPORTS.items():
+            path, allowed = schemas_path.with_name(f"{stem}.py"), {"importlib", "pathlib", "sys"} if stem == "schemas" else set()
             tree = ast.parse(path.read_text(encoding="utf-8"))
             guarded = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING"]
-            self.assertEqual([(n.body[0].module, n.orelse) for n in guarded if isinstance(n.body[0], ast.ImportFrom)
-                              and len(n.body) == 1], [(m, []) for m in typing_only], path)  # mypy-only sibling names
+            for guard in guarded:  # sibling names only, in any number of import statements
+                self.assertEqual([ast.unparse(n) for n in guard.body if not isinstance(n, ast.ImportFrom) or n.level], [], path)
+                self.assertEqual(guard.orelse, [], path)
+            self.assertEqual([[(n.module, a.name, a.asname or a.name) for n in guard.body for a in n.names] for guard in guarded],
+                             [[(f"dashboard.{sibling}", name, name) for name in names.split()] for sibling, names in type_only], path)
+            names = [(a.name, a.asname or a.name) for guard in guarded for n in guard.body for a in n.names]
+            self.assertEqual(len({bound for _, bound in names}), len(names), path)
+            for name, bound in names:
+                self.assertTrue(hasattr(fresh._schemas, name), f"{path}: {name}")
+                self.assertIs(getattr(fresh._schemas, bound, None), getattr(fresh._schemas, name), f"{path}: {bound}")
+            runtime = [n for top in tree.body if top not in guarded for n in ast.walk(top)]
+            loaded = {n.id for n in runtime if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            stored = {n.id for n in runtime if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+            stored |= {name for n in runtime if not isinstance(n, (ast.alias, ast.keyword))  # def, class, argument, `as`, pattern
+                       for name in (getattr(n, field, None) for field in ("name", "arg", "rest")) if isinstance(name, str)}
+            self.assertNotIn("TYPE_CHECKING", stored, path)
+            own = stored | {(a.asname or a.name).split(".")[0] for n in runtime if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+            siblings = {bound for _, bound in names}
+            self.assertEqual(own & siblings, set(), path)  # never rebound at runtime
+            shared = {name for name in vars(fresh._schemas) if not name.startswith("__")}  # any other unknown name is the linter's
+            self.assertEqual((loaded & shared) - own - siblings, set(), path)  # a sibling's name in use is imported here
             roots = {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
                      for n in ast.walk(ast.Module(body=[n for n in tree.body if n not in guarded], type_ignores=[]))
                      if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
