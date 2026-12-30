@@ -564,15 +564,20 @@ def _tools() -> dict[str, dict[str, Any]]:
     return ctx.tools
 
 
-def _cli() -> Callable[..., tuple[int, str, str]]:
-    """The registered `hermes factonio` CLI run in-process: ``run(*argv) -> (exit_code, stdout, stderr)``."""
+def _cli_entry() -> tuple[dict[str, Any], argparse.ArgumentParser]:
+    """The registered `hermes factonio` command and its parser."""
     from factonio.entrypoints.commands import register_cli
 
     ctx = _FakeCtx()
     register_cli(ctx, PLUGIN_ROOT)
-    entry = ctx.cli["factonio"]
     parser = argparse.ArgumentParser(prog="hermes factonio")
-    entry["setup_fn"](parser)
+    ctx.cli["factonio"]["setup_fn"](parser)
+    return ctx.cli["factonio"], parser
+
+
+def _cli() -> Callable[..., tuple[int, str, str]]:
+    """The registered `hermes factonio` CLI run in-process: ``run(*argv) -> (exit_code, stdout, stderr)``."""
+    entry, parser = _cli_entry()
 
     def run(*argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
