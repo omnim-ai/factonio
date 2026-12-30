@@ -9,6 +9,7 @@ version with the run's completion. `current_definition` starts again from the bo
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
@@ -27,8 +28,8 @@ from ..repos.plan_policy import registered_repository
 from ..verification.define_outputs import references_scenarios
 from ..verification.definition import (
     AMBIGUOUS, CONFLICT, FOREIGN, MISSING, UNAVAILABLE, CheckedResult, Completion, Definition, DefinitionRefused, Documents,
-    EvidenceRefused, Origin, PastResult, Submission, bind_submission, check_running, credit, encode_submission, named_version,
-    open_result, past_result, proven_chain, recover, unprovable,
+    EvidenceRefused, Origin, PastResult, Submission, bind_submission, check_running, credit, damaged, encode_submission,
+    named_version, open_result, past_result, proven_chain, recover, unprovable,
 )
 from ..verification.plan_review import DEFINE, SYNTHESIS, NotReady, PlanRefused
 from .common import facade
@@ -70,18 +71,25 @@ def read_receipt(workstream: str, name: str) -> Optional[bytes]:
         return None
 
 
-def write_receipt(workstream: str, name: str, receipt: bytes) -> None:
-    """Store ``receipt`` once. The same receipt again changes nothing; another one under its name is refused and kept."""
-    publish_private(run_file(workstream, "definition-receipts", name), receipt)
+def write_receipt(workstream: str, name: str, receipt: bytes,
+                  held: Optional[contextlib.AbstractContextManager[None]] = None) -> None:
+    """Store ``receipt`` once. The same receipt again changes nothing; another one under its name is refused and kept.
+    ``held`` is entered first: it refuses, or keeps what the receipt says true until the receipt is on disk."""
+    with held or contextlib.nullcontext():
+        publish_private(run_file(workstream, "definition-receipts", name), receipt)
     if read_receipt(workstream, name) != receipt:
         raise EvidenceRefused(CONFLICT, "another receipt is stored under this identity. Nothing was replaced.")
 
 
 def read_version(workstream: str, sha256: str) -> bytes:
+    """The stored document ``sha256`` names; refused unless the bytes returned are exactly those."""
     try:
-        return read_private(get_root_hermes_home_path(), version_file(workstream, sha256), DOCUMENT_MAX_BYTES)
+        data = read_private(get_root_hermes_home_path(), version_file(workstream, sha256), DOCUMENT_MAX_BYTES)
     except OSError:
         raise EvidenceRefused(MISSING, "a stored document is missing or cannot be read.") from None
+    if hashlib.sha256(data).hexdigest() != sha256:
+        damaged()
+    return data
 
 
 @dataclass(frozen=True)

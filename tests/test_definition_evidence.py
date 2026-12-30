@@ -56,7 +56,6 @@ def _reassigned(plan: Plan) -> Plan:
     [moved] = [c for c in out["criteria"] if c["id"] == "saves"]
     assert moved["scope"] == {"units": ["save"]}
     moved["scope"] = {"units": ["help"]}
-    out["criteria"].append(fmt._criterion("still", "Still saves.", {"units": ["save"]}))
     return out
 
 
@@ -157,6 +156,13 @@ class World:
                 body="## Factonio Card\n" + "\n".join(lines) + f"\n{stamp}\n## Unit\nwork\n", parents=says["parents"],
                 fence=prepared.fence if prepared else None))
 
+    def checks(self) -> list[Request]:
+        """The requests that check a Build this completes first: Code, then Behavior of one Unit and combined."""
+        build = self.issue(BUILD)
+        roles.deliver_assignment(build, claim(build))
+        finish(build)
+        return [replace(request, subject=replace(REVIEWED, parents=frozenset({build}))) for request in (CODE, BEHAVIOR, COMBINED)]
+
     def issue(self, request: Request) -> str:
         return self.card(roles.prepare_assignment(self.ws, request), request)
 
@@ -178,6 +184,10 @@ def sql(statement: str, *params: Any) -> None:
         with conn:
             conn.execute(statement, params)
     host(run)
+
+
+def cards() -> int:
+    return int(host(lambda _, conn: conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]))
 
 
 def claim(card: str) -> int:
@@ -861,8 +871,10 @@ class TestRoleBinding(_Evidence):
     def test_fresh_reviews_follow_the_declared_owner_and_never_the_words(self) -> None:
         # Producer facts are equal here, so only the content differs.
         owned = {"save": {"pair", "saves", "quiet", "ci"}, "load": {"pair", "quiet", "ci"}, "help": {"helps", "quiet", "ci"}}
-        moved = {**owned, "save": {"pair", "still", "quiet", "ci"}, "help": {"helps", "saves", "quiet", "ci"}}
+        moved = {**owned, "save": {"pair", "quiet", "ci"}, "help": {"helps", "saves", "quiet", "ci"}}
         plan = fmt._plan()
+        scopeless = [[(c["id"], c["outcome"], c["kind"]) for c in p["criteria"]] for p in (plan, _reassigned(plan))]
+        self.assertEqual(scopeless[0], scopeless[1], "the same criteria in the same words: only an owner moved")
         for name, variant, expected in (("unchanged", plan, owned), ("wording", _reworded(plan), owned), ("owner", _reassigned(plan), moved)):
             for unit, criteria in expected.items():
                 with self.subTest(name, unit=unit):
@@ -962,6 +974,108 @@ class TestRoleBinding(_Evidence):
                     roles.deliver_assignment(card, run)
             roles.deliver_assignment(card, run)
 
+    def test_with_stores_a_damaged_public_view_is_never_issued_delivered_or_credited(self) -> None:
+        with world() as w:
+            w.defined(fmt._plan())
+            submitted = w.current().documents
+            for request in w.checks()[1:]:
+                prepared = roles.prepare_assignment(w.ws, request)
+                view, whole = prepared.view, prepared.view.read_bytes()
+                self.assertNotIn(whole, (submitted.specification, submitted.acceptance), "a file only this scope reads")
+                before = cards(), w.receipts()
+                with replaced(view, whole + b"\n"), self.refused("evidence_damaged", use="create", request=request):
+                    w.card(prepared, request)
+                self.assertEqual((cards(), w.receipts()), before)
+                card, other = w.card(prepared, request), w.issue(request)
+                run, unserved = claim(card), claim(other)
+                before = cards(), w.receipts()
+                with replaced(view, whole + b"\n"):
+                    with self.refused("evidence_damaged", use="verify", request=request):
+                        roles.verify_assignment(card, request)
+                    with self.refused("evidence_damaged", use="deliver", request=request):
+                        roles.deliver_assignment(other, unserved)
+                self.assertEqual((cards(), w.receipts()), before)
+                finish(other)
+                with self.refused("evidence_missing", use="credit after a refused delivery", request=request):
+                    roles.credit_assignment(other, unserved, request)
+                made, real, reads = roles.verify_assignment(card, request), store.read_private, []
+
+                def once(root: Path, path: Path, limit: int, view: Path = view, whole: bytes = whole, real: Any = real,
+                         reads: list[bytes] = reads) -> bytes:
+                    found = bytes(real(root, path, limit))
+                    if path == view:
+                        reads.append(found)
+                        path.chmod(0o600)
+                        path.write_bytes(whole + b"\n")
+                    return found
+                with replaced(view, whole), mock.patch.object(store, "read_private", side_effect=once):
+                    self.assertEqual(roles.deliver_assignment(card, run), (made, whole), "the bytes that were checked")
+                self.assertEqual(reads, [whole])
+                with replaced(view, whole + b"\n"), self.refused("evidence_damaged", use="replay", request=request):
+                    roles.deliver_assignment(card, run)
+                self.assertEqual(roles.deliver_assignment(card, run), (made, whole), "restored")
+                finish(card)
+                with replaced(view, whole + b"\n"), self.refused("evidence_damaged", use="credit", request=request):
+                    roles.credit_assignment(card, run, request)
+                self.assertEqual(roles.credit_assignment(card, run, request), made)
+
+    def test_with_stores_a_run_that_ends_before_its_receipt_is_written_never_earns_one(self) -> None:
+        with world() as w:
+            w.defined(fmt._plan())
+            for request in (BUILD, *w.checks()):
+                for late in (False, True):
+                    with self.subTest(request=request, late=late):
+                        card = w.issue(request)
+                        run, before, real = claim(card), w.receipts(), roles.write_receipt
+
+                        def racing(*args: Any, card: str = card, real: Any = real) -> None:
+                            finish(card)
+                            real(*args)
+                        if not late:
+                            finish(card)
+                        with mock.patch.object(roles, "write_receipt", side_effect=racing) as wrote, \
+                                self.refused("evidence_foreign", use="deliver"):
+                            roles.deliver_assignment(card, run)
+                        self.assertEqual((wrote.call_count, w.receipts()), (int(late), before))
+                        with self.refused("evidence_missing", use="credit"):
+                            roles.credit_assignment(card, run, request)
+                        self.assertEqual(_read_again("from factonio.orchestrator.definition_assignments import assignment_history as h\n"
+                                                     f"print(h({card!r}).received)"), f"{{{run}: 'evidence_missing'}}")
+            card = w.issue(BUILD)
+            first, real, again = claim(card), roles.write_receipt, []
+
+            def restarted(*args: Any) -> None:
+                crash(card)
+                again.append(claim(card))
+                real(*args)
+            before = w.receipts()
+            with mock.patch.object(roles, "write_receipt", side_effect=restarted), self.refused("evidence_foreign", use="next run"):
+                roles.deliver_assignment(card, first)
+            self.assertEqual(w.receipts(), before)
+            made, _ = roles.deliver_assignment(card, again[0])
+            finish(card)
+            self.assertEqual(roles.credit_assignment(card, again[0], BUILD), made)
+            self.assertEqual(roles.assignment_history(card).received, {first: "evidence_missing", again[0]: None})
+
+    def test_with_stores_a_completion_during_the_receipt_waits_for_it(self) -> None:
+        with world() as w, ThreadPoolExecutor(1) as pool:
+            w.defined(fmt._plan())
+            for request in (BUILD, *w.checks()):
+                with self.subTest(request=request):
+                    card = w.issue(request)
+                    run, real, ending = claim(card), store.publish_private, []
+
+                    def racing(path: Path, data: bytes, card: str = card, real: Any = real, ending: list[Any] = ending) -> None:
+                        ending.append(pool.submit(finish, card))
+                        with self.assertRaises(TimeoutError, msg="completed while its receipt was still being written"):
+                            ending[0].result(0.3)
+                        real(path, data)
+                    with mock.patch.object(store, "publish_private", side_effect=racing):
+                        made, _ = roles.deliver_assignment(card, run)
+                    ending[0].result(60)
+                    self.assertIn(f"{made.id}.{run}", w.receipts())
+                    self.assertEqual(roles.credit_assignment(card, run, request), made)
+
     def test_with_stores_a_new_plan_ends_every_assignment_even_with_equal_text(self) -> None:
         load = replace(BUILD, delivery=UnitDelivery("load"))
         checked = replace(BEHAVIOR, delivery=UnitDelivery("load"))
@@ -988,8 +1102,6 @@ class TestRoleBinding(_Evidence):
                 self.assertEqual(fresh.terms.view_sha256 == old.terms.view_sha256, name != "wording")
 
     def test_with_stores_no_card_is_created_on_terms_that_no_longer_hold(self) -> None:
-        def cards() -> int:
-            return int(host(lambda _, conn: conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]))
         with world() as w:
             w.defined(fmt._plan())
             prepared = roles.prepare_assignment(w.ws, BUILD)

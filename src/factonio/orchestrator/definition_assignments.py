@@ -9,14 +9,15 @@ that. `credit_assignment` is what a later step asks before it relies on that run
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ..foundation.store_kanban import WORKSTREAM_SELECT, board_file, open_board_ro, read_snapshot
+from ..foundation.store_kanban import WORKSTREAM_SELECT, board_file, board_txn, open_board, open_board_ro, read_snapshot
 from ..metrics.kpi import card_expected_head
 from ..verification.definition import (
     AMBIGUOUS, MISSING, STALE, Admission, Assignment, CardFacts, CheckedResult, EvidenceRefused, Request, Terms, check_card,
@@ -137,6 +138,16 @@ def verify_assignment(card_id: str, request: Request) -> Assignment:
         return assignment
 
 
+@contextlib.contextmanager
+def _still_running(card_id: str, run_id: int) -> Iterator[None]:
+    """``run_id`` is active on ``card_id`` and stays so inside: a completion needs the same board write lock, so it is
+    committed before this check, which then refuses, or after the block."""
+    with open_board() as conn, board_txn(conn):
+        row, _ = _card(conn, card_id)
+        check_running(row["status"], row["current_run_id"], run_id)
+        yield
+
+
 def deliver_assignment(card_id: str, run_id: int) -> tuple[Assignment, bytes]:
     """The assignment of ``card_id`` and its exact document, for its active run ``run_id``, which is recorded as having
     received them. The same run may ask again; no other run gains anything from its receipt."""
@@ -144,7 +155,8 @@ def deliver_assignment(card_id: str, run_id: int) -> tuple[Assignment, bytes]:
         issued = _issued(card_id)
         check_running(issued.row["status"], issued.row["current_run_id"], run_id)
         assignment = issued.assignment
-        write_receipt(assignment.terms.workstream, f"{assignment.id}.{run_id}", consumption(assignment, run_id))
+        write_receipt(assignment.terms.workstream, f"{assignment.id}.{run_id}", consumption(assignment, run_id),
+                      _still_running(card_id, run_id))
         return assignment, issued.view
 
 

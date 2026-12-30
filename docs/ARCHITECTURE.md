@@ -101,7 +101,7 @@ the evidence layer below, which no online command, hook or spawn calls yet.
 | Question about a typed plan | Pure decision | What stores and reads it |
 | --- | --- | --- |
 | Which run delivered it, and is it the current one? | `submission.py`: a receipt binds the exact bytes to the board, Repository, Workstream, reserved Trail row, Card, run and the version before it. It counts only when the completion of that same run names it. | [definition_submissions.py](../src/factonio/orchestrator/definition_submissions.py) |
-| Which Card and run got which part of it? | `assignment.py`: a receipt binds one role's exact document to one Card, its scope, target and admission, and a second one to the run that received it. | [definition_assignments.py](../src/factonio/orchestrator/definition_assignments.py) |
+| Which Card and run got which part of it? | `assignment.py`: a receipt binds one role's exact document to one Card, its scope, target and admission, and a second one to the run that received it, written only while that run is still active. | [definition_assignments.py](../src/factonio/orchestrator/definition_assignments.py) |
 
 A result follows the ones before it, and criterion IDs are checked along that chain. A completion is
 provably no part of it when it names another run's receipt or was checked against an older result than was there. It is never
