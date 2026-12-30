@@ -96,6 +96,7 @@ from .settings import (
     load_yaml_text,
     read_plugin_settings_strict as read_plugin_settings_strict,
     registered_entry,
+    registry_entries,
     repos_store_file,
     repos_store_lock_path,
     repos_store_path as repos_store_path,
@@ -306,7 +307,7 @@ def write_repos_store(repos: Mapping[str, Any]) -> None:
     """
     import json
 
-    payload = json.dumps(dict(repos), indent=2, sort_keys=True)
+    payload = json.dumps(registry_entries(repos), indent=2, sort_keys=True)
     with repos_store_lock():
         path = repos_store_file()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -394,15 +395,14 @@ def save_settings(updates: Mapping[str, Any], *, config_path: Optional[Path] = N
 
 
 def list_repos() -> dict[str, dict[str, Any]]:
-    """Return registered repositories keyed by slug (config.yaml merged with plugin-data/repos.json).
+    """Merge root settings and repos.json by slug so workers see the orchestrator's registry.
 
-    Always reads the root profile's settings so worker profiles see the same canonical
-    store as the orchestrator. Returned dicts are deep copies, safe for callers to mutate.
+    Returned dicts are deep copies, safe for callers to mutate.
     """
     from_cfg = load_settings(use_root=True).get("repos")
     merged: dict[str, dict[str, Any]] = copy.deepcopy(dict(from_cfg)) if isinstance(from_cfg, dict) else {}
     merged.update(copy.deepcopy(_read_repos_store()))
-    return merged
+    return registry_entries(merged)
 
 
 def get_repo(slug_or_full: str, repos: Optional[dict[str, dict[str, Any]]] = None) -> Optional[dict[str, Any]]:

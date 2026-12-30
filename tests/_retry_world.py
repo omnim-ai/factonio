@@ -90,22 +90,19 @@ def edit(sql: str, *params: Any) -> None:
 class RetryWorld:
     """``unit`` (``None``: implicit) in a ``mode`` Workstream, its newest Build rejected at the limit and its assessment
     done with ``choice``. ``driver``: who follows the assessment Card (``none``, ``local``, ``tui`` or ``ambiguous``).
-    ``forge``: its Builds delivered Change 7 there, else a local branch. ``bound``: a hosted Repository whose Workstream
-    builds on the local integration branch ``integ``, so it delivers a local branch and no Change. ``review`` runs once the
+    ``forge``: its Builds delivered Change 7 there, else a local branch. ``review`` runs once the
     newest Build reported its delivery and gives the target fields in which its Verify round differs from it."""
 
     def __init__(self, home: Path, *, unit: Optional[str], mode: str, choice: str, driver: str, forge: Any,
-                 bound: bool = False, review: Optional[Callable[[RetryWorld], dict[str, Any]]] = None) -> None:
+                 review: Optional[Callable[[RetryWorld], dict[str, Any]]] = None) -> None:
         self.home, self.unit, self.mode, self.choice, self.forge = home, unit, mode, choice, forge
         self.repo = home / "dev" / "svc"
-        self.local, self.base = forge is None or bound, "integ" if bound else "main"
+        self.local, self.base = forge is None, "main"
         _register(home, max_retries=1, publish_policy="ask" if forge is None else "auto", merge_policy="ask",
                   **({"forge": "gitlab"} if isinstance(forge, Glab) else {}))
         _set_repo_field("acme-svc", specialist_reviewers=[])
         _mode(mode)
         self._checkout()
-        if bound:
-            self._bind()
         if mode == "feature":
             _seed([_define_card()], {})
         self.head = ""
@@ -126,16 +123,6 @@ class RetryWorld:
         _write(self.repo, "a.py", "a = 1\n")
         _commit_all(self.repo, "base")
         _git(self.repo, "branch", BRANCH)
-
-    def _bind(self) -> None:
-        from factonio import trail as store
-        from factonio.repos import get_repo
-        from factonio.repos.pause_gate import fork_context
-
-        _git(self.repo, "branch", self.base)
-        _set_repo_field("acme-svc", integration_remote="fork", integration_repo="me/svc")
-        store.log_decision("integration_binding", workstream=WS, repo_slug="acme-svc", phase="gate", actor="human", result="bound",
-                           evidence={"integration_branch": self.base, "integration_fork": fork_context(get_repo(REPO))})
 
     def advance(self, text: str) -> str:
         """One more commit on the reviewed branch; its id."""
@@ -409,7 +396,7 @@ def race(*drains: Callable[[], Any], by_hand: Sequence[Callable[[], Any]] = (), 
 
 @contextlib.contextmanager
 def retry_world(*, unit: Optional[str] = "u1", mode: str = "feature", choice: str = "complete_fix",
-                driver: str = "local", hosted: bool | str = False, owner: bool = False, bound: bool = False,
+                driver: str = "local", hosted: bool | str = False, owner: bool = False,
                 review: Optional[Callable[[RetryWorld], dict[str, Any]]] = None) -> Iterator[RetryWorld]:
     """``owner``: the isolated home keeps no worker identity, for the suite of the owner's own writes. ``hosted``: on GitHub,
     or on ``"gitlab"``."""
@@ -419,4 +406,4 @@ def retry_world(*, unit: Optional[str] = "u1", mode: str = "feature", choice: st
             mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify), \
             mock.patch("factonio.repos._run_gh", forge if isinstance(forge, Gh) else Gh()), change_base_stub(), \
             use_runner(forge) if isinstance(forge, Glab) else contextlib.nullcontext():
-        yield RetryWorld(home, unit=unit, mode=mode, choice=choice, driver=driver, forge=forge, bound=bound, review=review)
+        yield RetryWorld(home, unit=unit, mode=mode, choice=choice, driver=driver, forge=forge, review=review)

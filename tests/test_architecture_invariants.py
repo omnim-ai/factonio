@@ -455,7 +455,7 @@ class TestSingleSources(unittest.TestCase):
 
         self.assertEqual(callers("specialist_gate"), ["repos.specialist_gate"])
         self.assertEqual(callers("specialist_reviewer_state"), ["repos.specialist_gate"])
-        self.assertEqual(callers("specialist_review"), ["repos.bound_proof", "repos.countersign", "repos.publish_change",
+        self.assertEqual(callers("specialist_review"), ["repos.countersign", "repos.publish_change",
                                                          "repos.publish_merge", "repos.specialist_gate"])
         self.assertEqual(callers("specialist_status"), ["entrypoints.commands_specialists"])
         # The `/v2` projection serves the same decision through the same reader (lent read snapshots).
@@ -893,8 +893,6 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.review_correction": frozenset(),
     "verification.merge_only": frozenset(),
     "verification.plan_review": frozenset(),
-    "verification.preview_material": frozenset(),
-    "verification.preview": frozenset(),
     "verification.definition.decode": frozenset(),
     "verification.definition.model": frozenset(),
     "verification.definition.rules": frozenset(),
@@ -1410,8 +1408,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
-    **_domain("orchestrator", "fork_land", "fork_publish", "upstream_release", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
-              "promises", "plan_receipt", "plan_receipt_stages", "plan_review",
+    **_domain("orchestrator", "promises", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
+              "plan_receipt", "plan_receipt_stages", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",
               "workstream_modes", "workstream_done", "done_duplicate_side_card", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
@@ -1426,9 +1424,9 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("repo-tooling", "repo_integrity", "run_tests", "direct_unittest", "timing_fallback", "journey_dogfood", "owner_release_policy", "suite_isolation", "git_maintenance_isolation",
               "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory", "sdk_inspection", "sdk_host_evidence", "sdk_host_reads", "sdk_host_observers"),
     **_domain("repos", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
-              "fork_registration", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
+              "target_consent", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
-              "rebase_only", "merge_only_build", "preview_material", "preview_state", "preview_host", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
+              "rebase_only", "merge_only_build", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
               "specialist_examples", "specialist_attempts", "specialist_rerun", "specialist_rerun_api"),
     **_domain("setup", "config_settings_save", "profile_and_models", "specialist_reviewers"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code", "skill_outcome_guidance"),
@@ -1451,7 +1449,7 @@ LARGE_TEST_FILE_RATCHET: dict[str, int] = {
     "tests/test_eval_skills.py": 2045,
     "tests/test_harness_gates_and_baselines.py": 3924,
     "tests/test_mechanical_verify_gate.py": 2312,
-    "tests/test_mutation_hardening_core.py": 3478,
+    "tests/test_mutation_hardening_core.py": 3459,
     "tests/test_verify_harness.py": 2117,
     "tests/test_watchdog_metrics_api.py": 3618,
 }

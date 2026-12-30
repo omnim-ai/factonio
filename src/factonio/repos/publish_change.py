@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 
 from ..config.config import get_repo, single_line
 from ..foundation.git_cli import git_err
-from ..foundation.ports import ChangeCreatedError, CreateChangeReq, RepoIdentity
+from ..foundation.ports import ChangeCreatedError, CreateChangeReq
 from ..foundation.validators import (
     normalize_repo,
     validate_branch_field,
@@ -23,6 +23,9 @@ from ..foundation.validators import (
     validate_repo_path,
 )
 from ..foundation.vocabulary import contains_holdout_reference
+from ..verification.land_gate import approval_status, publish_authorization
+from . import publish_rules as remote_core
+from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
 from .git_ops import (
     gh_call_kwargs,
     gh_repo_arg,
@@ -33,16 +36,13 @@ from .git_ops import (
     validate_remote,
     verify_commit,
 )
-from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
+from .pause_gate import delivery_held, forge_pause_refusal
 from .pr_gate import comment_id
-from .pause_gate import forge_pause_refusal
 from .publish_body import read_confined_body_file
 from .publish_remote import check_base, push_commit
 from .publish_verify import local_round_id, local_verification_refusal
 from .specialist_clearance import SpecialistClearance
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
-from ..verification.land_gate import approval_status, publish_authorization
-from . import publish_rules as remote_core
 
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -54,12 +54,6 @@ _PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
 _WHY_MAX_CHARS = 2000  # a creation failure names long refs several times: keep its whole explanation
 _PUBLISH_EVIDENCE_KEYS = (
     "repo", "branch", "base_branch", "head_sha", "expected_head_sha", "change_id", "url", "draft", "worktree_cleanup",
-)
-# Recorded only for a delivery that names its target (`publish_fork`).
-_TARGET_EVIDENCE_KEYS = (
-    "target", "target_repo", "source_repo", "source_branch", "host", "workstream", "binding_revision", "base_sha",
-    "verification", "base_seen", "base_created", "reconciled", "residual_refs", "unconfirmed", "changes_before",
-    "attempt_id", "from_integration",
 )
 
 
@@ -83,17 +77,14 @@ def _validate_git_ref_name(cwd: Path, name: str, field: str) -> None:
     validate_git_ref_name(cwd, name, field, run_git=_facade._run_git)
 
 
-def record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_slug: str,
-                   workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
-                   decision: str = "publish_change") -> bool:
-    """Append the one ``decision`` row of ``result``; whether it was written."""
+def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_slug: str,
+                    workstream: Optional[str], card_id: Optional[str], actor: Optional[str]) -> None:
+    """Append the publish decision, including refusals."""
     from ..trail import record_transition
 
     evidence: dict[str, Any] = {k: result.get(k) for k in _PUBLISH_EVIDENCE_KEYS}
     if "remote" in result:
         evidence["remote"] = result["remote"]
-    if "target" in result:
-        evidence.update({k: result.get(k) for k in _TARGET_EVIDENCE_KEYS})
     evidence.update(specialist_row_evidence(result.get("specialist_review")))
     # The `gate` artifact keeps every row (refusals included) auditable as a high-stakes decision.
     evidence["gate"] = {
@@ -107,8 +98,8 @@ def record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_sl
     else:
         why = str(result.get("error") or f"publish {outcome}")
     # Sanitized independently of preflight so the row lands even when these fields were the bad input.
-    return record_transition(
-        decision,
+    record_transition(
+        "publish_change",
         workstream=_trail_safe(workstream),
         repo_slug=repo_slug,
         phase="publish",
@@ -117,7 +108,7 @@ def record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_sl
         why=why[:_WHY_MAX_CHARS],
         evidence=evidence,
         result=outcome,
-    ) is not None
+    )
 
 
 _Finish = Callable[..., dict[str, Any]]
@@ -292,7 +283,7 @@ def _publish_check_local(
     return None
 
 
-def shadow_refusal(finish: _Finish, cwd: Path, sha: str) -> Optional[dict[str, Any]]:
+def _shadow_refusal(finish: _Finish, cwd: Path, sha: str) -> Optional[dict[str, Any]]:
     # Git matches a push source against local ref names (git-rev-parse(1) rules) before object ids, so a ref named
     # like the SHA would push its own tip instead of the approved commit.
     shadows = [f"refs/{sha}", f"refs/tags/{sha}", f"refs/heads/{sha}", f"refs/remotes/{sha}"]
@@ -313,7 +304,7 @@ def _publish_destination(
     target_base: str,
 ) -> tuple[str, Optional[dict[str, Any]]]:
     """Where the verified commit is pushed, once ``target_base`` is confirmed there."""
-    stop = shadow_refusal(finish, cwd, sha)
+    stop = _shadow_refusal(finish, cwd, sha)
     if stop is not None:
         return "", stop
     result["remote"] = remote
@@ -324,16 +315,6 @@ def _publish_destination(
     if state != remote_core.PRESENT or destination is None:
         return "", finish("error", "base_check_failed", remote_core.check_failed_error(target_base, repo))
     return destination, None
-
-
-def _publish_push(
-    finish: _Finish, result: dict[str, Any], cwd: Path, *, destination: str, remote: str, sha: str, branch: str,
-) -> Optional[dict[str, Any]]:
-    error = push_commit(cwd, destination, remote, sha, branch).error
-    if error is not None:
-        return finish("error", "push_failed", error)
-    result["pushed"] = True
-    return None
 
 
 def _finish_create_failed(finish: _Finish, result: dict[str, Any], cause: remote_core.Cause, *,
@@ -425,8 +406,8 @@ def _publish_finisher(
         result["refused"] = outcome == "refused"
         if outcome != "published":
             result["check"] = reason
-        record_publish(result, outcome=outcome, reason=reason, repo_slug=slug[0],
-                       workstream=workstream, card_id=card_id, actor=actor)
+        _record_publish(result, outcome=outcome, reason=reason, repo_slug=slug[0],
+                        workstream=workstream, card_id=card_id, actor=actor)
         return result
     return finish
 
@@ -487,39 +468,36 @@ def _resolve_publish_checkout(
     return entry, cwd, full_repo, None
 
 
-def create_via_forge(
+def _create_via_forge(
     finish: _Finish, result: dict[str, Any], body_text: str, entry: dict[str, Any], *, target_base: str,
-    clean_branch: str, clean_title: str, draft: bool, sha: str, source: Optional[RepoIdentity] = None,
+    clean_branch: str, clean_title: str, draft: bool, sha: str,
 ) -> dict[str, Any]:
     """Open the Change through the entry's Forge Adapter, which reads it back at the exact head SHA, branches and
-    repositories (every GitLab Change, and a GitHub one of a bound Workstream). ``source``: the fork holding the branch, when
-    that is not the entry's own repository."""
+    repositories."""
     try:
         summary = repo_forge(entry).create_change(CreateChangeReq(
             repo=repo_identity(entry), head_branch=clean_branch, base_branch=target_base, head_sha=sha,
-            title=clean_title, body=body_text, draft=draft, checkout=entry_checkout(entry), source_repo=source,
+            title=clean_title, body=body_text, draft=draft, checkout=entry_checkout(entry),
         ))
     except ChangeCreatedError as exc:
         result.update(created=True, url=exc.url, change_id=exc.change_id)
         return finish("error", "readback_failed", f"change created, but its readback failed: {exc}")
     except FORGE_ERRORS as exc:
-        return _finish_create_failed(finish, result, remote_core.raised_cause(exc), github=is_github(entry))
+        return _finish_create_failed(finish, result, remote_core.raised_cause(exc), github=False)
     result.update(created=True, change_id=summary.change_id, url=summary.url, draft=summary.draft, state="OPEN")
     if summary.head_sha != sha or summary.base_branch != target_base:
         return finish("error", "readback_mismatch",
                       f"live change does not match the verified publish (head {summary.head_sha or '?'} vs {sha}, "
                       f"base {summary.base_branch or '?'} vs {target_base})")
-    return finish_published(finish, result, entry, clean_branch, sha)
+    return _finish_published(finish, result, entry, clean_branch, sha)
 
 
-def finish_published(finish: _Finish, result: dict[str, Any], entry: dict[str, Any], branch: str,
-                     sha: str) -> dict[str, Any]:
+def _finish_published(finish: _Finish, result: dict[str, Any], entry: dict[str, Any], branch: str,
+                      sha: str) -> dict[str, Any]:
     """The confirmed publish (pushed, open Change read back at exactly ``sha``): release the clean owned worktrees
     holding ``branch`` at ``sha`` (the local branch is kept) into ``worktree_cleanup``, which never flips ``ok`` /
-    ``published``, then write the one ``published`` row carrying it. A release keeps the integration branch in use."""
+    ``published``, then write the one ``published`` row carrying it."""
     result.update(head_sha=sha, ok=True, published=True)
-    if result.get("from_integration"):
-        return finish("published", "published")
     result["worktree_cleanup"] = _facade._guarded_cleanup(entry, branch, lambda: _facade._branch_housekeeping(
         entry, branch, sha, trigger="publish", delete_branch=False))
     return finish("published", "published")
@@ -560,10 +538,10 @@ def _create_and_verify_pr(
             f"live PR does not match the verified publish (head {live_head or '?'} vs {sha}, "
             f"base {live_base or '?'} vs {target_base}, state {result['state'] or '?'} vs OPEN)",
         )
-    return finish_published(finish, result, entry, clean_branch, live_head)
+    return _finish_published(finish, result, entry, clean_branch, live_head)
 
 
-def local_preconditions(
+def _local_preconditions(
     finish: _Finish, result: dict[str, Any], entry: dict[str, Any], cwd: Path, *, title: str, body: Optional[str],
     body_file: Optional[str], branch: str, base: Optional[str], remote: str, sha: str, consent: dict[str, Any],
 ) -> tuple[str, str, Optional[dict[str, Any]]]:
@@ -576,25 +554,6 @@ def local_preconditions(
     target_base, stop = _publish_target_base(finish, result, entry, cwd, branch, base)
     stop = stop or _publish_check_local(finish, result, cwd, branch, remote, sha, consent)
     return body_text, target_base, stop
-
-
-def new_result(expected_head_sha: Any, branch: Any, base_branch: Any, draft: Any) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "published": False,
-        "pushed": False,
-        "created": False,
-        "refused": False,
-        "repo": None,
-        "change_id": None,
-        "url": None,
-        "head_sha": None,
-        "expected_head_sha": _echo(expected_head_sha),
-        "branch": _echo(branch),
-        "base_branch": _echo(base_branch),
-        "draft": draft if isinstance(draft, bool) else None,
-        "state": None,
-    }
 
 
 def _publish_write(
@@ -611,12 +570,13 @@ def _publish_write(
             result["specialist_review"] = clearance.review
         if moved is not None:
             return finish("refused", "specialist_review", moved)
-        stop = _publish_push(finish, result, cwd, destination=destination, remote=remote, sha=sha, branch=clean_branch)
-        if stop is not None:
-            return stop
+        error = push_commit(cwd, destination, remote, sha, clean_branch)
+        if error is not None:
+            return finish("error", "push_failed", error)
+        result["pushed"] = True
         if not is_github(entry):
-            return create_via_forge(finish, result, body_text, entry, target_base=target_base,
-                                    clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
+            return _create_via_forge(finish, result, body_text, entry, target_base=target_base,
+                                     clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
         return _create_and_verify_pr(
             finish, result, body_text, entry, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
             clean_title=clean_title, draft=draft, sha=sha, host=repo_host(entry))
@@ -661,7 +621,22 @@ def publish_pr(
     While its Workstream (``workstream``, else each one whose Build Card recorded the branch) is paused, or its state
     is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``).
     """
-    result = new_result(expected_head_sha, branch, base_branch, draft)
+    result: dict[str, Any] = {
+        "ok": False,
+        "published": False,
+        "pushed": False,
+        "created": False,
+        "refused": False,
+        "repo": None,
+        "change_id": None,
+        "url": None,
+        "head_sha": None,
+        "expected_head_sha": _echo(expected_head_sha),
+        "branch": _echo(branch),
+        "base_branch": _echo(base_branch),
+        "draft": draft if isinstance(draft, bool) else None,
+        "state": None,
+    }
     # trail.record_transition maps a registered spec to its slug and keeps unknown specs verbatim.
     slug = [(_echo(repo_spec.strip()) or "") if isinstance(repo_spec, str) else ""]
     finish = _publish_finisher(result, slug, workstream=workstream, card_id=card_id, actor=actor)
@@ -675,21 +650,24 @@ def publish_pr(
     except ValueError as exc:
         return finish("refused", "invalid_input", str(exc))
 
-    entry, cwd, full_repo, stop = _admitted_checkout(finish, result, spec, slug, workstream=workstream,
-                                                     branch=clean_branch, card_id=card_id, actor=actor)
-    if stop is not None or cwd is None:
-        return stop or result
-    consent = {"publish_policy": publish_policy, "approval": approval_status(approved_head_sha, sha)}
-    body_text, target_base, stop = local_preconditions(
-        finish, result, entry, cwd, title=clean_title, body=body, body_file=body_file, branch=clean_branch,
-        base=clean_base, remote=clean_remote, sha=sha, consent=consent)
-    if stop is not None:
-        return stop
-    clearance = SpecialistClearance()
-    stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
-                                          target_base=target_base, workstream=workstream, consent=consent,
-                                          clearance=clearance)
-    if stop is not None:
-        return stop
-    return _publish_write(finish, result, body_text, entry, cwd, clearance, full_repo=full_repo, remote=clean_remote,
-                          target_base=target_base, clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
+    with delivery_held(None) as stale:
+        if stale is not None:
+            return {**result, "refused": True, **stale}
+        entry, cwd, full_repo, stop = _admitted_checkout(finish, result, spec, slug, workstream=workstream,
+                                                         branch=clean_branch, card_id=card_id, actor=actor)
+        if stop is not None or cwd is None:
+            return stop or result
+        consent = {"publish_policy": publish_policy, "approval": approval_status(approved_head_sha, sha)}
+        body_text, target_base, stop = _local_preconditions(
+            finish, result, entry, cwd, title=clean_title, body=body, body_file=body_file, branch=clean_branch,
+            base=clean_base, remote=clean_remote, sha=sha, consent=consent)
+        if stop is not None:
+            return stop
+        clearance = SpecialistClearance()
+        stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
+                                              target_base=target_base, workstream=workstream, consent=consent,
+                                              clearance=clearance)
+        if stop is not None:
+            return stop
+        return _publish_write(finish, result, body_text, entry, cwd, clearance, full_repo=full_repo, remote=clean_remote,
+                              target_base=target_base, clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)

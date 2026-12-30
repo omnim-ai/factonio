@@ -8,8 +8,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config.config import holdout_dir_path, resolve_gate_verify_on_ci
-from ..verification.delivery_target import VerifyRound, VerifyStage, proof_problem
+from ..config.config import holdout_dir_path, resolve_gate_verify_on_ci, resolve_rigor
 from ..verification.formal import (
     build_mechanical_verify_evidence,
     ci_pre_gate_required,
@@ -28,7 +27,6 @@ from ..foundation.git_cli import run_git
 from ..repos.change_diff import measure_diff
 from ..repos.forge import change_head_refspec
 from ..repos.git_ops import remote_branch_commit
-from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
 from ..trail.loosening_acceptance import journey_acceptances
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
@@ -47,7 +45,6 @@ MV_RECEIPT_FIELDS = (
 )
 
 
-DIRECT_ROUND = VerifyRound(VerifyStage())  # a target built without one
 MV_SKIPPED_LOCAL: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 
 
@@ -90,15 +87,14 @@ def safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
 
 
 def mv_target(repo: dict[str, Any], workstream: Any, pr_number: Any, branch: Any, base_branch: Any, head_sha: Any,
-               rigor: Any, gate_verify_on_ci: Any, unit: Any = None, verify_round: Optional[VerifyRound] = None
+               rigor: Any, gate_verify_on_ci: Any, unit: Any = None, round_id: Optional[str] = None
               ) -> dict[str, Any]:
     """Validated Mechanical Verification target and policy; ``ValueError`` (fail closed) before anything runs."""
     clean_unit = optional_unit(unit)
     require_clean_str(workstream, "workstream", non_empty=True)
     pr, local = resolve_verify_target(repo, pr_number, branch, base_branch, head_sha)
     slug = str(repo["slug"])
-    current = verify_round or VerifyRound(resolve_stage(repo, str(workstream).strip(), local, clean_unit))
-    eff_rigor = stage_rigor(current.stage, slug, rigor)
+    eff_rigor = resolve_rigor(repo_slug=slug, override=rigor)
     policy = resolve_gate_verify_on_ci(repo=repo, override=gate_verify_on_ci)
     mode = "local" if local else "pr"
     sha = local["head_sha"] if local else (head_sha.strip().lower() if is_full_sha(head_sha) else None)
@@ -107,7 +103,7 @@ def mv_target(repo: dict[str, Any], workstream: Any, pr_number: Any, branch: Any
         "workstream": str(workstream).strip(), "slug": slug, "full_repo": str(repo["repo"]), "path": str(repo.get("path") or ""),
         "pr": pr, "head_refspec": change_head_refspec(repo, pr) if pr is not None else None,
         "local": local, "target_mode": mode, "rigor": eff_rigor, "policy": policy, "head_sha": sha,
-        "repo": repo, "verify_round": current, "base_branch": base, "branch": local["branch"] if local else None,
+        "round_id": round_id, "base_branch": base, "branch": local["branch"] if local else None,
         "ci_required": ci_pre_gate_required(policy=policy, rigor=eff_rigor, target_mode=mode), "unit": clean_unit,
     }
 
@@ -185,8 +181,8 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
         **{k: fields[k] for k in MV_RECEIPT_FIELDS if k in fields},
     )
     receipt["unit"] = t["unit"]
-    if "verify_round" in t:
-        receipt.update(t["verify_round"].provenance(mv_compared_base(t)))
+    if "round_id" in t:
+        receipt.update(round_id=t["round_id"], base_sha=mv_compared_base(t))
     receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
     receipt["watched_file_changes"] = public_watched_files(fields.get("watched_file_changes"))
     receipt.update({"optional_not_run": optional_not_run(fields)} if optional_not_run(fields) else {})
@@ -254,8 +250,6 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
     receipt = canonical_receipt(raw)
     if row is None or mapping_or_empty(receipt).get("unit") != t["unit"]:
         return None  # defense in depth: never reuse another unit's (or an unscoped) receipt
-    if proof_problem(receipt, t.get("verify_round", DIRECT_ROUND).stage) is not None:
-        return None  # it proved another stage, integration binding or bound base commit: run it again
     if mv_journey_errors(t, raw):
         return None  # journey evidence binds the receipt to today and the current base commit: run it again
     kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"],
@@ -331,10 +325,6 @@ def mv_local(t: dict[str, Any], *, run_mechanical_checks_fn: Any, timeout: int, 
     except Exception as exc:  # any runner crash fails the gate closed, with a barrier-scrubbed reason
         return {"mechanical_checks": {**MV_SKIPPED_LOCAL, "status": "fail", "ok": False},
                 "public_errors": [f"Mechanical Verification local checks could not run: {scrub_public(str(exc))}"]}
-    moved = stage_moved(t["repo"], t["workstream"], t["verify_round"].stage)
-    if moved is not None:  # what ran proves a stage that is gone: never a passing receipt
-        fields = {**fields, "mechanical_checks": {**MV_SKIPPED_LOCAL, "status": "fail", "ok": False},
-                  "public_errors": [*(fields.get("public_errors") or []), moved]}
     return with_local_duration(fields, time.monotonic() - started)
 
 
@@ -404,7 +394,7 @@ def run_mechanical_verify(
     actor: str = "orchestrator",
     run_mechanical_checks_fn: Any = None,
     pr_gate_fn: Any = None,
-    unit: Optional[str] = None, exact_commit: bool = False, verify_round: Optional[VerifyRound] = None,
+    unit: Optional[str] = None, exact_commit: bool = False, round_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Mechanical Verification: the synchronous, zero-LLM, fail-closed gate before any AI Verification card.
 
@@ -419,8 +409,7 @@ def run_mechanical_verify(
     ``verification_mode``. ``status`` is ``pass``, ``fail``, ``pending`` or (nothing to pin and nothing to check)
     ``skipped``. ``unit`` (validated before anything runs) scopes the hidden scenarios to ``holdout/<unit>/``
     (`harness.resolve_holdout_scope`), is stamped on the receipt and returned additively, and a receipt is only reused
-    for the same unit, stage and integration binding (`proof_problem`). ``verify_round``: the request a Verify already
-    resolved (default: resolved here, for no round). ``ValueError`` on an unregistered repo or invalid target / rigor /
+    for the same unit. ``round_id`` identifies the requesting Verify round, if any. ``ValueError`` on an invalid target / rigor /
     policy / unit.
 
     While it runs, a barrier-safe live progress snapshot (`trail.LiveCheckTracker`: check_group states, per-hook status and
@@ -433,7 +422,7 @@ def run_mechanical_verify(
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit,
-                  verify_round)
+                  round_id)
     t["exact_commit"] = exact_commit is True
     live = mv_live_tracker(t)
     try:

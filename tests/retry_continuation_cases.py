@@ -20,7 +20,7 @@ PINS: dict[str, Any] = {
     "assessment": {"card_id": "t_a", "run_id": 7}, "proof": "p", "reviewed": False, "owed": ["t_c#1", "t_d#1"],
     "accepted": {"body": "x", "outcome": {"outcome": "verification_problem", "recommendation": "  Re-run\n it "}}, "build": {"card_id": "t_b", "run_id": 3}, "round": "d_r", "evidence": "e",
     "target": {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "a" * 40},
-    "route": {"base_branch": "main", "seed_branch": "feat/x", "stack_parent_pr": None}, "integration": None, "spec": "absent"}
+    "route": {"base_branch": "main", "seed_branch": "feat/x", "stack_parent_pr": None}, "spec": "absent"}
 REVIEWED: dict[str, Any] = {
     "effect": "one_build", "mode": "feature", "build_card_id": "t_b", "build_run_id": 3, "reviewed_head_sha": "a" * 40,
     "change": {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "c" * 40}}
@@ -45,7 +45,7 @@ class TestActionOwedCore(unittest.TestCase):
         self.assertIn("board gone", rn.unproven({**PINS, "gaps": ["board gone"]}).detail)
         self.assertIsNone(rn.unproven({**PINS, "unit": None}), "the implicit Unit is no gap")
         for name in ("board", "origin", "repo", "mode", "effect", "assessment", "accepted", "proof", "build", "target", "route",
-                     "integration", "round", "evidence", "spec"):
+                     "round", "evidence", "spec"):
             with self.subTest(changed=name):
                 step = rn.continuation_step(PINS, {**PINS, name: "other"})
                 self.assertEqual((step.disposition, rn.schedule(step, 0, 1.0)), ("stale", None))
@@ -66,9 +66,8 @@ class TestActionOwedCore(unittest.TestCase):
         self.assertEqual(len(rn.reviewed_gaps({}, REVIEWED)), 5, "missing evidence confirms nothing")
 
     def test_a_fact_that_was_never_pinned_did_not_change(self):
-        partial = {k: v for k, v in PINS.items() if k not in ("target", "integration")}
+        partial = {k: v for k, v in PINS.items() if k != "target"}
         self.assertIsNone(rn.continuation_step(partial, PINS))
-        self.assertEqual(rn.continuation_step({**PINS, "integration": None}, {**PINS, "integration": "b"}).disposition, "stale")
 
     def test_only_a_reviewed_decision_outlives_a_later_run_of_its_assessment(self):
         pins, later = {**PINS, "reviewed": True}, {**PINS, "assessment": {"card_id": "t_a", "run_id": 8}}
@@ -142,9 +141,6 @@ class TestActionOwedCore(unittest.TestCase):
         self.assertEqual(judged({**change, "branch_name": None}, hosted).reason, "other_action", "it starts at the reviewed commit too")
         none_owed = {**card, "body": body.replace("- Mandatory findings: `t_d#1` `t_c#1`\n", "")}
         self.assertEqual([judged(none_owed, {**PINS, "owed": []}).reason, judged(none_owed).reason], ["first_action", "other_action"])
-        bound = {**card, "body": body.replace("- Seed", "- Integration base branch: `integ` (local; fork `me/svc`)\n- Seed")}
-        self.assertEqual([judged(bound, {**PINS, "route": {**PINS["route"], "base_branch": b}}).reason for b in ("integ", "main")],
-                         ["first_action", "other_action"])
         erased = {**card, "body": body.replace("- Retry decision:", "- Earlier decision:")}
         self.assertEqual(judged(erased).reason, "other_action", "its admission outlives its text")
         for known in ({"idempotency_key": rn.first_action_key(DECISION)},

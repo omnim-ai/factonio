@@ -357,7 +357,6 @@ class TestBoundaries(_Case):
         self.assertEqual(report["children"][0]["reason"], "its Workstream is paused")
         gate = "factonio.repos.land_children.forge_pause_refusal"
         for answer, why in (({"return_value": {"blocked_by": "state_unknown"}}, "could not be read"),
-                            ({"return_value": {"blocked_by": "integration_unavailable"}}, "integration branch"),
                             ({"side_effect": StateUnknown("lost")}, "could not be read")):
             with self.subTest(why=why), isolated_hermes_home(stores=True), mock.patch(gate, **answer):
                 gh = Gh({730: {}})

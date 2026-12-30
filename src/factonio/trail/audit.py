@@ -32,13 +32,11 @@ from ..foundation.vocabulary import (
     ARTIFACT_KEYS as ARTIFACT_KEYS,
     AUDIT_FINDING_KINDS,
     CLOSE_CHANGE_REASONS,
-    MECHANICAL_VERIFY_DECISIONS,
     GATE_LOOSENING_TOKENS,
+    MECHANICAL_VERIFY_DECISIONS,
     canonical_or_legacy,
     contains_holdout_reference,
-    landed_as,
     norm_token_text,
-    on_fork,
 )
 from .store import (
     facade,
@@ -714,7 +712,6 @@ def extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: 
     """``{"repo": path | None, "number": int}`` from one merged numbered ``land_change`` row, or a merged local
     branch Change (`_landed_local_branch`, ``number`` ``None``); ``None`` when malformed.
 
-    A landing on the integration fork settles its Unit's local branch (`landed_as`): its number is one of the fork.
     A historical read-only ``merge_pr`` row (pre-rename) settles only a positive integer ``change_id`` /
     ``pr_number``, never a local branch."""
     try:
@@ -723,9 +720,6 @@ def extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: 
         return None
     if not isinstance(ev, dict):
         return None
-    if on_fork(ev):
-        branch, head = landed_as(ev)
-        return _landed_local_branch({**ev, "change_id": branch, "head_sha": head, "repo": ev.get("registered_repo")})
     historical = "decision" in row.keys() and row["decision"] == "merge_pr"
     number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
     if isinstance(number, str) and not historical:
@@ -840,7 +834,7 @@ def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dic
         ev = json.loads(row["evidence_json"] or "{}")
     except (TypeError, ValueError):
         return None
-    if not isinstance(ev, dict) or on_fork(ev):  # a Change number of the fork is none of the Repository's
+    if not isinstance(ev, dict):
         return None
     historical = row["decision"] == "publish_pr"
     number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")

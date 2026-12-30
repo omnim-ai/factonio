@@ -27,7 +27,8 @@ from .agent_tools_common import (
     slug_problems, ToolSpec,
 )
 from .agent_tools_delivery import (
-    approved_landing, bound_gate, change_problems, dispatch_delivery, domain_refuses, gate_request, promptable, resolve_call, ResolvedCall,
+    approved_landing, change_problems, dispatch_delivery, domain_refuses, gate_request, promptable,
+    resolve_call, ResolvedCall,
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
@@ -49,7 +50,6 @@ from .agent_tools_policy import (
     MAX_PENDING_ESCALATIONS,
     needs_approval,
     OWNER_SURFACE,
-    OWNER_BOUND_SURFACE,
     POLICY_GATED_TOOLS,
     registered_entry,
     strict_flag,
@@ -94,7 +94,7 @@ from .agent_tools_workflow import (
 
 if TYPE_CHECKING:
     from ..orchestrator import define_guardrails
-    from ..verification.delivery_target import DeliveryDecision, DeliveryRoute
+    from ..verification.delivery_target import DeliveryDecision
 
 logger = logging.getLogger("factonio.agent_tools")
 
@@ -181,9 +181,7 @@ _SPAWN_MERGE_ONLY_BUILD_TOOL = ToolSpec(
 def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """The read-only gate plus ``merge_restriction``: what consent landing still needs, never consent itself."""
     found = gate_request(args, _trail_context(args)["workstream"], effective_tool_policy)
-    trail = _domain_trail_kwargs(args, kwargs.get("plugin_ctx"))
-    bound = bound_gate(found, args, card_id=trail["card_id"], actor=trail["actor"])
-    return bound if bound is not None else {**_inspect_gate(args, **kwargs), **found}
+    return {**_inspect_gate(args, **kwargs), **found}
 
 
 def _inspect_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -351,16 +349,12 @@ def _resolved(tool_name: str, args: dict[str, Any]) -> ResolvedCall:
     return resolve_call(tool_name, args, _trail_context(args)["workstream"], effective_tool_policy)
 
 
-def _owner_hint(tool_name: str, route: Optional[DeliveryRoute] = None) -> str:
-    """Where the owner does it directly."""
-    if route is None or not route.bound:
-        return f" The owner runs {OWNER_SURFACE[tool_name]}."
-    release = " --from-integration" if route.stage == "release" and route.operation == "publish" else ""
-    return f" The owner runs {OWNER_BOUND_SURFACE[tool_name].format(target=f'--target {route.target}{release}')}."
+def _owner_hint(tool_name: str) -> str:
+    return f" The owner runs {OWNER_SURFACE[tool_name]}."
 
 
-def _blocked(tool_name: str, reason: str, route: Optional[DeliveryRoute] = None) -> dict[str, Any]:
-    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name, route)}"}
+def _blocked(tool_name: str, reason: str) -> dict[str, Any]:
+    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name)}"}
 
 
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
@@ -382,7 +376,7 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
         return None
     if gate == "block":
         return _blocked(tool_name, f"needs human approval ({route.policy_field}: ask) but this session has approvals "
-                                   "off, YOLO active, or no interactive human to approve it", route)
+                                   "off, YOLO active, or no interactive human to approve it")
     if decision is None:
         return {"action": "block", "message": (
             f"BLOCKED: {tool_name} under {route.policy_field}: ask needs a registered repo, a full 40/64-hex "
@@ -551,14 +545,12 @@ def _texts(value: Any) -> Iterator[str]:
 
 def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
     """Block a Kanban worker's shell or code call that may write to a forge (`forge_write_intent`) while its Card's
-    Workstream is paused or bound to an integration branch, or either state is unknown; ``None`` otherwise, and
-    outside a Kanban worker. Any error blocks."""
+    Workstream is paused or its pause state is unknown; ``None`` otherwise, and outside a Kanban worker. Any error
+    blocks."""
     if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
         return None
-    reason = "workstream_paused"
     try:
         from ..evals.barrier_argv import FORGE_CLI_READ_ONLY
-        from ..repos.pause_gate import worker_push_refusal
         from ..verification.pause import forge_write_intent
 
         workstream = resolve_env_workstream()
@@ -566,16 +558,13 @@ def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
             return None
         refusal = forge_gate_refusal(workstream, "pushing or writing to the forge")
         if refusal is None:
-            bound = worker_push_refusal(workstream)
-            if bound is None:
-                return None
-            refusal, reason = scrub_public(bound), "integration_branch"
+            return None
     except Exception as exc:
         refusal = f"the paused-workstream push guard failed closed: {scrub_public(str(exc))}."
     return {"action": "block", "message": (
         f"BLOCKED: {refusal} Commit locally, keep that local commit and do not push. Then report back: complete your "
         "Card with local-only metadata (branch, head_sha), or, when your Card requires a published Change, call "
-        f'kanban_block with kind "needs_input" and reason "{reason}: <branch>@<sha>".')}
+        'kanban_block with kind "needs_input" and reason "workstream_paused: <branch>@<sha>".')}
 
 
 def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]:
@@ -617,14 +606,14 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
     asks = needs_approval(route.policy)
     if decision is not None and asks:
         decision = _as_approved(decision)
-    if decision is None and not asks and not route.bound:
+    if decision is None and not asks:
         return None
     if decision is None or (asks and not consume_authorized_escalation(escalation_key(decision))):
         why = "is ask and no matching human approval was granted" if asks else "cannot authorize invalid arguments"
         raise PermissionError(
             f"{tool_name} refused: {route.policy_field} {why} "
             f"for this exact call (repo, target, Workstream, branches, head SHA and every method/title/flag argument; "
-            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name, route)}")
+            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name)}")
     return decision
 
 

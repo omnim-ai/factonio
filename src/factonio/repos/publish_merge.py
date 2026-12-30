@@ -740,7 +740,7 @@ def _land_with_adapter(
     local: bool, clearance: SpecialistClearance, refuse_live: LiveRefusal,
 ) -> bool:
     """Land through the forge adapter into ``res``; ``False`` when ``refuse_live`` refuses at the last moment
-    (`delivery_held`), the specialist review moved or the adapter raised (``res`` is then a refusal).
+    or the specialist review moved or the adapter raised (``res`` is then a refusal).
     A local landing commits under the Build card's pr_title and defers branch deletion to `release_local_branch`; a
     merge request never asks its forge to remove the source branch, which open Changes may still be based on."""
     title = query_local_build_title(resolve_kanban_db_path(), repo=str(entry["repo"]), branch=str(cid)) if local else None
@@ -895,7 +895,6 @@ def land_change(
     expected_source_branch: Optional[str] = None,
     merge_policy: str = "auto",
     approved_head_sha: Optional[str] = None,
-    approved_binding: Optional[str] = None,
 ) -> dict[str, Any]:
     """Land one verified Change at its exact HEAD on the repository's forge and record one ``land_change`` row.
     ``workstream`` and ``card_id`` (one of its Verify Cards) also name the Unit whose governing Verify round decides
@@ -916,8 +915,7 @@ def land_change(
     ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge. While the Workstream
     (``workstream``, else each one that recorded or published the Change: `recording_workstreams`) or another owner of
     its work is paused, or its state is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``), and the
-    same check runs again at the live head the merge is pinned to (`live_head_refusal`), with ``approved_binding``, the
-    integration binding revision the human approval names (`consent_refusal`)."""
+    same check runs again at the live head the merge is pinned to (`live_head_refusal`)."""
     entry = get_repo(repo_spec)
     forge = repo_forge_id(entry)
     cid = validate_change_id(change_id, forge=forge)
@@ -927,11 +925,11 @@ def land_change(
     claim = landing_claim(workstream, card_id)
     delivered = pin if isinstance(pin, str) and not allow_patch_continuity else None  # a proven rebase lands another head
     paused = None if lost_store else forge_pause_refusal(
-        workstream, (entry or {}).get("repo") or _canonical_repo(repo_spec), cid, "landing", head=delivered, claim=claim)
+        workstream, (entry or {}).get("repo") or _canonical_repo(repo_spec), cid, "landing", claim=claim)
     if paused is not None:
         return _paused_land(repo_spec, cid, paused, forge=forge, entry=entry, delete_branch=bool(delete_branch),
                             record_trail=record_trail, card_id=card_id, actor=actor)
-    refuse_live = partial(live_head_refusal, claim, cid, delivered, approved_binding, verify_state_refusal)
+    refuse_live = partial(live_head_refusal, claim, cid, delivered)
     if forge == "github":
         return {**merge_pr(
             repo_spec, int(cid), expected_head_sha=expected_head_sha, method=method,

@@ -411,26 +411,6 @@ class TestHostedIdentityRead(BindingCase):
                     self.assertEqual(rc.drain(None), [])
                     self.assertEqual((len(w.cards() - state[0]), w.charged()), (1, state[2] + 1))
 
-    def test_a_workstream_on_an_integration_branch_asks_no_forge(self):
-        for hosted in self.FORGES:
-            for by_hand in (False, True):
-                for moved in (False, True):
-                    with self.subTest(hosted=hosted, by_hand=by_hand, moved=moved), retry_world(hosted=hosted, bound=True) as w:
-                        w.commit()
-                        state = self.state(w)
-                        change = (lambda: w.advance("a = 999\n")) if moved else (lambda: None)
-                        with watched_forge(w) as seen, racing(build, "create_admitted_task", change), \
-                                self.assertRaises(ValueError) if by_hand and moved else contextlib.nullcontext():
-                            if by_hand:
-                                w.by_hand()
-                            else:
-                                rc.drain(None)
-                        self.assertEqual(seen, [])
-                        if moved:
-                            self.assertEqual(self.state(w), state)
-                        else:
-                            self.assertEqual(len(w.cards() - state[0]), 1)
-                            self.assertEqual([t for n, t in self.state(w)[1].items() if n not in state[1]], [w.head])
 
 
 class TestMergeOnlyDelivery(unittest.TestCase):

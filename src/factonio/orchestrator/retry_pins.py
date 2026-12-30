@@ -54,10 +54,9 @@ from ..verification.review_correction import (
     BASE_DECISIONS, REVIEWED_BASE, FindingFacts, RetryRoute, ReviewTarget, continuation_route, delivered_target, delivery_target, recorded_base,
     round_reviewed, round_target,
 )
-from .common import AutomaticStart, facade, publish_line
+from .common import AutomaticStart, facade
 from .finding_retry import NO_ROUTE, ReviewedStart, SelectedRetry, change_publication, finding_facts
 from .guards import StoreUnreadable, decision_section, mechanical_receipts, resolved_mode
-from .integration import bound_build_base, checkout_path, current_binding
 from .run_documents import DocumentUnreadable, spec_token
 
 _EVIDENCE_PHASES = frozenset({"build", SPECIALIST_PHASE, *VERIFY_PHASES})
@@ -124,8 +123,7 @@ def _reviewed_delivery(facts: FindingFacts, builds: list[dict[str, Any]], receip
     raise ValueError("no recorded review covers exactly what the newest Build delivered")
 
 
-def _delivery(facts: FindingFacts, repair_id: str, receipts: Sequence[Mapping[str, Any]],
-              bound: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def _delivery(facts: FindingFacts, repair_id: str, receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The reviewed delivery of the repair Build ``repair_id``, or of the newest merge-only Build that moved it on."""
     every = unit_builds(facts.tasks, facts.unit)
     first = next(n for n, b in enumerate(every) if str(b["id"]) == repair_id)
@@ -136,19 +134,8 @@ def _delivery(facts: FindingFacts, repair_id: str, receipts: Sequence[Mapping[st
         facts, builds[-1], target, query_decisions_in_append_order(BASE_DECISIONS, workstream=None))
     if base is None:
         raise ValueError("no record states the base branch of the reviewed delivery")
-    if bound is not None and (target.branch is None or base != bound["branch"]):
-        raise ValueError("the reviewed delivery was not built for the Workstream's integration branch")
     route = continuation_route(target, repair.get("body"), NO_ROUTE, base=base)
     return {"target": target._replace(base_branch=base)._asdict(), "route": route._asdict(), "round": review}
-
-
-def _integration(workstream: str) -> Optional[dict[str, Any]]:
-    bind = current_binding(workstream)
-    if bind.state == "unbound":
-        return None
-    if bind.state != "bound":
-        raise StoreUnreadable(f"the integration branch cannot be established ({bind.reason})")
-    return {"branch": bind.branch, "revision": bind.revision, "repo_slug": bind.repo_slug}
 
 
 def _as_reviewed(card: dict[str, Any]) -> dict[str, Any]:
@@ -159,7 +146,7 @@ def _as_reviewed(card: dict[str, Any]) -> dict[str, Any]:
 
 
 def _registration(repo: Mapping[str, Any]) -> dict[str, Any]:
-    return {"slug": repo["slug"], "repo": repo["repo"], "path": str(checkout_path(repo)),
+    return {"slug": repo["slug"], "repo": repo["repo"], "path": str(Path(str(repo["path"])).expanduser()),
             "forge": resolve_repo_forge_id(repo), "host": repo.get("host")}
 
 
@@ -240,8 +227,7 @@ def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], cho
         pins.update(evidence=_evidence(facts, receipts), findings=[{k: e.get(k) for k in ("id", "kind", "lane")} for e in facts.ledger["entries"]
                               if e["status"] == "open"],
                     owed=[str(e["id"]) for e in groups[GROUP_OPEN_CODE]], receipts=[str(r["id"]) for r in receipts])
-        if _prove(pins, lambda: {"integration": _integration(workstream)}, strict=strict):
-            _prove(pins, lambda: _delivery(facts, str(builds[-1]["id"]), receipts, pins["integration"]), strict=strict)
+        _prove(pins, lambda: _delivery(facts, str(builds[-1]["id"]), receipts), strict=strict)
         if _prove(pins, lambda: {"spec": spec_token(workstream)}, strict=strict):
             _prove(pins, lambda: _proof(pins, _review(repo, facts, repairs, assessment, choice, mode, mechanical, pins["spec"])),
                    strict=strict)
@@ -300,7 +286,7 @@ def _told(pins: Mapping[str, Any], decision_id: str, policy: Any) -> list[str]:
     judged = [{"id": pins["assessment"]["run_id"], "metadata": said}]
     return [decision_section(decision, {decision["assessment_card_id"]: judged}, pins["mode"]),
             render_continuation(pins, decision_id), _publication(pins, policy),
-            "" if pins["integration"] else publish_line(str(policy), None)]
+            f"- Publish policy: `{policy}`\n"]
 
 
 def _publication(pins: Mapping[str, Any], policy: Any) -> str:
@@ -325,11 +311,11 @@ def settled_action(board: Optional[str], pins: Mapping[str, Any], decision_id: s
 
 def live_delivery(repo: Mapping[str, Any], pins: Mapping[str, Any]) -> LiveDelivery:
     """The reviewed branch or Change as Git or the forge shows it now; ``OSError`` when that cannot be read. A Change costs
-    one forge command of at most `LIVE_READ_S`. Only an unbound local base may be a remote-tracking branch."""
+    one forge command of at most `LIVE_READ_S`. A local base may be a remote-tracking branch."""
     target, path = pins["target"], Path(pins["repo"]["path"])
     if target["pr_number"] is None:
         base = target["base_branch"]
-        refs = [f"refs/heads/{base}", *([] if pins["integration"] else [f"refs/remotes/origin/{base}"])]
+        refs = [f"refs/heads/{base}", f"refs/remotes/origin/{base}"]
         return LiveDelivery(verify_commit(path, f"refs/heads/{target['branch']}"),
                             base if any(verify_commit(path, ref) is not None for ref in refs) else None)
     try:
@@ -493,5 +479,4 @@ def registered(pins: Mapping[str, Any]) -> dict[str, Any]:
     if repo is None or _registration(repo) != pins["repo"]:
         raise ContinuationRefused(Outcome("stale", "repository_changed", "the Repository's registration changed",
                                           release="review the current evidence with the owner"))
-    bound_build_base(repo, pins["workstream"])  # an unusable integration branch refuses before anything is read
     return dict(repo)

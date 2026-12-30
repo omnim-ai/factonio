@@ -64,6 +64,7 @@ from .commands_harness import (
     run_harness_verify_trace,
 )
 from .commands_repos import (
+    UPDATE_FIELDS,
     build_add_parser,
     build_models_parser,
     build_panel_parser,
@@ -73,14 +74,11 @@ from .commands_repos import (
     handle_models,
     handle_panel,
     handle_remove,
-    integration_kwargs,
-    integration_line,
     max_retries_label,
     opt_ins_line,
     rebuild_command_kwargs,
     rebuild_command_label,
     retry_limit_kwargs,
-    UPDATE_FIELDS,
 )
 from .commands_decision_host import build_decision_host_parser, handle_decision_host
 from .commands_plan import (
@@ -107,7 +105,6 @@ from .commands_workstreams import (
     handle_change_gate,
     handle_close_change,
     handle_done,
-    handle_integration_branch,
     handle_pause,
     handle_restack,
     handle_resume,
@@ -122,8 +119,6 @@ from .commands_workstreams import (
     print_prune,
     print_publish,
     print_restack_one,
-    run_land_change,
-    run_publish_change,
 )
 
 
@@ -176,7 +171,7 @@ def _refuse_in_worker(command: str, as_json: bool) -> None:
 
 
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..repos import RegistryUnavailableError, add_repo
+    from ..repos import add_repo
 
     policy_kwargs = {
         k: getattr(args, k)
@@ -185,9 +180,6 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     }
     policy_kwargs.update(retry_limit_kwargs(args))
     try:
-        fork = integration_kwargs(args)
-        _refuse_owner_only_in_worker(fork, as_json)
-        policy_kwargs.update(fork)
         if "overlap_rebase_policy" in policy_kwargs:
             strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
         policy_kwargs.update(rebuild_command_kwargs(args))
@@ -203,7 +195,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
             forge=args.forge,
             **policy_kwargs,
         )
-    except (RegistryUnavailableError, ValueError) as exc:
+    except ValueError as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
         emit_json(res)
@@ -221,7 +213,6 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
     print(f"  Generated rebuild: {rebuild_command_label(r)}")
     print(opt_ins_line(r))
-    print(integration_line(r))
 
 
 def _parser_update(sub: Any) -> Any:
@@ -234,17 +225,16 @@ def _parser_update(sub: Any) -> Any:
 
 
 def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..repos import RegistryUnavailableError, RepoNotFoundError, update_repo
+    from ..repos import RepoNotFoundError, update_repo
 
     flag_map = {field: getattr(args, field, None) for field in UPDATE_FIELDS}
     kwargs = {k: v for k, v in flag_map.items() if v is not None}
     kwargs.update(retry_limit_kwargs(args))
     try:
-        kwargs.update(integration_kwargs(args))
         kwargs.update(rebuild_command_kwargs(args))
         _refuse_owner_only_in_worker(kwargs, as_json)
         res = update_repo(args.repo, actor="cli", **kwargs)
-    except (RegistryUnavailableError, RepoNotFoundError, ValueError) as exc:
+    except (RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
         emit_json(res)
@@ -265,7 +255,6 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     )
     print(f"  Generated rebuild: {rebuild_command_label(r)}")
     print(opt_ins_line(r))
-    print(integration_line(r))
 
 
 def _parser_remove(sub: Any) -> Any:
@@ -343,7 +332,22 @@ def _parser_publish_change(sub: Any) -> Any:
 
 def _handle_publish_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("publish-change", as_json)
-    res = run_publish_change(args)
+    from ..repos import publish_pr
+
+    res = publish_pr(
+        args.repo,
+        args.branch,
+        expected_head_sha=args.expected_head_sha,
+        title=args.title,
+        body=args.body,
+        body_file=args.body_file,
+        base_branch=args.base_branch,
+        draft=bool(args.draft),
+        remote=args.remote,
+        workstream=args.workstream,
+        card_id=args.card_id,
+        actor="cli",
+    )
     if as_json:
         emit_json(res)
     else:
@@ -361,11 +365,16 @@ def _parser_land_change(sub: Any) -> Any:
 
 def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("land-change", as_json)
-    from ..repos import RepoNotFoundError
+    from ..repos import RepoNotFoundError, land_change
 
     try:
-        args.expected_head_sha = validate_full_sha(args.expected_head_sha)
-        res = run_land_change(args)
+        res = land_change(
+            args.repo, args.change_id, expected_head_sha=validate_full_sha(args.expected_head_sha),
+            method=args.method, delete_branch=not args.keep_branch,
+            allow_patch_continuity=bool(args.allow_patch_continuity),
+            allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch),
+            workstream=args.workstream, card_id=args.card_id, actor="cli",
+        )
     except (RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
@@ -466,19 +475,6 @@ def _parser_resume(sub: Any) -> Any:
         help="Owner-only: resume a paused Workstream from its current state (approves nothing).",
     )
     return build_pause_resume_parser(p, "Paused Workstream to resume.")
-
-
-def _parser_integration_branch(sub: Any) -> Any:
-    p = sub.add_parser(
-        "integration-branch",
-        help="Owner-only: set or clear the integration branch (on the Repository's fork) of one Workstream.",
-    )
-    p.add_argument("workstream", help="Workstream whose integration branch changes.")
-    change = p.add_mutually_exclusive_group(required=True)
-    change.add_argument("--set", dest="branch", metavar="BRANCH", default=None,
-                        help="Deliver the Workstream through BRANCH of the integration fork.")
-    change.add_argument("--clear", action="store_true", help="Return the Workstream to direct delivery.")
-    return p
 
 
 def _parser_done(sub: Any) -> Any:
@@ -906,7 +902,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("done", _parser_done, _handle_done),
     CommandSpec("pause", _parser_pause, handle_pause),
     CommandSpec("resume", _parser_resume, handle_resume),
-    CommandSpec("integration-branch", _parser_integration_branch, handle_integration_branch),
     CommandSpec("worktrees", _parser_worktrees, handle_worktrees),
     CommandSpec("cache", _parser_cache, handle_cache),
     CommandSpec("resources", _parser_resources, _handle_resources),
@@ -927,7 +922,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|retry-decision|decision-host|plan|merge-only-limit|close-change|archive|done|pause|resume|integration-branch|restack-change|worktrees|cache|resources"
+    "|land-change|countersign|retry-decision|decision-host|plan|merge-only-limit|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -961,7 +956,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, plan, merge-only-limit, close-change, archive, pause, resume, integration-branch, restack-change, worktrees, cache, resources, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, plan, merge-only-limit, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

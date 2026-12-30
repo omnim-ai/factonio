@@ -386,6 +386,13 @@ def write_settings(target: Path, remaining: Mapping[str, Any]) -> None:
     _atomic_write_text(target, safe_dump(data, sort_keys=False), prefix=".config.")
 
 
+def registry_entries(repos: Mapping[str, Any]) -> dict[str, Any]:
+    """Exclude retired settings from both public entries and the next registry write."""
+    retired = {f"integration_{name}" for name in ("remote", "repo", "publish_policy", "merge_policy")}
+    return {slug: {k: v for k, v in entry.items() if k not in retired}
+            if isinstance(entry, dict) else entry for slug, entry in repos.items()}
+
+
 def registered_entry(repos: Mapping[str, Any], needle: str) -> Optional[dict[str, Any]]:
     if needle in repos:
         entry = dict(repos[needle])

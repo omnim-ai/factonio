@@ -171,9 +171,10 @@ class LandResult:
 
 
 @dataclass(frozen=True)
-class ChangeMerge(ChangeEndpoints):
-    """How one Change merged. ``None`` is what its forge does not attest: ``merged_at`` (its timestamp text), ``merge_sha`` (the
-    full commit put on ``base_branch``), ``base_sha`` (where that was before) and ``is_cross_repository`` (treat it as a fork)."""
+class ChangeMerge:
+    """How one Change merged, as its forge attests it: ``merged_at`` (the forge's timestamp text) and ``merge_sha`` (the
+    full commit the merge put on ``base_branch``) are ``None`` when the forge does not attest them; an unknown
+    ``is_cross_repository`` is ``None`` (callers treat that as a fork)."""
 
     change_id: ChangeId
     state: str
@@ -184,7 +185,6 @@ class ChangeMerge(ChangeEndpoints):
     merge_sha: Optional[str] = None
     is_cross_repository: Optional[bool] = None
     url: Optional[str] = None
-    base_sha: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -287,8 +287,8 @@ class ForgeAdapter(Protocol):
         base_branch: Optional[str] = None,
     ) -> ChangeState: ...
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = ..., timeout: Optional[float] = None) -> ChangeMerge:
-        """How ``change_id`` stands and merged, by one command of ``timeout`` seconds at most (``full``: and more reads); or `ForgeError`."""
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, timeout: Optional[float] = None) -> ChangeMerge:
+        """``change_id``'s state, head, base and merge, read by one forge command of at most ``timeout`` seconds; or `ForgeError`."""
         ...
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase: ...
@@ -320,8 +320,8 @@ class ForgeAdapter(Protocol):
     ) -> tuple[ChangeSummary, ...]: ...
 
     def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None,
-                     head_branch: Optional[str] = None, name_sources: bool = ...) -> tuple[ChangeSummary, ...]:
-        """Every Change (only ``head_branch``'s when given) in any state; ``name_sources`` also reads each unnamed fork's path."""
+                     head_branch: Optional[str] = None) -> tuple[ChangeSummary, ...]:
+        """Every Change in any state (asked only for ``head_branch``'s when given), with ``state`` and ``is_cross_repository``."""
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]: ...
 

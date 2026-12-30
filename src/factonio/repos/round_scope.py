@@ -12,7 +12,6 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
-from itertools import takewhile
 from typing import Any, Optional
 
 from ..config.config import get_repo, resolve_repo_slug
@@ -20,7 +19,7 @@ from ..foundation.store_kanban import (
     load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns, task_workstream,
 )
 from ..foundation.validators import is_full_sha, parse_forge_repo_spec
-from ..foundation.vocabulary import VERIFY_PHASES, on_fork
+from ..foundation.vocabulary import VERIFY_PHASES
 from ..trail import query_decisions_in_append_order
 from ..verification.panel import card_targets, parse_panel_tag, parse_unit_slug
 from ..verification.panel_parts.stamps import classify_phase
@@ -50,7 +49,7 @@ def published_branches(rows: Sequence[Mapping[str, Any]], pr_number: int) -> dic
     for row in rows:
         ev = row["evidence"]
         if row["decision"] == "publish_change" and row.get("result") == "published" \
-                and not on_fork(ev) and ev.get("change_id") == pr_number and isinstance(ev.get("branch"), str):
+                and ev.get("change_id") == pr_number and isinstance(ev.get("branch"), str):
             links.setdefault(ev["branch"], []).append((str(ev.get("head_sha") or "").lower(),
                                                        str(ev.get("base_branch") or "")))
     return links
@@ -74,37 +73,18 @@ def _spellings(repo: str) -> set[str]:
     return found
 
 
-def _release_round(rows: Sequence[Mapping[str, Any]], change: Optional[int]) -> Optional[str]:
-    """The id of the only local round that may count for ``change`` when a combined release opened it: the one its first
-    recorded publication carried, and ``""`` (none) once the Change has any Verify round of its own, superseded or not.
-    ``None``: no release opened it. ``rows`` are append-ordered; a later publication of the open Change moves nothing."""
-    evidence = [(r["decision"], r.get("result"), r["evidence"]) for r in rows if isinstance(r["evidence"], Mapping)]
-    opened = next((ev for decision, result, ev in evidence if (decision, result) == ("publish_change", "published")
-                   and ev.get("target") == "upstream" and ev.get("from_integration") is True
-                   and ev.get("change_id") == change), None) if change is not None else None
-    if opened is None:
-        return None
-    if any(decision == "spawn_verify" and ev.get("pr_number") == change for decision, _, ev in evidence):
-        return ""
-    proof = opened.get("verification")
-    return str(proof.get("round_id") or "") if isinstance(proof, Mapping) else ""
-
-
 def round_records(rows: Sequence[Mapping[str, Any]], repo: str, slug: str, change: Optional[int]) -> list[RoundRecord]:
     """The `RoundRecord` of every ``spawn_verify`` row among the append-ordered ``rows`` recorded under any spelling of
-    ``repo``, named ``slug``; a local branch round published as ``change`` carries that link (`_release_round`: for a
-    release only the round that opened it does)."""
+    ``repo``, named ``slug``; a local branch round published as ``change`` carries that link."""
     spellings = _spellings(repo) | {slug}
     mine = [r for r in rows if r["repo_slug"] in spellings]
     links = {} if change is None else published_branches([r for r in mine if not r["is_superseded"]], change)
-    only = _release_round(mine, change)
     records = []
     for row in mine:
         if row["decision"] != "spawn_verify":
             continue
         ev = row["evidence"] if isinstance(row["evidence"], Mapping) else {}
-        linked = change is not None and ev.get("pr_number") is None and round_matches(ev, {"pr_number": change}, links) \
-            and only in (None, str(row["id"]))
+        linked = change is not None and ev.get("pr_number") is None and round_matches(ev, {"pr_number": change}, links)
         records.append(RoundRecord(str(row["id"]), slug, bool(row["is_superseded"]), ev, tuple(round_lane_ids(ev)),
                                    str(row.get("workstream") or ""), parent=str(row.get("card_id") or "") or None,
                                    linked_change=change if linked else None))
@@ -118,9 +98,7 @@ class LandingRound:
     ``row``: that round's `trail.db` row (``None``: none); ``round_ids``: the subject's active rounds, newest first;
     ``retired``: every round it recorded is superseded; ``cards``: the target's Verify Cards not proven another
     Unit's (``foreign``); ``replaced``: when the round is a Panel, the Cards among them of the subject's other recorded
-    Panels; ``outdated``: when the round proves an integration stage, the Cards of the subject's rounds recorded for
-    another stage, binding or base commit; ``needs_head``: the round names no head although an earlier one of the
-    subject did."""
+    Panels; ``needs_head``: the round names no head although an earlier one of the subject did."""
 
     readable: bool = True
     refusal: Optional[str] = None
@@ -132,7 +110,6 @@ class LandingRound:
     retired: bool = False
     cards: CardRuns = field(default_factory=list)
     foreign: frozenset[str] = frozenset()
-    outdated: frozenset[str] = frozenset()
     replaced: frozenset[str] = frozenset()
     on_board: frozenset[str] = frozenset()
     needs_head: bool = False
@@ -204,33 +181,11 @@ def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectCl
         cards=[(t, runs) for t, runs in cards if str(t["id"]) in mine]), {str(r["id"]): r for r in rows})
 
 
-def read_later_round(full_repo: str, target: Target, claim: SubjectClaim, after: str, head: str) -> LandingRound:
-    """`read_landing_round`, but ``row`` is the newest active round of exactly ``head`` recorded after round ``after``
-    (``None``: none), whichever round governs now."""
-    found, rows = read_landing_round(full_repo, target, claim), _read_rows()
-    if rows is None:
-        return LandingRound(readable=False)
-    later = set(takewhile(lambda i: i != after, found.round_ids))
-    return replace(found, row=next((r for r in reversed(rows) if str(r["id"]) in later
-                                    and str(r["evidence"].get("head_sha")).lower() == head), None))
-
-
 def _replaced_panel_cards(record: RoundRecord, recorded: Sequence[RoundRecord], cards: CardRuns) -> frozenset[str]:
     if not record.evidence.get("panel_id"):
         return frozenset()
     others = {str(r.evidence.get("panel_id")) for r in recorded} - {str(record.evidence["panel_id"])}
     return frozenset(str(t["id"]) for t, _ in cards if (parse_panel_tag(t.get("body")) or {}).get("panel_id") in others)
-
-
-_PROOF_TERMS = ("stage", "binding_revision", "base_branch", "base_sha")
-
-
-def _outdated_cards(record: RoundRecord, recorded: Sequence[RoundRecord]) -> frozenset[str]:
-    if record.evidence.get("stage") not in ("unit", "combined"):
-        return frozenset()
-    terms = [record.evidence.get(k) for k in _PROOF_TERMS]
-    old = {card for r in recorded if [r.evidence.get(k) for k in _PROOF_TERMS] != terms for card in r.card_ids}
-    return frozenset(old.difference(record.card_ids))
 
 
 def _governed(subject: RoundSubject, records: Sequence[RoundRecord], facts: Sequence[SubjectCard], found: LandingRound,
@@ -245,6 +200,5 @@ def _governed(subject: RoundSubject, records: Sequence[RoundRecord], facts: Sequ
     headless = not record.evidence.get("head_sha") and any(is_full_sha(r.evidence.get("head_sha")) for r in active)
     return replace(found, problem=mixed_roster(record, facts), row=rows[record.decision_id],
                    linked=record.linked_change is not None, needs_head=headless,
-                   outdated=_outdated_cards(record, recorded),
                    replaced=_replaced_panel_cards(record, recorded, found.cards),
                    round_ids=tuple(r.decision_id for r in reversed(active)))

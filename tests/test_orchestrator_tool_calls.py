@@ -30,7 +30,6 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
-from tests import test_target_consent as bound_suite
 from tests._env import isolated_hermes_home, write_spec
 from tests._repo_fixtures import Gh, _tools
 from tests.test_pr_gate_and_git import _stack_prs
@@ -94,22 +93,7 @@ def _forge() -> Iterator[World]:
         yield World(_tools(), home, REPO, lambda: len(gh.calls))
 
 
-@contextlib.contextmanager
-def _bound() -> Iterator[World]:
-    """Workstream `bound_suite.WS` delivers through an integration branch; only the two inspections are scripted."""
-    seen: list[Any] = []
-
-    def inspect(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        seen.append(args)
-        return {"ok": True, "ready_to_merge": True}
-
-    with bound_suite._delivery() as fx, mock.patch("factonio.repos.inspect_bound", inspect), \
-            mock.patch("factonio.repos.inspect_change_gate", inspect), \
-            mock.patch("factonio.repos.inspect_stack_gate", inspect):
-        yield World(_tools(), Path(os.environ["HERMES_HOME"]), fx.fork.slug, lambda: len(seen))
-
-
-WORLDS = {"board": _board, "forge": _forge, "bound": _bound}
+WORLDS = {"board": _board, "forge": _forge}
 
 
 # --- the caller: blind to the wanted arguments ------------------------------------------------------------------------
@@ -244,10 +228,6 @@ TASKS = (
     Task("gate-only-a-verified-head", "forge", "Check the change gate", GATE,
          {"repository": REPO, "verified head": "1" * 40},
          {"repo": REPO, "verified_head_sha": "1" * 40, "change_id": 10}, {"trail": 1}, {"change": 10}),
-    Task("gate-bound-unit", "bound", "Check the change gate", GATE,
-         {"repository": "<repo>", "workstream": bound_suite.WS, "change": 7},
-         {"repo": "<repo>", "workstream": bound_suite.WS, "change_id": 7, "target": "integration"}, {"forge": 1},
-         {"target": "integration"}),
 )
 
 
@@ -323,7 +303,6 @@ class Control:
 
 _START, _LOG = {"repo": REPO, "request": GOAL}, {"decision": "note", "why": WHY}
 _BUILD = {"repo": REPO, "workstream": WS, "title": "Page exports", "body": BRIEF}
-_UNIT = {"repo": "<repo>", "workstream": bound_suite.WS, "target": "integration", "change_id": 7}
 
 
 def _without(args: dict[str, Any], *names: str, **over: Any) -> dict[str, Any]:
@@ -366,12 +345,6 @@ CONTROLS = (
     Control("gate fetch and selector", "forge", GATE, {"repo": REPO, "fetch": "yes"},
             ("change_id", "stack_change_ids", "fetch"), "must be"),
     Control("gate without repo", "forge", GATE, {"change_id": 10}, ("repo",), "required"),
-    Control("bound unit valid", "bound", GATE, _UNIT),
-    Control("bound release valid", "bound", GATE, {**_UNIT, "target": "upstream"}),
-    Control("bound stack in place of a Change", "bound", GATE, _without(_UNIT, "change_id", stack_change_ids=[7, 8]),
-            ("change_id",), "one Change"),
-    Control("bound without target or Change", "bound", GATE, _without(_UNIT, "change_id", "target"),
-            ("target", "change_id"), "one Change"),
 )
 
 
@@ -658,42 +631,6 @@ class TestGateSelectors(unittest.TestCase):
             self.assertNotIn(PRIVATE, out["error"])
             self.assertNotIn("merge_restriction", out)
 
-    def test_a_bound_workstream_is_told_to_remove_a_stack_with_everything_else(self) -> None:
-        """Every mix of target, id and stack: one refusal names exactly what is wrong, and the call it asks for works."""
-        targets = ({"target": "integration"}, {"target": "upstream"}, {}, {"target": None}, {"target": PRIVATE})
-        ids = ({"change_id": 7}, {"change_id": "7"}, {}, *({"change_id": bad} for bad in (None, "", PRIVATE, [PRIVATE])))
-        stacks: tuple[dict[str, Any], ...] = ({}, {"stack_change_ids": [7, 8]}, {"stack_change_ids": [PRIVATE]})
-        with _bound() as world:
-            before = world.effects()
-            for target, change, stack in ((t, i, s) for t in targets for i in ids for s in stacks):
-                args = {"repo": world.repo, "workstream": bound_suite.WS, **target, **change, **stack}
-                says = {"target is integration": not target, "target must be one of": target.get("target", "upstream") not in
-                        ("integration", "upstream"), "pass change_id": not change, "change_id must be":
-                        bool(change) and change["change_id"] not in (7, "7"), "omit stack_change_ids": bool(stack)}
-                if any(says.values()):
-                    self._refused(world, args, {**says, "or stack_change_ids": False, "pass stack_change_ids": False})
-            self.assertEqual(world.effects(), before)
-            for target, change in ((t, i) for t in targets[:2] for i in ids[:2]):
-                out = world.call(GATE, {"repo": world.repo, "workstream": bound_suite.WS, **target, **change})
-                self.assertEqual((out["ok"], out["merge_restriction"]["authorized"]), (True, False))
-            self.assertEqual(world.effects(), {**before, "forge": before["forge"] + 4})
-
-    def test_an_unusable_target_or_workstream_does_not_hide_the_route(self) -> None:
-        bad = {"target": PRIVATE}
-        with _bound() as world:
-            before, free = world.effects(), {"repo": world.repo, "workstream": bound_suite.FREE}
-            self._refused(world, {**free, **bad}, {"target must be one of": True, "omit target": True,
-                                                   "pass change_id or stack_change_ids": True, "not a stack": False})
-            self._refused(world, {**free, **bad, "stack_change_ids": [7, 8]}, {"omit target": True, "stack_change_ids": False})
-            self._refused(world, {**free, **bad, "change_id": 7, "stack_change_ids": [7, 8]},
-                          {"target must be one of": True, bound_suite.WS: True, "omit stack_change_ids": True})
-            for given, says in (({}, "workstream required"), ({"workstream": 7}, "workstream must be")):
-                self._refused(world, {"repo": world.repo, "target": "integration", "stack_change_ids": [7, 8], **given},
-                              {says: True, "pass change_id": True, "omit stack_change_ids": True})
-            self.assertEqual(world.effects(), before)
-            for selector in ({"change_id": 9}, {"stack_change_ids": [7, 8]}):
-                self.assertIs(world.call(GATE, {**free, **selector})["merge_restriction"]["authorized"], False)
-
     def test_a_missing_repo_does_not_hide_what_is_wrong_on_every_forge(self) -> None:
         wrong: list[dict[str, Any]] = [{"change_id": bad} for bad in ("", " ", None, 0, True, 1.5, [], [PRIVATE], {"x": PRIVATE})]
         depends: list[dict[str, Any]] = [{"change_id": ok} for ok in (10, "10", "feat/x")]
@@ -704,16 +641,8 @@ class TestGateSelectors(unittest.TestCase):
                     self._refused(world, {**repo, **selector}, {says: True, "change_id must be": selector in wrong})
                 self._refused(world, {**repo, "change_id": [], "stack_change_ids": [10, 11]}, {says: True, "change_id": False})
                 self._refused(world, {**repo, "stack_change_ids": [PRIVATE]}, {says: True, "stack_change_ids must be": True})
-                self._refused(world, {**repo, "target": PRIVATE, "change_id": [], "fetch": None},
-                              {says: True, "target must be": True, "change_id must be": True, "fetch must be": True})
-                self._refused(world, {**repo, "target": "integration", "change_id": "feat/x", "stack_change_ids": [10, 11]},
-                              {says: True, "workstream required": True, "omit stack_change_ids": True, "change_id must be": False})
-            unknown = {"repo": "acme/unknown", "target": "upstream"}
-            for selector in (*wrong, *depends):
-                self._refused(world, {**unknown, **selector}, {"repo is not registered": True, "change_id must be": selector in wrong})
-            self._refused(world, {**unknown, "target": "integration", "stack_change_ids": [10, 11]},
-                          {"repo is not registered": True, "workstream required": True, "pass change_id": True,
-                           "omit stack_change_ids": True})
+                self._refused(world, {**repo, "change_id": [], "fetch": None},
+                              {says: True, "change_id must be": True, "fetch must be": True})
             self.assertEqual(world.effects(), before)
             for selector in depends[:2]:
                 out = world.call(GATE, {"repo": REPO, **selector})

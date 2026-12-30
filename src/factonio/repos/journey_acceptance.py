@@ -15,9 +15,8 @@ from ..config.config import get_repo, in_worker_context, registered_repo_for_pat
 from ..foundation.git_cli import run_git_ro
 from ..foundation.validators import validate_full_sha, validate_repo_path
 from ..foundation.vocabulary import JOURNEY_ACCEPTANCE_ACTOR, JOURNEY_ACCEPTANCE_DECISION
-from ..harness.approval import (
-    OWNER_ONLY_ERROR, HarnessOwnerOnlyError, approve_harness, compute_harness_command_digest, read_harness_at_ref,
-)
+from ..harness import approve_harness, compute_harness_command_digest, read_harness_at_ref
+from ..harness.approval import OWNER_ONLY_ERROR, HarnessOwnerOnlyError
 from ..harness.journey_acceptance import (
     build_acceptance_evidence, companion_path_errors, upgrade_path_violations, validate_allowed_paths,
 )

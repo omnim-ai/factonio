@@ -20,17 +20,23 @@ import re
 import sqlite3
 import subprocess
 from contextlib import closing
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo
-from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
-from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
-from ..foundation.vocabulary import DECIDING_RUNS, MECHANICAL_VERIFY_DECISION, RERUN_SPECIALIST_DECISION, on_fork
+from ..config.config.specialists import (
+    brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy,
+)
+from ..foundation.store_kanban import (
+    chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns,
+)
 from ..foundation.validators import (
     FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number, validate_unit_slug,
     validate_workstream_slug,
 )
+from ..foundation.vocabulary import DECIDING_RUNS, MECHANICAL_VERIFY_DECISION, RERUN_SPECIALIST_DECISION
 from ..metrics.card_scope import load_card_parents
+from ..trail import specialist_reruns_on
 from ..trail.audit import ACTIVE_DV_SQL, evidence_rowids
 from ..trail.countersign import (
     SPECIALIST_COUNTERSIGN_DECISION,
@@ -38,14 +44,9 @@ from ..trail.countersign import (
     covering_specialist_countersign_id,
 )
 from ..trail.gate_snapshots import read_gate_snapshot
-from ..trail import specialist_reruns_on
 from ..trail.store import (
     decode_evidence, query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists,
 )
-from .forge import entry_checkout, repo_forge_id
-from .roster_index import GoverningRound, RosterIndex, index_rosters, repo_spellings
-from .round_scope import read_landing_round, round_matches as _round_matches
-from .verify_stage import fork_unit_round, local_tip
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
     SPECIALIST_VERDICTS,
@@ -54,12 +55,16 @@ from ..verification.land_gate import (
     specialist_reviewer_state,
 )
 from ..verification.panel import local_target_from_body, parse_json_dict, parse_unit_slug
-from ..verification.pause import round_lane_ids
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp
+from ..verification.pause import round_lane_ids
 from ..verification.rounds import (
     UNREADABLE_RERUN, SubjectClaim, build_result_evidence, compared_pins, effective_roster, pinned_roster,
     recorded_pins, required_attempts, rerun_round_id, review_generation, round_binding, unplaced_rerun_seq,
 )
+from .forge import entry_checkout, repo_forge_id
+from .git_ops import verify_commit
+from .roster_index import GoverningRound, RosterIndex, index_rosters, repo_spellings
+from .round_scope import read_landing_round, round_matches as _round_matches
 
 Target = Mapping[str, Any]  # {"pr_number": int} or {"branch": str}
 _UNBOUND: Any = object()  # `specialists status`: no built-in round to bind to
@@ -76,6 +81,11 @@ _RECORDED_SQL = "SELECT d.rowid, d.evidence_json FROM decisions d WHERE d.decisi
 class SpecialistStoreUnavailableError(RuntimeError):
     """The registry, `trail.db` or `kanban.db` holding a specialist review's evidence could not be read (raised by
     `specialist_review` only with ``raise_unavailable``; otherwise that review is ``blocked``)."""
+
+
+def local_tip(cwd: Path, branch: str) -> Optional[str]:
+    """The commit of the local ``branch``, never that of a tag or remote-tracking branch of the same name."""
+    return verify_commit(cwd, f"refs/heads/{branch}")
 
 
 def _policy(entry: Optional[Mapping[str, Any]]) -> tuple[Optional[str], list[dict[str, Any]], Optional[str]]:
@@ -200,7 +210,7 @@ class RepoRounds:
                 elif pr is not None and _hashable(pr):
                     self._by_pr.setdefault(pr, []).append(at)
             elif row["decision"] == "publish_change" and row.get("result") == "published" \
-                    and not on_fork(ev) and isinstance(branch, str) and _hashable(ev.get("change_id")):
+                    and isinstance(branch, str) and _hashable(ev.get("change_id")):
                 self._links.setdefault(ev.get("change_id"), {}).setdefault(branch, []).append(
                     (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")))
             elif row["decision"] == SPECIALIST_COUNTERSIGN_DECISION:
@@ -524,14 +534,6 @@ def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: Subject
     return error, False, rounds, gathered[3], gathered[4]
 
 
-def _owed(entry: Optional[Mapping[str, Any]], gathered: Gathered, target_base: Any, reviewers: list[dict[str, Any]],
-          revision: Optional[str], trail_conn: Any = None) -> tuple[list[dict[str, Any]], Optional[str]]:
-    """The reviewers and revision the target owes: none when its deciding round is a proven fork Unit's."""
-    rounds = gathered[2]
-    exempt = entry is not None and bool(rounds) and fork_unit_round(entry, rounds[0][0], target_base, trail_conn)
-    return ([], None) if exempt else (reviewers, revision)
-
-
 def recorded_subject(entry: Mapping[str, Any], target: Target, claim: SubjectClaim
                      ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     """``(row, roster, reviewers as reviewed)`` of the round that decides for the Unit ``claim`` names on ``target``,
@@ -567,7 +569,6 @@ def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_
             gathered = _unit_gathered(gathered, str(entry.get("repo") or repo_spec), target, claim)
     if gathered[1] and raise_unavailable:
         raise SpecialistStoreUnavailableError(f"specialist review evidence is unavailable: {gathered[0]}")
-    reviewers, revision = _owed(entry, gathered, target_base, reviewers, revision)
     return _assemble(entry or {"repo": repo_spec}, target, reviewers, revision, gathered, live_head=live_head,
                      target_base=target_base, verify_round_id=verify_round_id)
 
@@ -632,7 +633,6 @@ def _live_review(entry: dict[str, Any], error: Optional[str], reviewers: list[di
                  req: Mapping[str, Any], lent: tuple[Any, ...], trail_conn: Any) -> tuple[dict[str, Any], Optional[GoverningRound]]:
     """One unlanded request's review with its private keys, and its `GoverningRound` when a readable round has a reviewer."""
     gathered: Gathered = _request_gathered(*lent) if error is None else (error, False, [], {}, [])
-    reviewers, revision = _owed(entry, gathered, req["target_base"], reviewers, revision, trail_conn)
     review = _assemble(entry, req["target"], reviewers, revision, gathered, live_head=req["live_head"],
                        target_base=req["target_base"])
     if deciding := _deciding_runs(review, gathered[3]):
@@ -702,10 +702,10 @@ Landings = dict[tuple[type, Any], Mapping[str, Any]]  # (type, change_id) -> its
 
 
 def _landing_index(rows: Iterable[Mapping[str, Any]]) -> Landings:
-    """`_landing_rows` (newest first) by exact upstream Change: a number never equals a boolean, a float or a branch."""
+    """`_landing_rows` (newest first) by exact Change: a number never equals a boolean, a float or a branch."""
     out: Landings = {}
     for ev in (row["evidence"] for row in rows):
-        if isinstance(cid := ev.get("change_id"), (int, str)) and not on_fork(ev):
+        if isinstance(cid := ev.get("change_id"), (int, str)):
             out.setdefault((type(cid), cid), ev)
     return out
 

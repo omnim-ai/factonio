@@ -39,7 +39,6 @@ from ..foundation.validators import (
 )
 from ..foundation.vocabulary import FORGE_IDS
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo
-from .integration_fork import check_integration_settings, check_integration_update
 from .repo_origin import (
     forge_name as _forge_name, git_origin_url as _git_origin_url, parse_github_origin,
     refuse_malformed_network_origin as _refuse_malformed_network_origin, same_repo as _same_repo,
@@ -57,7 +56,6 @@ from .repo_github import (
 )
 from .repo_fields import (
     AGENT_EDITABLE_REPO_FIELDS as AGENT_EDITABLE_REPO_FIELDS, CLEARABLE_REPO_FIELDS, EDITABLE_REPO_FIELDS,
-    INTEGRATION_FIELDS,
     OWNER_ONLY_REPO_FIELDS as OWNER_ONLY_REPO_FIELDS, default_max_retries as _default_max_retries,
     existing_max_retries as _existing_max_retries, owner_only_fields_error as owner_only_fields_error,
     validate_design_override as _validate_design_override, validate_editable_fields as _validate_editable_fields,
@@ -88,25 +86,11 @@ class RepoNotFoundError(LookupError):
     """Raised when a repository slug or `owner/repo` is not registered with Factonio."""
 
 
-class OwnerOnlyFieldError(PermissionError):
-    """A worker tried to set or clear an integration fork setting (HTTP ``403``); nothing was read or written."""
-
-
 class RegistryUnavailableError(RuntimeError):
     """The registry or `trail.db` could not be read or written (HTTP ``503``); the registry is left unchanged."""
 
 
 _UNSET: Any = object()
-
-
-def _supplied(**fields: Any) -> dict[str, Any]:
-    return {k: v for k, v in fields.items() if v is not _UNSET}
-
-
-def _refuse_integration_in_worker(supplied: Mapping[str, Any]) -> None:
-    fork = [f for f in INTEGRATION_FIELDS if f in supplied]
-    if fork and in_worker_context():
-        raise OwnerOnlyFieldError(owner_only_fields_error(fork))
 
 
 def _ensure_hermes_project(slug: str, full_repo: str, local_path: Path) -> Optional[str]:
@@ -447,10 +431,6 @@ def add_repo(
     merge_method: Any = _UNSET,
     o11y_check: Any = _UNSET,
     flag_audit: Any = _UNSET,
-    integration_remote: Any = _UNSET,
-    integration_repo: Any = _UNSET,
-    integration_publish_policy: Any = _UNSET,
-    integration_merge_policy: Any = _UNSET,
     host: Optional[str] = None,
     local_only: bool = False,
     forge: Optional[str] = None,
@@ -470,14 +450,7 @@ def add_repo(
     inspected and cloned through its Forge Adapter (``glab``). A local-only repository (``forge="local"``,
     ``local_only``, ``local/<name>``, or no ``repo_spec`` with ``local_path``) needs an existing Git checkout, never
     calls a forge CLI, and persists ``local_only: true`` with ``publish_policy: ask`` (``auto`` fails closed).
-
-    The owner-only ``integration_*`` settings follow `update_repo`: checked against the checkout, saved only together
-    with their ``update_repo`` `trail.db` row, and kept when omitted.
     """
-    fork = _supplied(integration_remote=integration_remote, integration_repo=integration_repo,
-                     integration_publish_policy=integration_publish_policy,
-                     integration_merge_policy=integration_merge_policy)
-    _refuse_integration_in_worker(fork)
     full_repo, slug, host, local_only, forge = resolve_add_identity(
         repo_spec, host=host, local_only=local_only, local_path=local_path, forge=forge
     )
@@ -496,22 +469,21 @@ def add_repo(
     options = (policy, _local_publish_policy(local_only, publish_policy, publish), rounds)
     explicit_branch = validate_default_branch(default_branch) if default_branch is not None else None
     design_updates: dict[str, Any] = dict(_resolve_design_updates(design_provider, design_approval))
-    fork = _validate_editable_fields(fork)
-    design_updates.update(_validate_editable_fields(_supplied(
-        gate_verify_on_ci=gate_verify_on_ci, overlap_rebase_policy=overlap_rebase_policy,
-        generated_rebuild_command=generated_rebuild_command, merge_method=merge_method, o11y_check=o11y_check,
-        flag_audit=flag_audit,
-    )))
-    design_updates.update(fork)
-    preview = {**existing, **fork, "repo": full_repo}
-    _apply_forge_identity(preview, host=host, local_only=local_only, forge=forge)
-    check_integration_settings(preview, fork)
+    design_updates.update(_validate_editable_fields({
+        k: v for k, v in (
+            ("gate_verify_on_ci", gate_verify_on_ci),
+            ("overlap_rebase_policy", overlap_rebase_policy),
+            ("generated_rebuild_command", generated_rebuild_command),
+            ("merge_method", merge_method),
+            ("o11y_check", o11y_check),
+            ("flag_audit", flag_audit),
+        ) if v is not _UNSET
+    }))
 
     checkout, cloned, remote_info = _prepare_checkout(
         full_repo, slug, local_path, settings, current_repos,
         host=host, local_only=local_only, clone=clone, inspect_remote=inspect_remote, forge=forge,
     )
-    check_integration_update({**preview, "path": str(checkout)}, fork)  # before the Hermes Project; the live entry is checked again below
     project_slug = _ensure_hermes_project(slug, full_repo, checkout) if checkout.exists() else None
 
     # Re-read the live store under the transaction lock so concurrent writers that
@@ -538,11 +510,8 @@ def add_repo(
             publish_policy=_local_publish_policy(local_only, _UNSET, publish),
         )
         _apply_forge_identity(entry, host=host, local_only=local_only, forge=forge)
-        check_integration_update(entry, fork)
-        if fork:
-            _save_audited_update(repos, slug, entry, sorted(fork), "cli")
-        else:
-            save_settings({"repos": {**repos, slug: entry}})
+        repos[slug] = entry
+        save_settings({"repos": repos})
 
     return {
         "ok": True,
@@ -630,10 +599,6 @@ def update_repo(
     merge_method: Any = _UNSET,
     o11y_check: Any = _UNSET,
     flag_audit: Any = _UNSET,
-    integration_remote: Any = _UNSET,
-    integration_repo: Any = _UNSET,
-    integration_publish_policy: Any = _UNSET,
-    integration_merge_policy: Any = _UNSET,
     actor: str = "orchestrator",
 ) -> dict[str, Any]:
     """Update editable parameters of a registered repository (only fields explicitly supplied).
@@ -651,27 +616,27 @@ def update_repo(
 
     Every successful write appends one immutable ``update_repo`` `trail.db` row naming the changed fields and
     ``actor`` (``human`` Dashboard, ``cli``, ``orchestrator`` agent tool); values are never recorded.
-
-    The ``integration_*`` fork settings are owner-only (`OwnerOnlyFieldError` in a worker, before anything is read).
-    ``None`` for either name clears the pair and ``None`` for a policy clears only that override; a changed pair is
-    proven against the checkout under the registry lock. An update carrying any of them is saved only together with its
-    `trail.db` row: when that row cannot be written the registry is restored and `RegistryUnavailableError` is raised.
     """
-    _refuse_integration_in_worker(_supplied(
-        integration_remote=integration_remote, integration_repo=integration_repo,
-        integration_publish_policy=integration_publish_policy, integration_merge_policy=integration_merge_policy))
     found = get_repo(slug_or_full)
     if found is None:
         raise RepoNotFoundError(f"Repository {slug_or_full!r} is not registered.")
 
-    supplied = _supplied(
-        merge_policy=merge_policy, merge_method=merge_method, publish_policy=publish_policy, max_retries=max_retries,
-        default_branch=default_branch, design_provider=design_provider, design_approval=design_approval,
-        default_rigor=default_rigor, gate_verify_on_ci=gate_verify_on_ci, overlap_rebase_policy=overlap_rebase_policy,
-        generated_rebuild_command=generated_rebuild_command, o11y_check=o11y_check, flag_audit=flag_audit,
-        integration_remote=integration_remote, integration_repo=integration_repo,
-        integration_publish_policy=integration_publish_policy, integration_merge_policy=integration_merge_policy,
-    )
+    supplied = {
+        "merge_policy": merge_policy,
+        "merge_method": merge_method,
+        "publish_policy": publish_policy,
+        "max_retries": max_retries,
+        "default_branch": default_branch,
+        "design_provider": design_provider,
+        "design_approval": design_approval,
+        "default_rigor": default_rigor,
+        "gate_verify_on_ci": gate_verify_on_ci,
+        "overlap_rebase_policy": overlap_rebase_policy,
+        "generated_rebuild_command": generated_rebuild_command,
+        "o11y_check": o11y_check,
+        "flag_audit": flag_audit,
+    }
+    supplied = {k: v for k, v in supplied.items() if v is not _UNSET}
     if not supplied:
         raise ValueError(
             "At least one editable field must be provided (" + ", ".join(EDITABLE_REPO_FIELDS) + ")."
@@ -680,8 +645,6 @@ def update_repo(
     _refuse_auto_publish_on_local(found, validated)
 
     slug = str(found["slug"])
-    updated = sorted(validated)
-    audited = not set(INTEGRATION_FIELDS).isdisjoint(validated)
     # Serialize the whole read-modify-write: re-read the live store while holding the
     # cross-process lock and apply only the supplied fields to the fresh entry.
     with contextlib.ExitStack() as stack:
@@ -698,31 +661,22 @@ def update_repo(
             else:
                 entry[field] = value
         _migrate_retry_limit_key(entry)
-        check_integration_update(entry, validated)
-        if audited:
-            _save_audited_update(repos, slug, entry, updated, actor)
-        else:
-            save_settings({"repos": {**repos, slug: entry}})
+        repos[slug] = entry
+        save_settings({"repos": repos})
 
-    if not audited:
-        from ..trail import record_transition
+    from ..trail import record_transition
 
-        record_transition("update_repo", **_update_row(slug, entry, updated, actor))
+    updated = sorted(validated)
+    record_transition(
+        "update_repo",
+        repo_slug=slug,
+        phase="gate",
+        actor=actor,
+        why=f"Updated repository settings: {', '.join(updated)}",
+        evidence={"updated_fields": updated, "repo": entry.get("repo")},
+        result="updated",
+    )
     return {"ok": True, "repo": entry, "updated_fields": updated}
-
-
-def _update_row(slug: str, entry: Mapping[str, Any], updated: list[str], actor: str) -> dict[str, Any]:
-    return {"repo_slug": slug, "phase": "gate", "actor": actor,
-            "why": f"Updated repository settings: {', '.join(updated)}",
-            "evidence": {"updated_fields": updated, "repo": entry.get("repo")}, "result": "updated"}
-
-
-def _save_audited_update(repos: dict[str, Any], slug: str, entry: dict[str, Any], updated: list[str],
-                         actor: str) -> None:
-    from ..trail import log_decision
-
-    _save_recorded(repos, slug, entry, "repository settings",
-                   lambda: log_decision("update_repo", **_update_row(slug, entry, updated, actor)))
 
 
 SPECIALIST_POLICY_DECISION = "update_specialist_policy"
@@ -781,18 +735,17 @@ def _locked_registry(stack: contextlib.ExitStack) -> dict[str, Any]:
         raise RegistryUnavailableError("the repository registry is unreadable: nothing was written") from exc
 
 
-def _restore(repos: dict[str, Any], what: str) -> None:
+def _restore(repos: dict[str, Any]) -> None:
     try:
         write_repos_store(repos)
     except (OSError, ValueError) as exc:
         raise RegistryUnavailableError(
-            f"the {what} change was not recorded and could not be rolled back: restore repos.json") from exc
+            "the specialist policy change was not recorded and could not be rolled back: restore repos.json") from exc
 
 
-def _save_recorded(repos: dict[str, Any], slug: str, entry: dict[str, Any], what: str,
-                   record: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    """Save ``entry`` and append its Decision Trail row with ``record``; restore ``repos`` when the saved registry cannot
-    be read back or the row is not written."""
+def _save_policy(repos: dict[str, Any], slug: str, entry: dict[str, Any], actor: str,
+                 evidence: dict[str, Any]) -> dict[str, Any]:
+    """Restore the registry if readback or recording the policy change fails."""
     try:
         write_repos_store({**repos, slug: entry})
     except OSError as exc:  # the store is replaced atomically, so a failed write changed nothing
@@ -801,14 +754,14 @@ def _save_recorded(repos: dict[str, Any], slug: str, entry: dict[str, Any], what
     try:
         list_repos()
         failure = "trail.db is unwritable"
-        return record()
+        return _record_policy_write(slug, entry.get("repo"), actor, evidence)
     except Exception as exc:
-        _restore(repos, what)
+        _restore(repos)
         raise RegistryUnavailableError(
-            f"{failure}: the {what} change was not recorded and was rolled back") from exc
+            f"{failure}: the specialist policy change was not recorded and was rolled back") from exc
     except BaseException:  # an interrupt rolls back too, and still propagates when the rollback fails
         with contextlib.suppress(RegistryUnavailableError):
-            _restore(repos, what)
+            _restore(repos)
         raise
 
 
@@ -856,8 +809,7 @@ def write_specialist_policy(
             entry[_specialists.POLICY_KEY] = new
         else:
             entry.pop(_specialists.POLICY_KEY, None)
-        row = _save_recorded(repos, slug, entry, "specialist policy",
-                             lambda: _record_policy_write(slug, entry.get("repo"), str(actor), evidence))
+        row = _save_policy(repos, slug, entry, str(actor), evidence)
     return _policy_result(slug, entry, evidence, changed=True, decision_id=row["id"])
 
 

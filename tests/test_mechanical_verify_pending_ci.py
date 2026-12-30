@@ -304,14 +304,12 @@ class TestInvalidation(unittest.TestCase):
             self.assertEqual((pr.spy.calls, len({r["decision_id"] for r in runs})), (4, 4))
             self.assertEqual((pr.verify(_waiting(pr.head), unit="api")["decision_id"], pr.spy.calls), (runs[2]["decision_id"], 4))
 
-    def test_a_skipped_contradictory_or_rebound_receipt_is_never_reused(self):
+    def test_a_skipped_or_contradictory_receipt_is_never_reused(self):
         cases: dict[str, dict[str, Any]] = {
             "CI-only placeholder": {"mechanical_checks": SKIPPED, "harness_present": False, "hook_results": [],
                                     "required_hooks": []},
             "hidden failure": {"public_errors": ["lint failed"]},
             "trail result disagrees": {"result": "pass"},
-            "another stage": {"stage": "unit"},
-            "another binding": {"binding_revision": "r_other"},
         }
         for label, over in cases.items():
             for green in (False, True):

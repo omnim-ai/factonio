@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, landed_as, on_fork
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 from .formal import validate_mechanical_verify_receipt
 from .specialist_rerun import FULL_VERIFY
 
@@ -32,18 +32,17 @@ def landing_problem(landings: Iterable[Row], ids: Sequence[Any], head: str) -> O
     """Why an active ``land_change`` row makes the review of ``head`` read-only: a landing of one of ``ids`` (the Change or
     branch) merged it, or handed it to its forge's merge queue, and that write is out of our hands."""
     for row in landings:
-        change, landed = landed_as(row["evidence"])
-        if row["result"] in ("merged", "queued") and str(landed or "").lower() == head \
-                and any(type(change) is type(i) and change == i for i in ids):
+        ev = row["evidence"]
+        if row["result"] in ("merged", "queued") and str(ev.get("head_sha") or "").lower() == head \
+                and any(type(ev.get("change_id")) is type(i) and ev["change_id"] == i for i in ids):
             return f"this head is already {'landed' if row['result'] == 'merged' else 'queued to merge'} ({row['id']}); " \
                    "its review is read-only"
     return None
 
 
 def published_as(publications: Iterable[Row], branch: str, head: str) -> list[Any]:
-    """The Changes the ``publish_change`` rows say ``branch`` became at exactly the reviewed ``head``; one on the
-    integration fork has a number of that fork."""
-    return [r["evidence"].get("change_id") for r in publications if r["result"] == "published" and not on_fork(r["evidence"])
+    """The Changes the ``publish_change`` rows say ``branch`` became at exactly the reviewed ``head``."""
+    return [r["evidence"].get("change_id") for r in publications if r["result"] == "published"
             and r["evidence"].get("branch") == branch and str(r["evidence"].get("head_sha") or "").lower() == head]
 
 

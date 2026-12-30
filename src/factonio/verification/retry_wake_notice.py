@@ -17,7 +17,6 @@ import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.retry_decision import decide_again
-from .delivery_target import stamped_integration
 from .panel import classify_phase_from_card
 from .retry_assessment import amendment_binding_failures, parse_amendment_stamp, parse_retry_decision_stamp
 from .review_correction import (
@@ -83,10 +82,10 @@ _PINNED: dict[str, str] = {
     "effect": "the choice has another effect now", "assessment": "the assessment was re-run or replaced",
     "accepted": "the assessment was edited", "proof": "the review no longer proves one delivery of the assessed Build",
     "build": "a newer Build or Build run exists", "target": "the reviewed delivery changed",
-    "route": "the target base or stack changed", "integration": "the integration branch changed",
+    "route": "the target base or stack changed",
     "round": "a newer Verify round exists", "evidence": "the review evidence changed", "spec": "spec.md changed",
 }
-_REQUIRED = tuple(name for name in _PINNED if name != "integration") + ("workstream", "choice")
+_REQUIRED = tuple(_PINNED) + ("workstream", "choice")
 _MARK_RE = re.compile(r"Retry decision `([^`\s]+)` started Card `([^`\s]+)`\.")
 _CONTINUATION_LABEL = "- Retry continuation:"
 _CHANGE_RE = re.compile(r"^- Current Change: (`[^`\n]+`)[ \t]*$", re.MULTILINE)
@@ -256,13 +255,13 @@ def names_decision(card: Mapping[str, Any], decision_id: str) -> bool:
 def _build_binds(card: Mapping[str, Any], pins: Mapping[str, Any], decision_id: str) -> bool:
     """Is the Card the Build of the decision, on the reviewed route, owing exactly the assessed findings?"""
     body, want = card.get("body"), RetryRoute(**pins["route"])
-    route, bound = card_route(body), stamped_integration(body)
+    route = card_route(body)
     try:
         owed = parse_mandatory_findings(body) or []
     except ValueError:
         return False
     return classify_phase_from_card(card) == "build" and parse_retry_decision_stamp(body) == decision_id \
-        and (route if bound is None else route._replace(base_branch=bound[0])) == want \
+        and route == want \
         and sorted(owed) == sorted(pins.get("owed") or ()) \
         and decision_id[2:10] in str(card.get("branch_name"))
 

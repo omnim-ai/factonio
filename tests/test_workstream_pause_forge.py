@@ -279,6 +279,66 @@ class TestPausedForgeGates(unittest.TestCase):
                 res = repos.restack_pr(REPO, 99, actor="cli")
             self.assertEqual((res["ok"], res["refused"], res["blocked_by"]), (False, True, "state_unknown"), res)
 
+    def test_live_source_checks_its_build_and_verification_owners(self):
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos.pause_gate import live_source_refusal
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                _built(conn, "[build] source", branch="feat/built", head_sha="a" * 40)
+                _create(conn, "[build] unrelated", ws=OTHER)
+            seed_local_verification(REPO, "feat/checked", "b" * 40, workstream=WS)
+            paused = pause_workstream(WS)
+            self.assertTrue(paused["ok"], paused)
+            for named in (None, OTHER):
+                self.assertIsNone(live_source_refusal(named, REPO, PR, "landing", {"head_branch": "feat/else"}))
+                for branch in ("feat/built", "feat/checked"):
+                    with self.subTest(named=named, branch=branch):
+                        gate = {"head_branch": branch, "head_repository": REPO}
+                        blocked = live_source_refusal(named, REPO, PR, "landing", gate)
+                        self.assertEqual((blocked or {}).get("workstream"), WS, blocked)
+                        self.assertIn(paused["decision_id"], (blocked or {})["error"])
+
+    def test_numbered_change_checks_its_verifier_without_a_build(self):
+        from factonio import trail
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos.pause_gate import forge_pause_refusal
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                _create(conn, "[build] unrelated", ws=OTHER)
+                _create(conn, "[verify:code] check", skill="factonio:verify-code",
+                        body=f"- Pull Request: `{REPO}#{PR}`\n- Expected HEAD SHA: `{'a' * 40}`\n")
+            trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", result="spawned",
+                               evidence={"pr_number": PR + 1, "head_sha": "b" * 40})
+            paused = pause_workstream(WS)
+            self.assertTrue(paused["ok"], paused)
+            for named in (None, OTHER):
+                self.assertIsNone(forge_pause_refusal(named, REPO, PR + 2, "landing"))
+                for number in (PR, PR + 1):
+                    with self.subTest(named=named, number=number):
+                        self.assertIsNone(forge_pause_refusal(named, "acme/else", number, "landing"))
+                        blocked = forge_pause_refusal(named, REPO, number, "landing")
+                        self.assertEqual((blocked or {}).get("workstream"), WS, blocked)
+                        self.assertIn(paused["decision_id"], (blocked or {})["error"])
+
+    def test_missing_workstream_history_is_allowed_only_for_a_verifier(self):
+        from hermes_cli import kanban_db as kb
+        from factonio.repos.pause_gate import forge_pause_refusal
+
+        with isolated_hermes_home(stores=True), _board() as conn:
+            _create(conn, "[build] unrelated", ws=OTHER)
+            kb.create_task(conn, title="[verify:code] check", assignee="factonio", tenant=WS,
+                           skills=["factonio:verify-code"],
+                           body=f"- Pull Request: `{REPO}#{PR}`\n- Expected HEAD SHA: `{'a' * 40}`\n")
+            self.assertIsNone(forge_pause_refusal(None, REPO, PR, "landing"))
+            card = kb.create_task(conn, title="[build] source", assignee="factonio", tenant=WS,
+                                  skills=["factonio:build"])
+            kb.complete_task(conn, card, result="ok", summary="built", force=True,
+                             metadata={"repo": REPO, "pr_number": PR, "head_sha": "a" * 40})
+            blocked = forge_pause_refusal(None, REPO, PR, "landing")
+            self.assertEqual((blocked or {}).get("blocked_by"), "state_unknown", blocked)
+
     def test_a_missing_or_schema_less_trail_refuses_a_published_change_by_number_and_stays_uncreated(self):
         """Without a healthy Trail the publish row linking #99 to its branch-only Build cannot be read, so land and
         restack by number refuse ``state_unknown`` on every surface before any Git or forge call, never creating or

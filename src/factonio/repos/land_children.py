@@ -92,8 +92,7 @@ def _pause_reason(entry: Mapping[str, Any], change: Union[int, str]) -> Optional
         return None
     if "blocked_by" not in refusal:
         return "its Workstream is paused"
-    return "its Workstream delivers through an integration branch" \
-        if refusal["blocked_by"] == "integration_unavailable" else _STATE_UNREAD
+    return _STATE_UNREAD
 
 
 def _child_pause(entry: Mapping[str, Any], number: int, child: ChangeMerge) -> Optional[str]:

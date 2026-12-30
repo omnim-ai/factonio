@@ -1,7 +1,7 @@
 """One delivery target per consent: which policy governs a publish or land call, what its prompt names, and that only
 the approved terms run. ``-k TargetConsentFlow`` is normal use, ``-k TargetConsentGuard`` refusal and replay.
 
-Bindings are fixture ``start_workstream`` rows on real checkouts, offline."""
+The tests use real checkouts offline."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import contextlib
 import dataclasses
 import json
 import os
-import sqlite3
 import subprocess
 import unittest
 from pathlib import Path
@@ -19,37 +18,23 @@ from unittest import mock
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import isolated_hermes_home
 from tests._repo_fixtures import PublishFixture, PublishGh, _commit, _git_env, seed_local_verification
-from tests.test_fork_registration import _Fork
-from tests.test_workstream_pause_forge import _built
-from tests.test_workstream_pause import _board
 
+from factonio.foundation.git_cli import clean_git_env
 from factonio.foundation.ports import ChangeCheck, ChangeState, LandResult
 from factonio.verification.delivery_target import (
-    UNBOUND,
-    DeliveryBinding,
     DeliveryDecision,
     DeliveryRefused,
     DeliveryRegistration,
     DeliveryRequest,
     delivery_route,
-    governing,
-    integration_stamp,
     merge_restriction,
-    recorded_binding,
-    stamped_integration,
 )
 
 SHA, OTHER = "a" * 40, "b" * 40
-WS, FREE = "app-bound", "app-free"
+FREE = "app-free"
 PUBLISH, LAND, GATE = "factonio_publish_change", "factonio_land_change", "factonio_change_gate"
-UNIT = {"repo": "acme/app", "workstream": WS, "target": "integration", "branch": "feat/a", "expected_head_sha": SHA,
-        "title": "Add a", "body": "why"}
-RELEASE = {**UNIT, "target": "upstream", "from_integration": True, "branch": "integ"}
-LAND_UNIT = {"repo": "acme/app", "workstream": WS, "target": "integration", "change_id": 7, "expected_head_sha": SHA}
-LAND_RELEASE = {**LAND_UNIT, "target": "upstream"}
 DIRECT = {"repo": "acme/app", "workstream": FREE, "branch": "feat/z", "expected_head_sha": SHA, "title": "Add z"}
 LAND_DIRECT = {"repo": "acme/app", "workstream": FREE, "change_id": 9, "expected_head_sha": SHA}
-UNAVAILABLE = "integration_unavailable"
 
 
 class _Gh(ask_suite.FakeGh):
@@ -72,39 +57,56 @@ class _Gh(ask_suite.FakeGh):
         return proc
 
 
-class _Delivery:
-    """A registered upstream with a fork, Workstream ``WS`` bound to ``integ`` with Change 7 recorded on both
-    Repositories, and the unbound ``FREE``. ``calls`` are the executions that got past consent."""
+def _git(checkout: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=checkout, check=True, capture_output=True, env=clean_git_env())
 
-    def __init__(self, fork: _Fork) -> None:
+
+class _Checkout:
+    """A registered upstream whose real checkout has an ``origin`` and a ``fork`` remote."""
+
+    def __init__(self, home: Path, upstream: str, origin: str, fork: str, **add: Any) -> None:
+        from factonio.repos import add_repo
+
+        self.home, self.upstream, self.add_args = home, upstream, add
+        self.checkout = home / "dev" / "app"
+        self.checkout.mkdir(parents=True)
+        _git(self.checkout, "init", "-q")
+        _git(self.checkout, "remote", "add", "origin", origin)
+        _git(self.checkout, "remote", "add", "fork", fork)
+        self.slug = add_repo(upstream, local_path=str(self.checkout), clone=False, inspect_remote=False,
+                             **add)["repo"]["slug"]
+
+    def git(self, *args: str) -> None:
+        _git(self.checkout, *args)
+
+    def readd(self, **fields: Any) -> dict[str, Any]:
+        from factonio.repos import add_repo
+
+        return add_repo(self.upstream, local_path=str(self.checkout), clone=False, inspect_remote=False,
+                        **self.add_args, **fields)["repo"]
+
+    def update(self, **fields: Any) -> dict[str, Any]:
+        from factonio.repos import update_repo
+
+        return update_repo(self.slug, actor="cli", **fields)["repo"]
+
+
+class _Delivery:
+    """Record the executions that got past consent."""
+
+    def __init__(self, fork: _Checkout) -> None:
         from factonio.entrypoints import agent_tools
 
         self.fork, self.gate, self.calls = fork, agent_tools, []
         self.hook = agent_tools.make_pre_tool_call_hook(None)
-        self.fork_repo = fork.saved()["integration_repo"]
         self.handlers = {tool: ask_suite._tool(tool) for tool in (PUBLISH, LAND)}  # registered in the owner's session
-        self.revision = self.bind("integ")
         self.start(FREE)
-        self.upstream = json.loads(fork.store.read_text(encoding="utf-8"))[fork.slug]["repo"]
-        self.published("integration", self.fork_repo, "feat/a", "integ")
-        self.published("upstream", self.upstream, "integ", "main")
 
     def start(self, workstream: str, **evidence: Any) -> str:
         from factonio.trail import log_decision
 
         return str(log_decision("start_workstream", workstream=workstream, repo_slug=self.fork.slug, phase="define",
                                 why="start", evidence={"mode": "feature", **evidence}, result="spawned")["id"])
-
-    def bind(self, branch: Any) -> str:
-        return self.start(WS, integration_branch=branch)
-
-    def published(self, target: str, repo: str, branch: str, base: str, number: int = 7) -> None:
-        from factonio.trail import log_decision
-
-        log_decision("publish_change", workstream=WS, repo_slug=self.fork.slug, phase="publish", why="published",
-                     result="published", evidence={
-                         "target": target, "target_repo": repo, "change_id": number, "branch": branch, "base_branch": base,
-                         "head_sha": SHA, "binding_revision": self.revision})
 
     def args(self, args: dict[str, Any]) -> dict[str, Any]:
         return {**args, "repo": self.fork.slug} if args.get("repo") == "acme/app" else args
@@ -130,14 +132,14 @@ class _Delivery:
             return record
 
         with contextlib.ExitStack() as stack:
-            for name in ("deliver_bound", "publish_pr", "land_change"):
+            for name in ("publish_pr", "land_change"):
                 stack.enter_context(mock.patch(f"factonio.repos.{name}", seam(name)))
             return self.handlers[tool](self.args(args))
 
 
 @contextlib.contextmanager
 def _delivery(upstream: str = "acme/app", origin: str = "https://github.com/acme/app.git",
-              fork: str = "https://github.com/me/app.git", fork_repo: str = "me/app", **add: Any
+              fork: str = "https://github.com/me/app.git", **add: Any
               ) -> Iterator[_Delivery]:
     from factonio.entrypoints import agent_tools
 
@@ -146,17 +148,16 @@ def _delivery(upstream: str = "acme/app", origin: str = "https://github.com/acme
             mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}), \
             mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []):
         os.environ.pop("HERMES_TENANT", None)
-        fx = _Fork(home, upstream, origin, fork, **add)
-        fx.update(integration_remote="fork", integration_repo=fork_repo)
+        fx = _Checkout(home, upstream, origin, fork, **add)
         yield _Delivery(fx)
 
 
 GITLAB = {"upstream": "https://gitlab.com/grp/sub/app", "origin": "https://gitlab.com/grp/sub/app.git",
-          "fork": "git@gitlab.com:me/team/app.git", "fork_repo": "me/team/app"}
+          "fork": "git@gitlab.com:me/team/app.git"}
 
 
 SELF_HOSTED = {"upstream": "https://gitlab.internal:8443/group/repo", "origin": "https://gitlab.internal:8443/group/repo.git",
-               "fork": "https://gitlab.internal:8443/me/repo.git", "fork_repo": "me/repo", "forge": "gitlab"}
+               "fork": "https://gitlab.internal:8443/me/repo.git", "forge": "gitlab"}
 GHES = {"upstream": "https://ghe.internal/acme/app", "origin": "https://ghe.internal/acme/app.git",
         "fork": "https://ghe.internal/me/app.git", "forge": "github"}
 SSH_ORIGINS = ((SELF_HOSTED, "git@gitlab.internal:group/repo.git", "group/repo"),
@@ -164,35 +165,9 @@ SSH_ORIGINS = ((SELF_HOSTED, "git@gitlab.internal:group/repo.git", "group/repo")
 
 
 class TestTargetConsentFlow(unittest.TestCase):
-    def test_a_prompt_names_every_term_and_execution_gets_exactly_the_approved_decision(self) -> None:
-        for config, host, up, fork in (({}, "github.com", "acme/app", "me/app"),
-                                       (GITLAB, "gitlab.com", "grp/sub/app", "me/team/app")):
-            with _delivery(**config) as fx:
-                for tool, args, terms in (
-                    (PUBLISH, UNIT, ("Publish branch feat/a", f"{fork} on {host}", "remote fork", "base_branch integ",
-                                     "'Add a'", "draft=False", "body: 3 chars", "integration_publish_policy is ask")),
-                    (LAND, LAND_UNIT, (f"Land change #7 in {fork} onto branch integ", f"{fork} branch feat/a",
-                                       "method squash", "delete_branch=True", "integration_merge_policy is ask")),
-                    (PUBLISH, RELEASE, (f"Publish branch integ of {fork}", "nothing is pushed", f"target upstream: {up} on {host}",
-                                        f"from {fork} branch integ", "base_branch main", "from_integration=True",
-                                        "; publish_policy is ask")),
-                    (LAND, LAND_RELEASE, (f"Land change #7 in {up} onto branch main", f"{fork} branch integ",
-                                          "; merge_policy is ask")),
-                ):
-                    with self.subTest(host=host, tool=tool, target=args["target"]):
-                        message = fx.approve(tool, args)
-                        for term in (*terms, SHA, f"target {args['target']}", f"Workstream {WS}", fx.revision,
-                                     f"registered Repository {up}"):
-                            self.assertIn(term, message)
-                        approved = fx.gate._resolved(tool, fx.args(args)).decision
-                        self.assertEqual(fx.run(tool, args), {"ok": True})
-                        self.assertEqual(fx.calls.pop(), ("deliver_bound", (approved,), {"card_id": None, "actor": "orchestrator"}))
-                        self.assertEqual(fx.calls, [])
-
     def test_auto_drops_only_its_own_prompt_in_an_unattended_driver_turn(self) -> None:
         """A notification-started turn has no human to answer, so each target's own policy decides alone."""
-        cases = ((PUBLISH, UNIT, "integration_publish_policy"), (LAND, LAND_UNIT, "integration_merge_policy"),
-                 (PUBLISH, RELEASE, "publish_policy"), (LAND, LAND_RELEASE, "merge_policy"))
+        cases = ((PUBLISH, DIRECT, "publish_policy"), (LAND, LAND_DIRECT, "merge_policy"))
         with _delivery() as fx:
             shell = fx.hook(tool_name="terminal", args={"command": "git push fork feat/a"})
             for auto in [field for *_, field in cases]:
@@ -202,7 +177,7 @@ class TestTargetConsentFlow(unittest.TestCase):
                         out, res = fx.ask(tool, args, human=False), fx.run(tool, args)
                         if field == auto:
                             self.assertEqual((out, res), (None, {"ok": True}))
-                            self.assertEqual(fx.calls.pop()[1][0].route.policy_field, field)
+                            self.assertEqual(fx.calls.pop()[0], "publish_pr" if field == "publish_policy" else "land_change")
                         else:
                             self.assertEqual((out or {})["action"], "block")
                             self.assertIn(f"({field}: ask)", (out or {})["message"])
@@ -211,28 +186,27 @@ class TestTargetConsentFlow(unittest.TestCase):
             self.assertEqual(fx.hook(tool_name="terminal", args={"command": "git push fork feat/a"}), shell)
             self.assertEqual((fx.gate._PENDING_ESCALATIONS, fx.gate._AUTHORIZED_ESCALATIONS), ({}, []))
 
-    def test_an_unbound_workstream_keeps_direct_delivery_with_and_without_the_upstream_target(self) -> None:
+    def test_delivery_to_another_remote_of_the_registered_repository(self) -> None:
         with _delivery() as fx:
             fx.fork.git("remote", "add", "mirror", "git@github.com:Acme/App.git")  # another name for the upstream
             for policy in ("ask", "auto"):
                 fx.fork.update(publish_policy=policy, merge_policy=policy)
-                for extra in ({}, {"target": "upstream"}):
-                    with self.subTest(policy=policy, extra=extra):
-                        stacked = {**DIRECT, **extra, "base_branch": "feat/parent", "remote": "mirror"}
-                        landing = {**LAND_DIRECT, **extra, "allow_stacked_merge": True, "delete_branch": False}
-                        if policy == "ask":
-                            self.assertIn("base_branch feat/parent", fx.approve(PUBLISH, stacked))
-                            self.assertIn("onto branch feat/parent", fx.approve(LAND, landing))
-                        self.assertEqual((fx.run(PUBLISH, stacked), fx.run(LAND, landing)), ({"ok": True},) * 2)
-                        (_, _, land), (_, _, publish) = fx.calls.pop(), fx.calls.pop()
-                        self.assertEqual([publish[k] for k in ("base_branch", "remote", "workstream")],
-                                         ["feat/parent", "mirror", FREE])
-                        self.assertEqual([land[k] for k in ("allow_stacked_merge", "delete_branch", "method")],
-                                         [True, False, "squash"])
-                        self.assertEqual((land["expected_source_branch"], land["expected_base_branch"]),
-                                         ("feat/z", "feat/parent") if policy == "ask" else (None, None))
-                        self.assertEqual("approved_head_sha" in publish, policy == "ask")
-                        self.assertEqual("approved_head_sha" in land, policy == "ask")
+                with self.subTest(policy=policy):
+                    stacked = {**DIRECT, "base_branch": "feat/parent", "remote": "mirror"}
+                    landing = {**LAND_DIRECT, "allow_stacked_merge": True, "delete_branch": False}
+                    if policy == "ask":
+                        self.assertIn("base_branch feat/parent", fx.approve(PUBLISH, stacked))
+                        self.assertIn("onto branch feat/parent", fx.approve(LAND, landing))
+                    self.assertEqual((fx.run(PUBLISH, stacked), fx.run(LAND, landing)), ({"ok": True},) * 2)
+                    (_, _, land), (_, _, publish) = fx.calls.pop(), fx.calls.pop()
+                    self.assertEqual([publish[k] for k in ("base_branch", "remote", "workstream")],
+                                     ["feat/parent", "mirror", FREE])
+                    self.assertEqual([land[k] for k in ("allow_stacked_merge", "delete_branch", "method")],
+                                     [True, False, "squash"])
+                    self.assertEqual((land["expected_source_branch"], land["expected_base_branch"]),
+                                     ("feat/z", "feat/parent") if policy == "ask" else (None, None))
+                    self.assertEqual("approved_head_sha" in publish, policy == "ask")
+                    self.assertEqual("approved_head_sha" in land, policy == "ask")
 
     def test_an_approved_direct_publish_really_pushes_only_the_approved_commit_to_origin(self) -> None:
         from factonio.entrypoints import agent_tools
@@ -290,7 +264,7 @@ class TestTargetConsentFlow(unittest.TestCase):
                 with self.subTest(forge=forge, base=base), _landing(forge) as fx:
                     args = {**fx.args, "allow_stacked_merge": stacked}
                     message = fx.approve(args, base=base)
-                    for term in (f"onto branch {base} at head {SHA}", f"from {fx.repo} branch feat/a", f"target upstream: {fx.repo}"):
+                    for term in (f"onto branch {base} at head {SHA}", f"from {fx.repo} branch feat/a", f"target {fx.repo}"):
                         self.assertIn(term, message)
                     res, merges = fx.land(args, base=base)
                     self.assertEqual((res["ok"], res["merged"], res["base_branch"], merges), (True, True, base, 1), res)
@@ -341,23 +315,19 @@ class TestTargetConsentFlow(unittest.TestCase):
         with _delivery(merge_policy="auto") as fx:
             fx.gate._AUTHORIZED_ESCALATIONS.append(("sentinel", 1e12))
             ready = {"ok": True, "ready_to_merge": True}
-            with mock.patch("factonio.repos.inspect_change_gate", return_value=dict(ready)) as gate, \
-                    mock.patch("factonio.repos.inspect_bound", return_value=dict(ready)) as fork:
+            with mock.patch("factonio.repos.inspect_change_gate", return_value=dict(ready)) as gate:
                 direct = ask_suite._tool(GATE)(fx.args({"repo": "acme/app", "change_id": 9, "workstream": FREE}))
-                bound = {t: ask_suite._tool(GATE)(fx.args({"repo": "acme/app", "change_id": 7, "workstream": WS,
-                                                           "target": t})) for t in ("integration", "upstream")}
-            self.assertEqual((gate.call_count, fork.call_count), (1, 2))
+            gate.assert_called_once()
             self.assertEqual((direct["ready_to_merge"], direct["merge_restriction"]), (True, {
-                "target": "upstream", "target_repo": "acme/app", "policy_field": "merge_policy", "policy": "auto",
+                "target_repo": "acme/app", "policy_field": "merge_policy", "policy": "auto",
                 "approval_required": False, "authorized": False}))
-            self.assertEqual(bound["integration"]["merge_restriction"], {
-                "target": "integration", "target_repo": "me/app", "policy_field": "integration_merge_policy",
-                "policy": "ask", "approval_required": True, "authorized": False})
-            self.assertEqual(bound["upstream"]["merge_restriction"], direct["merge_restriction"])
-            self.assertEqual([(r["ok"], r["ready_to_merge"]) for r in bound.values()], [(True, True)] * 2)
             self.assertEqual((fx.gate._PENDING_ESCALATIONS, fx.gate._AUTHORIZED_ESCALATIONS),
                              ({}, [("sentinel", 1e12)]))
-            self.assertFalse(fx.run(LAND, LAND_UNIT)["ok"], "reading the gate is not consent")
+            fx.fork.update(merge_policy="ask")
+            with mock.patch("factonio.repos.inspect_change_gate", return_value=dict(ready)):
+                watched = ask_suite._tool(GATE)(fx.args(LAND_DIRECT))
+            self.assertTrue(watched["merge_restriction"]["approval_required"])
+            self.assertFalse(fx.run(LAND, LAND_DIRECT)["ok"], "reading the gate is not consent")
 
 
 @contextlib.contextmanager
@@ -530,24 +500,6 @@ class TestTargetConsentGuard(unittest.TestCase):
                     self.assertEqual((fx.ask(PUBLISH, call) or {}).get("action"), "block")
                     self._refused(fx, PUBLISH, call, "remote")
 
-    def test_a_start_record_with_unreadable_evidence_is_never_unbound(self) -> None:
-        from factonio.repos.pause_gate import workstream_binding
-
-        for raw in ("{broken", "", "null", "[]", '"integ"'):
-            with self.subTest(raw=raw), _delivery(publish_policy="auto") as fx:
-                self.assertEqual([workstream_binding(ws).state for ws in (WS, FREE)], ["bound", "unbound"])
-                with contextlib.closing(sqlite3.connect(fx.fork.home / "plugin-data/factonio/trail.db")) as conn, conn:
-                    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' "
-                                                "AND tbl_name = 'decisions'").fetchall():
-                        conn.execute(f'DROP TRIGGER "{name}"')
-                    conn.execute("UPDATE decisions SET evidence_json = ? WHERE id = ?", (raw, fx.revision))
-                self.assertEqual([workstream_binding(ws).state for ws in (WS, FREE)], ["unknown", "unbound"])
-                call = fx.args({**DIRECT, "workstream": WS})
-                self.assertIn("state_unknown", (fx.ask(PUBLISH, call) or {})["message"])
-                res = fx.handlers[PUBLISH](call)
-                self.assertEqual((res["ok"], res["refused"], res["pushed"], res["blocked_by"]),
-                                 (False, True, False, "state_unknown"), res)
-
     def test_an_ssh_remote_of_another_repository_is_never_a_direct_publish(self) -> None:
         for (config, own, _), others in zip(SSH_ORIGINS, (
             ("git@gitlab.internal:me/repo.git", "git@gitlab.internal:group/other.git", "git@gitlab.example:group/repo.git",
@@ -651,11 +603,11 @@ class TestTargetConsentGuard(unittest.TestCase):
 
     def test_one_approval_runs_one_exact_operation_once(self) -> None:
         swaps = {PUBLISH: ({"branch": "feat/b"}, {"expected_head_sha": OTHER}, {"title": "Other"}, {"body": "x"},
-                           {"draft": True}, {"workstream": FREE}, RELEASE),
+                           {"draft": True}, {"workstream": "other"}),
                  LAND: ({"change_id": 8}, {"expected_head_sha": OTHER}, {"method": "rebase"}, {"delete_branch": False},
-                        {"allow_patch_continuity": True}, {"fetch": True}, {"workstream": FREE}, LAND_RELEASE)}
+                        {"allow_patch_continuity": True}, {"fetch": True}, {"workstream": "other"})}
         with _delivery() as fx:
-            for tool, args in ((PUBLISH, UNIT), (LAND, LAND_UNIT)):
+            for tool, args in ((PUBLISH, DIRECT), (LAND, LAND_DIRECT)):
                 fx.approve(tool, args)
                 for swap in swaps[tool]:
                     with self.subTest(tool=tool, swap=swap):
@@ -664,47 +616,11 @@ class TestTargetConsentGuard(unittest.TestCase):
                 fx.calls.clear()
                 self._refused(fx, tool, args, "one-shot")
 
-    def test_an_approval_dies_with_the_binding_policy_or_fork_it_named(self) -> None:
-        def rebind_same_branch(fx: _Delivery) -> None:
-            fx.bind(None)
-            fx.bind("integ")
-
-        def move_fork(fx: _Delivery) -> None:
-            fx.fork.git("remote", "set-url", "fork", "https://github.com/me/other.git")
-            fx.fork.update(integration_remote="fork", integration_repo="me/other")
-
-        for change in (rebind_same_branch, move_fork, lambda fx: fx.bind("integ2"), lambda fx: fx.bind(None)):
-            with self.subTest(change=change), _delivery() as fx:
-                fx.approve(PUBLISH, UNIT)
-                change(fx)
-                self._refused(fx, PUBLISH, UNIT)
-        with _delivery() as fx:
-            fx.fork.update(integration_publish_policy="auto")
-            self.assertIsNone(fx.ask(PUBLISH, UNIT))
-            fx.fork.update(integration_publish_policy="ask")
-            self._refused(fx, PUBLISH, UNIT, "integration_publish_policy is ask")
-
-    def test_what_changes_after_clearance_never_reaches_execution(self) -> None:
-        with _delivery() as fx:
-            fx.approve(PUBLISH, UNIT)
-            approved = fx.gate._resolved(PUBLISH, fx.args(UNIT)).decision
-            consume = fx.gate.consume_authorized_escalation
-
-            def consume_then_rebind(key: Any) -> bool:
-                ok = consume(key)
-                fx.bind("integ2")
-                return bool(ok)
-
-            with mock.patch.object(fx.gate, "consume_authorized_escalation", consume_then_rebind):
-                fx.run(PUBLISH, UNIT)
-            self.assertEqual(fx.calls, [("deliver_bound", (approved,), {"card_id": None, "actor": "orchestrator"})])
-
     def test_auto_never_gives_a_worker_authority(self) -> None:
         with _delivery(publish_policy="auto", merge_policy="auto") as fx:
-            fx.fork.update(integration_publish_policy="auto", integration_merge_policy="auto")
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
-                for tool, args in ((PUBLISH, UNIT), (LAND, LAND_UNIT), (PUBLISH, RELEASE), (PUBLISH, DIRECT)):
-                    with self.subTest(tool=tool, target=args.get("target")):
+                for tool, args in ((PUBLISH, DIRECT), (LAND, LAND_DIRECT)):
+                    with self.subTest(tool=tool):
                         self.assertIn("worker", (fx.ask(tool, args) or {})["message"])
                         self._refused(fx, tool, args, "owner-only")
 
@@ -714,268 +630,48 @@ class TestTargetConsentGuard(unittest.TestCase):
                 with self.subTest(off=off, yolo=yolo, human=human), mock.patch.multiple(
                         fx.gate, _approvals_off=lambda off=off: off, _yolo_active=lambda yolo=yolo: yolo,
                         _interactive_human=lambda human=human: human):
-                    self.assertEqual(fx.hook(tool_name=PUBLISH, args=fx.args(UNIT))["action"], "block")
-            out = fx.ask(PUBLISH, UNIT) or {}
-            self._refused(fx, PUBLISH, UNIT)
+                    self.assertEqual(fx.hook(tool_name=PUBLISH, args=fx.args(DIRECT))["action"], "block")
+            out = fx.ask(PUBLISH, DIRECT) or {}
+            self._refused(fx, PUBLISH, DIRECT)
             fx.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once",
                                            decided_by="aux_llm")
-            self._refused(fx, PUBLISH, UNIT)
-
-    def test_a_paused_bound_workstream_refuses_under_auto_until_resumed(self) -> None:
-        from factonio.orchestrator.pause_actions import pause_workstream
-
-        with _delivery() as fx:
-            fx.fork.update(integration_publish_policy="auto")
-            with _board() as conn:
-                _built(conn, "[build] a", ws=WS, repo=fx.upstream, branch="feat/a", head_sha=SHA)
-            self.assertIsNone(fx.ask(PUBLISH, UNIT))
-            self.assertTrue(pause_workstream(WS)["ok"])
-            self.assertIn("is paused", (fx.ask(PUBLISH, UNIT) or {})["message"])
-            self._refused(fx, PUBLISH, UNIT, "is paused")
-
-    def test_unknown_configuration_refuses_even_under_auto(self) -> None:
-        store = "plugin-data/factonio/repos.json"
-
-        def stored(fx: _Delivery, **fields: Any) -> None:
-            path = fx.fork.home / store
-            entries = json.loads(path.read_text(encoding="utf-8"))
-            entries[fx.fork.slug].update(fields)
-            path.write_text(json.dumps(entries), encoding="utf-8")
-
-        breaks = {
-            "invalid policy": lambda fx: stored(fx, integration_publish_policy="sometimes"),
-            "null policy": lambda fx: stored(fx, integration_publish_policy=None),
-            "no fork": lambda fx: stored(fx, integration_repo=None),
-            "fork remote now reaches upstream": lambda fx: fx.fork.git("remote", "set-url", "fork",
-                                                                       "https://github.com/acme/app.git"),
-            "malformed branch": lambda fx: fx.bind("--force"),
-            "non-string branch": lambda fx: fx.bind(["integ"]),
-            "default branch": lambda fx: fx.bind("main"),
-            "unreadable Trail": lambda fx: (fx.fork.home / "plugin-data/factonio/trail.db").write_bytes(b"broken"),
-        }
-        for name, change in breaks.items():
-            with self.subTest(name), _delivery(publish_policy="auto") as fx:
-                fx.fork.update(integration_publish_policy="auto")
-                change(fx)
-                self.assertEqual((fx.ask(PUBLISH, UNIT) or {}).get("action"), "block")
-                self._refused(fx, PUBLISH, UNIT, "refused before any write")
-
-    def test_unsupported_combinations_refuse_before_any_write_under_auto(self) -> None:
-        omitted = {k: v for k, v in UNIT.items() if k not in ("target", "workstream")}
-        cases = (
-            (PUBLISH, {**UNIT, "target": "fork"}), (PUBLISH, {**UNIT, "target": None}), (PUBLISH, {**UNIT, "target": 1}),
-            (PUBLISH, {**UNIT, "from_integration": True}), (PUBLISH, {**UNIT, "from_integration": "false"}),
-            (PUBLISH, {**UNIT, "from_integration": None}), (PUBLISH, {**UNIT, "base_branch": "main"}),
-            (PUBLISH, {**UNIT, "remote": "origin"}), (PUBLISH, {**UNIT, "remote": None}),
-            (PUBLISH, {**UNIT, "branch": "integ"}), (PUBLISH, {**UNIT, "branch": "main"}),
-            (PUBLISH, {**UNIT, "title": "two\nlines"}), (PUBLISH, {**omitted, "workstream": WS}),
-            (PUBLISH, {**RELEASE, "from_integration": False}), (PUBLISH, {**RELEASE, "branch": "feat/a"}),
-            (PUBLISH, {**DIRECT, "target": "integration"}), (PUBLISH, {**DIRECT, "from_integration": True}),
-            (PUBLISH, {**DIRECT, "target": "upstream", "from_integration": True}), (PUBLISH, {**DIRECT, "remote": "fork"}),
-            (PUBLISH, {**UNIT, "repo": "nope/missing"}),
-            (LAND, {**LAND_UNIT, "allow_stacked_merge": True}), (LAND, {**LAND_UNIT, "change_id": 8}),
-            (LAND, {**LAND_UNIT, "target": "Integration"}), (LAND, {**LAND_RELEASE, "from_integration": True}),
-            (LAND, {**LAND_DIRECT, "target": "integration"}), (LAND, {**LAND_DIRECT, "workstream": WS}),
-        )
-        with _delivery(publish_policy="auto", merge_policy="auto") as fx:
-            fx.fork.update(integration_publish_policy="auto", integration_merge_policy="auto")
-            for tool, args in cases:
-                with self.subTest(tool=tool, args=args):
-                    self._refused(fx, tool, args)
-
-    def test_naming_another_workstream_or_none_never_hides_a_binding(self) -> None:
-        with _delivery(publish_policy="auto") as fx, _board() as conn:
-            _built(conn, "[build] a", ws=WS, repo=fx.upstream, branch="feat/a", head_sha=SHA)
-            for workstream in ({}, {"workstream": FREE}):
-                with self.subTest(workstream=workstream):
-                    self._refused(fx, PUBLISH, {**DIRECT, "branch": "feat/a", "workstream": None, **workstream},
-                                  f"belongs to Workstream {WS!r}")
-            self.assertEqual(fx.run(PUBLISH, DIRECT), {"ok": True}, "unrelated direct work is unaffected")
-
-    def test_a_fork_change_number_never_claims_the_same_upstream_number(self) -> None:
-        from factonio.repos.pause_gate import recording_workstreams
-
-        with _delivery() as fx:
-            for number, target, repo in ((21, "integration", "me/app"), (22, "upstream", "acme/app")):
-                fx.published(target, repo, "integ", "main", number=number)
-            self.assertEqual([recording_workstreams("acme/app", n) for n in (21, 22)], [[], [WS]])
-            fx.fork.update(merge_policy="auto")
-            self.assertEqual(fx.run(LAND, {**LAND_DIRECT, "change_id": 21}), {"ok": True})
-            fx.calls.clear()
-            self._refused(fx, LAND, {**LAND_DIRECT, "change_id": 22}, f"belongs to Workstream {WS!r}")
-
-    def test_every_direct_write_path_refuses_a_bound_workstream_before_git_or_the_forge(self) -> None:
-        from factonio import repos
-
-        fail = mock.Mock(side_effect=AssertionError("no Git or forge call is allowed"))
-        with _delivery(publish_policy="auto", merge_policy="auto") as fx, _board() as conn, \
-                mock.patch("factonio.repos._run_gh", fail), mock.patch("factonio.repos._run_git", fail):
-            _built(conn, "[build] a", ws=WS, repo=fx.upstream, branch="feat/a", head_sha=SHA)
-            for workstream in (WS, FREE, None):
-                with self.subTest(workstream=workstream):
-                    for res in (repos.publish_pr(fx.fork.slug, "feat/a", expected_head_sha=SHA, title="t",
-                                                 workstream=workstream),
-                                repos.land_change(fx.fork.slug, 7, expected_head_sha=SHA, workstream=workstream),
-                                repos.restack_pr(fx.fork.slug, 7, workstream=workstream)):
-                        self.assertEqual((res["ok"], res["refused"], res["blocked_by"], res["workstream"]),
-                                         (False, True, UNAVAILABLE, WS), res)
-
-    def test_a_consented_release_that_cannot_be_read_is_refused_and_spends_its_approval(self) -> None:
-        fail = mock.Mock(side_effect=OSError("offline"))
-        with _delivery() as fx:
-            for tool, args, facts in ((PUBLISH, RELEASE, ["upstream", "acme/app", "main", SHA, fx.revision]),
-                                      (LAND, LAND_RELEASE, ["upstream", "acme/app", "main", SHA, fx.revision])):
-                with self.subTest(tool=tool):
-                    fx.approve(tool, args)
-                    with mock.patch("factonio.repos._run_gh", fail), mock.patch("factonio.adapters.forges.github.run_gh", fail):
-                        res = ask_suite._tool(tool)(fx.args(args))
-                    self.assertEqual((res["ok"], res["refused"]), (False, True), res)
-                    self.assertEqual([res[k] for k in ("target", "target_repo", "base_branch", "expected_head_sha", "binding_revision")],
-                                     facts)
-                    self.assertIn("one-shot", ask_suite._tool(tool)(fx.args(args))["error"])
+            self._refused(fx, PUBLISH, DIRECT)
 
 
-REG = DeliveryRegistration("acme-app", "acme/app", "github", "github.com", "main", upstream_policy="auto",
-                           integration_policy="ask", fork_remote="fork", fork_repo="me/app")
-BOUND = DeliveryBinding("bound", WS, "integ", "d_1", "acme-app")
-UNIT_REQ = DeliveryRequest("publish", "feat/a", WS, "integration")
-PUB = {"binding_revision": "d_1", "base_branch": "integ", "branch": "feat/a"}
+REG = DeliveryRegistration("acme-app", "acme/app", "github", "github.com", "main", "auto")
 
 
 class TestTargetConsentGuardCore(unittest.TestCase):
-    """`delivery_route` alone: each refusing rule by its ``check``, next to the request it admits."""
-
-    def _check(self, reg: DeliveryRegistration, bind: DeliveryBinding, req: DeliveryRequest) -> str:
-        with self.assertRaises(DeliveryRefused) as caught:
-            delivery_route(reg, bind, req)
-        return caught.exception.check
-
-    def test_the_newest_row_with_the_key_governs_against_the_fork_registered_now(self) -> None:
-        fork = {"remote": "fork", "repo": "me/app"}
-
-        def row(name: str, *branch: Any, slug: str = "acme-app", **evidence: Any) -> dict[str, Any]:
-            return {"id": name, "repo_slug": slug,
-                    "evidence": {**({"integration_branch": branch[0]} if branch else {}), **evidence}}
-
-        def read(*rows: dict[str, Any], fork: Any = fork) -> DeliveryBinding:
-            return recorded_binding(WS, rows, fork)
-
-        bound, cleared, plain = row("d_1", "integ", integration_fork=fork), row("d_2", None), row("d_3")
-        unread = {"id": "d_4", "repo_slug": "", "evidence": None}
-        self.assertEqual(read(bound, plain), DeliveryBinding("bound", WS, "integ", "d_1", "acme-app", None, "d_1", "me/app"))
-        self.assertEqual((read(row("d_1", "integ")).state, read(row("d_1", "integ")).fork_repo), ("bound", None))
-        self.assertEqual([(b.state, b.branch, b.decision) for b in (
-            read(), read(plain), read(bound, cleared, plain), read(cleared, bound), read(unread, bound))], [
-            ("unbound", None, None), ("unbound", None, None), ("unbound", None, "d_2"), ("bound", "integ", "d_1"),
-            ("bound", "integ", "d_1")])
-        for rows, branch, decision, revision, reason in (
-            ((bound, unread), None, None, False, "unreadable"), ((row("d_5", "a..b"),), None, "d_5", True, "not a branch name"),
-            ((row("d_6", "integ", integration_fork={"repo": "me/old"}),), "integ", "d_6", True, "fork changed"),
-        ):
-            found = read(*rows)
-            self.assertEqual((found.state, found.branch, found.decision, found.revision is not None),
-                             ("unknown", branch, decision, revision))
-            self.assertIn(reason, str(found.reason))
-        self.assertEqual(read(row("d_6", "integ", integration_fork={"repo": "me/old"})).fork_repo, "me/old")
-        self.assertEqual(read(row("d_7", "integ", integration_fork=None)).state, "unknown")
-        self.assertEqual([read(*rows).fork_repo for rows in ((unread, bound, cleared), (cleared,), (bound, row("d_5", None, integration_fork=None)))],
-                         ["me/app", None, "me/app"], "a cleared binding still names the last fork it had")
-        revisions = [read().revision, read(fork=None).revision, read(cleared).revision, read(row("d_8", None)).revision,
-                     recorded_binding(FREE, (), fork).revision]
-        self.assertEqual((len(set(revisions)), {len(str(r)) for r in revisions}), (5, {26}))
-        self.assertEqual(read().revision, read(plain).revision)
-
-    def test_a_direct_route_carries_the_revision_of_the_change_that_cleared_the_binding(self) -> None:
-        free = DeliveryRequest("publish", "feat/z", FREE)
-        for decision, want in ((None, None), ("d_2", "r_1")):
-            bind = DeliveryBinding("unbound", FREE, revision="r_1", decision=decision)
-            self.assertEqual(delivery_route(REG, bind, free).binding_revision, want)
-
-    def test_a_change_of_any_workstream_a_change_belongs_to_makes_another_revision(self) -> None:
-        def cleared(name: str, revision: str, decision: Optional[str] = "d_1") -> DeliveryBinding:
-            return DeliveryBinding("unbound", name, revision=revision, decision=decision)
-
-        a, b, plain = cleared("a", "r_1"), cleared("b", "r_2"), cleared("c", "r_3", None)
-        bound, lost = DeliveryBinding("bound", "d", "integ", "d_2", decision="d_2"), DeliveryBinding("unknown", "e")
-        self.assertEqual((governing([]), governing([plain]), governing([plain, b])), (UNBOUND, UNBOUND, b))
-        self.assertEqual((governing([a, bound, b]), governing([a, bound, lost])), (bound, lost))
-        self.assertEqual((plain.consent_revision, b.consent_revision, bound.consent_revision), (None, "r_2", "d_2"))
-        joint = [governing(found).revision for found in ([a, b], [cleared("a", "r_9"), b], [a, cleared("b", "r_9")])]
-        self.assertEqual((len({*joint, "r_1", "r_2"}), {len(str(r)) for r in joint}), (5, {26}))
-        self.assertEqual(governing([b, plain, a]), governing([a, b]))
-
-    def test_only_the_card_header_stamps_an_integration_base(self) -> None:
-        stamp = integration_stamp("integ", "me/app")
-        self.assertEqual(stamped_integration(f"## Factonio Build Card\n{stamp}\n## Unit\nx"), ("integ", "me/app"))
-        for body in (None, "", f"## Factonio Build Card\n- a\n\n## Unit\n{stamp}", f"## Factonio Build Card\n> {stamp}"):
-            self.assertIsNone(stamped_integration(body))
-
     def test_each_rule_refuses_on_its_own(self) -> None:
-        unit, reg, bind = dataclasses.replace, REG, BOUND
-        land = DeliveryRequest("land", 7, WS, "integration", publication=PUB)
-        free = DeliveryRequest("publish", "feat/z", FREE)
-        self.assertEqual(delivery_route(reg, bind, UNIT_REQ).stage, "unit")
-        self.assertEqual(delivery_route(reg, bind, land).source_branch, "feat/a")
-        self.assertEqual(delivery_route(reg, UNBOUND, free).stage, "direct")
-        for want, args in (
-            ("operation", (reg, bind, unit(UNIT_REQ, operation="merge"))),
-            ("target", (reg, bind, unit(UNIT_REQ, target="fork"))),
-            ("target", (reg, bind, unit(UNIT_REQ, target=None))),
-            ("target", (reg, bind, unit(UNIT_REQ, from_integration=1))),
-            ("target", (reg, bind, unit(land, target="upstream", from_integration=True))),
-            ("target", (reg, bind, unit(UNIT_REQ, target="upstream", change="integ"))),
-            ("source", (reg, bind, unit(UNIT_REQ, target="upstream", from_integration=True))),
-            ("source", (reg, bind, unit(UNIT_REQ, change="integ"))),
-            ("source", (reg, bind, unit(UNIT_REQ, change="main"))),
-            ("workstream", (reg, bind, unit(UNIT_REQ, workstream=None))),
-            ("binding", (reg, unit(bind, repo_slug="other"), UNIT_REQ)),
-            ("binding", (reg, unit(bind, branch="main"), UNIT_REQ)),
-            ("binding", (reg, unit(bind, revision=None), UNIT_REQ)),
-            ("fork", (unit(reg, forge="local"), bind, UNIT_REQ)),
-            ("fork", (unit(reg, fork_error="moved"), bind, UNIT_REQ)),
-            ("fork", (unit(reg, fork_repo=None), bind, UNIT_REQ)),
-            ("fork", (unit(reg, fork_remote=None), bind, UNIT_REQ)),
-            ("stacked", (reg, bind, unit(land, stacked=True))),
-            ("base", (reg, bind, unit(UNIT_REQ, base_branch="main"))),
-            ("remote", (reg, bind, unit(UNIT_REQ, remote="origin"))),
-            ("policy", (unit(reg, integration_policy=None), bind, UNIT_REQ)),
-            ("publication", (reg, bind, unit(land, publication=None))),
-            ("publication", (reg, bind, unit(land, publication={**PUB, "binding_revision": "d_0"}))),
-            ("publication", (reg, bind, unit(land, publication={**PUB, "base_branch": "main"}))),
-            ("publication", (reg, bind, unit(land, publication={**PUB, "branch": ""}))),
-            ("state_unknown", (reg, DeliveryBinding("unknown"), free)),
-            ("state_unknown", (reg, DeliveryBinding("???"), free)),
-            ("unbound", (reg, UNBOUND, unit(free, target="integration"))),
-            ("unbound", (reg, UNBOUND, unit(free, target="upstream", from_integration=True))),
-            ("remote", (reg, UNBOUND, unit(free, remote="fork"))),
-            ("remote", (reg, UNBOUND, unit(free, remote="fork", push=("repo", "acme/app")))),
-            ("remote", (reg, UNBOUND, unit(free, push=("repo", "me/app")))),
-            ("remote", (reg, UNBOUND, unit(free, push=("unknown", "")))),
-            ("remote", (reg, UNBOUND, unit(free, push=("unknown", "acme/app")))),
-            ("remote", (reg, UNBOUND, unit(free, remote="mirror", push=("path", "/srv/app.git")))),
+        direct = DeliveryRequest("publish", "feat/z", FREE)
+        for reason, req in (
+            ("operation", DeliveryRequest("other", 7)),
+            ("remote", dataclasses.replace(direct, push=("repo", "me/app"))),
+            ("remote", dataclasses.replace(direct, push=("unknown", ""))),
+            ("remote", dataclasses.replace(direct, push=("unknown", "acme/app"))),
+            ("remote", dataclasses.replace(direct, remote="mirror", push=("path", "/srv/app.git"))),
         ):
-            with self.subTest(want=want, args=args[1:]):
-                self.assertEqual(self._check(*args), want)
+            with self.subTest(req=req), self.assertRaises(DeliveryRefused) as refused:
+                delivery_route(REG, req)
+            self.assertEqual(refused.exception.check, reason)
 
     def test_explicit_values_equal_to_the_route_are_not_conflicts(self) -> None:
-        explicit = dataclasses.replace(UNIT_REQ, base_branch="integ", remote="fork")
-        self.assertEqual(delivery_route(REG, BOUND, explicit), delivery_route(REG, BOUND, UNIT_REQ))
         direct = DeliveryRequest("publish", "feat/z", FREE)
-        self.assertEqual([delivery_route(REG, UNBOUND, dataclasses.replace(direct, base_branch=b)).base_branch
+        self.assertEqual([delivery_route(REG, dataclasses.replace(direct, base_branch=b)).base_branch
                           for b in (None, "", "dev")], ["main", "", "dev"])
-        self.assertEqual([delivery_route(REG, UNBOUND, dataclasses.replace(direct, remote=r)).remote
+        self.assertEqual([delivery_route(REG, dataclasses.replace(direct, remote=r)).remote
                           for r in (None, "", "mirror")], ["origin", "", "mirror"])
-        self.assertEqual([delivery_route(REG, UNBOUND, dataclasses.replace(direct, push=p)).push_repo for p in (
+        self.assertEqual([delivery_route(REG, dataclasses.replace(direct, push=p)).push_repo for p in (
             None, ("repo", "ACME/app"), ("path", "/srv/app.git"))], [None, "acme/app", "local path /srv/app.git"])
-        local = dataclasses.replace(REG, forge="local", fork_remote=None)
+        local = dataclasses.replace(REG, forge="local")
         landing = DeliveryRequest("land", "feat/z", FREE)
         self.assertEqual([(r.source_branch, r.base_branch, r.remote) for r in (
-            delivery_route(local, UNBOUND, landing), delivery_route(REG, UNBOUND, landing))],
+            delivery_route(local, landing), delivery_route(REG, landing))],
             [("feat/z", "main", None), (None, None, None)])
 
     def test_a_landing_decision_needs_and_is_identified_by_its_branches(self) -> None:
-        publish = DeliveryDecision(delivery_route(REG, UNBOUND, DeliveryRequest("publish", "feat/z")), "feat/z", SHA, ())
-        land = DeliveryDecision(delivery_route(REG, UNBOUND, DeliveryRequest("land", 7)), "7", SHA, ())
+        publish = DeliveryDecision(delivery_route(REG, DeliveryRequest("publish", "feat/z")), "feat/z", SHA, ())
+        land = DeliveryDecision(delivery_route(REG, DeliveryRequest("land", 7)), "7", SHA, ())
         pins = {"source_repo": "acme/app", "source_branch": "feat/z", "base_branch": "main"}
         bound = land.landing(**pins)
         self.assertEqual((publish.needs_branches, land.needs_branches, bound.needs_branches), (False, True, False))
@@ -984,15 +680,16 @@ class TestTargetConsentGuardCore(unittest.TestCase):
         for name in pins:
             self.assertNotEqual(bound.consent_key, land.landing(**{**pins, name: "other"}).consent_key)
 
-    def test_each_target_reads_only_its_own_policy(self) -> None:
-        inspect = DeliveryRequest("inspect", 7, WS, "integration")
-        unit = delivery_route(REG, BOUND, inspect)
-        release = delivery_route(REG, BOUND, dataclasses.replace(inspect, target="upstream"))
-        self.assertEqual([(r.policy_field, r.policy, r.target_repo, r.source_branch) for r in (unit, release)],
-                         [("integration_merge_policy", "ask", "me/app", None), ("merge_policy", "auto", "acme/app", "integ")])
-        self.assertEqual([(merge_restriction(r)["approval_required"], merge_restriction(r)["authorized"])
-                          for r in (unit, release)], [(True, False), (False, False)])
-        self.assertEqual((unit.bound, delivery_route(REG, UNBOUND, DeliveryRequest("land", 7)).bound), (True, False))
+    def test_only_publishing_uses_the_publish_policy(self) -> None:
+        for policy in ("ask", "auto"):
+            reg = dataclasses.replace(REG, policy=policy)
+            for op in ("publish", "land", "inspect"):
+                route = delivery_route(reg, DeliveryRequest(op, "feat/z" if op == "publish" else 7, FREE))
+                field = "publish_policy" if op == "publish" else "merge_policy"
+                self.assertEqual((route.policy_field, route.policy, route.registered_repo), (field, policy, "acme/app"))
+                if op == "inspect":
+                    self.assertEqual(merge_restriction(route), {"policy_field": field, "policy": policy,
+                                     "target_repo": "acme/app", "approval_required": policy == "ask", "authorized": False})
 
 
 if __name__ == "__main__":

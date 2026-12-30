@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from ..foundation.ports import RepoIdentity
 from ..foundation.git_cli import clean_git_env, run_git_ro
+from ..foundation.ports import RepoIdentity
 from ..foundation.validators import (
-    DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, parse_forge_repo_spec, is_network_remote_url, normalize_repo,
+    DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, is_network_remote_url, normalize_repo, parse_forge_repo_spec,
 )
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -103,31 +103,6 @@ def remote_names_repo(url: str, ident: RepoIdentity) -> bool:
         split[1].strip("/").removesuffix(".git").lower() == ident.path.lower()
 
 
-# The port a URL scheme implies, so an explicit default port still names the same forge host.
-_DEFAULT_PORTS: dict[str, str] = {"https": "443", "http": "80", "ssh": "22", "git": "9418"}
-
-
-def forge_remote_path(url: str, *, forge: str, host: Optional[str]) -> Optional[str]:
-    """The lowercased repository path of a network remote URL on exactly the registered forge host, else ``None``.
-
-    Stricter than `parse_github_origin`: the URL's port must be the registered one (or its scheme's default when none
-    is registered), because another port can be another forge. Userinfo is ignored and never returned.
-    """
-    split = _split_origin(url)
-    if split is None or not split[0].isascii() or not _userinfo_fits_scheme(url):
-        return None
-    expected = host or (DEFAULT_GITLAB_HOST if forge == "gitlab" else DEFAULT_GITHUB_HOST)
-    port = _DEFAULT_PORTS.get(url.partition("://")[0].lower(), "")
-    if split[0].lower() not in (expected, f"{expected}:{port}"):
-        return None
-    try:
-        path = parse_forge_repo_spec(f"https://{expected}/{split[1]}", default_host=expected,
-                                     max_segments=2 if forge == "github" else None)[0]
-    except ValueError:
-        return None
-    return path.lower()
-
-
 def _git_query(checkout: Path, *args: str) -> subprocess.CompletedProcess:
     """One read-only git query on exactly ``checkout`` (never an enclosing repository)."""
     env = {**clean_git_env(), "GIT_CEILING_DIRECTORIES": str(checkout.parent)}
@@ -149,53 +124,30 @@ def _config_absent(checkout: Path, key: str) -> bool:
     return proc.returncode == 1 and not proc.stdout
 
 
-def _effective_urls(checkout: Path, remote: str, *, push_only: bool = False) -> Optional[set[str]]:
-    """Every effective push URL of ``remote`` (after ``insteadOf`` / ``pushInsteadOf``), and every fetch URL unless
-    ``push_only``; ``None`` when it is missing or git would not use those URLs."""
+def _push_urls(checkout: Path, remote: str) -> Optional[set[str]]:
+    """Every effective push URL after Git rewrites, or ``None`` if Git would not use them."""
     if remote not in (_git_lines(checkout, "remote") or []):
         return None
     # Whatever the remote's URLs say, git fetches and pushes a name through its `remotes.<name>` group first, and a
     # `vcs` remote through its own helper.
     if not all(_config_absent(checkout, key) for key in (f"remotes.{remote}", f"remote.{remote}.vcs")):
         return None
-    found: set[str] = set()
-    for direction in (["--push"],) if push_only else ([], ["--push"]):
-        urls = _git_lines(checkout, "remote", "get-url", *direction, "--all", remote)
-        if urls is None:
-            return None
-        found.update(urls)
-    return found
-
-
-def remote_repo_path(checkout: Path, remote: str, *, forge: str, host: Optional[str]) -> Optional[str]:
-    """The one repository that every effective fetch and push URL of ``remote`` reaches on the registered host,
-    lowercased; ``None`` when it is missing, ambiguous or elsewhere."""
-    paths = {forge_remote_path(url, forge=forge, host=host) for url in _effective_urls(checkout, remote) or ()}
-    return paths.pop() if len(paths) == 1 else None
+    urls = _git_lines(checkout, "remote", "get-url", "--push", "--all", remote)
+    return None if urls is None else set(urls)
 
 
 def remote_pushes_to_repo(checkout: Path, remote: str, ident: RepoIdentity) -> bool:
     """Whether every effective push URL of ``remote`` is the registered Repository (`remote_names_repo`). A publish never
     uses the fetch URL, which may be a local mirror."""
-    urls = _effective_urls(checkout, remote, push_only=True)
+    urls = _push_urls(checkout, remote)
     return bool(urls) and all(remote_names_repo(url, ident) for url in urls or ())
 
 
 def remote_push_path(checkout: Path, remote: str) -> Optional[str]:
     """The one filesystem location every effective push URL of ``remote`` names, else ``None``."""
-    urls = _effective_urls(checkout, remote, push_only=True) or set()
+    urls = _push_urls(checkout, remote) or set()
     url = urls.pop() if len(urls) == 1 else ""
     return url if url and url.isprintable() and not is_network_remote_url(url) else None
-
-
-def is_mirror_remote(checkout: Path, remote: str) -> bool:
-    """Whether pushing to ``remote`` may mirror every ref: ``False`` only when git reports the setting unset, or reads
-    every configured value as a false boolean (``no``, ``off``, ``0``, ...)."""
-    key = f"remote.{remote}.mirror"
-    if _config_absent(checkout, key):
-        return False
-    values = _git_lines(checkout, "config", "--type=bool", "--get-all", key)
-    return values is None or set(values) != {"false"}
 
 
 def git_origin_url(path: Path) -> Optional[str]:

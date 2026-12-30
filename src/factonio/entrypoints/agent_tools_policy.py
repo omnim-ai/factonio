@@ -32,16 +32,6 @@ OWNER_SURFACE = {
         "(POST /publish-change)"
     ),
 }
-OWNER_BOUND_SURFACE = {  # {target}: the options naming the route's target
-    "factonio_land_change": (
-        "`hermes factonio land-change <repo> <change_id> {target} --workstream <workstream> "
-        "--expected-head-sha <sha>`"
-    ),
-    "factonio_publish_change": (
-        "`hermes factonio publish-change <repo> <branch> {target} --workstream <workstream> "
-        "--expected-head-sha <sha> --title <title>`"
-    ),
-}
 UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
@@ -128,7 +118,7 @@ def _publish_terms(entry: dict[str, Any], args: Mapping[str, Any], route: Delive
     lines = {"branch": args.get("branch"), "title": args.get("title"), "base_branch": route.base_branch,
              "remote": route.remote}
     # Without a prompt to show it in, a title only has to be text: the domain folds it to one line.
-    shown = [v for k, v in lines.items() if k != "title" or needs_approval(route.policy) or route.bound]
+    shown = [v for k, v in lines.items() if k != "title" or needs_approval(route.policy)]
     if not isinstance(lines["title"], str) or not all(_exact_line(v) for v in shown):
         raise ValueError("branch, title, base_branch and remote must be single lines")
     return (*lines.items(), ("body", body or ""), ("draft", strict_flag(args, "draft", False)))
@@ -143,7 +133,7 @@ def delivery_decision(entry: dict[str, Any], args: Mapping[str, Any], route: Del
     from ..verification.delivery_target import DeliveryDecision
 
     sha = args.get("expected_head_sha")
-    unpinned = sha is None and route.operation == "land" and not route.bound and not needs_approval(route.policy)
+    unpinned = sha is None and route.operation == "land" and not needs_approval(route.policy)
     if not (unpinned or is_full_sha(sha)) or (workstream not in (None, "") and _exact_line(workstream) is None):
         return None
     try:
@@ -195,11 +185,9 @@ def approve_directive(key: EscalationKey, message: str,
 
 
 def _route_text(route: DeliveryRoute) -> str:
-    text = f"target {route.target}: {route.target_repo} on {route.host}, Workstream {route.workstream or '(none given)'}"
-    if not route.bound:
-        return f"{text}, from {route.source_repo} branch {route.source_branch}" if route.operation == "land" else text
-    return (f"{text}, from {route.source_repo} branch {route.source_branch} through remote {route.remote}, registered "
-            f"Repository {route.registered_repo}, integration binding {route.binding_revision}")
+    text = f"target {route.registered_repo} on {route.host}, Workstream {route.workstream or '(none given)'}"
+    return f"{text}, from {route.source_repo} branch {route.source_branch}" if route.operation == "land" else text
+
 
 
 def approval_message(decision: DeliveryDecision) -> str:
@@ -209,18 +197,14 @@ def approval_message(decision: DeliveryDecision) -> str:
     if route.operation == "land":
         shown = ", ".join(f"{name}={terms[name]}" for name, _ in MERGE_FLAGS)
         change = f"branch {decision.change}" if route.forge == "local" else f"#{decision.change}"
-        where = route.target_repo if route.bound else route.slug
-        return (f"Land change {change} in {where} onto branch {route.base_branch} at head "
+        return (f"Land change {change} in {route.slug} onto branch {route.base_branch} at head "
                 f"{decision.head_sha} with method {terms['method']} ({shown}); {_route_text(route)}; {policy}")
     body = terms["body"]
     digest = f", sha256 {hashlib.sha256(body.encode('utf-8', 'replace')).hexdigest()[:16]}" if body else ""
-    release = ", from_integration=True" if route.stage == "release" else ""
-    push = f"already on remote {route.remote} (nothing is pushed)" if release else f"to remote {route.remote}"
-    if not route.bound:
-        push += f" ({route.push_repo or 'no local checkout'})"
-    return (f"Publish branch {decision.change} of {route.source_repo if route.bound else route.slug} at head "
+    push = f"to remote {route.remote} ({route.push_repo or 'no local checkout'})"
+    return (f"Publish branch {decision.change} of {route.slug} at head "
             f"{decision.head_sha} {push} as a change to base_branch {route.base_branch} titled {terms['title']!r} (draft={terms['draft']}, body: "
-            f"{len(body)} chars{digest}{release}); {_route_text(route)}; {policy}")
+            f"{len(body)} chars{digest}); {_route_text(route)}; {policy}")
 
 
 # --- Information Barrier on worker completion summaries: the Dashboard/API scrub any string naming a restricted

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, DELIVERY_TARGETS, LAND_METHODS, WORKSTREAM_MODES, canonical_glossary_phase
+from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, LAND_METHODS, WORKSTREAM_MODES, canonical_glossary_phase
 from .commands_common import (
     bound,
     cli_trail_context,
@@ -140,10 +140,6 @@ def build_start_parser(p: Any) -> Any:
         default=None,
         help="Unit slug stamped on the direct Build Card (only with --mode quick or --skip-define).",
     )
-    p.add_argument(
-        "--integration-branch", metavar="BRANCH", default=None,
-        help="Bind a new Workstream to BRANCH of the Repository's integration fork; its Builds stay local.",
-    )
     return p
 
 
@@ -159,7 +155,7 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
             issue_number=args.issue_number,
             skip_define=bool(args.skip_define),
             escaped_from=args.escaped_from,
-            **{k: v for k, v in (("unit", args.unit), ("integration_branch", args.integration_branch)) if v is not None},
+            **({"unit": args.unit} if args.unit is not None else {}),
         )
     except ValueError as exc:
         emit_error_and_exit(exc, as_json)
@@ -170,8 +166,6 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
     if res.get("unit"):
         print(f"  Unit: {res['unit']}")
-    if res.get("integration_branch"):
-        print(f"  Integration branch: {res['integration_branch']} (local; nothing was pushed)")
     if res.get("read_only"):
         print(f"  Read-only investigation report: {res['report_path']}")
     elif res["phase"] == "define":
@@ -212,18 +206,6 @@ def _pause_lines(res: dict[str, Any]) -> list[str]:
     return [f"Warning: {res['pause_error']}"] if res.get("pause_error") else []
 
 
-def _integration_lines(res: dict[str, Any]) -> list[str]:
-    if "integration_state" not in res:
-        return []
-    if res["integration_state"] == "unknown":
-        return [f"Integration: unknown ({res['integration_error']})"]
-    if res["integration_repo"] is None and res["integration_branch"] is None:
-        return []
-    return [f"Integration: {res['integration_branch'] or 'none (direct delivery)'} | Fork: {res['integration_repo']} "
-            f"(remote {res['integration_remote']}) | Publish: {res['integration_publish_policy']} | Merge: "
-            f"{res['integration_merge_policy']} | Revision: {res['binding_revision']}"]
-
-
 def _card_line(card: dict[str, Any]) -> str:
     badge = target_badge(card)
     target = f" [{badge}]" if badge else ""
@@ -246,7 +228,7 @@ def _panel_line(panel_summary: dict[str, Any]) -> str:
 def _print_status(res: dict[str, Any]) -> None:
     c = res["counts"]
     print(f"Factonio Cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
-    lines = [*_settings_lines(res), *_pause_lines(res), *_integration_lines(res), *(_card_line(card) for card in res["cards"][:20]),
+    lines = [*_settings_lines(res), *_pause_lines(res), *(_card_line(card) for card in res["cards"][:20]),
              *(_panel_line(panel) for panel in res.get("panels") or [])]
     for line in lines:
         print(line)
@@ -269,9 +251,7 @@ def build_verify_parser(p: Any) -> Any:
                    help="Change number: GitHub PR / GitLab MR (change target).")
     p.add_argument("--branch", default=None, help="Unpublished local branch (local target; needs --head-sha).")
     p.add_argument("--head-sha", default=None, help="Expected full head commit SHA.")
-    p.add_argument("--base-branch", default=None,
-                   help="Local target only: base branch (default: the Repository default). A Unit of a Workstream with an "
-                        "integration branch names that branch.")
+    p.add_argument("--base-branch", default=None, help="Local target only: base branch (default: the Repository default).")
     p.add_argument("--mechanical-only", action="store_true", help="Run the Mechanical Verification only; spawn no Cards.")
     p.add_argument("--rigor", choices=["standard", "high"], default=None, help="Verify Rigor override.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=GATE_CI_HELP)
@@ -343,20 +323,15 @@ def build_change_gate_parser(p: Any) -> Any:
     )
     p.add_argument("--verified-sha", default=None, help="HEAD the verdicts were given on (patch continuity).")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
-    p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
-                   help="'integration' reads the Change on the configured fork, 'upstream' the combined release of a "
-                        "Workstream with an integration branch (both need --workstream; not with --stack).")
-    p.add_argument("--workstream", default=None,
-                   help="Workstream for the Decision Trail; required for one with an integration branch.")
     return p
 
 
-def _handle_stack_gate(args: Any, as_json: bool, trail: dict[str, Any]) -> None:
+def _handle_stack_gate(args: Any, as_json: bool) -> None:
     from ..repos import inspect_stack_gate
 
     try:
         numbers = [int(tok) for tok in str(args.stack).replace(" ", "").split(",") if tok]
-        stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch), **trail)
+        stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch), **cli_trail_context())
     except ValueError as exc:
         stack = {"ok": False, "error": str(exc), "ready_to_merge": False}
     if as_json:
@@ -412,7 +387,7 @@ def _print_pr_gate(res: dict[str, Any]) -> None:
     if not res.get("ok"):
         print(f"Error: {res.get('error')}")
         sys.exit(1)
-    print(f"{_pr_gate_verdict(res)}: {res.get('target_repo') or res['repo']}#{res['change_id']} ({res['state']}, head={str(res['head_sha'])[:10]})")
+    print(f"{_pr_gate_verdict(res)}: {res['repo']}#{res['change_id']} ({res['state']}, head={str(res['head_sha'])[:10]})")
     print(f"  Checks: passed={len(res['checks']['passed'])} failed={len(res['checks']['failed'])} pending={len(res['checks']['pending'])}")
     print(
         f"  Review: decision={res.get('review_decision') or 'NONE'} "
@@ -423,32 +398,20 @@ def _print_pr_gate(res: dict[str, Any]) -> None:
         print(f"  Blocker: {b}")
 
 
-def _named_gate(args: Any, trail: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """The Merge Gate an explicit ``--target`` reads; ``None`` when it is the direct one. `DeliveryRefused` without a route."""
-    from .agent_tools import effective_tool_policy
-    from .agent_tools_delivery import bound_gate, inspected_restriction
-
-    call = {"repo": args.repo, "target": args.target, "change_id": args.change_id, "verified_head_sha": args.verified_sha,
-            "stack_change_ids": args.stack}
-    return bound_gate(inspected_restriction(call, args.workstream, effective_tool_policy), call, card_id=trail["card_id"],
-                      actor=trail["actor"])
-
-
 def handle_change_gate(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..repos import RepoNotFoundError, inspect_change_gate
 
-    trail = {**cli_trail_context(), **({"workstream": args.workstream} if args.workstream else {})}
+    if getattr(args, "stack", None):
+        _handle_stack_gate(args, as_json)
+        return
+    if args.change_id is None:
+        emit_error_and_exit("pass a change_id or --stack 12,13,14", as_json, stream=sys.stdout)
     try:
-        res = None if args.target is None else _named_gate(args, trail)
-        if res is None and args.stack:
-            _handle_stack_gate(args, as_json, trail)
-            return
-        if args.change_id is None:
-            emit_error_and_exit("pass a change_id or --stack 12,13,14", as_json, stream=sys.stdout)
-        if res is None:
-            res = inspect_change_gate(args.repo, args.change_id, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
-                                      **trail)
-    except (RepoNotFoundError, PermissionError, ValueError) as exc:
+        res = inspect_change_gate(
+            args.repo, args.change_id, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
+            **cli_trail_context(),
+        )
+    except (RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json, stream=sys.stdout)
     if as_json:
         emit_json(res)
@@ -530,96 +493,16 @@ def build_publish_change_parser(p: Any) -> Any:
                                  "non-hidden, non-symlink file inside it).")
     p.add_argument("--base", dest="base_branch", default=None, help="Change base branch (default: the Repository default).")
     p.add_argument("--draft", action="store_true", help="Open the Change as a draft.")
-    p.add_argument("--remote", default=None, help="Git remote to push to (default: origin; the configured fork with --target "
-                        "integration; nothing is pushed with --from-integration).")
-    p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
-                   help="'integration' publishes a verified Unit to the configured fork, onto its Workstream's integration "
-                        "branch; 'upstream' with --from-integration opens its combined release (both need --workstream; "
-                        "omit --base and --remote).")
-    p.add_argument("--from-integration", action="store_true",
-                   help="With --target upstream: open the one Change of the fork's integration branch into the default "
-                        "branch. The fork must already be at --expected-head-sha.")
-    p.add_argument("--workstream", default=None,
-                   help="Workstream for the Decision Trail; required for one with an integration branch.")
+    p.add_argument("--remote", default="origin", help="Git remote to push to (default: origin).")
+    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail.")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     return p
-
-
-def _named_delivery(args: Any, tool: str, call: dict[str, Any], effects: tuple[str, ...], *, before: str, required: str,
-                    body_file: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """What a delivery with an explicit ``--target`` did; ``None`` when it is a direct one. The owner's own call is the
-    approval of exactly these terms, whatever the policy. ``effects`` are the result flags a refusal denies and ``before``
-    the first of them; ``required`` says what a valid ``call`` needs. ``body_file`` is read only for a bound route."""
-    from ..repos import deliver_bound
-    from ..repos.publish_body import read_confined_body_file
-    from .agent_tools import effective_tool_policy
-    from .agent_tools_delivery import resolve_call
-    from .agent_tools_policy import delivery_decision, registered_entry
-
-    refused = {"ok": False, "refused": True, **dict.fromkeys(effects, False), "target": args.target}
-    found = resolve_call(tool, call, args.workstream, effective_tool_policy)
-    if found.refusal is not None:
-        return {**refused, "check": found.refusal.check, "error": f"Refused before any {before}: {found.refusal}."}
-    entry = registered_entry(args.repo)
-    if found.route is None or entry is None or not found.route.bound:
-        return None
-    if body_file is not None:
-        try:
-            call = {**call, "body": read_confined_body_file(Path(entry["path"]), body_file)}
-        except (OSError, ValueError) as exc:
-            return {**refused, "check": "body_file_unreadable", "error": f"cannot read the body file: {exc}"}
-    decision = delivery_decision(entry, call, found.route, args.workstream)
-    if decision is None:
-        return {**refused, "check": "invalid_input", "error": f"{required} are required"}
-    return deliver_bound(decision, card_id=args.card_id, actor="cli")
-
-
-def _given(args: Any, *names: str) -> dict[str, Any]:
-    return {name: value for name in names if (value := getattr(args, name)) is not None}
-
-
-def _named_landing(args: Any) -> Optional[dict[str, Any]]:
-    call = _given(args, "repo", "change_id", "target", "expected_head_sha", "method") | {
-        "delete_branch": not args.keep_branch, "allow_patch_continuity": bool(args.allow_patch_continuity),
-        "allow_stacked_merge": bool(args.allow_stacked_merge), "fetch": bool(args.fetch)}
-    return _named_delivery(
-        args, "factonio_land_change", call, ("merged", "queued", "local_synced"), before="merge",
-        required="a Change number, a full --expected-head-sha, a merge method of the forge and a single-line Workstream")
-
-
-def run_land_change(args: Any) -> dict[str, Any]:
-    from ..repos import land_change
-
-    named = None if args.target is None else _named_landing(args)
-    return named if named is not None else land_change(
-        args.repo, args.change_id, expected_head_sha=args.expected_head_sha, method=args.method,
-        delete_branch=not args.keep_branch, allow_patch_continuity=bool(args.allow_patch_continuity),
-        allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch), workstream=args.workstream,
-        card_id=args.card_id, actor="cli")
-
-
-def _named_publication(args: Any) -> Optional[dict[str, Any]]:
-    call = _given(args, "repo", "branch", "target", "expected_head_sha", "title", "base_branch", "remote", "body") | {
-        "draft": bool(args.draft), **({"from_integration": True} if args.from_integration else {})}
-    return _named_delivery(
-        args, "factonio_publish_change", call, ("published", "pushed", "created"), before="write", body_file=args.body_file,
-        required="a full --expected-head-sha and single-line branch, title and Workstream")
-
-
-def run_publish_change(args: Any) -> dict[str, Any]:
-    from ..repos import publish_pr
-
-    named = _named_publication(args) if args.target is not None or args.from_integration else None
-    return named if named is not None else publish_pr(
-        args.repo, args.branch, expected_head_sha=args.expected_head_sha, title=args.title, body=args.body,
-        body_file=args.body_file, base_branch=args.base_branch, draft=bool(args.draft),
-        remote="origin" if args.remote is None else args.remote, workstream=args.workstream, card_id=args.card_id, actor="cli")
 
 
 def print_publish(res: dict[str, Any]) -> None:
     if res.get("published"):
         state = "draft " if res.get("draft") else ""
-        print(f"Published {state}change {res.get('target_repo') or res['repo']}#{res['change_id']}: {res['url'] or '(no URL)'}")
+        print(f"Published {state}change {res['repo']}#{res['change_id']}: {res['url'] or '(no URL)'}")
         print(f"  {res['branch']} -> {res['base_branch']} at {res['head_sha']}")
         return
     label = "Refused" if res.get("refused") else "Error"
@@ -639,9 +522,6 @@ def build_land_change_parser(p: Any) -> Any:
                    help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
     p.add_argument("--allow-stacked-merge", action="store_true", help="Land a stacked Change into its parent branch.")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
-    p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
-                   help="'integration' lands a published Unit on the configured fork, onto its Workstream's integration "
-                        "branch; 'upstream' lands that Workstream's published combined release (both need --workstream).")
     p.add_argument("--workstream", default=None,
                    help="Workstream for the Decision Trail; when several reviewed this Change, also the one whose "
                         "Verify round must pass.")
@@ -654,15 +534,12 @@ def build_land_change_parser(p: Any) -> Any:
 def print_land(res: dict[str, Any], repo: str, change_id: Any) -> None:
     if res.get("merged") or res.get("queued"):
         state = "Landed" if res.get("merged") else "Queued"
-        landed_on = res.get("target_repo") or res.get("repo") or repo  # a Unit lands on the fork, not on ``repo``
-        print(f"{state} {landed_on}#{change_id} at {res.get('head_sha')} ({res.get('method')})")
+        print(f"{state} {repo}#{change_id} at {res.get('head_sha')} ({res.get('method')})")
         _print_child_protection(res.get("child_protection"))
-        if res.get("trail_recorded") is False or res.get("error") and "target" in res:
+        if res.get("trail_recorded") is False:
             print(f"Warning: {res.get('warning') or res.get('error')}", file=sys.stderr)
-        if res.get("hold"):
-            print(f"Hold: {res['hold']}", file=sys.stderr)
         return
-    print(f"{'Unconfirmed' if res.get('unconfirmed') else 'Refused'}: {res.get('error')}", file=sys.stderr)
+    print(f"Refused: {res.get('error')}", file=sys.stderr)
 
 
 def _print_child_protection(report: Any) -> None:
@@ -962,24 +839,3 @@ def handle_resume(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..orchestrator import resume_workstream
 
     _emit(resume_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_resume)
-
-
-def handle_integration_branch(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..orchestrator.integration_change import change_integration_branch
-
-    try:
-        res = change_integration_branch(args.workstream, None if args.clear else args.branch, actor="cli")
-    except ValueError as exc:
-        emit_error_and_exit(exc, as_json)
-    if as_json:
-        emit_json(res)
-        return
-    state = f"delivers through integration branch {res['integration_branch']}" if res["integration_branch"] else \
-        "delivers directly (no integration branch)"
-    print(f"Workstream {res['workstream']} {state} (revision {res['binding_revision']}).")
-    if not res["changed"]:
-        print("  Nothing changed.")
-        return
-    print("  Earlier approvals and Verification rounds no longer count for its deliveries.")
-    if res["open_build_card_ids"]:
-        print(f"  Unfinished Build Cards keep the instructions they were created with: {', '.join(res['open_build_card_ids'])}")

@@ -79,7 +79,6 @@ _resources = importlib.import_module(f"{_DASHBOARD}.dashboard.resources")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
-_integration_branch = importlib.import_module(f"{_DASHBOARD}.dashboard.integration_branch")
 _worker_answer = importlib.import_module(f"{_DASHBOARD}.dashboard.worker_answer")
 _work = importlib.import_module(f"{_DASHBOARD}.dashboard.work")
 _work_done = importlib.import_module(f"{_DASHBOARD}.dashboard.work_done")
@@ -353,12 +352,6 @@ def pause_workstream_route(workstream: str, payload: Any = Body(None), profile: 
 def resume_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Resume a paused ``workstream`` from its live state (owner-only, confirmed): `control_actions._owner_pause_action`."""
     return _control_actions.resume_workstream(workstream, payload)
-
-
-@router.patch("/workstreams/{workstream}/integration")
-def patch_workstream_integration_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Set or clear the integration branch (owner-only, confirmed, at its current ``binding_revision``)."""
-    return _integration_branch.patch_integration(workstream, payload, _control_actions.served_pause)
 
 
 @router.post("/workstreams/{workstream}/done")

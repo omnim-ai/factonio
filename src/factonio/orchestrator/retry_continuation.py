@@ -121,7 +121,7 @@ def _start(item: Continuation, repo: dict[str, Any], board: Optional[str], held:
     route, build = pins["route"], read_task_row(resolve_kanban_db_path(board), pins["build"]["card_id"], "title")
     spawn_build_locked(repo, workstream, str((build or {}).get("title") or f"Continue {continued_unit(pins)}"), brief,
                        parents=None, session_id=None, board=board, idempotency_key=first_action_key(key),
-                       base_branch=None if pins["integration"] else route["base_branch"], stack_parent_pr=route["stack_parent_pr"],
+                       base_branch=route["base_branch"], stack_parent_pr=route["stack_parent_pr"],
                        repro_test_path=None, clean_unit=unit, allow_closed=False, seed_branch=route["seed_branch"],
                        start=start)
 

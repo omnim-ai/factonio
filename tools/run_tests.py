@@ -8,8 +8,7 @@ split into one ``tests.<mod>.<TestCase>`` target per class, or per method for an
 class (via ``unittest.TestLoader`` in one clean-room subprocess), falling back to the whole module (or
 class) whenever the split cannot be proven to cover exactly the same tests; with ``--shard`` any such fallback is an error (exit 2) instead, so every
 shard partitions the identical target list. ``--shard I/N`` balances the measured seconds of ``tools/test_durations.json``
-over the N shards (greedy longest-first). Within a shard, ``_worker_batches`` groups fork publication
-checks to share interpreter startup. Timings name all methods in a batch and count its elapsed time once.
+over the N shards (greedy longest-first). Each target runs in its own interpreter.
 
 Always sets ``PYTHONDONTWRITEBYTECODE=1``, unsets ``HERMES_DELEGATED_CHILD_CONTEXT``, gives every
 worker a private ``TMPDIR`` (removed afterwards), and puts the checkout's ``src/`` directory on
@@ -73,7 +72,6 @@ _PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY
 
 # Modules large enough to dominate a worker or CI shard on their own; split per TestCase class.
 _EXPAND_MODULES: frozenset[str] = frozenset({
-    "tests.test_fork_land",
     "tests.test_journey_dogfood",
     "tests.test_projection_store",
     "tests.test_mechanical_checks",
@@ -85,8 +83,6 @@ _EXPAND_MODULES: frozenset[str] = frozenset({
     "tests.test_absorbed_stack",
     "tests.test_absorbed_stack_readback",
     "tests.test_absorbed_publication",
-    "tests.test_fork_publish",
-    "tests.test_upstream_release",
 })
 # shortcut: listed and timed before PR #624 adds the module, so main's plan applies to #624's merge ref;
 # drop this set (keep the _EXPAND_MODULES entry) once tests/test_absorbed_stack.py lands on main.
@@ -96,7 +92,6 @@ _EXPAND_CLASSES: frozenset[str] = frozenset({
     "tests.test_absorbed_stack.TestAttribution",
     # Only one method launches Chromium; the affected-base filter skips it and keeps the static checks.
     "tests.test_desktop_plugin.TestCaptureStaticTargets",
-    "tests.test_fork_publish.TestForkPublishGuard",
 })
 
 # Keep proposal, strict-bound, codec and restart checks in everyday discovery.
@@ -548,12 +543,11 @@ def run_module(
     env: dict[str, str],
     coverage_dir: Optional[Path] = None,
     recorder: Optional[Path] = None,
-    companions: tuple[str, ...] = (),
     limit_s: float = _BATCH_LIMIT_S,
     abort: Optional[threading.Event] = None,
 ) -> ModuleResult:
-    """Execute one batch. Its first target uniquely names the coverage file without long filenames."""
-    name = " ".join((module, *companions))
+    """Execute one test target."""
+    name = module
     if limit_s <= 0:
         return ModuleResult(name, _TIMEOUT_EXIT, 0, 0.0, "TIMEOUT: not started, the shard had no time left.")
     if recorder is not None:
@@ -562,7 +556,7 @@ def run_module(
         except OSError:
             recorder = None  # recording is advisory: run the plain worker instead
     started = time.monotonic()
-    cmd = [*_worker_cmd(python_exe, module, coverage_dir, recorder), *companions]
+    cmd = _worker_cmd(python_exe, module, coverage_dir, recorder)
     status, output = _supervise(cmd, root, env, limit_s, abort or threading.Event())
     elapsed = round(time.monotonic() - started, 3)
     if status is None:
@@ -639,29 +633,10 @@ def _report(res: ModuleResult, verbose: bool) -> None:
         print(f"{header}\n{res.output.rstrip()}", file=sys.stderr, flush=True)
 
 
-def _worker_batches(targets: list[str]) -> list[list[str]]:
-    """Share startup only among selected fork guard methods, after filtering and shard assignment.
-
-    Keep each batch at its first (heaviest) method's position. These cases own fresh homes and Git
-    histories per method. Other classes and modules keep their own processes.
-    """
-    batches: list[list[str]] = []
-    guard: list[str] = []
-    for target in targets:
-        if target.rpartition(".")[0] != "tests.test_fork_publish.TestForkPublishGuard":
-            batches.append([target])
-            continue
-        if not guard or len(guard) == 4:
-            guard = []
-            batches.append(guard)
-        guard.append(target)
-    return batches
-
-
 def _run_one(
     python_exe: str,
     root: Path,
-    batch: list[str],
+    module: str,
     env: dict[str, str],
     coverage_dir: Optional[Path],
     failfast: bool,
@@ -678,7 +653,7 @@ def _run_one(
         # not observe the temp dirs of targets running concurrently in other workers.
         env = {**env, "TMPDIR": tempfile.mkdtemp(prefix="t-", dir=tmp_root)}
     recorder = Path(env["TMPDIR"]).with_suffix(".py") if record else None
-    res = run_module(python_exe, root, batch[0], env, coverage_dir, recorder, companions=tuple(batch[1:]),
+    res = run_module(python_exe, root, module, env, coverage_dir, recorder,
                      limit_s=batch_limit(time.monotonic(), deadline), abort=abort)
     if res.returncode != 0:
         stop_event.set()
@@ -701,12 +676,11 @@ def _run_pool(
 ) -> list[ModuleResult]:
     stop_event, abort = threading.Event(), threading.Event()
     results: list[ModuleResult] = []
-    batches = _worker_batches(modules)
-    with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
+    with ThreadPoolExecutor(max_workers=min(workers, len(modules))) as pool:
         futures = [
-            pool.submit(_run_one, python_exe, root, batch, env, coverage_dir, failfast, stop_event, tmp_root, record,
+            pool.submit(_run_one, python_exe, root, module, env, coverage_dir, failfast, stop_event, tmp_root, record,
                         deadline, abort)
-            for batch in batches
+            for module in modules
         ]
         try:
             for fut in as_completed(futures):
@@ -791,7 +765,7 @@ def _write_timings(path: Path, targets: list[str], results: list[ModuleResult], 
     try:
         path.unlink(missing_ok=True)
         cases = [json.loads(r.cases) for r in results]
-        if sorted(r.module for r in results) != sorted(" ".join(batch) for batch in _worker_batches(targets)):
+        if sorted(r.module for r in results) != sorted(targets):
             raise ValueError("not every target ran")
         path.write_text(json.dumps({
             "seconds": {r.module: r.duration_s for r in results}, "omitted": sorted(omitted),

@@ -151,9 +151,8 @@ UPDATE_REPO_TOOL = ToolSpec(
         "merge_method, max_retries, default_branch, design_provider. Pass 'inherit' (or null) "
         "for merge_method/design_provider to clear the per-Repository override and use the global default. The "
         "owner-only policy fields (merge_policy, publish_policy, design_approval, default_rigor, overlap_rebase_policy, "
-        "gate_verify_on_ci, generated_rebuild_command, o11y_check, flag_audit) are refused, and so are the integration_* "
-        "fork settings: the owner sets them with `hermes factonio update` or the Dashboard. "
-        "specialist_reviewers is refused too: the owner uses `hermes factonio specialists set|remove`."
+        "gate_verify_on_ci, generated_rebuild_command, o11y_check, flag_audit) are refused: the owner sets them with `hermes factonio update` "
+        "or the Dashboard. specialist_reviewers is refused too: the owner uses `hermes factonio specialists set|remove`."
     ),
     parameters={
         "type": "object",
@@ -197,7 +196,6 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         escaped_from=args.get("escaped_from"),
         session_id=kwargs.get("session_id"),
         **passthrough(args, "unit"),
-        **({"integration_branch": args["integration_branch"]} if "integration_branch" in args else {}),
     )
 
 
@@ -224,9 +222,6 @@ START_TOOL = ToolSpec(
             "escaped_from": {"type": "string", "description": "Prior verified Card id when recording an Escaped Regression."},
             "unit": {**UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (mode='quick' or "
                      "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
-            "integration_branch": {"type": "string", "description": "Bind a new Workstream to this branch of the "
-                                   "Repository's integration fork: its Builds stay local on that branch. An existing "
-                                   "Workstream keeps its binding; only the owner changes it."},
         },
         "required": ["repo", "request"],
     },
@@ -383,8 +378,7 @@ SPAWN_VERIFY_TOOL = ToolSpec(
             },
             "base_branch": {
                 "type": "string",
-                "description": "Local target only: base branch to diff against (default: the Repository default branch). A "
-                               "Unit of a Workstream with an integration branch names that branch.",
+                "description": "Local target only: base branch to diff against (default: the Repository default branch).",
             },
             "impl_card_id": {"type": "string", "description": "Optional parent Build Card id."},
             "head_sha": {
