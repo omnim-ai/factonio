@@ -12,7 +12,7 @@ Usage, for a typed definition, which no Card or gate reads yet:
     python3 -B tools/define_outcomes.py check-definition DIR                # read-only: are both exactly what it generates?
 
 Exit 0 on success, 1 with the reasons on stderr when refused, 2 on a usage error. A refusal leaves the previous documents
-as they were. No command writes anything else, needs a board or a forge, runs a submitted check, or repeats what it refused.
+as they were, or says `views_unrestored`. No command writes anything else, needs a board or a forge, runs a submitted check, or repeats what it refused.
 `render` and `check` decide with `verification.define_outputs`, as the Define handoff and the plan review do, and need
 markdown-it-py (the Hermes environment has it). The others decide with `verification.definition`.
 """
@@ -121,13 +121,22 @@ def _differing(directory: Path, source: str, texts: dict[str, str]) -> list[str]
 def _render_definition(directory: Path) -> list[str]:
     files = _load("foundation.run_files")
     source, texts = _views(directory)
+    failures: list[str] = []
+
+    def settled() -> bool:
+        failures.extend(_differing(directory, source, texts))
+        return not failures
+
     try:
         files.replace_public_documents(directory, texts,
-                                       lambda: files.read_public_document(directory, "definition.json") == (source, ""))
+                                       lambda: files.read_public_document(directory, "definition.json") == (source, ""), settled)
+    except files.NotRestored:
+        return [*failures, "views_unrestored: a previous document could not be put back; it is kept beside the new one in a "
+                           "hidden `.previous` file."]
     except OSError:
-        return ["views_unwritable: spec.md and acceptance.md could not both be replaced: one is not a regular file, their "
-                "directory is not writable, or definition.json changed meanwhile."]
-    return _differing(directory, source, texts)
+        return failures or ["views_unwritable: spec.md and acceptance.md could not both be replaced: one is not a regular "
+                            "file, their directory is not writable, or definition.json changed meanwhile."]
+    return []
 
 
 def _check_definition(directory: Path) -> list[str]:

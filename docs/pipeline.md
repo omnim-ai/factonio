@@ -140,7 +140,7 @@ python3 -B tools/define_outcomes.py check-definition DIR             # compare b
 - **Kind:** `local`, or `forge_checks` / `forge_review` for the two aggregate forge results. Those two take one fixed outcome text, which a refusal quotes.
 - **Private text:** `approach` and the optional `regression`, `gap_analysis` and `synthesis` appear only in `spec.md`.
 - **Unit contract:** the criteria the Unit owns or shares and the Workstream constraints, once each. It names no other Unit, dependency or approach.
-- **Refusal:** exit 1, `refused:` and the field by position, without repeating the input. An unknown field, a repeated ID or outcome, an unresolved reference or a cycle refuses the whole file. The previous documents stay as they were.
+- **Refusal:** exit 1, `refused:` and the field by position, without repeating the input. An unknown field, a repeated ID or outcome, an unresolved reference or a cycle refuses the whole file. The previous documents stay as they were. That includes a render whose final comparison fails: it puts both back, except a document that another writer changed meanwhile. `views_unrestored` means one could not be put back. It is kept beside the new one in a hidden `.previous` file.
 
 ## Needs you: intervention cards
 

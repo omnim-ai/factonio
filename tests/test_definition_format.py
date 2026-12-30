@@ -603,8 +603,6 @@ class TestCommand(unittest.TestCase):
                         raise OSError(28, "secret")
                     return real(*args, **kw)
 
-                if call == "link" and failing == 2:
-                    continue  # only the first view needs a second name
                 with self.subTest(existing=existing, call=call, failing=failing):
                     for view in self.dir.glob("*.md"):
                         view.unlink()
@@ -615,6 +613,112 @@ class TestCommand(unittest.TestCase):
                     with mock.patch.object(os, call, fail):
                         self.refused("render-definition", "views_unwritable")
                     self.assertGreaterEqual(len(calls), failing)
+
+    def reworded(self, *existing: str) -> None:
+        """Only the views ``existing`` are there, from `_plan`; the definition now words an outcome otherwise."""
+        self.write(_plan())
+        self.run_command("render-definition", str(self.dir))
+        for name in {"spec.md", "acceptance.md"} - set(existing):
+            (self.dir / name).unlink()
+        self.write(_edited(_set(C, 0, "outcome", "They agree.")))
+
+    def test_a_refusal_after_the_views_moved_restores_both(self):
+        files = COMMAND._load("foundation.run_files")
+        real, replace, source = files.observe_public_document, os.replace, self.dir / "definition.json"
+        for existing in ((), ("spec.md",), ("acceptance.md",), ("spec.md", "acceptance.md")):
+            for nth, name, needle in ((1, "spec.md", "view_differs: spec.md"), (1, "acceptance.md", "view_differs: acceptance.md"),
+                                      (3, "definition.json", "definition_changed: ")):
+                reads: list[str] = []
+
+                def fail_once(directory: Path, read: str, reads: list[str] = reads, name: str = name, nth: int = nth) -> Any:
+                    reads.append(read)
+                    if read == name and reads.count(name) == nth:
+                        raise OSError(5, "secret")
+                    return real(directory, read)
+
+                with self.subTest(existing=existing, unreadable=name):
+                    self.reworded(*existing)
+                    with mock.patch.object(files, "observe_public_document", fail_once):
+                        self.refused("render-definition", needle)
+                    self.assertGreaterEqual(reads.count(name), nth)
+            for nth in (1, 2):
+                moves: list[Any] = []
+
+                def invalidate(*args: Any, moves: list[Any] = moves, nth: int = nth, **kw: Any) -> None:
+                    replace(*args, **kw)
+                    moves.append(args)
+                    if len(moves) == nth:
+                        source.write_bytes(b"{")
+
+                with self.subTest(existing=existing, invalid_after_move=nth):
+                    self.reworded(*existing)
+                    before = self.state()
+                    with mock.patch.object(os, "replace", invalidate):
+                        code, out, err = self.run_command("render-definition", str(self.dir))
+                    self.assertEqual((code, out, err), (1, "", "refused: definition_changed: definition.json changed meanwhile.\n"))
+                    self.assertEqual(source.read_bytes(), b"{")
+                    after = self.state()
+                    self.assertEqual({**after, source.name: None}, {**before, source.name: None})
+
+    def test_a_refusal_never_undoes_another_writer(self):
+        replace, theirs = os.replace, b"written meanwhile"
+
+        def in_place(view: Path) -> None:
+            view.write_bytes(theirs)
+
+        def new_file(view: Path) -> None:
+            (self.dir / "other").write_bytes(theirs)
+            replace(self.dir / "other", view)
+
+        def same_text(view: Path) -> None:
+            (self.dir / "other").write_bytes(view.read_bytes())
+            replace(self.dir / "other", view)
+
+        for existing in ((), ("spec.md", "acceptance.md")):
+            for edited, at, write in itertools.chain(
+                    itertools.product(("spec.md", "acceptance.md"), (2,), (in_place, new_file, same_text, Path.unlink)),
+                    (("acceptance.md", 1, new_file),)):
+                moves: list[Any] = []
+                kept: list[Any] = []
+                view = self.dir / edited
+
+                def meddle(*args: Any, moves: list[Any] = moves, kept: list[Any] = kept, view: Path = view, at: int = at,
+                           write: Callable[[Path], None] = write, **kw: Any) -> None:
+                    replace(*args, **kw)
+                    moves.append(args)
+                    if len(moves) == at:
+                        write(view)
+                        kept.append(self.state().get(view.name))
+                        (self.dir / "definition.json").write_bytes(b"{")
+
+                with self.subTest(existing=existing, edited=edited, at=at, write=write.__name__):
+                    self.reworded(*existing)
+                    other = ({"spec.md", "acceptance.md"} - {edited}).pop()
+                    before = self.state()
+                    with mock.patch.object(os, "replace", meddle):
+                        self.assertEqual(self.run_command("render-definition", str(self.dir))[0], 1)
+                    after = self.state()
+                    self.assertEqual((after.get(edited), after.get(other)), (kept[0], before.get(other)))
+                    self.assertLessEqual(set(after), {"definition.json", "spec.md", "acceptance.md"})
+
+    def test_a_document_that_cannot_be_put_back_is_kept_and_reported(self):
+        self.reworded("spec.md", "acceptance.md")
+        good, replace = (self.dir / "spec.md").read_bytes(), os.replace
+
+        def stuck(source: str, name: str, **kw: Any) -> None:
+            if source.endswith(".previous") and name == "spec.md":
+                raise OSError(5, "secret")
+            replace(source, name, **kw)
+            (self.dir / "definition.json").write_bytes(b"{")
+
+        acceptance = (self.dir / "acceptance.md").read_bytes()
+        with mock.patch.object(os, "replace", stuck):
+            code, out, err = self.run_command("render-definition", str(self.dir))
+        self.assertEqual((code, out, "definition_changed: " in err, "refused: views_unrestored: " in err, "secret" in err),
+                         (1, "", True, True, False), err)
+        [previous] = self.dir.glob(".*")
+        self.assertEqual((previous.suffix, previous.read_bytes()), (".previous", good))
+        self.assertEqual((self.dir / "acceptance.md").read_bytes(), acceptance, "the other one is still put back")
 
     def test_a_definition_that_changes_meanwhile_is_refused(self):
         files = COMMAND._load("foundation.run_files")
@@ -698,15 +802,21 @@ class TestBoundary(unittest.TestCase):
     def test_the_initializer_only_re_exports(self):
         # It has no mutation target, so it may hold nothing a mutant could change.
         def others(source: str) -> list[str]:
-            return [ast.unparse(node) for node in ast.parse(source).body[1:]
+            tree = ast.parse(source)
+            return [ast.unparse(node) for node in tree.body[ast.get_docstring(tree) is not None:]
                     if not (isinstance(node, ast.ImportFrom) and (node.module == "__future__" or node.level == 1 and all(
                         name.asname == name.name for name in node.names)))]
 
         source = arch._source(PACKAGE)
         self.assertEqual(others(source), [])
-        for extra in ("STRICT = True", "def admit(d):\n    return d is not None", "from .decode import T", "import json"):
-            with self.subTest(extra=extra):
-                self.assertEqual(len(others(f"{source}\n{extra}\n")), 1)
+        exports = "from .decode import decode_definition as decode_definition\nfrom .model import Unit as Unit\n"
+        for head in ("", '"""Doc."""\n', "from __future__ import annotations\n", '"""Doc."""\nfrom __future__ import annotations\n'):
+            with self.subTest(head=head):
+                self.assertEqual(others(head + exports), [])
+            for extra in ("STRICT = True", "def admit(d):\n    return d is not None", "from .decode import T", "import json", "1", "b'x'"):
+                for text in (f"{head}{extra}\n{exports}", f"{head}{exports}{extra}\n", f"{head}{exports}{extra}\n{exports}"):
+                    with self.subTest(text=text):
+                        self.assertEqual(others(text), [ast.unparse(ast.parse(extra))])
 
     def test_only_the_decoder_builds_records(self):
         users = {name for name, scan in arch.SCANS.items() if any(dep.startswith(PACKAGE) for dep in scan.top | scan.lazy)}
