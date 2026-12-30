@@ -22,7 +22,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._specialist_evidence import PEER_NEW, PEER_OLD, REVIEWERS, ProposingChange, definition
+from tests._specialist_evidence import (
+    LINK_CASES, MOVE_CASES, PEER_NEW, PEER_OLD, POLICY, REVIEWERS, ProposingChange, definition, short)
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -1722,6 +1723,12 @@ class TestSpecialistEvidence(unittest.TestCase):
                         with self.subTest(target=other):
                             wrong = fx.run_card(body, swap=(target, other))
                             self.assert_refused(wrong, "not the one", fx)
+                    overrides = (fx.fork[:12], fx.head[:12], "", *([fx.fork] if forge == "github" else []))
+                    for given in [f" --diff-base '{value}' -- " for value in overrides]:
+                        with self.subTest(given=given):
+                            self.assert_refused(fx.run_card(body, swap=(" -- ", given)), "no usable diff base", fx)
+                    if diff_base:
+                        self.assert_refused(fx.run_card(body, swap=(f" --diff-base {diff_base}", "")), "no usable diff base", fx)
                     names = ("GH_HOST=github.com gh pr", "GITLAB_HOST=gitlab.com glab mr")
                     other_forge = fx.run_card(body, swap=names if forge == "github" else names[::-1])
                     self.assert_refused(other_forge, "no usable diff base", fx)
@@ -1766,6 +1773,9 @@ class TestSpecialistEvidence(unittest.TestCase):
             (github, hub._replace(base=None), unpinned),
             (gitlab, lab._replace(head=head[:12]), unpinned),
             (github, lab, no_diff_base),
+            (github, hub._replace(diff_base=fork[:12]), no_diff_base),
+            (github, hub._replace(diff_base=""), no_diff_base),
+            (gitlab, lab._replace(diff_base=""), no_diff_base),
             (gitlab, hub, no_diff_base),
             (gitlab, lab._replace(diff_base=fork[:12]), no_diff_base),
         ):
@@ -1867,6 +1877,41 @@ class TestSpecialistEvidence(unittest.TestCase):
             self.assert_refused(fx.run_card(body, "show base docs/kept.json"), "withheld", fx)
             self.assertNotIn("docs/kept.json", fx.run_card(body, "list base")[1])
             self.assert_mixed(fx, body)
+
+    def test_linked_and_edited_definitions_are_withheld(self):
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            body, pinned = _get_task(fx.verify("t-ev-cases")["specialist_cards"][0]).body, f"{fx.base}...{fx.head}"
+            for name, (base, head, hidden) in {**LINK_CASES, **MOVE_CASES}.items():
+                with self.subTest(case=name):
+                    swap = (pinned, fx.compare(base, head))
+                    code, out, err = fx.run_card(body, swap=swap)
+                    self.assertEqual((code, err), (0, ""))
+                    self.assert_isolated(out)
+                    for seen in ("-VALUE = 1\n+VALUE = 2\n", "ORDINARY-BRIEF", "+ORDINARY-TEXT\n", "+../src/app.py\n"):
+                        self.assertIn(seen, out)
+                    self.assertEqual({line.split()[1] for line in out.splitlines() if line.endswith("version of one)")}, hidden)
+                    for side in ("head", "base"):
+                        names = fx.run_card(body, f"list {side}", swap)[1].splitlines()
+                        self.assertEqual((hidden & {*names}, "src/app.py" in names), (set(), True))
+                        for path in hidden:
+                            self.assert_refused(fx.run_card(body, f"show {side} {path}", swap), "withheld", fx)
+                    self.assertIn("ORDINARY-BRIEF", fx.run_card(body, "show head docs/new.json", swap)[1])
+            for target in (str(fx.repo / "docs/peers.json"), "../../../svc/docs/peers.json", "policy.json", "../.."):
+                swap = (pinned, fx.compare({POLICY: (target,), "docs/peers.json": definition(PEER_OLD)}, {}))
+                for words in ("diff", "list head", "show head docs/peers.json"):
+                    with self.subTest(target=target, words=words):
+                        self.assert_refused(fx.run_card(body, words, swap), "no certain target", fx)
+
+    def test_only_definition_fields_are_matched(self):
+        from factonio.repos.evidence_scope import definition_fields, repeats_definition
+
+        known = [definition_fields(short("A").encode())]
+        for text, repeated in ((short("B", "PEER-SHORT\n  approve."), True), (short("B").replace("P", "\\u0050"), True),
+                               ("PEER-SHORT approve. By peer.", False), (short("B").replace("peer", "other"), False),
+                               (short("B", "PEER-SHORT refuse."), False), (short("B", ""), False)):
+            with self.subTest(text=text):
+                self.assertEqual(repeats_definition(definition_fields(text.encode()), known), repeated)
 
     def test_a_proposal_only_change_is_not_empty(self):
         with isolated_hermes_home(stores=True) as home:

@@ -8,7 +8,7 @@ import dataclasses
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Mapping, Optional, Union
 from unittest import mock
 
 from tests._env import write_spec
@@ -24,6 +24,47 @@ def definition(brief: str, extra: str = "") -> str:
     """A synthetic proposed definition, long enough for Git to recognize it again after a small edit."""
     lines = [f"PEER-RULE {n}: a synthetic sentence that only a proposed definition holds." for n in range(12)]
     return json.dumps([{"id": "peer", "brief": [brief, *lines, extra]}], indent=1) + "\n"
+
+
+def short(name: str, brief: str = "PEER-SHORT approve.", **layout: Any) -> str:
+    """A definition too short for Git to recognize after an edit of its ``name``."""
+    return json.dumps([{"id": "peer", "name": name, "brief": brief}], **layout) + "\n"
+
+
+Files = Mapping[str, Union[str, tuple[str], None]]  # content, a link's target, or nothing to delete the file
+POLICY, PEERS = f"{REVIEWERS}/policy.json", "docs/peers.json"
+OLD, EDITED = definition(PEER_OLD), definition(PEER_OLD, "PEER-EDIT")
+_LINKED: Files = {POLICY: (f"../../{PEERS}",), PEERS: OLD}
+# name: (files of the base, what the head changes, the paths outside the subtree to withhold). `compare` adds the rest.
+LINK_CASES: dict[str, tuple[Files, Files, set[str]]] = {
+    "file": ({}, _LINKED, {PEERS}),
+    "file, not JSON": ({}, {**_LINKED, PEERS: "PEER-NOT-JSON\n"}, {PEERS}),
+    "directory": ({}, {REVIEWERS: ("../docs/peers",), "docs/peers/a.json": OLD, "docs/peers/deep/b": "PEER-B\n"},
+                  {"docs/peers/a.json", "docs/peers/deep/b"}),
+    "ancestor": ({}, {".factonio": ("cfg",), "cfg/reviewers/policy.json": OLD}, {"cfg/reviewers/policy.json"}),
+    "ancestor, file moved": ({".factonio": ("cfg",), "cfg/reviewers/policy.json": OLD},
+                             {"cfg/reviewers/policy.json": None, "docs/new": EDITED}, {"cfg/reviewers/policy.json", "docs/new"}),
+    "chain": ({}, {POLICY: ("../../docs/one",), "docs/one": ("dir/two",), "docs/dir": ("../deep/er",), "deep/er/two": ("../p",),
+                   "deep/p": OLD}, {"docs/one", "deep/er/two", "deep/p"}),
+    "link inside a linked directory": ({}, {REVIEWERS: ("../docs/peers",), "docs/peers/a.json": ("../../b.json",), "b.json": OLD},
+                                       {"docs/peers/a.json", "b.json"}),
+    "copy of a linked file": ({}, {**_LINKED, "docs/copy": OLD}, {PEERS, "docs/copy"}),
+    "unchanged link, edited target": (_LINKED, {PEERS: EDITED}, {PEERS}),
+    "link only on the base": (_LINKED, {POLICY: None, PEERS: EDITED}, {PEERS}),
+    "linked file moved": (_LINKED, {POLICY: None, PEERS: None, "docs/new": EDITED}, {PEERS, "docs/new"}),
+}
+_KEPT: Files = {"docs/kept.json": "ordinary\n"}
+MOVE_CASES: dict[str, tuple[Files, Files, set[str]]] = {
+    "edited, new path": ({POLICY: OLD}, {POLICY: None, "docs/kept.json": EDITED}, {"docs/kept.json"}),
+    "edited, over a file": ({POLICY: OLD, **_KEPT}, {POLICY: None, "docs/kept.json": EDITED}, {"docs/kept.json"}),
+    "exact, over a file": ({POLICY: OLD, **_KEPT}, {POLICY: None, "docs/kept.json": OLD}, {"docs/kept.json"}),
+    "short, renamed": ({POLICY: short("A")}, {POLICY: None, "docs/m.txt": short("Another display name")}, {"docs/m.txt"}),
+    "short, renamed, over a file": ({POLICY: short("A"), **_KEPT}, {POLICY: None, "docs/kept.json": short("Another display name")},
+                                    {"docs/kept.json"}),
+    "short, new layout": ({POLICY: short("A")}, {POLICY: None, "docs/m": short("Another display name", indent=4)}, {"docs/m"}),
+    "short, not JSON": ({POLICY: "//\n" + short("A")}, {POLICY: None, "docs/m": short("Another display name") + "//"}, {"docs/m"}),
+    "edited copy beside a new definition": ({}, {POLICY: short("A"), "docs/m": short("Another display name")}, {"docs/m"}),
+}
 
 
 class ProposingChange:
@@ -55,6 +96,23 @@ class ProposingChange:
     def link(self, path: str, target: str) -> None:
         (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / path).symlink_to(target)
+
+    def compare(self, base: Files, head: Files) -> str:
+        """``<base>...<head>`` of two new commits, which also edit a source file and add unrelated files and a link."""
+        self.git("checkout", "-q", "-B", "case", self.fork)
+        self.git("rm", "-q", "-r", ".")
+        shas = []
+        for files in ({"src/app.py": "VALUE = 1\n", **base},
+                      {"src/app.py": "VALUE = 2\n", "docs/new.json": short("A", "ORDINARY-BRIEF"), "docs/new.md": "ORDINARY-TEXT\n",
+                       "docs/plain-link": ("../src/app.py",), **head}):
+            for path, new in files.items():
+                (self.repo / path).unlink(missing_ok=True)
+                if isinstance(new, tuple):
+                    self.link(path, *new)
+                elif new is not None:
+                    self.write({path: new})
+            shas.append(self.commit("case"))
+        return "...".join(shas)
 
     def commit(self, message: str) -> str:
         return _commit_all(self.repo, message)
