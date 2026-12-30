@@ -10,15 +10,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..config import config
-from ..foundation.vocabulary import is_host_path_value
+from ..foundation.vocabulary import REDACTED_PATH, is_host_path_token
 
-REDACTED_PATH = "<path>"
 _TOKEN_RE = re.compile(r"\S+")
-# A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``ssh:/~/x``).
-_URI_HOST_PATH_RE = re.compile(
-    r"(?:^|[^\w+.-])(?:file:/|[A-Za-z][\w+.-]*:/*(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/))",
-    re.IGNORECASE,
-)
 
 
 def redact_host_paths(text: str, aliases: Iterable[str] = ()) -> str:
@@ -28,11 +22,7 @@ def redact_host_paths(text: str, aliases: Iterable[str] = ()) -> str:
     for alias in sorted({a.rstrip("/") for a in aliases if isinstance(a, str)}, key=len, reverse=True):
         if len(alias) > 1:
             text = text.replace(alias, REDACTED_PATH)
-    return _TOKEN_RE.sub(lambda m: REDACTED_PATH if _is_host_path_token(m.group(0)) else m.group(0), text)
-
-
-def _is_host_path_token(token: str) -> bool:
-    return is_host_path_value(token) or _URI_HOST_PATH_RE.search(token) is not None
+    return _TOKEN_RE.sub(lambda m: REDACTED_PATH if is_host_path_token(m.group(0)) else m.group(0), text)
 
 
 def public_tree(value: Any, aliases: Iterable[str]) -> Any:

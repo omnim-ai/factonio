@@ -427,6 +427,16 @@ def run_doctor(plugin_dir: Path, *, probe_commands: bool = True) -> dict[str, An
 
     checks.append(_cmd_check("git", ["--version"], probe=probe_commands))
     checks.extend(_forge_doctor_checks(probe=probe_commands))
+    if probe_commands:
+        from ..ledger import LedgerUnavailable, present
+
+        try:
+            detail = "present and readable" if present() else "not created yet"
+        except LedgerUnavailable:
+            checks.append({"name": "ledger", "ok": False,
+                           "detail": "unavailable — check permissions and retry; if damaged, restore a checked backup"})
+        else:
+            checks.append({"name": "ledger", "ok": True, "detail": detail})
 
     has_profile = profile_exists(WORKER_PROFILE)
     profile_dir = get_profile_dir(WORKER_PROFILE)

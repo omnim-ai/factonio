@@ -515,9 +515,8 @@ ROUTER_PROVIDERS: frozenset[str] = frozenset(
 # full-width letters or "hold-out" spellings cannot smuggle a reference past the barrier.
 # Whitespace-interleaved spellings ("hol\tdout/x") count only when followed by a path separator, so
 # prose such as "hold out for review" stays readable.
-HOLDOUT_RE = re.compile(
-    r"hold[_./\\-]*outs?|h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]", re.IGNORECASE
-)
+_HOLDOUT_PATH = re.compile(r"h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]", re.IGNORECASE)
+HOLDOUT_RE = re.compile(r"hold[_./\\-]*outs?|" + _HOLDOUT_PATH.pattern, re.IGNORECASE)
 HOLDOUT_REDACTED = "[redacted]"
 
 
@@ -630,6 +629,13 @@ def redact_holdout_text(text: str) -> str:
     return HOLDOUT_REDACTED if has_holdout_reference(text, folded) else folded
 
 
+def contains_holdout_path(text: str) -> bool:
+    """The scenario directory followed by a separator, not the word in ordinary prose."""
+    if text.isascii() and text.isprintable():
+        return _HOLDOUT_PATH.search(text) is not None
+    return bool(_HOLDOUT_PATH.search(fold_text(text)) or _HOLDOUT_PATH.search(fold_text_plain(text)))
+
+
 def contains_holdout_reference(text: Any) -> bool:
     """True when ``text`` mentions a holdout path or name (after the same folding the redactor uses)."""
     s = str(text or "")
@@ -696,6 +702,14 @@ def duration_or_none(value: Any) -> Optional[float]:
     except OverflowError:
         return None
     return round(seconds, 3) + 0.0 if math.isfinite(seconds) else None
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds").removesuffix("+00:00") + "Z"
+
+
+def now_iso() -> str:
+    return iso(datetime.now(timezone.utc))
 
 
 def parse_iso(value: str) -> datetime:
@@ -813,6 +827,22 @@ def is_host_path_value(value: Any) -> bool:
     return _HOST_PATH_ANY_RE.search(value.strip()) is not None
 
 
+REDACTED_PATH = "<path>"
+# A file URI, or a URI whose path starts at a host directory (including ssh:/~/x).
+_URI_HOST_PATH_RE = re.compile(
+    r"(?:^|[^\w+.-])(?:file:/|[A-Za-z][\w+.-]*:/*(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/))",
+    re.IGNORECASE,
+)
+
+
+def is_host_path_token(token: str, *, prose: bool = False) -> bool:
+    """In prose a leading slash alone may name an API route, not a local file."""
+    if prose and token.startswith("/"):
+        return bool(_HOST_PATH_TOKEN_RE.match(token) or _HOST_PATH_MARKER_RE.search(token)
+                    or token.startswith(("/etc/", "/usr/", "/data/", "/run/")))
+    return is_host_path_value(token) or _URI_HOST_PATH_RE.search(token) is not None
+
+
 def scrub_host_paths(value: Any) -> Any:
     """``value`` with every dict entry / list element whose string value `is_host_path_value` omitted, at any depth."""
     if isinstance(value, Mapping):
@@ -837,13 +867,16 @@ _HTTP_ROUTE = "".join(f"(?<!{method} )" for method in _HTTP_METHODS)
 _PATH_START = (r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\]"
                rf"|{_HTTP_ROUTE}/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
 _LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
-SENSITIVE_TEXT_RE = re.compile("|".join((
+CREDENTIAL_RE = re.compile("|".join((
     r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",
     r"(?i:(?<![\w-])(?=[\w-]*?(?:authorization|bearer|passw(?:or)?d|secret|token|api[-_]?key|access[-_]?key|"
     r"private[-_]?key|credential|cookie))[\w-]*+\\?[\"']?[ \t]*[:=]++>?[ \t]*(?:(?:bearer|basic|token)[ \t]+)?"
     r"|(?<![\w-])bearer[ \t]+)(?:\"[^\"\\\r\n]*\"|'[^'\\\r\n]*'|[^\s\"'`\\]++(?=\s|\Z)|[\s\S]*)",
     r"(?<![\w-])(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|AIza)[\w-]{8,}",
     r"(?<![\w-])eyJ[\w-]{8,}\.[\w-]+\.[\w-]*",
+)))
+SENSITIVE_TEXT_RE = re.compile("|".join((
+    CREDENTIAL_RE.pattern,
     r"(?<![\w+.-])[A-Za-z][\w+.-]*://\S+",
     *(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
     rf"(?<![\w./~-]){_PATH_START}{_LINE_TAIL}",
@@ -852,7 +885,7 @@ SENSITIVE_TEXT_RE = re.compile("|".join((
 
 WITHHELD_BARRIER = "[withheld: barrier]"
 WITHHELD_SENSITIVE = "[withheld: secret or unsafe reference]"
-_PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
+PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -891,7 +924,7 @@ def hidden_names(item: Any, restricted_names: Any) -> Optional[frozenset[str]]:
             or not all(isinstance(n, str) for n in restricted_names):
         return None
     names = {r for n in restricted_names for r in _name_readings(n)}
-    for token in (t for text in _strings(item) for r in _readings(text) for t in _PATH_TOKEN_RE.findall(r)):
+    for token in (t for text in _strings(item) for r in _readings(text) for t in PATH_TOKEN_RE.findall(r)):
         if contains_holdout_reference(token):
             names |= _name_readings(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1])
     return frozenset(n for n in names if not contains_holdout_reference(n))

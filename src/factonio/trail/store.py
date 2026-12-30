@@ -18,7 +18,6 @@ import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Iterable, Iterator, Optional, TypeVar
@@ -28,7 +27,8 @@ try:
 except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
     fcntl = None  # type: ignore[assignment]
 
-from ..foundation.shared_reads import guarded_ro
+from ..foundation.shared_reads import guarded_ro, lock_store
+from ..foundation.vocabulary import iso as iso, now_iso as now_iso
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     CardStateUnknown,
@@ -55,7 +55,6 @@ DURABLE_DEADLINE_S = 30.0
 # Best-effort telemetry (milestone snapshot capture) must never stall the factory step it rides on.
 BEST_EFFORT_BUDGET_S = 0.75
 BEST_EFFORT_BUSY_TIMEOUT_MS = 100
-LOCK_POLL_S = 0.01
 INIT_LOCK = threading.Lock()
 _T = TypeVar("_T")
 
@@ -314,19 +313,6 @@ def trail_db_path() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "trail.db"
 
 
-def iso(dt: datetime) -> str:
-    # Explicit padding: strftime("%Y") drops leading zeros for years < 1000 on some platforms.
-    utc = dt.astimezone(timezone.utc)
-    return (
-        f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}"
-        f"T{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}.{utc.microsecond:06d}Z"
-    )
-
-
-def now_iso() -> str:
-    return iso(datetime.now(timezone.utc))
-
-
 def _is_transient(exc: BaseException) -> bool:
     """SQLITE_BUSY / SQLITE_LOCKED surface as OperationalError; corruption never does."""
     if not isinstance(exc, sqlite3.OperationalError):
@@ -475,19 +461,8 @@ def _init_guard(path: Path) -> Iterator[None]:
             yield
             return
         with open(path.with_name(path.name + ".lock"), "a") as fh:
-            while True:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    remaining = _remaining()
-                    if remaining <= 0:
-                        raise _locked("trail.db.lock timeout") from None
-                    time.sleep(min(LOCK_POLL_S, remaining))
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            lock_store(fh.fileno(), exclusive=True, deadline=time.monotonic() + _remaining())
+            yield
     finally:
         INIT_LOCK.release()
 

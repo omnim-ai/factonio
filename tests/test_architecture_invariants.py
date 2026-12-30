@@ -358,6 +358,14 @@ class TestImportGraph(unittest.TestCase):
 
 
 class TestSingleSources(unittest.TestCase):
+    def test_only_the_ledger_knows_its_file_or_obtains_its_path(self):
+        owners = {m for m in MODULES if m.split(".")[0] == "ledger"}
+        self.assertIn("ledger", owners)
+        self.assertEqual(sorted(m for m in MODULES if "ledger.db" in _source(m)), ["ledger.store"])
+        self.assertEqual(sorted(m for m in MODULES.keys() - owners if "ledger_path" in _source(m)), [])
+        for mod in owners:
+            self.assertFalse(any(dep.split(".")[0] == "trail" for dep in (*SCANS[mod].top, *SCANS[mod].lazy)))
+
     def test_single_kanban_read_only_opener(self):
         # `trail/store.py` / `summaries/store.py` open their own `trail.db` / `summaries.db` read-only; every
         # `kanban.db` opener is `store_kanban.py`.
@@ -686,7 +694,7 @@ LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Pure Core", "
 LAYER_RANK: dict[str, int] = {name: i for i, name in enumerate(LAYER_ORDER)}
 MODULE_LAYERS: dict[str, str] = {
     "foundation": "Foundation",
-    **dict.fromkeys(("config", "trail", "summaries"), "Config & Storage"),
+    **dict.fromkeys(("config", "trail", "ledger", "summaries"), "Config & Storage"),
     **dict.fromkeys(("verification", "harness", "metrics", "setup", "arena", "evals"), "Pure Core"),
     **dict.fromkeys(("repos", "orchestrator", "runtime", "projections"), "Domain Operations"),
     **dict.fromkeys(("entrypoints", "adapters", "dashboard", ""), "Adapters"),
@@ -1363,6 +1371,7 @@ def _domain(name: str, *files: str) -> dict[str, str]:
 
 TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
+    **_domain("foundation", "ledger", "ledger_storage"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e", "decision_host",
               "decision_host_page", "decision_host_dashboard", "decision_host_desktop", "resource_status", "orchestrator_tool_calls"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
@@ -1401,8 +1410,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
-    **_domain("orchestrator", "promises", "fork_land", "fork_publish", "upstream_release", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
-              "plan_receipt", "plan_receipt_stages", "plan_review",
+    **_domain("orchestrator", "fork_land", "fork_publish", "upstream_release", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
+              "promises", "plan_receipt", "plan_receipt_stages", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",
               "workstream_modes", "workstream_done", "done_duplicate_side_card", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
