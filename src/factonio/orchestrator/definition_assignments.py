@@ -122,11 +122,17 @@ def _read_card(card_id: str) -> tuple[Mapping[str, Any], CardFacts, list[tuple[i
     return row, card, runs
 
 
-def _issued(card_id: str) -> _Issued:
-    row, card, runs = _read_card(card_id)
+def _assigned(card: CardFacts) -> Assignment:
+    """The assignment of ``card``, when it is on the current plan."""
     seen, result = observe_current(card.workstream)
     assignment = _recorded(seen, card)
     check_current(assignment, result)
+    return assignment
+
+
+def _issued(card_id: str) -> _Issued:
+    row, card, runs = _read_card(card_id)
+    assignment = _assigned(card)
     return _Issued(assignment, row, runs, read_version(card.workstream, assignment.terms.view_sha256))
 
 
@@ -139,24 +145,33 @@ def verify_assignment(card_id: str, request: Request) -> Assignment:
 
 
 @contextlib.contextmanager
-def _still_running(card_id: str, run_id: int) -> Iterator[None]:
-    """``run_id`` is active on ``card_id`` and stays so inside: a completion needs the same board write lock, so it is
-    committed before this check, which then refuses, or after the block."""
-    with open_board() as conn, board_txn(conn):
-        row, _ = _card(conn, card_id)
-        check_running(row["status"], row["current_run_id"], run_id)
-        yield
+def _still_assigned(assignment: Assignment, run_id: int) -> Iterator[None]:
+    """``assignment`` is current and ``run_id`` is active on its Card, and both stay so inside: a completion, a new Define
+    Card and any change of one need the same board write lock, so each is committed before this check or after the block."""
+    recorded = False
+    try:
+        with open_board() as conn, board_txn(conn):
+            row, card = _card(conn, assignment.card_id)
+            check_running(row["status"], row["current_run_id"], run_id)
+            if _assigned(card) != assignment:
+                raise EvidenceRefused(STALE, "the Card names another assignment than the one that was read.")
+            yield
+            recorded = True
+    except (sqlite3.Error, OSError):
+        if not recorded:  # else only the lock's release failed: the board has nothing to commit and the receipt stands
+            raise
 
 
 def deliver_assignment(card_id: str, run_id: int) -> tuple[Assignment, bytes]:
     """The assignment of ``card_id`` and its exact document, for its active run ``run_id``, which is recorded as having
-    received them. The same run may ask again; no other run gains anything from its receipt."""
+    received them. The same run may ask again; no other run gains anything from its receipt. Everything is checked again
+    where the receipt is written, and a refusal leaves no receipt that was not there before."""
     with evidence_reads():
         issued = _issued(card_id)
         check_running(issued.row["status"], issued.row["current_run_id"], run_id)
         assignment = issued.assignment
         write_receipt(assignment.terms.workstream, f"{assignment.id}.{run_id}", consumption(assignment, run_id),
-                      _still_running(card_id, run_id))
+                      _still_assigned(assignment, run_id))
         return assignment, issued.view
 
 

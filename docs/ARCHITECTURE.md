@@ -101,21 +101,28 @@ the evidence layer below, which no online command, hook or spawn calls yet.
 | Question about a typed plan | Pure decision | What stores and reads it |
 | --- | --- | --- |
 | Which run delivered it, and is it the current one? | `submission.py`: a receipt binds the exact bytes to the board, Repository, Workstream, reserved Trail row, Card, run and the version before it. It counts only when the completion of that same run names it. | [definition_submissions.py](../src/factonio/orchestrator/definition_submissions.py) |
-| Which Card and run got which part of it? | `assignment.py`: a receipt binds one role's exact document to one Card, its scope, target and admission, and a second one to the run that received it, written only while that run is still active. | [definition_assignments.py](../src/factonio/orchestrator/definition_assignments.py) |
+| Which Card and run got which part of it? | `assignment.py`: a receipt binds one role's exact document to one Card, its scope, target and admission, and a second one to the run that received it. | [definition_assignments.py](../src/factonio/orchestrator/definition_assignments.py) |
 
 A result follows the ones before it, and criterion IDs are checked along that chain. A completion is
 provably no part of it when it names another run's receipt or was checked against an older result than was there. It is never
 credited and no older result stands in for it, but the next Define run may follow the last proven one. A receipt that is missing, damaged or of an
 unclear origin may have been valid, so it blocks until it is restored. The board read returns only the Cards Factonio's worker
 is assigned, so `plan_review.unread_producers` compares it with the Define spawns in the Decision Trail. While a recorded
-Card is reassigned, deleted or changed, no result is current and none can follow, but history stays readable. A draft counts only if its three files were there
-together.
+Card is reassigned, deleted or changed, no result is current and none can follow, but history stays readable. The same holds
+when the metadata of a completed run was edited: the board never shows what it named before. Such an edit always sets the
+Card's result text, so a run completed without one is known to be unedited, also after Hermes drops old events. A draft counts
+only if its three files were there together.
 
 `plan_review.current_producer` still decides which Define run is current, and `plan_review` alone decides owner consent, on the
 typed version. An equal digest never shows who delivered or received something. Receipts and documents are private, immutable
 files, read back from the stores on every use. Older ones stay readable as history, in types that no decision accepts. The
 admission is checked when a Card is created. As elsewhere, a later change of the setting does not stop work already created, but
 a newer Define result does.
+
+A delivery checks the plan, the assignment and the active run again under the board's write lock, which a completion and a new
+Define Card also need, and writes its receipt there. A delivery that is refused or fails leaves no receipt that counts, and a
+repeated one never removes the first. A process killed after the receipt counts but before the document reaches the caller leaves
+one that shows more than happened.
 
 Evidence can change between a check and the write that relies on it. Ask the same rule again at the write, with the facts as
 they are then. An earlier answer can explain or offer an action, but it cannot authorize a write on changed facts.

@@ -205,6 +205,12 @@ def finish(card: str, **metadata: Any) -> None:
     assert host(lambda kb, conn: kb.complete_task(conn, card, summary="done", metadata=metadata))
 
 
+def prune() -> None:
+    """The host drops the events of every ended Card, as it does once they are old."""
+    sql("UPDATE task_events SET created_at = 1")
+    host(lambda kb, conn: kb.gc_events(conn))
+
+
 def crash(card: str) -> None:
     """The active run of ``card`` ends without a result and the Card is queued again."""
     sql("UPDATE task_runs SET outcome = 'crashed', status = 'crashed', ended_at = started_at WHERE task_id = ? AND outcome IS NULL", card)
@@ -393,6 +399,32 @@ class TestSubmission(_Evidence):
                 except sent.EvidenceRefused as exc:
                     self.assertIn("Restore its stored files", str(exc))
                     raise
+
+    def test_a_completion_the_board_may_have_changed_is_never_read_as_it_is_now(self) -> None:
+        x, y = "1" * 64, "2" * 64
+        done, kept, lost = ("completed", None), '{"fields":["result","summary"]}', '{"fields":["result","summary","metadata"]}'
+
+        def altered(version: Optional[str], *events: tuple[str, Any], unset: bool = False, stored: tuple[str, ...] = (x,)) -> bool:
+            return sent.may_be_altered(version, unset, events, lambda: stored)
+        for version in (x, y, None):
+            self.assertFalse(altered(version, done), "the board shows how it ended and no edit")
+            self.assertFalse(altered(version, done, ("edited", kept)), "another edit")
+            self.assertFalse(altered(version, unset=True), "never edited, whatever history is left")
+            for payload in (lost, None, "{", "[]", '{"fields":7}', '{"fields":["metadata"]}'):
+                self.assertTrue(altered(version, done, ("edited", payload)), payload)
+            for events in ((), (("edited", kept),)):
+                self.assertTrue(altered(version, *events), "its history is gone")
+        self.assertFalse(altered(None, ("edited", lost), stored=()), "it never submitted anything")
+        self.assertTrue(altered(x, stored=()), "it names one all the same")
+        first = sent.bind_submission(_origin(), _documents(fmt._plan()), [])
+        stored = {first.submission.version: sent.encode_submission(first.submission)}
+        done_first = _done(first.submission.origin, first.submission.version)
+        for name, completion in (("same", done_first), ("dropped", replace(done_first, version=None)), ("other", replace(done_first, version=x))):
+            for use in (sent.credit, sent.proven_chain):
+                with self.refused("evidence_ambiguous", name=name, use=use.__name__):
+                    use([replace(completion, altered=True)], stored.get)
+            self.assertEqual(sent.past_result(replace(completion, altered=True), stored.get, lambda _: first.documents).submission,
+                             "evidence_ambiguous")
 
     def test_stored_documents_must_be_the_recorded_and_the_generated_ones(self) -> None:
         result = _result()
@@ -592,6 +624,86 @@ class TestSubmission(_Evidence):
                 w.draft(card, run, fmt._plan())
                 self.assertTrue(w.submit(card, run)["ok"])
                 self.assertEqual(w.current().submission.predecessor, newest.version)
+
+    def test_with_stores_an_edited_completion_neither_resets_the_history_nor_picks_another_draft(self) -> None:
+        more, rekeyed = copy.deepcopy(fmt._plan()), copy.deepcopy(fmt._plan())
+        more["criteria"].append(fmt._criterion("from-b", "Added by B.", {"units": ["load"]}))
+        rekeyed["criteria"][0]["id"] = "renamed"
+        again = copy.deepcopy(more)
+        again["criteria"][-1]["id"] = "from-b-again"
+        key = sent.SUBMISSION_KEY
+        cases: dict[str, tuple[list[Plan], Plan, Callable[[list[str], str], dict[str, Any]]]] = {
+            "the only one dropped": ([fmt._plan()], rekeyed, lambda versions, staged: {"other": True}),
+            "the last one dropped": ([fmt._plan(), more], again, lambda versions, staged: {"other": True}),
+            "the last one replaced": ([fmt._plan(), more], again, lambda versions, staged: {key: versions[0]}),
+            "another draft of its run": ([more], more, lambda versions, staged: {key: staged}),
+            "named again": ([more], more, lambda versions, staged: {key: versions[-1], "other": True})}
+        for (name, (plans, plan, edit)), pruned in ((case, pruned) for case in cases.items() for pruned in (False, True)):
+            with self.subTest(name, pruned=pruned), world() as w:
+                versions = []
+                for submitted in plans:
+                    card = w.define()
+                    run = claim(card)
+                    w.draft(card, run, _reworded(submitted))
+                    staged = store.retain_definition(card, run) if name == "another draft of its run" else ""
+                    w.draft(card, run, submitted)
+                    self.assertTrue(w.submit(card, run)["ok"])
+                    versions.append(w.current().submission.version)
+                assert host(lambda kb, conn, card=card: kb.edit_task(conn, card, result="reworded", summary="reworded"))
+                result = w.current()
+                self.assertEqual(result.submission.version, versions[-1], "its result text is no part of it")
+                fresh = w.define()
+                with contextlib.closing(sqlite3.connect(":memory:")) as backup:
+                    host(lambda _, conn, backup=backup: conn.backup(backup))
+                    metadata = edit(versions, staged)
+                    assert host(lambda kb, conn, card=card, metadata=metadata: kb.edit_task(conn, card, result="defined", metadata=metadata))
+                    if pruned:
+                        prune()
+                    self.assertEqual(store.definition_history(w.ws)[-1].submission, "evidence_ambiguous")
+                    before, drafting = w.receipts(), claim(fresh)
+                    w.draft(fresh, drafting, plan)
+                    done = json.dumps(w.submit(fresh, drafting))
+                    for part in ("evidence_ambiguous", "from a backup", "start a new Workstream"):
+                        self.assertIn(part, done)
+                    self.assertEqual(w.receipts(), before)
+                    host(lambda _, conn, backup=backup: backup.backup(conn))
+                run = claim(fresh)
+                w.draft(fresh, run, plans[-1])
+                self.assertTrue(w.submit(fresh, run)["ok"], "restored")
+                self.assertEqual(w.current().submission.predecessor, versions[-1])
+                assert host(lambda kb, conn, fresh=fresh: kb.edit_task(conn, fresh, result="defined", metadata={}))
+                with self.refused("evidence_ambiguous", case="as the newest one"):
+                    w.current()
+
+    def test_with_stores_dropped_board_history_neither_hides_an_edit_nor_ends_an_untouched_plan(self) -> None:
+        with world() as w:
+            w.defined(fmt._plan())
+            untouched = w.current()
+            prune()
+            self.assertEqual(w.current(), untouched)
+            card = w.define()
+            claim(card)
+            finish(card)
+            assert host(lambda kb, conn: kb.edit_task(conn, card, result="defined", metadata={"other": True}))
+            for _ in range(2):
+                with self.refused("evidence_missing", case="it never submitted anything"):
+                    w.current()
+                prune()
+            w.defined(fmt._plan())
+            self.assertEqual(w.current().submission.predecessor, untouched.submission.version, "and is no obstacle")
+            card = w.define()
+            run = claim(card)
+            w.draft(card, run, fmt._plan())
+            self.assertIn("Move the text of result to summary", json.dumps(w.submit(card, run, result="defined")))
+            staged = store.retain_definition(card, run)
+            finish(card)
+            with self.refused("evidence_missing", case="stored, and never named"):
+                w.current()
+            assert host(lambda kb, conn: kb.edit_task(conn, card, result="defined", metadata={sent.SUBMISSION_KEY: staged}))
+            for _ in range(2):
+                with self.refused("evidence_ambiguous", case="named by an edit"):
+                    w.current()
+                prune()
 
     def test_with_stores_an_unread_arena_is_open_and_a_design_judge_delivers_no_plan(self) -> None:
         from factonio.arena.arena import spawn_arena
@@ -835,7 +947,54 @@ def _facts(assignment: given.Assignment, **other: Any) -> given.CardFacts:
     return replace(facts, **other)
 
 
+def served(w: World, request: Request, replay: bool) -> tuple[str, int, dict[str, bytes]]:
+    """A running Card of ``request``, which already received its document for a ``replay``, its run and the receipts then."""
+    card = w.issue(request)
+    run = claim(card)
+    if replay:
+        roles.deliver_assignment(card, run)
+    return card, run, w.receipts()
+
+
+def deliver_during(card: str, run: int, change: Callable[[], contextlib.AbstractContextManager[Any]]) -> None:
+    """A delivery with ``change`` in force from after its first check until it returns."""
+    real = roles.write_receipt
+
+    def racing(*args: Any) -> None:
+        with change():
+            real(*args)
+    with mock.patch.object(roles, "write_receipt", side_effect=racing):
+        roles.deliver_assignment(card, run)
+
+
+def failing_once(module: Any, name: str, nth: int) -> Any:
+    """The ``nth`` call of ``module.name`` fails: a system call with an error, a read of a receipt with nothing."""
+    real, calls = getattr(module, name), []
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        calls.append(name)
+        if len(calls) != nth:
+            return real(*args, **kwargs)
+        if module is os:
+            raise OSError(5, "Input/output error")
+        return None
+    return mock.patch.object(module, name, side_effect=call)
+
+
 class TestRoleBinding(_Evidence):
+    def received(self, card: str, run: int) -> bool:
+        try:
+            return bool(roles.deliver_assignment(card, run))
+        except typed.DefinitionRefused:
+            return False
+
+    def credited(self, card: str, run: int, request: Request) -> bool:
+        try:
+            return bool(roles.credit_assignment(card, run, request))
+        except typed.DefinitionRefused as exc:
+            self.assertEqual(str(exc).partition(":")[0], "evidence_missing")
+            return False
+
     def test_each_role_gets_its_criteria_and_exactly_its_document(self) -> None:
         result = _result()
         spec = result.documents.specification
@@ -1137,6 +1296,76 @@ class TestRoleBinding(_Evidence):
             finish(card)
             self.assertEqual(roles.credit_assignment(card, again[0], BUILD), made)
             self.assertEqual(roles.assignment_history(card).received, {first: "evidence_missing", again[0]: None})
+
+    def test_with_stores_a_plan_unread_before_the_receipt_is_written_is_not_delivered(self) -> None:
+        with world() as w:
+            define, _ = w.defined(fmt._plan())
+            for request in (BUILD, *w.checks()):
+                for how, replay in ((how, replay) for how in HIDDEN for replay in (False, True)):
+                    card, run, before = served(w, request, replay)
+                    with self.refused("evidence_missing", request=request, how=how, replay=replay):
+                        deliver_during(card, run, lambda how=how: hidden(define, how))
+                    with self.subTest(request=request, how=how, replay=replay):
+                        self.assertEqual(w.receipts(), before)
+                        finish(card)
+                        self.assertEqual(self.credited(card, run, request), replay)
+                other = w.card(None, BUILD)
+                claim(other)
+                card, run, _ = served(w, request, False)
+                deliver_during(card, run, lambda other=other: contextlib.nullcontext((finish(other), w.card(None, BUILD))))
+                finish(card)
+                self.assertTrue(self.credited(card, run, request), "other work changes nothing")
+
+    def test_with_stores_an_assignment_replaced_before_the_receipt_is_written_is_not_delivered(self) -> None:
+        def restamped(w: World, card: str) -> None:
+            """The Card names another assignment that was issued to it too."""
+            terms = roles.verify_assignment(card, BUILD).terms
+            other = replace(terms, issue="other")
+            store.write_receipt(w.ws, other.id, given.encode_assignment(given.Assignment(other, card)))
+            sql("UPDATE tasks SET body = replace(body, ?, ?) WHERE id = ?", terms.id, other.id, card)
+        changes: dict[str, tuple[str, Callable[[World, str], Any]]] = {
+            "a Define starts": ("evidence_unavailable", lambda w, _: w.define()),
+            "a Define delivers equal bytes": ("evidence_stale", lambda w, _: w.defined(fmt._plan())),
+            "another assignment": ("evidence_stale", restamped),
+            "the plan's completion is edited": ("evidence_ambiguous", lambda w, _: host(lambda kb, conn: kb.edit_task(
+                conn, w.current().submission.origin.card_id, result="defined", metadata={})))}
+        for (name, (reason, change)), replay in ((case, replay) for case in changes.items() for replay in (False, True)):
+            with world() as w:
+                w.defined(fmt._plan())
+                card, run, before = served(w, BUILD, replay)
+                with self.refused(reason, name=name, replay=replay):
+                    deliver_during(card, run, lambda w=w, card=card, change=change: contextlib.nullcontext(change(w, card)))
+                with self.subTest(name, replay=replay):
+                    received = [{key: data for key, data in found.items() if "." in key} for found in (w.receipts(), before)]
+                    self.assertEqual(received[0], received[1])
+
+    def test_with_stores_a_failed_delivery_earns_no_credit_and_a_failed_replay_loses_none(self) -> None:
+        @contextlib.contextmanager
+        def unreleased(conn: Any, real: Any = roles.board_txn) -> Iterator[None]:
+            with real(conn):
+                yield
+            raise sqlite3.OperationalError("disk I/O error")
+        # Every call of each step a delivery takes on disk fails once, and so does the release of the board.
+        faults: list[tuple[str, Callable[[], Any]]] = [("release", lambda: mock.patch.object(roles, "board_txn", unreleased))]
+        faults += [(name, lambda module=module, name=name, nth=nth: failing_once(module, name, nth))  # type: ignore[misc]
+                   for module, name, calls in ((os, "fsync", 4), (os, "link", 2), (os, "unlink", 2), (store, "read_receipt", 3))
+                   for nth in range(1, calls + 1)]
+        outcomes = set()
+        with world() as w:
+            w.defined(fmt._plan())
+            for (name, fault), replay in ((fault, replay) for fault in faults for replay in (False, True)):
+                card, run, before = served(w, BUILD, replay)
+                receipt = f"{roles.verify_assignment(card, BUILD).id}.{run}"
+                with fault():
+                    delivered = self.received(card, run)
+                outcomes.add((name, replay, delivered))
+                finish(card)
+                with self.subTest(name, replay=replay, delivered=delivered):
+                    self.assertEqual(self.credited(card, run, BUILD), delivered or replay)
+                    if replay:
+                        self.assertEqual(w.receipts()[receipt], before[receipt])
+        self.assertLessEqual({("release", False, True), *((name, False, False) for name in ("fsync", "link", "unlink", "read_receipt")),
+                              ("read_receipt", True, False)}, outcomes, "each fault was met")
 
     def test_with_stores_a_completion_during_the_receipt_waits_for_it(self) -> None:
         with world() as w, ThreadPoolExecutor(1) as pool:

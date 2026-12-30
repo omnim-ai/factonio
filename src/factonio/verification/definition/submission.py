@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, NoReturn, Optional, Union
 
@@ -98,6 +98,7 @@ class Completion:
     run_id: int
     origin: Optional[Origin]  # None: no single reserved record shows that Factonio issued the Card
     version: Optional[str]
+    altered: bool = False  # it may have named another version, or one at all, when the run ended (`may_be_altered`)
 
 
 @dataclass(frozen=True)
@@ -226,8 +227,33 @@ def named_version(metadata: Any) -> Optional[str]:
     return version if is_digest(version) else None
 
 
+def _edits_metadata(payload: Any) -> bool:
+    """Whether the edit the board recorded with ``payload`` (JSON text) replaced the metadata, or does not say."""
+    try:
+        fields = json.loads(payload)["fields"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return True
+    return not isinstance(fields, list) or "metadata" in fields
+
+
+def may_be_altered(version: Optional[str], result_unset: bool, events: Sequence[tuple[str, Any]],
+                   stored: Callable[[], Collection[str]]) -> bool:
+    """Whether a completed run that names ``version`` now may have named something else when it ended. The board replaces
+    metadata only together with the Card's result text, so ``result_unset`` (no text, and no later completion) rules it out
+    for good. Otherwise its ``(kind, payload)`` events of the run must: they never say what was replaced, so an edit that
+    names a version again proves nothing, and they are dropped in time, which proves nothing either. A run that names
+    nothing and ``stored`` no submission never made one."""
+    if result_unset or (version is None and not stored()):
+        return False
+    return all(kind != "completed" for kind, _ in events) or any(kind == "edited" and _edits_metadata(payload) for kind, payload in events)
+
+
 def _submitted(completion: Completion, receipt: Callable[[str], Optional[bytes]]) -> Submission:
     """The submission ``completion`` names, made by that very run."""
+    if completion.altered:
+        raise EvidenceRefused(AMBIGUOUS, "a completed Define run was edited on the board, or may have been, so what it submitted "
+                                         "cannot be told. Restore the board from a backup made before that. If "
+                                         "there is none, start a new Workstream.")
     if completion.version is None:
         raise EvidenceRefused(MISSING, "the Define run completed without a checked submission. Define must deliver again.")
     submission = decode_submission(receipt(completion.version), completion.version)
@@ -241,17 +267,18 @@ def _submitted(completion: Completion, receipt: Callable[[str], Optional[bytes]]
 def unprovable(exc: EvidenceRefused) -> EvidenceRefused:
     """``exc`` about an earlier submission, which may have been valid: what to do before anything can follow it."""
     return EvidenceRefused(exc.reason, "an earlier submission of this Workstream cannot be proven, so nothing can be checked "
-                                       "against it. Restore its stored files or records from a backup, then try again.")
+                                       "against it. Restore its stored files or records from a backup, then try again. If "
+                                       "there is none, start a new Workstream.")
 
 
 def proven_chain(completions: Sequence[Completion], receipt: Callable[[str], Optional[bytes]]) -> list[Submission]:
     """The submissions among ``completions`` (in run order) that each follow the one before. A completion that names none,
     another run's, or one checked against an older result than was there is provably no part of it and is left out. Refused
-    when one that may be a part cannot be proven, or when one follows a submission that no completion before it names."""
+    when one that may be a part cannot be proven or was edited, or when one follows a submission that no completion before it names."""
     chain: list[Submission] = []
     known: set[Optional[str]] = {None}
     for completion in completions:
-        if completion.version is None:
+        if completion.version is None and not completion.altered:
             continue
         try:
             submission = _submitted(completion, receipt)

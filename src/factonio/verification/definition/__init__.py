@@ -45,7 +45,9 @@ from .submission import bind_submission as bind_submission
 from .submission import check_running as check_running
 from .submission import credit as credit
 from .submission import damaged as damaged
+from .submission import decode_submission as decode_submission
 from .submission import encode_submission as encode_submission
+from .submission import may_be_altered as may_be_altered
 from .submission import named_version as named_version
 from .submission import open_result as open_result
 from .submission import past_result as past_result

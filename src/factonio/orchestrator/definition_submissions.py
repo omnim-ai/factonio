@@ -9,18 +9,20 @@ version with the run's completion. `current_definition` starts again from the bo
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import os
 import sqlite3
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from ..config.config import contract_version_path, get_root_hermes_home_path
-from ..foundation.confined_fs import open_confined
+from ..foundation.confined_fs import open_confined, open_parent
 from ..foundation.run_files import DOCUMENT_MAX_BYTES, confined_document, private_names, read_private
-from ..foundation.store_kanban import WORKSTREAM_SELECT, read_task_row, resolve_kanban_db_path
+from ..foundation.store_kanban import WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro, read_task_row, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
 from ..projections.plan_source import DefineResults, StoreFacts, define_origins, observe_results, origin_slugs
@@ -28,8 +30,8 @@ from ..repos.plan_policy import registered_repository
 from ..verification.define_outputs import references_scenarios
 from ..verification.definition import (
     AMBIGUOUS, CONFLICT, FOREIGN, MISSING, UNAVAILABLE, CheckedResult, Completion, Definition, DefinitionRefused, Documents,
-    EvidenceRefused, Origin, PastResult, Submission, bind_submission, check_running, credit, damaged, encode_submission,
-    named_version, open_result, past_result, proven_chain, recover, unprovable,
+    EvidenceRefused, Origin, PastResult, Submission, bind_submission, check_running, credit, damaged, decode_submission,
+    encode_submission, may_be_altered, named_version, open_result, past_result, proven_chain, recover, unprovable,
 )
 from ..verification.plan_review import DEFINE, SYNTHESIS, NotReady, PlanRefused, unread_producers
 from .common import facade
@@ -74,11 +76,48 @@ def read_receipt(workstream: str, name: str) -> Optional[bytes]:
 def write_receipt(workstream: str, name: str, receipt: bytes,
                   held: Optional[contextlib.AbstractContextManager[None]] = None) -> None:
     """Store ``receipt`` once. The same receipt again changes nothing; another one under its name is refused and kept.
-    ``held`` is entered first: it refuses, or keeps what the receipt says true until the receipt is on disk."""
+    ``held`` is entered first: it refuses, or keeps what the receipt says true until the receipt is on disk. A call that is
+    refused or fails leaves no receipt that was not there before."""
+    path = run_file(workstream, "definition-receipts", name)
+    staged = path.with_name(f".{name}.{uuid.uuid4().hex}.staged")
     with held or contextlib.nullcontext():
-        publish_private(run_file(workstream, "definition-receipts", name), receipt)
-    if read_receipt(workstream, name) != receipt:
-        raise EvidenceRefused(CONFLICT, "another receipt is stored under this identity. Nothing was replaced.")
+        try:
+            publish_private(staged, receipt)
+            if read_receipt(workstream, staged.name) != receipt:
+                raise EvidenceRefused(UNAVAILABLE, "a receipt could not be stored for certain. Try again.")
+        except (OSError, EvidenceRefused):
+            with contextlib.suppress(OSError):
+                staged.unlink()
+            raise
+        if not _adopt(staged, path) and read_receipt(workstream, name) != receipt:
+            raise EvidenceRefused(CONFLICT, "another receipt is stored under this identity. Nothing was replaced.")
+
+
+def _adopt(staged: Path, path: Path) -> bool:
+    """Give the checked file ``staged`` the name ``path`` beside it; ``False`` when that is taken. No read accepts a file with
+    two names, so the receipt starts to count with the removal of the first one, after which nothing can fail."""
+    home = get_root_hermes_home_path()
+    folder, _ = open_parent(home, path.relative_to(home).as_posix())
+    try:
+        try:
+            os.link(staged.name, path.name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
+        except OSError as exc:
+            os.unlink(staged.name, dir_fd=folder)
+            if isinstance(exc, FileExistsError):
+                return False
+            raise
+        try:
+            os.fsync(folder)
+        except OSError:
+            os.unlink(path.name, dir_fd=folder)  # first: were ``staged`` removed before it, the receipt would count
+            os.unlink(staged.name, dir_fd=folder)
+            raise
+        os.unlink(staged.name, dir_fd=folder)
+        with contextlib.suppress(OSError):  # a power loss can bring the first name back: the receipt then counts for nothing
+            os.fsync(folder)
+        return True
+    finally:
+        os.close(folder)
 
 
 def read_version(workstream: str, sha256: str) -> bytes:
@@ -123,6 +162,32 @@ def _origin(results: DefineResults, issued: tuple[str, str, str], card_id: str, 
     return Origin(board_file_id(target.board), target.repository, target.workstream, mode, issuance, kind, card_id, run_id)
 
 
+def _run_events(facts: StoreFacts, card_ids: Sequence[str]) -> dict[int, list[tuple[str, Any]]]:
+    """How the board says each run of ``card_ids`` was completed and edited. Read after ``facts``, so it has every edit they show."""
+    conn = open_kanban_ro(Path(facts.board), strict=True)
+    if conn is None:
+        raise sqlite3.OperationalError("the board is missing")
+    events: dict[int, list[tuple[str, Any]]] = {}
+    with contextlib.closing(conn):
+        for run_id, kind, payload in chunked_in_query(
+                conn, "SELECT run_id, kind, payload FROM task_events WHERE task_id IN ({placeholders}) AND run_id IS NOT NULL "
+                "AND kind IN ('completed', 'edited') ORDER BY id", card_ids):
+            events.setdefault(int(run_id), []).append((kind, payload))
+    return events
+
+
+def _stored_by(workstream: str, card_id: str, run_id: int) -> set[str]:
+    """Every version that the run stored a submission under, whether or not its completion named it."""
+    found = set()
+    with contextlib.suppress(FileNotFoundError):
+        for name in os.listdir(run_file(workstream, "definition-receipts", "")):
+            with contextlib.suppress(EvidenceRefused):
+                origin = decode_submission(read_receipt(workstream, name), name).origin
+                if (origin.card_id, origin.run_id) == (card_id, run_id):
+                    found.add(name)
+    return found
+
+
 def observe(workstream: str) -> Observed:
     validate_workstream_slug(workstream)
     facts = read_stores(workstream)
@@ -133,11 +198,15 @@ def observe(workstream: str) -> Observed:
     repo = registered_repository(slug, facade().get_repo)
     results = observe_results(repo, workstream, facts)
     issued = define_origins(repo, facts, results)
-    completions = [Completion(card_id, int(run["id"]),
-                              _origin(results, issued[card_id], card_id, int(run["id"])) if card_id in issued else None,
-                              named_version(run.get("metadata")))
-                   for card_id, (_, _, card) in results.cards.items() if card.kind in (DEFINE, SYNTHESIS)
-                   for run in facts.runs.get(card_id, []) if run.get("outcome") == "completed"]
+    ended = {(card_id, int(run["id"])): named_version(run.get("metadata"))
+             for card_id, (_, _, card) in results.cards.items() if card.kind in (DEFINE, SYNTHESIS)
+             for run in facts.runs.get(card_id, []) if run.get("outcome") == "completed"}
+    newest = dict(sorted(ended))  # the last completed run of each Card, whose result text the Card holds
+    events = _run_events(facts, list(newest))
+    completions = [Completion(card_id, run_id, _origin(results, issued[card_id], card_id, run_id) if card_id in issued else None,
+                              version, may_be_altered(version, newest[card_id] == run_id and results.cards[card_id][0]["result"] is None,
+                                                      events.get(run_id, []), functools.partial(_stored_by, workstream, card_id, run_id)))
+                   for (card_id, run_id), version in ended.items()]
     return Observed(repo, facts, results, tuple(sorted(completions, key=lambda done: done.run_id)),
                     unread_producers(facts.rows, [found for _, _, found in results.cards.values()]))
 
