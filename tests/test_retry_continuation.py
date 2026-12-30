@@ -17,7 +17,7 @@ from functools import partial
 from typing import Any
 from unittest import mock
 
-from tests import _retry_world as world
+from tests import BYTECODE_DIR, _retry_world as world
 from tests._env import isolated_hermes_home, worker_origin
 from tests._harness_fixtures import _git
 from tests._repo_fixtures import _set_repo_field
@@ -312,6 +312,20 @@ def enroll_many(count: int, *, settled: bool = False, due_at: float = 1.0) -> li
 
 
 class TestStoreAndIdleWork(unittest.TestCase):
+    def test_fresh_drains_reuse_only_private_bytecode(self):
+        probe = 'import json, drain_probe as p; print(json.dumps([p.__spec__.cached, p.pid]))'
+        with isolated_hermes_home() as home, mock.patch.object(world, "_CHILD", probe):
+            (home / "drain_probe.py").write_text("import os\npid = os.getpid()\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, PYTHONPATH=str(home), PYTHONDONTWRITEBYTECODE="1",
+                                 PYTHONPYCACHEPREFIX=str(home / "inherited")):
+                path, first = drain_in_new_process()
+                self.assertEqual(os.path.commonpath([path, BYTECODE_DIR]), str(BYTECODE_DIR))
+                written = os.stat(path).st_mtime_ns
+                again, second = drain_in_new_process()
+                self.assertNotEqual(first, second)
+                self.assertEqual((again, os.stat(again).st_mtime_ns), (path, written))
+                self.assertFalse((home / "inherited").exists())
+
     def test_the_schedule_and_its_decision_commit_or_roll_back_together(self):
         def broken(conn: sqlite3.Connection) -> None:
             rq.enroll_on(conn, "d_0123456789ab", "/b", {}, 1.0)
