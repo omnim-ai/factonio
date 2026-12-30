@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import shlex
 import subprocess
 import sys
 import unittest
@@ -199,15 +200,23 @@ class TestVerifyIdentityTarget(unittest.TestCase):
             _git(repo, "push", "-q", "origin", f"{base}:refs/heads/main")
 
             def spawn(want: str) -> Optional[str]:
-                """The new round's key, once every reviewer's Card prescribes exactly the diff from ``want``."""
+                """The new round's key, once every reviewer's Card prescribes exactly the diff from ``want``: Code Check
+                as it is, a specialist only as the target of the evidence command."""
                 key = self._spawn(branch="feat", head_sha=head)
                 evidence = _rows()[0]["evidence"]
-                cards = [evidence["verify_code_task_id"], *(r["card_id"] for r in evidence["specialists"]["reviewers"])]
-                self.assertEqual(len(cards), 1 + len(SPECIALISTS))
-                for card in cards:
+                specialists = [r["card_id"] for r in evidence["specialists"]["reviewers"]]
+                self.assertEqual(len({evidence["verify_code_task_id"], *specialists}), 1 + len(SPECIALISTS))
+                self.assertEqual(re.findall(r"^git -C .* (?:diff|fetch) .*$",
+                                            _get_task(evidence["verify_code_task_id"]).body, re.MULTILINE),
+                                 [f"git -C {repo} diff {want}...{head}"])
+                reader = [sys.executable, "-B", str(PLUGIN_ROOT / "tools" / "specialist_evidence.py"), "diff", "--"]
+                commands = [f"git -C {repo} rev-parse refs/heads/feat",
+                            shlex.join([*reader, "git", "-C", str(repo), "diff", f"{want}...{head}"])]
+                for card in specialists:
                     body = _get_task(card).body
-                    self.assertEqual(re.findall(r"^git -C .* (?:diff|fetch) .*$", body, re.MULTILINE),
-                                     [f"git -C {repo} diff {want}...{head}"])
+                    blocks = re.findall(r"^(`{3,})sh\n(.*?)\n\1$", body, re.MULTILINE | re.DOTALL)
+                    self.assertEqual([command for _, command in blocks], commands)
+                    self.assertEqual([line for line in body.splitlines() if "git -C" in line], commands)
                 return key
 
             first = spawn(base)

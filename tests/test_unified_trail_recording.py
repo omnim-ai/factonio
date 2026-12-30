@@ -136,6 +136,17 @@ def _rows(decision: str) -> list[dict[str, Any]]:
     return list(reversed([r for r in trail.query_decisions(limit=500) if r["decision"] == decision]))
 
 
+def _build_card(card_id: str) -> None:
+    """A real Build Card on the isolated board under the id ``card_id``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        made = kb.create_task(conn, title="[build] x", body="", assignee="factonio", skills=["factonio:build"])
+        conn.execute("UPDATE tasks SET id = ? WHERE id = ?", (card_id, made))
+        conn.commit()
+
+
 def _git_repo(path: Path) -> Path:
     path.mkdir(parents=True)
     env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t",
@@ -182,6 +193,7 @@ class TestPrGateParity(_Base):
             self.assertEqual(len(_rows("change_gate")), 1)
             code, _ = _cli("--json", "change-gate", REPO, "21")
             self.assertEqual(len(_rows("change_gate")), 2)
+            _build_card("t_tool")  # a worker whose Card is unknown would see the head only
             with mock.patch.dict(os.environ, {"HERMES_TENANT": WORKSTREAM, "HERMES_KANBAN_TASK": "t_tool"}):
                 out = _tool("factonio_change_gate")({"repo": REPO, "change_id": 21})
         self.assertFalse(gate["ready_to_merge"])

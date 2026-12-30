@@ -42,7 +42,7 @@ from .rerun_target import ProvenTarget, governing_receipt, prove_target, same_re
 from .retry_limit import RetryLimitReached as RetryLimitReached  # raised at the limit, with what the Unit waits for
 from .retry_limit import assessment_state, load_unit_retry_context
 from .run_documents import review_input_digests
-from .specialists import create_specialist_card, policy_reviewers, specialist_plan
+from .specialists import change_pins, create_specialist_card, policy_reviewers, specialist_plan
 from .verify import create_verify_card, verify_context
 
 Row = Mapping[str, Any]
@@ -154,7 +154,8 @@ def _plan(repo: Row, request: RerunRequest, row: Row, roster: Row, binding: Row,
                          head_sha=binding["head_sha"], impl_card_id=binding["parent"], run_hint=None,
                          session_id=session_id, board=board, gate=governing_receipt(repo, binding), unit=binding["unit"])
     reviewers = policy_reviewers(repo)
-    plan = specialist_plan(ctx, reviewers, binding["base_branch"], only=request.reviewer_id) or {}
+    plan = specialist_plan(ctx, reviewers, binding["base_branch"], change_pins(ctx, live.base_commit, live.diff_base_sha),
+                           only=request.reviewer_id) or {}
     problem = pins_problem(
         recorded_pins_of(row, binding),
         RerunPins(live.head_sha, live.base_branch, live.base_commit, live.diff_base_sha, plan.get("policy_revision"),

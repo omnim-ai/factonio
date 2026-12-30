@@ -27,8 +27,8 @@ from .agent_tools_common import (
     slug_problems, ToolSpec,
 )
 from .agent_tools_delivery import (
-    approved_landing, bound_gate, change_problems, dispatch_delivery, domain_refuses, gate_request, promptable, resolve_call, ResolvedCall,
-)
+    approved_landing, bound_gate, change_problems, dispatch_delivery, domain_refuses, gate_request, head_only_for_specialists,
+    promptable, resolve_call, ResolvedCall)
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
     assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
@@ -210,7 +210,7 @@ _CHANGE_GATE_TOOL = ToolSpec(
     name="factonio_change_gate",
     description=CHANGE_GATE_DESCRIPTION,
     parameters=CHANGE_GATE_PARAMETERS,
-    handler=_tool_change_gate,
+    handler=head_only_for_specialists(_tool_change_gate),
 )
 
 
