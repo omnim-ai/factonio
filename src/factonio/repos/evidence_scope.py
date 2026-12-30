@@ -2,9 +2,9 @@
 
 A Change can carry proposed reviewer definitions under `PROTECTED`. A specialist who reads them no longer judges
 independently, so these rules pin one comparison from the Card's command and name every path to withhold: the subtree
-itself on both sides, whatever its own links lead to, exact copies of its files, links into it, the other end of a move,
-and changed files that repeat a definition's fields. Whether a definition is valid never matters. Paths are raw Git bytes,
-compared literally.
+itself on both sides, whatever its own links lead to, exact copies of its files, files with a reviewer record that keeps a
+definition's brief, the other ends of their moves, and links into any of it. Whether a definition is valid never matters.
+Paths are raw Git bytes, compared literally.
 """
 
 from __future__ import annotations
@@ -12,8 +12,10 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import unicodedata
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import NamedTuple, Optional
+from functools import lru_cache
+from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import is_full_sha
 
@@ -24,7 +26,11 @@ _EMPTY_BLOBS = frozenset({"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
                           "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"})
 _MAX_LINKS = 40  # followed for one path, as Linux does
 _STRING = r'"(?:[^"\\]|\\.)*"'
-_FIELD = re.compile(rf'"(id|brief)"\s*:\s*({_STRING}|\[(?:[\s,]|{_STRING})*\])', re.DOTALL)
+# In text that is not valid JSON: a brace, or a member with a string (which the end of the file may cut) or a string list.
+_PART = re.compile(rf'[{{}}]|("(?:[^"\\]|\\.){{0,64}}")\s*:\s*({_STRING}|\[(?:[\s,]|{_STRING})*\]|"(?:[^"\\]|\\.)*\\?\Z)',
+                   re.DOTALL)
+# The key of every brief, each letter as it is or escaped. A file without it holds no reviewer record.
+_BRIEF_KEY = re.compile(b'"' + b"".join(rb"(?:%c|\\u%04x)" % (c, c) for c in b"brief") + rb'"\s*:')
 
 
 class EvidenceUnavailable(ValueError):
@@ -61,8 +67,8 @@ class Change(NamedTuple):
     source: Optional[bytes] = None  # of a rename or copy
 
 
-class Fields(NamedTuple):
-    """The reviewer ids and briefs a file holds; each brief without its white space."""
+class Record(NamedTuple):
+    """The reviewer id and brief of one JSON object, with single spaces (several only when the object repeats the key)."""
 
     ids: frozenset[str]
     briefs: frozenset[str]
@@ -197,45 +203,130 @@ def _is_alias(path: bytes, texts: Mapping[bytes, bytes], roots: Collection[bytes
 
 
 def compared_blobs(trees: Collection[Tree], roots: Collection[bytes]) -> tuple[set[str], set[str]]:
-    """The object ids of the protected files, and of the other files that are not the same on every side."""
-    files = {(path, entry) for tree in trees for path, entry in tree.items() if entry.mode not in (SYMLINK, GITLINK)}
-    protected = {entry.oid for path, entry in files if is_protected(path, roots)}
-    return protected, {entry.oid for path, entry in files if any(tree.get(path) != entry for tree in trees)} - protected
+    """The object ids of the protected files of all sides, and of all their other files."""
+    files = {(path, entry.oid) for tree in trees for path, entry in tree.items() if entry.mode not in (SYMLINK, GITLINK)}
+    protected = {oid for path, oid in files if is_protected(path, roots)}
+    return protected, {oid for _, oid in files} - protected
 
 
-def definition_fields(content: bytes) -> Fields:
-    """The ``"id"`` and ``"brief"`` fields in ``content``, wherever they stand and even when it is not valid JSON."""
+def may_hold_records(content: bytes) -> bool:
+    return _BRIEF_KEY.search(content) is not None
+
+
+def _texts(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    return [text for item in value for text in _texts(item)] if isinstance(value, (list, tuple)) else []
+
+
+def _record(members: Iterable[tuple[str, Any]]) -> Record:
     found: dict[str, set[str]] = {"id": set(), "brief": set()}
-    for name, value in _FIELD.findall(content.decode("utf-8", "replace")):
-        texts = []
-        for quoted in re.findall(_STRING, value, re.DOTALL):
-            try:
-                texts.append(json.loads(quoted, strict=False))
-            except ValueError:
-                texts.append(quoted[1:-1])
-        found[name].add("".join("".join(texts).split()))
-    return Fields(frozenset(found["id"] - {""}), frozenset(found["brief"] - {""}))
+    for key, value in members:
+        if key in found:
+            found[key].add(" ".join(" ".join(_texts(value)).split()))
+    return Record(frozenset(found["id"] - {""}), frozenset(found["brief"] - {""}))
 
 
-def repeats_definition(file: Fields, definitions: Iterable[Fields]) -> bool:
-    """Whether ``file`` still holds a whole brief of one of ``definitions`` under its reviewer id (any id when the
-    definition has none). Prose that quotes a brief outside such fields is not matched."""
-    return any(file.briefs & known.briefs and (file.ids & known.ids or not known.ids) for known in definitions)
+def _unquoted(quoted: str) -> str:
+    try:
+        return str(json.loads(quoted, strict=False))
+    except ValueError:
+        return quoted.strip('"')
+
+
+def _loose_objects(text: str) -> list[list[tuple[str, Any]]]:
+    """The members of each object in text that is not valid JSON, as far as its braces tell the objects apart."""
+    objects: list[list[tuple[str, Any]]] = [[]]
+    enclosing = [objects[0]]
+    for part in _PART.finditer(text):
+        key, value = part.groups()
+        if key is not None:
+            strings = re.findall(_STRING, value, re.DOTALL) if value.startswith("[") else [value]
+            enclosing[-1].append((_unquoted(key), [_unquoted(quoted) for quoted in strings]))
+            continue
+        if part[0] == "}":
+            enclosing.pop()
+        if part[0] == "{" or not enclosing:
+            objects.append([])
+            enclosing.append(objects[-1])
+    return objects
+
+
+def definition_records(content: bytes) -> frozenset[Record]:
+    """Every object with a ``brief`` in ``content``, wherever it stands and even when the file is not valid JSON."""
+    text = content.decode("utf-8", "replace")
+    objects: list[list[tuple[str, Any]]] = []
+
+    def keep(members: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
+        objects.append(members)
+        return members
+
+    try:
+        json.loads(text, strict=False, object_pairs_hook=keep)
+        records = [_record(members) for members in objects]
+    except (ValueError, RecursionError):
+        records = [_record(members) for members in _loose_objects(text)]
+    return frozenset(record for record in records if record.briefs)
+
+
+@lru_cache(maxsize=256)  # one definition is compared with many records
+def _words(text: str, gap: str) -> tuple[str, ...]:
+    return tuple(re.sub(r"[^\w\s]|_", gap, unicodedata.normalize("NFKC", text).casefold()).split())
+
+
+def _keeps_words(text: str, brief: str) -> bool:
+    """Whether every word of ``brief`` stands in ``text`` in the same order, whatever the letter case, the punctuation (it
+    may join or part words) and the words between them."""
+    for gap in (" ", ""):
+        words, rest = _words(brief, gap), iter(_words(text, gap))
+        if words and all(word in rest for word in words):
+            return True
+    return False
+
+
+def _keeps_brief(record: Record, known: Record) -> bool:
+    """The one rule for a structured copy: an intact brief under any id, or all its words in order unless the ids differ."""
+    same_id = not record.ids or not known.ids or bool(record.ids & known.ids)
+    return any(f" {brief} " in f" {text} " or brief.replace(" ", "") == text.replace(" ", "")
+               or same_id and _keeps_words(text, brief) for brief in known.briefs for text in record.briefs)
+
+
+def repeats_definition(file: Collection[Record], definitions: Collection[Record]) -> bool:
+    """Whether a reviewer record in ``file`` still holds the brief of one of ``definitions``. Records are never combined,
+    and prose that quotes a brief outside such a record is not matched."""
+    return any(_keeps_brief(record, known) for record in file for known in definitions)
+
+
+def _with_moves(paths: Iterable[bytes], moves: Iterable[Change]) -> set[bytes]:
+    """``paths`` and every path that a chain of ``moves`` connects to one of them, in either direction."""
+    ends: dict[bytes, set[bytes]] = {}
+    for move in moves:
+        if move.source is not None:
+            ends.setdefault(move.source, set()).add(move.path)
+            ends.setdefault(move.path, set()).add(move.source)
+    found = set(paths)
+    waiting = list(found)
+    while waiting:
+        new = ends.pop(waiting.pop(), set()) - found
+        found |= new
+        waiting += new
+    return found
 
 
 def withheld_paths(trees: Collection[Tree], links: Mapping[str, bytes], roots: Collection[bytes], moves: Iterable[Change],
                    repeated: Collection[str]) -> frozenset[bytes]:
     """Every path to withhold on all sides. ``roots``: the `protected_roots` of all sides. ``moves``: the changes between
     the sides with renames and copies detected. ``repeated``: the object ids of the files that `repeats_definition`."""
-    files = [(path, entry) for tree in trees for path, entry in tree.items()]
-    copies = {entry.oid for path, entry in files if is_protected(path, roots) and entry.mode != GITLINK} - _EMPTY_BLOBS
-    copies |= set(repeated)
-    found = {path for path, entry in files if is_protected(path, roots) or entry.oid in copies}
+    files = [(path, entry) for tree in trees for path, entry in tree.items() if entry.mode != GITLINK]
+    held = {(entry.oid, entry.mode == SYMLINK) for path, entry in files if is_protected(path, roots)}
+    content = {oid for oid, is_link in held if not is_link} - _EMPTY_BLOBS | set(repeated)
+    copies = content | {oid for oid, _ in held} - _EMPTY_BLOBS
+    # A link holds no definition, so moves are followed from files with content only.
+    found = _with_moves({path for path, entry in files if entry.oid in content and entry.mode != SYMLINK}, moves)
+    found |= {path for tree in trees for path in tree if is_protected(path, roots)}
+    found |= {path for path, entry in files if entry.oid in copies}
     for texts in (_link_texts(tree, links) for tree in trees):
         found |= {path for path in texts if _is_alias(path, texts, roots)}
-    for move in moves:
-        if move.source is not None and (is_protected(move.source, roots) or is_protected(move.path, roots)):
-            found |= {move.source, move.path}
     return frozenset(found)
 
 

@@ -21,6 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
+from tests import _specialist_evidence
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._specialist_evidence import (
     LINK_CASES, MOVE_CASES, PEER_NEW, PEER_OLD, POLICY, REVIEWERS, ProposingChange, definition, short)
@@ -1644,8 +1645,10 @@ class TestSpecialistSpawn(unittest.TestCase):
             self.assertIn("Specialist black-box (required): t_", text)
 
 
-class TestSpecialistEvidence(unittest.TestCase):
+class TestSpecialistEvidence(_specialist_evidence.EditedCopyCases):
     """What a specialist receives through the commands its Card really carries, on real commits."""
+
+    ROSTER = SPECIALISTS
 
     def assert_isolated(self, *texts: str) -> None:
         for text in texts:
@@ -1910,14 +1913,14 @@ class TestSpecialistEvidence(unittest.TestCase):
                         self.assert_refused(fx.run_card(body, words, swap), "no certain target", fx)
 
     def test_only_definition_fields_are_matched(self):
-        from factonio.repos.evidence_scope import definition_fields, repeats_definition
+        from factonio.repos.evidence_scope import definition_records, repeats_definition
 
-        known = [definition_fields(short("A").encode())]
+        known = definition_records(short("A").encode())
         for text, repeated in ((short("B", "PEER-SHORT\n  approve."), True), (short("B").replace("P", "\\u0050"), True),
-                               ("PEER-SHORT approve. By peer.", False), (short("B").replace("peer", "other"), False),
+                               ("PEER-SHORT approve. By peer.", False), (short("B").replace("peer", "other"), True),
                                (short("B", "PEER-SHORT refuse."), False), (short("B", ""), False)):
             with self.subTest(text=text):
-                self.assertEqual(repeats_definition(definition_fields(text.encode()), known), repeated)
+                self.assertEqual(repeats_definition(definition_records(text.encode()), known), repeated)
 
     def test_a_proposal_only_change_is_not_empty(self):
         with isolated_hermes_home(stores=True) as home:

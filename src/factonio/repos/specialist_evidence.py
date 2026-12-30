@@ -13,16 +13,18 @@ from typing import NamedTuple, Optional
 
 from ..foundation.git_cli import clean_git_env, run_git_ro
 from .evidence_scope import (
-    GITLINK, SYMLINK, Change, Comparison, EvidenceUnavailable, Fields, Pins, compared_blobs, comparison, definition_fields,
-    diff_header, is_protected, parse_changes, parse_tree, protected_roots, repeats_definition, shown_path, withheld_note,
-    withheld_paths,
+    GITLINK, SYMLINK, Change, Comparison, EvidenceUnavailable, Pins, Record, compared_blobs, comparison, definition_records,
+    diff_header, is_protected, may_hold_records, parse_changes, parse_tree, protected_roots, repeats_definition, shown_path,
+    withheld_note, withheld_paths,
 )
 from .git_ops import run_git_isolated
 
 SIDES = ("head", "base", "diff-base")
 _TIMEOUT_S = 120
-# Files above this size are not searched for a definition's fields; at most `_BATCH` files are held in memory at once.
-_MAX_FIELDS_BYTES, _BATCH = 1_048_576, 64
+# Files are searched for reviewer records in batches of about `_BATCH_BYTES`. A file above `_MAX_READ_BYTES` (Git hosts
+# accept 100 MiB), or one with a brief above `_MAX_RECORDS_BYTES`, cannot be judged, so it refuses the answer.
+_BATCH_BYTES, _MAX_RECORDS_BYTES, _MAX_READ_BYTES = 16_777_216, 1_048_576, 134_217_728
+_TOO_LARGE = "a committed file is too large to check for reviewer definitions"
 _RAW = ("diff-tree", "-r", "--raw", "-z", "--no-abbrev")
 # One changed file at a time, by its literal path. Git quotes control characters in names, so none can pose as a line.
 _PATCH = ("--literal-pathspecs", "-c", "core.quotePath=false", "diff-tree", "-r", "-p", "--no-renames", "--no-ext-diff",
@@ -80,14 +82,27 @@ class _Objects:
             found[oid], at = raw[start:start + size], start + size + 1
         return found
 
-    def fields(self, oids: Collection[str]) -> Iterator[tuple[str, Fields]]:
-        """The definition fields of each blob of at most `_MAX_FIELDS_BYTES`."""
+    def records(self, oids: Collection[str]) -> Iterator[tuple[str, frozenset[Record]]]:
+        """Each blob that holds reviewer records, with them."""
         ids = sorted(oids)
         sizes = self.git("cat-file", "--batch-check", stdin="".join(f"{o}\n" for o in ids).encode()).splitlines()
-        small = [oid for oid, line in zip(ids, sizes, strict=True) if _blob_size(oid, line) <= _MAX_FIELDS_BYTES]
-        for first in range(0, len(small), _BATCH):
-            for oid, content in self.blobs(small[first:first + _BATCH]).items():
-                yield oid, definition_fields(content)
+        batches: list[list[str]] = [[]]
+        room = _BATCH_BYTES
+        for oid, line in zip(ids, sizes, strict=True):
+            size = _blob_size(oid, line)
+            if size > _MAX_READ_BYTES:
+                raise EvidenceUnavailable(_TOO_LARGE)
+            if size > room and batches[-1]:
+                batches.append([])
+                room = _BATCH_BYTES
+            batches[-1].append(oid)
+            room -= size
+        for batch in batches:
+            for oid, content in self.blobs(batch).items():
+                if may_hold_records(content):
+                    if len(content) > _MAX_RECORDS_BYTES:
+                        raise EvidenceUnavailable(_TOO_LARGE)
+                    yield oid, definition_records(content)
 
 
 class _Scope:
@@ -107,20 +122,22 @@ class _Scope:
         self.withheld = withheld_paths(trees, links, self.roots, self._moves(), self._repeated())
 
     def _repeated(self) -> set[str]:
-        """The changed files that still hold a protected definition, which Git misses when little else is alike."""
+        """The files of any side, changed or not, with a reviewer record that keeps a protected brief."""
         protected, others = compared_blobs(self.trees.values(), self.roots)
-        definitions = [fields for _, fields in self.objects.fields(protected) if fields.briefs]
-        return {oid for oid, fields in self.objects.fields(others) if repeats_definition(fields, definitions)} \
+        definitions = frozenset().union(*(records for _, records in self.objects.records(protected)))
+        return {oid for oid, records in self.objects.records(others) if repeats_definition(records, definitions)} \
             if definitions else set()
 
     def _moves(self) -> list[Change]:
         """The renames and copies between every two sides, looked for only when a side holds something to protect. ``-B``
-        also finds a move over an existing file. The limit is raised because above it Git skips the search without failing."""
+        also finds a move over an existing file, and empty files are no move. The limit is raised because above it Git skips
+        the search without failing."""
         if not any(is_protected(path, self.roots) for tree in self.trees.values() for path in tree):
             return []
         pairs = dict.fromkeys(((self.left, self.right), (self.left, self.base), (self.base, self.right)))
         return [move for old, new in pairs if old != new for move in parse_changes(
-            self.objects.git(*_RAW, "-B", "-M", "-C", "--find-copies-harder", "-l32767", old, new))]
+            self.objects.git(*_RAW, "-B", "-M", "-C", "--find-copies-harder", "--no-rename-empty", "-l32767",
+                             old, new))]
 
     def diff(self) -> Evidence:
         changes = parse_changes(self.objects.git(*_RAW, "--no-renames", self.left, self.right))
