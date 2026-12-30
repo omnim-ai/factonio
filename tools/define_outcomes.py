@@ -130,9 +130,10 @@ def _render_definition(directory: Path) -> list[str]:
     try:
         files.replace_public_documents(directory, texts,
                                        lambda: files.read_public_document(directory, "definition.json") == (source, ""), settled)
-    except files.NotRestored:
-        return [*failures, "views_unrestored: a previous document could not be put back; it is kept beside the new one in a "
-                           "hidden `.previous` file."]
+    except files.NotRestored as exc:
+        return [*failures, *(f"views_unrestored: {name} could not be " + (
+            "removed. There was no such document before, so there is no backup." if backup is None else
+            f"put back. Its previous version is kept beside it as {backup}.") for name, backup in exc.backups.items())]
     except OSError:
         return failures or ["views_unwritable: spec.md and acceptance.md could not both be replaced: one is not a regular "
                             "file, their directory is not writable, or definition.json changed meanwhile."]

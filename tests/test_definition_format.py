@@ -701,24 +701,46 @@ class TestCommand(unittest.TestCase):
                     self.assertEqual((after.get(edited), after.get(other)), (kept[0], before.get(other)))
                     self.assertLessEqual(set(after), {"definition.json", "spec.md", "acceptance.md"})
 
-    def test_a_document_that_cannot_be_put_back_is_kept_and_reported(self):
-        self.reworded("spec.md", "acceptance.md")
-        good, replace = (self.dir / "spec.md").read_bytes(), os.replace
+    def undo_fails(self, stuck: tuple[str, ...], second_move: bool) -> str:
+        """The diagnostic of a render refused after its first or second move, when the views ``stuck`` cannot be undone."""
+        replace, unlink = os.replace, os.unlink
 
-        def stuck(source: str, name: str, **kw: Any) -> None:
-            if source.endswith(".previous") and name == "spec.md":
+        def move(source: str, name: str, **kw: Any) -> None:
+            if source.endswith(".previous") and name in stuck or name == "acceptance.md" and not second_move:
                 raise OSError(5, "secret")
             replace(source, name, **kw)
             (self.dir / "definition.json").write_bytes(b"{")
 
-        acceptance = (self.dir / "acceptance.md").read_bytes()
-        with mock.patch.object(os, "replace", stuck):
+        def remove(name: str, **kw: Any) -> None:
+            if name in stuck:
+                raise OSError(5, "secret")
+            unlink(name, **kw)
+
+        with mock.patch.multiple(os, replace=move, unlink=remove):
             code, out, err = self.run_command("render-definition", str(self.dir))
-        self.assertEqual((code, out, "definition_changed: " in err, "refused: views_unrestored: " in err, "secret" in err),
-                         (1, "", True, True, False), err)
-        [previous] = self.dir.glob(".*")
-        self.assertEqual((previous.suffix, previous.read_bytes()), (".previous", good))
-        self.assertEqual((self.dir / "acceptance.md").read_bytes(), acceptance, "the other one is still put back")
+        self.assertEqual((code, out, "secret" in err, "definition_changed: " in err), (1, "", False, second_move), err)
+        return err
+
+    def test_what_cannot_be_undone_is_reported_as_it_is(self):
+        views = ("spec.md", "acceptance.md")
+        for existing, (stuck, second_move) in itertools.product(
+                ((), ("spec.md",), ("acceptance.md",), views), ((("spec.md",), False), (("spec.md",), True), (views, True))):
+            with self.subTest(existing=existing, stuck=stuck, second_move=second_move):
+                self.reworded(*existing)
+                before = {name: (self.dir / name).read_bytes() for name in existing}
+                err = self.undo_fails(stuck, second_move)
+                self.assertEqual(err.count("views_unrestored"), len(stuck), err)
+                for name in stuck:
+                    self.assertIn("They agree.", (self.dir / name).read_text())
+                    backups = list(self.dir.glob(f".{name}.*"))
+                    self.assertEqual([p.read_bytes() for p in backups], [before[name]] if name in before else [])
+                    what = f"put back. Its previous version is kept beside it as {backups[0].name}." if backups else \
+                        "removed. There was no such document before, so there is no backup."
+                    self.assertIn(f"refused: views_unrestored: {name} could not be {what}\n", err)
+                undone = {p.name: p.read_bytes() for p in self.dir.glob("*.md") if p.name not in stuck}
+                self.assertEqual(undone, {name: raw for name, raw in before.items() if name not in stuck}, "the other is undone")
+                for left in self.dir.iterdir():
+                    left.unlink()
 
     def test_a_definition_that_changes_meanwhile_is_refused(self):
         files = COMMAND._load("foundation.run_files")

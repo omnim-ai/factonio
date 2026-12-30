@@ -30,8 +30,12 @@ class ScenariosUnusable(OSError):
 
 
 class NotRestored(OSError):
-    """A refused replacement that could not be undone: a new document is still in place, and the one it replaced, if any, is
-    kept beside it as ``.<name>.<random>.previous``."""
+    """A refused replacement that could not be undone for each document in ``backups``: its previous file is kept beside it
+    under that name, ``None`` when there was no file before and the new one could not be removed."""
+
+    def __init__(self, backups: Mapping[str, Optional[str]]) -> None:
+        super().__init__("a refused replacement could not be undone")
+        self.backups = dict(backups)
 
 
 @contextlib.contextmanager
@@ -270,8 +274,9 @@ def _swap(parent: int, staged: Mapping[str, _Staged], settled: Optional[Callable
         if settled is not None and not settled():
             raise OSError("the new documents were not accepted")
     except BaseException as exc:
-        if not all([_restore(parent, name, staged[name], previous) for name, previous in kept.items()]):
-            raise NotRestored("a previous document could not be put back") from exc
+        stuck = {name: previous for name, previous in kept.items() if not _restore(parent, name, staged[name], previous)}
+        if stuck:
+            raise NotRestored(stuck) from exc
         raise
     for previous in kept.values():
         if previous is not None:
