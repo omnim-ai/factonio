@@ -30,7 +30,8 @@ from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.plan_review import (
     ACCEPTANCE_NAME, DEFINE, ORIGIN_KINDS, SPEC_NAME, SYNTHESIS, Checkpoint, DefineFacts, Document, NotReady, Plan,
     PlanNotFound, PlanUnavailable, Producer, Target, authorship_failure, current_producer, define_kind, owner_choices,
-    policy_command, producer_origins, proven_producers, revision_decision,
+    policy_command, producer_origins, proven_mode,
+    proven_producers, revision_decision,
 )
 
 _JUDGE_SPEC_RE = re.compile(r"^- Canonical spec output path: `([^`\n]+)`[ \t]*$", re.MULTILINE)
@@ -233,10 +234,12 @@ def observe_results(repo: Mapping[str, Any], workstream: str, facts: StoreFacts)
 
 def define_origins(repo: Mapping[str, Any], facts: StoreFacts, results: DefineResults) -> dict[str, tuple[str, str, str]]:
     """``{card id: (reserved Trail row, producer kind, mode)}`` of each Define Card that exactly one such row issued and
-    that delivers this Workstream's documents."""
-    issued = producer_origins(facts.rows, str(repo["slug"]))
+    that delivers this Workstream's documents. The mode is ``""`` when what issued the Card does not prove it (`proven_mode`)."""
+    slug = str(repo["slug"])
+    issued = producer_origins(facts.rows, slug)
     run_dir = runs_root() / safe_workstream_dirname(results.target.workstream)
-    return {card_id: (rows[0], found.kind, card.mode) for card_id, (row, card, found) in results.cards.items()
+    return {card_id: (rows[0], found.kind, proven_mode(facts.rows, slug, rows[0], card_header_block(row.get("body"))))
+            for card_id, (row, card, found) in results.cards.items()
             if len(rows := issued.get((card_id, found.kind), [])) == 1 and _delivers_here(row, card, found.kind, repo, run_dir)}
 
 

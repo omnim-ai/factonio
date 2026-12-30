@@ -126,6 +126,44 @@ class DesktopPlanCases(unittest.TestCase):
         rows = [issued, {**issued, "id": "d_2"}, {**issued, "id": "d_3", "card_id": "t_2"}, {**issued, "id": "d_4", "result": "failed"}]
         self.assertEqual(core.producer_origins(rows, "acme-svc"), {("t_1", core.DEFINE): ["d_1", "d_2"], ("t_2", core.DEFINE): ["d_3"]})
 
+    def test_a_mode_is_what_the_issuing_row_or_the_start_before_an_amendment_says(self) -> None:
+        def row(at: int, decision: str = "start_workstream", card: str = "", slug: str = "acme-svc", **evidence: Any) -> dict[str, Any]:
+            return {"id": f"d_{at}", "decision": decision, "result": "spawned", "repo_slug": slug, "card_id": card or f"t_{at}",
+                    "phase": "define", "evidence": evidence}
+
+        def stamps(first: str, second: str) -> str:
+            return f"## Card\n- Workstream Mode: {first}\n- Mode: {second}\n"
+        feature, bug = row(1, mode="feature"), row(2, mode="bug")
+        amendment = row(3, "spawn_amendment", reason="approach")
+        said = stamps("`feature`", "`feature`")
+        cases: tuple[tuple[str, list[dict[str, Any]], str, str, str], ...] = (
+            ("start", [feature], "d_1", said, "feature"),
+            ("revision", [bug, row(3, "spawn_revision", mode="feature")], "d_3", said, "feature"),
+            ("revision without one", [feature, row(3, "spawn_revision")], "d_3", said, ""),
+            ("start without one", [row(1)], "d_1", said, ""),
+            ("start in no such mode", [row(1, mode=["feature"])], "d_1", said, ""),
+            ("a report has no plan", [row(1, mode="investigate")], "d_1", stamps("`investigate`", "`investigate`"), ""),
+            ("Arena judge", [feature, row(3, "spawn_arena_judge")], "d_3", said, ""),
+            ("one stamp", [feature], "d_1", "- Mode: `feature` \n", "feature"),
+            ("no stamp", [feature], "d_1", "## Card\n", ""),
+            *((f"stamps {pair}", [feature], "d_1", stamps(*pair), "") for pair in (
+                ("`bug`", "`feature`"), ("`feature`", "`bug`"), ("`bug`", "`bug`"), ("`feature`", "bug"), ("`feature`", ""))),
+            ("another spelling", [feature], "d_1", f"{said}  - mode: `bug`\n", ""),
+            ("amendment", [feature, amendment], "d_3", said, "feature"),
+            ("the newest start governs", [row(1, mode="bug"), row(2, mode="feature"), amendment], "d_3", said, "feature"),
+            ("not an older one", [feature, bug, amendment], "d_3", said, ""),
+            ("nor past an unclear one", [feature, row(2), amendment], "d_3", said, ""),
+            ("nor past another Repository's", [feature, row(2, slug="acme-other", mode="feature"), amendment], "d_3", said, ""),
+            ("nor past one without a Card", [feature, {**bug, "card_id": None}, amendment], "d_3", said, ""),
+            ("a start recorded twice", [feature, row(2, card="t_1", mode="feature"), amendment], "d_3", said, ""),
+            ("no start before it", [amendment, feature], "d_3", said, ""),
+            ("a later start", [feature, amendment, row(4, mode="bug")], "d_3", said, "feature"),
+            ("an unreadable amendment", [feature, row(3, "spawn_amendment")], "d_3", said, ""),
+            ("an amendment that names one", [feature, row(3, "spawn_amendment", reason="approach", mode="x")], "d_3", said, ""))
+        for name, rows, issuance, header, mode in cases:
+            with self.subTest(name):
+                self.assertEqual(core.proven_mode(rows, "acme-svc", issuance, header), mode)
+
     def test_a_recorded_producer_that_was_not_read_is_named(self) -> None:
         def row(decision: str, card: str, phase: str = "define", result: str = "spawned", **evidence: Any) -> dict[str, Any]:
             return {"decision": decision, "result": result, "phase": phase, "card_id": card, "evidence": evidence}

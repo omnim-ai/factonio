@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
+import time
 import unittest
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -126,8 +129,8 @@ class World:
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)}):
             return dict(json.loads(handle_function_call("kanban_complete", {"summary": "defined", **args})))
 
-    def defined(self, plan: Plan) -> tuple[str, int]:
-        card = self.define()
+    def defined(self, plan: Plan, **start: Any) -> tuple[str, int]:
+        card = self.define(**start)
         run = claim(card)
         self.draft(card, run, plan)
         done = self.submit(card, run)
@@ -218,18 +221,25 @@ def crash(card: str) -> None:
 
 
 @contextlib.contextmanager
-def hidden(card: str, how: str) -> Iterator[None]:
-    """The host reassigns ``card`` or archives and deletes it, then restores the board from its backup."""
+def restored() -> Iterator[None]:
+    """The board gets back what it holds now, from a backup."""
     with contextlib.closing(sqlite3.connect(":memory:")) as backup:
         host(lambda _, conn: conn.backup(backup))
-        if how == "reassigned":
-            assert host(lambda kb, conn: kb.assign_task(conn, card, "someone-else"))
-        else:
-            assert host(lambda kb, conn: kb.archive_task(conn, card) and kb.delete_archived_task(conn, card))
         try:
             yield
         finally:
             host(lambda _, conn: backup.backup(conn))
+
+
+@contextlib.contextmanager
+def hidden(card: str, how: str) -> Iterator[None]:
+    """The host reassigns ``card`` or archives and deletes it, then restores the board from its backup."""
+    with restored():
+        if how == "reassigned":
+            assert host(lambda kb, conn: kb.assign_task(conn, card, "someone-else"))
+        else:
+            assert host(lambda kb, conn: kb.archive_task(conn, card) and kb.delete_archived_task(conn, card))
+        yield
 
 
 HIDDEN = ("reassigned", "deleted")
@@ -268,6 +278,37 @@ def replaced(path: Path, data: Optional[bytes]) -> Iterator[None]:
         path.unlink(missing_ok=True)
         path.write_bytes(kept)
         path.chmod(0o400)
+
+
+def strip(card: str, pruned: bool = False) -> None:
+    """The host's own edit removes what the last completion of ``card`` named, and with ``pruned`` its events go too."""
+    assert host(lambda kb, conn: kb.edit_task(conn, card, result="edited handoff", metadata={}))
+    if pruned:
+        prune()
+
+
+@contextlib.contextmanager
+def _shared(receipt: Path) -> Iterator[None]:
+    receipt.chmod(0o444)
+    try:
+        yield
+    finally:
+        receipt.chmod(0o400)
+
+
+def _unreadable(receipt: Path) -> Any:
+    real = store.read_private
+
+    def read(root: Path, path: Path, limit: int) -> bytes:
+        if path == receipt:
+            raise OSError(errno.EIO, "failed")
+        return real(root, path, limit)
+    return mock.patch.object(store, "read_private", side_effect=read)
+
+
+RECEIPT_FAULTS: dict[str, Callable[[Path], Any]] = {
+    "intact": lambda _: contextlib.nullcontext(), "missing": lambda receipt: replaced(receipt, None),
+    "malformed": lambda receipt: replaced(receipt, b"{}"), "not private": _shared, "unreadable": _unreadable}
 
 
 def _read_again(code: str) -> str:
@@ -404,8 +445,9 @@ class TestSubmission(_Evidence):
         x, y = "1" * 64, "2" * 64
         done, kept, lost = ("completed", None), '{"fields":["result","summary"]}', '{"fields":["result","summary","metadata"]}'
 
-        def altered(version: Optional[str], *events: tuple[str, Any], unset: bool = False, stored: tuple[str, ...] = (x,)) -> bool:
-            return sent.may_be_altered(version, unset, events, lambda: stored)
+        def altered(version: Optional[str], *events: tuple[str, Any], unset: bool = False) -> bool:
+            ended = replace(_done(_origin(), version), altered=sent.may_be_altered(unset, events))
+            return sent.past_result(ended, lambda _: None, lambda _: _documents(fmt._plan())).submission == "evidence_ambiguous"
         for version in (x, y, None):
             self.assertFalse(altered(version, done), "the board shows how it ended and no edit")
             self.assertFalse(altered(version, done, ("edited", kept)), "another edit")
@@ -414,8 +456,9 @@ class TestSubmission(_Evidence):
                 self.assertTrue(altered(version, done, ("edited", payload)), payload)
             for events in ((), (("edited", kept),)):
                 self.assertTrue(altered(version, *events), "its history is gone")
-        self.assertFalse(altered(None, ("edited", lost), stored=()), "it never submitted anything")
-        self.assertTrue(altered(x, stored=()), "it names one all the same")
+        self.assertTrue(altered(None, ("edited", lost)), "no receipt shows that it never submitted anything")
+        self.assertTrue(altered(x), "it names one all the same")
+        self.assertTrue(altered(None, done, ("edited", lost), unset=True), "a later completion cleared the text of the edit")
         first = sent.bind_submission(_origin(), _documents(fmt._plan()), [])
         stored = {first.submission.version: sent.encode_submission(first.submission)}
         done_first = _done(first.submission.origin, first.submission.version)
@@ -684,12 +727,22 @@ class TestSubmission(_Evidence):
             card = w.define()
             claim(card)
             finish(card)
-            assert host(lambda kb, conn: kb.edit_task(conn, card, result="defined", metadata={"other": True}))
             for _ in range(2):
                 with self.refused("evidence_missing", case="it never submitted anything"):
                     w.current()
                 prune()
-            w.defined(fmt._plan())
+            fresh = w.define()
+            with restored():
+                assert host(lambda kb, conn: kb.edit_task(conn, card, result="defined", metadata={"other": True}))
+                before, drafting = w.receipts(), claim(fresh)
+                w.draft(fresh, drafting, fmt._plan())
+                for _ in range(2):
+                    self.assertIn("evidence_ambiguous", json.dumps(w.submit(fresh, drafting)), "edited, it may have")
+                    self.assertEqual(w.receipts(), before)
+                    prune()
+            run = claim(fresh)
+            w.draft(fresh, run, fmt._plan())
+            self.assertTrue(w.submit(fresh, run)["ok"])
             self.assertEqual(w.current().submission.predecessor, untouched.submission.version, "and is no obstacle")
             card = w.define()
             run = claim(card)
@@ -704,6 +757,155 @@ class TestSubmission(_Evidence):
                 with self.refused("evidence_ambiguous", case="named by an edit"):
                     w.current()
                 prune()
+
+    def test_submission_history_after_edit(self) -> None:
+        rekeyed = copy.deepcopy(fmt._plan())
+        rekeyed["criteria"][0]["id"] = "renamed"
+        # Of an untouched run: its receipt is then what cannot be proven.
+        untouched = {"intact": "evidence_ambiguous", "malformed": "evidence_damaged",
+                     **dict.fromkeys(("missing", "not private", "unreadable"), "evidence_missing")}
+
+        with world() as w:
+            first, _ = w.defined(fmt._plan())
+            proven = w.current().submission
+            self.assertIsNone(proven.predecessor, "a fresh chain")
+            build = w.issue(BUILD)
+            built = claim(build)
+            roles.deliver_assignment(build, built)
+            finish(build)
+            roles.credit_assignment(build, built, BUILD)
+            late, waiting = roles.prepare_assignment(w.ws, BUILD), w.issue(BUILD)
+            served = claim(waiting)
+            receipt = w.dir / "definition-receipts" / proven.version
+            for name, pruned in ((name, pruned) for name in RECEIPT_FAULTS for pruned in (False, True)):
+                with restored():
+                    strip(first, pruned)
+                    before = cards(), w.receipts()
+                    uses: dict[str, Callable[[], Any]] = {
+                        "current": w.current, "prepare": lambda: roles.prepare_assignment(w.ws, BUILD),
+                        "create": lambda: w.card(late, BUILD), "deliver": lambda: roles.deliver_assignment(waiting, served),
+                        "credit": lambda: roles.credit_assignment(build, built, BUILD)}
+                    for use, call in uses.items():
+                        with RECEIPT_FAULTS[name](receipt), self.refused("evidence_ambiguous", use=use, receipt=name, pruned=pruned):
+                            call()
+                    self.assertEqual((cards(), w.receipts()), before)
+            roles.credit_assignment(build, built, BUILD)
+
+            # The next Define: refused while the history is unknown, whatever its criteria are called.
+            empty = w.define()
+            claim(empty)
+            finish(empty)
+            fresh = w.define()
+            for edited, name, pruned in ((edited, name, pruned) for edited in (first, empty) for name in RECEIPT_FAULTS for pruned in (False, True)):
+                with self.subTest(edited="removed" if edited == first else "empty", receipt=name, pruned=pruned), restored():
+                    strip(edited, pruned)
+                    run, before = claim(fresh), w.receipts()
+                    for plan in (rekeyed, fmt._plan()):
+                        w.draft(fresh, run, plan)
+                        with RECEIPT_FAULTS[name](receipt):
+                            done = json.dumps(w.submit(fresh, run))
+                            during = set(w.receipts())
+                            status = host(lambda kb, conn: kb.get_task(conn, fresh).status)
+                        self.assertIn("evidence_ambiguous" if edited == first else untouched[name], done)
+                        for part in ("Restore its stored files and the board together from a backup", "start a new Workstream"):
+                            self.assertIn(part, done)
+                        self.assertEqual((status, during - set(before), w.receipts()), ("running", set(), before))
+            # A Card completed again without a run loses the text that showed the edit, and then the events too.
+            with restored():
+                strip(empty)
+                sql("UPDATE tasks SET status = 'ready' WHERE id = ?", empty)
+                with mock.patch("time.time", return_value=time.time() + 5):
+                    assert host(lambda kb, conn: kb.complete_task(conn, empty))
+                self.assertIsNone(host(lambda kb, conn: kb.get_task(conn, empty).result))
+                run = claim(fresh)
+                w.draft(fresh, run, fmt._plan())
+                for _ in range(2):
+                    self.assertIn("evidence_ambiguous", json.dumps(w.submit(fresh, run)))
+                    prune()
+
+            # Restored, the empty run provably submitted nothing, also without its events: A is followed and its IDs hold.
+            prune()
+            run = claim(fresh)
+            w.draft(fresh, run, rekeyed)
+            self.assertIn("definition_lineage", json.dumps(w.submit(fresh, run)))
+            w.draft(fresh, run, fmt._plan())
+            self.assertTrue(w.submit(fresh, run)["ok"])
+            self.assertEqual(w.current().submission.predecessor, proven.version)
+            with self.refused("evidence_stale", case="the old assignment"):
+                roles.credit_assignment(build, built, BUILD)
+
+    def test_mode_at_issuance(self) -> None:
+        def restate(card: str, mode: str, labels: tuple[str, ...] = ("Workstream Mode", "Mode")) -> None:
+            body = host(lambda kb, conn: kb.get_task(conn, card).body)
+            for label in labels:
+                self.assertEqual(body.count(f"\n- {label}: `"), 1)
+                body = re.sub(rf"\n- {label}: `\w+`", f"\n- {label}: `{mode}`", body)
+            assert host(lambda kb, conn: kb.edit_task(conn, card, body=body))
+
+        def amend(w: World) -> str:
+            """A real amendment of a Unit whose one check found a wrong scenario."""
+            from factonio.orchestrator.retry_limit import spawn_amendment
+            from tests import test_findings_ledger as ledger, test_retry_limit as limit
+
+            (w.dir / "spec.md").write_text(limit.SPEC, encoding="utf-8")
+            with mock.patch.object(ledger, "WS", w.ws):
+                limit._open_non_code("save", build=True)
+            return str(spawn_amendment(REPO, w.ws, "save", "scenario_fix", "Correct it.")["task_id"])
+
+        def issuance(w: World, card: str) -> dict[str, Any]:
+            [row] = [row for row in store.observe(w.ws).facts.rows if row.get("card_id") == card]
+            return dict(row)
+
+        def blocked(w: World, card: str) -> None:
+            run, before = claim(card), w.receipts()
+            w.draft(card, run, fmt._plan())
+            self.assertIn("evidence_missing", json.dumps(w.submit(card, run)))
+            self.assertEqual((host(lambda kb, conn: kb.get_task(conn, card).status), w.receipts()), ("running", before))
+            with self.assertRaises(typed.DefinitionRefused):
+                w.current()
+
+        both = ("Workstream Mode", "Mode")
+        with world() as w:
+            card = w.define()
+            for mode, labels in (*((mode, both) for mode in ("bug", "refactor", "perf")), ("bug", both[:1]), ("bug", both[1:])):
+                with self.subTest(mode=mode, labels=labels), restored():
+                    restate(card, mode, labels)
+                    blocked(w, card)
+            run = claim(card)
+            w.draft(card, run, fmt._plan())
+            self.assertTrue(w.submit(card, run)["ok"], "as it was issued")
+            first = w.current().submission
+            self.assertEqual((first.origin.mode, first.origin.issuance), ("feature", issuance(w, card)["id"]))
+            with restored():
+                restate(card, "bug")
+                with self.refused("evidence_ambiguous", case="restated after it completed"):
+                    w.current()
+                self.assertEqual([past.submission for past in store.definition_history(w.ws)], ["evidence_ambiguous"])
+            later = w.defined(fmt._plan(), mode="bug")[0]
+            self.assertEqual((w.current().submission.origin.card_id, w.current().submission.origin.mode), (later, "bug"))
+            self.assertEqual([past.submission for past in store.definition_history(w.ws)], [first, w.current().submission])
+        for mode, other in (("feature", "bug"), ("bug", "feature")):
+            with self.subTest(amended=mode), world() as w:
+                w.defined(fmt._plan(), mode=mode)
+                first = w.current().submission
+                card = amend(w)
+                row = issuance(w, card)
+                self.assertEqual((row["decision"], "mode" in row["evidence"]), ("spawn_amendment", False))
+                with restored():
+                    restate(card, other)
+                    blocked(w, card)
+                run = claim(card)
+                w.draft(card, run, fmt._plan())
+                self.assertTrue(w.submit(card, run)["ok"])
+                amended = w.current().submission
+                self.assertEqual((amended.origin.mode, amended.origin.issuance, amended.predecessor), (mode, row["id"], first.version))
+                w.define(mode=other)
+                self.assertEqual([past.submission for past in store.definition_history(w.ws)], [first, amended], "a later start changes neither")
+                with self.refused("evidence_unavailable", case="and is the current producer"):
+                    w.current()
+                restate(card, other)
+                self.assertEqual([past.submission for past in store.definition_history(w.ws)], [first, "evidence_ambiguous"],
+                                 "nor can it prove what the amendment says now")
 
     def test_with_stores_an_unread_arena_is_open_and_a_design_judge_delivers_no_plan(self) -> None:
         from factonio.arena.arena import spawn_arena

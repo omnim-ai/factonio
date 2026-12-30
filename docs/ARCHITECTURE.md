@@ -104,14 +104,20 @@ the evidence layer below, which no online command, hook or spawn calls yet.
 | Which Card and run got which part of it? | `assignment.py`: a receipt binds one role's exact document to one Card, its scope, target and admission, and a second one to the run that received it. | [definition_assignments.py](../src/factonio/orchestrator/definition_assignments.py) |
 
 A result follows the ones before it, and criterion IDs are checked along that chain. A completion is
-provably no part of it when it names another run's receipt or was checked against an older result than was there. It is never
+provably no part of it when it provably named no submission, names another run's receipt or was checked against an older result than was there. It is never
 credited and no older result stands in for it, but the next Define run may follow the last proven one. A receipt that is missing, damaged or of an
 unclear origin may have been valid, so it blocks until it is restored. The board read returns only the Cards Factonio's worker
 is assigned, so `plan_review.unread_producers` compares it with the Define spawns in the Decision Trail. While a recorded
 Card is reassigned, deleted or changed, no result is current and none can follow, but history stays readable. The same holds
-when the metadata of a completed run was edited: the board never shows what it named before. Such an edit always sets the
-Card's result text, so a run completed without one is known to be unedited, also after Hermes drops old events. A draft counts
-only if its three files were there together.
+when the metadata of a completed run was edited or may have been, also for a run that names nothing. The board never shows
+what it named before, and a missing or unreadable receipt cannot show that there was none. Such an edit always sets
+the Card's result text, so the last completion is known to be unedited while the Card has none, also after Hermes drops old
+events. Any other run needs its events to show that. The way out is a backup of the board and the stored files from the same
+time, or a new Workstream. A draft counts only if its three files were there together.
+
+The mode of a result is the one its Card was issued in (`plan_review.proven_mode`): the reserved Trail row states it, and for
+an amendment the newest start recorded before it. Every mode stamp of the Card must agree, when it is submitted and on each
+later read.
 
 `plan_review.current_producer` still decides which Define run is current, and `plan_review` alone decides owner consent, on the
 typed version. An equal digest never shows who delivered or received something. Receipts and documents are private, immutable

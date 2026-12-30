@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence, TypeVar, Union
 
 from ..foundation.vocabulary import (
-    DESIGN_DECISION_CHOICES, INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, PLAN_DECISION, barrier_text, is_utf8_text,
+    DESIGN_DECISION_CHOICES, INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, PLAN_DECISION, SPEC_MODES, barrier_text,
+    is_utf8_text,
 )
 from .decision_host import ALLOWED, Terms, Verdict, intent_digest, terms_digest
 from .panel_parts.stamps import ARENA_TAG_RE
@@ -46,6 +47,7 @@ DEFINE, SYNTHESIS, CANDIDATE, INVESTIGATION = "define", "synthesis", "candidate"
 # Trail rows that name the Card they spawned as a canonical Define producer, by producer kind.
 ORIGIN_KINDS: Mapping[str, str] = {"start_workstream": DEFINE, "spawn_amendment": DEFINE, "spawn_revision": DEFINE,
                                    "spawn_arena": SYNTHESIS, "spawn_arena_judge": SYNTHESIS}
+_MODE_STAMP_RE = re.compile(r"^[ \t]*- (?:Workstream )?Mode:(.*)$", re.MULTILINE | re.IGNORECASE)  # in any spelling
 _SETTLED = ("done", "archived")
 DESIGNS_DIR = "designs"
 _DESIGN_KEY_RE = re.compile(
@@ -209,6 +211,29 @@ def producer_origins(rows: Iterable[Mapping[str, Any]], repo_slug: str) -> dict[
     return found
 
 
+def proven_mode(rows: Sequence[Mapping[str, Any]], repo_slug: str, issuance: str, header: str) -> str:
+    """The Workstream Mode in which the row ``issuance`` of ``rows`` (append order) issued its Card, ``""`` when that is not
+    proven or a mode stamp of the Card's trusted ``header`` says otherwise. The row of an amendment states no mode: the
+    newest start recorded before it governs, and nothing older stands in for one that is unclear."""
+    at = next(i for i, row in enumerate(rows) if str(row.get("id")) == issuance)
+    evidence = _evidence(rows[at])
+    if rows[at].get("decision") == "spawn_amendment" and "reason" in evidence and "mode" not in evidence:
+        earlier = rows[:at]
+        start: Mapping[str, Any] = next((row for row in reversed(earlier) if row.get("decision") == "start_workstream"), {})
+        producer = _spawned_producer(start)
+        if producer is None or start.get("repo_slug") != repo_slug or len(producer_origins(earlier, repo_slug)[producer]) != 1:
+            return ""
+        evidence = _evidence(start)
+    mode = evidence.get("mode")
+    stated = {stamp.strip() for stamp in _MODE_STAMP_RE.findall(header)}
+    return str(mode) if mode in SPEC_MODES and stated == {f"`{mode}`"} else ""
+
+
+def _evidence(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    evidence = row.get("evidence")
+    return evidence if isinstance(evidence, Mapping) else {}
+
+
 def _spawned_producer(row: Mapping[str, Any]) -> Optional[tuple[str, str]]:
     kind = ORIGIN_KINDS.get(str(row.get("decision")))
     if kind is None or row.get("result") != "spawned":
@@ -226,8 +251,7 @@ def unread_producers(rows: Iterable[Mapping[str, Any]], cards: Sequence[DefineFa
     recorded: list[tuple[str, str]] = []
     waiting: list[tuple[str, str]] = []
     for row in rows:
-        evidence = row.get("evidence")
-        declared: Mapping[str, Any] = evidence if isinstance(evidence, Mapping) else {}
+        declared = _evidence(row)
         if row.get("phase") != "define" or declared.get("mode") == "investigate":
             continue  # a direct Build, a Design or a report delivers no plan
         producer = _spawned_producer(row)

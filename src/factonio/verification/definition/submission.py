@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, NoReturn, Optional, Union
 
@@ -98,7 +98,7 @@ class Completion:
     run_id: int
     origin: Optional[Origin]  # None: no single reserved record shows that Factonio issued the Card
     version: Optional[str]
-    altered: bool = False  # it may have named another version, or one at all, when the run ended (`may_be_altered`)
+    altered: bool = False  # nothing proves that it named the same version, or none, when the run ended (`may_be_altered`)
 
 
 @dataclass(frozen=True)
@@ -214,7 +214,8 @@ def bind_submission(origin: Origin, submitted: Documents, earlier: Sequence[tupl
     check_lineage(definition, [past for _, past in earlier])
     submission = Submission(origin, _content(generated), earlier[-1][0].version if earlier else None)
     if not _well_formed(submission):
-        raise EvidenceRefused(MISSING, "the run, its Card or what issued it is not fully known.")
+        raise EvidenceRefused(MISSING, "the run, its Card or what issued it is not fully known, or the Card no longer states the "
+                                       "mode it was issued in. Restore the Card as it was issued, or start Define again.")
     return CheckedResult(submission, definition, generated)
 
 
@@ -236,45 +237,48 @@ def _edits_metadata(payload: Any) -> bool:
     return not isinstance(fields, list) or "metadata" in fields
 
 
-def may_be_altered(version: Optional[str], result_unset: bool, events: Sequence[tuple[str, Any]],
-                   stored: Callable[[], Collection[str]]) -> bool:
-    """Whether a completed run that names ``version`` now may have named something else when it ended. The board replaces
-    metadata only together with the Card's result text, so ``result_unset`` (no text, and no later completion) rules it out
-    for good. Otherwise its ``(kind, payload)`` events of the run must: they never say what was replaced, so an edit that
-    names a version again proves nothing, and they are dropped in time, which proves nothing either. A run that names
-    nothing and ``stored`` no submission never made one."""
-    if result_unset or (version is None and not stored()):
-        return False
-    return all(kind != "completed" for kind, _ in events) or any(kind == "edited" and _edits_metadata(payload) for kind, payload in events)
+def may_be_altered(result_unset: bool, events: Sequence[tuple[str, Any]]) -> bool:
+    """Whether a completed run may have named something else, or anything at all, when it ended. Only the board can tell: a run
+    that names nothing now looks the same whether it never submitted or its version was edited away, and a receipt that is
+    not found or not readable decides nothing. The board replaces metadata only together with the Card's result text, so
+    ``result_unset`` (no text since the completion of this run, and no later completion) rules an edit out for good.
+    Otherwise the ``(kind, payload)`` events of the run must show how it ended and no such edit. They never say what was
+    replaced, so an edit that names a version again proves nothing, and once they are dropped nothing is proven."""
+    if any(kind == "edited" and _edits_metadata(payload) for kind, payload in events):
+        return True
+    return not result_unset and all(kind != "completed" for kind, _ in events)
+
+
+_RESTORE = ("Restore its stored files and the board together from a backup made while both were intact, then try again. If there "
+            "is none, start a new Workstream and leave this one as it is.")
 
 
 def _submitted(completion: Completion, receipt: Callable[[str], Optional[bytes]]) -> Submission:
     """The submission ``completion`` names, made by that very run."""
     if completion.altered:
-        raise EvidenceRefused(AMBIGUOUS, "a completed Define run was edited on the board, or may have been, so what it submitted "
-                                         "cannot be told. Restore the board from a backup made before that. If "
-                                         "there is none, start a new Workstream.")
+        raise EvidenceRefused(AMBIGUOUS, "a completed Define run was edited on the board, or may have been, so whether it "
+                                         f"submitted anything, and what, cannot be told. {_RESTORE}")
     if completion.version is None:
         raise EvidenceRefused(MISSING, "the Define run completed without a checked submission. Define must deliver again.")
     submission = decode_submission(receipt(completion.version), completion.version)
     if (submission.origin.card_id, submission.origin.run_id) != (completion.card_id, completion.run_id):
         raise EvidenceRefused(FOREIGN, "the submission the run names was made by another run. Define must deliver again.")
     if submission.origin != completion.origin:
-        raise EvidenceRefused(AMBIGUOUS, "the board, Repository or record that issued the Card is not the one submitted under.")
+        raise EvidenceRefused(AMBIGUOUS, "the board, Repository, mode or record that issued the Card is not the one submitted under.")
     return submission
 
 
 def unprovable(exc: EvidenceRefused) -> EvidenceRefused:
     """``exc`` about an earlier submission, which may have been valid: what to do before anything can follow it."""
-    return EvidenceRefused(exc.reason, "an earlier submission of this Workstream cannot be proven, so nothing can be checked "
-                                       "against it. Restore its stored files or records from a backup, then try again. If "
-                                       "there is none, start a new Workstream.")
+    return EvidenceRefused(exc.reason, "what an earlier Define run of this Workstream submitted cannot be proven, so nothing can "
+                                       f"be checked against it. {_RESTORE}")
 
 
 def proven_chain(completions: Sequence[Completion], receipt: Callable[[str], Optional[bytes]]) -> list[Submission]:
-    """The submissions among ``completions`` (in run order) that each follow the one before. A completion that names none,
-    another run's, or one checked against an older result than was there is provably no part of it and is left out. Refused
-    when one that may be a part cannot be proven or was edited, or when one follows a submission that no completion before it names."""
+    """The submissions among ``completions`` (in run order) that each follow the one before. A completion that provably named
+    none, another run's, or one checked against an older result than was there is no part of it and is left out. Refused when
+    one that may be a part cannot be proven, when one may have been edited, whatever it names now, or when one follows a
+    submission that no completion before it names."""
     chain: list[Submission] = []
     known: set[Optional[str]] = {None}
     for completion in completions:

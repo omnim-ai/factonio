@@ -9,7 +9,6 @@ version with the run's completion. `current_definition` starts again from the bo
 from __future__ import annotations
 
 import contextlib
-import functools
 import hashlib
 import os
 import sqlite3
@@ -30,7 +29,7 @@ from ..repos.plan_policy import registered_repository
 from ..verification.define_outputs import references_scenarios
 from ..verification.definition import (
     AMBIGUOUS, CONFLICT, FOREIGN, MISSING, UNAVAILABLE, CheckedResult, Completion, Definition, DefinitionRefused, Documents,
-    EvidenceRefused, Origin, PastResult, Submission, bind_submission, check_running, credit, damaged, decode_submission,
+    EvidenceRefused, Origin, PastResult, Submission, bind_submission, check_running, credit, damaged,
     encode_submission, may_be_altered, named_version, open_result, past_result, proven_chain, recover, unprovable,
 )
 from ..verification.plan_review import DEFINE, SYNTHESIS, NotReady, PlanRefused, unread_producers
@@ -162,30 +161,22 @@ def _origin(results: DefineResults, issued: tuple[str, str, str], card_id: str, 
     return Origin(board_file_id(target.board), target.repository, target.workstream, mode, issuance, kind, card_id, run_id)
 
 
-def _run_events(facts: StoreFacts, card_ids: Sequence[str]) -> dict[int, list[tuple[str, Any]]]:
-    """How the board says each run of ``card_ids`` was completed and edited. Read after ``facts``, so it has every edit they show."""
+def _completion_records(facts: StoreFacts, card_ids: Sequence[str]) -> tuple[dict[str, int], dict[int, list[tuple[str, Any]]]]:
+    """When each of ``card_ids`` that has no result text was last completed, and how the board says each of their runs was
+    completed and edited. Read after ``facts`` and in this order, so the events have every edit that either of them shows."""
     conn = open_kanban_ro(Path(facts.board), strict=True)
     if conn is None:
         raise sqlite3.OperationalError("the board is missing")
     events: dict[int, list[tuple[str, Any]]] = {}
     with contextlib.closing(conn):
+        unset = {str(card_id): int(completed_at) for card_id, completed_at in chunked_in_query(
+            conn, "SELECT id, completed_at FROM tasks WHERE id IN ({placeholders}) AND result IS NULL "
+            "AND completed_at IS NOT NULL", card_ids)}
         for run_id, kind, payload in chunked_in_query(
                 conn, "SELECT run_id, kind, payload FROM task_events WHERE task_id IN ({placeholders}) AND run_id IS NOT NULL "
                 "AND kind IN ('completed', 'edited') ORDER BY id", card_ids):
             events.setdefault(int(run_id), []).append((kind, payload))
-    return events
-
-
-def _stored_by(workstream: str, card_id: str, run_id: int) -> set[str]:
-    """Every version that the run stored a submission under, whether or not its completion named it."""
-    found = set()
-    with contextlib.suppress(FileNotFoundError):
-        for name in os.listdir(run_file(workstream, "definition-receipts", "")):
-            with contextlib.suppress(EvidenceRefused):
-                origin = decode_submission(read_receipt(workstream, name), name).origin
-                if (origin.card_id, origin.run_id) == (card_id, run_id):
-                    found.add(name)
-    return found
+    return unset, events
 
 
 def observe(workstream: str) -> Observed:
@@ -198,15 +189,18 @@ def observe(workstream: str) -> Observed:
     repo = registered_repository(slug, facade().get_repo)
     results = observe_results(repo, workstream, facts)
     issued = define_origins(repo, facts, results)
-    ended = {(card_id, int(run["id"])): named_version(run.get("metadata"))
-             for card_id, (_, _, card) in results.cards.items() if card.kind in (DEFINE, SYNTHESIS)
-             for run in facts.runs.get(card_id, []) if run.get("outcome") == "completed"}
-    newest = dict(sorted(ended))  # the last completed run of each Card, whose result text the Card holds
-    events = _run_events(facts, list(newest))
-    completions = [Completion(card_id, run_id, _origin(results, issued[card_id], card_id, run_id) if card_id in issued else None,
-                              version, may_be_altered(version, newest[card_id] == run_id and results.cards[card_id][0]["result"] is None,
-                                                      events.get(run_id, []), functools.partial(_stored_by, workstream, card_id, run_id)))
-                   for (card_id, run_id), version in ended.items()]
+    ended = [(card_id, run) for card_id, (_, _, card) in results.cards.items() if card.kind in (DEFINE, SYNTHESIS)
+             for run in facts.runs.get(card_id, []) if run.get("outcome") == "completed"]
+    newest = {card_id: int(run["id"]) for card_id, run in ended}  # runs are read in order, so the last one stays
+    unset, events = _completion_records(facts, list(newest))
+
+    def completion(card_id: str, run: Mapping[str, Any]) -> Completion:
+        run_id = int(run["id"])
+        # A Card can be completed again without a run, which clears the text an edit set: then it is no longer about this run.
+        result_unset = newest[card_id] == run_id and card_id in unset and unset[card_id] <= (run.get("ended_at") or 0)
+        return Completion(card_id, run_id, _origin(results, issued[card_id], card_id, run_id) if card_id in issued else None,
+                          named_version(run.get("metadata")), may_be_altered(result_unset, events.get(run_id, [])))
+    completions = [completion(card_id, run) for card_id, run in ended]
     return Observed(repo, facts, results, tuple(sorted(completions, key=lambda done: done.run_id)),
                     unread_producers(facts.rows, [found for _, _, found in results.cards.values()]))
 
