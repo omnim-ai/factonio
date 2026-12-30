@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import secrets
 import sqlite3
 import stat
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,6 +23,7 @@ from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, now_iso
 from .events import EVENT_VERSION, PREVIOUS, TYPES as TYPES, Event, New, check_stream, decode, encode
 
 _WAIT = 5.0
+_SCHEMA_VERSION = 1
 _SCHEMA = (
     """CREATE TABLE events (
     seq INTEGER PRIMARY KEY CHECK(seq > 0), id TEXT NOT NULL UNIQUE,
@@ -36,6 +42,10 @@ _SCHEMA = (
 
 class LedgerUnavailable(StateUnknown):
     """The ledger cannot establish or save the facts."""
+
+
+class _Damaged(LedgerUnavailable):
+    """The contents are invalid, not merely inaccessible or from a different version."""
 
 
 class KeyReused(ValueError):
@@ -79,7 +89,7 @@ def _initialize(path: Path) -> None:
         db.execute("BEGIN IMMEDIATE")
         for statement in _SCHEMA:
             db.execute(statement)
-        db.execute("PRAGMA user_version=1")
+        db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
 
 @contextmanager
@@ -109,10 +119,19 @@ def _guard(*, create: bool = False, replace: bool = False) -> Iterator[Path | No
             if create:
                 _mark_used(fd)
             yield path
-            if replace:
+            if replace and _exists(path):  # A preview alone must not mark an unused home as used.
                 _mark_used(fd)
     except (OSError, sqlite3.Error) as exc:
-        raise LedgerUnavailable(f"The event ledger is {sqlite_problem(exc)}.") from None
+        raise LedgerUnavailable(_problem(exc)) from None
+
+
+def _problem(exc: OSError | sqlite3.Error) -> str:
+    code = getattr(exc, "sqlite_errorcode", 0) & 255
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(exc) == "database is locked":
+        return "The event ledger is busy. Close other connections and try again."
+    if isinstance(exc, PermissionError) or code in (sqlite3.SQLITE_PERM, sqlite3.SQLITE_READONLY):
+        return "Check the read and write permissions on the event ledger and its directory."
+    return f"The event ledger is {sqlite_problem(exc)}."
 
 
 def _mark_used(fd: int) -> None:
@@ -130,14 +149,19 @@ def _private_files(path: Path) -> None:
             if not suffix:
                 raise
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-            raise LedgerUnavailable("The event ledger needs private files.")
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise LedgerUnavailable("Check ledger file permissions. Only the owner should have read and write access.")
 
 
 def _schema(db: sqlite3.Connection) -> None:
+    version, = db.execute("PRAGMA user_version").fetchone()
+    if version > _SCHEMA_VERSION:
+        raise LedgerUnavailable("The ledger uses a newer schema. Upgrade Factonio before continuing.")
     sql = {row[0] for row in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")}
-    if db.execute("PRAGMA user_version").fetchone() != (1,) or sql != set(_SCHEMA):
-        raise LedgerUnavailable("The event ledger is damaged or needs another version of Factonio.")
+    if not sql and not version:
+        raise _Damaged("The event ledger is empty.")
+    if version != _SCHEMA_VERSION or sql != set(_SCHEMA):
+        raise LedgerUnavailable("This version of Factonio does not recognize the ledger schema.")
 
 
 def _events(db: sqlite3.Connection, stream: str) -> list[Event]:
@@ -152,7 +176,7 @@ def _events(db: sqlite3.Connection, stream: str) -> list[Event]:
             seen.add(event.id)
             result.append(event)
     except (TypeError, ValueError, RecursionError):
-        raise LedgerUnavailable("The event ledger contains an unreadable event.") from None
+        raise _Damaged("The event ledger contains an unreadable event.") from None
     return result
 
 
@@ -237,7 +261,7 @@ def _insert(db: sqlite3.Connection, stream: str, n: int, new: New, cause: str | 
 def _check(db: sqlite3.Connection) -> None:
     _schema(db)
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-        raise LedgerUnavailable("The event ledger failed its integrity check.")
+        raise _Damaged("The event ledger failed its integrity check.")
     for (stream,) in db.execute("SELECT DISTINCT stream FROM events"):
         _events(db, stream)
 
@@ -268,23 +292,115 @@ def _copy(source: Path, target: Path, *, restore: bool = False) -> None:
         _check(dest)
 
 
-def save_backup(keep: int) -> Path:
+_BACKUP = re.compile(r"ledger-([0-9]{19})-[0-9a-f]{8}\.db")
+
+
+def _backups(folder: Path) -> list[Path]:
+    return sorted(p for p in folder.iterdir() if _BACKUP.fullmatch(p.name) and _exists(p))
+
+
+def _latest(copies: list[Path]) -> tuple[Path | None, float | None]:
+    now = time.time_ns()
+    for path in reversed(copies):
+        age = now - int(path.name.split("-")[1])
+        if age >= 0:
+            return path, age / 3_600_000_000_000
+    return None, None
+
+
+def backup_age() -> float | None:
+    """Hours since the newest snapshot was published, independent of later file copies."""
+    try:
+        copies = _backups(ledger_path().parent / "backups")
+    except (OSError, LedgerUnavailable):
+        return None
+    return _latest(copies)[1]
+
+
+def save_backup(keep: int, *, daily: bool) -> Path | None:
     with _guard() as path:
         if path is None:
+            if daily:
+                return None
             raise LedgerUnavailable("There is no event ledger to back up yet.")
         folder = path.parent / "backups"
         folder.mkdir(mode=0o700, exist_ok=True)
-        with TemporaryDirectory(dir=folder) as temp:
-            staged = Path(temp) / "snapshot"
-            _copy(path, staged)
-            target = folder / f"ledger-{time.time_ns()}-{secrets.token_hex(4)}.db"
-            staged.replace(target)
-        for old in sorted(folder.glob("ledger-*-????????.db"))[:-keep]:
-            old.unlink(missing_ok=True)
-        return target
+        # Serialize the age check through publication and rotation, not ledger writers.
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            lock_store(fd, exclusive=True, deadline=time.monotonic() + _WAIT)
+            copies = _backups(folder)
+            newest, age = _latest(copies)
+            if daily and age is not None and age <= 24:
+                return newest
+            with TemporaryDirectory(dir=folder) as temp:
+                staged = Path(temp) / "snapshot"
+                _copy(path, staged)
+                target = folder / f"ledger-{time.time_ns()}-{secrets.token_hex(4)}.db"
+                staged.replace(target)
+            for old in copies[:max(0, len(copies) + 1 - keep)]:
+                old.unlink(missing_ok=True)
+            return target
+        finally:
+            os.close(fd)
 
 
-def restore(path: Path) -> Path:
+@dataclass(frozen=True)
+class RestorePreview:
+    at: str
+    present: bool
+    lost: int | None
+    digest: str
+
+
+def _fingerprints(db: sqlite3.Connection) -> Iterator[bytes]:
+    for row in db.execute("SELECT * FROM events ORDER BY seq"):
+        yield hashlib.sha256(json.dumps(row).encode()).digest()
+
+
+def _review(source: Path, snapshot: Path, live: Path, db: sqlite3.Connection | None) -> RestorePreview:
+    # A previous restore can leave two histories of equal length with different events.
+    with _snapshot(snapshot, backup_file=source == snapshot) as backup:
+        _check(backup)
+        retained = dict.fromkeys(_fingerprints(backup))
+    digest = hashlib.sha256()
+    for event in retained:
+        digest.update(event)
+    digest.update(b"live")
+    present = _exists(live)
+    lost: int | None
+    if db is not None:
+        lost = 0
+        digest.update(str(live.stat().st_ino).encode())
+        for event in _fingerprints(db):
+            digest.update(event)
+            lost += event not in retained
+    elif not present:
+        lost = 0
+    else:
+        # No trustworthy rows. Bind the exact damaged file without changing its journal mode.
+        lost = None
+        with live.open("rb") as damaged:
+            current = os.fstat(damaged.fileno())
+            digest.update(str((current.st_dev, current.st_ino, current.st_ctime_ns)).encode())
+            digest.update(hashlib.file_digest(damaged, "sha256").digest())
+    info = source.lstat()
+    digest.update(str((info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns)).encode())
+    stamp = _BACKUP.fullmatch(source.name)
+    when = int(stamp[1]) / 1e9 if stamp else info.st_mtime
+    return RestorePreview(datetime.fromtimestamp(when, timezone.utc).isoformat(), present, lost, digest.hexdigest())
+
+
+def preview_restore(path: Path) -> RestorePreview:
+    with _guard(replace=True) as live:
+        assert live is not None
+        if not _exists(path):
+            raise LedgerUnavailable("The backup file is missing.")
+        with _current(live, replace=False) as db:
+            return _review(path, path, live, db)
+
+
+def restore(path: Path, *, expected: RestorePreview | None = None) -> Path:
     """Publish a checked snapshot atomically. The returned save path is unused if the ledger was missing."""
     with _guard(replace=True) as live:
         assert live is not None
@@ -292,24 +408,63 @@ def restore(path: Path) -> Path:
             staged = Path(temp) / "snapshot"
             _copy(path, staged, restore=True)
             saved = live.with_name(f"replaced-{secrets.token_hex(8)}.db")
-            with _quiescent(live):
+            with _current(live, replace=True) as db:
+                if expected is not None and _review(path, staged, live, db) != expected:
+                    raise LedgerUnavailable("The ledger or backup changed.")
                 if _exists(live):
                     os.link(live, saved)
                 staged.replace(live)
             return saved
 
 
+def _readable(db: sqlite3.Connection) -> bool:
+    """Only proven damage permits recovery without a loss count. A lock or access failure must escape."""
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.text_factory = bytes.decode
+        _check(db)
+    except (_Damaged, UnicodeDecodeError):
+        return False
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise
+        return False
+    return True
+
+
+def _no_sidecars(path: Path) -> None:
+    left = [path.name + suffix for suffix in ("-wal", "-shm", "-journal") if _exists(path.with_name(path.name + suffix))]
+    if left and not _exists(path):
+        raise LedgerUnavailable(f"The ledger is gone but {' and '.join(left)} may still hold events that no backup has. "
+                                f"Move them out of {path.parent}, keep them, and restore again.")
+    if left:
+        raise LedgerUnavailable("Close all ledger connections before restoring.")
+
+
 @contextmanager
-def _quiescent(path: Path) -> Iterator[None]:
+def _current(path: Path, *, replace: bool) -> Iterator[sqlite3.Connection | None]:
+    """Under the exclusive ledger guard, never open the raw file while SQLite holds it."""
+    if _exists(path):
+        _private_files(path)
+        with closing(_connect(path)) as db:
+            if _readable(db):
+                with _quiescent(path, db) if replace else nullcontext():
+                    yield db
+                return
+    _no_sidecars(path)
+    yield None
+
+
+@contextmanager
+def _quiescent(path: Path, db: sqlite3.Connection) -> Iterator[None]:
     # Flush any recovered WAL and refuse a connection still using it before replacing the main file.
-    with closing(_connect(path)) if _exists(path) else nullcontext() as db:
-        if db is not None:
-            try:
-                db.execute("PRAGMA journal_mode=DELETE")
-                db.execute("BEGIN EXCLUSIVE")
-            except sqlite3.DatabaseError as exc:
-                if sqlite_problem(exc) != "corrupt":
-                    raise
-        if any(_exists(path.with_name(path.name + suffix)) for suffix in ("-wal", "-shm", "-journal")):
-            raise LedgerUnavailable("Close all ledger connections before restoring.")
+    db.rollback()
+    db.execute("PRAGMA journal_mode=DELETE")
+    db.execute("BEGIN EXCLUSIVE")
+    try:
+        _no_sidecars(path)
         yield
+    except Exception:
+        db.rollback()
+        db.execute("PRAGMA journal_mode=WAL")
+        raise

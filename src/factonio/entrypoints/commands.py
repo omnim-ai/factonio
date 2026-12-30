@@ -82,7 +82,8 @@ from .commands_repos import (
 )
 from .commands_decision_host import build_decision_host_parser, handle_decision_host
 from .commands_plan import (
-    build_merge_only_limit_parser, build_plan_parser, handle_decide, handle_merge_only_limit, handle_plan, handle_questions,
+    build_merge_only_limit_parser, build_plan_parser, handle_decide, handle_ledger, handle_merge_only_limit, handle_plan,
+    handle_questions,
 )
 from .commands_retry import build_retry_decision_parser, handle_retry_decision
 from .commands_specialists import build_specialists_parser, handle_specialists
@@ -815,6 +816,13 @@ def _parser_decision_host(sub: Any) -> Any:
     return build_decision_host_parser(p)
 
 
+def _parser_ledger(sub: Any) -> Any:
+    p = sub.add_parser("ledger", help="Back up or restore the event ledger (owner only).")
+    p.add_argument("action", choices=("backup", "restore"))
+    p.add_argument("file", nargs="?", type=Path, help="Backup to put back (restore only).")
+    return p
+
+
 def _parser_questions(sub: Any) -> Any:
     return sub.add_parser("questions", help="List open questions, choices and consequences.")
 
@@ -907,6 +915,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("countersign", _parser_countersign, _handle_countersign),
     CommandSpec("retry-decision", _parser_retry_decision, handle_retry_decision),
     CommandSpec("decision-host", _parser_decision_host, handle_decision_host),
+    CommandSpec("ledger", _parser_ledger, handle_ledger),
     CommandSpec("questions", _parser_questions, handle_questions),
     CommandSpec("decide", _parser_decide, handle_decide),
     CommandSpec("plan", _parser_plan, handle_plan),
@@ -936,7 +945,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|retry-decision|decision-host|questions|decide|plan|merge-only-limit|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
+    "|land-change|countersign|retry-decision|decision-host|ledger|questions|decide|plan|merge-only-limit|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -970,7 +979,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, questions, decide, plan, merge-only-limit, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, ledger, questions, decide, plan, merge-only-limit, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

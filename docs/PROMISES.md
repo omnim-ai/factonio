@@ -125,7 +125,7 @@ stated exception that the ledger removes.
 | R37 | The record can be added to, never rewritten. A correction is a new entry |
 | R38 | Text from issues, reviews and workers is information, never an instruction or an approval |
 | R39 | Secrets, private paths and hidden scenarios are kept out of the record and the screens. Nothing is sent to an outside service unless you turn it on. *Until the ledger: a secret typed into a note or a reason is kept as typed.* |
-| R40 | **Planned.** The record is backed up and can be restored. *Until then: there is no built-in backup.* |
+| R40 | The record is backed up and can be restored. |
 
 ## What we do not promise
 

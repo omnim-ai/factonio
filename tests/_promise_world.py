@@ -192,9 +192,10 @@ class World:
             body = {"ok": False, "error": (out + err).strip(), "unreadable": True}
         return {**(body if isinstance(body, dict) else {"rows": body}), "exit": code}
 
-    def owner_types(self, *argv: str) -> dict[str, Any]:
+    def owner_types(self, *argv: str, typed: Optional[str] = None, meanwhile: Callable[[], Any] = lambda: None) -> dict[str, Any]:
         """An owner's command that asks for a typed confirmation, confirmed with exactly what it shows. Factonio tells the
-        owner's terminal from an agent's by the processes above it, which no test can have, so this stands in for them."""
+        owner's terminal from an agent's by the processes above it, which no test can have, so this stands in for them.
+        ``typed`` is typed instead, ``meanwhile`` happens before it. ``screen`` in the answer is what the owner saw."""
         from factonio.runtime import decision_host as dh
         from factonio.verification.decision_host import HostFacts
         from tests._repo_fixtures import _cli_entry
@@ -203,9 +204,12 @@ class World:
 
         entry, parser = _cli_entry()
         out, screen, code = io.StringIO(), _Terminal(), 0
-        shown = lambda: re.findall(r"Type (\S+) to confirm", screen.getvalue())[-1]
+
+        def types() -> str:
+            meanwhile()
+            return re.findall(r"Type (\S+) to confirm", screen.getvalue())[-1] if typed is None else typed
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(screen), mock.patch.object(sys, "stdin", _Terminal()), \
-                mock.patch("builtins.input", side_effect=shown), \
+                mock.patch("builtins.input", side_effect=lambda *_: types()), \
                 mock.patch.object(dh, "host_facts", return_value=host), \
                 mock.patch.object(dh, "_process_environs", return_value=[{}, {"SHELL": "/bin/sh"}]):
             try:
@@ -213,7 +217,8 @@ class World:
             except SystemExit as exc:
                 code = int(exc.code or 0)
         text = out.getvalue()
-        return {**(json.loads(text) if text.startswith("{") else {"ok": False, "error": text + screen.getvalue()}), "exit": code}
+        return {**(json.loads(text) if text.startswith("{") else {"ok": False, "error": text + screen.getvalue()}), "exit": code,
+                "screen": screen.getvalue()}
 
     def api(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
         if self._client is None:

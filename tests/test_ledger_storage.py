@@ -140,6 +140,67 @@ class TestStorage(unittest.TestCase):
         with closing(sqlite3.connect(saved)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (3,))
 
+    def test_restore_counts_divergent_events_and_refuses_a_swapped_file(self):
+        ledger.append("w", lambda _: [_note("shared")])
+        base = ledger.back_up()
+        ledger.append("w", lambda _: [_note("left")])
+        left = ledger.back_up()
+        ledger.restore(base)
+        ledger.append("w", lambda _: [_note("right")])
+        shown = ledger.preview_restore(left)
+        self.assertEqual(shown.lost, 1)
+        base.replace(left)  # Different snapshot, same number of events to lose.
+        self.assertRaises(ledger.LedgerUnavailable, ledger.restore, left, expected=shown)
+        self.assertEqual([e.data["text"] for e in ledger.read("w")], ["shared", "right"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+
+    def test_damaged_restore_binds_the_bytes_even_when_size_and_time_match(self):
+        import os
+
+        ledger.append("w", lambda _: [_note("one")])
+        backup = ledger.back_up()
+        self.path.write_bytes(b"first" * 1024)
+        shown = ledger.preview_restore(backup)
+        self.assertIsNone(shown.lost)
+        stamp = self.path.stat().st_mtime_ns
+        self.path.write_bytes(b"other" * 1024)
+        os.utime(self.path, ns=(stamp, stamp))
+        self.assertRaises(ledger.LedgerUnavailable, ledger.restore, backup, expected=shown)
+        self.assertEqual(self.path.read_bytes(), b"other" * 1024)
+        self.assertFalse(list(self.path.parent.glob("replaced-*.db")))
+
+    def test_locks_unsafe_permissions_and_newer_schemas_are_not_damage(self):
+        ledger.append("w", lambda _: [_note("one")])
+        backup = ledger.back_up()
+        shown = ledger.preview_restore(backup)
+
+        def refused(reason):
+            with self.assertRaisesRegex(ledger.LedgerUnavailable, reason):
+                ledger.preview_restore(backup)
+            with self.assertRaisesRegex(ledger.LedgerUnavailable, reason):
+                ledger.restore(backup, expected=shown)
+            self.assertFalse(list(self.path.parent.glob("replaced-*.db")))
+
+        self.path.chmod(0o644)
+        refused("permission")
+        self.path.chmod(0o600)
+        with closing(sqlite3.connect(self.path)) as db, patch.object(ledger.store, "_WAIT", 0.05):
+            db.execute("BEGIN IMMEDIATE")
+            refused("busy")
+            db.rollback()
+            db.execute("PRAGMA user_version=999")
+        refused("newer")
+
+    def test_future_backups_do_not_give_doctor_a_negative_age(self):
+        ledger.append("w", lambda _: [_note("one")])
+        with patch("time.time_ns", return_value=2100000000000000000):
+            ledger.back_up()
+        with patch("time.time_ns", return_value=2000000000000000000):
+            self.assertIsNone(ledger.backup_age())
+            ledger.back_up(daily=True)
+            self.assertEqual(ledger.backup_age(), 0)
+
     def test_idle_open_connection_cannot_commit_to_the_replaced_file(self):
         ledger.append("w", lambda _: [_note("one")])
         copy = ledger.back_up()

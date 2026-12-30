@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 
 from .. import ledger, summaries
 from ..config.config import in_worker_context, kanban_spawn_lock
@@ -53,9 +54,20 @@ def run(request: Event, board: str | None = None) -> None:
         logging.getLogger(__name__).warning("Could not confirm delivery of action %s", request.id)
 
 
+def _daily_backup() -> None:
+    try:
+        ledger.back_up(daily=True)
+    except Exception:
+        logging.getLogger(__name__).exception("Daily ledger backup failed; will retry on the next tick.")
+
+
 def retry_actions(board: str | None) -> None:
     if in_worker_context() is not False:
         return
+    try:
+        threading.Thread(target=_daily_backup, name="factonio-ledger-backup", daemon=False).start()
+    except RuntimeError:
+        logging.getLogger(__name__).exception("Could not start the daily ledger backup.")
     try:
         pending = ledger.histories("action.requested", unanswered_by="action.settled")
     except ledger.LedgerUnavailable as exc:

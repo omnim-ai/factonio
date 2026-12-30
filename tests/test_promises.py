@@ -619,6 +619,7 @@ ELSEWHERE = {
     "S15": ["test_land_gate_wiring.test_merge_pr_refuses_an_untracked_change_then_lands_a_required_pass"],
     "S18": ["test_v2_insights.test_tiles_are_sums_of_bucket_terms_with_previous_and_delta",
             "test_recall_and_principles.test_definition_cards_get_bounded_recall_section"],
+    "R40": ["test_ledger_backups.test_the_owner_sees_what_is_lost_and_confirms_it", "test_ledger_backups.test_a_tick_makes_one_backup_a_day"],
     "R4": ["test_verify_panel.test_high_rigor_fails_closed",
            "test_land_gate_wiring.test_high_rigor_panel_consensus_is_decided_by_land_gate"],
     "R27": ["test_land_child_protection.test_inventory_moves_every_open_direct_child_and_nothing_else"],

@@ -87,6 +87,44 @@ def _confirmed(terms: Terms, effect: str, submit: Callable[[str], Any], check: s
         emit_error_and_exit(f"Interrupted after submitting; it may have been recorded. Check with `{check}`.", as_json)
 
 
+def handle_ledger(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from .. import ledger
+    from ..config.config import in_worker_context
+    from ..verification.decision_host import typed_prefix_verdict
+
+    if in_worker_context() is not False:
+        emit_error_and_exit("Ledger backup and restore are owner-only. Run outside a worker.", as_json)
+    if (args.file is not None) != (args.action == "restore"):
+        emit_error_and_exit("Give a file only with ledger restore. Backup takes no file.", as_json)
+    if args.action == "backup":
+        backup = ledger.back_up()
+        _emit({"backup": str(backup)}, as_json, f"Ledger backup: {backup}")
+        return
+
+    display = sys.stderr if as_json else sys.stdout
+    _require_owner("Restoring the ledger", display, as_json)
+    path = args.file
+    shown = ledger.preview_restore(path)
+    terms = Terms("ledger", 1, shown.digest, "restore", {"file": str(path), "lost": shown.lost, "at": shown.at}, "cli")
+    loss = ("The current ledger cannot be read. The events that will be lost cannot be counted."
+            if shown.lost is None else f"This removes {shown.lost} events from the current ledger.")
+    effect = f"Restore {str(path)!r} from {shown.at}. {loss} Session messages may be repeated."
+
+    def submit(typed: str) -> Path:
+        verdict = typed_prefix_verdict(typed, terms)
+        if not verdict.allowed:
+            emit_error_and_exit(verdict.reason, as_json)
+        try:
+            return ledger.restore(path, expected=shown)
+        except ledger.LedgerUnavailable as exc:
+            raise ledger.LedgerUnavailable(f"{exc} Check the ledger and backup, then review the restore again.") from exc
+
+    saved = _confirmed(terms, effect, submit, "hermes factonio doctor", display, as_json)
+    kept = str(saved) if shown.present else None
+    _emit({"restored": str(path), "replaced": kept, "lost": shown.lost}, as_json,
+          "Ledger restored." + (f" Previous ledger kept at {kept}" if kept else ""))
+
+
 def _render_question(row: dict[str, Any]) -> str:
     lines = [f"{row['workstream']} · {row['question_id']}", f"Question: {row['question']!r}", f"Why: {row['why']!r}"]
     if row["blocks"]:

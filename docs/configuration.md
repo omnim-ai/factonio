@@ -1110,6 +1110,10 @@ Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https:
 
 Where Factonio keeps state ([Manual](https://factonio.omnim.ai/docs/guides/upgrade-and-uninstall/#what-stays-behind)).
 
+- The event ledger lives in the root Hermes home's `plugin-data/factonio/ledger.db`. Once it exists, the first real dispatcher tick without a backup or with one older than 24 hours starts a background backup. A failure is logged and the next tick can retry. No dispatcher, no scheduled backups.
+- `backups/` beside the ledger holds the ten newest checked snapshots, including [manual backups](cli-and-tools.md). These are local files: keep a copy elsewhere for disk loss. Restore keeps the previous ledger beside the new one as `replaced-<id>.db`, outside that rotation. It does not rewind Cards, Git or messages already sent.
+- `hermes factonio doctor` reports the latest backup age and warns if none is available or it is older than 48 hours. Both doctor and the dispatcher ignore backups dated in the future when checking freshness. An unused home needs no backup.
+
 - Registered Repositories in `<HERMES_HOME>/plugin-data/factonio/repos.json`, per-Workstream Specifications (`spec.md`), designs and reports under `<HERMES_HOME>/plugin-data/factonio/runs/`, the append-only Decision Trail in `<HERMES_HOME>/plugin-data/factonio/trail.db`.
 - `hermes factonio add` clones a Repository (unless `--no-clone`) to `--path` or `<repos_root>/<path>`, e.g. `<repos_root>/<owner>/<name>` or `<repos_root>/group/subgroup/repo` (default `~/dev`). Build works in git Worktrees under that checkout.
 - An existing `<repos_root>/<name>` checkout whose `origin` is the same Repository is reused. A path claimed by another registered Repository or occupied by an unrelated checkout fails closed.
