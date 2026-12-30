@@ -887,6 +887,10 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.plan_review": frozenset(),
     "verification.preview_material": frozenset(),
     "verification.preview": frozenset(),
+    "verification.definition.decode": frozenset(),
+    "verification.definition.model": frozenset(),
+    "verification.definition.rules": frozenset(),
+    "verification.definition.views": frozenset(),
 }
 
 
@@ -1265,7 +1269,7 @@ class TestQualityFloor(unittest.TestCase):
         self.assertEqual((hook["kind"], hook["optional"], hook["command"]),
                          ("mutation", False, "python3 tools/mutation_check.py"))
         self.assertEqual((hook["manifest_path"], hook["min_kill_rate"], hook["max_mutants"], hook["changed_only"]),
-                         (".factonio/mutation_manifest.json", 80, 60, True))
+                         (".factonio/mutation_manifest.json", 80, 64, True))
         mutants = json.loads((ROOT / hook["manifest_path"]).read_text(encoding="utf-8"))
         self.assertEqual(sorted(t["path"] for t in mutants["targets"]),
                          sorted(MODULES[m].relative_to(ROOT).as_posix() for m in PURE_CORE_RATCHET))

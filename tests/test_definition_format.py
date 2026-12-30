@@ -693,6 +693,19 @@ class TestBoundary(unittest.TestCase):
             self.assertEqual(arch._report_io_calls(path.read_text()), [])
         self.assertNotEqual(_imported("def f():\n    from ..use_cases import has_use_cases\n") - ALLOWED["views"], set())
 
+    def test_the_initializer_only_re_exports(self):
+        # It has no mutation target, so it may hold nothing a mutant could change.
+        def others(source: str) -> list[str]:
+            return [ast.unparse(node) for node in ast.parse(source).body[1:]
+                    if not (isinstance(node, ast.ImportFrom) and (node.module == "__future__" or node.level == 1 and all(
+                        name.asname == name.name for name in node.names)))]
+
+        source = arch._source(PACKAGE)
+        self.assertEqual(others(source), [])
+        for extra in ("STRICT = True", "def admit(d):\n    return d is not None", "from .decode import T", "import json"):
+            with self.subTest(extra=extra):
+                self.assertEqual(len(others(f"{source}\n{extra}\n")), 1)
+
     def test_only_the_decoder_builds_records(self):
         users = {name for name, scan in arch.SCANS.items() if any(dep.startswith(PACKAGE) for dep in scan.top | scan.lazy)}
         self.assertIn(f"{PACKAGE}.views", users)
