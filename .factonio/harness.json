@@ -105,6 +105,7 @@
       "surface": "Foundation layer & verification projections",
       "paths": [
         "src/factonio/foundation/**",
+        "src/factonio/ledger/**",
         "src/factonio/verification/__init__.py",
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**",
@@ -116,8 +117,6 @@
         "src/factonio/verification/merge_only.py",
         "src/factonio/verification/plan_pins.py",
         "src/factonio/verification/plan_review.py",
-        "src/factonio/verification/preview_material.py",
-        "src/factonio/verification/preview.py",
         "src/factonio/verification/promise_wait.py",
         "src/factonio/verification/rounds.py",
         "src/factonio/verification/retry_assessment.py",
@@ -130,7 +129,7 @@
         "src/factonio/verification/definition/**"
       ],
       "commands": [
-        "PYTHONPATH=src python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v",
+        "PYTHONPATH=src python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat tests.test_ledger tests.test_ledger_storage tests.test_ledger_backups -v",
         "python3 -S tools/eval_skills.py bloat skills/build --json"
       ],
       "scenarios": [
@@ -177,7 +176,7 @@
         "src/factonio/orchestrator/**"
       ],
       "commands": [
-        "PYTHONPATH=src python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_publish_pr tests.test_verify_harness tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards -v"
+        "PYTHONPATH=src python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_publish_pr tests.test_verify_harness tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards tests.test_owner_questions tests.test_promises -v"
       ],
       "scenarios": [
         "Information barrier holds across all phases: `define` handoffs (`spec.md` / `acceptance.md`), `design`, `build`, and `verify-code` never leak `holdout/`; `verify-behavior` receives `acceptance.md` (when valid), `holdout/`, and `.factonio/` without source code.",
@@ -345,7 +344,7 @@
         "src/factonio/runtime/decision_host.py"
       ],
       "commands": [
-        "PYTHONPATH=src python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v"
+        "PYTHONPATH=src python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording tests.test_question_card -v"
       ],
       "scenarios": [
         "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /merge-pr`, `POST /workstreams/{workstream}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
@@ -759,6 +758,7 @@
       "GET /v2/insights/detail",
       "GET /v2/meta/taxonomy",
       "GET /v2/policy",
+      "GET /v2/questions/{question_id}",
       "GET /v2/repos",
       "GET /v2/repos/{slug}",
       "GET /v2/repos/{slug}/harness",
@@ -772,7 +772,6 @@
       "GET /workstreams",
       "GET /workstreams/{workstream}/report",
       "PATCH /repos/{slug}",
-      "PATCH /workstreams/{workstream}/integration",
       "POST /arenas/evaluate",
       "POST /changes/{slug}/{change_id}/refresh-gate",
       "POST /countersign",
@@ -784,6 +783,7 @@
       "POST /retry-decision",
       "POST /specialists/rerun",
       "POST /trail/decisions",
+      "POST /v2/decide",
       "POST /v2/decision-host/probes/{probe_id}/choices",
       "POST /v2/decision-host/probes/{probe_id}/reservations",
       "POST /v2/inbox/{item_id}/answer",
@@ -810,15 +810,16 @@
       "change-gate",
       "close-change",
       "countersign",
+      "decide",
       "decision-host",
       "doctor",
       "done",
       "eval",
       "harness",
       "init",
-      "integration-branch",
       "issues",
       "land-change",
+      "ledger",
       "list",
       "merge-only-limit",
       "metrics",
@@ -827,6 +828,7 @@
       "pause",
       "plan",
       "publish-change",
+      "questions",
       "remove",
       "resources",
       "restack-change",
