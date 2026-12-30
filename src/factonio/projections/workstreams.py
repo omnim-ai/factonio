@@ -911,26 +911,6 @@ def _store_header(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.C
     return store.header((cookies[0], cookies[1]), identities)
 
 
-def _with_questions(cached: dict[Any, Any], versions: dict[str, Any]) -> None:
-    """Overlay one ledger snapshot on copies, never the persisted board views."""
-    by_stream: dict[str, list[ledger.Question]] = {}
-    for q in ledger.read_questions():
-        by_stream.setdefault(q.asked.stream, []).append(q)
-    for name in by_stream.keys() & cached.keys():
-        detail, facts = cached[name]
-        opened = [{**q.terms(), "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at}
-                  for q in by_stream[name] if not q.end and not facts["closed"]]
-        answered = sum(1 for q in by_stream[name] if q.end and q.end.type == "decision.made")
-        changes: dict[str, Any] = {}
-        if opened:
-            changes.update(needs_you_count=detail["needs_you_count"] + len(opened), status="needs_you",
-                           status_label=STATUS_LABELS["needs_you"], tone=STATUS_TONES["needs_you"], status_reason=None)
-        if answered and detail["human_decision_count"] is not None:
-            changes["human_decision_count"] = detail["human_decision_count"] + answered
-        cached[name] = ({**detail, **changes}, {**facts, "questions": opened})
-        versions[name] = (versions[name], tuple((q.end or q.asked).id for q in by_stream[name]))
-
-
 def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None, unreadable_trail_absent: bool = False) -> ScopeRead:
     paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
     fresh_views: dict[str, WorkstreamView] = {}
@@ -1001,7 +981,8 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     specialists.keep_rosters(lin["ti"], mark.t, lin["ta"], index)  # `lin["ta"]`: `trail_anchor` of ``mark.t``
     if fp["e"] != ABSENT:
         cached, final = dict(cached), dict(final)
-        _with_questions(cached, final)
+        ledger.overlay_questions(cached, final, {"status": "needs_you", "status_label": STATUS_LABELS["needs_you"],
+                                                 "tone": STATUS_TONES["needs_you"], "status_reason": None})
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,

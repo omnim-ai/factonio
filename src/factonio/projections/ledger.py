@@ -547,6 +547,26 @@ def read_questions() -> list[Question]:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
+def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> None:
+    """Overlay one ledger snapshot on copies, never the persisted board views. ``waiting``: the status fields of a
+    Workstream that waits for its owner."""
+    by_stream: dict[str, list[Question]] = {}
+    for q in read_questions():
+        by_stream.setdefault(q.asked.stream, []).append(q)
+    for name in by_stream.keys() & cached.keys():
+        detail, facts = cached[name]
+        opened = [{**q.terms(), "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at}
+                  for q in by_stream[name] if not q.end and not facts["closed"]]
+        answered = sum(1 for q in by_stream[name] if q.end and q.end.type == "decision.made")
+        changes: dict[str, Any] = {}
+        if opened:
+            changes.update(waiting, needs_you_count=detail["needs_you_count"] + len(opened))
+        if answered and detail["human_decision_count"] is not None:
+            changes["human_decision_count"] = detail["human_decision_count"] + answered
+        cached[name] = ({**detail, **changes}, {**facts, "questions": opened})
+        versions[name] = (versions[name], tuple((q.end or q.asked).id for q in by_stream[name]))
+
+
 def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]:
     rows: list[Keyed] = []
     for question in read_questions():
