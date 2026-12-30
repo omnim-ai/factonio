@@ -7,13 +7,12 @@ handoff of a Define amendment Card adds to it (`amendment_submission`)."""
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import VERIFY_HANDOFF_PREFIX, scrub_public
 from ..verification.panel_parts.stamps import classify_phase
-from .agent_tools_common import completion_metadata
+from .agent_tools_common import completion_metadata, named_in_completion
 
 if TYPE_CHECKING:
     from ..verification.define_outputs import DefineCard, Read
@@ -80,12 +79,7 @@ def amendment_submission(args: Any, card: DefineCard, document: Optional[Read], 
     from ..orchestrator.run_documents import ContractNotRetained, retain_submission
     from ..verification.define_outputs import SUBMISSION_KEY
 
-    supplied = args.get("metadata") if isinstance(args, Mapping) else None
-    metadata = {} if supplied is None else completion_metadata(args)
-    if not isinstance(metadata, Mapping):
-        return {"action": "block", "message": "BLOCKED: kanban_complete metadata must be a JSON object."}
     try:
-        name = retain_submission(card, document, run_id)
+        return named_in_completion(args, SUBMISSION_KEY, lambda: retain_submission(card, document, run_id))
     except ContractNotRetained as exc:
         return {"action": "block", "message": f"BLOCKED: {exc}"}
-    return {"action": "modify", "args": {"metadata": {**metadata, SUBMISSION_KEY: name}}}

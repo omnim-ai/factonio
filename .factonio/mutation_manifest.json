@@ -2,7 +2,7 @@
   "schema_version": 1,
   "source_root": "src",
   "min_kill_rate": 80,
-  "max_mutants": 64,
+  "max_mutants": 66,
   "workers": 4,
   "per_mutant_timeout_s": 20,
   "targets": [
@@ -69,6 +69,8 @@
     {"path": "src/factonio/verification/definition/decode.py", "tests": ["tests.test_definition_format"]},
     {"path": "src/factonio/verification/definition/model.py", "tests": ["tests.test_definition_format"]},
     {"path": "src/factonio/verification/definition/rules.py", "tests": ["tests.test_definition_format"]},
-    {"path": "src/factonio/verification/definition/views.py", "tests": ["tests.test_definition_format"]}
+    {"path": "src/factonio/verification/definition/views.py", "tests": ["tests.test_definition_format"]},
+    {"path": "src/factonio/verification/definition/submission.py", "tests": ["tests.test_definition_evidence.TestSubmission"]},
+    {"path": "src/factonio/verification/definition/assignment.py", "tests": ["tests.test_definition_evidence.TestRoleBinding"]}
   ]
 }

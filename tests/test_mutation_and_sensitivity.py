@@ -51,7 +51,7 @@ def _mut(**meta: Any) -> dict[str, Any]:
     return {"name": "mutants", "kind": "mutation", "command": "true", "optional": False, **meta}
 
 
-FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80, "max_mutants": 64,
+FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80, "max_mutants": 66,
         "changed_only": True}
 # The stdlib-only helper modules behind the `harness.profiles` / `harness.schema` facades, mutated like their facade
 # (`hook_batches` and `resource_request` against their own suite instead).
@@ -60,7 +60,7 @@ _SCHEMA_PARTS = ("constants", "glob_fields", "hook_batches", "hook_rules", "reso
 # Manifest order: `projections/taxonomy.py` first (few mutation sites; an evenly spaced `--all` sample always takes
 # index 0), the 5 tests.test_mutation_hardening targets, then the zero-I/O ones (tests.test_mutation_hardening_core,
 # plus tests.test_mutation_hardening_profiles for the polyglot targets) with the report parsers
-# (tests.test_mutation_hardening_reports) spread among them where the evenly spaced 64-mutant `--all` sample reaches
+# (tests.test_mutation_hardening_reports) spread among them where the evenly spaced 66-mutant `--all` sample reaches
 # their few mutants, dep_policy (tests.test_mutation_hardening_dep_cache) and the report gate's changed-line core
 # (tests.test_mutation_hardening_reports).
 PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
@@ -80,7 +80,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "verification/retry_wake_notice.py", "verification/merge_only.py", "verification/retry_charges.py",
     "verification/specialist_rerun.py", "verification/rerun_proof.py", "verification/plan_review.py",
     "verification/preview_material.py", "verification/preview.py",
-    "projections/guarded_resume.py", *(f"verification/definition/{m}.py" for m in ("decode", "model", "rules", "views")))]
+    "projections/guarded_resume.py", *(f"verification/definition/{m}.py" for m in ("decode", "model", "rules", "views", "submission", "assignment")))]
 _HARDENING_TARGETS = [*PURE_CORE_TARGETS[1:6], *(p for p in PURE_CORE_TARGETS if "/panel_parts/" in p)]
 # Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles*` only.
 _ARCH_RULES = "tests.test_mutation_hardening_arch_rules"
@@ -133,8 +133,8 @@ class TestMutationHookContract(unittest.TestCase):
             self.assertEqual(validate_hooks(parsed), hooks, meta)
         md = render_verify_md({"hooks": validate_hooks([_mut(**FULL)])})
         self.assertIn("[changed_only: `true`; manifest_path: `.factonio/mutation_manifest.json`; min_kill_rate: `80`; "
-                      "max_mutants: `64`]", md)
-        for old, new in (("max_mutants: `64`", "max_mutants: `6.5`"), ("min_kill_rate: `80`", "min_kill_rate: `x`")):
+                      "max_mutants: `66`]", md)
+        for old, new in (("max_mutants: `66`", "max_mutants: `6.5`"), ("min_kill_rate: `80`", "min_kill_rate: `x`")):
             with self.assertRaises(ValueError):
                 validate_hooks(effective_hooks_and_phases(None, split_sections(md.replace(old, new)))[0])
 
@@ -145,7 +145,7 @@ class TestMutationHookContract(unittest.TestCase):
                  "\"$FACTONIO_MAX_MUTANTS\" \"$FACTONIO_CHANGED_ONLY\" \"${FACTONIO_BASE_REF-unset}\"")
         with isolated_hermes_home() as home:
             res = run_harness_hooks(home, hooks=[_mut(**FULL, command=probe)], base_ref="origin/main")
-            self.assertEqual(res["results"][0]["stdout"], ".factonio/mutation_manifest.json|80|64|1|origin/main")
+            self.assertEqual(res["results"][0]["stdout"], ".factonio/mutation_manifest.json|80|66|1|origin/main")
             env = {k: v for k, v in os.environ.items() if not k.startswith("FACTONIO_")}
             with mock.patch.dict(os.environ, env, clear=True):
                 res = run_harness_hooks(home, hooks=[_mut(changed_only=False, min_kill_rate=72.5, command=probe)])
@@ -174,9 +174,9 @@ class TestMutationHookContract(unittest.TestCase):
                 ({**base, "min_kill_rate": 79.9}, "lowers `min_kill_rate` from 80 to 79.9"),
                 ({**base, "min_kill_rate": "high"}, "lowers `min_kill_rate` from 80 to 'high'"),
                 ({k: v for k, v in base.items() if k != "min_kill_rate"}, "removes its committed `min_kill_rate` (80)"),
-                ({**base, "max_mutants": 63}, "lowers `max_mutants` from 64 to 63"),
-                ({**base, "max_mutants": 64.5}, "lowers `max_mutants` from 64 to 64.5"),
-                ({k: v for k, v in base.items() if k != "max_mutants"}, "removes its committed `max_mutants` (64)"),
+                ({**base, "max_mutants": 65}, "lowers `max_mutants` from 66 to 65"),
+                ({**base, "max_mutants": 65.5}, "lowers `max_mutants` from 66 to 65.5"),
+                ({k: v for k, v in base.items() if k != "max_mutants"}, "removes its committed `max_mutants` (66)"),
                 ({**base, "manifest_path": "other.json"}, "changes its committed `manifest_path`"),
                 ({k: v for k, v in base.items() if k != "manifest_path"}, "changes its committed `manifest_path`"),
                 ({**base, "changed_only": True}, "narrows `changed_only` from false to changed files only"),
@@ -1035,7 +1035,7 @@ class TestMutationManifestWiring(unittest.TestCase):
         mutants = json.loads((PLUGIN_ROOT / ".factonio" / "mutation_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual([t["path"] for t in mutants["targets"]], PURE_CORE_TARGETS)
         self.assertEqual({k: mutants[k] for k in ("min_kill_rate", "max_mutants", "workers", "per_mutant_timeout_s")},
-                         {"min_kill_rate": 80, "max_mutants": 64, "workers": 4, "per_mutant_timeout_s": 20})
+                         {"min_kill_rate": 80, "max_mutants": 66, "workers": 4, "per_mutant_timeout_s": 20})
         polyglot = {p for p in PURE_CORE_TARGETS if "/harness/profiles" in p or "/harness/schema" in p}
         dep, reports = ["tests.test_mutation_hardening_dep_cache"], ["tests.test_mutation_hardening_reports"]
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
@@ -1071,6 +1071,8 @@ class TestMutationManifestWiring(unittest.TestCase):
                           if p.endswith(("/retry_charges.py", "/specialist_rerun.py", "/rerun_proof.py")) else
                           [f"tests.test_preview_state.Test{c}Core" for c in ("Generation", "Recovery", "Schema")]
                           if p.endswith("/preview.py") else
+                          ["tests.test_definition_evidence.TestSubmission"] if p.endswith("/definition/submission.py") else
+                          ["tests.test_definition_evidence.TestRoleBinding"] if p.endswith("/definition/assignment.py") else
                           ["tests.test_definition_format"] if "/verification/definition/" in p else
                           ["tests.test_guarded_resume.TestDecision"] if p.endswith("/guarded_resume.py") else
                           ["tests.test_retry_limit"] if p.endswith(("/retry_assessment.py", "/retry_wake_notice.py")) else [
@@ -1103,7 +1105,7 @@ class TestMutationManifestWiring(unittest.TestCase):
         manifest = mutation_check.load_manifest(PLUGIN_ROOT / ".factonio" / "mutation_manifest.json", PLUGIN_ROOT)
         planned = mutation_check.plan_mutants(PLUGIN_ROOT, manifest["targets"], None)
         selected = mutation_check.select_mutants(planned, manifest["max_mutants"])
-        self.assertEqual(len(selected), 64)
+        self.assertEqual(len(selected), 66)
         self.assertEqual(sorted({m["target"]["path"] for m in selected}), sorted(PURE_CORE_TARGETS))
         for item in selected:
             mutated = mutation_check.apply_mutation(item["source"], item["site"])

@@ -205,7 +205,7 @@ module, seam, read = {
     "events": (watermark, "watermark_on", lambda: events.changes_since(None)),
     "trail": (ledger, "_audit_flags", lambda: ledger.load_ledger(ledger.parse_query({}), {})),
     "card": (intervention_reads, "watermark_on", lambda: intervention_reads._card_facts("t_other", {})),
-    "plan": (plan_review, "query_workstream_cards", lambda: plan_review._read_stores("acme-api-other")),
+    "plan": (plan_review, "query_workstream_cards", lambda: plan_review.read_stores("acme-api-other")),
     "promise": (desktop_gates, "query_workstreams_cards", lambda: desktop_gates._live_pins({}, "acme-api-other", "t_other")),
     "rows": (store, "workstream_rows_on_conn", lambda: store.read_workstream_rows("acme-api-other", ("approve",))),
 }[sys.argv[1]]

@@ -1,0 +1,244 @@
+"""The typed Define results of a Workstream on disk and on its board (Domain Operations). `verification.definition.submission`
+decides what they prove. No online command or gate reads them yet.
+
+A Define run writes `definition.json` and its two documents into its own draft directory. `retain_definition` keeps the exact
+bytes as private immutable versions and, last, the receipt that binds them to the run. That is inert until Hermes stores its
+version with the run's completion. `current_definition` starts again from the board and the Decision Trail on every call.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import sqlite3
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from ..config.config import contract_version_path, get_root_hermes_home_path
+from ..foundation.confined_fs import open_confined
+from ..foundation.run_files import DOCUMENT_MAX_BYTES, confined_document, private_names, read_private
+from ..foundation.store_kanban import WORKSTREAM_SELECT, read_task_row, resolve_kanban_db_path
+from ..foundation.validators import validate_workstream_slug
+from ..foundation.vocabulary import StateUnknown
+from ..projections.plan_source import DefineResults, StoreFacts, define_origins, observe_results, origin_slugs
+from ..repos.plan_policy import registered_repository
+from ..verification.define_outputs import references_scenarios
+from ..verification.definition import (
+    AMBIGUOUS, CONFLICT, FOREIGN, MISSING, UNAVAILABLE, CheckedResult, Completion, Definition, DefinitionRefused, Documents,
+    EvidenceRefused, Origin, PastResult, Submission, bind_submission, check_running, credit, encode_submission, named_version,
+    open_result, past_result, proven_chain, recover, unprovable,
+)
+from ..verification.plan_review import DEFINE, SYNTHESIS, NotReady, PlanRefused
+from .common import facade
+from .plan_review import read_stores
+from .run_documents import board_file_id, publish_private, store_version
+
+RECEIPT_MAX_BYTES = 1 << 20
+_DOCUMENTS = ("definition.json", "spec.md", "acceptance.md")
+
+
+@contextlib.contextmanager
+def evidence_reads() -> Iterator[None]:
+    """`EvidenceRefused` for a store, setting or file that could not be read or written: its own text can name a path."""
+    try:
+        yield
+    except DefinitionRefused:
+        raise
+    except PlanRefused as exc:  # a fixed public sentence
+        raise EvidenceRefused(UNAVAILABLE, str(exc)) from None
+    except (StateUnknown, sqlite3.Error, OSError, ValueError):
+        raise EvidenceRefused(UNAVAILABLE, "the board, the Decision Trail or a stored file could not be read or written.") \
+            from None
+
+
+def run_file(workstream: str, folder: str, name: str) -> Path:
+    """An evidence file of the Workstream; no directory is created."""
+    return contract_version_path(workstream, "").parents[1] / folder / name
+
+
+def version_file(workstream: str, sha256: str) -> Path:
+    return run_file(workstream, "definition-versions", f"{sha256}.txt")
+
+
+def read_receipt(workstream: str, name: str) -> Optional[bytes]:
+    """The stored receipt ``name``, ``None`` when it is missing or is no private regular file."""
+    try:
+        return read_private(get_root_hermes_home_path(), run_file(workstream, "definition-receipts", name), RECEIPT_MAX_BYTES)
+    except OSError:
+        return None
+
+
+def write_receipt(workstream: str, name: str, receipt: bytes) -> None:
+    """Store ``receipt`` once. The same receipt again changes nothing; another one under its name is refused and kept."""
+    publish_private(run_file(workstream, "definition-receipts", name), receipt)
+    if read_receipt(workstream, name) != receipt:
+        raise EvidenceRefused(CONFLICT, "another receipt is stored under this identity. Nothing was replaced.")
+
+
+def read_version(workstream: str, sha256: str) -> bytes:
+    try:
+        return read_private(get_root_hermes_home_path(), version_file(workstream, sha256), DOCUMENT_MAX_BYTES)
+    except OSError:
+        raise EvidenceRefused(MISSING, "a stored document is missing or cannot be read.") from None
+
+
+@dataclass(frozen=True)
+class Observed:
+    """One read of the board, the Decision Trail and the registry."""
+
+    repo: Mapping[str, Any]
+    facts: StoreFacts
+    results: DefineResults
+    completions: tuple[Completion, ...]  # of every Card that delivers a plan, by run; the producer's is the last
+
+    def origin(self, card_id: str, run_id: int) -> Origin:
+        found = define_origins(self.repo, self.facts, self.results).get(card_id)
+        if found is None:
+            raise EvidenceRefused(AMBIGUOUS, "no single reserved record shows that Factonio issued this Define Card here.")
+        return _origin(self.results, found, card_id, run_id)
+
+
+def _origin(results: DefineResults, issued: tuple[str, str, str], card_id: str, run_id: int) -> Origin:
+    issuance, kind, mode = issued
+    target = results.target
+    return Origin(board_file_id(target.board), target.repository, target.workstream, mode, issuance, kind, card_id, run_id)
+
+
+def observe(workstream: str) -> Observed:
+    validate_workstream_slug(workstream)
+    facts = read_stores(workstream)
+    slugs = origin_slugs(facts.rows)
+    if len(slugs) != 1:
+        raise EvidenceRefused(AMBIGUOUS, "the Decision Trail does not name one Repository for this Workstream.")
+    [slug] = slugs
+    repo = registered_repository(slug, facade().get_repo)
+    results = observe_results(repo, workstream, facts)
+    issued = define_origins(repo, facts, results)
+    completions = [Completion(card_id, int(run["id"]),
+                              _origin(results, issued[card_id], card_id, int(run["id"])) if card_id in issued else None,
+                              named_version(run.get("metadata")))
+                   for card_id, (_, _, card) in results.cards.items() if card.kind in (DEFINE, SYNTHESIS)
+                   for run in facts.runs.get(card_id, []) if run.get("outcome") == "completed"]
+    return Observed(repo, facts, results, tuple(sorted(completions, key=lambda done: done.run_id)))
+
+
+def _documents(submission: Submission) -> Documents:
+    content = submission.content
+    return Documents(*(read_version(submission.origin.workstream, sha256) for sha256 in (
+        content.source_sha256, content.specification_sha256, content.acceptance_sha256)))
+
+
+def _lineage(workstream: str, completions: Sequence[Completion]) -> list[tuple[Submission, Definition]]:
+    """Every submission a new one must follow, with its definition."""
+    chain = proven_chain(completions, lambda version: read_receipt(workstream, version))
+    try:
+        return [(past, recover(past, _documents(past))) for past in chain]
+    except EvidenceRefused as exc:
+        raise unprovable(exc) from None
+
+
+def draft_directory(card_id: str, run_id: Optional[int]) -> Path:
+    """The private directory in which only the active run ``run_id`` of ``card_id`` drafts; created when missing."""
+    with evidence_reads():
+        return _draft(_running_workstream(card_id, run_id), card_id, run_id, create=True)
+
+
+def _draft(workstream: str, card_id: str, run_id: Optional[int], *, create: bool = False) -> Path:
+    folder = run_file(workstream, f"definition-draft-{card_id}-{run_id}", "")
+    if create:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(folder, 0o700)
+    return folder
+
+
+def _running_workstream(card_id: str, run_id: Optional[int]) -> str:
+    row = read_task_row(resolve_kanban_db_path(), card_id, f"status, current_run_id, {WORKSTREAM_SELECT}") or {}
+    check_running(row.get("status"), row.get("current_run_id"), run_id)
+    return str(row["workstream"])
+
+
+def _identity(root: Path, path: Path) -> Optional[tuple[int, ...]]:
+    """Which file ``path`` is and when it last changed; ``None`` when it cannot be opened without following a link."""
+    try:
+        with open_confined(root, path.relative_to(root).as_posix()) as (_, fd):
+            info = os.fstat(fd)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _drafted(workstream: str, folder: Path) -> Documents:
+    """The three drafted files as they were together at one moment. No file, or none that is safe whole text, is no draft."""
+    home, holdout = get_root_hermes_home_path(), run_file(workstream, "holdout", "")
+
+    def state() -> list[tuple[Optional[tuple[int, ...]], tuple[Optional[str], str]]]:
+        return [(_identity(home, folder / name), confined_document(home, folder / name)) for name in _DOCUMENTS]
+    # Nothing changed from the first look at each file to its second, so all three were there between the two passes. The
+    # bytes are compared too: an edit within one clock tick can leave the times as they were.
+    first = state()
+    if state() != first:
+        raise EvidenceRefused(UNAVAILABLE, "the draft changed while it was read. Finish writing it, then complete again.")
+    source, spec, acceptance = (text for _, (text, _) in first)
+    if source is None or spec is None or acceptance is None:
+        raise EvidenceRefused(MISSING, "definition.json, spec.md and acceptance.md must all be whole in this run's draft "
+                                       "directory. Generate them there, then complete again.")
+    names = private_names(holdout)
+    if any(references_scenarios(text, holdout, names) for text in (spec, acceptance)):
+        raise DefinitionRefused("definition_references_private_material: the definition names private verification material; "
+                                "describe the behaviour instead.")
+    return Documents(*(text.encode("utf-8") for text in (source, spec, acceptance)))
+
+
+def retain_definition(card_id: str, run_id: Optional[int]) -> str:
+    """Keep exactly what the active run ``run_id`` of the Define Card ``card_id`` drafted and return the version its
+    completion must name. The same draft again gives the same version and changes nothing. `DefinitionRefused` when it is
+    not acceptable or could not be kept for certain."""
+    with evidence_reads():
+        workstream = _running_workstream(card_id, run_id)
+        assert run_id is not None
+        seen = observe(workstream)
+        origin = seen.origin(card_id, run_id)
+        if origin.board != board_file_id(resolve_kanban_db_path()):
+            raise EvidenceRefused(FOREIGN, "the Workstream lives on another board than this run.")
+        result = bind_submission(origin, _drafted(workstream, _draft(workstream, card_id, run_id)),
+                                 _lineage(workstream, [done for done in seen.completions if done.run_id < run_id]))
+        content, documents = result.submission.content, result.documents
+        for sha256, data in ((content.source_sha256, documents.source), (content.specification_sha256, documents.specification),
+                             (content.acceptance_sha256, documents.acceptance)):
+            store_version(version_file(workstream, sha256), data)
+        write_receipt(workstream, result.submission.version, encode_submission(result.submission))
+        return result.submission.version
+
+
+def current_result(seen: Observed) -> CheckedResult:
+    """The one result of ``seen`` that counts now."""
+    producer = seen.results.producer
+    if isinstance(producer, NotReady):
+        raise EvidenceRefused(UNAVAILABLE, producer.next_step)
+    submission = credit(seen.completions, lambda version: read_receipt(seen.results.target.workstream, version))
+    return open_result(submission, _documents(submission))
+
+
+def observe_current(workstream: str) -> tuple[Observed, CheckedResult]:
+    """One state of the stores and the current result in it; refused when they changed while the files were read."""
+    seen = observe(workstream)
+    result = current_result(seen)
+    if observe(workstream) != seen:
+        raise EvidenceRefused(UNAVAILABLE, "the Workstream changed while it was read. Try again.")
+    return seen, result
+
+
+def current_definition(workstream: str) -> CheckedResult:
+    """The current typed plan of ``workstream``, read anew from its stores; `DefinitionRefused` when nothing proves one."""
+    with evidence_reads():
+        return observe_current(workstream)[1]
+
+
+def definition_history(workstream: str) -> tuple[PastResult, ...]:
+    """Every completed Define run of ``workstream`` (oldest first) and what it submitted, gaps included. It shows what
+    happened and permits nothing."""
+    with evidence_reads():
+        return tuple(past_result(done, lambda version: read_receipt(workstream, version), _documents)
+                     for done in observe(workstream).completions)

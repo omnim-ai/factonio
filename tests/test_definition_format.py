@@ -33,6 +33,7 @@ from factonio.foundation.vocabulary import DEFERRED_CRITERIA_KINDS  # noqa: E402
 from factonio.projections.dependencies import parse_task_dag  # noqa: E402  (path set above)
 from factonio.verification import definition as typed  # noqa: E402  (path set above)
 from factonio.verification.definition.model import FORGE_OUTCOMES  # noqa: E402  (path set above)
+from factonio.verification.definition.views import combined_acceptance_view  # noqa: E402  (path set above)
 
 TOOL = PLUGIN_ROOT / "tools" / "define_outcomes.py"
 RECEIPT = (
@@ -203,6 +204,19 @@ class TestViews(unittest.TestCase):
                     self.assertNotIn(hidden, text)
         self.assertNotIn("Secret", views["all"])
         self.assertNotRegex(views["all"], r"`(save|load|help)`|depends|Shared|Owned")
+
+    def test_a_combined_delivery_gets_each_criterion_of_its_units_once(self):
+        definition = typed.decode_definition(json.dumps(_plan()).encode())
+        for units, applicable in (({"save", "load"}, ["pair", "saves", "quiet", "ci"]), ({"load", "help"}, ["pair", "helps", "quiet", "ci"]),
+                                  ({"help"}, ["helps", "quiet", "ci"])):
+            with self.subTest(units=units):
+                text = combined_acceptance_view(definition, units)
+                named = [name for level, name in _headings(text) if level == "h3"]
+                self.assertEqual(named, [f"`{name}`" for name in applicable] * 2)
+        self.assertEqual(combined_acceptance_view(definition, {"help"}), typed.unit_acceptance_view(definition, "help"))
+        for units in (set(), {"save", "other"}):
+            with self.subTest(units=units), self.assertRaisesRegex(typed.DefinitionRefused, "^unit_unknown: "):
+                combined_acceptance_view(definition, units)
 
     def test_the_specification_shows_every_assignment_and_dependency(self):
         views = _views(_plan())
@@ -892,12 +906,15 @@ PACKAGE = "verification.definition"
 RECORDS = frozenset({"Definition", "Unit", "UnitScope", "WorkstreamScope", "UseCase", "Criterion"})
 # What each module may import: no Markdown reader, legacy document rule, model, store or process, and no pattern matching.
 ALLOWED = {
-    "__init__": {".decode", ".model", ".rules", ".views"},
+    "__init__": {".assignment", ".decode", ".model", ".rules", ".submission", ".views"},
     "model": {"dataclasses", "typing"},
     "decode": {"json", "unicodedata", "collections.abc", "typing", "...foundation.run_files", "...foundation.validators",
                "...foundation.vocabulary", ".model", ".rules"},
     "rules": {"collections.abc", "...foundation.validators", ".model"},
     "views": {"collections.abc", "itertools", ".model"},
+    "submission": {"collections.abc", "dataclasses", "hashlib", "json", "typing", "...foundation.run_files", ".decode", ".model",
+                   ".rules", ".views"},
+    "assignment": {"collections.abc", "dataclasses", "enum", "hashlib", "typing", ".model", ".submission", ".views"},
 }
 
 

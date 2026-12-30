@@ -28,7 +28,7 @@ _UNKNOWN = "That Repository has no such Workstream."
 _UNREADABLE = "The board, the Decision Trail or the Workstream's files could not be read; the plan's state is unknown."
 
 
-def _read_stores(workstream: str) -> StoreFacts:
+def read_stores(workstream: str) -> StoreFacts:
     """The Workstream's origin rows, and its Cards on the board its Trail records."""
     found = read_workstream_rows(workstream, PLAN_ROWS)
     path = recorded_board(found) or resolve_kanban_db_path(None)
@@ -72,8 +72,8 @@ def current_plan(repo_spec: str, workstream: str) -> Plan:
     """The Workstream's current plan; `PlanRefused` for an unknown target or a store that cannot be read."""
     repo = _registered(repo_spec, workstream)
     try:
-        plan = observe_plan(repo, workstream, _read_stores(workstream))
-        stable = observe_plan(repo, workstream, _read_stores(workstream)) == plan
+        plan = observe_plan(repo, workstream, read_stores(workstream))
+        stable = observe_plan(repo, workstream, read_stores(workstream)) == plan
     except (StateUnknown, sqlite3.Error, OSError, ValueError):  # a malformed Arena manifest is a ValueError
         raise PlanUnavailable(_UNREADABLE) from None
     if not stable:

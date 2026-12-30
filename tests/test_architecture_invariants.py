@@ -891,6 +891,8 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.definition.model": frozenset(),
     "verification.definition.rules": frozenset(),
     "verification.definition.views": frozenset(),
+    "verification.definition.submission": frozenset(),
+    "verification.definition.assignment": frozenset(),
 }
 
 
@@ -1269,7 +1271,7 @@ class TestQualityFloor(unittest.TestCase):
         self.assertEqual((hook["kind"], hook["optional"], hook["command"]),
                          ("mutation", False, "python3 tools/mutation_check.py"))
         self.assertEqual((hook["manifest_path"], hook["min_kill_rate"], hook["max_mutants"], hook["changed_only"]),
-                         (".factonio/mutation_manifest.json", 80, 64, True))
+                         (".factonio/mutation_manifest.json", 80, 66, True))
         mutants = json.loads((ROOT / hook["manifest_path"]).read_text(encoding="utf-8"))
         self.assertEqual(sorted(t["path"] for t in mutants["targets"]),
                          sorted(MODULES[m].relative_to(ROOT).as_posix() for m in PURE_CORE_RATCHET))
@@ -1410,7 +1412,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "guarded_resume_host", "status_native", "sdk_native_reads", "sdk_host_native",
               "native_isolation", "native_boundaries", "worker_execution",
               "archived_workstream_creation", "archived_workstream_admission",
-              "findings_ledger", "first_attempt_handoff", "verify_reports", "verify_identity", "behavior_assignment", "verify_reuse", "amendment_history", "retry_limit", "retry_continuation", "retry_continuation_binding", "retry_continuation_owner", "retry_continuation_proof", "replacement_pr_repeat", "correction_source_run", "repeat_verdict_parity", "quick_retry_decision", "non_code_findings",
+              "findings_ledger", "first_attempt_handoff", "verify_reports", "verify_identity", "behavior_assignment", "verify_reuse", "amendment_history", "definition_evidence", "retry_limit", "retry_continuation", "retry_continuation_binding", "retry_continuation_owner", "retry_continuation_proof", "replacement_pr_repeat", "correction_source_run", "repeat_verdict_parity", "quick_retry_decision", "non_code_findings",
               "design_decision_wake",
               "design_decision_continuation", "design_decision_driver"),
     **_domain("plugin", "plugin_registration", "plugin_first_use", "bench_discovery", "handoff_rediscovery", "plugin_load_deadline"),

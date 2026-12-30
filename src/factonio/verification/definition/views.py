@@ -4,7 +4,7 @@ text appears exactly, inside code spans and fences it cannot close, so none of i
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
 from itertools import groupby
 
 from .model import LOCAL, Criterion, Definition, DefinitionRefused, Unit, WorkstreamScope
@@ -18,9 +18,19 @@ def acceptance_view(definition: Definition) -> str:
 def unit_acceptance_view(definition: Definition, unit: str) -> str:
     """The public contract of the Unit with exactly this ID: what it owns or shares and every Workstream constraint. It
     says nothing about other Units, not even that a criterion is shared. `DefinitionRefused` for an unknown ID."""
-    if unit not in {known.id for known in definition.units}:
+    return _public(definition, applicable_criteria(definition, {unit}))
+
+
+def combined_acceptance_view(definition: Definition, units: Set[str]) -> str:
+    """The public contract of one delivery that combines exactly ``units``: each criterion of any of them once."""
+    return _public(definition, applicable_criteria(definition, units))
+
+
+def applicable_criteria(definition: Definition, units: Set[str]) -> list[Criterion]:
+    """What a delivery of ``units`` must meet, in declared order. `DefinitionRefused` for an unknown ID or none."""
+    if not units or not units <= {known.id for known in definition.units}:
         raise DefinitionRefused("unit_unknown: the definition declares no Unit with this ID.")
-    return _public(definition, [c for c in definition.criteria if c.applies_to(unit)])
+    return [c for c in definition.criteria if any(c.applies_to(unit) for unit in units)]
 
 
 def specification_view(definition: Definition) -> str:

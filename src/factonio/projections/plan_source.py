@@ -30,7 +30,7 @@ from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.plan_review import (
     ACCEPTANCE_NAME, DEFINE, ORIGIN_KINDS, SPEC_NAME, SYNTHESIS, Checkpoint, DefineFacts, Document, NotReady, Plan,
     PlanNotFound, PlanUnavailable, Producer, Target, authorship_failure, current_producer, define_kind, owner_choices,
-    policy_command, proven_producers, revision_decision,
+    policy_command, producer_origins, proven_producers, revision_decision,
 )
 
 _JUDGE_SPEC_RE = re.compile(r"^- Canonical spec output path: `([^`\n]+)`[ \t]*$", re.MULTILINE)
@@ -205,25 +205,49 @@ def _checkpoint(repo: Mapping[str, Any], rows: list[dict[str, Any]], target: Tar
     return Checkpoint(setting.policy, setting.period, owner_choices(rows, str(repo["slug"]), target))
 
 
-def observe_plan(repo: Mapping[str, Any], workstream: str, facts: StoreFacts) -> Plan:
-    """``repo``'s plan of ``workstream``; `PlanRefused`, ``OSError`` or ``ValueError`` when it cannot be judged."""
+@dataclass(frozen=True)
+class DefineResults:
+    """The Define Cards of a Workstream and which of them is current, before any document is read."""
+
+    target: Target
+    cards: dict[str, tuple[dict[str, Any], DefineCard, DefineFacts]]
+    producer: Union[Producer, NotReady]
+    checkpoint: Checkpoint
+
+
+def observe_results(repo: Mapping[str, Any], workstream: str, facts: StoreFacts) -> DefineResults:
+    """`PlanRefused`, ``OSError`` or ``ValueError`` when the results of ``workstream`` in ``repo`` cannot be judged."""
     if not belongs(facts, repo):
         raise PlanNotFound("That Repository has no such Workstream.")
     run_dir = runs_root() / safe_workstream_dirname(workstream)
     target = Target(facts.board, str(repo["repo"]), workstream)
-    defines = {str(row["id"]): (row, card) for row in facts.cards
-               if (card := define_card_from_row(row)) is not None}
-    cards = {card_id: _define_facts(row, card, facts.runs.get(card_id, [])) for card_id, (row, card) in defines.items()}
-    producer = current_producer(list(cards.values()), proven_producers(facts.rows, str(repo["slug"])))
+    cards = {str(row["id"]): (row, card, _define_facts(row, card, facts.runs.get(str(row["id"]), [])))
+             for row in facts.cards if (card := define_card_from_row(row)) is not None}
+    producer = current_producer([found for _, _, found in cards.values()], proven_producers(facts.rows, str(repo["slug"])))
     checkpoint = _checkpoint(repo, facts.rows, target)
+    if isinstance(producer, Producer) and not _delivers_here(*cards[producer.card_id][:2], producer.kind, repo, run_dir):
+        producer = NotReady(f"Define Card {producer.card_id} does not name this Repository and this Workstream's documents, "
+                            "so its result cannot be verified. Ask the Workstream's driving session for a new Define result.")
+    return DefineResults(target, cards, producer, checkpoint)
+
+
+def define_origins(repo: Mapping[str, Any], facts: StoreFacts, results: DefineResults) -> dict[str, tuple[str, str, str]]:
+    """``{card id: (reserved Trail row, producer kind, mode)}`` of each Define Card that exactly one such row issued and
+    that delivers this Workstream's documents."""
+    issued = producer_origins(facts.rows, str(repo["slug"]))
+    run_dir = runs_root() / safe_workstream_dirname(results.target.workstream)
+    return {card_id: (rows[0], found.kind, card.mode) for card_id, (row, card, found) in results.cards.items()
+            if len(rows := issued.get((card_id, found.kind), [])) == 1 and _delivers_here(row, card, found.kind, repo, run_dir)}
+
+
+def observe_plan(repo: Mapping[str, Any], workstream: str, facts: StoreFacts) -> Plan:
+    """``repo``'s plan of ``workstream``; `PlanRefused`, ``OSError`` or ``ValueError`` when it cannot be judged."""
+    results = observe_results(repo, workstream, facts)
+    target, producer, checkpoint = results.target, results.producer, results.checkpoint
     if isinstance(producer, NotReady):
         return Plan(target, producer, checkpoint=checkpoint)
-    if not _delivers_here(*defines[producer.card_id], producer.kind, repo, run_dir):
-        return Plan(target, NotReady(f"Define Card {producer.card_id} does not name this Repository and this "
-                                     "Workstream's documents, so its result cannot be verified. Ask the Workstream's "
-                                     "driving session for a new Define result."), checkpoint=checkpoint)
-    documents = _documents(producer, cards[producer.card_id].arena_id, defines[producer.card_id][1].generated,
-                           facts, run_dir)
+    _, card, found = results.cards[producer.card_id]
+    documents = _documents(producer, found.arena_id, card.generated, facts, runs_root() / safe_workstream_dirname(workstream))
     if isinstance(documents, NotReady):
         return Plan(target, documents, checkpoint=checkpoint)
     return Plan(target, producer, documents, _places(repo), checkpoint)

@@ -1,5 +1,6 @@
 """Pure cases of a plan choice confirmed in Desktop, run as part of `tests.test_plan_review.TestPlanCore`: which recorded
-row counts as the owner's, the pins Desktop reviews and when a repeated confirmation is the same one. No store or file."""
+row counts as the owner's, the pins Desktop reviews, when a repeated confirmation is the same one, and
+which version of a typed result a choice is about. No store or file."""
 
 from __future__ import annotations
 
@@ -119,3 +120,17 @@ class DesktopPlanCases(unittest.TestCase):
             for revision, same in ((core.Revision("t_2", "d_1"), "d_1"), (core.Revision("t_2", "d_9"), None), (None, None)):
                 revising = core.Plan(TARGET, core.NotReady("Wait.", revision), checkpoint=after.checkpoint)
                 self.assertEqual(pins.pinned_choice(revising, sent, why), same)
+
+    def test_every_row_behind_an_origin_is_named(self) -> None:
+        issued = {"id": "d_1", "decision": "start_workstream", "result": "spawned", "repo_slug": "acme-svc", "card_id": "t_1", "evidence": {}}
+        rows = [issued, {**issued, "id": "d_2"}, {**issued, "id": "d_3", "card_id": "t_2"}, {**issued, "id": "d_4", "result": "failed"}]
+        self.assertEqual(core.producer_origins(rows, "acme-svc"), {("t_1", core.DEFINE): ["d_1", "d_2"], ("t_2", core.DEFINE): ["d_3"]})
+
+    def test_a_typed_result_is_decided_on_its_own_version(self) -> None:
+        def state(result: Any, chosen: str) -> tuple[Optional[str], str]:
+            plan = core.Plan(TARGET, result, submitted="f" * 64,
+                             checkpoint=core.Checkpoint("ask", "p", (core.OwnerChoice("d_1", "approve", chosen, "p"),)))
+            return plan.version, core.plan_state(plan)
+        self.assertEqual(state(PRODUCER, "f" * 64), ("f" * 64, "approved"))
+        self.assertEqual(state(PRODUCER, core.plan_version(TARGET, PRODUCER, ())), ("f" * 64, "awaiting"))
+        self.assertEqual(state(core.NotReady("Wait."), "f" * 64), (None, "not_ready"))

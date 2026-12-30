@@ -3695,6 +3695,31 @@ class TestDefinitionProperties(unittest.TestCase):
             self.assertEqual([self._code_span(line) for line in shown], [*expected, "Base outcome 0."])
 
 
+class TestEvidenceProperties(unittest.TestCase):
+    @BOUNDED
+    @given(names=st.lists(SAFE_TEXT.map(str.strip).filter(str.isprintable).filter(bool), min_size=6, max_size=6),
+           run=st.integers(1, 10**9), at=st.integers(0, 14), value=JSON_VALUES)
+    def test_a_receipt_reads_back_as_itself_or_not_at_all(self, names: list[str], run: int, at: int, value: Any) -> None:
+        sent = _load("verification.definition.submission")
+        repository, workstream, mode, issuance, kind, card = names
+        made = sent.Submission(sent.Origin("0" * 64, repository, workstream, mode, issuance, kind, card, run),
+                               sent.Content("1" * 64, "2" * 64, "3" * 64, 1, 1), None)
+        raw = sent.encode_submission(made)
+        self.assertEqual(sent.decode_submission(raw, made.version), made)
+        fields = json.loads(raw)
+        places = [(fields[group], name) for group in ("origin", "content") for name in fields[group]] + [
+            (fields, name) for name in ("predecessor", "receipt")]
+        holder, name = places[at]
+        before, holder[name] = holder[name], value
+        edited = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+        try:
+            found = sent.decode_submission(edited, sent.receipt_id(sent.SUBMISSION, edited))
+        except sent.EvidenceRefused:
+            return
+        self.assertEqual(sent.encode_submission(found), edited)
+        self.assertIs(type(value), type(before) if before is not None else type(value))
+
+
 from tests.test_projection_store import TestStoreProperties  # noqa: E402,F401  (collected by unittest)
 
 

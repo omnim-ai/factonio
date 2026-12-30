@@ -176,9 +176,12 @@ class Plan:
     documents: tuple[Document, ...] = ()
     places: Mapping[str, str] = field(default_factory=dict)
     checkpoint: Checkpoint = Checkpoint()
+    submitted: Optional[str] = None  # the version of a typed result (`definition.submission`), which binds more than these
 
     @property
     def version(self) -> Optional[str]:
+        if self.submitted is not None and isinstance(self.result, Producer):
+            return self.submitted
         return None if isinstance(self.result, NotReady) else plan_version(self.target, self.result, self.documents)
 
 
@@ -193,7 +196,12 @@ def define_kind(header: str, mode: str) -> tuple[str, Optional[str]]:
 
 def proven_producers(rows: Iterable[Mapping[str, Any]], repo_slug: str) -> frozenset[tuple[str, str]]:
     """``(card id, kind)`` of every Card a system Trail row records as spawned for ``repo_slug`` (`ORIGIN_KINDS`)."""
-    found = set()
+    return frozenset(producer_origins(rows, repo_slug))
+
+
+def producer_origins(rows: Iterable[Mapping[str, Any]], repo_slug: str) -> dict[tuple[str, str], list[str]]:
+    """The ids of the rows behind each of the `proven_producers`."""
+    found: dict[tuple[str, str], list[str]] = {}
     for row in rows:
         kind = ORIGIN_KINDS.get(str(row.get("decision")))
         if kind is None or row.get("result") != "spawned" or row.get("repo_slug") != repo_slug:
@@ -202,8 +210,8 @@ def proven_producers(rows: Iterable[Mapping[str, Any]], repo_slug: str) -> froze
         card = evidence.get("judge_task_id") if row["decision"] == "spawn_arena" and isinstance(evidence, Mapping) \
             else row.get("card_id")
         if isinstance(card, str) and card:
-            found.add((card, kind))
-    return frozenset(found)
+            found.setdefault((card, kind), []).append(str(row.get("id")))
+    return found
 
 
 def _unjudged_arena(newer: Sequence[DefineFacts]) -> bool:

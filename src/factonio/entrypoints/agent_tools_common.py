@@ -164,6 +164,16 @@ def completion_metadata(args: Any) -> Any:
     return value
 
 
+def named_in_completion(args: Any, key: str, retain: Callable[[], str]) -> dict[str, Any]:
+    """The ``pre_tool_call`` directive by which Hermes stores what ``retain()`` names under ``key`` with the run that
+    ``kanban_complete`` ends, over any the worker supplied; a block when the metadata is no object."""
+    supplied = args.get("metadata") if isinstance(args, Mapping) else None
+    metadata = {} if supplied is None else completion_metadata(args)
+    if not isinstance(metadata, Mapping):
+        return {"action": "block", "message": "BLOCKED: kanban_complete metadata must be a JSON object."}
+    return {"action": "modify", "args": {"metadata": {**metadata, key: retain()}}}
+
+
 def present(args: dict[str, Any], *names: str) -> dict[str, Any]:
     """Strict boolean flags forwarded whenever the key is present, so an explicit JSON ``null`` fails closed."""
     return {name: args[name] for name in names if name in args}

@@ -94,8 +94,26 @@ model judgment never supply or change a decision. Refuse an unknown fact and nam
 `definition.json` declares each criterion's ID, kind, outcome and scope and each Unit's direct dependencies. It is accepted or
 refused whole, only `decode.py` builds its records, and `spec.md`, `acceptance.md` and the contract of one Unit are views that
 nothing reads back. `TestBoundary` in [tests/test_definition_format.py](../tests/test_definition_format.py) enforces the
-imports and the one constructor. Only the offline author commands use it so far. Cards, handoffs and plan reviews still read
-the Markdown pair of [define_outputs.py](../src/factonio/verification/define_outputs.py).
+imports and the one constructor. Cards, handoffs and plan reviews still read the Markdown pair of
+[define_outputs.py](../src/factonio/verification/define_outputs.py). Only the offline author commands use the typed format, plus
+the evidence layer below, which no online command, hook or spawn calls yet.
+
+| Question about a typed plan | Pure decision | What stores and reads it |
+| --- | --- | --- |
+| Which run delivered it, and is it the current one? | `submission.py`: a receipt binds the exact bytes to the board, Repository, Workstream, reserved Trail row, Card, run and the version before it. It counts only when the completion of that same run names it. | [definition_submissions.py](../src/factonio/orchestrator/definition_submissions.py) |
+| Which Card and run got which part of it? | `assignment.py`: a receipt binds one role's exact document to one Card, its scope, target and admission, and a second one to the run that received it. | [definition_assignments.py](../src/factonio/orchestrator/definition_assignments.py) |
+
+A result follows the ones before it, and criterion IDs are checked along that chain. A completion is
+provably no part of it when it names another run's receipt or was checked against an older result than was there. It is never
+credited and no older result stands in for it, but the next Define run may follow the last proven one. A receipt that is missing, damaged or of an
+unclear origin may have been valid, so it blocks until it is restored. A draft counts only if its three files were there
+together.
+
+`plan_review.current_producer` still decides which Define run is current, and `plan_review` alone decides owner consent, on the
+typed version. An equal digest never shows who delivered or received something. Receipts and documents are private, immutable
+files, read back from the stores on every use. Older ones stay readable as history, in types that no decision accepts. The
+admission is checked when a Card is created. As elsewhere, a later change of the setting does not stop work already created, but
+a newer Define result does.
 
 Evidence can change between a check and the write that relies on it. Ask the same rule again at the write, with the facts as
 they are then. An earlier answer can explain or offer an action, but it cannot authorize a write on changed facts.

@@ -779,12 +779,12 @@ class TestReview(unittest.TestCase):
 
         with _owner() as fx:
             fx.defined()
-            real, texts = plan_review._read_stores, iter((SPEC, SPEC + "\nLater.\n"))
+            real, texts = plan_review.read_stores, iter((SPEC, SPEC + "\nLater.\n"))
 
             def racing(workstream: str) -> Any:
                 fx.write(spec=next(texts))
                 return real(workstream)
-            with mock.patch.object(plan_review, "_read_stores", side_effect=racing):
+            with mock.patch.object(plan_review, "read_stores", side_effect=racing):
                 result = fx.status()
         self.assertFalse(result["ok"])
         self.assertIn("changed while it was read", result["error"])

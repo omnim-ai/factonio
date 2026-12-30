@@ -201,13 +201,19 @@ def publish_private(path: Path, data: bytes) -> None:
 def store_contract(workstream: str, data: bytes) -> tuple[str, Path]:
     """``(SHA-256, private file)`` of the content-addressed version holding ``data``, stored once; `OSError` unless it is
     that exact version."""
-    home, digest = get_root_hermes_home_path(), hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256(data).hexdigest()
     path = contract_version_path(workstream, digest)
+    store_version(path, data)
+    return digest, path
+
+
+def store_version(path: Path, data: bytes) -> None:
+    """Store ``data`` once at ``path``, which its SHA-256 names; `OSError` unless that exact version is there."""
+    home = get_root_hermes_home_path()
     if not intact_version(home, path):
         publish_private(path, data)
         if not intact_version(home, path):
             raise OSError(f"the entry {path} is not that exact private version; move it away")
-    return digest, path
 
 
 def capture_contract(workstream: str, document: Optional[bytes], spec_path: Path
@@ -235,7 +241,12 @@ class ContractNotRetained(ValueError):
 
 def board_id(board: Optional[str] = None) -> str:
     """What a record says instead of the path of its board."""
-    return hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
+    return board_file_id(resolve_kanban_db_path(board))
+
+
+def board_file_id(path: str | Path) -> str:
+    """`board_id` of the board file ``path``."""
+    return hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
 
 
 def amendment_record_path(workstream: str, name: str) -> Path:
