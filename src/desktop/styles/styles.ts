@@ -1401,6 +1401,12 @@ ${IDLE}::after {
 
 /* == fc2:directives == */
 .fc2-yt { display: flex; flex-direction: column; gap: 10px; max-width: 560px; padding: 12px 14px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
+.fc2-question { min-width: 0; overflow-wrap: anywhere; }
+.fc2-question .fc2-iv-opt { gap: 5px; align-items: flex-start; border-top: 1px solid var(--fc2-line-2); padding-top: 10px; }
+.fc2-question .fc2-act { max-width: 100%; }
+.fc2-question .fc2-confirm { width: 100%; }
+.fc2-question .fc2-iv-rec { font-weight: 600; }
+.fc2-question [role="status"]:focus { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 .fc2-yt-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
 .fc2-yt-h { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
 .fc2-yt-step { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }

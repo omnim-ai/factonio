@@ -18,6 +18,7 @@ import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import type { Keep } from '../../components/Disclosure'
 import type { InboxItemV2, WorkRowV2 } from '../../types/api.generated'
+import { DepartedQuestions } from '../directives/DecisionCard'
 import { useGlobalInbox } from '../inbox/data'
 import { ItemLinks } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
@@ -82,7 +83,9 @@ function SelectedGate({ ctx, id, asked, keep }: { ctx: PluginContext; id: string
           {data => {
             const item = data.items.find(i => i.id === id)
             // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
-            return item === undefined ? <ClosedGate key={id} ctx={ctx} id={id} unsure={inbox.isError || paused || asked} /> : <GateDetail key={item.id} ctx={ctx} item={item} keep={keep} />
+            return <DepartedQuestions key={id} ctx={ctx} items={item ? [item] : []} place="page">
+              {item === undefined ? <ClosedGate ctx={ctx} id={id} unsure={inbox.isError || paused || asked} /> : <GateDetail ctx={ctx} item={item} keep={keep} />}
+            </DepartedQuestions>
           }}
         </ScreenState>
       </>}
@@ -143,8 +146,17 @@ function useDefault(ctx: PluginContext, view: View, index: ActiveIndex | null): 
 function useSelection(ctx: PluginContext, view: View, index: ActiveIndex | null): { sel: Selection; picked: boolean } {
   const { item, ws, unit } = useRoute()
   const shown = useDefault(ctx, view, index)
+  const gates = useGlobalInbox(ctx).inbox.data?.items
+  // Keep the default detail mounted for its result, until the owner picks another row or view.
+  const [held, setHeld] = useState<{ view: View; sel: Selection } | null>(null)
+  useEffect(() => {
+    if (item !== null || ws !== null || (held && held.view !== view)) {
+      if (held) setHeld(null)
+    } else if (!held && shown && gates?.some(i => i.kind === 'decision' && ('item' in shown ? i.id === shown.item : i.workstream === shown.ws))) setHeld({ view, sel: shown })
+  }, [held, view, item, ws, shown, gates])
   if (item !== null) return { sel: { item }, picked: true }
-  return ws !== null ? { sel: { ws, unit }, picked: true } : { sel: shown, picked: false }
+  const current = held?.view === view ? held.sel : shown
+  return ws !== null ? { sel: { ws, unit }, picked: true } : { sel: current, picked: false }
 }
 
 const SECTIONS = ['needs_you', 'in_progress', 'finished', 'idle', 'maintenance'] as const

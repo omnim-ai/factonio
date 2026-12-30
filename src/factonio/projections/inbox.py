@@ -331,17 +331,38 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     if facts.get("closed") is True:
         out = [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                for i in out]
-    for data in facts.get("questions", ()):
-        pins = {"stream": name, "question": data["id"], "digest": data["digest"]}
-        choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"])
-                   for o in data["options"]]
-        item = make_item("decision", (data["id"],), title=data["question"], actions_=choices, roots=roots,
-                         reason="The orchestrator needs your answer", created_ms=ts_ms(data["at"]), **base)
-        why = data["why"] + (f" Blocked: {data['blocks']}" if data["blocks"] else "")
-        item["intervention"].update(type="decision", headline=data["question"], why=why,
-                                    options=[{**o, "recommended": o["id"] == data["recommended"]} for o in data["options"]])
-        out.append(item)
+    out.extend(question_item(data, name, detail["repo"], roots) for data in facts.get("questions", ()))
     return out
+
+
+def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence[str] = ()) -> Item:
+    pins = {"stream": name, "question": data["id"], "digest": data["digest"]}
+    choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"])
+               for o in data["options"]]
+    item = make_item("decision", (data["id"],), title=data["question"], actions_=choices, roots=roots,
+                     reason="The orchestrator needs your answer", created_ms=ts_ms(data["at"]),
+                     workstream=name, repo=repo, deep_link=f"/v2/workstreams/{name}")
+    why = data["why"] + (f" Blocked: {data['blocks']}" if data["blocks"] else "")
+    item["intervention"].update(type="decision", headline=data["question"], why=why,
+                                options=[{**o, "recommended": o["id"] == data["recommended"]} for o in data["options"]])
+    state = data.get("state", "open")
+    if state == "open":
+        if data.get("paused"):
+            item["sentence"] = "This Workstream is paused. You can answer now. Notification waits until it resumes."
+        return item
+    item.update(actions=[], lane="handled", needs_you=False, reason=None)
+    if state == "answered":
+        item["intervention"]["answer"] = {"option_id": data["option"], "label": data["label"]}
+        item["sentence"] = ("The asking session was notified." if data["delivered"] else
+                            "This Workstream is paused. Notification waits until it resumes." if data.get("paused") else
+                            "Delivery to the asking session is not confirmed yet.")
+    elif state == "withdrawn":
+        item["sentence"] = f"Question withdrawn. {data['reason']}"
+    elif state == "finished":
+        item["sentence"] = "This Workstream is finished. No answer was recorded."
+    else:
+        item["sentence"] = "The facts changed. No answer was recorded. Review the current question in the Inbox."
+    return item
 
 
 def workstream_needs(view: WorkstreamView, roots: Sequence[str] = ()) -> list[dict[str, Any]]:

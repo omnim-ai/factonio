@@ -786,6 +786,20 @@ def v2_workstreams(request: Request):
                     media_type="application/json")
 
 
+@router.get("/v2/questions/{question_id}", dependencies=[Depends(_owner_gates.refuse_worker)],
+            responses=_v2_openapi(_schemas.InboxItemV2, errors=(403, 404, 422, 503)))
+def v2_question(question_id: str, request: Request):
+    """The owner's Inbox item, including its outcome after it leaves the Inbox."""
+    _v2_query(request, ())
+    data = _owner_gates.read_question(question_id)
+    registry = _v2_registry()
+    repo = registry.get(data["repo"], {}).get("repo")
+    if not repo:
+        raise _v2_error(404, "not_found", "This question is not available here.")
+    item = _projection_inbox.question_item(data, data["workstream"], repo, _projection_workstreams.host_roots(registry))
+    return _v2_public(_schemas.InboxItemV2, item)
+
+
 @router.get("/v2/inbox")
 def v2_inbox(request: Request):
     """Every attention item in scope (``scope=global|session`` + ``session_id``), needs-you first, with its summary

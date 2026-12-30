@@ -41,6 +41,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_recheck_blocker": ("POST", "/v2/inbox/{item_id}/recheck"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
+    "v2_question": ("GET", "/v2/questions/{question_id}"),
     "v2_refresh": ("POST", "/v2/refresh"),
     "v2_repos": ("GET", "/v2/repos"),
     "v2_resources": ("GET", "/v2/resources"),

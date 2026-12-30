@@ -12,6 +12,7 @@ import { PAUSED_NOTE, ScreenState } from '../../components/ScreenState'
 import type { ScreenQuery } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import type { InboxResponse, TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
+import { DepartedQuestions } from '../directives/DecisionCard'
 import { NavLink } from './NavLink'
 import { BeingHandled, Maintenance, isMarked } from './NeedsStack'
 import { OutsideAsks, PendingNav } from './PendingRows'
@@ -150,7 +151,9 @@ function Cockpit({ ws, inbox, onOtherChats, ...list }: CockpitProps) {
   const box = inbox.data
   const idle = ws.data?.total_count === 0 && box?.items.length === 0
   const quiet = { ctx, taxonomy, onShowUnit: asks.onShowUnit, open, lanes }
+  const session = useValue(focusedSessionAtom())
   return <div className="fc2-rail-list">
+    <DepartedQuestions key={scope === 'session' ? `session ${session ?? ''}` : 'global'} ctx={ctx} place="rail" items={box?.items} />
     {box === undefined
       ? <section key="inbox" className="fc2-part" aria-label="Pending questions"><h3 key="h" className="fc2-outside-h">{'Pending questions'}</h3><ScreenState key="s" query={inbox}>{() => null}</ScreenState></section>
       : [<OtherChats key="other" box={box} here={asks.pending.items.length > 0} scope={scope} onOtherChats={onOtherChats} />,

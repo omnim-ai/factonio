@@ -22,6 +22,7 @@ import { ScreenState } from '../../components/ScreenState'
 import { FramingGlyph, StateGlyph, UNCONFIRMED, gateWord, hintOf, legacyFramingStatus } from '../../components/Spine'
 import { shortSha } from '../../pure/formatters'
 import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, TaxonomyResponse, UnitDetailV2, WorkUnitRefV2, WorkViewV2, WorkstreamDetailResponse } from '../../types/api.generated'
+import { DepartedQuestions } from '../directives/DecisionCard'
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
@@ -654,6 +655,7 @@ function InspectorBody({ ctx, ws, route, go, place }: InspectorProps) {
   const reads: Read[] = [...(query.data === undefined ? [] : [{ id: 'detail', what: 'this Workstream', query }]), { id: 'inbox', what: 'the decisions', query: inbox }]
   return <>
     <ReadNotes key="reads" reads={reads} paused={paused} />
+    {route.unit === null ? <DepartedQuestions key="results" ctx={ctx} place="insp" items={inbox.data?.items.filter(i => i.workstream === ws)} /> : null}
     {gone ? <NotHere key="gone" title="That workstream is not here" go={go} /> : <ScreenState key="body" query={heldQuery(query)} onRetry={() => { void query.refetch() }}>
       {detail => <InspectorContent key={`${detail.workstream}\u0000${route.unit ?? ''}`} ctx={ctx} detail={detail} route={route} go={go} clock={clock} place={place} panel={panel}
         settled={!query.isError && !paused && query.isFetching !== true} onRetry={() => { void query.refetch(); void inbox.refetch() }} />}

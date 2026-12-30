@@ -1864,7 +1864,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             sys.path.pop(0)
         guide = self._read("docs/cli-and-tools.md")
         routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
-        self.assertEqual(len(routes), 53)
+        self.assertEqual((len(routes), routes.count(("get", "/v2/questions/{question_id}"))), (54, 1))
         for verb, path in routes:
             self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
         self.assertEqual(len(integrity.EXPECTED_SKILLS), 10)

@@ -660,8 +660,8 @@ def _ask_owner(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 
 ASK_OWNER_TOOL = ToolSpec(
     name="factonio_ask_owner",
-    description="Ask the owner to choose in the Inbox. Give question, why, options, recommended option id and "
-                "optionally what this blocks. Or give just the Workstream and status (question id) to read the "
+    description="Ask the owner. Put the returned directive on its own line in chat. Give question, why, options, "
+                "recommended option id and optionally what this blocks. Or give just the Workstream and status (question id) to read the "
                 "recorded answer, or withdraw (question id) and why to take it back. Chat never answers it.",
     parameters={"type": "object", "required": ["workstream"], "additionalProperties": False, "properties": {
         **{k: {"type": "string"} for k in ("workstream", "question", "why", "recommended", "blocks", "status", "withdraw")},

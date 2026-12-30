@@ -114,6 +114,16 @@ def _answer(model: Any, response: Response, result: dict[str, Any]) -> dict[str,
     return v2_public(model, {"ok": True, **result}, omit_unset=True)
 
 
+def read_question(question_id: str) -> dict[str, Any]:
+    try:
+        data = _decisions.read_question(question_id)
+    except Exception:
+        raise v2_error(503, "store_unavailable", "The question could not be checked.") from None
+    if data is None:
+        raise v2_error(404, "not_found", "This question is not available here.")
+    return dict(data)
+
+
 _RECORDED = {False: "Decision recorded.", True: "This decision was already recorded; nothing new was written."}
 
 

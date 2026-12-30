@@ -1091,7 +1091,8 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
     def test_v2_get_routes_reach_no_write_or_kick_helper(self):
         violations = _v2_route_violations(_source("dashboard.plugin_api"))
         self.assertTrue({"v2_events", "v2_meta_taxonomy", "v2_repos", "v2_repo", "v2_repo_harness", "v2_policy",
-                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox", "v2_inbox_item", "v2_resources"}
+                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox", "v2_inbox_item",
+                         "v2_question", "v2_resources"}
                         <= set(violations), violations)
         self.assertEqual({k: v for k, v in violations.items() if v}, {})
         self.assertEqual(_v2_denied_refs([_parse(_source("dashboard.work"))]), set())  # a mounted read-only part
@@ -1408,7 +1409,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
-    **_domain("orchestrator", "promises", "owner_questions", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
+    **_domain("orchestrator", "promises", "owner_questions", "question_card", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
               "plan_receipt", "plan_receipt_stages", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",

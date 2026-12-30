@@ -15,6 +15,7 @@ import { PALETTE_AREA, PANES_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, STATUSBAR_AREA
 import { ROUTE_PATH } from './pure/constants'
 import { STYLES } from './styles/styles'
 import { Beacon } from './views/ambient/Beacon'
+import { DecisionCard } from './views/directives/DecisionCard'
 import { YourTurnCard } from './views/directives/YourTurnCard'
 import type { YourTurnCardProps } from './views/directives/YourTurnCard'
 import { FactonioPage } from './views/page/FactonioPage'
@@ -88,6 +89,11 @@ function sidebarContributions(ctx: PluginContext): Contribution[] {
       area: STATUSBAR_AREAS.right,
       order: 72,
       render: () => <Beacon ctx={ctx} />
+    },
+    {
+      id: 'decision',
+      area: TRANSCRIPT_DIRECTIVE_AREA,
+      data: { name: 'decision', render: ({ attrs }: YourTurnCardProps) => <DecisionCard ctx={ctx} question={attrs?.['question']} /> }
     },
     {
       id: 'your-turn',

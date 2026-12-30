@@ -10,7 +10,7 @@ type Rec = Record<string, unknown>
 const WS = 'acme-svc-ledger'
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
-const CAPS = ['v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams', 'plan_decision', 'promise_approval', 'merge_only_limit']
+const CAPS = ['v2_question', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams', 'plan_decision', 'promise_approval', 'merge_only_limit']
 const NO_OWNER = { state: 'experimental', reason: 'x', owner_input: false, review: false, edit_in_place: false, driver: false }
 const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: null, decision_support: { desktop: NO_OWNER } }
 const TAXONOMY = { version: '1', decision_types: [], results: [], categories: [], inbox_kinds: [{ code: 'plan_decision', label: 'Plan approval' }], phases: [], stages: [], workstream_statuses: [] }
@@ -49,7 +49,11 @@ beforeEach(() => {
   gate = Promise.resolve()
   failing = []
   env.notifications.length = 0
-  env.queryData = { v2: (o: UseQueryOptions<unknown>) => (answers[String(o.queryKey[2])] === undefined ? LOADING : ok(answers[String(o.queryKey[2])])) }
+  env.queryData = { v2: (o: UseQueryOptions<unknown>) => {
+    if (o.queryKey[3] === 'question') return questionRead
+    const data = answers[String(o.queryKey[2])]
+    return data === undefined ? LOADING : ok(data)
+  } }
 })
 afterEach(() => { env.queryData = {} })
 
@@ -106,19 +110,164 @@ function surface(name: keyof typeof SURFACES, rest: (path: string) => unknown = 
 }
 const said = () => env.notifications.map(n => [(n as Rec)['kind'], (n as Rec)['message']])
 
+const pins = { stream: WS, question: 'e_0123456789ab', digest: 'f'.repeat(64) }
+const options = [
+  { id: 'keep', label: 'Keep <i>limit</i>', consequence: 'Work waits.', recommended: true },
+  { id: 'raise', label: 'Raise it', consequence: 'Work resumes.', recommended: false },
+]
+const choices = options.map(o => ({ ...act('decide', '/v2/decide', o.label, { ...pins, option: o.id }, [{ ...WHY, name: 'note', label: 'Note', required: false }]), consequence_label: o.consequence }))
+const brief = {
+  type: 'decision', provenance: 'projected', unavailable_reason: null, headline: 'Which limit?', why: 'Blocked: tests', who_can_act: 'The owner.',
+  options, recommendation: null, condition: null, parked: null, replies_since: 0, message_clipped: false, request_key: null, responses: [],
+}
+const question = item('decision', choices, { card_id: null, context: null, intervention: brief })
+const answered = { ...question, actions: [], needs_you: false, sentence: 'The asking session was notified.', intervention: { ...brief, answer: { option_id: 'raise', label: 'Raise it' } } }
+let questionRead: QueryResult
+
+const attrs = { question: pins.question, title: 'FORGED', why: 'FORGED', label: 'FORGED', endpoint: '/FORGED', recommended: 'raise', cmd: 'FORGED' }
+const buttons = (tree: unknown) => findAll(tree, n => n.type === 'button')
+const chat = (readout: QueryResult = ok(question)) => {
+  questionRead = readout
+  serve([question])
+  return mountArea('decision', { attrs })
+}
+const confirmRaise = (m: Mounted) => {
+  fire(findAll(m.render(), byAttr('data-action', 'open-confirm'))[1] ?? null)
+  fire(find(m.render(), byAttr('data-action', 'confirm')))
+}
+
+describe('::decision', () => {
+  test('loading does not offer a choice', () => {
+    const tree = chat(LOADING).render()
+    expect(normText(tree)).toContain('Loading question')
+    expect(buttons(tree)).toHaveLength(0)
+  })
+  test('open uses only the id; served order, recommendation, consequences and pins, no transcript text', async () => {
+    const m = chat()
+    const tree = m.render()
+    const readOne = env.queries.find(q => q.key[3] === 'question')
+    await readOne?.fn({} as never)
+    expect(m.rests.map(r => r.path)).toEqual([`/v2/questions/${pins.question}`])
+    expect(normText(tree)).not.toContain('FORGED')
+    for (const text of ['Which limit?', 'Blocked: tests', 'Work waits.', 'Work resumes.', 'Recommended']) expect(normText(tree)).toContain(text)
+    expect(buttons(tree).map(b => normText(b.node))).toEqual(options.map(o => o.label))
+    expect(buttons(tree)[0]?.node.props['aria-label']).toContain('Recommended')
+    expect(buttons(tree)[1]?.node.props['aria-label']).toBeUndefined()
+    confirmRaise(m)
+    expect(m.posts().map(p => [p.path, p.opts?.body])).toEqual([['/v2/decide', { ...pins, option: 'raise', confirmed: true }]])
+  })
+  test('invalid ids mount no queries and send nothing', () => {
+    for (const id of ['', 'e_123', 'e_0123456789ag', `${pins.question}/x`, `${pins.question}\n`, `${pins.question}?a=1`]) {
+      const m = mountArea('decision', { attrs: { question: id } })
+      expect(normText(m.render())).toBe('This question is not available here.')
+      expect(env.queries).toHaveLength(0)
+      expect(m.rests).toHaveLength(0)
+    }
+  })
+  test('unknown or foreign id has no controls, even with cached data', () => {
+    const tree = chat({ data: question, isError: true, error: { status: 404, body: {} } }).render()
+    expect(normText(tree)).toBe('This question is not available here.')
+    expect(buttons(tree)).toHaveLength(0)
+  })
+  test('an older server is not probed', () => {
+    const m = chat()
+    answers['status'] = { ...STATUS, capabilities: ['v2_inbox'] }
+    expect(normText(m.render())).toContain('newer Factonio')
+    expect(env.queries.some(q => q.enabled && q.key[3] === 'question')).toBe(false)
+  })
+  test('unreachable server hides even a cached offer', () => {
+    const tree = chat({ data: question, isError: true, error: new Error() }).render()
+    expect(normText(tree)).toContain('could not be reached')
+    expect(buttons(tree).map(b => normText(b.node))).toEqual(['Check again'])
+  })
+  test('paused Workstream still takes answers', () => {
+    const tree = chat(ok({ ...question, sentence: 'Workstream paused. Delivery waits.' })).render()
+    expect(normText(tree)).toContain('paused. Delivery waits.')
+    expect(buttons(tree)).toHaveLength(2)
+  })
+  for (const reason of ['Question withdrawn.', 'Workstream finished.', 'The facts changed.']) {
+    test(reason, () => {
+      const tree = chat(ok({ ...question, needs_you: false, sentence: reason, actions: [] })).render()
+      expect(normText(tree)).toContain(reason)
+      expect(buttons(tree)).toHaveLength(0)
+    })
+  }
+  test('a reply about anything but this question offers nothing', () => {
+    const others = [
+      { ...question, kind: 'plan_decision' },
+      { ...question, workstream: 'another' },
+      { ...question, actions: choices.map(c => ({ ...c, pins: { ...c.pins, question: 'e_aaaaaaaaaaaa' } })) },
+      { ...question, actions: choices.map(c => ({ ...c, kind: 'plan_decision' })) },
+    ]
+    for (const other of others) {
+      const tree = chat(ok(other)).render()
+      expect(normText(tree)).toBe('This question is not available here.')
+      expect(buttons(tree)).toHaveLength(0)
+    }
+  })
+  test('a settled question offers nothing, even when the reply still carries its options', () => {
+    for (const settled of [{ ...answered, actions: choices }, { ...question, needs_you: false }]) {
+      expect(buttons(chat(ok(settled)).render())).toHaveLength(0)
+    }
+  })
+  test('answered elsewhere replaces the open question on a live read', () => {
+    const m = chat()
+    expect(buttons(m.render())).toHaveLength(2)
+    questionRead = ok(answered)
+    expect(normText(m.render())).toContain('Recorded answer: Raise it. The asking session was notified.')
+    expect(buttons(m.render())).toHaveLength(0)
+    expect(m.posts()).toHaveLength(0)
+  })
+  test('being recorded locks every copy; answered here stays in all four places after leaving the queue', async () => {
+    serve([question])
+    questionRead = ok(question)
+    const wait = deferred<unknown>()
+    const [card, pane, inbox, inspector] = mountAreas(['decision', 'pane', 'page', 'page'], { attrs, rest: () => wait.promise }) as [Mounted, Mounted, Mounted, Mounted]
+    const views = () => [card.render(), pane.render(), atLocation(`${INBOX}&item=decision-1`, inbox.render), atLocation(INSPECT, inspector.render)]
+    views()
+    toggleAsk(pane, 'decision-1')
+    for (const view of views()) expect(normText(view)).toContain('Which limit?')
+    const capture = get(card.render(), byAttr('aria-label', 'Owner question')).props['onClickCapture'] as (e: unknown) => void
+    capture({ target: { closest: () => true } })
+    confirmRaise(card)
+    for (const view of views()) expect(normText(view)).toContain('Recording your answer')
+    const sends = buttons(card.render()).filter(b => b.node.props['data-action'] !== 'cancel')
+    expect(sends.map(b => b.node.props['aria-disabled'])).toEqual(['true', 'true'])
+    wait.resolve({ ok: true, message: 'Decision recorded.' })
+    await settle()
+    questionRead = ok(answered)
+    serve([])
+    for (const view of views()) {
+      expect(normText(view)).toContain('You chose: Raise it. The asking session was notified.')
+      expect(find(view, byAttr('data-kind', 'decide'))).toBeNull()
+    }
+    expect(card.focusLog.at(-1)).toContain('You chose: Raise it. The asking session was notified.')
+    expect(card.posts().filter(p => p.path === '/v2/decide')).toHaveLength(1)
+  })
+  for (const [status, after, message] of [[409, ok(question), 'No answer was recorded'], [503, ok(answered), 'Recorded answer: Raise it'], [503, { isError: true }, 'could not confirm whether']] as const) {
+    test(`failed press checks again: ${message}`, async () => {
+      serve([question])
+      questionRead = ok(question)
+      const m = mountArea('decision', { attrs, rest: () => { throw new Error(`${status}: refused`) } })
+      confirmRaise(m)
+      const key = () => env.queries.find(q => q.key[3] === 'question')?.key
+      const before = key()
+      await settle()
+      questionRead = LOADING
+      expect(buttons(m.render())).toHaveLength(0)
+      expect(key()).not.toEqual(before)
+      questionRead = after
+      expect(normText(m.render())).toContain(message)
+      expect(m.posts()).toHaveLength(1)
+    })
+  }
+})
+
 for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
   describe(`owner gates in ${name}`, () => {
     test('a question shows literal text and the recommendation, but lets the owner choose another option', async () => {
-      const pins = { stream: WS, question: 'e_0123456789ab', digest: 'f'.repeat(64) }
-      const options = [
-        { id: 'keep', label: 'Keep <i>limit</i>', consequence: 'Work waits.', recommended: true },
-        { id: 'raise', label: 'Raise it', consequence: 'Work resumes.', recommended: false },
-      ]
-      const actions = options.map(o => act('decide', '/v2/decide', o.label, { ...pins, option: o.id }, [{ ...WHY, name: 'note', label: 'Note', required: false }]))
-      serve([item('decision', actions, { card_id: null, context: null, intervention: {
-        type: 'decision', provenance: 'projected', unavailable_reason: null, headline: 'Which limit?', why: 'Blocked: tests', who_can_act: 'The owner.',
-        options, recommendation: null, condition: null, parked: null, replies_since: 0, message_clipped: false, request_key: null, responses: [],
-      } })])
+      questionRead = ok(question)
+      serve([question])
       const s = surface(name, () => ({ ok: true, decision_id: 'e_123456789abc', message: 'Decision recorded.' }))
       expect(normText(s.scope('decide'))).toContain('Keep <i>limit</i>')
       expect(normText(s.scope('decide'))).toContain('Recommended')
@@ -128,6 +277,9 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
       s.press('decide', 'confirm', 1)
       await tick()
       expect(s.posts()).toEqual([['/v2/decide', { ...pins, option: 'raise', note: 'Just once.', confirmed: true }]])
+      questionRead = ok(answered)
+      serve([])
+      expect(normText(s.scope('decide'))).toContain('You chose: Raise it. The asking session was notified.')
     })
 
     test('opening, typing and Cancel send nothing; Confirm posts exactly the served pins, the input and true', async () => {

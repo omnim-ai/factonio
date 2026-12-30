@@ -169,6 +169,10 @@ export class ActionExecutor {
   /** The in-flight actions by `actionId`, for surfaces that show what is outstanding beside the control. */
   private readonly running = new Map<string, ActionV2>()
   private readonly attempts = new Map<string, { sig: string; key: string }>()
+  // Every completed press, including a lost reply, needs a new question read in every mounted copy.
+  private readonly presses = new Map<string, { version: number; recorded: string | null; changed: boolean }>()
+
+  questionPress(id: string) { return this.presses.get(id) }
   private readonly log: ReturnType<typeof readLogFor>
   private readonly settlements: Settlements
   private readonly scope: object
@@ -307,15 +311,22 @@ export class ActionExecutor {
     this.running.set(id, action)
     this.inflight.claim(decision)
     const key = action.accepts_idempotency_key === true ? this.keyFor(id, JSON.stringify(actionBody(action, values, null))) : null
+    const question = action.kind === 'decide' ? action.pins['question'] : null
+    const remember = (recorded: string | null, changed: boolean) => {
+      if (typeof question === 'string') this.presses.set(question, { version: this.version, recorded, changed })
+    }
     try {
       const result = await this.ctx.rest<unknown>(action.endpoint, { method: action.method, body: actionBody(action, values, key) })
+      remember(action.label, false)
       settling?.()
       this.recorded(action, result, client)
       return { ok: true, result }
     } catch (err) {
       const error = failureOf(action, err)
-      refusalsFor(this.scope, FAILED_POST).set(id, error.message)
-      if (refreshesOnStale(action, error)) refreshStale(client, error.message)
+      remember(null, error.status === 409)
+      if (question === null) refusalsFor(this.scope, FAILED_POST).set(id, error.message)
+      else void refreshAll(client)
+      if (question === null && refreshesOnStale(action, error)) refreshStale(client, error.message)
       return { ok: false, error }
     } finally {
       this.running.delete(id)

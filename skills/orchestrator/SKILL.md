@@ -33,7 +33,7 @@ license: MIT
 
 ### 2. Optional Design (UI Work)
 
-When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`, call `factonio_spawn_design(repo, workstream, title=..., brief=..., parents=[define_task_id])`; `brief` states outcomes. Under plan approval `ask`, request it only after the plan is approved; every Build then waits on a due Design. UI Units wait on Design (and approval if `ask`), resumed only by its recorded decision or wake; log `design_approved` only for chat approval.
+When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`, call `factonio_spawn_design(repo, workstream, title=..., brief=..., parents=[define_task_id])`; `brief` states outcomes. Under plan approval `ask`, request it only after the plan is approved; every Build then waits on a due Design. UI Units wait on Design (and approval if `ask`), resumed only by its recorded decision or wake. Use the Design Card's approval controls.
 
 ### 3. Fan-Out Build
 
@@ -56,7 +56,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
    - **Earned fast path:** derived from the passing receipt (or explicit `fast_path`) by `evaluate_verification_fast_path`; Mechanical Checks always run, only a clean pass skips Behavior Check.
 3. **High-Rigor Verification Panel:** `rigor: "high"` **fails closed** without >= 2 vendor families in `verify_panel`; only `factonio_evaluate_panel` `consensus: pass` counts (quote `disagreement_summary`).
 4. On `reject`, spawn a Retry. Advisory or non-blocking findings may get one: `retry_finding_ids`. Non-code findings (any Verdict) get a scenario fix (Define amendment) or a verification fix, then re-Verify; never a Build Retry or countersign.
-5. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge; fix `disclosed_limits` or ask.
+5. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge; fix `disclosed_limits` or use `factonio_ask_owner`.
 6. **Fresh worker by default:** each Retry is a new Card.
 7. **Retry limit:** at `max_retries` one `[assess]` Card decides an outcome; ask the owner once (Desktop Inbox, CLI or tool). On the recorded decision or its wake, resume only its action; never on silence.
 8. **Smart Retry re-Verify (`rigor: "high"`):** log the cheapest tier with `factonio_log_decision`: **Identical `git patch-id --stable`** carry the panel Verdict over; **Minor non-behavioral fix or mechanical conflict resolution** a single cross-vendor re-check; **New behavior, redesign, contract change, or large diff** the full `rigor: "high"` panel.
@@ -65,7 +65,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 1. Call `factonio_spawn_verify(repo, workstream, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>, impl_card_id=...)` with no `change_id` (CI pre-gate `skipped`); `rigor="high"` reads consensus via `factonio_evaluate_panel(panel_id=..., branch=<branch>)`.
 2. On `reject`, run bounded local Retries; re-verify the new `head_sha`.
-3. On pass, present a Human Handoff (Ketchup) (`pr_title`, `pr_body`, `head_sha`, diff stat, Verdicts): `publish` or `hold`?
+3. On pass, present a Human Handoff (Ketchup) (`pr_title`, `pr_body`, `head_sha`, diff stat, Verdicts). Use `factonio_ask_owner` for publish or hold; the publish gate still applies.
 4. Only after explicit user approval, call `factonio_publish_change(repo, branch, expected_head_sha=..., title=<pr_title>, body=<pr_body>, base_branch=...)`; never on silence.
 5. Then CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).
 6. **Merge Gate criteria** (`forge_checks`, `forge_review`) defer by rule (`deferred_criteria`): no `run_hint`. On a deferral-only `inconclusive` (`inconclusive_cause`), amend the acceptance contract (reference), re-verify the same SHA. Never archive a `reject` / `inconclusive` Verify card to unblock publishing.
@@ -83,7 +83,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
    - **Tiered trunk drift:** read `trunk_drift.policy`; `clean`, `disjoint`, `lockfile_only` never block; `overlap_rebase_required` and `workflow_rebase_required` are `conflicts`; `overlap_rebase_policy: conflicts_only` allows overlap (`overlap_allowed`) only when `MERGEABLE`.
      - **Rebase escalation cap:** before a **3rd rebase on the same PR**, stop rebasing and escalate to the user.
      - **Merge-result check on disjoint drift:** test it when trunk touched used APIs.
-5. **Stacked Changes:** land the bottom of `contiguous_ready_run` (`stack_change_ids=[...]`, CLI `--stack 12,13,14`), then `factonio_restack_change(repo, change_id=<child>, parent_change_id=<parent>, new_base=<base_branch>)` each open child in `child_protection.children`; landing settles merged ones (`absorbed_changes`), else ask the owner. `allow_stacked_merge: true` only for a deliberate, logged merge.
+5. **Stacked Changes:** land the bottom of `contiguous_ready_run` (`stack_change_ids=[...]`, CLI `--stack 12,13,14`), then `factonio_restack_change(repo, change_id=<child>, parent_change_id=<parent>, new_base=<base_branch>)` each open child in `child_protection.children`; landing settles merged ones (`absorbed_changes`), else use `factonio_ask_owner`. `allow_stacked_merge: true` only for a deliberate, logged merge.
 6. `merge_policy` `auto` calls `factonio_land_change(repo, change_id, expected_head_sha=...)` after both passes; `ask` presents Change, checks, Verdicts, limits, then needs one-shot user approval of that Change and `head_sha` (or `hermes factonio land-change`). Owner `hermes factonio countersign` lets it land a rejected round; agents never countersign.
 7. **Land refusals:** a deferred kind: wait for CI or clear review state; a missing, unreadable or corrupt `kanban.db` / `trail.db`: restore it, never recreate it empty (it erases Verify evidence).
 8. **Live merge readback:** report merged only on live `MERGED`, `queued` as queued, and `local_synced`.
@@ -98,7 +98,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 For owner decisions (`publish_policy: ask`, `merge_policy: ask`, escalations): **Plain language first**. **Visuals before prose**. **Self-contained** choices. **Evidence and risk** lead the **Attention** list. Give one recommendation.
 
-Whenever you would ask the owner to choose in chat, use `factonio_ask_owner`. Explain why, what each option starts and what waits. Follow the recorded answer and note within that question. Check `status` if unsure. Chat, silence and timeouts never decide. Existing approvals still apply.
+For your own choices use `factonio_ask_owner` with why, consequences and what waits. Put its `directive` (`::decision{question="e_…"}`) alone on a line. Follow only the recorded answer and note within scope; check `status`. Never substitute a note, chat reply, silence or timeout. Keep existing approval gates. `::your-turn` is only for manual steps without a choice.
 
 ## Error Handling
 

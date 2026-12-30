@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from .. import ledger
-from ..foundation.store_kanban import open_board_ro, require_known_state
+from ..foundation.store_kanban import gate_state, open_board_ro, require_known_state
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import StateUnknown, is_utf8_text
 from ..ledger import Event, New
@@ -116,7 +116,35 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
         return [New("decision.asked", "orchestrator", data)]
 
     asked, = ledger.append(stream, open_once) or previous
-    return {"ok": True, **Question(asked).view()}
+    return {"ok": True, **Question(asked).view(), "directive": f'::decision{{question="{asked.id}"}}'}
+
+
+def read_question(identity: str) -> dict[str, Any] | None:
+    """One snapshot for the answer and its delivery. A request alone is not delivery."""
+    if not re.fullmatch(r"e_[0-9a-f]{12}", identity):
+        return None
+    for stream, events in ledger.histories("decision.asked").items():
+        if not (q := questions(events).get(identity)):
+            continue
+        data = q.asked.data
+        view = {**q.view(), "id": identity, "at": q.asked.at, "repo": data["repo"], "digest": data["digest"]}
+        if not q.end:
+            if finished(stream):
+                return {**view, "state": "finished"}
+            if data["kind"] not in _KINDS or terms_digest(q.terms()) != data["digest"]:
+                return {**view, "state": "changed"}
+        elif q.end.type == "decision.withdrawn":
+            return view
+        else:
+            requests = {e.id for e in events if e.type == "action.requested" and e.cause == q.end.id
+                        and e.data["kind"] == "tell_session" and e.data["question_id"] == identity}
+            view["delivered"] = any(e.type == "action.settled" and e.cause in requests and e.data["outcome"] == "done"
+                                    for e in events)
+            if view["delivered"]:
+                return view
+        with open_board_ro(None) as conn:
+            return {**view, "paused": gate_state(conn, stream) is not None}
+    return None
 
 
 def _tell_session(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:

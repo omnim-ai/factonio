@@ -18,6 +18,7 @@ import { ActionControl } from '../../components/ActionControl'
 import { marked } from '../../components/Marked'
 import { plural } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, InterventionConditionV2, InterventionResponseV2, InterventionV2, TaxonomyResponse } from '../../types/api.generated'
+import { DecisionCard, questionId } from '../directives/DecisionCard'
 import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
 import { itemSig, useDiscs, useSnapshot } from './snapshot'
@@ -500,7 +501,14 @@ const useChecked = (ctx: PluginContext, id: string, variant: Variant) =>
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
  * After an answer, the item read since stands in for whatever its own list still holds (`useCurrentItem`).
  */
-export function InterventionCard({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere, keep }: CardProps) {
+export function InterventionCard(props: CardProps) {
+  const { ctx, item, variant, focus } = props
+  return item.kind === 'decision'
+    ? <DecisionCard ctx={ctx} question={questionId(item)} place={variant ?? 'page'} focus={focus} />
+    : <Intervention {...props} />
+}
+
+function Intervention({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere, keep }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
   const executor = useActionExecutor(ctx)
   const listed = useCurrentItem(ctx, given)
