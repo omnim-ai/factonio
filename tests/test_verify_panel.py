@@ -1879,6 +1879,8 @@ class TestSpecialistEvidence(unittest.TestCase):
             self.assert_mixed(fx, body)
 
     def test_linked_and_edited_definitions_are_withheld(self):
+        from factonio.repos.specialist_evidence import Pins, read_evidence
+
         with isolated_hermes_home(stores=True) as home:
             fx = ProposingChange(home, SPECIALISTS)
             body, pinned = _get_task(fx.verify("t-ev-cases")["specialist_cards"][0]).body, f"{fx.base}...{fx.head}"
@@ -1887,6 +1889,8 @@ class TestSpecialistEvidence(unittest.TestCase):
                     swap = (pinned, fx.compare(base, head))
                     code, out, err = fx.run_card(body, swap=swap)
                     self.assertEqual((code, err), (0, ""))
+                    target = ["git", "-C", str(fx.repo), "diff", swap[1]]
+                    self.assertEqual(read_evidence(["diff"], target, Pins()).out.decode(), out)
                     self.assert_isolated(out)
                     for seen in ("-VALUE = 1\n+VALUE = 2\n", "ORDINARY-BRIEF", "+ORDINARY-TEXT\n", "+../src/app.py\n"):
                         self.assertIn(seen, out)
@@ -1896,7 +1900,9 @@ class TestSpecialistEvidence(unittest.TestCase):
                         self.assertEqual((hidden & {*names}, "src/app.py" in names), (set(), True))
                         for path in hidden:
                             self.assert_refused(fx.run_card(body, f"show {side} {path}", swap), "withheld", fx)
-                    self.assertIn("ORDINARY-BRIEF", fx.run_card(body, "show head docs/new.json", swap)[1])
+                    shown = fx.run_card(body, "show head docs/new.json", swap)[1]
+                    self.assertIn("ORDINARY-BRIEF", shown)
+                    self.assertEqual(read_evidence(["show", "head", "docs/new.json"], target, Pins()).out.decode(), shown)
             for target in (str(fx.repo / "docs/peers.json"), "../../../svc/docs/peers.json", "policy.json", "../.."):
                 swap = (pinned, fx.compare({POLICY: (target,), "docs/peers.json": definition(PEER_OLD)}, {}))
                 for words in ("diff", "list head", "show head docs/peers.json"):
