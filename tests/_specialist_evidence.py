@@ -371,7 +371,8 @@ class EditedCopyCases(unittest.TestCase):
             self.assertIn("ORDINARY-LARGE", answer({POLICY: _LONG}))
             self.assertIn("ORDINARY-LARGE", answer({"docs/x.json": _END + padding}), "nothing is proposed")
             for files in ({POLICY: _LONG, "docs/x.json": _END + padding}, {POLICY: _LONG + padding}):
-                with self.assertRaisesRegex(reader.EvidenceUnavailable, "too large to check"):
+                with mock.patch.object(reader, "_BATCH_BYTES", 1), \
+                        self.assertRaisesRegex(reader.EvidenceUnavailable, "too large to check"):
                     answer(files)
             with mock.patch.object(reader, "_MAX_READ_BYTES", len(padding)), \
                     self.assertRaisesRegex(reader.EvidenceUnavailable, "too large to check"):
