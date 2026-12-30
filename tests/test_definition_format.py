@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import fcntl
 import importlib.util
 import io
 import itertools
@@ -487,6 +488,7 @@ def _command() -> Any:
 
 
 COMMAND = _command()
+BUSY = "views_busy: another command is writing the documents of this directory. Nothing was changed; try again when it is done."
 
 
 class TestCommand(unittest.TestCase):
@@ -700,6 +702,68 @@ class TestCommand(unittest.TestCase):
                     after = self.state()
                     self.assertEqual((after.get(edited), after.get(other)), (kept[0], before.get(other)))
                     self.assertLessEqual(set(after), {"definition.json", "spec.md", "acceptance.md"})
+
+    def test_no_other_render_writes_until_a_render_is_done_or_undone(self):
+        replace, unlink, newer = os.replace, os.unlink, _edited(_set(C, 0, "outcome", "Newer."))
+        views = ("spec.md", "acceptance.md")
+
+        def in_process() -> tuple[int, str, str]:
+            with mock.patch.multiple(os, replace=replace, unlink=unlink):
+                return self.run_command("render-definition", str(self.dir))
+
+        def in_new_process() -> tuple[int, str, str]:
+            done = subprocess.run([sys.executable, "-B", str(TOOL), "render-definition", str(self.dir)], capture_output=True,
+                                  text=True, timeout=60)
+            return done.returncode, done.stdout, done.stderr
+
+        for existing, overtaken in itertools.product(((), ("spec.md",), ("acceptance.md",), views), (True, False)):
+            steps: list[str] = []
+            peers: list[tuple[int, str, str]] = []
+
+            def step(name: str, steps: list[str] = steps, peers: list[Any] = peers, overtaken: bool = overtaken) -> None:
+                """Before each view is moved (1, 2) or undone (3, 4), which is after the check that it may be undone."""
+                if name in views:
+                    steps.append(name)
+                    if len(steps) == 2 and overtaken:
+                        self.write(newer)
+                    peers.append(in_new_process() if len(steps) == 3 else in_process())
+
+            def move(source: str, name: str, step: Callable[[str], None] = step, **kw: Any) -> None:
+                step(name)
+                replace(source, name, **kw)
+
+            def remove(name: str, step: Callable[[str], None] = step, **kw: Any) -> None:
+                step(name)
+                unlink(name, **kw)
+
+            with self.subTest(existing=existing, overtaken=overtaken):
+                self.reworded(*existing)
+                before = self.state()
+                with mock.patch.multiple(os, replace=move, unlink=remove):
+                    code, _, err = self.run_command("render-definition", str(self.dir))
+                self.assertEqual(peers, [(1, "", f"refused: {BUSY}\n")] * len(steps))
+                self.assertEqual((code, steps), (1, [*views, *views]) if overtaken else (0, [*views]), err)
+                if overtaken:
+                    self.assertEqual({**self.state(), "definition.json": None}, {**before, "definition.json": None})
+                    self.assertEqual(self.run_command("render-definition", str(self.dir))[0], 0, "a later attempt succeeds")
+                self.assertEqual(self.run_command("check-definition", str(self.dir))[0], 0)
+                self.assertEqual(set(self.state()), {"definition.json", *views})
+
+    def test_only_a_render_that_can_undo_excludes_others_and_only_in_its_directory(self):
+        self.run_command("render-definition", str(self.dir))
+        other = self.dir.parent / "other"
+        other.mkdir()
+        (other / "definition.json").write_text(json.dumps(_plan()))
+        held = os.open(self.dir, os.O_RDONLY)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        for action in ("render-definition", "render"):
+            self.refused(action, BUSY)
+        self.assertEqual(self.run_command("check-definition", str(self.dir))[0], 0)
+        self.assertEqual(self.run_command("render-definition", str(other))[0], 0)
+        fcntl.flock(held, fcntl.LOCK_SH)  # as `render` does: it undoes nothing, so two of them may overlap
+        self.refused("render-definition", BUSY)
+        self.assertEqual(self.run_command("render", str(self.dir))[::2], (0, ""))
 
     def undo_fails(self, stuck: tuple[str, ...], second_move: bool) -> str:
         """The diagnostic of a render refused after its first or second move, when the views ``stuck`` cannot be undone."""

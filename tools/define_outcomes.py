@@ -31,6 +31,7 @@ from typing import NoReturn
 SOURCE = Path(__file__).resolve().parent.parent / "src" / "factonio"
 _PKG = "_factonio_define_outcomes"
 _VIEWS = ("spec.md", "acceptance.md")
+_BUSY = "views_busy: another command is writing the documents of this directory. Nothing was changed; try again when it is done."
 
 
 def _load(name: str) -> types.ModuleType:
@@ -57,6 +58,8 @@ def _render(directory: Path) -> list[str]:
     try:
         files.replace_public_document(directory, "acceptance.md", contract,
                                       lambda: files.read_public_document(directory, "spec.md") == spec)
+    except BlockingIOError:
+        return [_BUSY]
     except OSError:
         return ["acceptance_unwritable: acceptance.md could not be replaced: it is not a regular file, its directory is not "
                 "writable, or spec.md changed meanwhile."]
@@ -134,6 +137,8 @@ def _render_definition(directory: Path) -> list[str]:
         return [*failures, *(f"views_unrestored: {name} could not be " + (
             "removed. There was no such document before, so there is no backup." if backup is None else
             f"put back. Its previous version is kept beside it as {backup}.") for name, backup in exc.backups.items())]
+    except BlockingIOError:
+        return [_BUSY]
     except OSError:
         return failures or ["views_unwritable: spec.md and acceptance.md could not both be replaced: one is not a regular "
                             "file, their directory is not writable, or definition.json changed meanwhile."]

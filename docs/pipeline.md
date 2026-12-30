@@ -141,6 +141,7 @@ python3 -B tools/define_outcomes.py check-definition DIR             # compare b
 - **Private text:** `approach` and the optional `regression`, `gap_analysis` and `synthesis` appear only in `spec.md`.
 - **Unit contract:** the criteria the Unit owns or shares and the Workstream constraints, once each. It names no other Unit, dependency or approach.
 - **Refusal:** exit 1, `refused:` and the field by position, without repeating the input. An unknown field, a repeated ID or outcome, an unresolved reference or a cycle refuses the whole file. The previous documents stay as they were. That includes a render whose final comparison fails: it puts both back, except a document that another writer changed meanwhile. `views_unrestored` names each document it could not undo: either the hidden `.previous` file beside it that keeps the earlier version, or that there was none before and the new document could not be removed.
+- **Overlapping renders:** `render-definition` writes alone in its directory until it has finished or put the documents back. Another `render-definition` or `render` there meanwhile changes nothing and exits 1 with `views_busy`. Run it again afterwards. This does not hold off an editor or any other program.
 
 ## Needs you: intervention cards
 

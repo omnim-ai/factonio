@@ -5,6 +5,7 @@ documents."""
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import os
 import stat
@@ -210,9 +211,12 @@ def replace_public_documents(directory: Path, texts: Mapping[str, str], current:
     ``current()`` still holds; ``settled()`` then judges them in place. Any other kind of entry is refused. `OSError`: every
     file is as it was, or as another writer left it meanwhile, and no other file is left (`NotRestored`: except what it
     says). Each file is replaced atomically, the set is not: a process killed between two leaves them from two versions,
-    which a reader must compare."""
+    which a reader must compare. A call that may undo a move (several files, or ``settled``) writes alone in ``directory``
+    until it returns: `BlockingIOError`, before any change, while another call writes there, and for any other meanwhile."""
     parent, _ = open_parent(*_beside(directory, "-"))
     try:
+        alone = settled is not None or len(texts) > 1
+        fcntl.flock(parent, (fcntl.LOCK_EX if alone else fcntl.LOCK_SH) | fcntl.LOCK_NB)  # until ``parent`` is closed
         for name in texts:
             with contextlib.suppress(FileNotFoundError):
                 if not stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
