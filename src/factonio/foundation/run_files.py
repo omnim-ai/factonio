@@ -1,18 +1,19 @@
 """Reads of a Workstream's run directory shared by its handoff, its plan review and its Card links: the public document
-rules, the names of the private scenarios a public document must never repeat, and the one atomic write of a generated
-document."""
+rules, the names of the private scenarios a public document must never repeat, and the one write of generated
+documents."""
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import os
 import stat
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from io import BufferedReader
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from .confined_fs import NotRegularFile, observed_absent, open_confined, open_parent, read_confined
 
@@ -27,6 +28,15 @@ class DocumentChanged(OSError):
 class ScenariosUnusable(OSError):
     """The hidden scenario directory was listed whole and did not change: it holds a link or special file, so trying again
     cannot help. Any other `OSError` of `private_names` says nothing about it."""
+
+
+class NotRestored(OSError):
+    """A refused replacement that could not be undone for each document in ``backups``: its previous file is kept beside it
+    under that name, ``None`` when there was no file before and the new one could not be removed."""
+
+    def __init__(self, backups: Mapping[str, Optional[str]]) -> None:
+        super().__init__("a refused replacement could not be undone")
+        self.backups = dict(backups)
 
 
 @contextlib.contextmanager
@@ -191,32 +201,124 @@ def read_public_pair(directory: Path) -> tuple[tuple[Optional[str], str], tuple[
 
 
 def replace_public_document(directory: Path, name: str, text: str, current: Callable[[], bool]) -> None:
-    """Create or atomically replace the regular file ``name`` in the run ``directory`` with ``text``, once it is on disk
-    whole and ``current()`` still holds. Any other kind of entry is refused. `OSError`: nothing was replaced and no partial
-    file is left."""
-    parent, leaf = open_parent(*_beside(directory, name))
-    partial = f".{leaf}.{uuid.uuid4().hex}.partial"
+    """`replace_public_documents` of the one document ``name``, which is atomic."""
+    replace_public_documents(directory, {name: text}, current)
+
+
+def replace_public_documents(directory: Path, texts: Mapping[str, str], current: Callable[[], bool],
+                             settled: Optional[Callable[[], bool]] = None) -> None:
+    """Create or replace each regular file ``name: text`` in the run ``directory``, once all are on disk whole and
+    ``current()`` still holds; ``settled()`` then judges them in place. Any other kind of entry is refused. `OSError`: every
+    file is as it was, or as another writer left it meanwhile, and no other file is left (`NotRestored`: except what it
+    says). Each file is replaced atomically, the set is not: a process killed between two leaves them from two versions,
+    which a reader must compare. A call that may undo a move (several files, or ``settled``) writes alone in ``directory``
+    until it returns: `BlockingIOError`, before any change, while another call writes there, and for any other meanwhile."""
+    parent, _ = open_parent(*_beside(directory, "-"))
     try:
-        with contextlib.suppress(FileNotFoundError):
-            if not stat.S_ISREG(os.stat(leaf, dir_fd=parent, follow_symlinks=False).st_mode):
-                raise NotRegularFile(f"{name} is not a regular file")
-        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(text.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
+        alone = settled is not None or len(texts) > 1
+        fcntl.flock(parent, (fcntl.LOCK_EX if alone else fcntl.LOCK_SH) | fcntl.LOCK_NB)  # until ``parent`` is closed
+        for name in texts:
+            with contextlib.suppress(FileNotFoundError):
+                if not stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                    raise NotRegularFile(f"{name} is not a regular file")
+        with contextlib.ExitStack() as cleanup:
+            staged = {name: _stage(parent, name, text, cleanup) for name, text in texts.items()}
             if not current():
                 raise OSError("the source changed")
-            os.replace(partial, leaf, src_dir_fd=parent, dst_dir_fd=parent)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(partial, dir_fd=parent)
-            raise
-        with contextlib.suppress(OSError):  # the new file is already in place and whole
+            _swap(parent, staged, settled)
+        with contextlib.suppress(OSError):  # the new files are already in place and whole
             os.fsync(parent)
     finally:
         os.close(parent)
+
+
+class _Staged(NamedTuple):
+    """A new file: its private name until it is moved, its bytes and a descriptor that identifies it under any name."""
+
+    partial: str
+    data: bytes
+    fd: int
+
+
+def _discard(parent: int, name: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(name, dir_fd=parent)
+
+
+def _beside_name(name: str, kind: str) -> str:
+    return f".{name}.{uuid.uuid4().hex}.{kind}"
+
+
+def _stage(parent: int, name: str, text: str, cleanup: contextlib.ExitStack) -> _Staged:
+    """A new private file in ``parent`` that holds ``text``, synced and read back; closed, and gone unless moved, after
+    ``cleanup``."""
+    partial, data = _beside_name(name, "partial"), text.encode("utf-8")
+    fd = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+    cleanup.callback(os.close, fd)
+    cleanup.callback(_discard, parent, partial)
+    with os.fdopen(fd, "wb", closefd=False) as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fd)
+    if os.pread(fd, len(data) + 1, 0) != data:
+        raise OSError("the staged document does not hold its text")
+    return _Staged(partial, data, fd)
+
+
+def _swap(parent: int, staged: Mapping[str, _Staged], settled: Optional[Callable[[], bool]]) -> None:
+    """Move each staged file onto its name; when one fails or ``settled()`` does not hold, every name gets its previous
+    file back."""
+    *_, last = staged
+    kept: dict[str, Optional[str]] = {}
+    try:
+        for name, new in staged.items():
+            if settled is not None or name != last:  # nothing can fail after the last move otherwise
+                kept[name] = _keep(parent, name)
+            os.replace(new.partial, name, src_dir_fd=parent, dst_dir_fd=parent)
+        if settled is not None and not settled():
+            raise OSError("the new documents were not accepted")
+    except BaseException as exc:
+        stuck = {name: previous for name, previous in kept.items() if not _restore(parent, name, staged[name], previous)}
+        if stuck:
+            raise NotRestored(stuck) from exc
+        raise
+    for previous in kept.values():
+        if previous is not None:
+            _discard(parent, previous)
+
+
+def _keep(parent: int, name: str) -> Optional[str]:
+    """A second name of the current file ``name``; ``None`` when there is no file."""
+    previous = _beside_name(name, "previous")
+    try:
+        os.link(name, previous, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return previous
+
+
+def _restore(parent: int, name: str, new: _Staged, previous: Optional[str]) -> bool:
+    """Whether ``name`` is ``previous`` again (no file for ``None``), or was left alone because it is not, or no longer,
+    the file ``new`` with its own bytes: another writer's edit is never undone. ``previous`` is kept on ``False``."""
+    try:
+        if _in_place(parent, name, new):
+            if previous is None:
+                os.unlink(name, dir_fd=parent)
+            else:
+                os.replace(previous, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except OSError:
+        return False
+    if previous is not None:
+        _discard(parent, previous)
+    return True
+
+
+def _in_place(parent: int, name: str, new: _Staged) -> bool:
+    try:
+        entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(entry, os.fstat(new.fd)) and os.pread(new.fd, len(new.data) + 1, 0) == new.data
 
 
 def scan_scenarios(root: Optional[Path]) -> Scenarios:

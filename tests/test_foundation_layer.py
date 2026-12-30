@@ -298,6 +298,20 @@ class TestValidators(unittest.TestCase):
                 validate_git_ref_name(Path("."), bad, "branch", run_git=lambda a, *, cwd: subprocess.CompletedProcess(a, 0))
 
 
+class TestDependencyGraph(unittest.TestCase):
+    def test_only_a_graph_without_a_cycle_ends(self):
+        from factonio.foundation.validators import is_acyclic
+
+        chain = {i: [i + 1] for i in range(199)}
+        for name, parents, ends in (
+                ("empty", {}, True), ("forward and shared edges", {"a": ["b", "c"], "b": ["c"], "c": []}, True),
+                ("undeclared prerequisite", {"a": ["z"]}, True), ("longest plan", {**chain, 199: []}, True),
+                ("longest cycle", {**chain, 199: [0]}, False), ("self", {"a": ["a"]}, False),
+                ("apart from the rest", {"a": [], "b": ["c"], "c": ["b"]}, False)):
+            with self.subTest(name):
+                self.assertIs(is_acyclic(parents), ends)
+
+
 class TestForgeFoundation(unittest.TestCase):
     def test_land_result_derives_refused_and_state_from_the_outcome(self):
         import dataclasses

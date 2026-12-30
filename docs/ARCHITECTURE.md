@@ -86,6 +86,17 @@ These four questions are easy to confuse. An answer to one does not settle anoth
 
 A heading can group promises for the reader. It does not make a Unit responsible for them, so look for an explicit assignment.
 
+A decision rests on declared facts that are checked at runtime. Grammar may delimit data, and exact checks of identity, shape
+and safety may reject it. Wording, headings, labels, position, punctuation, display state, guesses about old records and
+model judgment never supply or change a decision. Refuse an unknown fact and name what to clarify.
+
+[verification/definition/](../src/factonio/verification/definition/__init__.py) (Pure Core) applies this to a plan. One
+`definition.json` declares each criterion's ID, kind, outcome and scope and each Unit's direct dependencies. It is accepted or
+refused whole, only `decode.py` builds its records, and `spec.md`, `acceptance.md` and the contract of one Unit are views that
+nothing reads back. `TestBoundary` in [tests/test_definition_format.py](../tests/test_definition_format.py) enforces the
+imports and the one constructor. Only the offline author commands use it so far. Cards, handoffs and plan reviews still read
+the Markdown pair of [define_outputs.py](../src/factonio/verification/define_outputs.py).
+
 Evidence can change between a check and the write that relies on it. Ask the same rule again at the write, with the facts as
 they are then. An earlier answer can explain or offer an action, but it cannot authorize a write on changed facts.
 

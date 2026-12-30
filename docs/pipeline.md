@@ -116,6 +116,34 @@ python3 -B tools/define_outcomes.py check DIR    # compare the pair, write nothi
 - **Handoff and plan review:** both refuse a pair that is not exactly this, even when each document looks valid alone, and repair nothing. Agreement approves nothing: promise and plan approvals still apply.
 - **Assigned rounds:** a Behavior Check keeps the version it was assigned.
 
+### Typed definition (offline preview)
+
+The same tool can check a plan written as one `definition.json` and generate both documents from it. No Card, handoff or review reads this format yet, so it neither replaces `render` and `check` nor approves anything.
+
+```sh
+python3 -B tools/define_outcomes.py validate < definition.json       # print `valid`
+python3 -B tools/define_outcomes.py public UNIT < definition.json    # print what the Unit with this ID must deliver
+python3 -B tools/define_outcomes.py render-definition DIR            # DIR/definition.json -> spec.md and acceptance.md
+python3 -B tools/define_outcomes.py check-definition DIR             # compare both, write nothing
+```
+
+```json
+{"schema_version": 1, "title": "Receipt", "has_ui": false,
+ "units": [{"id": "print", "title": "Show receipt", "depends_on": []}],
+ "criteria": [{"id": "visible", "kind": "local", "outcome": "The receipt is visible.", "scope": {"units": ["print"]},
+               "cases": [{"start": "A saved order.", "action": "Open the order.", "expected": "One receipt appears."}],
+               "checks": ["Open a saved order."]}],
+ "non_goals": ["Refunds."], "approach": "Keep the existing layout."}
+```
+
+- **Scope:** `{"units": [...]}` names the Units that own a criterion, `{"workstream": true}` makes it a constraint on every delivery. Naming every Unit is not the same as the Workstream. Each Unit needs a `local` criterion that applies to it.
+- **Kind:** `local`, or `forge_checks` / `forge_review` for the two aggregate forge results. Those two take one fixed outcome text, which a refusal quotes.
+- **Private text:** `approach` and the optional `regression`, `gap_analysis` and `synthesis` appear only in `spec.md`.
+- **Unit contract:** the criteria the Unit owns or shares and the Workstream constraints, once each. It names no other Unit, dependency or approach.
+- **Refusal:** exit 1, `refused:` and the field by position, without repeating the input. An unknown field, a repeated ID or outcome, an unresolved reference or a cycle refuses the whole file. The previous documents stay as they were. That includes a render whose final comparison fails: it puts both back, except a document that another writer changed meanwhile. `views_unrestored` names each document it could not undo: either the hidden `.previous` file beside it that keeps the earlier version, or that there was none before and the new document could not be removed.
+- **Size:** `definition.json` and each generated document may hold at most 1 MiB of UTF-8. Quoting can make a document larger than its source, so `validate` does not promise that every document fits. `public` measures only the contract it prints. `render-definition` and `check-definition` measure both documents. One that is too large is refused with `view_too_large`, never cut short.
+- **Overlapping renders:** `render-definition` writes alone in its directory until it has finished or put the documents back. Another `render-definition` or `render` there meanwhile changes nothing and exits 1 with `views_busy`. Run it again afterwards. This does not hold off an editor or any other program.
+
 ## Needs you: intervention cards
 
 A blocked Card brings you a decision, not a log to read. Each inbox item renders as one intervention card in the Work tab, the Inspector and the sidebar, where each question sits under the Unit, stage, Workstream or Repository it is about. The card shows the fields the item serves in `intervention` and never reads the worker's prose for meaning.

@@ -126,7 +126,8 @@
         "src/factonio/verification/rerun_proof.py",
         "src/factonio/verification/retry_wake_notice.py",
         "src/factonio/verification/review_correction.py",
-        "src/factonio/verification/use_cases.py"
+        "src/factonio/verification/use_cases.py",
+        "src/factonio/verification/definition/**"
       ],
       "commands": [
         "PYTHONPATH=src python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v",
@@ -497,7 +498,7 @@
       "description": "Differential AST mutation of changed functions in all 11 Pure Core modules (ports, registries, validators, vocabulary, verification via tests/test_mutation_hardening.py; formal_verification, harness_profiles, trail/render, harness/schema, harness/markdown, summaries/core via the zero-I/O tests/test_mutation_hardening_core.py) vs FACTONIO_BASE_REF; the targeted tests must kill >= min_kill_rate percent.",
       "manifest_path": ".factonio/mutation_manifest.json",
       "min_kill_rate": 80,
-      "max_mutants": 60,
+      "max_mutants": 64,
       "changed_only": true,
       "timeout": 300
     },
