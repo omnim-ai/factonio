@@ -249,7 +249,8 @@ class TestViews(unittest.TestCase):
     def test_checked_facts_cannot_be_changed(self):
         found = _decode(_plan())
         for record, name in ((found, "criteria"), (found.units[0], "depends_on"), (found.criteria[0], "scope"),
-                             (found.criteria[0].scope, "units"), (found.criteria[0].cases[0], "start")):
+                             (found.criteria[0].scope, "units"), (found.criteria[3].scope, "units"),
+                             (found.criteria[0].cases[0], "start")):
             with self.subTest(record=type(record).__name__), self.assertRaises(FrozenInstanceError):
                 setattr(record, name, None)
 
@@ -404,7 +405,8 @@ class TestRefusals(unittest.TestCase):
         self.refused(_edited(_set(C, 0, "scope", {"units": ["load", "gone"]})), "definition_reference")
         self.refused(_edited(_set(U, 0, "depends_on", ["gone"])), "definition_reference")
         self.refused(_edited(_set(U, 0, "depends_on", ["load", "load"])), "definition_field")
-        self.refused(_edited(_set(U, 0, "depends_on", ["save"])), "definition_cycle")
+        for needs in (["save"], ["save", "load", "help"]):
+            self.refused(_edited(_set(U, 0, "depends_on", needs)), "definition_cycle")
         self.refused(_edited(_set(U, 1, "depends_on", ["save"])), "definition_cycle")
 
     def test_every_graph_of_three_units(self):
