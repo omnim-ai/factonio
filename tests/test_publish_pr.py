@@ -708,6 +708,11 @@ class TestPublishPr(unittest.TestCase):
 def _run_cli(*argv: str) -> tuple[int, str, str]:
     return _cli()(*argv)
 
+    def test_only_a_cause_that_needs_no_check_proves_that_no_change_was_opened(self) -> None:
+        from factonio.repos.publish_rules import CREATE_CAUSES, NOT_OPENED
+
+        self.assertEqual({code for code, text in CREATE_CAUSES.items() if "heck {forge}" not in text}, NOT_OPENED)
+
 
 class TestPublishToolAndCli(unittest.TestCase):
     def setUp(self) -> None:

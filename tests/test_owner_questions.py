@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import unittest
 from typing import Any
+from unittest import mock
 
 from tests._promise_world import SESSION, Work, World, world
 
@@ -153,6 +154,28 @@ class TestTheLastCheck(QuestionCase):
         decide(pins["stream"], pins["question"], "allow", "", pins["digest"], Caller(**owner))
         self.assertEqual(len(self.made()), 1)
 
+    def test_a_terminal_that_types_the_right_confirmation_must_still_be_the_owners(self) -> None:
+        from factonio.orchestrator.decisions import confirmation, decide
+        from factonio.runtime import decision_host
+        from factonio.verification.decision_host import INTENT_PREFIX_CHARS, Caller, HostFacts, intent_digest
+
+        self.ask()
+        pins = self.option("allow")["pins"]
+        terms = (pins["stream"], pins["question"], "allow", "", pins["digest"])
+        right = intent_digest(confirmation(*terms))[:INTENT_PREFIX_CHARS]
+        owner = {"surface": "cli", "worker": False, "automation": (), "interactive": True}
+        host = HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True)
+        with mock.patch.object(decision_host, "host_facts", return_value=host):
+            for wrong in ({"worker": True}, {"worker": None}, {"automation": ("agent",)}, {"automation": None}, {"interactive": False}):
+                with self.subTest(wrong=wrong), self.assertRaises(PermissionError):
+                    decide(*terms, Caller(**{**owner, **wrong}), typed=right)
+            for typed in (None, "", "x" * len(right)):
+                with self.subTest(typed=typed), self.assertRaises(PermissionError):
+                    decide(*terms, Caller(**owner), typed=typed)
+            self.assertEqual(self.made(), [])
+            decide(*terms, Caller(**owner), typed=right)
+        self.assertEqual(len(self.made()), 1)
+
 
 class TestGoingOn(QuestionCase):
     def test_the_session_that_asked_is_told_the_answer_once(self) -> None:
@@ -192,7 +215,7 @@ class TestGoingOn(QuestionCase):
         self.assertEqual(len(told), 1)
 
     def test_a_finished_workstream_asks_the_owner_nothing(self) -> None:
-        self.ask()
+        asked = self.ask()["question_id"]
         allow = self.option("allow")
         self.j.build()
         self.j.review()
@@ -201,7 +224,9 @@ class TestGoingOn(QuestionCase):
         self.assertEqual((self.items(), self.w.waiting(), self.j.shown()["status"]), ([], [], "done"))
         self.assertEqual(self.w.press(allow)[0], 409, "an old screen cannot answer for finished work")
         self.refused(self.ask(question="And one more?"), "finished")
-        self.assertEqual(self.made(), [])
+        self.assertEqual([e.id for e in ledger.read(self.j.id)], [asked], "nothing was added, not even the refused question")
+        self.assertEqual(self.w.owner("questions")["questions"], [])
+        self.assertEqual(self.w.tool("factonio_ask_owner", workstream=self.j.id, status=asked)["state"], "finished")
 
     def test_an_answer_can_be_looked_up_and_cited(self) -> None:
         asked = self.ask()

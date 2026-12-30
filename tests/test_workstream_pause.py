@@ -467,6 +467,26 @@ class TestPauseCore(unittest.TestCase):
                           forge_window_start(rows[1:], "d_p2"), forge_window_start([], None)),
                          ("2026-01-03", "2026-01-01", "", ""))
 
+    def test_a_local_build_landed_only_as_the_change_of_its_exact_branch_and_head(self) -> None:
+        from factonio.verification.pause import is_landed, needs_live_head, resume_plan
+
+        head, other = "a" * 40, "b" * 40
+        build: dict[str, Any] = {"card_id": "t", "repo": "acme/app", "branch": "f", "unit": "p", "recorded_head": head}
+        link = {"repo": "Acme/App", "pr_number": 7, "head_branch": "f", "head_sha": head.upper()}
+        landed = [{"repo": "acme/app", "pr_number": 7}]
+        self.assertTrue(is_landed(build, landed, [link]))
+        self.assertTrue(is_landed({**build, "recorded_head": None, "live_head": head}, landed, [link]))
+        facts = {"pending_decisions": 0, "builds": [build], "landed": landed, "published": [link]}
+        self.assertEqual((resume_plan(facts)["start"], needs_live_head(build, facts)), ([], False))
+        for change in ({"repo": "acme/web"}, {"pr_number": 8}, {"pr_number": None}, {"head_branch": "g"}, {"head_sha": other},
+                       {"head_sha": None}):
+            with self.subTest(change):
+                self.assertFalse(is_landed(build, landed, [{**link, **change}]))
+        self.assertFalse(is_landed({**build, "recorded_head": other}, landed, [link]), "later work on that branch")
+        self.assertFalse(is_landed({**build, "recorded_head": None}, landed, [{**link, "head_sha": None}]), "no known head")
+        self.assertFalse(is_landed({**build, "branch": None}, landed, [{**link, "head_branch": None}]), "no target")
+        self.assertFalse(is_landed(build, [], [link]), "published, not merged")
+
 
 class TestPauseDecisionsReserved(unittest.TestCase):
     def test_names_are_reserved_and_classified(self):

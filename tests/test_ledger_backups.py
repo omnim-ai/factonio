@@ -44,6 +44,16 @@ class BackupCase(unittest.TestCase):
             path.rename(old)
             os.utime(old, ns=(at, at))
 
+    def events(self, path: Path) -> list[str]:
+        """The events in a ledger file, read without the product."""
+        with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+            return [str(row[0]) for row in db.execute("SELECT id FROM events ORDER BY seq")]
+
+    def hours(self) -> float:
+        """The age of the newest backup, as doctor states it."""
+        [stated] = re.findall(r"(-?\d+(?:\.\d+)?) hours", self.doctor()[0]["detail"])
+        return float(stated)
+
     def doctor(self) -> tuple[dict[str, Any], str]:
         """The ledger check, and every warning as one text."""
         told = self.w.owner("doctor")
@@ -59,6 +69,15 @@ class TestEveryDay(BackupCase):
             self.w.tick()
             self.assertEqual(len(self.backups()), wanted, f"backups aged {hours} hours before the tick")
             self.age(0)
+        for made in self.backups():
+            self.assertEqual(self.events(made), self.events(ledger.ledger_path()))
+
+    def test_a_backup_made_by_a_tick_can_be_put_back(self) -> None:
+        first = self.ask("First?")
+        self.w.tick()
+        self.ask("Second?")
+        self.assertEqual(self.w.owner_types("ledger", "restore", str(self.backups()[0]))["exit"], 0)
+        self.assertEqual(self.open_questions(), {first})
 
     def test_nothing_is_made_before_there_is_a_record(self) -> None:
         self.w.tick()
@@ -114,8 +133,9 @@ class TestEveryDay(BackupCase):
         folder.write_text("in the way")
         with self.w.messages(accepted=False):
             self.assertEqual(self.w.press(self.w.ask("decide", self.j.id, option="a"))[0], 201)
-        with self.w.messages() as told:
+        with self.w.messages() as told, self.assertLogs(level="ERROR") as logged:
             self.w.tick()
+        self.assertIn("backup", " ".join(logged.output).lower(), "it was tried")
         self.assertEqual(len(told), 1, "the answer that was still owed is delivered")
         self.assertIn("backup", self.doctor()[1].lower())
 
@@ -127,7 +147,12 @@ class TestEveryDay(BackupCase):
             check, warnings = self.doctor()
             self.assertTrue(check["ok"], check)
             self.assertRegex(check["detail"], r"(?i)backup")
+            self.assertAlmostEqual(self.hours(), hours, delta=0.1)
             self.assertEqual("backup" in warnings.lower(), warns, (hours, warnings))
+        self.w.owner("ledger", "backup")
+        self.assertEqual(len(self.backups()), 2)
+        self.assertAlmostEqual(self.hours(), 0, delta=0.1, msg="the newest one counts, not the oldest")
+        self.assertNotIn("backup", self.doctor()[1].lower())
 
 
 class TestPuttingOneBack(BackupCase):
@@ -143,21 +168,25 @@ class TestPuttingOneBack(BackupCase):
         return self.w.owner_types("ledger", "restore", str(self.backup), typed=typed)
 
     def test_the_owner_sees_what_is_lost_and_confirms_it(self) -> None:
+        self.assertRegex(self.restore("no")["screen"], r"\b2 events?", "it names how many events are not in the backup")
+        self.ask("Fourth?")
         done = self.restore()
         self.assertEqual(done["exit"], 0, done)
-        self.assertRegex(done["screen"], r"\b2\b[^\n]*events?", "it names how many events are not in the backup")
+        self.assertRegex(done["screen"], r"\b3 events?")
         self.assertEqual(self.open_questions(), {self.first})
         self.ask("After it?")
         self.assertEqual(len(self.open_questions()), 2, "the record goes on from there")
 
     def test_what_was_replaced_is_kept(self) -> None:
-        before = set(ledger.ledger_path().parent.rglob("*.db"))
+        files, events = set(ledger.ledger_path().parent.rglob("*.db")), self.events(ledger.ledger_path())
+        self.assertEqual(len(events), 3)
         self.restore()
-        kept = set(ledger.ledger_path().parent.rglob("*.db")) - before
-        self.assertEqual(len(kept), 1, kept)
+        [kept] = set(ledger.ledger_path().parent.rglob("*.db")) - files
+        self.assertEqual(self.events(kept), events)
 
     def test_anything_else_typed_changes_nothing(self) -> None:
-        for typed in ("", "yes", "restore"):
+        code = re.findall(r"Type (\S+) to confirm", self.restore("no")["screen"])[-1]
+        for typed in ("", "yes", "restore", "x" * len(code), code[:-1], code[1:] + code[0]):
             with self.subTest(typed=typed):
                 self.assertNotEqual(self.restore(typed)["exit"], 0)
         self.assertEqual(self.open_questions(), {self.first, self.second, self.third})
@@ -180,6 +209,7 @@ class TestPuttingOneBack(BackupCase):
         late: list[str] = []
         done = self.w.owner_types("ledger", "restore", str(self.backup), meanwhile=lambda: late.append(self.ask("Meanwhile?")))
         self.assertNotEqual(done["exit"], 0, done)
+        self.assertEqual(len(late), 1, "it arrived after the confirmation was shown")
         self.assertEqual(self.open_questions(), {self.first, self.second, self.third, *late})
 
     def test_a_file_that_is_no_backup_is_refused(self) -> None:
@@ -217,14 +247,20 @@ class TestPuttingOneBack(BackupCase):
 
     def test_side_files_of_a_lost_record_are_not_thrown_away(self) -> None:
         path = ledger.ledger_path()
-        side = path.with_name(path.name + "-wal")
         path.unlink()
-        side.write_bytes(b"the last events, perhaps")
-        side.chmod(0o600)
-        told = self.restore()
-        self.assertNotEqual(told["exit"], 0)
-        self.assertIn(side.name, told["error"])
-        side.rename(self.w.home / "kept-wal")
+        for kind in ("-wal", "-shm", "-journal"):
+            with self.subTest(kind=kind):
+                side = path.with_name(path.name + kind)
+                side.write_bytes(b"the last events, perhaps")
+                side.chmod(0o600)
+                told = self.restore()
+                self.assertNotEqual(told["exit"], 0)
+                self.assertIn(side.name, told["error"])
+                self.assertEqual("can hold events" in told["error"], kind == "-wal")
+                self.assertRegex(told["error"], r"(?i)close every program.*move.*keep")
+                self.assertNotRegex(told["error"], r"(?i)delete|remove")
+                self.assertEqual((side.read_bytes(), path.exists()), (b"the last events, perhaps", False))
+                side.rename(self.w.home / f"kept{kind}")
         self.assertEqual(self.restore()["exit"], 0, "what it said to do works")
         self.assertEqual(self.open_questions(), {self.first})
 

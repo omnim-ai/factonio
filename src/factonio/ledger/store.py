@@ -435,8 +435,9 @@ def _readable(db: sqlite3.Connection) -> bool:
 def _no_sidecars(path: Path) -> None:
     left = [path.name + suffix for suffix in ("-wal", "-shm", "-journal") if _exists(path.with_name(path.name + suffix))]
     if left and not _exists(path):
-        raise LedgerUnavailable(f"The ledger is gone but {' and '.join(left)} may still hold events that no backup has. "
-                                f"Move them out of {path.parent}, keep them, and restore again.")
+        held = f" {path.name}-wal can hold events that no backup has." if f"{path.name}-wal" in left else ""
+        raise LedgerUnavailable(f"The ledger file is gone, but {', '.join(left)} remained.{held} First close every program that "
+                                f"still uses the ledger. Then move what remained out of {path.parent}, keep it, and restore again.")
     if left:
         raise LedgerUnavailable("Close all ledger connections before restoring.")
 

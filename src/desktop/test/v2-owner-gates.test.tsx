@@ -198,6 +198,7 @@ describe('::decision', () => {
       { ...question, workstream: 'another' },
       { ...question, actions: choices.map(c => ({ ...c, pins: { ...c.pins, question: 'e_aaaaaaaaaaaa' } })) },
       { ...question, actions: choices.map(c => ({ ...c, kind: 'plan_decision' })) },
+      { ...question, actions: choices.map((c, i) => i === 0 ? c : { ...c, pins: { ...c.pins, question: 'e_aaaaaaaaaaaa' } }) },
     ]
     for (const other of others) {
       const tree = chat(ok(other)).render()
@@ -206,8 +207,11 @@ describe('::decision', () => {
     }
   })
   test('a settled question offers nothing, even when the reply still carries its options', () => {
-    for (const settled of [{ ...answered, actions: choices }, { ...question, needs_you: false }]) {
-      expect(buttons(chat(ok(settled)).render())).toHaveLength(0)
+    const withdrawn = { ...question, needs_you: false, sentence: 'Question withdrawn.' }
+    for (const [settled, says] of [[{ ...answered, needs_you: true, actions: choices }, 'Recorded answer: Raise it.'], [withdrawn, 'Question withdrawn.']] as const) {
+      const tree = chat(ok(settled)).render()
+      expect(buttons(tree)).toHaveLength(0)
+      expect(normText(tree)).toContain(says)
     }
   })
   test('answered elsewhere replaces the open question on a live read', () => {
