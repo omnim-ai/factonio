@@ -140,9 +140,20 @@ python3 -B tools/define_outcomes.py check-definition DIR             # compare b
 - **Kind:** `local`, or `forge_checks` / `forge_review` for the two aggregate forge results. Those two take one fixed outcome text, which a refusal quotes.
 - **Private text:** `approach` and the optional `regression`, `gap_analysis` and `synthesis` appear only in `spec.md`.
 - **Unit contract:** the criteria the Unit owns or shares and the Workstream constraints, once each. It names no other Unit, dependency or approach.
-- **Refusal:** exit 1, `refused:` and the field by position, without repeating the input. An unknown field, a repeated ID or outcome, an unresolved reference or a cycle refuses the whole file. The previous documents stay as they were. That includes a render whose final comparison fails: it puts both back, except a document that another writer changed meanwhile. `views_unrestored` names each document it could not undo: either the hidden `.previous` file beside it that keeps the earlier version, or that there was none before and the new document could not be removed.
+- **Refusal:** exit 1, `refused:` and the field by position, without repeating the input. An unknown field, a repeated ID or outcome, an unresolved reference or a cycle refuses the whole file. The previous documents stay as they were. A render can also fail after it began to replace them, for example in its final comparison. It then undoes its own writes: it puts each previous document back, or removes the new one if there was none before. An edit saved meanwhile [can be lost](#editing-during-a-render). `views_unrestored` names each document it could not undo: either the hidden `.previous` file beside it that keeps the earlier version, or that there was none before and the new document could not be removed.
 - **Size:** `definition.json` and each generated document may hold at most 1 MiB of UTF-8. Quoting can make a document larger than its source, so `validate` does not promise that every document fits. `public` measures only the contract it prints. `render-definition` and `check-definition` measure both documents. One that is too large is refused with `view_too_large`, never cut short.
-- **Overlapping renders:** `render-definition` writes alone in its directory until it has finished or put the documents back. Another `render-definition` or `render` there meanwhile changes nothing and exits 1 with `views_busy`. Run it again afterwards. This does not hold off an editor or any other program.
+- **Overlapping renders:** `render-definition` writes alone in its directory until it has finished or put the documents back. Another `render-definition` or `render` there meanwhile changes nothing and exits 1 with `views_busy`. Run it again afterwards. This coordinates Factonio's render commands only. It does not hold off an editor or any other program.
+
+#### Editing during a render
+
+Change `definition.json` and generate both documents again. Do not edit `spec.md` or `acceptance.md` while a render runs, because a failed render can discard your save without a warning. Before it undoes each document, it checks whether the file is still the one it wrote:
+
+| Your save of `spec.md` or `acceptance.md` | A previous version existed | First publication |
+|---|---|---|
+| Already visible at that check | Your save stays | Your save stays |
+| After that check, before the document is put back or removed | Overwritten by the previous version | Deleted |
+
+None of these four outcomes reports `views_unrestored`. That warning means only that putting back or removing a document failed, so its absence does not prove that your save survived.
 
 ## Needs you: intervention cards
 

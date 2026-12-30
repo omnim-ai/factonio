@@ -208,11 +208,14 @@ def replace_public_document(directory: Path, name: str, text: str, current: Call
 def replace_public_documents(directory: Path, texts: Mapping[str, str], current: Callable[[], bool],
                              settled: Optional[Callable[[], bool]] = None) -> None:
     """Create or replace each regular file ``name: text`` in the run ``directory``, once all are on disk whole and
-    ``current()`` still holds; ``settled()`` then judges them in place. Any other kind of entry is refused. `OSError`: every
-    file is as it was, or as another writer left it meanwhile, and no other file is left (`NotRestored`: except what it
-    says). Each file is replaced atomically, the set is not: a process killed between two leaves them from two versions,
-    which a reader must compare. A call that may undo a move (several files, or ``settled``) writes alone in ``directory``
-    until it returns: `BlockingIOError`, before any change, while another call writes there, and for any other meanwhile."""
+    ``current()`` still holds; ``settled()`` then judges them in place. Any other kind of entry is refused. `OSError`: each
+    file moved so far was undone, back to its previous version or to no file, and no other file is left (`NotRestored`:
+    except what it says). A change by another program is left alone when the check before that undo sees it. One saved
+    after that check is overwritten by the previous version, or deleted when there was none, and nothing reports it. Each
+    file is replaced atomically, the set is not: a process killed between two leaves them from two versions, which a reader
+    must compare. A call that may undo a move (several files, or ``settled``) is the only call to write in ``directory``
+    until it returns: `BlockingIOError`, before any change, while another call writes there, and for any other meanwhile.
+    That lock coordinates these calls, not an editor."""
     parent, _ = open_parent(*_beside(directory, "-"))
     try:
         alone = settled is not None or len(texts) > 1
@@ -266,8 +269,9 @@ def _stage(parent: int, name: str, text: str, cleanup: contextlib.ExitStack) -> 
 
 
 def _swap(parent: int, staged: Mapping[str, _Staged], settled: Optional[Callable[[], bool]]) -> None:
-    """Move each staged file onto its name; when one fails or ``settled()`` does not hold, every name gets its previous
-    file back."""
+    """Move each staged file onto its name; when one fails or ``settled()`` does not hold, `_restore` undoes each move
+    unless it sees another writer's change. `NotRestored` names only the undos that failed, never an external save that
+    a successful undo overwrote or deleted."""
     *_, last = staged
     kept: dict[str, Optional[str]] = {}
     try:
@@ -299,7 +303,8 @@ def _keep(parent: int, name: str) -> Optional[str]:
 
 def _restore(parent: int, name: str, new: _Staged, previous: Optional[str]) -> bool:
     """Whether ``name`` is ``previous`` again (no file for ``None``), or was left alone because it is not, or no longer,
-    the file ``new`` with its own bytes: another writer's edit is never undone. ``previous`` is kept on ``False``."""
+    the file ``new`` with its own bytes when checked. An external save after that check but before the move or removal is
+    overwritten by ``previous``, or deleted for ``None``, and still ``True``. ``previous`` is kept on ``False``."""
     try:
         if _in_place(parent, name, new):
             if previous is None:
