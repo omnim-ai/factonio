@@ -234,6 +234,12 @@ class World:
 
         return dict(json.loads(handle_function_call(name, args, session_id=SESSION)))
 
+    def agent_tools(self) -> list[str]:
+        """The names of every tool Factonio gives an agent."""
+        from tests._repo_fixtures import _tools
+
+        return sorted(_tools())
+
     def asks(self, workstream: str = "") -> list[dict[str, Any]]:
         """Every question or action Desktop offers the owner now, in the inbox or on the Workstream."""
         code, inbox = self.api("GET", "/v2/inbox")

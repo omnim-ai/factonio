@@ -158,6 +158,13 @@ documents an exception ([the product rule](PRODUCT.md#goals)). Retry-limit decis
 decisions use it. It is separate from the decision-host protocol above, whose `decision_support` report neither enables nor
 disables it: the host authenticates the plugin route, and the server refuses a worker before it reads the body.
 
+For orchestrator questions, `factonio_ask_owner` stores the terms and asking session. Desktop's confirmed
+`POST /v2/decide` and the owner's typed CLI `decide` share `orchestrator/decisions.py`. One ledger append records
+both the choice and its notification request. `orchestrator/actions.py` checks the outstanding request and pause
+under the board lock, sends outside the ledger transaction and settles on host acceptance. The dispatcher retries
+unsettled notices. This is at-least-once messaging, not authority to repeat work. Inbox and Trail read the ledger.
+The change feed fingerprints its latest event.
+
 [dashboard/owner_gates.py](../dashboard/owner_gates.py) mounts `POST /v2/plan-decision`, `/v2/promise-approval` and
 `/v2/merge-only-limit`. A body is exactly the served pins, the declared inputs and `confirmed: true`. The CLI and Desktop
 each prove the owner in their own way, then share one locked write per gate, recorded as actor `cli` or `human`:

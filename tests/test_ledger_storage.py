@@ -36,6 +36,23 @@ class TestStorage(unittest.TestCase):
         self.home = self.enterContext(isolated_hermes_home(fresh=True))
         self.path = ledger.ledger_path()
 
+    def test_only_decide_writes_the_owners_answer(self):
+        import ast
+
+        writers = []
+        for root in (PLUGIN_ROOT / "src" / "factonio", PLUGIN_ROOT / "dashboard"):
+            for path in root.rglob("*.py"):
+                text = path.read_text(encoding="utf-8")
+                if "decision.made" not in text:
+                    continue
+                for scope in ast.parse(text).body:
+                    for node in ast.walk(scope):
+                        if isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] == "New":
+                            args = [*node.args, *(k.value for k in node.keywords)]
+                            if any(isinstance(v, ast.Constant) and v.value == "decision.made" for v in args):
+                                writers.append((str(path.relative_to(PLUGIN_ROOT)), getattr(scope, "name", None)))
+        self.assertEqual(writers, [("src/factonio/orchestrator/decisions.py", "decide")])
+
     def test_old_facts_are_not_subject_to_new_requirements_or_json_formatting(self):
         [first] = ledger.append("w", lambda _: [_note("one")])
         with closing(sqlite3.connect(self.path)) as db, db:

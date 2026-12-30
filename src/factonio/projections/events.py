@@ -1,7 +1,7 @@
 """`GET /v2/events` change feed: which `/v2` entities changed between a cursor and the current watermark.
 
 Stateless and restart-safe: the cursor *is* a watermark, so the feed is derived from `kanban.db` ``task_events``
-(heartbeats ignored), `trail.db` ``decisions`` rowids and file fingerprints, all read ``mode=ro``.
+(heartbeats ignored), `trail.db` ``decisions`` rowids, the latest ledger event and file fingerprints, all read-only.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ _TRAIL_ENTITIES = frozenset({"trail", "inbox", "insights", "status"})
 _FINGERPRINT_ENTITIES: dict[str, frozenset[str]] = {
     "a": frozenset({"repos", "inbox", "status"}),  # harness approvals
     "c": frozenset({"workstream", "repos", "policy", "inbox", "insights", "status"}),  # root config.yaml
+    "e": frozenset({"workstream", "inbox", "trail", "status"}),  # ledger questions and answers
     "g": frozenset({"workstream", "inbox", "status"}),  # stored Merge Gate snapshots
     "r": frozenset({"workstream", "repos", "policy", "inbox", "insights", "status"}),  # repos.json
 }

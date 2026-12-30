@@ -173,7 +173,7 @@ _UNRESERVED = ("The Decision Trail is unavailable, so this attempt could not be 
                "request may already have reserved it.")
 
 
-def _valid_session(driver_session: Optional[str]) -> bool:
+def valid_session(driver_session: Optional[str]) -> bool:
     """A well-formed key the Trail stores verbatim (a key its public scrub would rewrite could never be notified)."""
     return driver_session is None or (bool(_SESSION_KEY_RE.fullmatch(driver_session))
                                       and scrub_public(driver_session) == driver_session)
@@ -188,7 +188,7 @@ def _open(driver_session: Optional[str], desktop_test: bool, actor: str, surface
           now: Callable[[], datetime]) -> dict[str, Any]:
     if desktop_test and driver_session is not None:
         raise DecisionRefused(422, "invalid_request", "A Desktop test takes no session; nothing was recorded.")
-    if not _valid_session(driver_session):
+    if not valid_session(driver_session):
         raise DecisionRefused(422, "invalid_request", "The session key is malformed; nothing was recorded.")
     expires = (now() + PROBE_TTL).isoformat()
     try:
@@ -331,7 +331,7 @@ def result_text(probe_id: str, receipt: Mapping[str, Any]) -> str:
             "test; no action is needed.")
 
 
-def _keyed_route(key: str) -> Optional[str]:
+def keyed_route(key: str) -> Optional[str]:
     """``key`` when the host routes an injection by it, else ``None`` (no attempt; recorded not delivered). A classic
     CLI host queues every injection into its own REPL whatever key it names, and reports ``session_surface()``
     ``cli``; a host that cannot say is treated the same."""
@@ -345,7 +345,7 @@ def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> Optional[dict[str, Any]]
     key = probe.evidence.get("driver_session")
     if key is None:
         return None
-    accepted = inject_session_notice(lambda: _keyed_route(key), lambda: result_text(probe.id, receipt))
+    accepted = inject_session_notice(lambda: keyed_route(key), lambda: result_text(probe.id, receipt))
     with contextlib.suppress(sqlite3.Error, OSError):  # the choice stands; its outcome then reads unknown
         return store.record_continuation(probe.id, receipt, accepted=accepted)
     return None

@@ -2036,6 +2036,8 @@ var DESIGN = new Set(["approve_design", "request_design_revision"]);
 var HARNESS = new Set(["approve_harness", "revoke_harness"]);
 var CHOICES = new Set(["plan_decision", "merge_only_limit"]);
 function decisionId(action) {
+  if (action.kind === "decide")
+    return `decide ${pinned({ ...action.pins, option: null })}`;
   if (DESIGN.has(action.kind))
     return `design ${pinned({ ...action.pins, decision: null })}`;
   if (CHOICES.has(action.kind))
@@ -2873,7 +2875,7 @@ var SELF_ANNOUNCED_ACTIONS = new Set(["rerun_specialist", MARK_WORK_DONE]);
 var refreshesOnStale = (action, error) => isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind) && !SELF_ANNOUNCED_ACTIONS.has(action.kind);
 var ANSWER_ACTIONS = new Set(["answer_worker", "resume_worker"]);
 var rowActions = (actions) => actions.filter((a) => !INSPECTOR_ONLY_ACTIONS.has(a.kind) && !ANSWER_ACTIONS.has(a.kind));
-var OWNER_GATES = new Set(["plan_decision", "promise_approval", "merge_only_limit"]);
+var OWNER_GATES = new Set(["plan_decision", "promise_approval", "merge_only_limit", "decide"]);
 var isOwnerGate = (action) => OWNER_GATES.has(action.kind);
 var valueOf = (values, name) => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined;

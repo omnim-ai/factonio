@@ -20,6 +20,7 @@ from typing import Any, Optional
 
 from ..metrics.workstream_summary.core import dissent_lead, verdict_tone
 from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy, worker_answers
+from .ledger import ts_ms
 from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
@@ -40,6 +41,7 @@ SENTENCES: dict[str, str] = {
     "specialist_rejection": "A required specialist reviewer rejected this unit or was inconclusive; countersign the "
                             "failing reviews to accept them.",
     "retry_limit_decision": "Retry limit: choose what happens next",
+    "decision": "Choose an option to record your answer and notify the asking session.",
     "plan_decision": "A finished plan waits for your approval before new Design or Build work starts.",
     "merge_only_limit": "A Change reached its merge-only Build cap; decide whether it may have one more.",
 }
@@ -327,8 +329,18 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
         out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]),
                           (facts.get("rejections") or {}).get(unit["key"]))
     if facts.get("closed") is True:
-        return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
-                for i in out]
+        out = [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
+               for i in out]
+    for data in facts.get("questions", ()):
+        pins = {"stream": name, "question": data["id"], "digest": data["digest"]}
+        choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"])
+                   for o in data["options"]]
+        item = make_item("decision", (data["id"],), title=data["question"], actions_=choices, roots=roots,
+                         reason="The orchestrator needs your answer", created_ms=ts_ms(data["at"]), **base)
+        why = data["why"] + (f" Blocked: {data['blocks']}" if data["blocks"] else "")
+        item["intervention"].update(type="decision", headline=data["question"], why=why,
+                                    options=[{**o, "recommended": o["id"] == data["recommended"]} for o in data["options"]])
+        out.append(item)
     return out
 
 

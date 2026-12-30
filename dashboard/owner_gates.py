@@ -22,6 +22,8 @@ from .v2_writes import DocumentedBodyRoute, documents_body, json_body
 _PKG = bootstrap.PKG_NAME
 _schemas = bootstrap.schemas
 _config = importlib.import_module(f"{_PKG}.config.config")
+_host = importlib.import_module(f"{_PKG}.verification.decision_host")
+_decisions = importlib.import_module(f"{_PKG}.orchestrator.decisions")
 _validators = importlib.import_module(f"{_PKG}.foundation.validators")
 _orchestrator = importlib.import_module(f"{_PKG}.orchestrator")
 _plan_choice = importlib.import_module(f"{_PKG}.orchestrator.plan_choice")
@@ -40,16 +42,19 @@ CHANGED = "What you reviewed changed or was already decided; nothing was recorde
 UNKNOWN = "There is no such Repository, Workstream or request."
 
 
-def refuse_worker() -> None:
-    """The ``403`` of every route here, before its body is read."""
-    if _config.in_worker_context():
+def refuse_worker() -> Any:
+    """The host authenticates direct Desktop actions. Refuse a worker before reading any body."""
+    caller = _host.Caller(surface="desktop", worker=_config.in_worker_context(), automation=(), interactive=True)
+    if not _host.confirmed_desktop(caller):
         raise v2_error(403, "forbidden", OWNER_ONLY)
+    return caller
 
 
 async def _body(request: Request) -> Any:
     return await json_body(request, v2_error, _validators.no_duplicate_keys)
 
 
+_OWNER = Depends(refuse_worker)
 _BODY = Depends(_body)  # read only after `refuse_worker`, a dependency of each route
 
 
@@ -112,8 +117,25 @@ def _answer(model: Any, response: Response, result: dict[str, Any]) -> dict[str,
 _RECORDED = {False: "Decision recorded.", True: "This decision was already recorded; nothing new was written."}
 
 
+@router.post("/v2/decide", status_code=201, responses=_responses(_schemas.DecideResponse, 200, 201))
+@documents_body(_schemas.DecideRequest)
+def decide(request: Request, response: Response, caller: Any = _OWNER, payload: Any = _BODY) -> dict[str, Any]:
+    """Record one offered option, or return the original receipt on an identical press."""
+    v2_query(request, ())
+    with as_v2_error():
+        body = validation.require_json_object(payload)
+        validation.validate_action_body(_schemas.DecideRequest, body, "stream, question, option, digest, optional note and confirmed: true")
+        stream = validation.validate_workstream_slug(body["stream"], "stream")
+        note = body.get("note", "")
+        if "\0" in note:
+            raise validation.unprocessable("A note cannot contain NUL.")
+    result = _attempt(lambda: _decisions.decide(stream, body["question"], body["option"], note, body["digest"], caller),
+                      (), (), (_decisions.Conflict,))
+    return _answer(_schemas.DecideResponse, response, {**result, "message": _RECORDED[result["replayed"]]})
+
+
 @router.post("/v2/plan-decision", status_code=201, responses=_responses(_schemas.PlanDecisionResponse, 200, 201),
-             dependencies=[Depends(refuse_worker)])
+             dependencies=[_OWNER])
 @documents_body(_schemas.PlanDecisionRequest)
 def plan_decision(request: Request, response: Response, payload: Any = _BODY) -> dict[str, Any]:
     """The owner's choice on one exact plan, and the delivery of a request for changes: ``201`` new, ``200`` the same
@@ -141,7 +163,7 @@ def plan_decision(request: Request, response: Response, payload: Any = _BODY) ->
 
 
 @router.post("/v2/promise-approval", status_code=201, responses=_responses(_schemas.PromiseApprovalResponse, 201),
-             dependencies=[Depends(refuse_worker)])
+             dependencies=[_OWNER])
 @documents_body(_schemas.PromiseApprovalRequest)
 def promise_approval(request: Request, response: Response, payload: Any = _BODY) -> dict[str, Any]:
     """The owner's one approval of an amendment Card's promise change in the wait they reviewed: ``201``; ``409`` once
@@ -157,7 +179,7 @@ def promise_approval(request: Request, response: Response, payload: Any = _BODY)
 
 
 @router.post("/v2/merge-only-limit", status_code=201, responses=_responses(_schemas.MergeOnlyLimitResponse, 200, 201),
-             dependencies=[Depends(refuse_worker)])
+             dependencies=[_OWNER])
 @documents_body(_schemas.MergeOnlyLimitRequest)
 def merge_only_limit(request: Request, response: Response, payload: Any = _BODY) -> dict[str, Any]:
     """The owner's one answer to a merge-only question: ``201`` new, ``200`` the same answer again. It starts nothing."""

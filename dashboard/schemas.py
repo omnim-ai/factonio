@@ -45,7 +45,7 @@ __all__ = [
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
     "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkWeekV2", "WorkAllResponse", "WorkDoneEntryV2", "WorkDoneReviewResponse", "WorkDoneRequest", "WorkDoneResultV2", "WorkDoneResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
-    "PlanDecisionRequest", "PlanDecisionResponse", "PromiseApprovalRequest", "PromiseApprovalResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
+    "DecideRequest", "DecideResponse", "PlanDecisionRequest", "PlanDecisionResponse", "PromiseApprovalRequest", "PromiseApprovalResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -91,7 +91,7 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
 
 
 InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
-                      "publish_change", "audit_finding", "specialist_rejection", "retry_limit_decision", "plan_decision", "merge_only_limit"]
+                      "publish_change", "audit_finding", "specialist_rejection", "retry_limit_decision", "plan_decision", "merge_only_limit", "decision"]
 InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
@@ -142,7 +142,7 @@ class ActionDescriptor(_Wire):
 # --- /v2 ---------------------------------------------------------------------------------------------------------
 
 if TYPE_CHECKING:
-    from dashboard.schemas_actions import (ActionInputV2, ActionV2, MergeOnlyLimitRequest, MergeOnlyLimitResponse, PlanDecisionRequest,
+    from dashboard.schemas_actions import (ActionInputV2, ActionV2, DecideRequest, DecideResponse, MergeOnlyLimitRequest, MergeOnlyLimitResponse, PlanDecisionRequest,
                                            PlanDecisionResponse, PromiseApprovalRequest, PromiseApprovalResponse, SpecialistAttemptV2,
                                            SpecialistRerunError, SpecialistRerunErrorDetail, SpecialistRerunRequest, SpecialistRerunResponse)
 with open(__file__.removesuffix("schemas.py") + "schemas_actions.py", encoding="utf-8") as _actions: exec(compile(_actions.read(), _actions.name, "exec"))  # by path, like schemas_history.py below

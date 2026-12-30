@@ -96,7 +96,9 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 ## Human Handoffs (Ketchup)
 
-For user decisions (`publish_policy: ask`, `merge_policy: ask`, `inconclusive`, escalations): 1. **Plain language first**; 2. **Visuals before prose**; 3. **Self-contained**; 4. **One recommendation**; 5. **Evidence and risk**, leading with **Attention** list; 6. **Exact ask** (e.g. "Reply `merge` or `hold`").
+For owner decisions (`publish_policy: ask`, `merge_policy: ask`, escalations): **Plain language first**. **Visuals before prose**. **Self-contained** choices. **Evidence and risk** lead the **Attention** list. Give one recommendation.
+
+Whenever you would ask the owner to choose in chat, use `factonio_ask_owner`. Explain why, what each option starts and what waits. Follow the recorded answer and note within that question. Check `status` if unsure. Chat, silence and timeouts never decide. Existing approvals still apply.
 
 ## Error Handling
 

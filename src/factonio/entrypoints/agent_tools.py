@@ -812,6 +812,28 @@ _RESTACK_CHANGE_TOOL = ToolSpec(
 )
 
 
+def _ask_owner(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator.decisions import ask_owner
+
+    if in_worker_context(kwargs.get("plugin_ctx")) is not False:
+        raise ValueError("A worker cannot ask on behalf of the orchestrator.")
+    return ask_owner(args, kwargs.get("session_id"))
+
+
+_ASK_OWNER = ToolSpec(
+    name="factonio_ask_owner",
+    description="Ask the owner to choose in the Inbox. Give question, why, options, recommended option id and "
+                "optionally what this blocks. Or give just the Workstream and status (question id) to read the "
+                "recorded answer, or withdraw (question id) and why to take it back. Chat never answers it.",
+    parameters={"type": "object", "required": ["workstream"], "additionalProperties": False, "properties": {
+        **{k: {"type": "string"} for k in ("workstream", "question", "why", "recommended", "blocks", "status", "withdraw")},
+        "options": {"type": "array", "minItems": 2, "items": {
+            "type": "object", "required": ["id", "label", "consequence"], "additionalProperties": False,
+            "properties": {k: {"type": "string"} for k in ("id", "label", "consequence")}}}}},
+    handler=_ask_owner,
+)
+
+
 def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..metrics import capture_metrics_snapshot
     from ..orchestrator.design_decision import design_choice, record_design_decision
@@ -939,6 +961,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     _PUBLISH_CHANGE_TOOL,
     _BOOTSTRAP_VERIFY_TOOL,
     _RESTACK_CHANGE_TOOL,
+    _ASK_OWNER,
     _LOG_DECISION_TOOL,
     _RECORD_RETRY_DECISION_TOOL,
     SPAWN_AMENDMENT_TOOL,

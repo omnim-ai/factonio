@@ -85,7 +85,7 @@ function surface(name: keyof typeof SURFACES, rest: (path: string) => unknown = 
   const m: Mounted = mountArea(area, { focused: null, rest: (p, o) => (o?.method === 'POST' ? rest(p) : answer(p)) })
   refetches(m)
   // The Work tab shows one selected item, the sidebar one open review: the one that offers `kind`.
-  const offers = (kind: string) => `${kind === 'promise_approval' ? 'reply_blocked' : kind}-1`
+  const offers = (kind: string) => `${kind === 'promise_approval' ? 'reply_blocked' : kind === 'decide' ? 'decision' : kind}-1`
   const at = (kind: string) => (name === 'the Inbox' ? `${hash}&item=${offers(kind)}` : hash)
   const draw = (kind = 'plan_decision'): unknown => atLocation(at(kind), () => {
     const row = askRows(m.render()).find(r => r.props['data-id'] === offers(kind))
@@ -108,6 +108,28 @@ const said = () => env.notifications.map(n => [(n as Rec)['kind'], (n as Rec)['m
 
 for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
   describe(`owner gates in ${name}`, () => {
+    test('a question shows literal text and the recommendation, but lets the owner choose another option', async () => {
+      const pins = { stream: WS, question: 'e_0123456789ab', digest: 'f'.repeat(64) }
+      const options = [
+        { id: 'keep', label: 'Keep <i>limit</i>', consequence: 'Work waits.', recommended: true },
+        { id: 'raise', label: 'Raise it', consequence: 'Work resumes.', recommended: false },
+      ]
+      const actions = options.map(o => act('decide', '/v2/decide', o.label, { ...pins, option: o.id }, [{ ...WHY, name: 'note', label: 'Note', required: false }]))
+      serve([item('decision', actions, { card_id: null, context: null, intervention: {
+        type: 'decision', provenance: 'projected', unavailable_reason: null, headline: 'Which limit?', why: 'Blocked: tests', who_can_act: 'The owner.',
+        options, recommendation: null, condition: null, parked: null, replies_since: 0, message_clipped: false, request_key: null, responses: [],
+      } })])
+      const s = surface(name, () => ({ ok: true, decision_id: 'e_123456789abc', message: 'Decision recorded.' }))
+      expect(normText(s.scope('decide'))).toContain('Keep <i>limit</i>')
+      expect(normText(s.scope('decide'))).toContain('Recommended')
+      s.press('decide', 'open-confirm', 1)
+      s.type('decide', 'Just once.', 1)
+      expect(s.posts()).toEqual([])
+      s.press('decide', 'confirm', 1)
+      await tick()
+      expect(s.posts()).toEqual([['/v2/decide', { ...pins, option: 'raise', note: 'Just once.', confirmed: true }]])
+    })
+
     test('opening, typing and Cancel send nothing; Confirm posts exactly the served pins, the input and true', async () => {
       serve(ITEMS, detailOf([...PLANS, PROMISE, LIMIT]))
       const s = surface(name, () => ({ ok: true, decision_id: 'd_9', message: 'Decision recorded.' }))

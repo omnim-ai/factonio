@@ -3,12 +3,12 @@
 from pathlib import Path
 
 from .store import (
-    PREVIOUS, TYPES, Event, KeyReused, LedgerUnavailable, New, append, ledger_path, present, read, restore,
-    save_backup,
+    PREVIOUS, TYPES, Event, KeyReused, LedgerUnavailable, New, append, histories, latest_id, ledger_path, present,
+    read, restore, save_backup,
 )
 
 __all__ = ["PREVIOUS", "TYPES", "Event", "KeyReused", "LedgerUnavailable", "New", "append", "ledger_path",
-           "present", "read", "restore", "back_up", "KEEP_BACKUPS"]
+           "histories", "latest_id", "present", "read", "restore", "back_up", "KEEP_BACKUPS"]
 KEEP_BACKUPS = 10
 
 

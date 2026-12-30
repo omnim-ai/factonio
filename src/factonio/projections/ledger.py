@@ -29,7 +29,8 @@ from ..foundation.vocabulary import (
 from ..harness.public_evidence import public_receipt
 from ..trail.audit import audit_trail_on_conn, findings_stored_under, is_non_enacting_kind
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
-from .. import trail
+from .. import ledger as events, trail
+from ..ledger.questions import Question, all_questions
 from . import memo, taxonomy
 from .assignments import with_assignments
 from .evidence import finding_resolution
@@ -539,8 +540,27 @@ def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) ->
 _ORDER = " ORDER BY ts DESC, id DESC"
 
 
-def _empty() -> dict[str, Any]:
-    return {"items": [], "next_cursor": None, "has_more": False, "total_count": 0, "facets": facets([])}
+def read_questions() -> list[Question]:
+    try:
+        return all_questions()
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+
+
+def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]:
+    rows: list[Keyed] = []
+    for question in read_questions():
+        event = question.end
+        if event is None or event.type != "decision.made":
+            continue
+        view = question.view()
+        row = {"id": event.id, "ts": event.at, "workstream": event.stream, "repo_slug": question.asked.data["repo"],
+               "actor": "human", "decision": event.type, "result": "recorded", "why": view["question"],
+               "evidence": {"question": question.asked.id, "answer": view["label"], "note": view["note"]}}
+        item = build_item(row, superseded_by=[], registered=slugs, flags={})
+        item["label"] = f"Owner chose: {view['label']}"
+        rows.append(((event.at, event.id), public(item)))
+    return rows
 
 
 def _resolve_repo(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]]) -> LedgerQuery:
@@ -583,17 +603,20 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
     query = _resolve_repo(query, registered)
     slugs, public = frozenset(registered), redactor(path_prefixes(registered))
     try:
+        rows = _answers(slugs, public)
         with open_trail() as conn:
             if conn is None or not has_table(conn, "decisions"):
-                return _empty()
-            with read_trail_snapshot(conn):
-                where, params = _prefilter(query, trail.workstream_column(conn, "decisions"))
-                rows = list(_items(conn, "SELECT * FROM decisions" + where + _ORDER, params,
-                                   sup=_superseded_map(conn), registered=slugs, flags=_audit_flags(conn),
-                                   public=public, preset=query.preset))
-                items, next_cursor, has_more = page(rows, query)
-                rounds = chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})",
-                                          [i["id"] for i in items if i["code"] == "spawn_verify"])
+                items, next_cursor, has_more = page(sorted(rows, reverse=True), query)
+                rounds = []
+            else:
+                with read_trail_snapshot(conn):
+                    where, params = _prefilter(query, trail.workstream_column(conn, "decisions"))
+                    rows.extend(_items(conn, "SELECT * FROM decisions" + where + _ORDER, params,
+                                       sup=_superseded_map(conn), registered=slugs, flags=_audit_flags(conn),
+                                       public=public, preset=query.preset))
+                    items, next_cursor, has_more = page(sorted(rows, reverse=True), query)
+                    rounds = chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})",
+                                              [i["id"] for i in items if i["code"] == "spawn_verify"])
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     filtered = [i for _, i in rows if matches(i, query)]

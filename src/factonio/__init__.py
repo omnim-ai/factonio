@@ -317,12 +317,15 @@ def _register_watchdog(ctx: Any) -> None:
 
 
 def _register_retry_continuation(ctx: Any) -> None:
-    """The dispatch-tick drain that starts what a recorded Retry-limit decision allows; in a worker it starts nothing."""
+    """Drain recorded Retry-limit decisions and outstanding ledger actions on a real dispatcher tick."""
 
     def _on_tick(**kwargs: Any) -> None:
+        from .orchestrator.actions import retry_actions
         from .orchestrator.retry_continuation import on_dispatch_tick
 
         on_dispatch_tick(**kwargs)
+        if not kwargs.get("dry_run"):
+            retry_actions(kwargs.get("board"))
 
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 

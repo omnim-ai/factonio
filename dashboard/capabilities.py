@@ -14,6 +14,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "merge_only_limit": ("POST", "/v2/merge-only-limit"),
     "metrics_history": ("GET", "/metrics/history"),
     "panel_evaluate": ("POST", "/panels/evaluate"),
+    "decide": ("POST", "/v2/decide"),
     "plan_decision": ("POST", "/v2/plan-decision"),
     "promise_approval": ("POST", "/v2/promise-approval"),
     "publish_change": ("POST", "/publish-change"),

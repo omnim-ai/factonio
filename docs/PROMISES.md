@@ -27,7 +27,7 @@ stated exception that the ledger removes.
 | | As the owner, I can… |
 |---|---|
 | S6 | Answer a worker's question where I see it, and that piece of work continues |
-| S7 | **Planned.** Answer the orchestrator's questions the same way. *Until then: they arrive as chat text.* |
+| S7 | Answer the orchestrator's questions the same way. |
 | S8 | **Planned.** Choose what happens when repairs run out, and add my own direction. *Until then: Desktop records the assessor's wording for the chosen outcome.* |
 | S9 | **Planned.** Press once and see the work start, with nothing else to type or run. *Until then: only a Retry choice does this.* |
 

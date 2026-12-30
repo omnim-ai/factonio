@@ -19,6 +19,7 @@ const CHOICES: ReadonlySet<string> = new Set(['plan_decision', 'merge_only_limit
 
 /** The decision an action answers: the choices offered on one served ask share it, any other action is its own. */
 export function decisionId(action: Identity): string {
+  if (action.kind === 'decide') return `decide ${pinned({ ...action.pins, option: null })}`
   if (DESIGN.has(action.kind)) return `design ${pinned({ ...action.pins, decision: null })}`
   if (CHOICES.has(action.kind)) return `${action.kind} ${pinned({ ...action.pins, choice: null, terms_digest: null })}`
   return HARNESS.has(action.kind) ? `harness ${action.endpoint}` : actionId(action)

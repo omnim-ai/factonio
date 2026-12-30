@@ -130,7 +130,7 @@ class TestActions(unittest.TestCase):
                    f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
                    "/retry-decision": (*api._v2_writes.RETRY_DECISION_FIELDS, *api._v2_writes.RETRY_DECISION_OPTIONAL),
                    **{path: tuple(getattr(_schemas(), model).model_fields) for path, model in (
-                       ("/v2/plan-decision", "PlanDecisionRequest"), ("/v2/promise-approval", "PromiseApprovalRequest"),
+                       ("/v2/decide", "DecideRequest"), ("/v2/plan-decision", "PlanDecisionRequest"), ("/v2/promise-approval", "PromiseApprovalRequest"),
                        ("/v2/merge-only-limit", "MergeOnlyLimitRequest"), ("/specialists/rerun", "SpecialistRerunRequest"))}}
         built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM), actions.record_retry_decision_action(
             repo="acme", workstream="ws-a", unit=None, assessment_card_id="t_as", expected_run_id=4, choice="complete_fix",
@@ -138,7 +138,9 @@ class TestActions(unittest.TestCase):
             actions.plan_decision_action(pins=self._sample_pins("PlanDecisionRequest"), label="L", consequence="C", feedback=True),
             actions.promise_approval_action(pins=self._sample_pins("PromiseApprovalRequest"), label="L", consequence="C"),
             actions.merge_only_limit_action(pins=self._sample_pins("MergeOnlyLimitRequest"), label="L", consequence="C"),
-            actions.rerun_specialist_action(pins=self._sample_pins("SpecialistRerunRequest"), name="SDK", required=True)]
+            actions.rerun_specialist_action(pins=self._sample_pins("SpecialistRerunRequest"), name="SDK", required=True),
+            actions.decide_action(pins={"stream": "ws-a", "question": "e_0123456789ab", "option": "ok", "digest": "f" * 64},
+                                  label="L", consequence="C")]
         retry = next(a for a in built if a["kind"] == "record_retry_decision")
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
         for act in built:
@@ -151,7 +153,7 @@ class TestActions(unittest.TestCase):
                 self.assertIn(("POST", path), routes)
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
-                if act["kind"] in ("plan_decision", "promise_approval", "merge_only_limit"):  # every pin is posted, null too
+                if act["kind"] in ("decide", "plan_decision", "promise_approval", "merge_only_limit"):  # every pin is posted, null too
                     self.assertEqual(set(body), set(allowed[act["endpoint"]]))
                 if act["kind"] == "rerun_specialist":  # the client adds only its key
                     self.assertEqual({*body, "idempotency_key"}, set(allowed[act["endpoint"]]))
@@ -167,7 +169,7 @@ class TestActions(unittest.TestCase):
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
                          [False, False, True, True, True, True, False, False, True, False, False, True, False, False,
-                          False, False, False, True])
+                          False, False, False, True, False])
         self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions",
                                                         "/specialists/rerun"})
         for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
@@ -389,7 +391,7 @@ class TestV2Schemas(unittest.TestCase):
 # --- watermark, cursor codec, memo ----------------------------------------------------------------------------
 
 
-_FP = (("a", "0"), ("c", "1" * 16), ("g", "0"), ("r", "abcdef0123456789"))
+_FP = (("a", "0"), ("c", "1" * 16), ("e", "0"), ("g", "0"), ("r", "abcdef0123456789"))
 
 
 def _mark(k: int = 3, t: int = 4, **lineage: str) -> watermark.Watermark:

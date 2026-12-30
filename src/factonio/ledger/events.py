@@ -93,7 +93,7 @@ def _token(match: re.Match[str]) -> str:
     return REDACTED_PATH + token[len(path):] if _path(path) else token
 
 
-def _text(value: str, actor: str) -> str:
+def stored_text(value: str, actor: str) -> str:
     if actor != "owner" and contains_holdout_path(value):
         return WITHHELD_BARRIER
     text = re.sub(r"(?<=://)[^/\s@]+@", "<credential>@", value)
@@ -111,7 +111,7 @@ def _clean(value: Any, actor: str) -> Any:
     if type(value) is list:
         return [_clean(v, actor) for v in value]
     if type(value) is str and is_utf8_text(value):
-        return _text(value, actor)
+        return stored_text(value, actor)
     if value is None or type(value) in (bool, float, int):
         return value
     raise ValueError("Event data must contain only JSON values.")

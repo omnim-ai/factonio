@@ -59,6 +59,13 @@ _Count = Annotated[int, Field(ge=0)]
 _Why = Annotated[str, Field(min_length=1, max_length=4000, pattern=r"\S")]
 
 
+class DecideRequest(_Wire):
+    """`POST /v2/decide`: the offered option on the exact question, with an optional owner note."""
+
+    stream: _Ident; question: str = Field(pattern=r"^e_[0-9a-f]{12}$"); option: _Ident; digest: _Digest
+    note: str = Field(default="", max_length=4000); confirmed: Literal[True]
+
+
 class PlanDecisionRequest(_Wire):
     """`POST /v2/plan-decision`: the owner's choice on one exact plan; ``why`` exactly for ``request-changes``."""
 
@@ -137,6 +144,10 @@ class SpecialistRerunError(_Wire): detail: SpecialistRerunErrorDetail
 
 class PromiseApprovalResponse(_Wire):  # 201: recorded once per amendment Card, so never a replay
     ok: Literal[True]; decision_id: str; workstream: str; replayed: bool; message: str
+
+
+class DecideResponse(PromiseApprovalResponse):
+    """The receipt for the owner's recorded answer."""
 
 
 class MergeOnlyLimitResponse(PromiseApprovalResponse):

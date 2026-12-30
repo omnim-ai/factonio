@@ -165,6 +165,28 @@ def read(stream: str) -> list[Event]:
             return _events(db, stream)
 
 
+def histories(event_type: str, *, unanswered_by: str | None = None) -> dict[str, list[Event]]:
+    """One snapshot of matching streams. Skip completed streams before decoding any history on a tick."""
+    with _guard() as path:
+        if path is None:
+            return {}
+        with _snapshot(path) as db:
+            names = db.execute("SELECT DISTINCT stream FROM events WHERE type=? AND id NOT IN "
+                               "(SELECT cause FROM events WHERE type=? AND cause IS NOT NULL)",
+                               (event_type, unanswered_by))
+            return {name: _events(db, name) for (name,) in names}
+
+
+def latest_id() -> str | None:
+    """Change-feed anchor, including when a backup replaces the current history."""
+    with _guard() as path:
+        if path is None:
+            return None
+        with _snapshot(path) as db:
+            row = db.execute("SELECT id FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+            return str(row[0]) if row else None
+
+
 def append(stream: str, build: Callable[[list[Event]], Iterable[New]]) -> list[Event]:
     check_stream(stream)
     with _guard(create=True) as path:

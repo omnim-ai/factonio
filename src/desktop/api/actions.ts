@@ -44,7 +44,7 @@ export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.
 
 /** The owner decisions shown with their own inbox item, whose served context names the whole target: never repeated beside
  * another need or in the Design step. */
-const OWNER_GATES: ReadonlySet<string> = new Set(['plan_decision', 'promise_approval', 'merge_only_limit'])
+const OWNER_GATES: ReadonlySet<string> = new Set(['plan_decision', 'promise_approval', 'merge_only_limit', 'decide'])
 export const isOwnerGate = (action: Pick<ActionV2, 'kind'>): boolean => OWNER_GATES.has(action.kind)
 
 export type ActionOutcome =

@@ -15,7 +15,7 @@ ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
     "recheck_blocker", "record_retry_decision", "plan_decision", "promise_approval", "merge_only_limit",
-    "rerun_specialist",
+    "rerun_specialist", "decide",
 )
 WHY_MAX_LENGTH = 4000
 COVERS_UNAVAILABLE = "What failed is not available here; read the review before countersigning."
@@ -52,6 +52,11 @@ def plan_decision_action(*, pins: dict[str, Pin], label: str, consequence: str, 
     asked = text_input("why", "What should change", multiline=True, max_length=WHY_MAX_LENGTH, initial=recorded)
     return _owner_action("plan_decision", "/v2/plan-decision", pins, label, consequence, [asked] if feedback else [],
                          disabled_reason)
+
+
+def decide_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
+    note = text_input("note", "Note (optional)", multiline=True, required=False, max_length=WHY_MAX_LENGTH)
+    return _owner_action("decide", "/v2/decide", pins, label, consequence, [note])
 
 
 def promise_approval_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:

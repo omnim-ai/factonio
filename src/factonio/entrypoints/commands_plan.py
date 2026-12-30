@@ -87,6 +87,55 @@ def _confirmed(terms: Terms, effect: str, submit: Callable[[str], Any], check: s
         emit_error_and_exit(f"Interrupted after submitting; it may have been recorded. Check with `{check}`.", as_json)
 
 
+def _render_question(row: dict[str, Any]) -> str:
+    lines = [f"{row['workstream']} · {row['question_id']}", f"Question: {row['question']!r}", f"Why: {row['why']!r}"]
+    if row["blocks"]:
+        lines.append(f"Blocked: {row['blocks']!r}")
+    for item in row["options"]:
+        recommended = " (recommended)" if item["id"] == row["recommended"] else ""
+        lines.append(f"  {item['id']}{recommended}: {item['label']!r} — {item['consequence']!r}")
+    return "\n".join(lines) + "\n"
+
+
+def handle_questions(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..ledger.questions import all_questions
+    from ..orchestrator.decisions import finished
+
+    open_questions = [q for q in all_questions() if not q.end]
+    waiting = {stream for stream in {q.asked.stream for q in open_questions} if not finished(stream)}
+    rows = [q.view() for q in open_questions if q.asked.stream in waiting]
+    if as_json:
+        emit_json({"ok": True, "questions": rows})
+    else:
+        _show("\n".join(map(_render_question, rows)) or "No open questions.\n", sys.stdout, as_json)
+
+
+def handle_decide(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..ledger.questions import all_questions
+    from ..orchestrator.decisions import confirmation, decide, finished
+
+    display = sys.stderr if as_json else sys.stdout
+    caller, _ = _require_owner("Answering a question", display, as_json)
+    q = next((q for q in all_questions() if q.asked.id == args.question), None)
+    if q is None:
+        emit_error_and_exit("Unknown question. Check `hermes factonio questions`.", as_json)
+    if not q.end and finished(q.asked.stream):
+        emit_error_and_exit("This Workstream is finished. No answer is needed.", as_json)
+    try:
+        chosen = q.option(args.option)
+        fields = (q.asked.stream, q.asked.id, args.option, args.note, q.asked.data["digest"])
+        _show(_render_question(q.view()), display, as_json)
+        effect = f"Record {chosen['label']!r} with note {args.note!r} and tell the session that asked."
+        result = _confirmed(confirmation(*fields), effect, lambda typed: decide(*fields, caller, typed=typed),
+                            "hermes factonio questions", display, as_json)
+    except (ValueError, PermissionError) as exc:
+        emit_error_and_exit(exc, as_json)
+    if as_json:
+        emit_json({"ok": True, **result})
+    else:
+        print(f"Answer recorded: {result['decision_id']}")
+
+
 def _status_command(plan: Plan) -> str:
     return f"hermes factonio plan status {plan.target.repository} {plan.target.workstream}"
 

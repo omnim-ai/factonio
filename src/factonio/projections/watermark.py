@@ -2,8 +2,8 @@
 
 The watermark is the newest non-heartbeat `kanban.db` ``task_events`` id (``k``), the newest `trail.db` ``decisions``
 rowid (``t``), ``os.stat`` fingerprints (``f``) of `pr-gates/` with `publish-bases/`, `repos.json`, `harness_approvals.json` and the root
-`config.yaml`, and the lineage (``l``) of both databases. Every store is opened read-only (``mode=ro``, or
-``query_only`` in `_pinned`); nothing is created, migrated, locked for writing or spawned.
+`config.yaml`, the latest ledger event id fingerprint, and the lineage (``l``) of both board and Trail. Every store is read-only (``mode=ro``, or
+``query_only`` in a pinned snapshot). Nothing is created, migrated, locked for writing or spawned.
 
 Lineage: per database, ``<store>i`` digests the file's ``(st_dev, st_ino)`` and ``<store>a`` anchors the row at the
 watermark's own maximum (the ``k`` event / ``t`` decision). Both are stable across appends, WAL writes and checkpoints;
@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from .. import trail
+from .. import ledger, trail
 from ..config.config import get_root_hermes_home_path, repos_store_path
 from ..foundation.shared_reads import StoreChangedError as StoreChangedError, guarded_ro, overlapping_read
 from ..foundation.store_kanban import (
@@ -41,8 +41,8 @@ from ..trail.store import busy_timeout_ms, enrich as enrich, query_trail_ro, tra
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 512
-# Fingerprinted sources: `harness_approvals.json`, root `config.yaml`, `pr-gates/` with `publish-bases/`, `repos.json`.
-FINGERPRINT_KEYS: tuple[str, ...] = ("a", "c", "g", "r")
+# Fingerprinted sources: approvals, root config, latest ledger event, gates with publish bases, and repositories.
+FINGERPRINT_KEYS: tuple[str, ...] = ("a", "c", "e", "g", "r")
 # Lineage of `kanban.db` (``k*``) and `trail.db` (``t*``): ``a`` = anchor row digest, ``i`` = file identity digest.
 LINEAGE_KEYS: tuple[str, ...] = ("ka", "ki", "ta", "ti")
 ABSENT = "0"
@@ -117,10 +117,15 @@ def _observations_fingerprint() -> str:
 
 
 def read_fingerprints() -> tuple[tuple[str, str], ...]:
-    """``os.stat``-only fingerprints of the file-backed sources (``ABSENT`` when missing; ``OSError`` otherwise)."""
+    """File fingerprints and the latest committed ledger event, including writes still in the WAL."""
+    try:
+        latest = ledger.latest_id()
+    except ledger.LedgerUnavailable as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return (
         ("a", _file_fingerprint(_plugin_data_dir() / APPROVALS_FILE)),
         ("c", _file_fingerprint(get_root_hermes_home_path() / "config.yaml")),
+        ("e", _digest(latest) if latest else ABSENT),
         ("g", _observations_fingerprint()),
         ("r", _file_fingerprint(repos_store_path())),
     )

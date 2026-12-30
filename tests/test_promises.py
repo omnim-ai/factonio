@@ -614,6 +614,7 @@ class TestTheRecord(PromiseCase):
 
 # Where the rest of a promise is tested today, because this driver has no GitLab, panel, stack or past work.
 ELSEWHERE = {
+    "S7": ["test_owner_questions.test_any_option_can_be_chosen_with_a_note_and_the_question_is_gone"],
     "S14": ["test_forge_contracts.test_land_change_exact_head_merge"],
     "S15": ["test_land_gate_wiring.test_merge_pr_refuses_an_untracked_change_then_lands_a_required_pass"],
     "S18": ["test_v2_insights.test_tiles_are_sums_of_bucket_terms_with_previous_and_delta",
