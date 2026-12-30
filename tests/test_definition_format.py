@@ -30,6 +30,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.foundation.run_files import DOCUMENT_MAX_BYTES  # noqa: E402  (path set above)
 from factonio.foundation.vocabulary import DEFERRED_CRITERIA_KINDS  # noqa: E402  (path set above)
+from factonio.projections.dependencies import parse_task_dag  # noqa: E402  (path set above)
 from factonio.verification import definition as typed  # noqa: E402  (path set above)
 from factonio.verification.definition.model import FORGE_OUTCOMES  # noqa: E402  (path set above)
 
@@ -422,6 +423,23 @@ class TestRefusals(unittest.TestCase):
                     _decode(plan)
                 else:
                     self.refused(plan, "definition_cycle")
+
+    def test_a_task_dag_and_a_definition_accept_the_same_graphs(self):
+        ids, accepted = ("save", "load", "help"), 0
+        for chosen in itertools.product((False, True), repeat=9):
+            needs = {a: [b for b, edge in zip(ids, chosen[3 * i:3 * i + 3], strict=True) if edge] for i, a in enumerate(ids)}
+            ends = any(all(order.index(b) < order.index(a) for a in ids for b in needs[a]) for order in itertools.permutations(ids))
+            accepted += ends
+            plan = _edited(lambda p, needs=needs: [u.update(depends_on=needs[u["id"]]) for u in p[U]])
+            dag = "## Task DAG\n" + "".join(f"- `{a}`: x (depends on: {', '.join(needs[a]) or 'none'})\n" for a in ids)
+            with self.subTest(needs=needs):
+                if ends:
+                    self.assertEqual({u.id: u.depends_on for u in _decode(plan).units}, {a: frozenset(needs[a]) for a in ids})
+                    self.assertEqual(parse_task_dag(dag), [(n, a, [ids.index(b) + 1 for b in needs[a]]) for n, a in enumerate(ids, 1)])
+                else:
+                    self.refused(plan, "definition_cycle")
+                    self.assertIsNone(parse_task_dag(dag))
+        self.assertEqual(accepted, 25)
 
     def test_unit_limit_and_a_long_chain(self):
         def chain(count: int) -> dict[str, Any]:

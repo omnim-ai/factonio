@@ -6,6 +6,7 @@ it to their own error surface. Every SHA check in Factonio goes through `FULL_SH
 
 from __future__ import annotations
 
+import graphlib
 import hashlib
 import json
 import re
@@ -25,6 +26,15 @@ def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(fields) != len(pairs):
         raise ValueError("duplicate JSON key")
     return fields
+
+
+def is_acyclic(parents: Mapping[Any, frozenset[Any] | list[Any]]) -> bool:
+    """Whether no node of ``{node: its direct prerequisites}`` leads back to itself."""
+    try:
+        graphlib.TopologicalSorter(parents).prepare()
+    except graphlib.CycleError:
+        return False
+    return True
 
 
 _HOLD_DEPTH_LIMIT = 8

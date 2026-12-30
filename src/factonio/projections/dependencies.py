@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.validators import MAX_PLAN_UNITS, UNIT_SLUG_RE
+from ..foundation.validators import MAX_PLAN_UNITS, UNIT_SLUG_RE, is_acyclic
 from ..foundation.vocabulary import contains_holdout_reference
 from ..metrics.workstream_summary.core import norm_phase
 from ..verification.rounds import card_age_key
@@ -154,17 +154,6 @@ def _parents(items: Sequence[_Item], numbers: Sequence[int]) -> Optional[list[li
     return out
 
 
-def _acyclic(parents: Sequence[Sequence[int]]) -> bool:
-    remaining = {i: set(p) for i, p in enumerate(parents)}
-    while remaining:
-        ready = [i for i, p in remaining.items() if not p & remaining.keys()]
-        if not ready:
-            return False
-        for i in ready:
-            del remaining[i]
-    return True
-
-
 def parse_task_dag(text: Any) -> Optional[list[tuple[int, str, list[int]]]]:
     """``(number, slug, direct parent numbers)`` of each Task DAG node in specification order, else ``None``: no
     usable section, a non-blank line that is not a node (`_items`), an unparsable reference, numbers mixed with
@@ -179,7 +168,7 @@ def parse_task_dag(text: Any) -> Optional[list[tuple[int, str, list[int]]]]:
     if len(set(numbers)) != len(items) or len({item.slug for item in items}) != len(items):
         return None
     parents = _parents(items, numbers)
-    if parents is None or not _acyclic(parents):
+    if parents is None or not is_acyclic(dict(enumerate(parents))):
         return None
     return [(numbers[i], item.slug, [numbers[j] for j in parents[i]]) for i, item in enumerate(items)]
 
