@@ -164,9 +164,14 @@ _SPAWN_BUILD_TOOL = ToolSpec(
 
 
 def _tool_spawn_merge_only_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    from ..orchestrator.merge_only import spawn_merge_only
+    from ..orchestrator import decisions
+    from ..orchestrator.merge_only import limit_facts, spawn_merge_only
 
-    return spawn_merge_only(args, session_id=kwargs.get("session_id"))
+    result = spawn_merge_only(args, session_id=kwargs.get("session_id"))
+    if row := result.pop("pending", None):
+        asked = decisions.ask(row["workstream"], "merge_only", limit_facts(row), row["evidence"]["session"] or None)
+        result.update(request_id=asked["question_id"], directive=asked.get("directive"))
+    return result
 
 
 _SPAWN_MERGE_ONLY_BUILD_TOOL = ToolSpec(

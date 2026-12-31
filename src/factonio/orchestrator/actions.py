@@ -15,7 +15,7 @@ from ..foundation.store_kanban import gate_state, open_board_ro, resolve_kanban_
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
 from ..repos import Publication
-from . import Repair
+from . import Repair, WorkerRelease, guarded_resume
 from ..runtime.decision_host import keyed_route
 
 
@@ -78,7 +78,7 @@ def _revision(request: Event, events: list[Event]) -> Action:
 
 
 _HANDLERS: dict[str, Callable[[Event, list[Event]], Action]] = {
-    "plan": _revision, "design": _revision,
+    "plan": _revision, "design": _revision, "worker_question": WorkerRelease,
     "tell_session": Notice, "publish": Publication, "retry_limit": Repair, "promise_change": Repair,
 }
 
@@ -145,13 +145,16 @@ def claimed(request: Event) -> dict[str, Any]:
     return action.result
 
 
-def run(request: Event, board: str | None = None) -> None:
+def run(request: Event, board: str | None = None) -> bool:
+    """Try ``request`` once. False when a pause held it: that was no attempt, so the first turn after the pause makes one."""
     try:
         with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board_ro(board) as conn:
-            if request.stream.startswith("repo:") or gate_state(conn, request.stream) is None:
-                claimed(request)
+            if not request.stream.startswith("repo:") and gate_state(conn, request.stream) is not None:
+                return False
+            claimed(request)
     except (StateUnknown, OSError, sqlite3.Error, ValueError, KeyError, TypeError, StopIteration):
         logging.getLogger(__name__).warning("Could not confirm delivery of action %s", request.id)
+    return True
 
 
 def after_commit(request: Event, *, desktop: bool = False) -> None:
@@ -184,11 +187,18 @@ def receipt(stream: str, decision: str, replayed: bool) -> dict[str, Any]:
                for e in events if e.cause == decision and e.type == "action.requested"]
     if not started:
         return {"message": text, "delivery": None}
-    request, end = next((pair for pair in started if not pair[1]), started[0])  # one that is still owed decides
+    # What was refused matters most, then what is still owed.
+    request, end = min(started, key=lambda pair: 1 if not pair[1] else 2 if pair[1].data["outcome"] == "done" else 0)
     state = "pending" if not end else "done" if end.data["outcome"] == "done" else "refused"
     kind, card = request.data["kind"], end.data.get("result", {}).get("card_id") if end else None
     phase = {"plan": "Define", "design": "Design"}.get(kind)
-    if kind == "tell_session":
+    if kind == "worker_question":
+        if state == "pending":
+            said = ("The Card is waiting. Factonio will try again automatically." if guarded_resume.host_supported()
+                    else guarded_resume.WAIT_FOR_HOST)
+        else:
+            said = "The Card resumed." if state == "done" else "The Card no longer waits for this answer."
+    elif kind == "tell_session":
         said = f"The session{'s were' if len(started) > 1 else ' was'} notified." if state == "done" else "Notification is pending. You can continue in that Workstream's chat."
     elif state == "pending":
         said = f"Delivery to {phase} is pending." if phase else "What it starts is still pending. Factonio tries again by itself."
@@ -221,7 +231,8 @@ def _drain(board: str | None, check_questions: Callable[[], None]) -> None:
             del _next_check[key]
         for key, request in owed.items():
             if time.monotonic() >= _next_check.get(key, 0):
-                run(request, board)
+                if not run(request, board):
+                    continue
                 # New actions: every tick. Older ones: once a minute per hour, capped at fifteen minutes.
                 age = time.time() - parse_iso(request.at).timestamp()
                 _next_check[key] = time.monotonic() + min(900, max(0, age // 60))

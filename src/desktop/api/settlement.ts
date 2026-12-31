@@ -94,6 +94,41 @@ export class Settlements {
     log.listen(answer => this.onRead(answer))
   }
 
+  // A Card can ask again on the same row. Only the first fresh read can link the
+  // just-submitted question to its successor. Never carry that notice to a third.
+  private readonly submissions = new Map<string, { id: string; at: number; checking: boolean; earlier?: string }>()
+
+  submittedQuestion(item: string) { return this.submissions.get(item)?.id }
+  earlierQuestion(id: string) { return [...this.submissions.values()].find(s => s.id === id)?.earlier }
+
+  submitted(question: string) {
+    const at = this.log.mark()
+    for (const [, data] of this.log.latest()) {
+      for (const row of asksIn(data)) {
+        if (row.actions.some(a => a.kind === 'decide' && a.pins['question'] === question)) {
+          boundedSet(this.submissions, row.id, { id: question, at, checking: true }, KEPT)
+        }
+      }
+    }
+  }
+
+  private checkList(answer: ReadAnswer) {
+    const list = this.log.inboxes.find(i => i.started === answer.started)
+    if (!list) return false
+    const rows = new Map(asksIn(list.data).map(row => [row.id, row.actions.find(a => a.kind === 'decide')?.pins['question']]))
+    for (const [key, link] of this.submissions) {
+      if (list.started <= link.at || (list.scope === 'session' && !rows.has(key))) continue
+      const id = rows.get(key)
+      if (typeof id === 'string' && id !== link.id) {
+        this.submissions.set(key, { id, at: list.started, checking: false, ...(link.checking ? { earlier: link.id } : {}) })
+      } else {
+        link.at = list.started
+        link.checking = false
+      }
+    }
+    return true
+  }
+
   /** Record a 2xx; the caller announces the change. */
   record(action: ActionV2, receipt: string, topic: string | undefined): void {
     const id = actionId(action)
@@ -221,7 +256,8 @@ export class Settlements {
 
   private onRead(answer: ReadAnswer): void {
     const offers = this.entries.size > 0 && answer.ok ? offersIn(answer.data) : []
-    let moved = false
+    // Other mounted Inbox lists may still be showing an older question on the same row.
+    let moved = this.checkList(answer)
     for (const [decision, e] of [...this.entries]) {
       if (answer.started <= e.since) continue
       if (!e.repeats && !this.log.superseded(answer)) {

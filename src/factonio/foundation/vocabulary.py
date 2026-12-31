@@ -27,10 +27,8 @@ DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
 LEGACY_DESIGN_PROVIDERS: tuple[str, ...] = ("auto",)
 DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
-# A further merge-only Build past the cap: the question, and the owner's one answer (`hermes factonio merge-only-limit`).
+# The admission request that obliges the dispatcher to ask the owner.
 MERGE_ONLY_REQUEST = "merge_only_request"
-MERGE_ONLY_CHOICE = "merge_only_choice"
-MERGE_ONLY_DECISIONS = (MERGE_ONLY_REQUEST, MERGE_ONLY_CHOICE)
 # One accepted replacement of a specialist reviewer's attempt (`verification.rounds`), and one attempt's
 # result as its Card run ended (`repos.specialist_results`: audit only, never read by a gate).
 RERUN_SPECIALIST_DECISION = "rerun_specialist"

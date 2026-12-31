@@ -288,16 +288,37 @@ const countOutside = <T,>(d: T & {}, spent: number): T =>
 const spentIn = (executor: ReturnType<typeof useActionExecutor>, data: unknown): number =>
   (isInbox(data) ? inLane(data.items, 'needs_you').length - executor.pending(data.items).length : 0)
 
+/** Keep a list's membership and order, but never show an older question on the same row.
+ * Only the global list can say the row is gone. A chat's list only speaks for rows it includes. */
+function currentQuestions<T>(reads: ReturnType<typeof readLogFor>['inboxes'], data: T): T {
+  if (!isInbox(data)) return data
+  const lists = reads.flatMap(({ data: box, scope }) => isInbox(box) ? [{ scope, byId: new Map(box.items.map(i => [i.id, i])) }] : [])
+  if (!lists.length) return data
+  const items = data.items.flatMap(row => {
+    if (!row.actions?.some(a => a.kind === 'decide')) return [row]
+    for (const list of lists) {
+      const current = list.byId.get(row.id)
+      if (current) return [current.in_session === row.in_session ? current : { ...current, in_session: row.in_session }]
+      if (list.scope === 'global') return []
+    }
+    return [row]
+  })
+  if (items.length === data.items.length && items.every((i, index) => i === data.items[index])) return data
+  const removed = inLane(data.items, 'needs_you').length - inLane(items, 'needs_you').length
+  return countInbox({ ...data, items }, removed)
+}
+
 /** A `/v2` query kept fresh by the feed: `paused` means show cached content with the paused note. */
 export function useV2Query<T>(ctx: PluginContext, opts: Omit<UseQueryOptions<T>, 'refetchInterval'>): { query: UseQueryResult<T>; paused: boolean } {
   const { health } = useStatusQuery(ctx)
   const executor = useActionExecutor(ctx)
   const { queryKey, queryFn } = opts
-  const query = useQuery<T>({ ...opts, queryFn: context => readLogFor(ctx).track(queryKey, () => queryFn(context)), refetchInterval: pollInterval(health) })
-  const { data } = query
+  const raw = useQuery<T>({ ...opts, queryFn: context => readLogFor(ctx).track(queryKey, () => queryFn(context)), refetchInterval: pollInterval(health) })
   const key = JSON.stringify(queryKey)
   const log = readLogFor(ctx)
-  useEffect(() => { log.shown(key, data) }, [log, key, data])
+  useEffect(() => { log.shown(key, raw.data) }, [log, key, raw.data])
+  const data = useMemo(() => currentQuestions(log.inboxes, raw.data), [log.inboxes, raw.data])
+  const query = data === raw.data ? raw : { ...raw, data }
   const outside = isInbox(data) ? executor.countedOutside(queryKey, data.items) : 0
   return { query: useCounted(useCounted(query, spentIn(executor, data), countInbox), outside, countOutside), paused: health.state === 'paused' }
 }

@@ -160,7 +160,7 @@ const IV_MISSING = IV_MISSING_ROWS.map(([id, card, title, provenance, reason, te
     runs: [ivRun(1, 'blocked', 33 + i * 7, 'Stopped on a question for the owner')], meta: { run_id: 5111 + i, request_id: provenance === 'legacy' ? null : `d_55d0a9e31b7${i}` } }) };
 });
 
-// --- answer: two similar questions the owner answers in place (`projections/worker_answers.py`) ---
+// Two similar questions the owner answers in place.
 const IV_EXPORT_WS = 'acme-payments-api-export-budget';
 const IV_EXPORT_CARD = 't_9a27c5e1';
 const IV_EXPORT_TITLE = 'Define: time budget for the ledger export';
@@ -169,13 +169,10 @@ const IV_EXPORT_OPTIONS = [
   { id: 'month-and-year', label: 'Monthly and yearly exports', recommended: false,
     consequence: 'Two contracts, about 4 minutes per run. The yearly export is over budget today, so the gate fails until it is made faster.' },
 ];
-const ivAction = (id, kind, label, effect, key, pins) => v2Action({ kind, label, consequence_label: effect, endpoint: `/v2/inbox/${id}/answer`, confirmation: 'none',
-  pins: { request_key: key, ...pins, intent: V2_HEAD.slice(0, 8).repeat(8) } });
 const ivAnswerable = (item, goal, options) => ({ ...item, intervention: { ...item.intervention, goal, answer: null, options },
-  actions: options.map(o => ivAction(item.id, 'answer_worker', 'Send', 'Click Send to post that answer as a comment and resume only this Card.', item.intervention.request_key, { op: 'answer', option_id: o.id })) });
-/** `item` once `option` was saved for it and its Card was not resumed. */
-const ivSaved = (item, option) => ({ ...item, intervention: { ...item.intervention, answer: { option_id: option.id, label: option.label }, responses: [] },
-  actions: [ivAction(item.id, 'resume_worker', 'Retry resume', 'Retries only this Card. No new answer or comment.', item.intervention.request_key, { op: 'resume' })] });
+  actions: options.map(o => v2Action({ kind: 'decide', label: o.label, consequence_label: o.consequence, endpoint: '/v2/decide', confirmation: 'confirm',
+    pins: { stream: item.workstream, question: 'e_' + item.id.slice(-12), option: o.id, digest: item.id.slice(-16).repeat(4) },
+    inputs: [{ name: 'note', label: 'Note (optional)', type: 'multiline', required: false, max_length: 4000, initial: null }] })) });
 const IV_ANSWER = ivAnswerable(IV_DECISION, 'Cold-start budget for the sidebar', IV_OPTIONS);
 const IV_EXPORT = ivAnswerable(ivItem('reply_blocked-9a27c5e1d04b6f38', IV_EXPORT_CARD, IV_EXPORT_TITLE, { workstream: IV_EXPORT_WS, repo: 'acme-payments-api',
   created_ms: ivAgo(22), sentence: IV_SENTENCE.decision, context: 'Needs the owner\u2019s choice of export sizes.',
@@ -184,20 +181,15 @@ const IV_EXPORT = ivAnswerable(ivItem('reply_blocked-9a27c5e1d04b6f38', IV_EXPOR
     recommendation: { option_id: 'month-only', why: 'It is the one people wait for, and it passes today.' },
     responses: [...IV_EXPORT_OPTIONS.map(o => ({ id: o.id, label: `Draft answer: ${o.label}`, effect: IV_EFFECT, draft: `${ivHead(IV_EXPORT_CARD, IV_EXPORT_TITLE)}\nDecision: ${o.label}\n\nNotes: `,
       generic: false })), ivGeneric(IV_EXPORT_CARD, IV_EXPORT_TITLE)] }) }), 'Month-end export that finance can wait for', IV_EXPORT_OPTIONS);
-/** The scene's items after its posts so far, and the answer to `POST .../answer` (its body: `bootPlugin`'s request log). */
 function ivAnswerState() {
   let items = [IV_ANSWER, IV_EXPORT];
-  const post = (route) => {
-    const item = items.find(i => route === `/v2/inbox/${i.id}/answer`);
-    const body = (globalThis.__harnessRequests ?? []).at(-1)?.body;
-    const option = item?.intervention.options.find(o => o.id === body?.option_id);
-    if (item === undefined || (body?.op !== 'resume' && option === undefined)) return ivClosed();
-    if (item.id === IV_EXPORT.id && body.op === 'answer') {
-      items = items.map(i => (i === item ? ivSaved(item, option) : i));
-      return Promise.reject({ status: 409, body: { detail: { code: 'resume_pending', message: 'Your answer is saved, but this attempt did not resume the Card.' } } });
-    }
-    items = items.filter(i => i !== item);
-    return { ok: true };
+  const questions = new Map(items.map(item => [item.actions[0].pins.question, questionRoutes(item, () => { items = items.filter(i => i !== item); })]));
+  const post = route => {
+    const id = route === '/v2/decide' ? globalThis.__harnessRequests?.at(-1)?.body?.question : route.split('/').at(-1);
+    const result = questions.get(id)?.(route);
+    if (!result) return ivClosed();
+    if (!result.intervention?.answer) return result;
+    return { ...result, sentence: id === IV_EXPORT.actions[0].pins.question ? 'The Card is waiting. Factonio will try again automatically.' : 'The Card resumed.' };
   };
   return { read: () => [items, Object.fromEntries(items.map(i => [i.id, i.id === IV_DECISION_ID ? { ...IV_DECISION_DETAIL, item: i } : ivDetail(i)])), items.map(i => i.id)], post };
 }
@@ -244,14 +236,14 @@ export function interventionScene(scene, surface, check = 'not_checked') {
     const [items, details] = read();
     if (route === '/status') {
       const inbox = railInbox(new URLSearchParams(query).get('scope') === 'session' ? 'session' : 'global', items);
-      return { ...base, attention: { ...base.attention, need_you_count: inbox.summary.need_you_count, preview: inbox.summary.preview, maintenance_count: 0 } };
+      return { ...base, capabilities: answers ? [...base.capabilities, 'v2_question', 'decide'] : base.capabilities, attention: { ...base.attention, need_you_count: inbox.summary.need_you_count, preview: inbox.summary.preview, maintenance_count: 0 } };
     }
     if (route === IV_RECHECK_PATH && scene === 'recovery') {
       state = 'present';
       checkedMs = Date.now();
       return { ok: true, check: state, checked_ms: checkedMs, throttled: false };
     }
-    if (answers !== undefined && route.endsWith('/answer')) return answers.post(route);
+    if (answers !== undefined && (route === '/v2/decide' || route.startsWith('/v2/questions/'))) return answers.post(route);
     if (route.startsWith('/v2/inbox/')) return details[decodeURIComponent(route.slice('/v2/inbox/'.length))] ?? ivClosed();
     // Its Workstreams record no human decision yet (`human_decision_count` 0): an empty Ledger.
     if (route === '/v2/trail') return { ...V2_TRAIL, items: [], total_count: 0, facets: { by_category: {}, by_repo: {}, by_result_tone: {}, by_actor_kind: {} } };

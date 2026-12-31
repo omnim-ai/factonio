@@ -43,6 +43,10 @@ def handoff_question(**kwargs: Any) -> bool:
         elif phase == "define" and card["status"] in ("blocked", "triage") and amendment_stamps(card["body"])[1]:
             kind = "promise_change"
             facts = repair_facts(stream, kind, card_id, parse_unit_slug(card["body"]), local=True)
+        elif card["status"] == "blocked":
+            from .worker_questions import worker_facts
+            kind = "worker_question"
+            facts = worker_facts(stream, card_id)
         else:
             return False
         if not facts or facts["card_id"] != card_id:
@@ -55,9 +59,26 @@ def handoff_question(**kwargs: Any) -> bool:
         return False
 
 
+def _missed_limits() -> None:
+    from ..ledger.store import asked_limits
+    from ..trail import merge_only_rows
+    from ..verification.merge_only import open_questions
+    from . import limit_facts
+
+    if pending := open_questions(merge_only_rows()):
+        seen = asked_limits()
+        for row in pending:
+            if row["id"] not in seen:
+                try:
+                    decisions.ask(row["workstream"], "merge_only", limit_facts(row), row["evidence"]["session"] or None)
+                except Conflict:
+                    continue
+
+
 def _missed_handoffs(current: _Stamps) -> None:
     """Recover a lost hook without rereading completed Workstreams or polling the forge."""
     command_questions.recover()
+    _missed_limits()
     candidates = handoff_candidates()
     if not candidates:
         return

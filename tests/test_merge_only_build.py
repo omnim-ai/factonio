@@ -124,13 +124,28 @@ def retries() -> int:
     return int(thread_cards(_board(), workstream=WS)["workstreams"][WS]["units"]["u1"]["retries"])
 
 
-def answer(request_id: str, choice: str, *, typed: Optional[str] = None, shown: Any = None, fx: Any = None) -> str:
-    from factonio.orchestrator.merge_only import read_limit_request, record_limit_choice
+def limit_question(identity: str) -> Any:
+    from factonio import ledger
+    from factonio.ledger.questions import questions
 
-    question = shown or read_limit_request(request_id)[0]
-    code = intent_digest(core.choice_terms(question, choice))[:INTENT_PREFIX_CHARS]
-    with mock.patch("factonio.repos._run_gh", fx.forge):
-        return record_limit_choice(question, choice, typed=code if typed is None else typed, caller=OWNER, support=SUPPORT)
+    return questions(ledger.read(WS))[identity]
+
+
+def answers(identity: str) -> list[str]:
+    from factonio import ledger
+
+    return [e.data["option"] for e in ledger.read(WS) if e.type == "decision.made" and e.cause == identity]
+
+
+def answer(request_id: str, choice: str, *, typed: Optional[str] = None, shown: Any = None, fx: Any = None,
+           caller: Caller = OWNER, note: str = "") -> str:
+    from factonio.orchestrator import decisions
+
+    question = shown or limit_question(request_id)
+    fields = (WS, request_id, choice, note, question.asked.data["digest"])
+    code = intent_digest(decisions.confirmation(*fields))[:INTENT_PREFIX_CHARS]
+    with mock.patch("factonio.repos._run_gh", fx.forge), mock.patch.object(decisions.host, "support", return_value=SUPPORT):
+        return decisions.decide(*fields, caller, typed=code if typed is None else typed)["decision_id"]
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -571,7 +586,7 @@ class TestMergeOnlyLimit(_Case):
             res = ask(fx, "mo-3", card_id=source)
             self.assertEqual({k: res[k] for k in ("ok", "blocked_by", "count_used", "review_command")},
                              {"ok": False, "blocked_by": "merge_only_limit", "count_used": 2,
-                              "review_command": f"hermes factonio merge-only-limit {res['request_id']}"})
+                              "review_command": "hermes factonio questions"})
             # Another delivery key or reason asks nothing new.
             for key, over in (("mo-3", {}), ("mo-4", {}), ("mo-5", {"reason": "formal_reproof"})):
                 self.assertEqual(ask(fx, key, card_id=source, **over)["request_id"], res["request_id"])
@@ -673,19 +688,19 @@ class TestMergeOnlyLimitGrant(_Case):
             yield fx, source, ask(fx, "mo-3", card_id=source)["request_id"]
 
     def test_limit_grant_admits_exactly_one_build_and_the_next_one_asks_again(self):
-        from factonio.orchestrator.merge_only import read_limit_request
+        from factonio.orchestrator.decisions import read_question
 
         with self.asked() as (fx, source, request_id):
-            before, shown = (len(cards()), retries()), read_limit_request(request_id)[0]
+            before, shown = (len(cards()), retries()), limit_question(request_id)
             choice_id = answer(request_id, "grant", fx=fx)
             self.assertEqual((len(cards()), retries()), before)
-            self.assertIsNone(read_limit_request(request_id)[1]["admitted_card_id"])
+            self.assertIsNone(read_question(request_id)["admitted_card_id"])
             res = ask(fx, "mo-3", card_id=source)
             self.assertEqual((res["ok"], res["count_used"], res["retry_cost"], res["reverify_required"]), (True, 3, 0, True), res)
             [row] = [r for r in _trail_rows("spawn_build") if r["evidence"]["count_used"] == 3]
             self.assertEqual((row["evidence"]["request_id"], row["evidence"]["choice_id"]), (request_id, choice_id))
-            view = read_limit_request(request_id)[1]
-            self.assertEqual((view["choice"], view["admitted_card_id"]), ("grant", res["task_id"]))
+            view = read_question(request_id)
+            self.assertEqual((view["option"], view["admitted_card_id"]), ("grant", res["task_id"]))
             self.assertTrue(ask(fx, "mo-3", card_id=source)["replayed"])
             self.assertFalse(ask(fx, "mo-again", card_id=source)["ok"])
             finish(res["task_id"], integrate(fx))
@@ -704,9 +719,9 @@ class TestMergeOnlyLimitGrant(_Case):
                 res = ask(fx, key, card_id=source)
                 self.assertEqual((res["ok"], res["request_id"]), (False, request_id))
                 self.assertIn("declined", res["error"])
-            with self.assertRaisesRegex(core.MergeOnlyRefused, "already answered: decline"):
+            with self.assertRaisesRegex(ValueError, "different answer"):
                 answer(request_id, "grant", fx=fx)
-            self.assertEqual(len(_trail_rows("merge_only_choice")), 1)
+            self.assertEqual(answers(request_id), ["decline"])
         with self.asked() as (fx, source, request_id):
             answer(request_id, "grant", fx=fx)
             self.assertIn("another request", ask(fx, "mo-3", card_id=source, reason="formal_reproof")["error"])
@@ -741,7 +756,8 @@ class TestMergeOnlyLimitGrant(_Case):
             self.assertEqual((res["ok"], res["count_used"]), (True, 3), res)
 
     def test_limit_grant_question_shows_every_earlier_admission(self):
-        from factonio.orchestrator.merge_only import read_limit_request
+        from factonio.ledger.questions import bound_terms
+        from factonio.verification.decision_host import terms_digest
 
         with self.asked() as (fx, source, request_id):
             for n in (3, 4):
@@ -753,50 +769,53 @@ class TestMergeOnlyLimitGrant(_Case):
             rows = sorted(_trail_rows("spawn_build"), key=lambda r: r["evidence"]["count_used"])
             history = [{"card_id": r["card_id"], "decision_id": r["id"], "choice_id": r["evidence"]["choice_id"]} for r in rows]
             self.assertEqual(([h["choice_id"] is None for h in history], history[3]["choice_id"]), ([True, True, False, False], choice))
-            shown = json.loads(_cli()("merge-only-limit", request_id, "--json")[1])
-            self.assertEqual((shown["admissions"], shown["count_used"], shown["earlier_card_ids"], shown["source_card_id"]),
+            [shown] = json.loads(_cli()("questions", "--json")[1])["questions"]
+            self.assertEqual(shown["question_id"], request_id)
+            data = limit_question(request_id).asked.data
+            terms = data["facts"]["terms"]
+            self.assertEqual((terms["history"], terms["count_used"], terms["earlier_card_ids"], terms["source_card_id"]),
                              (history, 4, [h["card_id"] for h in history[:2]], source))
-            question, view = read_limit_request(request_id)
-            text = core.render_question(view)
+            text = shown["why"]
             for n, h in enumerate(history, 1):
                 self.assertIn(f"{n}. {h['card_id']}, admitted by {h['decision_id']}", text)
             # The typed confirmation covers the shown history.
-            terms = question["evidence"]["terms"]
-            other = {**question, "evidence": {"terms": {**terms, "history": history[:3]}}}
-            self.assertNotEqual(intent_digest(core.choice_terms(question, "grant")), intent_digest(core.choice_terms(other, "grant")))
+            other = dict(data, facts=dict(data["facts"], terms=dict(terms, history=history[:3])))
+            self.assertEqual(terms_digest(bound_terms(data)), data["digest"])
+            self.assertNotEqual(terms_digest(bound_terms(other)), data["digest"])
 
     def test_limit_grant_records_nothing_for_a_wrong_confirmation_or_a_moved_change(self):
-        from factonio.orchestrator.merge_only import read_limit_request, record_limit_choice
+        from factonio.orchestrator import decisions
 
         with self.asked() as (fx, _, request_id):
-            shown = read_limit_request(request_id)[0]
-            other = intent_digest(core.choice_terms(shown, "decline"))[:INTENT_PREFIX_CHARS]
+            shown = limit_question(request_id)
+            decline = decisions.confirmation(WS, request_id, "decline", "", shown.asked.data["digest"])
+            other = intent_digest(decline)[:INTENT_PREFIX_CHARS]
             for typed in ("", "yes", other):
-                with self.subTest(typed=typed), self.assertRaisesRegex(core.MergeOnlyRefused, "does not match"):
+                with self.subTest(typed=typed), self.assertRaisesRegex(PermissionError, "Only the owner"):
                     answer(request_id, "grant", typed=typed, fx=fx)
             for caller in (Caller("cli", True, (), True), Caller("cli", False, ("AI_AGENT",), True), Caller("cli", False, (), False)):
-                with self.subTest(caller=caller), self.assertRaisesRegex(core.MergeOnlyRefused, "Nothing was recorded"):
-                    record_limit_choice(shown, "grant", typed="", caller=caller, support=SUPPORT)
+                with self.subTest(caller=caller), self.assertRaisesRegex(PermissionError, "Only the owner"):
+                    answer(request_id, "grant", caller=caller, fx=fx)
             fx.move_base({"drift.txt": "d\n"})
-            with self.assertRaisesRegex(core.MergeOnlyRefused, "Nothing was recorded"):
+            with self.assertRaisesRegex(decisions.Conflict, "Change, its base or its earlier Builds changed"):
                 answer(request_id, "grant", shown=shown, fx=fx)
-            self.assertEqual(_trail_rows("merge_only_choice"), [])
+            self.assertEqual(answers(request_id), [])
 
     def test_limit_grant_competing_answers_keep_the_first(self):
-        from factonio.orchestrator import merge_only
+        from factonio.orchestrator import decisions
 
-        with self.asked() as (_, _, request_id):
-            shown = merge_only.read_limit_request(request_id)[0]
-            merge_only._append_choice(shown, "decline")
-            with self.assertRaisesRegex(core.MergeOnlyRefused, "nothing was recorded"):
-                merge_only._append_choice(shown, "grant")
-            self.assertEqual([r["result"] for r in _trail_rows("merge_only_choice")], ["decline"])
+        with self.asked() as (fx, _, request_id):
+            shown = limit_question(request_id)
+            answer(request_id, "decline", shown=shown, fx=fx)
+            with self.assertRaisesRegex(decisions.Conflict, "different answer"):
+                answer(request_id, "grant", shown=shown, fx=fx)
+            self.assertEqual(answers(request_id), ["decline"])
 
     def test_limit_grant_is_not_conferred_by_a_forged_or_other_record(self):
         from factonio import trail
 
         with self.asked() as (fx, source, request_id):
-            for name in ("merge_only_choice", "Merge_Only_Choice", "merge_only_request"):
+            for name in ("decision.made", "Decision.Made", "merge_only_request"):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
                     trail.log_decision(name, workstream=WS, evidence={"request_id": request_id, "choice": "grant"},
                                        reject_reserved=True)
@@ -806,18 +825,23 @@ class TestMergeOnlyLimitGrant(_Case):
 
     def test_limit_grant_cli_reads_anywhere_and_refuses_a_worker_choice_before_lookup(self):
         with self.asked() as (fx, _, request_id):
-            code, out, _ = _cli()("merge-only-limit", request_id, "--json")
-            shown = json.loads(out)
-            self.assertEqual((code, shown["ok"], shown["repo"], shown["change_id"], shown["count_used"], shown["choice"],
-                              shown["admitted_card_id"], sorted(shown["choices"]), len(shown["earlier_card_ids"])),
-                             (0, True, f"github.com/{REPO}", PR, 2, None, None, ["decline", "grant"], 2))
-            self.assertEqual((shown["old_head_sha"], shown["target_base_sha"]), (fx.ref(BRANCH), fx.ref("main")))
-            for missing in ("d_000000000000", "nope"):
-                code, out, _ = _cli()("merge-only-limit", missing, "--json")
+            code, out, _ = _cli()("questions", "--json")
+            [shown] = json.loads(out)["questions"]
+            self.assertEqual((code, json.loads(out)["ok"], shown["blocks"], shown["state"], shown["question_id"],
+                              sorted(o["id"] for o in shown["options"])),
+                             (0, True, f"github.com/{REPO}#{PR}", "open", request_id, ["decline", "grant"]))
+            terms = limit_question(request_id).asked.data["facts"]["terms"]
+            self.assertEqual((terms["count_used"], len(terms["earlier_card_ids"])), (2, 2))
+            self.assertEqual((terms["old_head_sha"], terms["target_base_sha"]), (fx.ref(BRANCH), fx.ref("main")))
+            for part in ("2 merge-only Builds", *terms["earlier_card_ids"], fx.ref(BRANCH)[:12], fx.ref("main")[:12]):
+                self.assertIn(part, shown["why"])
+            self.assertFalse(any(r["evidence"]["choice_id"] for r in _trail_rows("spawn_build")))
+            for missing in ("e_000000000000", "nope"):
+                code, out, _ = _cli()("decide", missing, "--option", "grant", "--json")
                 self.assertEqual((code, json.loads(out)["ok"]), (1, False))
             with mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": "t_w"}), \
-                    mock.patch("factonio.orchestrator.merge_only.read_limit_request") as lookup:
-                code, out, _ = _cli()("merge-only-limit", request_id, "--choice", "grant", "--json")
+                    mock.patch("factonio.ledger.questions.all_questions") as lookup:
+                code, out, _ = _cli()("decide", request_id, "--option", "grant", "--json")
             self.assertEqual((code, json.loads(out)["ok"]), (1, False))
             self.assertIn("owner-only", json.loads(out)["error"])
             lookup.assert_not_called()
@@ -1054,21 +1078,23 @@ class TestMergeOnlyCore(unittest.TestCase):
 
         first, second = self.admitted(1), self.admitted(2)
         asked = question("d_q", [first, second])
-        self.assertEqual(core.limit_pins(asked, "grant"), {
-            "repo": "a-b", "workstream": "w-1", "unit": "u", "request_id": "d_q", "change_id": 7, "source_card_id": "t_b",
-            "head_sha": "a" * 40, "base_sha": "b" * 40, "count_used": 2, "cap": 2, "choice": "grant",
-            "terms_digest": core.choice_terms(asked, "grant").terms_digest})
-        self.assertEqual(core.limit_pins(asked, "decline")["choice"], "decline")
+        from factonio.orchestrator.merge_only import limit_facts
+        asked["evidence"]["repository"] = "a/b"
+        facts = limit_facts(asked)
+        t = facts["terms"]
+        self.assertEqual((facts["slug"], t["workstream"], facts["unit"], facts["request_id"], t["change"]["change_id"],
+                          facts["card_id"], t["old_head_sha"], t["target_base_sha"], t["count_used"], core.CAP),
+                         ("a-b", "w-1", "u", "d_q", 7, "t_b", "a" * 40, "b" * 40, 2, 2))
+        self.assertEqual([o["id"] for o in core.merge_terms(facts)["options"]], ["grant", "decline"])
 
-        def still_open(*rows: dict[str, Any]) -> list[Any]:
-            return [q["id"] for q in core.open_questions([first, second, *rows])]
-        answered = {"id": "d_c", "decision": "merge_only_choice", "evidence": {"request_id": "d_q", "choice": "decline"}}
+        def still_open(*rows: dict[str, Any], seen: tuple[str, ...] = ()) -> list[Any]:
+            return [q["id"] for q in core.open_questions([first, second, *rows]) if q["id"] not in seen]
         other = question("d_o", [], {**self.CHANGE, "change_id": 8})
         self.assertEqual(still_open(asked), ["d_q"])
         self.assertEqual(still_open(asked, other), ["d_q", "d_o"])
-        self.assertEqual(still_open(asked, other, answered), ["d_o"])
+        self.assertEqual(still_open(asked, other, seen=("d_q",)), ["d_o"])
         self.assertEqual(still_open(asked, question("d_n", [first, second])), ["d_n"], "a newer question replaces it")
-        self.assertEqual(still_open(asked, question("d_n", [first, second]), {**answered, "evidence": {"request_id": "d_n"}}), [])
+        self.assertEqual(still_open(asked, question("d_n", [first, second]), seen=("d_n",)), [])
         self.assertEqual(still_open({**asked, "superseded_by": ["d_x"]}), [])
         self.assertEqual(still_open(asked, self.admitted(3)), [], "another Build was admitted since")
         self.assertEqual(core.open_questions([]), [])
@@ -1116,30 +1142,25 @@ class TestMergeOnlyCore(unittest.TestCase):
         terms = core.request_terms(self.CHANGE, core.parse_request(self.call()), unit="u", head_branch="h", base_branch="main",
                                    prior=prior)
         self.assertEqual((terms["count_used"], terms["earlier_card_ids"], terms["admissions"]), (2, ["t_1", "t_2"], ["d_1", "d_2"]))
-        question = {"id": "d_q", "decision": "ask", "evidence": {"terms": terms}}
-        digest = core.choice_terms(question, "grant").terms_digest
-
-        def choice(**over: Any) -> dict[str, Any]:
-            return {"id": "d_c", "decision": "chose", "evidence": {"request_id": "d_q", "choice": "grant", "terms_digest": digest, **over}}
-
-        self.assertIsNone(core.grant_problem(question, choice(), terms, prior))
-        used = core.admissions([self.admitted(3, choice_id="d_c")])
-        for name, args in {"silence": (question, None, terms, prior), "decline": (question, choice(choice="decline"), terms, prior),
-                           "digest": (question, choice(terms_digest="x"), terms, prior), "used": (question, choice(), terms, used),
-                           "terms": (question, choice(), {**terms, "reason": "formal_reproof"}, prior)}.items():
+        from factonio.verification.decision_host import terms_digest
+        facts = {"terms": terms}
+        question = {"id": "d_q", "decision": "ask", "evidence": facts}
+        digest = terms_digest(dict(core.merge_terms(facts), facts=facts))
+        choice = {"id": "e_c", "option": "grant", "digest": digest}
+        self.assertIsNone(core.grant_problem(facts, digest, choice, terms, prior))
+        used = core.admissions([self.admitted(3, choice_id="e_c")])
+        for name, args in {"silence": (None, terms, prior), "decline": (dict(choice, option="decline"), terms, prior),
+                           "digest": (dict(choice, digest="x"), terms, prior), "used": (choice, terms, used),
+                           "terms": (choice, {**terms, "reason": "formal_reproof"}, prior)}.items():
             with self.subTest(name):
-                self.assertIsNotNone(core.grant_problem(*args))
+                self.assertIsNotNone(core.grant_problem(facts, digest, *args))
         self.assertIs(core.standing_question([question], {**terms, "reason": "formal_reproof"}, "ask"), question)
         for change in ({"old_head_sha": "c" * 40}, {"target_base_sha": "c" * 40}, {"count_used": 3}, {"change": {}},
                        {"source_card_id": "t_new"}):
             self.assertIsNone(core.standing_question([question], {**terms, **change}, "ask"))
-        first = choice()
-        self.assertIs(core.answer([question, first, choice(choice="decline")], "d_q", "chose"), first)
-        self.assertIsNone(core.answer([first], "d_other", "chose"))
-        view = core.question_view(question, first, used)
-        self.assertEqual((view["choice"], view["admitted_card_id"]), ("grant", "t_3"))
-        self.assertIn("Answer: grant, used by t_3", core.render_question(view))
-        self.assertIn("Answer: grant, not used", core.render_question(core.question_view(question, first, prior)))
+        view = dict(core.merge_terms(facts), id="e_q", option="grant")
+        self.assertIn("Answer: grant, used by t_3", core.limit_context(dict(view, admitted_card_id=used[0].card_id)))
+        self.assertIn("Answer: grant, not used", core.limit_context(view))
 
     def test_accounting_leaves_out_only_admitted_cards(self):
         self.assertEqual(core.repair_cards([{"id": "a"}, {"id": "b"}], {"b"}), [{"id": "a"}])
@@ -1162,8 +1183,10 @@ class TestMergeOnlyCore(unittest.TestCase):
                  "base_branch": "main", "old_head_sha": "a" * 40, "target_base_sha": "b" * 40, "count_used": 2,
                  "earlier_card_ids": ["t_1", "t_2"], "admissions": ["d_1", "d_2"],
                  "history": [{"card_id": "t_1\nAnswer: grant", "decision_id": "d_1", "choice_id": None}]}
-        text = core.render_question(core.question_view({"id": "d_q", "evidence": {"terms": terms}}, None, []))
+        text = core.limit_context(dict(core.merge_terms({"terms": terms}), id="e_q"))
         self.assertEqual([line for line in text.splitlines() if line.startswith("Answer:")], ["Answer: not answered"])
+        self.assertIn("Head x", text)
+        self.assertIn("1. t_1", text)
 
     def test_admission_refusals_are_domain_errors(self):
         self.assertTrue(issubclass(core.MergeOnlyRefused, ValueError) and issubclass(RebaseRefused, ValueError))

@@ -14,7 +14,7 @@ const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false 
 const FAILED = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'kanban.db is unreadable.' } } } } as QueryResult
 const WS_KEY = `workstreams/session/${S}`
 const BOX_KEY = `inbox/session/${S}`
-const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: ['v2_inbox', 'v2_workstreams'], attention: { need_you_count: 0, running_count: 0, preview: [] } }
+const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: ['v2_inbox', 'v2_workstreams', 'v2_question'], attention: { need_you_count: 0, running_count: 0, preview: [] } }
 const TAXONOMY = { version: '1', decision_types: [], categories: [], phases: [], workstream_statuses: [], inbox_kinds: [], card_phases: [], results: [],
   stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }] }
 const unit = (key: string, activity = 'waiting', o: Rec = {}) => ({ key, title: `Unit ${key}`, state: 'gate_wait', spine: ['pass', 'pass', 'pass', 'pending'], badge: 'Held', tone: 'warn', change: null,
@@ -37,7 +37,7 @@ function serve(list: Rec[] | QueryResult, items: Rec[] | QueryResult, o: Record<
 beforeEach(() => {
   env.scrolls.length = 0
   env.navigations.length = 0
-  env.queryData = { v2: (o: UseQueryOptions<unknown>) => answers[(o.queryKey as QueryKey).slice(2).join('/')] ?? LOADING }
+  env.queryData = { v2: (o: UseQueryOptions<unknown>) => answers[o.queryKey[3] === 'question' ? 'question' : (o.queryKey as QueryKey).slice(2).join('/')] ?? LOADING }
 })
 afterEach(() => {
   env.queryData = {}
@@ -349,21 +349,27 @@ describe('a closed question still says what became of its decision', () => {
   })
 
   test('an answer sent to a worker, its review closed: Sending\u2026, then why it failed, or the question leaves', async () => {
-    const send = { kind: 'answer_worker', label: 'Send', consequence_label: 'Posts it.', enabled: true, disabled_reason: null, endpoint: '/v2/inbox/w/answer', method: 'POST',
-      pins: { request_key: 'k', op: 'answer', option_id: 'one', intent: 'i' }, inputs: [], confirmation: 'none', accepts_idempotency_key: false }
+    const send = { kind: 'decide', label: 'One', consequence_label: 'Posts it.', enabled: true, disabled_reason: null, endpoint: '/v2/decide', method: 'POST',
+      pins: { stream: 'alpha', question: 'e_123456789abc', option: 'one', digest: 'c'.repeat(64) }, inputs: [], confirmation: 'confirm', accepts_idempotency_key: false }
     const intervention = { type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which one?', why: null, goal: null, answer: null, who_can_act: 'The owner.', condition: null, parked: null, replies_since: 0,
       message_clipped: false, responses: [], recommendation: null, request_key: 'k', options: [{ id: 'one', label: 'One', consequence: 'c', recommended: false }] }
     for (const fails of [true, false]) {
-      serve([ws('alpha', [unit('u1')])], [ask('w', { kind: 'reply_blocked', actions: [send], intervention }), ask('b')])
+      const question = ask('w', { kind: 'reply_blocked', actions: [send], intervention })
+      serve([ws('alpha', [unit('u1')])], [question, ask('b')], { question: ok(question) })
       const answer = deferred<unknown>()
       const m = mount(makeStorage(), () => answer.promise)
       toggleAsk(m, 'w')
-      press(m, 'w', 'answer_worker')
+      press(m, 'w', 'open-confirm')
+      press(m, 'w', 'confirm')
       toggleAsk(m, 'w')
       expect([opened(m), statuses(m, 'w'), m.posts().length]).toEqual([[], ['Sending\u2026'], 1])
       if (fails) answer.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'kanban.db is unreadable.' } } })
-      else answer.resolve({ ok: true })
+      else answer.resolve({ ok: true, decision_id: 'e_aa1234567890' })
       for (let i = 0; i < 5; i++) await tick()
+      if (!fails) {
+        expect([count(m), statuses(m, 'w')]).toEqual(['1 pending Next', [expect.stringContaining('refreshing')]])
+        serve([ws('alpha', [unit('u1')])], [ask('b')])
+      }
       expect([askIds(m.render()), count(m)]).toEqual(fails ? [['w', 'b'], '2 pending Next'] : [['b'], '1 pending Next'])
       if (fails) expect(normText(get(askItem(m.render(), 'w'), byAttr('role', 'alert')))).toContain('kanban.db is unreadable.')
     }

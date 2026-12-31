@@ -83,7 +83,7 @@ from .commands_repos import (
 )
 from .commands_decision_host import build_decision_host_parser, handle_decision_host
 from .commands_plan import (
-    build_merge_only_limit_parser, build_plan_parser, handle_decide, handle_ledger, handle_merge_only_limit, handle_plan,
+    build_plan_parser, handle_decide, handle_ledger, handle_plan,
     handle_questions,
 )
 from .commands_specialists import build_specialists_parser, handle_specialists
@@ -789,7 +789,12 @@ def _parser_doctor(sub: Any) -> Any:
 def _handle_doctor(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..setup.profile_setup import run_doctor
 
+    from ..orchestrator import guarded_resume
+
     res = run_doctor(plugin_dir)
+    if not guarded_resume.host_supported():
+        res["checks"].append({"name": "worker_resume", "ok": False, "detail": guarded_resume.WAIT_FOR_HOST})
+        res["ok"] = False
     if as_json:
         emit_json(res)
     else:
@@ -839,12 +844,6 @@ def _parser_plan(sub: Any) -> Any:
              "whether Design and Build wait for that decision (policy).",
     )
     return build_plan_parser(p)
-
-
-def _parser_merge_only_limit(sub: Any) -> Any:
-    return build_merge_only_limit_parser(sub.add_parser(
-        "merge-only-limit",
-        help="Read the question a Change past its merge-only Build cap raised, or answer it once (--choice, owner)."))
 
 
 def _parser_telemetry(sub: Any) -> Any:
@@ -915,7 +914,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("questions", _parser_questions, handle_questions),
     CommandSpec("decide", _parser_decide, handle_decide),
     CommandSpec("plan", _parser_plan, handle_plan),
-    CommandSpec("merge-only-limit", _parser_merge_only_limit, handle_merge_only_limit),
     CommandSpec("close-change", _parser_close_change, handle_close_change),
     CommandSpec("archive", _parser_archive, handle_archive),
     CommandSpec("done", _parser_done, _handle_done),
@@ -941,7 +939,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|decision-host|ledger|questions|decide|plan|merge-only-limit|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
+    "|land-change|countersign|decision-host|ledger|questions|decide|plan|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -975,7 +973,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, decision-host, ledger, questions, decide, plan, merge-only-limit, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, decision-host, ledger, questions, decide, plan, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

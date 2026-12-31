@@ -423,7 +423,7 @@ const detailOf = (it: Rec, over: Rec = {}) => ({
   comments: [{ author: 'tozes', created_ms: Date.now() - 60000, text: 'Restart at 1x and 2x.', truncated: false, by_worker: false }], comments_total: 1,
   prior: [], prior_total: 0, prior_next: null, ...over,
 })
-const IV_CAPS = [...CAPS, 'v2_interventions']
+const IV_CAPS = [...CAPS, 'v2_interventions', 'v2_question']
 
 /** `/status` (with `v2_interventions`), taxonomy and inbox; `detail` answers every `inbox/item` query. */
 function cardEnv(items: unknown[], detail: QueryResult | ((o: Opts) => QueryResult) = LOADING, caps: string[] = IV_CAPS, taxonomy: unknown = TAXONOMY): void {
@@ -431,6 +431,7 @@ function cardEnv(items: unknown[], detail: QueryResult | ((o: Opts) => QueryResu
   const answers: Record<string, QueryResult> = { status: ok(statusOf(caps)), taxonomy: ok(taxonomy), inbox: ok(inboxOf(items)) }
   env.queryData = { v2: (o: Opts) => {
     seen.push(o)
+    if (o.queryKey[3] === 'question') return ok((items as Rec[]).find(i => o.queryKey.includes(`e_${String(i['id']).slice(-12)}`)))
     if (o.queryKey[3] === 'item') return typeof detail === 'function' ? detail(o) : detail
     return answers[String(o.queryKey[2])] ?? LOADING
   } }
@@ -1124,13 +1125,12 @@ describe('sidebar: a rejected round the owner does not accept', () => {
   })
 })
 
-// --- the owner's answer in the card (`answer_worker` / `resume_worker`) -------------------------------------------
-
 describe('Work tab: answering a worker in the card', () => {
-  const sendOf = (id: string, option: string, over: Rec = {}) => action({ kind: 'answer_worker', label: 'Send', consequence_label: 'Click Send to post that answer as a comment and resume only this Card.',
-    endpoint: `/v2/inbox/${id}/answer`, pins: { request_key: `k-${id}`, op: 'answer', option_id: option, intent: `i-${option}` }, ...over })
-  const resumeOf = (id: string, over: Rec = {}) => action({ kind: 'resume_worker', label: 'Retry resume', consequence_label: 'Retries only this Card. No new answer or comment.',
-    endpoint: `/v2/inbox/${id}/answer`, pins: { request_key: `k-${id}`, op: 'resume', intent: 'i-resume' }, ...over })
+  const sendOf = (id: string, option: string) => {
+    const o = OPTIONS.find(v => v.id === option)
+    return action({ kind: 'decide', label: o?.label, consequence_label: o?.consequence, confirmation: 'confirm',
+      endpoint: '/v2/decide', pins: { stream: WS, question: `e_${id.slice(-12)}`, option, digest: 'c'.repeat(64) } })
+  }
   const asked = (id: string, title: string, goal: string | null, why: string, over: Rec = {}, actions = OPTIONS.map(o => sendOf(id, o.id))) => item({
     id, kind: 'reply_blocked', title, card_id: `t_${id.slice(-8)}`, actions,
     intervention: iv({ headline: 'Which cases must stay fast?', why, goal, options: OPTIONS, recommendation: { option_id: 'two', why: 'It covers both.' }, responses: OPTIONS.map(draftOf),
@@ -1139,16 +1139,13 @@ describe('Work tab: answering a worker in the card', () => {
   const A_ID = 'reply_blocked-0000000000000aa1'
   const ASKED = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'The sidebar gate needs its cases.')
   const OTHER = asked('reply_blocked-0000000000000aa2', 'Build: export budget', 'Reliable export', 'The export gate needs its cases.')
-  const SAVED = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'The sidebar gate needs its cases.', { answer: { option_id: 'one', label: 'Restart at 1x only' }, responses: [] }, [resumeOf(A_ID)])
-  const NEWER = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'A new reason.', { headline: 'Which hosts count?', request_key: 'k-newer' })
+  const SAVED = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'The sidebar gate needs its cases.', { answer: { option_id: 'one', label: 'Restart at 1x only' }, responses: [] }, [])
+  const NEWER = asked('reply_blocked-0000000000000aa3', 'Build: sidebar budget', 'Fast sidebar', 'A new reason.', { headline: 'Which hosts count?', request_key: 'k-newer' })
   const HREF = `#/factonio?tab=work&item=${A_ID}`
-  const refusal = (status: number, code: string, message: string) => () => Promise.reject({ status, body: { detail: { code, message } } })
-  const sends = (n: HostNode) => findAll(n, byAttr('data-action', 'answer_worker')).map(h => h.node)
-  const button = (n: HostNode, name: string) => find(n, byAttr('data-action', name))
-  const end = (n: HostNode) => findAll(n, byAttr('data-part', 'answer-end')).map(h => [h.node.props['data-end'], normText(h.node)])
+  const sends = (n: HostNode) => findAll(n, byAttr('data-action', 'open-confirm')).map(h => h.node)
   const settle = async () => { await tick(); await tick() }
 
-  test('the goal, the reason and each consequence are in view with everything folded; only Send posts, once, with the served pins', async () => {
+  test('the goal, the reason and each consequence are in view with everything folded; only Confirm posts, once, with the served pins', async () => {
     cardEnv([ASKED, OTHER], (o: Opts) => ok(detailOf(o.queryKey[4] === A_ID ? ASKED : OTHER)))
     const gateNow = deferred<unknown>()
     const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? gateNow.promise : {}) })
@@ -1156,31 +1153,30 @@ describe('Work tab: answering a worker in the card', () => {
     expect([normText(get(c, hasCls('fc2-iv-headline'))), normText(get(c, hasCls('fc2-iv-meta'))), normText(get(c, byAttr('data-part', 'work')))])
       .toEqual(['Which cases must stay fast?', 'Decision \u00b7 Build: sidebar budget \u00b7 acme-api \u00b7 5m ago', 'Goal: Fast sidebar The sidebar gate needs its cases.'])
     expect(discs(c)).toEqual([['Draft in chat instead', 'false'], ['Card details', 'false']])
-    expect(findAll(c, n => n.props['data-option'] !== undefined).map(h => normText(h.node))).toEqual(OPTIONS.map(o => `${o.label}${o.recommended ? ' Recommended' : ''} ${o.consequence} Send`))
-    expect(sends(c).map(n => n.props['aria-label'])).toEqual(OPTIONS.map(o => `Send: ${o.label}`))
-    expect(findAll(c, byAttr('data-part', 'effect')).map(h => normText(h.node))).toEqual(['Click Send to post that answer as a comment and resume only this Card.'])
+    for (const o of OPTIONS) {
+      const row = get(c, byAttr('data-option', o.id))
+      expect(normText(get(row, byAttr('data-action', 'open-confirm')))).toBe(o.label)
+      expect(normText(row)).toContain(o.consequence)
+      expect(normText(row).includes('Recommended')).toBe(o.recommended)
+    }
+    expect(normText(get(c, byAttr('data-part', 'effect')))).toBe('Factonio records your answer, adds it as a comment and resumes only this Card when it can.')
     expect([findAll(c, n => n.props['onClick'] !== undefined && n.type !== 'button').length, filled(c)]).toEqual([0, []])
-    fire(find(c, byAttr('aria-label', 'Send: Restart at 1x only')))
+    fire(find(c, byAttr('data-action', 'open-confirm')))
+    expect(m.posts()).toEqual([])
+    fire(find(card(again(m)), byAttr('data-action', 'confirm')))
     const busy = card(again(m))
-    expect([normText(get(busy, byAttr('data-part', 'sending'))), sends(busy).map(n => n.props['aria-disabled'])]).toEqual(['Sending \u201cRestart at 1x only\u201d\u2026', ['true', 'true', 'true']])
+    expect(normText(get(busy, byAttr('data-part', 'question-result')))).toBe('Recording your answer…')
+    expect(sends(busy).map(n => n.props['aria-disabled'])).toEqual(['true', 'true'])
+    expect(get(busy, byAttr('data-action', 'confirm')).props['aria-disabled']).toBe('true')
     for (const n of sends(busy)) fire({ node: n, anc: [] } as never)
-    expect(m.posts()).toEqual([{ path: `/v2/inbox/${A_ID}/answer`, opts: { method: 'POST', body: { request_key: `k-${A_ID}`, op: 'answer', option_id: 'one', intent: 'i-one', confirmed: true } } }])
-    // Confirmed: the receipt takes focus, and stays after the item leaves the Inbox.
-    gateNow.resolve({ ok: true })
+    expect(m.posts()).toEqual([{ path: '/v2/decide', opts: { method: 'POST', body: { stream: WS, question: `e_${A_ID.slice(-12)}`, digest: 'c'.repeat(64), option: 'one', confirmed: true } } }])
+    gateNow.resolve({ ok: true, decision_id: 'e_123456789abc' })
     await settle()
-    const said = 'Answered: Restart at 1x only Your answer was added as a comment. This Card resumed and is queued to run.'
-    expect([end(card(again(m))), sends(card(again(m)))]).toEqual([[['sent', said]], []])
-    expect(m.focusLog.at(-1)).toContain('Answered: Restart at 1x only')
-    cardEnv([OTHER])
-    const receipt = get(detail(at(m, HREF)), byAttr('data-part', 'answer-receipt'))
-    expect([normText(receipt), m.posts().length]).toEqual([`Which cases must stay fast? Build: sidebar budget \u00b7 acme-api ${said}`, 1])
-    expect(find(detail(at(m, '#/factonio?tab=work')), byAttr('data-part', 'answer-receipt'))).not.toBeNull()
-    // It lasts while it is in view: picking another gate drops it.
-    fire(find(pickById(again(m), String(OTHER.id)), n => n.type === 'button'))
-    expect(normText(detail(at(m, HREF)))).toContain('That gate is closed')
+    expect(normText(again(m))).toContain('Answer recorded: Restart at 1x only')
+    expect(m.posts()).toHaveLength(1)
     cardEnv([NEWER])
-    const next = card(at(m, HREF))
-    expect([end(next), sends(next).length]).toEqual([[], 3])
+    const next = card(at(m, `#/factonio?tab=work&item=${NEWER.id}`))
+    expect([normText(next).includes('Which hosts count?'), sends(next).length]).toEqual([true, 3])
   })
 
   test('switching between similar questions shows each one\u2019s own work and keeps no state of the other', () => {
@@ -1211,23 +1207,24 @@ describe('Work tab: answering a worker in the card', () => {
     expect(discs(open).map(d => d[0])).toContain('Worker message')
   })
 
-  test('saved but not resumed: the choice and only Retry resume, at once and after a reload; the retry never answers again', async () => {
-    cardEnv([ASKED])
-    let reply: () => unknown = refusal(409, 'resume_pending', 'Your answer is saved, but this attempt did not resume the Card.')
-    const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? reply() : {}) })
-    fire(find(card(at(m, HREF)), byAttr('aria-label', 'Send: Restart at 1x only')))
-    cardEnv([SAVED])
-    await settle()
-    let c = card(again(m))
-    const said = (message: string) => `Answer saved: Restart at 1x only ${message} Retry resume Retries only this Card. No new answer or comment.`
-    expect([end(c), sends(c), discs(c).map(d => d[0])]).toEqual([[['refused', said('Your answer is saved, but this attempt did not resume the Card.')]], [], ['Card details']])
-    c = card(at(mountArea('page'), HREF))  // a reload: no kept state
-    expect([end(c), sends(c)]).toEqual([[['saved', said('The comment was added, but this Card is still blocked.')]], []])
-    reply = () => ({ ok: true })
-    fire(button(card(again(m)), 'resume_worker'))
-    await settle()
-    expect(m.posts().at(-1)?.opts?.body).toEqual({ request_key: `k-${A_ID}`, op: 'resume', intent: 'i-resume', confirmed: true })
-    expect([end(card(again(m))), m.posts().length]).toEqual([[['sent', 'Answered: Restart at 1x only This Card resumed and is queued to run. No new comment was added.']], 2])
+  test('a withheld answer says why once and offers no Send; its drafts stay', () => {
+    const reason = 'Only the owner can answer this question.'
+    const actions = OPTIONS.map(o => ({ ...sendOf(A_ID, o.id), enabled: false, disabled_reason: reason }))
+    cardEnv([{ ...ASKED, actions }])
+    const m = mountArea('page')
+    const c = card(at(m, HREF))
+    expect([normText(c).split(reason).length, sends(c)]).toEqual([2, []])
+    openDisc(c, 'Draft in chat instead')
+    expect(findAll(card(again(m)), byAttr('data-action', 'draft-response'))).toHaveLength(3)
+    expect(m.posts()).toEqual([])
+  })
+  test('saved but not resumed: the choice stays after reload and retry is automatic, never another answer', () => {
+    cardEnv([{ ...SAVED, sentence: 'The Card is waiting. Factonio will try again automatically.' }])
+    for (const m of [mountArea('page'), mountArea('page')]) {
+      const c = card(at(m, HREF))
+      expect(normText(c)).toContain('Recorded answer: Restart at 1x only. The Card is waiting. Factonio will try again automatically.')
+      expect([sends(c), discs(c).map(d => d[0]), m.posts()]).toEqual([[], ['Card details'], []])
+    }
   })
 })
 

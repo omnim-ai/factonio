@@ -19,7 +19,7 @@ describe('a plan receipt', () => {
 
   test('does not invent a decision ID or a delivery for an answer without one', () => {
     for (const answer of [null, undefined, 'x', {}, { decision_id: null }, { decision_id: ' ' }, { decision_id: 7 }]) expect(receiptOf('decide', answer)).toBe('Recorded')
-    for (const kind of ['merge_only_limit', 'grant']) expect(receiptOf(kind, { decision_id: ID })).toBe('Recorded')
+    for (const kind of ['decline', 'grant']) expect(receiptOf(kind, { decision_id: ID })).toBe('Recorded')
     for (const delivery of [null, 'pending', 'refused', 'done']) {
       expect(receiptOf('decide', { decision_id: ID, delivery })).toBe(`Answer recorded. (${ID})`)
     }

@@ -19,6 +19,7 @@ _ACTIONS = {
     "design": ("Starting the design revision", "the new Design Card has not been confirmed"),
     "retry_limit": ("Starting the repair", "the next Card has not been confirmed"),
     "promise_change": ("Continuing the amendment", "the Card has not been released"),
+    "worker_question": ("Letting the worker continue with your answer", "the Card has not been released"),
 }
 
 
@@ -44,12 +45,13 @@ def delayed() -> list[dict[str, Any]]:
                              and e.type == "observation.recorded" and e.data["kind"] == "waiting"), {})
             if progress.get("check") == "base_check_failed":
                 why = "Factonio cannot check the target branch"
+            more = f" {progress['error']}" if data["kind"] == "worker_question" and progress.get("error") else ""
             decision = known.get(request.cause or "")
             question = known.get(decision.cause or "") if decision else None
             asked = question.data if question else {}
             facts = asked.get("facts", data)
             items.append({"id": request.id, "workstream": stream, "at": request.at, "title": title,
-                          "sentence": f"{title} has been waiting since {since:%Y-%m-%d %H:%M} UTC because {why}.",
+                          "sentence": f"{title} has been waiting since {since:%Y-%m-%d %H:%M} UTC because {why}.{more}",
                           "repo": data.get("slug") or asked.get("repo"), "card_id": facts.get("card_id"),
                           "unit": facts.get("unit"), "branch": data.get("branch")})
     return items

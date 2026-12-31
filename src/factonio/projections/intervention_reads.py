@@ -11,19 +11,11 @@ import os
 import sqlite3
 import stat
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
 from typing import Any, Optional
 
 from ..foundation.git_storage import symlink_free
-from ..foundation.store_kanban import (
-    WORKSTREAM_SELECT,
-    chunked_in_query,
-    open_kanban_ro,
-    read_snapshot,
-    resolve_kanban_db_path,
-    table_columns,
-)
-from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict
+from ..foundation.store_kanban import chunked_in_query, read_snapshot, table_columns
+from ..trail.store import read_trail_snapshot
 from .interventions import (
     BOUND_DECISIONS,
     COMMENT_MAX_BYTES,
@@ -32,7 +24,6 @@ from .interventions import (
     detail,
     overdue_output,
 )
-from .taxonomy import answer_outcome
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -47,7 +38,6 @@ from .watermark import (
     store_identities,
     watermark_on,
 )
-from .worker_answers import ANSWER_DECISION, Answer, Question, answer_of, comment_digest, is_saved, question
 from .workstream_units import epoch_ms
 
 BlockFacts = dict[str, dict[str, Any]]  # card id -> {reason, event, rows, replies_since, comments}
@@ -156,7 +146,7 @@ def _trail_rows(conn: Optional[sqlite3.Connection], ids: list[str], registry: Ma
                 ) -> dict[str, list[dict[str, Any]]]:
     if conn is None or not has_table(conn, "decisions"):
         return {}
-    names = ", ".join(f"'{name}'" for name in (*LOADED_DECISIONS, ANSWER_DECISION))
+    names = ", ".join(f"'{name}'" for name in LOADED_DECISIONS)
     rows = chunked_in_query(
         conn, "SELECT d.card_id, d.id, d.ts, d.decision, d.evidence_json, EXISTS (SELECT 1 FROM decisions s WHERE "
         f"s.supersedes_id = d.id) FROM decisions d WHERE d.decision IN ({names}) AND d.card_id IN ({{placeholders}}) "
@@ -166,18 +156,6 @@ def _trail_rows(conn: Optional[sqlite3.Connection], ids: list[str], registry: Ma
         out.setdefault(str(card_id), []).append({
             "id": row_id, "ts_ms": epoch_ms(ts), "decision": decision, "superseded": bool(superseded),
             "evidence": _evidence(decision, _json(raw), registry)})
-    return out
-
-
-def _answer_comments(conn: sqlite3.Connection, rows: Mapping[str, list[dict[str, Any]]]) -> dict[str, dict[int, str]]:
-    """``{card id: {comment id: its digest}}`` of the comments the cards' saved answers name (`worker_answers`), one
-    query by comment id, none without a saved answer."""
-    ids = [str(a.wait.comment_id) for own in rows.values() for r in own if (a := answer_of(r)) is not None]
-    out: dict[str, dict[int, str]] = {}
-    if ids:
-        for comment_id, task_id, author, body in chunked_in_query(
-                conn, "SELECT id, task_id, author, body FROM task_comments WHERE id IN ({placeholders})", ids):
-            out.setdefault(str(task_id), {})[comment_id] = comment_digest(author, body)
     return out
 
 
@@ -195,10 +173,9 @@ def load_blocks(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], 
         if card_id in out:
             out[card_id]["replies_since"] = count
     trail_rows = _trail_rows(tconn, ids, registry)
-    comments = _answer_comments(kconn, trail_rows)
     for card_id, rows in trail_rows.items():
         if card_id in out:
-            out[card_id].update(rows=rows, comments=comments.get(card_id, {}))
+            out[card_id]["rows"] = rows
     return out
 
 
@@ -233,68 +210,6 @@ def load_recheck(card_id: str) -> dict[str, Any]:
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return {"event": (found or {}).get("event"), "rows": rows}
-
-
-# --- the saved answers of `POST /v2/inbox/{item_id}/answer` ---------------------------------------------------------
-
-
-def load_question(kconn: sqlite3.Connection, card_id: str) -> tuple[str, Optional[Question]]:
-    """``(workstream, the question the Card waits on)`` from the caller's locked board and a fresh Trail read, which is
-    over on return. Paths in unrelated rows are not resolved: no registry is needed."""
-    task = kconn.execute(f"SELECT id, status, {WORKSTREAM_SELECT} FROM tasks WHERE id = ?", (card_id,)).fetchone()
-    if task is None:
-        return "", None
-    with closing(query_trail_ro(resolve_db_path(None))) as tconn:
-        block = load_blocks(kconn, tconn, [{"id": task[0], "status": task[1]}], {}).get(card_id)
-    return str(task[2] or ""), question(card_id, task[1], block)
-
-
-def load_question_key(card_id: str) -> Optional[str]:
-    """The key of the question the Card waits on now, else ``None``, from fresh reads (`load_question`).
-    ``sqlite3.Error`` or ``OSError`` when a store cannot be read."""
-    kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-    if kconn is None:
-        raise FileNotFoundError("kanban.db")
-    with closing(kconn), read_snapshot(kconn):
-        asked = load_question(kconn, card_id)[1]
-    return asked.key if asked else None
-
-
-def load_answer(request_key: str) -> Optional[Answer]:
-    """The answer saved for ``request_key``, whatever its Card waits on now, from fresh reads: the row first, since its
-    comment commits after it. ``sqlite3.Error`` or ``OSError`` when a store cannot be read."""
-    with closing(query_trail_ro(resolve_db_path(None))) as tconn:
-        rows = [row_to_dict(r) for r in tconn.execute(
-            "SELECT * FROM decisions WHERE decision = ? AND json_extract(evidence_json, '$.request_key') = ? "
-            "ORDER BY rowid", (ANSWER_DECISION, request_key)).fetchall()]
-    kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-    if kconn is None:
-        raise FileNotFoundError("kanban.db")
-    with closing(kconn):
-        comments = _answer_comments(kconn, {"": rows})
-    return next((a for r in reversed(rows) if (a := answer_of(r)) is not None
-                 and is_saved(a, comments.get(a.wait.card_id, {}))), None)
-
-
-def saved_answer_ids(tconn: sqlite3.Connection) -> frozenset[str]:
-    """The ``worker_answer`` rows on ``tconn`` whose comment is on its Card. One whose board cannot be read is not
-    proven, so it is left out; no board is opened when there is no such row."""
-    rows = [row_to_dict(r) for r in tconn.execute("SELECT * FROM decisions WHERE decision = ?", (ANSWER_DECISION,))]
-    if not rows:
-        return frozenset()
-    try:
-        with open_kanban() as kconn:
-            return _saved_ids(kconn, rows)
-    except (sqlite3.Error, OSError, StoreUnavailableError):
-        return frozenset()
-
-
-def _saved_ids(kconn: Optional[sqlite3.Connection], rows: list[dict[str, Any]]) -> frozenset[str]:
-    if kconn is None or not has_table(kconn, "task_comments"):
-        return frozenset()
-    comments = _answer_comments(kconn, {"": rows})
-    return frozenset(a.id for r in rows if (a := answer_of(r)) is not None
-                     and is_saved(a, comments.get(a.wait.card_id, {})))
 
 
 # --- `GET /v2/inbox/{item_id}`: one card's detail facts from one read snapshot per store ---------------------------
@@ -340,7 +255,7 @@ def _card_decisions(tconn: Optional[sqlite3.Connection], card_id: str, registry:
                          "ORDER BY d.rowid", (card_id,)).fetchall()
     return [{"id": row_id, "ts_ms": epoch_ms(ts), "decision": decision, "actor": actor, "why": why,
              "result": result, "superseded": bool(superseded),
-             "evidence": _evidence(decision, _json(raw), registry) if decision in (*BOUND_DECISIONS, ANSWER_DECISION) else None}
+             "evidence": _evidence(decision, _json(raw), registry) if decision in BOUND_DECISIONS else None}
             for row_id, ts, decision, actor, why, result, raw, superseded in rows]
 
 
@@ -354,11 +269,22 @@ def _card_facts(card_id: Optional[str], registry: Mapping[str, Any]) -> tuple[Op
             return None, mark
         facts = _card_rows(kconn, card_id)
         rows = _card_decisions(tconn, card_id, registry)
-        answers = [r for r in rows if r["decision"] == ANSWER_DECISION]
-        saved = _saved_ids(kconn, answers) if answers else frozenset()
-        # An answer that never took effect is no decision of its block.
-        facts["rows"] = [r if r["decision"] != ANSWER_DECISION else {**r, "result": answer_outcome(True)[1]}
-                         for r in rows if r["decision"] != ANSWER_DECISION or r["id"] in saved]
+        from ..ledger import LedgerUnavailable
+        from ..ledger.questions import all_questions
+        from datetime import datetime
+        try:
+            questions = all_questions()
+        except LedgerUnavailable as exc:
+            raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+        for q in questions:
+            if q.asked.data["kind"] != "worker_question" or not q.end or q.end.type != "decision.made":
+                continue
+            target = q.asked.data["facts"]
+            if target["card_id"] == card_id:
+                rows.append({"id": q.end.id, "ts_ms": epoch_ms(datetime.fromisoformat(q.end.at).timestamp()), "decision": q.end.type, "actor": "human",
+                             "why": q.view()["label"], "result": "recorded", "superseded": False,
+                             "evidence": {"wait": {"block_event_id": target["block"]}}})
+        facts["rows"] = rows
         return facts, mark
 
 

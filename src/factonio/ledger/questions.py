@@ -12,7 +12,7 @@ FIELDS = ("question", "why", "options", "recommended", "blocks")
 
 def bound_terms(data: dict[str, Any]) -> dict[str, Any]:
     """The approval pins include the exact check and revision even when the display hides details."""
-    more = ("check", "target", "live") if "check" in data else ("facts",) if data["kind"] in ("plan", "design") else ()
+    more = ("check", "target", "live") if "check" in data else ("facts",) if data["kind"] in ("plan", "design", "worker_question", "merge_only") else ()
     return {k: data[k] for k in (*FIELDS, *more)}
 
 

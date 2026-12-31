@@ -1035,6 +1035,26 @@ class TestGuardedResume(unittest.TestCase):
             self.assertIsNotNone(kanban_db.claim_task(client, wait.card_id))
 
 
+class TestAnswerRecovery(unittest.TestCase):
+    def test_a_crash_after_the_comment_reuses_it_and_releases_the_same_wait(self) -> None:
+        from tests._promise_world import world
+
+        with world() as w:
+            work = w.start()
+            card = work.ready("build").id
+            w.question(card)
+            offer = w.offers(work.id, "question")["b"]
+            with mock.patch.object(shell, "resume_saved_wait", side_effect=OSError("lost process")) as release:
+                self.assertEqual(w.press(offer.action, note="Just this once.")[0], 201)
+                release.assert_called_once()
+                self.assertEqual(w.card(card).status, "blocked")
+                self.assertEqual(w.said(card).count("Just this once."), 1)
+            w.tick()
+            w.tick()
+            self.assertEqual(w.card(card).status, "ready")
+            self.assertEqual(w.said(card).count("Just this once."), 1)
+
+
 class TestCorrectionEnvironment(unittest.TestCase):
     def test_correction_slow_worker_environment_restore(self):
         target = ("tests.test_guarded_resume.TestGuardedResume."

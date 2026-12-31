@@ -13,7 +13,6 @@ import { useEffect, useState } from '../../api/runtime'
 import type { CiClock } from '../../api/ciRefresh'
 import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
 import type { ReportResponse } from '../../api/v2'
-import { useAnswerEnds } from '../../api/workerAnswer'
 import { Badge, pausedGlyph } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { CiHerald, ciDerived, ciView, compactWord, useManualRefresh, useServedGates } from '../../components/CiEvidence'
@@ -22,7 +21,7 @@ import { ScreenState } from '../../components/ScreenState'
 import { FramingGlyph, StateGlyph, UNCONFIRMED, gateWord, hintOf, legacyFramingStatus } from '../../components/Spine'
 import { shortSha } from '../../pure/formatters'
 import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, TaxonomyResponse, UnitDetailV2, WorkUnitRefV2, WorkViewV2, WorkstreamDetailResponse } from '../../types/api.generated'
-import { DepartedQuestions } from '../directives/DecisionCard'
+import { DepartedQuestions, questionId } from '../directives/DecisionCard'
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
@@ -437,11 +436,11 @@ const listedOf = (asks: WorkstreamAsks, awaiting: boolean, designItem: InboxItem
     if (i !== designItem) return [i]
     if (awaiting && i.kind === DESIGN_TOPIC) return []
     // Leave the worker's own controls on its card, not a second copy of the step's choices.
-    return [{ ...i, actions: i.actions.filter(a => a.kind !== 'decide') }]
+    return [{ ...i, actions: i.actions.filter(a => a.kind !== 'decide' || a.pins['question'] === questionId(i)) }]
   })
 
 /** Whether the workstream's own first item has the action block: not beside the list of decisions, nor a design's pointer. */
-const blockShown = (asks: WorkstreamAsks, awaiting: boolean): boolean => !awaiting && asks.listed.length + asks.ends.length === 0
+const blockShown = (asks: WorkstreamAsks, awaiting: boolean): boolean => !awaiting && asks.listed.length === 0
 
 interface AskProps extends Omit<UnitActionProps, 'gated'> {
   asks: WorkstreamAsks; gates: readonly InboxItemV2[]; awaiting: boolean; designItem: InboxItemV2 | undefined; stage: string; go: Go }
@@ -461,7 +460,7 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }: AskPr
   const pointer = awaiting ? <DesignPointer key="design" item={designItem} stage={stage} go={go} /> : null
   const separate = unit === null && (awaiting || designItem !== undefined)
   const actions = (unit ?? detail).actions.filter(a => !separate || a.kind !== 'decide')
-  if (unit === null && asks.listed.length + asks.ends.length > 0) {
+  if (unit === null && asks.listed.length > 0) {
     const unlisted = unoffered(actions, asks.listed)
     return <>
       <PendingDecisions key="asks" keep={keep} ctx={ctx} detail={detail} asks={asks} go={go} />
@@ -522,10 +521,9 @@ function unoffered(actions: readonly ActionV2[], items: readonly InboxItemV2[]):
 function useUnlisted(ctx: PluginContext, ws: string, needs: readonly (string | undefined)[], settled: boolean): boolean {
   const { inbox, paused } = useGlobalInbox(ctx)
   const executor = useActionExecutor(ctx)
-  const ends = useAnswerEnds(ctx)
   if (!settled || paused || inbox.data === undefined || inbox.isError || inbox.isFetching === true) return false
   const known = new Set(inbox.data.items.map(i => i.id))
-  return needs.some(id => id !== undefined && !known.has(id) && !executor.decided(id) && executor.left(id, v2Key('workstream', ws)) === null && ends.get(id) === null)
+  return needs.some(id => id !== undefined && !known.has(id) && !executor.decided(id) && executor.left(id, v2Key('workstream', ws)) === null)
 }
 
 const Unlisted = ({ onRetry }: { onRetry: () => void }) => <div className="fc2-note fc2-read-note" role="status" data-part="unlisted">
@@ -550,7 +548,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
   const { unread, unsure } = useAskState(ctx, null, unlisted)
   const rest = unoffered(detail.actions, asks.listed)
   const inDesign = (a: ActionV2) => a.kind === 'decide' && steps.some(s => s.phase === 'design' && s.status === 'awaiting')
-  const asked = asks.listed.length + asks.ends.length > 0
+  const asked = asks.listed.length > 0
   const calm = !asked && !unsure && asks.quiet.length === 0 && !rest.some(a => a.enabled) && !UNSETTLED.has(detail.tone)
   return <>
     <Header key="h" ctx={ctx} detail={detail} repo={route.repo} unit={null} panel={panel} ci={null} view={view} />
@@ -576,7 +574,7 @@ function UnitAsks({ ctx, detail, unit, route, go, onReviews, unlisted, keep }: {
   const rest = unoffered(unit.actions, asks.listed)
   const [quiet, ...others] = asks.quiet
   const acts = rest.filter(a => !isOwnerGate(a) && !IN_STAGE_PANEL.has(a.kind))
-  const asked = asks.listed.length + asks.ends.length > 0
+  const asked = asks.listed.length > 0
   const pointer = (item: InboxItemV2) => (item.kind === SPECIALIST_KIND && unit.specialist_review != null
     ? <ReviewsPointer ctx={ctx} item={item} acts={[]} check={undefined} onReviews={onReviews} /> : null)
   return <>
@@ -668,4 +666,3 @@ export function Inspector({ ctx, ws, route, go, place }: InspectorProps) {
     </CapabilityGate>
   </div>
 }
-

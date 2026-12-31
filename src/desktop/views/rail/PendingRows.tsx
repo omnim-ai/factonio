@@ -5,7 +5,6 @@ import { Glyph } from '../../components/Glyph'
 import { slot } from '../../pure/cards'
 import type { InboxItemV2, WorkstreamListResponse } from '../../types/api.generated'
 import { InboxItem } from '../inbox/InboxItem'
-import { PENDING_ID } from '../inbox/WorkerAnswer'
 import type { Asks, Pending } from './usePending'
 
 function Row({ asks, item }: { asks: Asks; item: InboxItemV2 }) {
@@ -36,11 +35,11 @@ export function PendingCue({ count, id }: { count: number; id?: string }) {
 }
 
 /** The header's pending count and `Next`: the questions of this scope that still ask; nothing at zero. The
- * count takes the focus of an answered question that left (`WorkerAnswer`). */
+ * count takes the focus of an answered question that left. */
 export function PendingNav({ pending }: { pending: Pending }) {
   if (pending.order.length === 0) return null
   return <div className="fc2-rail-pending">
-    <PendingCue key="n" id={PENDING_ID} count={pending.order.length} />
+    <PendingCue key="n" id="fc2-needs-h" count={pending.order.length} />
     <button key="b" type="button" className="fc2-btn fc2-btn--sm" data-action="next-pending" aria-label="Next pending question" onClick={pending.next}>{'Next'}</button>
   </div>
 }

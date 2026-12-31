@@ -17,8 +17,7 @@ from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
 from ..foundation.change_identity import RepoIdentity
 from ..foundation.registries import KNOWN_FORGE_HOSTS
 from ..foundation.validators import validate_full_sha, validate_idempotency_key, validate_workstream_slug
-from ..foundation.vocabulary import MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, scrub_public
-from .decision_host import Terms, terms_digest
+from ..foundation.vocabulary import MERGE_ONLY_REQUEST, scrub_public
 
 CAP = 2
 REASONS: Mapping[str, str] = {
@@ -45,8 +44,8 @@ class MergeOnlyRefused(ValueError):
         self.fields = fields
 
 
-class MergeOnlyNotFound(MergeOnlyRefused):
-    """There is no such request."""
+class MergeOnlyMoved(MergeOnlyRefused):
+    """The Change, its base or its head was read and is no longer the one of the request. Every other refusal may pass."""
 
 
 class MergeOnlyUnavailable(MergeOnlyRefused):
@@ -201,53 +200,14 @@ def standing_question(rows: Iterable[Mapping[str, Any]], terms: Mapping[str, Any
                  and _attempt(r["evidence"]["terms"]) == _attempt(terms)), None)
 
 
-def answer(rows: Iterable[Mapping[str, Any]], request_id: str, decision: str) -> Optional[Mapping[str, Any]]:
-    """The owner's one recorded answer to ``request_id`` (the first, should another ever exist)."""
-    return next((r for r in rows if r["decision"] == decision and r["evidence"].get("request_id") == request_id), None)
-
-
-def grant_problem(question: Mapping[str, Any], choice: Optional[Mapping[str, Any]], terms: Mapping[str, Any],
-                  found: Iterable[Admission]) -> Optional[str]:
-    """Why ``choice`` admits nothing for ``terms`` (``None``: it admits exactly one Build)."""
-    if choice is None:
-        return "the owner has not answered"
-    if choice["evidence"].get("choice") != "grant":
-        return "the owner declined"
-    if question["evidence"]["terms"] != dict(terms) or choice["evidence"].get("terms_digest") != terms_digest(terms):
-        return "the owner's grant covers another request for this head and base"
-    if any(a.choice_id == choice["id"] for a in found):
-        return "the owner's grant was already used"
-    return None
-
-
-def choice_terms(question: Mapping[str, Any], choice: str) -> Terms:
-    """The exact terms the owner's typed confirmation is bound to."""
-    terms = question["evidence"]["terms"]
-    return Terms(request_id=str(question["id"]), generation=int(terms["count_used"]), terms_digest=terms_digest(terms),
-                 choice=choice, inputs={}, audience="cli")
-
-
-def limit_pins(question: Mapping[str, Any], choice: str) -> dict[str, Any]:
-    """Every identity one Desktop answer to ``question`` is pinned to."""
-    terms, bound = question["evidence"]["terms"], choice_terms(question, choice)
-    return {"repo": str(question["repo_slug"]), "workstream": terms["workstream"], "unit": terms["unit"],
-            "request_id": bound.request_id, "change_id": terms["change"]["change_id"],
-            "source_card_id": terms["source_card_id"], "head_sha": terms["old_head_sha"],
-            "base_sha": terms["target_base_sha"], "count_used": bound.generation, "cap": CAP,
-            "terms_digest": bound.terms_digest, "choice": choice}
-
-
 def open_questions(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """The questions among the append-ordered ``rows`` the owner can still answer: unanswered, not superseded, the
-    newest of their Change, with exactly the admissions they were asked on. ``ValueError`` when an admission cannot be
-    read."""
+    """Newest local request per Change still backed by exactly the same admissions."""
     found = admissions(rows)
-    answered = {r["evidence"].get("request_id") for r in rows if r["decision"] == MERGE_ONLY_CHOICE}
     newest: dict[str, Mapping[str, Any]] = {}
     for row in rows:
         if row["decision"] == MERGE_ONLY_REQUEST:
             newest[json.dumps(row["evidence"]["terms"]["change"], sort_keys=True)] = row
-    return [q for q in newest.values() if q["id"] not in answered and not q.get("superseded_by")
+    return [q for q in newest.values() if not q.get("superseded_by")
             and [a.decision_id for a in of_change(found, q["evidence"]["terms"]["change"])]
             == q["evidence"]["terms"]["admissions"]]
 
@@ -256,43 +216,42 @@ def repo_name(change: Mapping[str, Any]) -> str:
     return f"{change['host']}/{change['repo']}"
 
 
-def question_view(question: Mapping[str, Any], choice: Optional[Mapping[str, Any]], found: Iterable[Admission]
-                  ) -> dict[str, Any]:
-    """The public form of one owner question and its answer."""
-    terms = question["evidence"]["terms"]
-    used = next((a.card_id for a in found if choice is not None and a.choice_id == choice["id"]), None)
-    return {"request_id": str(question["id"]), "repo": repo_name(terms["change"]),
-            **{k: terms[k] for k in ("workstream", "unit", "source_card_id", "reason", "head_branch", "base_branch",
-                                     "old_head_sha", "target_base_sha", "earlier_card_ids", "count_used")},
-            "change_id": terms["change"]["change_id"], "admissions": terms["history"],
-            "question": f"Allow one more merge-only Build for {repo_name(terms['change'])}#{terms['change']['change_id']}? "
-                        f"It already had {terms['count_used']}; the cap is {CAP}.",
-            "choices": dict(CHOICES), "choice": None if choice is None else choice["evidence"]["choice"],
-            "admitted_card_id": used}
+def limit_context(view: Mapping[str, Any]) -> str:
+    answer = view.get("option", "not answered")
+    if answer == "grant":
+        card = view.get("admitted_card_id")
+        answer += f", used by {card}" if card else ", not used"
+    return f"Question {view['id']}\n{view['why']}\nAnswer: {answer}"
 
 
-def render_question(view: Mapping[str, Any]) -> str:
-    """The exact question for a terminal. Every line is one JSON-escaped value, so no recorded name can fake another."""
-    def text(value: Any) -> str:
-        return json.dumps(value).strip('"')
+def grant_problem(facts: Mapping[str, Any], digest: str, choice: Mapping[str, Any] | None,
+                  terms: Mapping[str, Any], prior: Sequence[Admission]) -> Optional[str]:
+    if choice is None:
+        return "the owner has not answered"
+    if choice["option"] != "grant":
+        return "the owner declined"
+    if facts["terms"] != terms or choice["digest"] != digest:
+        return "the owner's grant covers another request for this head and base"
+    if any(a.choice_id == choice["id"] for a in prior):
+        return "the owner's grant was already used"
+    return None
 
-    state = "not answered" if view["choice"] is None else str(view["choice"])
-    if view["choice"] == "grant":
-        state += f", used by {text(view['admitted_card_id'])}" if view["admitted_card_id"] else ", not used"
-    lines = [
-        text(view["question"]), "",
-        f"Request: {view['request_id']}",
-        f"Change: {text(view['repo'])}#{view['change_id']} ({text(view['head_branch'])} into {text(view['base_branch'])})",
-        f"Old head: {view['old_head_sha']}", f"Target base commit: {view['target_base_sha']}",
-        f"Workstream: {text(view['workstream'])}", f"Unit: {text(view['unit']) if view['unit'] else '(implicit)'}",
-        f"Continues Build: {text(view['source_card_id'])}", f"Reason: {view['reason']}: {REASONS[view['reason']]}",
-        f"First two merge-only Cards: {', '.join(map(text, view['earlier_card_ids']))}",
-        f"Merge-only Builds so far: {view['count_used']}",
-        *(f"  {n}. {text(a['card_id'])}, admitted by {text(a['decision_id'])}"
-          + (f" on owner grant {text(a['choice_id'])}" if a["choice_id"] else "")
-          for n, a in enumerate(view["admissions"], 1)), "",
-        *(f"{name}: {effect}" for name, effect in view["choices"].items()), "", f"Answer: {state}", ""]
-    return "\n".join(lines)
+
+def merge_terms(facts: dict[str, Any]) -> dict[str, Any]:
+    t = facts["terms"]
+    change = f"{repo_name(t['change'])}#{t['change']['change_id']}"
+    lines = [f"Change {change}, Workstream {t['workstream']}, Unit {t['unit'] or '(implicit)'}, continues Build {t['source_card_id']}.",
+             f"Head {t['head_branch']} at {t['old_head_sha'][:12]}, target base {t['base_branch']} at {t['target_base_sha'][:12]}.",
+             f"Reason: {REASONS[t['reason']]}.", f"{t['count_used']} merge-only Builds so far; the cap is {CAP}."]
+    for n, a in enumerate(t['history'], 1):
+        lines.append(f"{n}. {a['card_id']}, admitted by {a['decision_id']}" +
+                     (f" on owner grant {a['choice_id']}" if a['choice_id'] else ""))
+    # Keep one line per fact even if a recorded name contains a line break.
+    lines = [" ".join(line.splitlines()) for line in lines]
+    return {"question": f"One more merge-only Build for #{t['change']['change_id']}?", "why": "\n".join(lines),
+            "blocks": change, "recommended": "decline",
+            "options": [{"id": k, "label": label, "consequence": CHOICES[k]}
+                        for k, label in (("grant", "Grant one more"), ("decline", "Decline"))]}
 
 
 # --- integration -------------------------------------------------------------------------------------------------

@@ -10,7 +10,7 @@ type Rec = Record<string, unknown>
 const WS = 'acme-svc-ledger'
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
-const CAPS = ['v2_question', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams', 'decide', 'merge_only_limit']
+const CAPS = ['v2_question', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams', 'decide']
 const NO_OWNER = { state: 'experimental', reason: 'x', owner_input: false, review: false, edit_in_place: false, driver: false }
 const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: null, decision_support: { desktop: NO_OWNER } }
 const TAXONOMY = { version: '1', decision_types: [], results: [], categories: [], inbox_kinds: [{ code: 'plan_decision', label: 'Plan approval' }], phases: [], stages: [], workstream_statuses: [] }
@@ -24,13 +24,13 @@ const plan = (option: string, label: string) => act('decide', '/v2/decide', labe
   stream: WS, question: 'e_bb1234567890', digest: 'a'.repeat(64), option }, [{ ...WHY, name: 'note', label: 'Note', required: option === 'change_plan' }])
 const PLANS = [plan('approve_plan', 'Approve plan'), { ...plan('hold_plan', 'Hold'), still_waits: true }, plan('change_plan', 'Request changes')]
 const PENDING = 'Request recorded. Delivery to Define is pending.'
-const LIMIT = act('merge_only_limit', '/v2/merge-only-limit', 'Grant one more', { repo: 'acme-svc', workstream: WS, unit: null, request_id: 'd_1', change_id: 7, source_card_id: 't_b', head_sha: '1'.repeat(40), base_sha: '2'.repeat(40), count_used: 2, cap: 2, terms_digest: 'f'.repeat(64), choice: 'grant' }, [WHY])
+const LIMIT = act('decide', '/v2/decide', 'Grant one more', { stream: WS, question: 'e_cc1234567890', digest: 'f'.repeat(64), option: 'grant' }, [{ ...WHY, name: 'note', label: 'Note', required: false }])
 const DESIGN = act('decide', '/v2/decide', 'Approve design', { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' }, [{ ...WHY, name: 'note', label: 'Note', required: false }])
 const item = (kind: string, actions: unknown[], o: Rec = {}) => ({
   id: `${kind}-1`, kind, needs_you: true, lane: 'needs_you', lane_reason: null, title: `The ${kind}`, sentence: 'It waits for you.', context: `Whole target of ${kind}`,
   workstream: WS, unit_key: null, repo: 'acme-svc', card_id: 't_x', created_ms: null, deep_link: '', in_session: null, actions, ...o,
 })
-const ITEMS = [item('plan_decision', PLANS), item('merge_only_limit', [LIMIT])]
+const ITEMS = [item('plan_decision', PLANS), item('merge_only_limit', [LIMIT], { intervention: { headline: 'One more?', why: 'At the cap.', type: 'decision', responses: [], options: [], answer: null } })]
 const detailOf = (actions: unknown[], design = 'skipped') => ({
   workstream: WS, title: 'Ledger', repo: 'acme/svc', mode: 'feature', status: 'needs_you', status_label: 'Needs you', tone: 'warn', framing: { define: 'done', design },
   planned_units: null, done_units: 0, running_count: 0, needs_you_count: 1, latest_activity_ms: null, created_ms: null, version: 'v1', arenas: [], actions, units: [],
@@ -47,7 +47,7 @@ beforeEach(() => {
   failing = []
   env.notifications.length = 0
   env.queryData = { v2: (o: UseQueryOptions<unknown>) => {
-    if (o.queryKey[3] === 'question') return questionRead
+    if (o.queryKey[3] === 'question') return o.queryKey.includes('e_cc1234567890') ? ok(ITEMS[1]) : questionRead
     const data = answers[String(o.queryKey[2])]
     return data === undefined ? LOADING : ok(data)
   } }
@@ -97,7 +97,7 @@ function surface(name: keyof typeof SURFACES, rest: (path: string) => unknown = 
     const tree = draw(kind)
     return name === 'the Inspector' ? get(tree, n => String(n.props['className'] ?? '') === 'fc2-inspector', 'Inspector') : tree
   }
-  const control = (kind: string, nth = 0) => findAll(scope(kind), n => n.props['data-kind'] === (kind === 'plan_decision' ? 'decide' : kind) && String(n.props['className'] ?? '').split(' ').includes('fc2-act'))[nth]?.node
+  const control = (kind: string, nth = 0) => findAll(scope(kind), n => n.props['data-kind'] === 'decide' && (kind === 'decide' || normText(n).includes('Grant one more') === (kind === 'merge_only_limit')) && String(n.props['className'] ?? '').split(' ').includes('fc2-act'))[nth]?.node
   const press = (kind: string, action: string, nth = 0) => { fire(find(control(kind, nth), byAttr('data-action', action))) }
   const type = (kind: string, value: string, nth = 0) => {
     ;(get(control(kind, nth), n => n.type === 'textarea', 'field').props['onChange'] as (e: unknown) => void)({ target: { value } })
@@ -134,6 +134,182 @@ const confirmRaise = (m: Mounted) => {
 }
 
 describe('::decision', () => {
+  test('a blocker with no worker options opens the decision served for it', () => {
+    const go = { ...choices[0], pins: { ...pins, option: 'go_on' }, label: 'Go on', consequence_label: 'Resume only this Card.' }
+    const stop = item('reply_blocked', [go], { intervention: { ...brief, type: 'blocker', options: [], headline: 'Disk full.' } })
+    questionRead = ok(stop)
+    serve([stop])
+    const m = mountArea('page')
+    const c = atLocation(`${INBOX}&item=reply_blocked-1`, m.render)
+    expect(findAll(c, byAttr('data-action', 'open-confirm')).map(b => normText(b.node))).toEqual(['Go on'])
+    expect(normText(c)).toContain('Resume only this Card.')
+  })
+
+  test('an unconfirmed end is never a success: nothing can be sent until a fresh read succeeds', async () => {
+    const worker = { ...question, kind: 'reply_blocked', id: 'reply_blocked-1', card_id: 't_a' }
+    serve([worker])
+    questionRead = ok(worker)
+    const m = mountArea('page', { rest: () => { throw new Error('503: offline') } })
+    const draw = () => atLocation(`${INBOX}&item=reply_blocked-1`, m.render)
+    fire(find(draw(), byAttr('data-action', 'open-confirm')))
+    fire(find(draw(), byAttr('data-action', 'confirm')))
+    await settle()
+    let checks = 0
+    questionRead = { ...ok(worker), isError: true, error: new Error('503: offline'), refetch: () => { checks++ } }
+    expect(findAll(draw(), byAttr('data-action', 'open-confirm'))).toEqual([])
+    expect(normText(draw())).toContain('could not confirm whether')
+    fire(find(draw(), byAttr('data-action', 'check-answer')))
+    expect(checks).toBe(1)
+    questionRead = ok({ ...answered, kind: worker.kind, card_id: worker.card_id })
+    expect(normText(draw())).toContain('Recorded answer: Raise it')
+    expect(findAll(draw(), byAttr('data-action', 'open-confirm'))).toEqual([])
+    expect(m.posts()).toHaveLength(1)
+  })
+
+  test('the worker row offers no answer until opened and posts only from the card', async () => {
+    const worker = { ...question, kind: 'reply_blocked', id: 'reply_blocked-1', card_id: 't_a' }
+    questionRead = ok(worker)
+    serve([worker])
+    const m = mountArea('pane', { focused: null })
+    const row = () => askRows(m.render()).find(r => r.props['data-id'] === worker.id)
+    expect(row()?.props['data-open']).toBe('false')
+    expect(findAll(row(), byAttr('data-kind', 'decide'))).toHaveLength(0)
+    expect(m.focusLog.some(f => f.includes('decide'))).toBe(false)
+    toggleAsk(m, worker.id)
+    const card = get(row(), byAttr('aria-label', 'Owner question'))
+    expect(buttons(card).map(b => normText(b.node))).toEqual(options.map(o => o.label))
+    expect(findAll(row(), byAttr('data-action', 'open-confirm'))).toHaveLength(2)
+    expect(m.posts()).toEqual([])
+    confirmRaise(m)
+    await settle()
+    expect(m.posts().map(p => p.opts?.body)).toEqual([{ ...pins, option: 'raise', confirmed: true }])
+  })
+
+  test('a saved choice keeps its delivery message through a failed read and only rechecks', async () => {
+    const message = 'The worker waits for a compatible version.'
+    serve([question])
+    questionRead = ok(question)
+    const m = mountArea('decision', { attrs, rest: () => ({ decision_id: 'e_998877665544', delivery: 'pending', message }) })
+    confirmRaise(m)
+    await settle()
+    let checks = 0
+    questionRead = { ...ok(question), isError: true, error: new Error('offline'), refetch: () => { checks++ } }
+    for (const text of ['Answer recorded: Raise it', message]) expect(normText(m.render())).toContain(text)
+    expect(buttons(m.render()).map(b => normText(b.node))).toEqual(['Check again'])
+    fire(find(m.render(), byAttr('data-action', 'check-answer')))
+    expect(checks).toBe(1)
+    for (const sentence of [message, 'The Card no longer waits for this answer.']) {
+      questionRead = ok({ ...answered, sentence })
+      expect(normText(m.render())).toContain(`You chose: Raise it. ${sentence}`)
+      expect(buttons(m.render())).toHaveLength(0)
+    }
+    expect(m.posts()).toHaveLength(1)
+  })
+
+  for (const message of ['The question was replaced.', 'The Card no longer waits.']) {
+    test(`a failed check preserves the refusal across navigation: ${message}`, async () => {
+      serve([question])
+      questionRead = ok(question)
+      const [m, other] = mountAreas(['page', 'page'], { rest: () => Promise.reject({ status: 409, body: { detail: { code: 'conflict', message } } }) }) as [Mounted, Mounted]
+      const page = (view: Mounted) => atLocation(`${INBOX}&item=decision-1`, view.render)
+      fire(find(page(m), byAttr('data-action', 'open-confirm')))
+      fire(find(page(m), byAttr('data-action', 'confirm')))
+      await settle()
+      serve([])
+      questionRead = { isError: true, error: new Error('503: offline') }
+      for (const view of [m, other]) {
+        const result = get(page(view), byAttr('data-part', 'question-result'))
+        expect(normText(result)).toContain(message)
+        expect(buttons(result).map(b => normText(b.node))).toEqual(['Check again'])
+        expect(find(page(view), byAttr('data-action', 'open-confirm'))).toBeNull()
+      }
+      questionRead = ok({ ...question, actions: [], needs_you: false, sentence: 'Question withdrawn.' })
+      expect(normText(page(other))).toContain('Question withdrawn.')
+      expect(m.posts()).toHaveLength(1)
+    })
+  }
+
+  test('a replacement owns the row and its later receipt, never the older refusal', async () => {
+    questionRead = ok(question)
+    serve([question])
+    const m = mountArea('page', { rest: () => Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'Old refusal.' } } }) })
+    const page = () => atLocation(`${INBOX}&item=decision-1`, m.render)
+    fire(find(page(), byAttr('data-action', 'open-confirm')))
+    fire(find(page(), byAttr('data-action', 'confirm')))
+    await settle()
+    questionRead = { isError: true, error: new Error('offline') }
+    expect(normText(page())).toContain('Old refusal.')
+    const id = 'e_3456789abcde'
+    const next = { ...question, actions: choices.map(a => ({ ...a, pins: { ...a.pins, question: id } })), intervention: { ...brief, headline: 'Newer?' } }
+    const base = env.queryData['v2'] as (o: UseQueryOptions<unknown>) => QueryResult
+    env.queryData['v2'] = o => o.queryKey.includes(id) ? ok(next) : base(o)
+    serve([next])
+    expect(normText(page())).toContain('Newer?')
+    expect(normText(page())).not.toContain('Old refusal.')
+    serve([])
+    env.queryData['v2'] = o => o.queryKey.includes(id) ? ok(answered) : base(o)
+    expect(normText(page())).toContain('Recorded answer: Raise it')
+    expect(normText(page())).not.toContain('Old refusal.')
+  })
+
+  for (const saved of [false, true]) test(`only the immediate replacement names the earlier ${saved ? 'saved choice' : 'refusal'}`, async () => {
+    const message = saved ? 'The Card no longer waits.' : 'The question was withdrawn.'
+    const worker = { ...question, kind: 'reply_blocked', id: 'reply_blocked-1', card_id: 't_a' }
+    serve([worker])
+    questionRead = ok(worker)
+    const [m, returned] = mountAreas(['page', 'page'], { rest: (path, opts) => {
+      if (opts?.method !== 'POST') return read(path)
+      if (saved) return { decision_id: 'e_123456789abc', message, delivery: 'refused' }
+      throw { status: 409, body: { detail: { code: 'conflict', message } } }
+    } }) as [Mounted, Mounted]
+    const page = (view = m) => atLocation(`${INBOX}&item=${worker.id}`, view.render)
+    fire(findAll(page(), byAttr('data-action', 'open-confirm'))[1] ?? null)
+    fire(find(page(), byAttr('data-action', 'confirm')))
+    await settle()
+    const refresh = async (rows: unknown[]) => {
+      serve(rows)
+      const inbox = env.queries.find(q => q.key[2] === 'inbox' && q.key[3] === 'global')
+      if (!inbox) throw new Error('Inbox missing')
+      await inbox.fn({} as never)
+    }
+    for (const [id, headline] of [['e_aaaaaaaaaaaa', 'Second?'], ['e_bbbbbbbbbbbb', 'Third?']] as const) {
+      const next = { ...worker, actions: choices.map(a => ({ ...a, pins: { ...a.pins, question: id } })), intervention: { ...brief, headline } }
+      questionRead = ok(next)
+      await refresh([next])
+      const card = get(page(), byAttr('aria-label', 'Owner question'))
+      expect(normText(card)).toContain(headline)
+      expect(findAll(card, byAttr('data-action', 'open-confirm'))).toHaveLength(2)
+      const notice = `Earlier question: ${saved ? 'Answer recorded: Raise it.' : 'Your answer was not sent.'} ${message}`
+      if (headline === 'Second?') {
+        expect(normText(card)).toContain(notice)
+        expect(normText(card).indexOf(notice)).toBeLessThan(normText(card).indexOf(headline))
+      } else expect(normText(card)).not.toContain('Earlier question:')
+    }
+    await refresh([])
+    questionRead = { isError: true, error: new Error('offline') }
+    expect(normText(page(returned))).not.toContain(message)
+    expect(m.posts()).toHaveLength(1)
+  })
+
+  test('withheld choices after refusal beat the stale list until a fresh check', async () => {
+    serve([question])
+    questionRead = ok(question)
+    const m = mountArea('decision', { attrs, rest: () => Promise.reject(new Error('409: stale')) })
+    confirmRaise(m)
+    await settle()
+    let checks = 0
+    const reason = 'Only the owner can answer this question.'
+    questionRead = { ...ok({ ...question, actions: choices.map(a => ({ ...a, enabled: false, disabled_reason: reason })) }), refetch: () => { checks++ } }
+    expect(normText(m.render()).split(reason)).toHaveLength(2)
+    expect(buttons(m.render()).map(b => normText(b.node))).toEqual(['Check again'])
+    fire(find(m.render(), byAttr('data-action', 'check-answer')))
+    expect(checks).toBe(1)
+    expect(find(m.render(), byAttr('data-action', 'open-confirm'))).toBeNull()
+    questionRead = ok(question)
+    expect(buttons(m.render()).map(b => normText(b.node))).toEqual(options.map(o => o.label))
+    expect(m.posts()).toHaveLength(1)
+  })
+
   test('loading does not offer a choice', () => {
     const tree = chat(LOADING).render()
     expect(normText(tree)).toContain('Loading question')
@@ -326,21 +502,17 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
         const before = s.posts().length
         s.press(kind, 'open-confirm', nth)
         expect(normText(s.control(kind, nth))).toContain(String(served?.consequence_label))
-        if (why !== null) {
-          s.press(kind, 'confirm', nth)
-          await tick()
-          expect(normText(s.control(kind, nth))).toContain('Why is required.')
-          s.type(kind, why, nth)
-        }
+        if (why !== null) s.type(kind, why, nth)
         s.press(kind, 'cancel', nth)
         await tick()
         expect(s.posts().length).toBe(before)
         s.press(kind, 'open-confirm', nth)
+        if (why !== null) s.type(kind, why, nth)
         s.press(kind, 'confirm', nth)
         await tick()
-        expect(s.posts().slice(before)).toEqual([[served?.endpoint, { ...served?.pins, ...(why === null ? {} : { why }), confirmed: true }]])
+        expect(s.posts().slice(before)).toEqual([[served?.endpoint, { ...served?.pins, ...(why === null ? {} : { note: why }), confirmed: true }]])
       }
-      expect(said()).toEqual([['success', 'Hold · Decision recorded. (d_9)'], ['success', 'Grant one more · Decision recorded']])
+      expect(said()).toEqual([['success', 'Hold · Decision recorded. (d_9)'], ['success', 'Grant one more · Decision recorded. (d_9)']])
     })
 
     test('a request recorded but not delivered keeps its receipt without a second post; an edited draft stays', async () => {
@@ -370,7 +542,7 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
 
     test('each gate is offered once, and none when the server serves none', () => {
       serve(ITEMS, detailOf([...PLANS, LIMIT]))
-      const count = (kind: string) => findAll(surface(name).scope(kind), n => n.props['data-kind'] === (kind === 'plan_decision' ? 'decide' : kind) && String(n.props['className'] ?? '').startsWith('fc2-act')).length
+      const count = (kind: string) => findAll(surface(name).scope(kind), n => n.props['data-kind'] === 'decide' && (kind === 'decide' || normText(n).includes('Grant one more') === (kind === 'merge_only_limit')) && String(n.props['className'] ?? '').startsWith('fc2-act')).length
       expect(['plan_decision', 'merge_only_limit'].map(count)).toEqual([3, 1])
       serve([])
       expect(['plan_decision', 'merge_only_limit'].map(count)).toEqual([0, 0])
@@ -515,16 +687,17 @@ describe('a plan receipt with its decision', () => {
 
   test('no answer, or one without a Factonio refusal, is an unknown write whatever its status, and never a receipt', async () => {
     const unknown = 'Could not confirm your answer. Check the question before trying again.'
-    const bare = [408, 418, 500, 502, 503].flatMap(status => [new Error(`${status}: `), { status, body: '' }])
-    const foreign = ['<html>down</html>', '{"detail":', { detail: 'Service Unavailable' }, refused(' ', 'Down.'), refused('store_unavailable', ' '), { detail: { error: 'Down.' } }].map(body => ({ status: 503, body }))
-    for (const failure of [new Error('socket hang up'), new Error('502: Bad Gateway'), new Error("Error invoking remote method 'hermes:api': Error: 503: "), ...bare, ...foreign]) {
-      expect([failure, await failed('plan_decision', failure)]).toEqual([failure, [unknown, [['error', unknown]], null, 1]])
+    const bare = [404, 408, 409, 418, 500, 502, 503].flatMap(status => [[new Error(`${status}: `), status], [{ status, body: '' }, status]] as const)
+    const foreign = ['<html>down</html>', '{"detail":', { detail: 'Service Unavailable' }, refused(' ', 'Down.'), refused('store_unavailable', ' '), { detail: { error: 'Down.' } }].map(body => [{ status: 503, body }, 503] as const)
+    for (const [failure, status] of [[new Error('socket hang up'), null], [new Error('502: Bad Gateway'), 502], [new Error("Error invoking remote method 'hermes:api': Error: 503: "), 503], ...bare, ...foreign] as const) {
+      const message = status === null ? unknown : `HTTP ${status}. ${unknown}`
+      expect([failure, await failed('plan_decision', failure)]).toEqual([failure, [message, [['error', message]], null, 1]])
     }
-    for (const status of [404, 409]) expect(await failed('plan_decision', new Error(`${status}: `))).toEqual([unknown, [['error', unknown]], null, 1])
   })
 
-  test('another decision without a Factonio refusal still names its HTTP status', async () => {
-    expect(await failed('merge_only_limit', new Error('503: '), 'It is right.')).toEqual(['Factonio answered HTTP 503.', [], null, 1])
+  test('an unconfirmed grant also asks the owner to check, never to grant twice', async () => {
+    const unknown = 'HTTP 503. Could not confirm your answer. Check the question before trying again.'
+    expect(await failed('merge_only_limit', new Error('503: '), 'It is right.')).toEqual([unknown, [['error', unknown]], null, 1])
   })
 })
 

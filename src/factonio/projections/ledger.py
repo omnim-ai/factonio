@@ -15,12 +15,12 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
-from ..config.config import get_root_hermes_home_path
+from ..config.config import get_root_hermes_home_path, in_worker_context
 from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (
@@ -34,7 +34,6 @@ from ..ledger.questions import Question, all_questions
 from . import memo, taxonomy
 from .assignments import with_assignments
 from .evidence import finding_resolution
-from .intervention_reads import saved_answer_ids
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
 
 CURSOR_VERSION = 1
@@ -241,17 +240,14 @@ def classify_row(code: str, actor: str, evidence: Mapping[str, Any]) -> tuple[st
 
 
 def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], registered: Iterable[str],
-               flags: Mapping[str, Iterable[str]], saved: Collection[str] = ()) -> dict[str, Any]:
-    """One ledger item of a `row_to_dict` row (evidence host paths dropped; see `redact_host_paths` for the rest).
-    ``saved``: `saved_answer_ids`; any other ``worker_answer`` row is served as an unconfirmed attempt."""
+               flags: Mapping[str, Iterable[str]]) -> dict[str, Any]:
+    """One ledger item of a `row_to_dict` row (evidence host paths dropped; see `redact_host_paths` for the rest)."""
     code, actor = str(row.get("decision") or ""), str(row.get("actor") or "")
     raw_evidence = row.get("evidence")
     evidence: dict[str, Any] = dict(raw_evidence) if isinstance(raw_evidence, Mapping) else {}
     evidence = public_receipt(evidence) if code in MECHANICAL_VERIFY_DECISIONS else evidence
     kind, cls = classify_row(code, actor, evidence)
     label, result = cls.label, _opt(row.get("result"))
-    if cls.canonical_code == "worker_answer":
-        label, result = taxonomy.answer_outcome(str(row["id"]) in saved)
     result_label, result_tone = taxonomy.classify_result(result)
     repo, kinds = _opt(row.get("repo_slug")), sorted(set(flags.get(str(row["id"]), ())))
     successors = list(superseded_by)
@@ -465,10 +461,9 @@ def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: 
            public: Callable[[Any], Any], preset: str = "all") -> Iterable[Keyed]:
     """Keyed public items (barrier-scrubbed, then `redactor`): filters, search and facets only ever see public text.
     Rows that provably cannot pass ``preset`` (`may_match_preset`) are dropped before redaction."""
-    saved = saved_answer_ids(conn)
     for raw in conn.execute(sql, params):
         row = row_to_dict(raw)
-        item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags, saved=saved)
+        item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags)
         if may_match_preset(item, preset):
             yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
 
@@ -498,11 +493,11 @@ def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapp
     flags = _audit_flags(conn) if workstream is None else _own_flags(conn, workstream)
     if not flags:
         return []
-    public, slugs, saved = redactor(path_prefixes(registered)), frozenset(registered), saved_answer_ids(conn)
+    public, slugs = redactor(path_prefixes(registered)), frozenset(registered)
     out = []
     for raw in chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})", sorted(flags)):
         row = row_to_dict(raw)
-        item = dict(public(scrub_public(build_item(row, superseded_by=[], registered=slugs, flags=flags, saved=saved))))
+        item = dict(public(scrub_public(build_item(row, superseded_by=[], registered=slugs, flags=flags))))
         out.append({**item, "phase": _opt(row.get("phase")),
                     "is_override": is_override_row(row["decision"], row["evidence"]),
                     "is_reserved": str(row["decision"] or "").strip().lower() in trail.RESERVED_SYSTEM_DECISIONS})
@@ -593,6 +588,12 @@ def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str,
         return _check_target(q, detail, facts)
     if data["kind"] in ("plan", "design"):
         return _review_target(q, detail, facts)
+    if data["kind"] in ("worker_question", "merge_only"):
+        target = data["facts"]
+        card = target["card_id"]
+        unit = next((u for u in detail["units"] if any(c["id"] == card for r in u["rounds"] for c in r["cards"])), None)
+        return {"kind": data["kind"], "card_id": card, "unit_key": unit["key"] if unit else None,
+                "request_key": target.get("key")}
     if data["kind"] not in ("retry_limit", "promise_change"):
         return {"kind": data["kind"]}
     target = data["facts"]
@@ -634,6 +635,27 @@ def _delays(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[s
     return loose
 
 
+def _worker_replies(questions: list[Question], facts: dict[str, Any]) -> list[dict[str, Any]]:
+    from .interventions import bind, block_key
+
+    amendments = {q.asked.data["facts"]["card_id"] for q in questions
+                  if q.asked.data["kind"] == "promise_change" and q.end is None}
+    workers = {q.asked.data["facts"]["key"]: q for q in questions
+               if q.asked.data["kind"] == "worker_question" and (not q.end or q.end.type == "decision.made")}
+    replies = []
+    for r in facts["reply"]:
+        if r["card_id"] in amendments:
+            continue
+        block = r.get("block") or {}
+        event = block.get("event")
+        if event and workers:
+            key = block_key(r["card_id"], event, bind(event, block.get("rows", ())))
+            if key in workers:
+                r = dict(r, worker=workers[key].view())
+        replies.append(r)
+    return replies
+
+
 def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Overlay questions on copies, never the persisted views. Return actions without a live view."""
     by_stream: dict[str, list[Question]] = {}
@@ -643,19 +665,16 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
             by_stream.setdefault(stream, []).append(q)
     for name in by_stream.keys() & cached.keys():
         detail, facts = cached[name]
-        opened = [{**q.terms(), **_question_target(q, detail, facts),
+        opened = [{**q.terms(), **_question_target(q, detail, facts), "worker_context": in_worker_context(),
                    "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at,
                    "repository": q.asked.data.get("target", {}).get("repository") or
                    q.asked.data.get("facts", {}).get("repository") or detail["repo"]}
                   for q in by_stream[name] if not q.end and not facts["closed"]]
         answered = sum(1 for q in by_stream[name] if q.end and q.end.type == "decision.made")
         changes: dict[str, Any] = {}
-        # A stopped amendment has one owner question, not another generic worker reply as well.
-        amendments = {q.asked.data["facts"]["card_id"] for q in by_stream[name]
-                      if q.asked.data["kind"] == "promise_change" and q.end is None}
-        if amendments:
-            replies = [r for r in facts["reply"] if r["card_id"] not in amendments]
-            changes["needs_you_count"] = detail["needs_you_count"] - len(facts["reply"]) + len(replies)
+        if not facts["closed"] and facts["reply"]:
+            replies = _worker_replies(by_stream[name], facts)
+            changes["needs_you_count"] = detail["needs_you_count"] - len(facts["reply"]) + sum("worker" not in r for r in replies)
             facts = {**facts, "reply": replies}
         if opened:
             changes.update(waiting, needs_you_count=changes.get("needs_you_count", detail["needs_you_count"]) + len(opened))
@@ -712,6 +731,7 @@ def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]
             continue
         view = question.view()
         row = {"id": event.id, "ts": event.at, "workstream": event.stream, "repo_slug": question.asked.data["repo"],
+               "card_id": question.asked.data.get("facts", {}).get("card_id"),
                "actor": "human", "decision": event.type, "result": "recorded", "why": view["question"],
                "evidence": {"question": question.asked.id, "answer": view["label"], "note": view["note"]}}
         item = build_item(row, superseded_by=[], registered=slugs, flags={})

@@ -2,8 +2,7 @@
 // Inspector's action bar: one query key, so every reader sees the same snapshot.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useCapabilityQuery, useKept } from '../../api/live'
-import { v2Key } from '../../api/v2'
-import { readInbox } from '../../api/workerAnswer'
+import { getInbox as readInbox, v2Key } from '../../api/v2'
 import type { InboxResponse } from '../../types/api.generated'
 
 export const INBOX_KEY = v2Key('inbox', 'global')

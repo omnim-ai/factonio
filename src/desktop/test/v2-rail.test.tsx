@@ -679,6 +679,7 @@ describe('sidebar cockpit', () => {
     const design = () => askItem(m.render(), 'design:a')
     expect(findAll(design(), byAttr('data-action', 'open-confirm'))).toEqual([])
     toggleAsk(m, 'design:a')
+    expect(findAll(design(), byAttr('data-action', 'open-confirm')).map(h => h.node.props['disabled'] === true)).toEqual([false, false])
     expect(findAll(design(), byAttr('data-action', 'open-confirm')).map(h => [normText(h.node), h.node.props['aria-label']]))
       .toEqual([['Approve design', 'Approve design: Approve the export design'], ['Request revision', 'Request revision: Approve the export design']])
     fire(find(design(), n => n.props['data-action'] === 'open-confirm' && normText(n) === 'Request revision'))

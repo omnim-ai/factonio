@@ -19,7 +19,8 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..metrics.workstream_summary.core import dissent_lead, verdict_tone
-from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy, worker_answers
+from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy
+from ..verification.merge_only import limit_context
 from .ledger import ts_ms
 from .served import TITLE_MAX_CHARS, served_text
 
@@ -247,11 +248,9 @@ def reply_reason(brief: Mapping[str, Any], phase: Any) -> str:
 
 
 def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (), *, goal: Optional[str] = None,
-                answerable: bool = False, **base: Any) -> list[Item]:
-    """One ``reply_blocked`` item per `attention_facts` ``reply`` fact: the block reason as context, its
-    `interventions.reply_brief`, the sentence of that brief's type, its `reply_reason` and ``actions``
-    (``recheck_blocker`` iff `interventions.recheckable`; with ``answerable``, an open Workstream's question serves its
-    `worker_answers.served` actions, and a saved answer replaces the drafts). ``goal`` is the served Workstream title,
+                **base: Any) -> list[Item]:
+    """One ``reply_blocked`` item per stop. The question overlay supplies its decisions.
+    ``goal`` is the served Workstream title,
     kept only where it says more than the item's title; ``base`` sets ``workstream``, ``repo`` and ``deep_link``."""
     out = []
     for card in replies:
@@ -261,29 +260,15 @@ def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (),
         brief = interventions.reply_brief(card.get("status"), card["card_id"], card["title"], card.get("block"),
                                           card.get("message"), item["context"], roots)
         acts = [actions.recheck_blocker_action(item_id=item["id"])] if interventions.recheckable(brief) else []
-        answer = None
-        if answerable:
-            answer, answers = worker_answers.served(item["id"], card.get("status"), card["card_id"], card.get("block"), brief)
-            acts += answers
-        brief.update(goal=goal if goal not in (item["title"], base.get("workstream")) else None, answer=answer,
-                     responses=brief["responses"] if answer is None else [])
+        brief.update(goal=goal if goal not in (item["title"], base.get("workstream")) else None)
+        worker = card.get("worker")
+        if worker and worker["state"] == "answered":
+            brief.update(answer={"label": worker["label"], "option_id": worker["option"]}, responses=[])
+            out.append({**item, "intervention": brief, "lane": "handled", "needs_you": False, "reason": None,
+                        "sentence": "Answer saved. The Card is waiting for Factonio to resume it."})
+            continue
         out.append({**item, "sentence": interventions.sentence(brief), "intervention": brief, "actions": acts,
                     "reason": reply_reason(brief, card.get("phase")) if item["needs_you"] else None})
-    return out
-
-
-def gate_items(gates: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
-               roots: Sequence[str] = ()) -> list[Item]:
-    """The plan's one item and one per open merge-only question (`owner_gates.project`), each with all its choices and
-    its own ``repo``, and its whole target as ``context``: already served text, too long for `make_item`'s one clipped
-    line."""
-    out = []
-    for limit in gates["limits"]:
-        item = make_item("merge_only_limit", (limit["request_id"],), title=limit["title"], roots=roots,
-                         card_id=limit["card_id"], created_ms=limit["created_ms"], unit_key=limit["unit_key"],
-                         actions_=limit["actions"], reason=LIMIT_REASON,
-                         **{**base, "repo": served_text(limit["repo"], roots=roots)})
-        out.append({**item, "context": limit["context"]})
     return out
 
 
@@ -294,9 +279,7 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     detail, facts = view
     name = detail["workstream"]
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
-    gates = facts.get("gates") or {"plan": None, "limits": []}
-    out = reply_items(facts["reply"], roots, goal=detail["title"], answerable=facts.get("closed") is not True, **base)
-    out += gate_items(gates, detail, base, roots)
+    out = reply_items(facts["reply"], roots, goal=detail["title"], **base)
     for unit in detail["units"]:
         out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]),
                           (facts.get("rejections") or {}).get(unit["key"]))
@@ -304,7 +287,15 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
         out = [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                for i in out]
     out.extend(stuck_item(d, roots, name, detail["repo"]) for d in facts.get("stuck", ()))
-    out.extend(question_item(data, name, data["repository"], roots) for data in facts.get("questions", ()))
+    for data in facts.get("questions", ()):
+        question = question_item(data, name, data["repository"], roots)
+        if data["kind"] == "worker_question":
+            reply = next((i for i in out if i["kind"] == "reply_blocked" and i["card_id"] == data["card_id"]), None)
+            if reply:
+                if reply["intervention"]["request_key"] == data["request_key"]:
+                    reply.update(actions=question["actions"], sentence=question["sentence"], repo=question["repo"])
+                continue
+        out.append(question)
     return out
 
 
@@ -322,16 +313,22 @@ def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence
     choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"],
                                      needs_note=bool(o.get("needs_note")), still_waits=bool(o.get("still_waits")))
                for o in data["options"]]
+    if data.get("worker_context"):
+        choices = [dict(choice, enabled=False, disabled_reason="Only the owner can answer this question.") for choice in choices]
     kind = data.get("kind", "question")
     sentence = "Retry limit: choose what happens next" if kind == "retry_limit" else data["question"]
-    topic = {"plan": "plan_decision", "design": "approve_design", "commands": "approve_harness"}.get(kind, "decision")
+    topic = {"worker_question": "reply_blocked", "merge_only": "merge_only_limit", "plan": "plan_decision",
+             "design": "approve_design", "commands": "approve_harness"}.get(kind, "decision")
     reason = {"plan": PLAN_REASONS[bool(data.get("held"))], "design": DESIGN_REASON,
               "question": "The orchestrator needs your answer"}.get(kind, sentence)
     item = make_item(topic, (data["id"],), title=data.get("unit_title") or data["question"], actions_=choices, roots=roots,
                      reason=reason,
                      created_ms=ts_ms(data["at"]), unit_key=data.get("unit_key"), card_id=data.get("card_id"),
                      workstream=name, repo=repo, deep_link=f"/v2/workstreams/{name}")
-    if kind in ("plan", "design"):
+    if kind == "merge_only":
+        item["context"] = limit_context(data)
+        item["sentence"] = sentence
+    elif kind in ("plan", "design"):
         item["context"] = data["why"]
     elif kind != "question":
         item["sentence"] = sentence
@@ -347,7 +344,7 @@ def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence
     item.update(actions=[], lane="handled", needs_you=False, reason=None)
     if state == "answered":
         item["intervention"]["answer"] = {"option_id": data["option"], "label": data["label"]}
-        item["sentence"] = ("The asking session was notified." if data["delivered"] else
+        item["sentence"] = data.get("delivery") or ("The asking session was notified." if data["delivered"] else
                             "This Workstream is paused. Notification waits until it resumes." if data.get("paused") else
                             "Delivery to the asking session is not confirmed yet.")
     elif state == "withdrawn":
@@ -374,7 +371,7 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
     items = order_items(workstream_items(view, roots))
     needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
-    for item in sorted(items, key=lambda i: (i["kind"] not in ("decision", "approve_harness"), i["kind"] != "retry_assessment")):
+    for item in sorted(items, key=lambda i: (not any(a["kind"] == "decide" for a in i["actions"]), i["kind"] != "retry_assessment")):
         if item["unit_key"] is not None:
             units.setdefault(item["unit_key"], item)
     loose = [i for i in needs if i["unit_key"] is None]

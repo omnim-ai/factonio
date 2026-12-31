@@ -146,9 +146,8 @@ if TYPE_CHECKING:
     from .panel import detail_pause_fields, evaluate_verification_panel, listed_paused, pause_fields, workstream_status
     from .pause_actions import pause_workstream
     from .pause_resume import resume_workstream
-    from .merge_only import (
-        read_limit_request, record_desktop_limit_choice, record_limit_choice, recorded_choice,
-    )
+    from .merge_only import merge_terms as merge_terms, current_limit as current_limit, limit_facts as limit_facts
+    from .worker_questions import WorkerRelease as WorkerRelease, worker_facts as worker_facts, worker_terms as worker_terms
     from .plan_review import current_plan
     from . import plan_questions, plan_revision
     check_note = plan_questions.check_note
@@ -234,7 +233,8 @@ else:
         "_enqueue_panel_attention=enqueue_panel_attention",
         ".pause_actions": "pause_workstream",
         ".pause_resume": "resume_workstream",
-        ".merge_only": "read_limit_request record_desktop_limit_choice record_limit_choice recorded_choice",
+        ".merge_only": "merge_terms current_limit limit_facts",
+        ".worker_questions": "WorkerRelease worker_facts worker_terms",
         ".plan_review": "current_plan",
         ".plan_questions": "check_note design_terms plan_terms review_facts review_stamp",
         ".plan_revision": "RevisionAction",
@@ -257,10 +257,8 @@ __all__ = [
     "RerunTargetUnknown",
     "RetryLimitReached",
     "current_plan",
-    "read_limit_request",
-    "record_desktop_limit_choice",
-    "record_limit_choice",
-    "recorded_choice",
+    "current_limit",
+    "merge_terms",
     "detail_pause_fields",
     "evaluate_verification_panel",
     "listed_paused",

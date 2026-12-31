@@ -7,7 +7,6 @@ interactive terminal is refused before the target is looked up. A choice or a se
 types the shown prefix of the digest that binds those exact terms. A request for changes is recorded, then delivered as
 one new Define Card; repeating it only finishes a delivery that failed. Under ``--json`` stdout carries only the result.
 
-`hermes factonio merge-only-limit` asks the owner about one more merge-only Build through the same boundary.
 """
 
 from __future__ import annotations
@@ -152,6 +151,8 @@ def _present_answer(q: Any, args: Any, display: TextIO, as_json: bool) -> str:
     _show(_render_question(q.view()), display, as_json)
     if review:
         return str(chosen["consequence"]) + CHOICE_NOTES.get(args.option, "")
+    if q.asked.data["kind"] == "worker_question":
+        return f"Send {chosen['label']!r} with note {args.note!r} and resume only this Card."
     return f"Record {chosen['label']!r} with note {args.note!r} and tell the session that asked."
 
 
@@ -177,7 +178,8 @@ def handle_decide(args: Any, as_json: bool, plugin_dir: Path) -> None:
     except ledger.LedgerUnavailable:
         emit_error_and_exit("Your answer could not be confirmed as recorded. Check `hermes factonio questions` or plan status.", as_json)
     except PermissionError:
-        emit_error_and_exit("The answer could not be confirmed. Nothing was recorded.", as_json)
+        emit_error_and_exit("The answer could not be confirmed. The code does not match or this is not an owner terminal. "
+                            "Nothing was recorded.", as_json)
     except (StateUnknown, OSError, PlanUnavailable):
         emit_error_and_exit("The question could not be checked. This attempt recorded nothing.", as_json)
     except ValueError as exc:
@@ -305,48 +307,3 @@ def handle_plan(args: Any, as_json: bool, plugin_dir: Path) -> None:
         {"review": _status, "status": _status, "policy": _policy}[args.action](args, as_json, display)
     except PlanRefused as exc:
         emit_error_and_exit(exc, as_json)
-
-
-# --- merge-only Builds past their cap ----------------------------------------------------------------------------
-
-
-def build_merge_only_limit_parser(p: Any) -> Any:
-    p.add_argument("request_id", help="The request_id a refused merge_only Build returned.")
-    p.add_argument("--choice", choices=("grant", "decline"), default=None,
-                   help="Answer it once after a typed confirmation (owner, interactive terminal). Without it: read only.")
-    return p
-
-
-def _choose_limit(args: Any, as_json: bool, display: TextIO) -> Optional[str]:
-    """The decision id of the owner's answer, ``None`` for a plain read. The owner check precedes any lookup."""
-    if args.choice is None:
-        return None
-    caller, support = _require_owner("Deciding on a merge-only Build", as_json)
-    from ..orchestrator import read_limit_request, record_limit_choice, recorded_choice
-    from ..verification.merge_only import choice_terms, render_question
-
-    shown, view = read_limit_request(args.request_id)
-    standing = recorded_choice(args.request_id, args.choice)
-    if standing is not None:
-        return standing
-    _show(render_question(view), display, as_json)
-    decision_id: str = _confirmed(
-        choice_terms(shown, args.choice), view["choices"][args.choice],
-        lambda typed: record_limit_choice(shown, args.choice, typed=typed, caller=caller, support=support),
-        f"hermes factonio merge-only-limit {args.request_id}", display, as_json)
-    return decision_id
-
-
-def handle_merge_only_limit(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..verification.merge_only import MergeOnlyRefused, render_question
-
-    try:
-        decision_id = _choose_limit(args, as_json, sys.stderr if as_json else sys.stdout)
-        from ..orchestrator import read_limit_request
-
-        view = read_limit_request(args.request_id)[1]
-    except MergeOnlyRefused as exc:
-        emit_error_and_exit(exc, as_json)
-    recorded = {} if decision_id is None else {"decision_id": decision_id}
-    _emit({**view, **recorded}, as_json,
-          render_question(view) if decision_id is None else f"Decision {decision_id}: {args.choice}")

@@ -72,7 +72,7 @@ def handoff_candidates() -> list[Any]:
             "WHEN status='done' AND skills LIKE '%factonio:design%' THEN 'design' END FROM tasks WHERE "
             "(status='done' AND (skills LIKE '%factonio:assess%' OR skills LIKE '%factonio:define%' "
             "OR skills LIKE '%factonio:design%')) OR (status IN ('blocked','triage') "
-            "AND block_kind='needs_input' AND skills LIKE '%factonio:define%' AND body LIKE '%- Amendment:%') ORDER BY rowid"
+            "AND block_kind='needs_input' AND skills LIKE '%factonio:%') ORDER BY rowid"
         ).fetchall()
     return list({(row[0], row[4] or row[1]): row for row in rows}.values())
 

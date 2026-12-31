@@ -18,6 +18,7 @@ from ..verification.decision_host import Caller, Terms, caller_verdict, confirme
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
 from . import command_questions
 from .common import facade
+from .publish_questions import publish_terms, same_publish
 
 
 def finished(stream: str) -> bool:
@@ -117,6 +118,14 @@ def _withdraw(q: Question, reason: str) -> list[New]:
 def _repair_duplicate(q: Question, facts: dict[str, Any], previous: list[Question]) -> list[New]:
     old = q.asked.data["facts"]
     same_handoff = all(old.get(k) == facts.get(k) for k in ("card_id", "run_id", "block"))
+    if q.asked.data["kind"] == "worker_question":
+        same_handoff = same_handoff and old["request_id"] == facts["request_id"]
+    if q.asked.data["kind"] == "merge_only":
+        if old["terms"]["change"] != facts["terms"]["change"]:
+            return []
+        same_handoff = old == facts
+        if not same_handoff and not q.end:
+            return _withdraw(q, "The Change or its earlier Builds changed.")
     if q.asked.data["kind"] in ("plan", "design"):
         if old["slug"] != facts["slug"]:
             return []
@@ -142,7 +151,7 @@ def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: lis
         prior, new = old["publication"], data["publication"]
         if prior["slug"] != new["slug"] or (prior["branch"] != new["branch"] and prior["head"] != new["head"]):
             continue
-        if _same_publish(prior, new):
+        if same_publish(prior, new):
             if not q.end or q.end.data.get("option") == "not_now":
                 previous.append(q)
         elif not q.end:
@@ -158,15 +167,15 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
     prepare, _ = _KINDS[kind]
     fields = prepare(args)
     publishing = kind == "publish"
-    automatic = kind in ("retry_limit", "promise_change", "plan", "design")
+    automatic = kind in ("retry_limit", "promise_change", "plan", "design", "worker_question", "merge_only")
     if session is not None or not (automatic or publishing and args["surface"] == "cli"):
         if not isinstance(session, str) or not host.valid_session(session) or stored_text(session, "orchestrator") != session:
             raise ValueError("The asking session is missing or cannot receive an answer.")
     repo = args["slug"] if publishing or automatic else pause_owner.repo_slug(stream)
     if not repo:
         raise ValueError("Unknown Workstream. Ask about a Workstream that has started.")
-    digest = terms_digest(dict(fields, facts=args) if kind in ("plan", "design") else fields)
-    data = {**fields, "digest": digest, "kind": kind, "session": session or "", "repo": repo}
+    data = {**fields, "kind": kind, "session": session or "", "repo": repo}
+    data["digest"] = terms_digest(bound_terms(dict(data, facts=args)))
     if publishing:
         data["publication"] = args
     if automatic:
@@ -191,6 +200,18 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
     return {"ok": True, **question.view(), "directive": directive}
 
 
+def _card_fields(q: Question) -> dict[str, Any]:
+    data = q.asked.data
+    if data["kind"] not in ("worker_question", "merge_only"):
+        return {}
+    fields = {"card_id": data["facts"]["card_id"]}
+    if data["kind"] == "merge_only" and q.end and q.end.type == "decision.made":
+        from ..trail import merge_only_rows
+        from ..verification.merge_only import admissions
+        fields["admitted_card_id"] = next((a.card_id for a in admissions(merge_only_rows()) if a.choice_id == q.end.id), None)
+    return fields
+
+
 def read_question(identity: str) -> dict[str, Any] | None:
     """One snapshot for the answer and its delivery. A request alone is not delivery."""
     if not re.fullmatch(r"e_[0-9a-f]{12}", identity):
@@ -200,6 +221,7 @@ def read_question(identity: str) -> dict[str, Any] | None:
             continue
         data = q.asked.data
         view = {**q.view(), "id": identity, "at": q.asked.at, "repo": data["repo"], "digest": data["digest"], "kind": data["kind"]}
+        view.update(_card_fields(q))
         if not q.end:
             if finished(stream):
                 return {**view, "state": "finished"}
@@ -207,6 +229,8 @@ def read_question(identity: str) -> dict[str, Any] | None:
                 return {**view, "state": "changed"}
         elif q.end.type == "decision.withdrawn":
             return view
+        elif data["kind"] == "worker_question":
+            return {**view, "delivery": actions.receipt(stream, q.end.id, False)["message"]}
         else:
             requests = {e.id for e in events if e.type == "action.requested" and e.cause == q.end.id
                         and e.data["kind"] == "tell_session" and e.data["question_id"] == identity}
@@ -224,39 +248,11 @@ def _tell_session(q: Question, choice: dict[str, str], events: list[Event]) -> d
             "question": q.asked.data["question"], "label": choice["label"]}
 
 
-def _resolve_publication(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
-    request = next(e for e in events if e.id == q.asked.cause and e.type == "action.requested")
-    resolution = dict(request.data, resolution_of=request.id, selected=q.asked.data["number"],
-                      confirm_only=True, leave=choice["id"] == "leave")
-    if not resolution["leave"]:
-        from ..repos import Publication
-        from dataclasses import replace
-
-        check = Publication(replace(request, data=resolution), [])
-        if check.look() != "done":
-            raise Conflict("Cannot confirm this open request on the terms shown. Leave it alone or check the forge.")
-    return resolution
-
-
-def _same_publish(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    return all(a[k] == b[k] for k in ("slug", "repo", "branch", "head", "base", "remote", "target", "title", "body", "draft"))
-
-
-def _publish_terms(d: dict[str, Any]) -> dict[str, Any]:
-    mode = "draft" if d["draft"] else "ready for review"
-    return {"question": f"Publish {d['repo']} from {d['branch']} into {d['base']}?",
-            "why": f"Local review passed at {d['head']}. Remote: {d['remote']} ({d['host']}). Open as {mode}.\n"
-                   f"Title: {d['title']}\nDescription:\n{d['body']}\n\n{d['marker']}",
-            "blocks": "Publication", "recommended": "publish", "options": [
-                {"id": "publish", "label": "Publish", "consequence": "Push this commit and open the change. Do not merge it."},
-                {"id": "not_now", "label": "Not now", "consequence": "Keep the change local. Do not ask again on these terms."}]}
-
-
 def _check_publication(q: Question) -> dict[str, Any]:
     from ..repos import Publication
 
     d = q.asked.data["publication"]
-    if _publish_terms(d) != q.terms() or d["workstream"] != q.asked.stream:
+    if publish_terms(d) != q.terms() or d["workstream"] != q.asked.stream:
         raise Conflict("The publication no longer matches the question.")
     try:
         Publication.recheck(d)
@@ -287,7 +283,14 @@ def _authorize_review(q: Question, choice: dict[str, str], events: list[Event]) 
 
 def _check_repair(q: Question, *, local: bool) -> dict[str, Any]:
     data = q.asked.data
-    if data["kind"] in ("plan", "design"):
+    if data["kind"] == "merge_only":
+        live = data if current_limit(data["facts"], local=local) else None
+        reason = "The Change, its base or its earlier Builds changed."
+    elif data["kind"] == "worker_question":
+        facts = worker_facts(q.asked.stream, data["facts"]["card_id"])
+        live = _review_data(dict(data, repo=facts["slug"]), facts) if facts else None
+        reason = "The Card no longer waits for this answer."
+    elif data["kind"] in ("plan", "design"):
         from . import review_facts
         old = data["facts"]
         facts = review_facts(q.asked.stream, data["kind"], old["repository"], old["unit"])
@@ -316,6 +319,11 @@ def check_question(q: Question) -> None:
         _check_repair(q, local=True)
 
 
+# One entry per kind: prepare the options and facts, then recheck them and name the action.
+from . import check_note, current_limit, design_terms, merge_terms, plan_terms
+from . import worker_facts, worker_terms
+
+
 def _authorize_publish(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
     request = _check_publication(q)
     if choice["id"] == "not_now":
@@ -324,14 +332,31 @@ def _authorize_publish(q: Question, choice: dict[str, str], events: list[Event])
     return request
 
 
-# One entry per kind: prepare the options and facts, then recheck them and name the action.
-from . import check_note, design_terms, plan_terms
+def _authorize_limit(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
+    _check_repair(q, local=False)
+    return _tell_session(q, choice, events)
+
+
+def _resolve_publication(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
+    request = next(e for e in events if e.id == q.asked.cause and e.type == "action.requested")
+    resolution = dict(request.data, resolution_of=request.id, selected=q.asked.data["number"],
+                      confirm_only=True, leave=choice["id"] == "leave")
+    if not resolution["leave"]:
+        from ..repos import Publication
+        from dataclasses import replace
+
+        check = Publication(replace(request, data=resolution), [])
+        if check.look() != "done":
+            raise Conflict("Cannot confirm this open request on the terms shown. Leave it alone or check the forge.")
+    return resolution
+
 
 _KINDS = {"question": (_terms, _tell_session), "publication": (_terms, _resolve_publication),
+          "worker_question": (worker_terms, _authorize_repair), "merge_only": (merge_terms, _authorize_limit),
           "plan": (plan_terms, _authorize_review), "design": (design_terms, _authorize_review),
           "retry_limit": (limit_terms, _authorize_repair),
           "promise_change": (promise_terms, _authorize_repair),
-          "publish": (_publish_terms, _authorize_publish),
+          "publish": (publish_terms, _authorize_publish),
           **{kind: (_terms, command_questions.authorize) for kind in command_questions.KINDS}}
 
 
@@ -377,7 +402,7 @@ def _publish_command(stream: str, data: dict[str, Any], caller: Caller) -> dict[
             if q.end or q.asked.data["kind"] != "publish":
                 continue
             proposal = q.asked.data["publication"]
-            if _same_publish(proposal, data):
+            if same_publish(proposal, data):
                 return decide(q.asked.stream, q.asked.id, "publish", "", q.asked.data["digest"], caller, command=data)
             if (proposal["repo"], proposal["head"]) == (data["repo"], data["head"]):
                 raise Conflict(f"Answer the open publication question {q.asked.id} first.")
@@ -445,6 +470,12 @@ def _owner(caller: Caller, command: dict[str, Any] | None, typed: str | None, st
         return caller_verdict(caller, host.support()).allowed and typed_prefix_verdict(
             typed, confirmation(stream, question, option, note, digest)).allowed
     return confirmed_desktop(caller)
+
+
+def _ended(q: Question) -> str:
+    if q.end and q.end.type == "decision.made":
+        return f"Already answered: {q.option(q.end.data['option'])['label']}. A different answer or note is not recorded."
+    return "This question was withdrawn. Nothing was recorded."
 
 
 def _prepare_answer(stream: str, question: str, digest: str, option: str, note: str) -> tuple[list[Event], dict[str, Any] | None]:
@@ -541,7 +572,7 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
         _check_terms(q, data, digest, question, option)
         if q and q.end:
             if q.end.type != "decision.made" or any(q.end.data.get(k) != v for k, v in made.items()):
-                raise Conflict("This question was withdrawn or already has a different answer.")
+                raise Conflict(_ended(q))
             previous.append(q.end)
             return []
         if q:

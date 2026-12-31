@@ -15,18 +15,29 @@ interface Props { ctx: PluginContext; question: unknown; place?: Place; focus?: 
 interface Target { ctx: PluginContext; id: string; place: Place; focus: unknown }
 const MISSING = 'This question is not available here.'
 const valid = (id: unknown): id is string => typeof id === 'string' && /^e_[0-9a-f]{12}$/.test(id)
-export const questionId = (item: InboxItemV2): unknown => item.kind === 'decision' ? item.actions[0]?.pins['question'] : null
+const questionKind = (item: InboxItemV2) => ['decision', 'reply_blocked', 'merge_only_limit'].includes(item.kind)
+export function questionId(item: InboxItemV2): unknown {
+  if (!questionKind(item)) return null
+  return item.actions.find(a => a.kind === 'decide' && (item.kind !== 'reply_blocked' || item.intervention?.type === 'blocker' ||
+    item.intervention?.options.some(o => o.id === a.pins['option'])))?.pins['question']
+}
 
 /** Keep only ids, not offers. Results stay outside the pending count. */
-export function DepartedQuestions({ ctx, items, place, children }: { ctx: PluginContext; items: InboxItemV2[] | undefined; place: Place; children?: ReactNode }) {
+export function DepartedQuestions({ ctx, items, place, children, submitted }: { ctx: PluginContext; items: InboxItemV2[] | undefined; place: Place; children?: ReactNode; submitted?: string | undefined }) {
   const scope = useRequestScope()
-  const current = useMemo(() => items?.map(questionId).filter(valid) ?? [], [items])
+  const current = useMemo(() => new Map(items?.flatMap(item => {
+    const id = questionId(item)
+    return valid(id) ? [[item.id, id] as const] : []
+  })), [items])
   const [seen, setSeen] = useState({ scope, ids: current })
   useEffect(() => {
     if (seen.scope !== scope) setSeen({ scope, ids: current })
-    else if (current.some(id => !seen.ids.includes(id))) setSeen({ scope, ids: [...new Set([...seen.ids, ...current])] })
+    else if ([...current].some(([key, id]) => seen.ids.get(key) !== id)) setSeen({ scope, ids: new Map([...seen.ids, ...current]) })
   }, [scope, current, seen])
-  const gone = items === undefined || seen.scope !== scope ? [] : seen.ids.filter(id => !current.includes(id))
+  if (items === undefined || seen.scope !== scope) return children ?? null
+  const gone = [...seen.ids].filter(([key]) => !current.has(key)).map(([, id]) => id)
+  if (children != null && items.length > 0) return children
+  if (seen.ids.size === 0 && submitted) gone.push(submitted)
   return gone.length === 0 ? children ?? null : gone.map(id => <DecisionCard key={id} ctx={ctx} question={id} place={place} />)
 }
 
@@ -57,28 +68,64 @@ function Question(props: Target) {
   const ready = !!press && !busy && (query.isError || query.data !== undefined)
   useEffect(() => {
     const from = pressed.get(executor)
-    if (!ready || from?.id !== id || from.place !== place) return
+    if (!ready || !from || from.id !== id || from.place !== place) return
     if (place === 'chat' && from.source !== cardRef) return
-    if (focusIsFree() || holdsFocus(cardRef.current)) resultRef.current?.focus()
+    focusResult(cardRef.current, resultRef.current)
   }, [executor, id, place, ready, press])
   return <section ref={cardRef} className="fc2-root fc2-yt fc2-question" aria-label="Owner question" onClickCapture={e => {
     if ((e.target as HTMLElement).closest('[data-action="confirm"]')) pressed.set(executor, { id, place, source: cardRef })
   }}>
+    <Earlier read={read} id={id} place={place} />
     <Content {...props} read={read} resultRef={resultRef} />
   </section>
 }
 
+function Earlier({ read, id, place }: { read: Read; id: string; place: Place }) {
+  const { executor, press } = read
+  const earlier = executor.earlierQuestion(id)
+  const prior = earlier && !press ? executor.questionPress(earlier) : undefined
+  const ref = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const from = pressed.get(executor)
+    if (from && from.id === earlier && from.place === place && focusIsFree()) ref.current?.focus()
+  }, [executor, earlier, place])
+  if (!prior || !prior.message || (!prior.recorded && !prior.changed)) return null
+  const outcome = prior.recorded ? `Answer recorded: ${prior.recorded}.` : 'Your answer was not sent.'
+  return <div ref={ref} role="status" tabIndex={-1} style={{ whiteSpace: 'pre-line' }}>{marked(`Earlier question: ${outcome} ${prior.message}`)}</div>
+}
+
+function focusResult(card: HTMLElement | null, receipt: HTMLElement | null) {
+  if (!holdsFocus(receipt) && (focusIsFree() || holdsFocus(card))) receipt?.focus()
+}
+
 type ResultProps = { read: Read; resultRef: { current: HTMLDivElement | null } }
 
-function Unavailable({ read, resultRef, failed }: ResultProps & { failed: boolean }) {
+// A poll can drop the error before its replacement read arrives. Keep the same button
+// under the keyboard across that gap, including a remount in a different row.
+const checking = new WeakSet<object>()
+function CheckAgain({ read, failed }: { read: Read; failed: boolean }) {
   const { status, enabled, query, press } = read
+  useEffect(() => { if (failed && press) checking.add(press) }, [failed, press])
+  if (!failed && !(press && checking.has(press))) return null
+  return <button type="button" className="fc2-btn" data-action="check-answer" aria-disabled={!failed} onClick={() => {
+    if (failed) void (enabled ? query : status).refetch()
+  }}>{'Check again'}</button>
+}
+
+function checkMessage(failed: boolean, press: Read['press']) {
+  if (!failed) return press ? 'Checking the result…' : 'Loading question…'
+  if (press && !press.recorded && !press.message) return 'Factonio could not be reached. We could not confirm whether your answer was recorded.'
+  return 'Factonio could not be reached.'
+}
+
+function Unavailable({ read, resultRef, failed }: ResultProps & { failed: boolean }) {
+  const { press } = read
   const recorded = press?.recorded
-  const check = enabled ? query : status
-  return <div ref={resultRef} role="status" tabIndex={-1}>
+  return <div ref={resultRef} data-part="question-result" style={{ whiteSpace: 'pre-line' }} role="status" tabIndex={-1}>
     {recorded ? marked(`Answer recorded: ${recorded}. `) : null}
-    {failed ? 'Factonio could not be reached. ' : press ? 'Checking the result…' : 'Loading question…'}
-    {failed && press && !recorded ? 'We could not confirm whether your answer was recorded.' : null}
-    {failed ? <button type="button" className="fc2-btn" onClick={() => { void check.refetch() }}>{'Check again'}</button> : null}
+    {press?.message ? marked(`${press.message} `) : null}
+    {checkMessage(failed, press)}
+    <CheckAgain key="check" read={read} failed={failed} />
   </div>
 }
 
@@ -87,24 +134,28 @@ function result(item: InboxItemV2, { busy, press }: Read) {
   const recorded = press?.recorded
   if (busy) return 'Recording your answer…'
   if (answer) return `${recorded ? 'You chose' : 'Recorded answer'}: ${answer.label}. ${item.sentence}`
-  if (recorded) return `Answer recorded: ${recorded}. Checking delivery…`
+  if (recorded) return `Answer recorded: ${recorded}. ${press.message}`
   if (!item.needs_you || !press) return item.sentence
   return press.changed ? 'The facts changed. No answer was recorded. Review the options again.' : 'No answer was recorded. You can try again.'
 }
 
 function matches(item: InboxItemV2, id: string) {
-  return item.kind === 'decision' && Array.isArray(item.actions) && item.actions.every(a =>
+  return questionKind(item) && Array.isArray(item.actions) && item.actions.every(a =>
     a.kind === 'decide' && a.pins['question'] === id && a.pins['stream'] === item.workstream)
 }
+
+const foreign = ({ query, press }: Read) => !press && query.isError && parseV2Error(query.error).status === 404
 
 function Content(props: Target & ResultProps) {
   const { status, enabled, query } = props.read
   if (status.data !== undefined && !enabled) return <span>{'These questions need a newer Factonio server.'}</span>
-  if (query.isError && parseV2Error(query.error).status === 404) return <span>{MISSING}</span>
+  if (foreign(props.read)) return <span>{MISSING}</span>
   if (!enabled || query.isError || !query.data) return <Unavailable {...props} failed={!!(query.isError || status.isError)} />
   if (!matches(query.data, props.id)) return <span>{MISSING}</span>
   return <Details {...props} item={query.data} />
 }
+
+const withheld = (item: InboxItemV2, read: Read) => read.press && !item.actions.some(a => a.enabled)
 
 function Details({ ctx, place, focus, item, read, resultRef }: Target & ResultProps & { item: InboxItemV2 }) {
   const iv = item.intervention
@@ -113,14 +164,25 @@ function Details({ ctx, place, focus, item, read, resultRef }: Target & ResultPr
   return <>
     <span key="ws" className="fc2-help">{marked([item.repo, item.workstream].filter(Boolean).join(' · '))}</span>
     <h3 key="h" className="fc2-yt-h">{marked(iv.headline)}</h3>
-    {open && iv.why ? <div key="why">{marked(iv.why)}</div> : null}
-    <div key="result" ref={resultRef} tabIndex={-1} role="status" data-part="question-result">{marked(result(item, read))}</div>
-    {open ? item.actions.map((a, i) => {
-      const recommended = iv.options.some(o => o.id === a.pins['option'] && o.recommended)
-      return <div key={actionId(a)} className="fc2-iv-opt">
-        <ActionControl key="a" ctx={ctx} action={a} density={place === 'rail' ? 'compact' : 'regular'} focus={i === 0 ? focus : undefined} target={recommended ? 'Recommended' : undefined} />
+    {open && iv.why ? <div key="why" style={{ whiteSpace: 'pre-line' }}>{marked(iv.why)}</div> : null}
+    <div key="result" ref={resultRef} tabIndex={-1} role="status" data-part="question-result" style={{ whiteSpace: 'pre-line' }}>{marked(result(item, read))}</div>
+    {open ? <>
+      <Choices ctx={ctx} item={item} place={place} focus={focus} />
+      {withheld(item, read) ? <CheckAgain read={read} failed /> : null}
+    </> : null}
+  </>
+}
+
+function Choices({ ctx, item, place, focus }: Omit<Target, 'id'> & { item: InboxItemV2 }) {
+  const reasons = item.actions.flatMap(a => !a.enabled && a.disabled_reason ? [a.disabled_reason] : [])
+  return <>
+    {[...new Set(reasons)].map(reason => <p key={reason}>{marked(reason)}</p>)}
+    {item.actions.map((a, i) => {
+      const recommended = item.intervention?.options.some(o => o.id === a.pins['option'] && o.recommended)
+      return <div key={actionId(a)} className="fc2-iv-opt" data-option={String(a.pins['option'])}>
+        {a.enabled ? <ActionControl key="a" ctx={ctx} action={a} density={place === 'rail' ? 'compact' : 'regular'} focus={i === 0 ? focus : undefined} target={recommended ? 'Recommended' : undefined} /> : marked(a.label)}
         <span key="c">{recommended ? <span key="r" className="fc2-iv-rec">{'Recommended · '}</span> : null}{marked(a.consequence_label)}</span>
       </div>
-    }) : null}
+    })}
   </>
 }

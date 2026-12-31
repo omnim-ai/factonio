@@ -8,7 +8,7 @@ superseded, so a request raised in an earlier run never becomes the current inte
 validates (`validate_request`), else ``unavailable``; no bound row is a ``legacy`` ``message`` (nothing is inferred
 from the reason text). Gate items are ``projected`` from the facts the inbox already holds. Responses are drafts:
 nothing here sends, comments on, unblocks or edits a Card (the owner's one-click answer to a ``decision`` is a served
-action of `worker_answers`, never a draft). Every ``decision`` and ``message`` of
+ledger action, never a draft). Every ``decision`` and ``message`` of
 a card serves one ``generic`` draft naming the card, after any option draft; a ``blocker`` (no one waits for an
 answer) and a gate serve none. Each item's `request_key` tells clients whether two reads describe one request
 without comparing served wording.
@@ -32,7 +32,7 @@ from .served import RUNS_MARKER, ServedLines, path_bytes, path_markers, serve_pa
 TYPES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INTERVENTION_TYPES)
 
 REQUEST_DECISION = "intervention_request"
-ANSWER_DECISION = "worker_answer"
+ANSWER_DECISION = "decision.made"
 RECHECK_DECISION = "blocker_recheck"
 ROLE_DRIFT_DECISION = "role_drift"
 BOUND_DECISIONS: tuple[str, ...] = (REQUEST_DECISION, ROLE_DRIFT_DECISION)

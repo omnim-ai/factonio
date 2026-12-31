@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.vocabulary import (
-    MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
+    MECHANICAL_VERIFY_DECISION, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
     SPECIALIST_RESULT_DECISION,
 )
 from .audit import evidence_object
@@ -26,7 +26,7 @@ _T = TypeVar("_T")
 
 # --- merge-only Builds --------------------------------------------------------------------------------------------------
 
-_MERGE_ONLY_NAMES = ("spawn_build", MERGE_ONLY_REQUEST, MERGE_ONLY_CHOICE)
+_MERGE_ONLY_NAMES = ("spawn_build", MERGE_ONLY_REQUEST)
 
 
 def merge_only_rows_on(conn: sqlite3.Connection) -> list[dict[str, Any]]:

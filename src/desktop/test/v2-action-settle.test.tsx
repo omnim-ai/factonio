@@ -213,12 +213,12 @@ describe('a repair decision on the common path', () => {
 
 describe('an owner gate', () => {
   const plan = (option: string, over: ActionV2['pins'] = {}) => action({ kind: 'decide', label: option, still_waits: option === 'hold_plan' ? true : null, endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_bb1234567890', digest: 'a'.repeat(64), option, ...over } })
-  const limit = (choice: string, request = 'd_1') => action({ kind: 'merge_only_limit', label: choice, endpoint: '/v2/merge-only-limit', pins: { request_id: request, terms_digest: `t-${choice}`, choice } })
+  const limit = (choice: string, question = 'e_bb1234567893') => plan(choice, { question })
 
   test('its choices share one decision; another plan version, a later round and another question do not', () => {
     expect([decisionId(plan('approve_plan')) === decisionId(plan('hold_plan')), decisionId(limit('grant')) === decisionId(limit('decline'))]).toEqual([true, true])
     for (const other of [plan('hold_plan', { digest: 'b'.repeat(64) }), plan('hold_plan', { question: 'e_bb1234567891' })]) expect(decisionId(other)).not.toBe(decisionId(plan('approve_plan')))
-    expect(decisionId(limit('grant', 'd_2'))).not.toBe(decisionId(limit('grant')))
+    expect(decisionId(limit('grant', 'e_bb1234567894'))).not.toBe(decisionId(limit('grant')))
   })
 
   const FEEDBACK = 'Add a rollback step.'
@@ -649,6 +649,26 @@ describe('another connection or profile', () => {
     expect([(await run()).ok, await run(), mine(), posts]).toEqual([true, { ok: false, skipped: true }, true, ['one', 'two']])
     to('one')
     expect([mine(), await run(), posts.length]).toEqual([true, { ok: false, skipped: true }, 2])
+  }))
+
+  for (const result of ['saved', 'refused']) test(`decide ${result} after a switch never notifies or checks the other scope`, () => inScopes(async to => {
+    const gate = deferred<unknown>()
+    const sent: string[] = []
+    const ctx = { rest: () => { sent.push(profile); return gate.promise } } as unknown as PluginContext
+    const client = makeClient()
+    const first = actionExecutorFor(ctx)
+    const choice = design('one', 'One')
+    const count = env.notifications.length
+    const sending = first.run(choice, {}, client)
+    to('two')
+    expect(await first.run(design('other', 'Two'), {}, client)).toEqual({ ok: false, skipped: true })
+    if (result === 'saved') gate.resolve({ decision_id: 'e_123456789abc' })
+    else gate.reject({ status: 409, body: { detail: { code: 'conflict', message: 'Replaced.' } } })
+    await sending
+    expect([sent, client.invalidated, env.notifications.length]).toEqual([['one'], [], count])
+    expect(actionExecutorFor(ctx).questionPress('e_aa1234567890')).toBeUndefined()
+    to('one')
+    expect(actionExecutorFor(ctx).questionPress('e_aa1234567890')?.recorded).toBe(result === 'saved' ? 'One' : null)
   }))
 
   test('a request answered after the switch settles where it was sent', () => inScopes(async to => {

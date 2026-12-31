@@ -825,7 +825,7 @@ class TestSettingsReads(unittest.TestCase):
                         agent_tools._unattended_session()
 
 
-RERUN, ANSWER = "src/factonio/orchestrator/specialist_rerun.py", "src/factonio/orchestrator/worker_answer.py"
+RERUN, ANSWER = "src/factonio/orchestrator/specialist_rerun.py", "src/factonio/orchestrator/worker_questions.py"
 COUNTED = (ADAPTER, RERUN, ANSWER, *SETTINGS_READERS)
 
 

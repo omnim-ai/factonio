@@ -40,12 +40,12 @@ __all__ = [
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2",
     "UnitSidebarV2", "SidebarStageV2", "SidebarBoxV2", "SidebarRoundsV2", "SidebarReviewerV2", "SidebarReviewersV2", "SidebarDiffV2",
-    "RejectionChoiceV2", "RejectionDecisionResponse", "InterventionAnswerV2", "WorkerAnswerRequest", "WorkerAnswerResponse",
+    "RejectionChoiceV2", "RejectionDecisionResponse", "InterventionAnswerV2",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
     "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkWeekV2", "WorkAllResponse", "WorkDoneEntryV2", "WorkDoneReviewResponse", "WorkDoneRequest", "WorkDoneResultV2", "WorkDoneResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
-    "DecideRequest", "DecideResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
+    "DecideRequest", "DecideResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -142,7 +142,7 @@ class ActionDescriptor(_Wire):
 # --- /v2 ---------------------------------------------------------------------------------------------------------
 
 if TYPE_CHECKING:
-    from dashboard.schemas_actions import (ActionInputV2, ActionV2, DecideRequest, DecideResponse, MergeOnlyLimitRequest, MergeOnlyLimitResponse,
+    from dashboard.schemas_actions import (ActionInputV2, ActionV2, DecideRequest, DecideResponse,
                                            SpecialistAttemptV2,
                                            SpecialistRerunError, SpecialistRerunErrorDetail, SpecialistRerunRequest, SpecialistRerunResponse)
 with open(__file__.removesuffix("schemas.py") + "schemas_actions.py", encoding="utf-8") as _actions: exec(compile(_actions.read(), _actions.name, "exec"))  # by path, like schemas_history.py below
@@ -465,7 +465,7 @@ WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
     from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, InterventionAnswerV2, MechanicalRoundV2, MechanicalRunV2, RejectionChoiceV2,
-                                           RejectionDecisionResponse, RetryAssessmentV2, RunCountsV2, WorkerAnswerRequest, WorkerAnswerResponse,
+                                           RejectionDecisionResponse, RetryAssessmentV2, RunCountsV2,
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:

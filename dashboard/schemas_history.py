@@ -158,10 +158,3 @@ class RejectionDecisionResponse(_Wire):  # `POST /v2/inbox/{item_id}/rejection`:
 
 
 class InterventionAnswerV2(_Wire): option_id: str; label: str  # the owner's saved answer to a question whose Card is still blocked
-
-
-class WorkerAnswerRequest(_Wire):  # `POST /v2/inbox/{item_id}/answer`: the served pins of one action, confirmed
-    request_key: str; op: Literal["answer", "resume"]; intent: str; option_id: Optional[str] = None; confirmed: Literal[True]
-
-
-class WorkerAnswerResponse(_Wire): ok: Literal[True]  # the answer is saved and its Card resumed (queued, not yet running)

@@ -78,7 +78,7 @@ _resources = importlib.import_module(f"{_DASHBOARD}.dashboard.resources")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
-_worker_answer = importlib.import_module(f"{_DASHBOARD}.dashboard.worker_answer")
+_resume = importlib.import_module(f"{_PKG_NAME}.orchestrator.guarded_resume")
 _work = importlib.import_module(f"{_DASHBOARD}.dashboard.work")
 _work_done = importlib.import_module(f"{_DASHBOARD}.dashboard.work_done")
 _rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
@@ -796,6 +796,8 @@ def v2_question(question_id: str, request: Request):
     if not repo:
         raise _v2_error(404, "not_found", "This question is not available here.")
     item = _projection_inbox.question_item(data, data["workstream"], repo, _projection_workstreams.host_roots(registry))
+    if data["kind"] == "worker_question" and item["needs_you"] and not _resume.host_supported():
+        item["sentence"] = _resume.WAIT_FOR_HOST
     return _v2_public(_schemas.InboxItemV2, item)
 
 
@@ -814,7 +816,12 @@ def v2_inbox(request: Request):
 
 
 def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) -> dict[str, Any]:
-    return dict(_worker_answer.serve(_inbox_read(session_id, focus_session)[1]))
+    inbox = dict(_inbox_read(session_id, focus_session)[1])
+    if not _resume.host_supported():
+        inbox["items"] = [dict(i, sentence=_resume.WAIT_FOR_HOST) if i["kind"] == "reply_blocked" and
+                          (i["intervention"].get("answer") or any(a["kind"] == "decide" for a in i["actions"])) else i
+                          for i in inbox["items"]]
+    return inbox
 
 
 def _load_item(wanted: str) -> Optional[dict[str, Any]]:
@@ -893,8 +900,6 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     return _v2_public(_schemas.InterventionRecheckResponse, body)
 
 
-_worker_answer.mount(router, lambda wanted: _v2_store(lambda: _load_item(wanted)), _v2_writes.json_body,
-                     _v2_writes.documents_body)
 _reviewed = _work.mount(router, _work.Reads(lambda: _v2_store(lambda: _inbox_read(None)), _v2_registry, _projection_workstreams.registered_full_name,
                                             _projection_workstreams.host_roots, _v2_attention_view, lambda name: _projection_workstreams.load_scope(only=name).views))
 _work_done.mount(router, _reviewed, _control_actions.mark_reviewed_done, _v2_unique_json_body, _v2_writes.documents_body)

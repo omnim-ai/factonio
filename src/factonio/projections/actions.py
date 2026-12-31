@@ -14,7 +14,7 @@ CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
-    "recheck_blocker", "merge_only_limit",
+    "recheck_blocker",
     "rerun_specialist", "decide",
 )
 WHY_MAX_LENGTH = 4000
@@ -49,11 +49,6 @@ def decide_action(*, pins: dict[str, Pin], label: str, consequence: str, needs_n
                   still_waits: bool = False) -> dict[str, Any]:
     note = text_input("note", "Note" if needs_note else "Note (optional)", multiline=True, required=needs_note, max_length=WHY_MAX_LENGTH)
     return {**_owner_action("decide", "/v2/decide", pins, label, consequence, [note]), **({"still_waits": True} if still_waits else {})}
-
-
-def merge_only_limit_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
-    """The owner's one answer to a merge-only question past the cap (`POST /v2/merge-only-limit`)."""
-    return _owner_action("merge_only_limit", "/v2/merge-only-limit", pins, label, consequence, [_why()])
 
 
 def rerun_specialist_action(*, pins: dict[str, Pin], name: str, required: bool) -> dict[str, Any]:

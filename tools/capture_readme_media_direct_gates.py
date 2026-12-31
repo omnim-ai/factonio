@@ -3,7 +3,7 @@
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers). One waiting item per gate, each with
 its own full pins, while `decision_support.desktop.owner_input` is false: a finished Plan of a Workstream without Units
 (`POST /v2/decide`), a worker question with a reply draft, a separate amendment asking to change a promise
-(`POST /v2/decide`), and a Change past its merge-only Build cap (`POST /v2/merge-only-limit`). A Plan or Promise
+(`POST /v2/decide`), and a Change past its merge-only Build cap (`POST /v2/decide`). A Plan or Promise
 decision succeeds and is served from then on (a held Plan keeps waiting); the merge-only one always answers a simulated
 stale `409`. Submissions are in `window.__harnessRequests`: they show presentation and transport only. Not a production
 route and not a README capture.
@@ -50,16 +50,14 @@ const DG_PROMISE = ownerQuestion('decision-a8a84cc06624b828', 'e_90b7e3c1a5d2', 
   [['approve_promise', 'Approve the change', 'Resume this amendment and allow exactly the promise shown.'],
    ['keep_promise', 'Keep the original promise', 'Send this amendment back to restore the original Goals and Non-goals.']], 'keep_promise');
 
-const DG_LIMIT_WHERE = `Request d_3fa1c07be294: Change github.com/omnim-ai/factonio#518, Workstream ${DG_UNIT_WS}, Unit greeting, continues Build t_7ad20e6f. Head ${DG_HEX(6, 40)}, target base ${DG_HEX(10, 40)}. 2 merge-only Builds so far; the cap is 2. Reason: The base and the Change edit the same lines.`;
-const dgLimit = (choice, label, effect, seed) => v2Action({ kind: 'merge_only_limit', label, consequence_label: `${effect} ${DG_LIMIT_WHERE}`, endpoint: '/v2/merge-only-limit',
-  pins: { repo: DG_REPO, workstream: DG_UNIT_WS, unit: 'greeting', request_id: 'd_3fa1c07be294', change_id: 518, source_card_id: 't_7ad20e6f', head_sha: DG_HEX(6, 40), base_sha: DG_HEX(10, 40),
-    count_used: 2, cap: 2, terms_digest: DG_HEX(seed), choice }, inputs: [DG_WHY('Why')] });
-const DG_LIMIT_ACTIONS = [dgLimit('grant', 'Grant one more', 'One more merge-only Build may start for exactly this request. The cap stays as it is.', 14), dgLimit('decline', 'Decline', 'No merge-only Build starts for this request.', 15)];
-const DG_LIMIT_ITEM = { ...railItem('merge_only_limit-3fa1c07be294d805', 'merge_only_limit', true, 'One more merge-only Build for #518?', { workstream: DG_UNIT_WS, unit_key: 'pr:518', card_id: 't_7ad20e6f', ago: 4, repo: DG_REPO,
-  sentence: 'A Change reached its merge-only Build cap; decide whether it may have one more.', context: DG_LIMIT_WHERE }), reason: 'Merge-only Build cap reached', actions: DG_LIMIT_ACTIONS };
+const DG_LIMIT_ITEM = { ...ownerQuestion('merge_only_limit-3fa1c07be294d805', 'e_3fa1c07be294', DG_HEX(14), 'One more merge-only Build for #518?',
+  { workstream: DG_UNIT_WS, unit_key: 'pr:518', card_id: 't_7ad20e6f', ago: 4, repo: DG_REPO }, 'One more merge-only Build for #518?',
+  `Change github.com/omnim-ai/factonio#518, Unit greeting, continues Build t_7ad20e6f.\nHead ${DG_HEX(6, 12)}, target base ${DG_HEX(10, 12)}.\n2 merge-only Builds so far; the cap is 2.\nThe base and the Change edit the same lines.`,
+  [['grant', 'Grant one more', 'One more merge-only Build may start for exactly this request. The cap stays as it is.'],
+   ['decline', 'Decline', 'No merge-only Build starts for this request.']], 'decline'), kind: 'merge_only_limit' };
 
 const DG_TAXONOMY = { ...VERIFY_TAXONOMY, inbox_kinds: [...VERIFY_TAXONOMY.inbox_kinds, { code: 'plan_decision', label: 'Plan approval' }, { code: 'merge_only_limit', label: 'Merge-only limit' }, QUESTION_KIND] };
-const DG_STATUS = { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'merge_only_limit', 'v2_question', 'decide'],
+const DG_STATUS = { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'v2_question', 'decide'],
   decision_support: { ...V2_DECISION_SUPPORT, desktop: { ...V2_DECISION_SUPPORT.desktop, owner_input: false } } };
 /** `?scene=direct-gates` (`page`: `sidebar` or `dashboard`): its `__fcV2Scene` answer, stored rail choices and the
  * Inspector route of the Plan; else undefined. */
@@ -80,11 +78,11 @@ export function directGatesScene(scene, page = 'sidebar') {
     const unitWs = railWs(DG_UNIT_WS, 'Rework the greeting', 'needs_you', [unit], { needs_you_count: waiting.length, needs: needs(waiting), framing_need: need(DG_DRAFT) });
     return { items, wss: [planWs, unitWs], details: {
       [`/v2/workstreams/${DG_PLAN_WS}`]: railDetail(planWs, {}),
-      [`/v2/workstreams/${DG_UNIT_WS}`]: railDetail(unitWs, { 'pr:518': { served: { actions: DG_LIMIT_ACTIONS } } }) } };
+      [`/v2/workstreams/${DG_UNIT_WS}`]: railDetail(unitWs, { 'pr:518': { served: { actions: DG_LIMIT_ITEM.actions } } }) } };
   };
   const answer = (route, query = '') => {
-    if (route === '/v2/merge-only-limit') return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'The Change or its base moved since it was shown; nothing was recorded. Review it again.' } } });
     const id = route === '/v2/decide' ? window.__harnessRequests.at(-1)?.body?.question : route.split('/').at(-1);
+    if (id === 'e_3fa1c07be294') return route === '/v2/decide' ? Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'The Change or its base moved since it was shown; nothing was recorded. Review it again.' } } }) : DG_LIMIT_ITEM;
     if (id === 'e_5c19ab20d4e1' || id === 'e_5c19ab20d4e2') return plans[Number(id.endsWith('2'))](route);
     const result = question(route);
     if (result !== undefined) return result;

@@ -25,7 +25,7 @@ from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     HOLDOUT_REDACTED,
     MECHANICAL_VERIFY_DECISIONS,
-    MERGE_ONLY_DECISIONS, SPECIALIST_ATTEMPT_DECISIONS,
+    MERGE_ONLY_REQUEST, SPECIALIST_ATTEMPT_DECISIONS,
     TRAIL_SIGNALS,
     WORKSTREAM_BOARD_DECISION,
 
@@ -95,7 +95,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     WORKSTREAM_BOARD_DECISION,
     # Owner probes, plan decisions, merge-only limits and answers to workers.
     "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation",
-    *MERGE_ONLY_DECISIONS, "worker_answer",
+    MERGE_ONLY_REQUEST,
 })
 
 

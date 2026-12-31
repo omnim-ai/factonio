@@ -1,4 +1,4 @@
-"""Release the exact worker wait one saved answer addressed, at most once (`orchestrator.worker_answer` is its caller).
+"""Release the exact worker wait one saved answer addressed, at most once (`orchestrator.worker_questions` is its caller).
 
 `resume_saved_wait` makes one attempt through Hermes's public ``unblock_task`` on its own single-use connection. A TEMP
 trigger on that connection vetoes every update of ``tasks`` unless `projections.guarded_resume` proves the original
@@ -28,10 +28,8 @@ from pathlib import Path
 from types import CodeType, FunctionType, ModuleType
 from typing import Any, Callable, Iterator, NamedTuple, Optional
 
-from ..config.config import kanban_spawn_lock
 from ..foundation.store_kanban import (
     WORKSTREAM_SELECT,
-    BoardUnavailable,
     board_file,
     board_generation,
     board_health,
@@ -40,7 +38,7 @@ from ..foundation.store_kanban import (
     read_snapshot,
     resolve_kanban_db_path,
 )
-from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_answer` writes on `answer_board`
+from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_questions` writes on `answer_board`
 from ..foundation.vocabulary import ORIGIN_DECISIONS
 from ..projections.guarded_resume import (
     Grant,
@@ -83,6 +81,7 @@ QUALIFIED_HOSTS: tuple[dict[str, str], ...] = (
 # `_schema_shape` of a board those sources initialize.
 QUALIFIED_SCHEMA = "42d29ec4609dcd3aa6fe8aa6198289e9a9d542350f1c996bba5b1356e48e50ee"
 
+WAIT_FOR_HOST = "To deliver your answer, the worker must wait until you update Factonio to a version that recognizes this Hermes."
 _WAIT_MS = 5000  # one lock wait on the board or the Trail; Hermes retries its own ``BEGIN`` a fixed number of times
 # The whole `trail_health` verdict when another connection still kept readers out after its wait (SQLITE_BUSY). Matched
 # exactly: any other text, even one that mentions a lock, is not proof of one.
@@ -108,7 +107,7 @@ class _Refused(Exception):
     """Refused before or inside the attempt; ``str()`` is the outcome's reason code."""
 
 
-Refused = _Refused  # the name `worker_answer` catches
+Refused = _Refused  # the name `worker_questions` catches
 
 
 class BoardFile(NamedTuple):
@@ -279,17 +278,6 @@ def _preflight(wait: SavedWait) -> tuple[Callable[..., Any], Unblock]:
 
 
 # --- saving the answer a later release needs ---------------------------------------------------------------------------
-
-
-@contextmanager
-def submission_lock() -> Iterator[None]:
-    """The board's spawn lock, which every pause and resume of a Workstream also takes: a pause is either seen by a read
-    inside or waits until the block ends. `Refused` when it cannot be taken."""
-    try:
-        with kanban_spawn_lock(resolve_kanban_db_path()):
-            yield
-    except BoardUnavailable:
-        raise _Refused("board_unavailable") from None
 
 
 @contextmanager

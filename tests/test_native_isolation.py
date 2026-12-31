@@ -1042,32 +1042,23 @@ class TestCardOperationAnswer(answer_suite._Boards):
     """The one comment of a saved answer, below the route's caller check. A changed host is refused as unsupported before
     the board opens, so each fault begins only once the board's transaction is open."""
 
-    _pins = answer_suite.TestStores._pins
-
     @contextlib.contextmanager
     def once_open(self, fault: Callable[[], Any]) -> Iterator[list[Any]]:
         """``fault`` around each real write on the open board; yields the connections written on."""
-        shell, conns = answer_suite.shell, list[Any]()
-        write = shell._write
+        guard, conns = answer_suite.guard, list[Any]()
+        board = guard.answer_board
 
-        def writing(conn: Any, *args: Any) -> None:
-            conns.append(conn)
-            with fault():
-                write(conn, *args)
+        @contextlib.contextmanager
+        def writing() -> Iterator[Any]:
+            with board() as pair, fault():
+                conns.append(pair[0])
+                yield pair
 
-        with mock.patch.object(shell, "_write", writing):
+        with mock.patch.object(guard, "answer_board", writing):
             yield conns
 
-    def save(self, card: str, choice: str = "one") -> Any:
-        return answer_suite.shell._save(card, self._pins(card, choice))
-
-    def refused(self, act: Callable[[], Any], message: str) -> None:
-        with self.assertRaises(answer_suite.core.AnswerRefused) as caught:
-            act()
-        self.assertEqual(caught.exception.message, message)
-
     def test_card_operation_comment_joins_the_open_transaction_and_its_id_is_the_saved_one(self) -> None:
-        shell, ids, seen = answer_suite.shell, list[int](), list[dict[str, Any]]()
+        guard, ids, seen = answer_suite.guard, list[int](), list[dict[str, Any]]()
         card = self._question()
 
         def keep(real: Any, conn: Any, *args: Any) -> int:
@@ -1082,9 +1073,8 @@ class TestCardOperationAnswer(answer_suite._Boards):
                 yield
             seen.extend(calls)
 
-        pins = self._pins(card, "one")
-        with mock.patch.object(shell, "in_worker_context", lambda: False), self.once_open(watched) as opened:
-            shell.submit(card, self._item(card)["workstream"], pins)
+        with mock.patch.object(guard, "resume_saved_wait", wraps=guard.resume_saved_wait) as release, self.once_open(watched) as opened:
+            self.assertEqual(self._post(self._actions(card)["one"])[0], 201)
         [call] = seen
         self.assertIs(call.pop("conn"), opened[0])
         self.assertEqual({k: call[k] for k in ("kw", "board", "txn", "locked")},
@@ -1093,43 +1083,39 @@ class TestCardOperationAnswer(answer_suite._Boards):
         self.assertEqual(call["args"], (card, "owner", comments[0]))
         self.assertEqual((status, len(comments), events, rows), ("ready", 1, ["commented", "unblocked"], 1))
         self.assertEqual(_query("SELECT id FROM task_comments"), [(ids[0],)])
-        from factonio import trail
-
-        [row] = [r for r in trail.query_decisions(card_id=card) if r["decision"] == "worker_answer"]
-        self.assertEqual(row["evidence"]["wait"]["comment_id"], ids[0])
+        self.assertEqual(release.call_args.args[0].comment_id, ids[0])
 
     def test_card_operation_comment_that_fails_or_is_not_its_own_saves_nothing(self) -> None:
-        core = answer_suite.core
-
         def after(real: Any, *args: Any) -> int:
             real(*args)
             raise sqlite3.OperationalError("disk I/O error")
 
-        cases: dict[str, tuple[Callable[..., Any], str]] = {
-            "before its write": (_raise(sqlite3.OperationalError("locked")), core.NOT_SAVED),
-            "after its write": (after, core.NOT_SAVED), "refused by the host": (_raise(ValueError("no")), core.NOT_SAVED),
-            "another id": (lambda real, *args: real(*args) + 1000, core.unproven().message)}
+        cases = {"before its write": _raise(sqlite3.OperationalError("locked")), "after its write": after,
+                 "refused by the host": _raise(ValueError("no")), "another id": lambda real, *args: real(*args) + 1000}
         card = self._question()
-        for name, (act, message) in cases.items():
+        one = self._actions(card)["one"]
+        for index, (name, act) in enumerate(cases.items()):
             with self.subTest(name), self.once_open(lambda act=act: _host_calls("add_comment", act)) as opened:
-                self.refused(lambda: self.save(card), message)
-                self.assertEqual((len(opened), self._effects(card)), (1, ("blocked", [], [], 0)))
-        self.save(card)
+                if index:
+                    answer_suite.actions.run(self._release(card))
+                self.assertEqual(self._post(one)[1]["delivery"], "pending")
+                self.assertEqual((len(opened), self._effects(card)), (1, ("blocked", [], [], 1)))
+        answer_suite.actions.run(self._release(card))
         status, comments, events, rows = self._effects(card)
-        self.assertEqual((status, len(comments), events, rows), ("blocked", 1, ["commented"], 1))
+        self.assertEqual((status, len(comments), events, rows), ("ready", 1, ["commented", "unblocked"], 1))
 
     def test_card_operation_comment_is_looked_up_before_the_question_and_used_only_for_a_current_one(self) -> None:
-        shell, core = answer_suite.shell, answer_suite.core
         card = self._question()
-        stale, run = self._pins(card, "one"), int(self._read("task_runs", card)[-1]["id"])
-        with self.once_open(lambda: _host_without("add_comment")), mock.patch.object(shell, "load_question") as question:
-            self.refused(lambda: self.save(card), core.NOT_SAVED)
-            question.assert_not_called()
+        stale, run = self._actions(card)["one"], int(self._read("task_runs", card)[-1]["id"])
+        with self.once_open(lambda: _host_without("add_comment")):
+            self.assertEqual(self._post(stale)[1]["delivery"], "pending")
+        self.assertEqual(self._effects(card), ("blocked", [], [], 1))
         self.assertTrue(self._ask(card, run, headline="Another question?")["ok"])
         with self.once_open(lambda: _host_calls("add_comment", _raise(AssertionError("commented")))):
-            self.refused(lambda: shell._save(card, stale), core.REPLACED)
-        self.assertEqual(self._effects(card), ("blocked", [], [], 0))
-        self.save(card)
+            answer_suite.actions.run(self._release(card))
+        self.assertEqual(self._effects(card), ("blocked", [], [], 1))
+        answer_suite.handoff_question(task_id=card)
+        self.assertEqual(self._post(self._actions(card)["one"])[0], 201)
         self.assertEqual(len(self._effects(card)[1]), 1)
 
 

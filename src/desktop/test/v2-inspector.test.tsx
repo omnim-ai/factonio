@@ -531,10 +531,10 @@ describe('Unit Inspector', () => {
 
   test('a Design worker\u2019s question is answered only on its card, each Send named; the Design step keeps its own decision', () => {
     const ID = 'reply_blocked-0000000000000001'
-    const answer = (kind: string, label: string, over: Rec) => action({ kind, label, endpoint: `/v2/inbox/${ID}/answer`, pins: { request_key: 'k1', ...over } })
-    const sends = ['one', 'two'].map(o => answer('answer_worker', 'Send', { op: 'answer', option_id: o, intent: o }))
+    const sends = ['one', 'two'].map(option => action({ kind: 'decide', label: `Layout ${option}`, confirmation: 'confirm', endpoint: '/v2/decide',
+      pins: { stream: WS, question: 'e_dd1234567890', option, digest: 'c'.repeat(64) } }))
     const asked = (saved: boolean) => ({
-      ...INBOX.items[0], id: ID, kind: 'reply_blocked', title: '[design] Look', sentence: 'A worker asks.', unit_key: null, card_id: 't_des', actions: saved ? [answer('resume_worker', 'Retry resume', { op: 'resume', intent: 'r' })] : sends,
+      ...INBOX.items[0], id: ID, kind: 'reply_blocked', title: '[design] Look', sentence: 'A worker asks.', unit_key: null, card_id: 't_des', actions: saved ? [] : sends,
       intervention: {
         type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which layout?', why: 'W.', goal: null, answer: saved ? { option_id: 'one', label: 'Layout one' } : null, request_key: 'k1', who_can_act: 'Owner', condition: null,
         recommendation: null, parked: null, replies_since: 0, message_clipped: false, responses: [], options: ['one', 'two'].map(id => ({ id, label: `Layout ${id}`, consequence: `Uses ${id}.`, recommended: false })) },
@@ -542,15 +542,16 @@ describe('Unit Inspector', () => {
     const show = (item: Rec, actions: unknown[]) => {
       const framing_steps = [STEP('define', 'Define', 'pass'), STEP('design', 'Design', 'blocked', { card_count: 1, need: { item_id: item['id'], kind: item['kind'] } })]
       v2Env({ workstream: ok(detailOf({ framing: { define: 'done', design: 'blocked' }, framing_steps, framing_cards: [card('t_des', 'design', { status: 'blocked' })], actions, units: [] })),
-        trail: ok(TRAIL), inbox: (o: Opts) => (o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items: [item] })) }, [...CAPS, 'v2_interventions'])
+        trail: ok(TRAIL), inbox: (o: Opts) => (o.queryKey[3] === 'question' ? ok(asked(false)) : o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items: [item] })) }, [...CAPS, 'v2_interventions', 'v2_question'])
       const tree = at(mountArea('page'), `${INSPECT}&stage=design`)
-      const inStep = findAll(stagePanel(tree), n => n.type === 'button' && (n.props['data-action'] === 'run' || /_worker$/.test(String(n.props['data-action'])))).map(h => normText(h.node))
+      const inStep = findAll(stagePanel(tree), n => n.type === 'button' && ['run', 'open-confirm'].includes(String(n.props['data-action']))).map(h => normText(h.node))
       expect(findAll(tree, n => n.type === 'button' && n.props['data-action'] === 'run').map(h => normText(h.node))).toEqual(inStep)
-      return [inStep, findAll(tree, n => /_worker$/.test(String(n.props['data-action']))).map(h => h.node.props['aria-label'])]
+      if ((item['intervention'] as Rec)['answer']) expect(normText(tree)).toContain('Recorded answer: Layout one')
+      return [inStep, findAll(tree, byAttr('data-action', 'open-confirm')).map(h => normText(h.node))]
     }
-    const named = ['Send: Layout one', 'Send: Layout two']
+    const named = ['Layout one', 'Layout two']
     expect(show(asked(false), [])).toEqual([[], named])
-    expect(show(asked(true), [])).toEqual([[], ['Retry resume: Layout one']])
+    expect(show(asked(true), [])).toEqual([[], []])
     expect(show(asked(false), [DESIGN, REVISE])).toEqual([['Approve design', 'Request revision'], named])
     expect(show({ ...asked(false), actions: [...sends, DESIGN, REVISE] }, [])).toEqual([['Approve design', 'Request revision'], named])
   })

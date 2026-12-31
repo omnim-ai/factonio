@@ -1245,8 +1245,14 @@ class TestSeededCapture(unittest.TestCase):
                                 "b.disabled])")
         self.assertIn(title, text)
         self.assertNotIn("Palette tokens", [b[0] for b in buttons])
+        # The Verify session really is a worker. Seeding it does not grant owner authority.
+        decisions = snap["inbox"]["items"][0]["actions"]
+        reason = "Only the owner can answer this question."
+        self.assertEqual([(a["label"], a["enabled"], a["disabled_reason"]) for a in decisions],
+                         [("Approve design", False, reason), ("Request revision", False, reason)])
+        self.assertIn(reason, text)
         self.assertEqual([b for b in buttons if b[0] in ("Approve design", "Request revision")],
-                         [["Approve design", False], ["Request revision", False]])
+                         [["Approve design", True], ["Request revision", True]])
         refusals = page.evaluate("Promise.all(['/trail/decisions', '/v2/workstreams?scope=session', '/v2/repos']"
                                  ".map(p => window.__fcRestFault(p).then(() => 'served', e => e.status)))")
         self.assertEqual(refusals, [404, 404, 404])

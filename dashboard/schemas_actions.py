@@ -1,6 +1,6 @@
 # The served `/v2` actions and the owner decisions posted from them, of `dashboard/schemas.py` (stdlib + Pydantic only,
 # like it): `ActionV2`, then the exact bodies and results of `POST /v2/decide`,
-# `/v2/merge-only-limit` and `/specialists/rerun`.
+# `/specialists/rerun`.
 #
 # Never imported: `dashboard/schemas.py` runs this file in its own namespace after its shared base ``_Wire`` and checks,
 # so these models are that module's own (its ``__module__``, ``__all__`` and OpenAPI). No module docstring: it would
@@ -67,14 +67,6 @@ class DecideRequest(_Wire):
     note: str = Field(default="", max_length=4000); confirmed: Literal[True]
 
 
-class MergeOnlyLimitRequest(_Wire):
-    """`POST /v2/merge-only-limit`: the owner's one answer to a merge-only question past the cap."""
-
-    repo: _Ident; workstream: _Ident; unit: Optional[str] = Field(min_length=1, max_length=200, pattern=_IDENT); request_id: _Ident; change_id: _Positive
-    source_card_id: _Ident; head_sha: _Commit; base_sha: _Commit; count_used: _Count; cap: _Positive
-    terms_digest: _Digest; choice: Literal["grant", "decline"]; why: _Why; confirmed: Literal[True]
-
-
 class SpecialistAttemptV2(_Wire):
     """One recorded attempt of a specialist reviewer; ``why`` is null for the round's own first one."""
 
@@ -128,7 +120,3 @@ class DecideResponse(DecisionResponse):
     """The receipt for the owner's recorded answer; ``delivery`` is what became of what it starts, null when that is nothing."""
 
     delivery: Optional[Literal["done", "pending", "refused"]]
-
-
-class MergeOnlyLimitResponse(DecisionResponse):
-    """201 for a new answer, 200 for the same one again (the original decision; its first reason stands)."""

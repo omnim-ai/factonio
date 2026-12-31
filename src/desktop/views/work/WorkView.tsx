@@ -7,7 +7,6 @@ import type { ReactNode } from 'react'
 import { useActionExecutor } from '../../api/actions'
 import { useKeptForms } from '../../api/carried'
 import { useStatusQuery } from '../../api/live'
-import { answerEndsFor, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
@@ -23,7 +22,6 @@ import { useGlobalInbox } from '../inbox/data'
 import { ItemLinks } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
 import { GateList } from '../inbox/InboxView'
-import { AnswerReceipt } from '../inbox/WorkerAnswer'
 import { Inspector } from '../workstreams/Inspector'
 import { useWorkstreamsRoute } from '../workstreams/route'
 import type { Go, WsRoute } from '../workstreams/route'
@@ -65,9 +63,7 @@ function Calm({ title, help }: { title: string; help: string }) {
 }
 
 /** A gate that is not in the inbox: how the owner's answer to it ended, else that it closed, unless this inbox cannot tell. */
-function ClosedGate({ ctx, id, unsure }: { ctx: PluginContext; id: string; unsure: boolean }) {
-  const { end } = useShownAfter(ctx, id, null)
-  if (end !== null) return <AnswerReceipt ctx={ctx} end={end} />
+function ClosedGate({ unsure }: { unsure: boolean }) {
   if (unsure) return <Calm title="That gate could not be checked" help="The Inbox as last read does not show it. It may still be open." />
   return <Calm title="That gate is closed" help="It was handled since this link was made." />
 }
@@ -76,6 +72,7 @@ function ClosedGate({ ctx, id, unsure }: { ctx: PluginContext; id: string; unsur
  * still asks for a gate this inbox does not hold. */
 function SelectedGate({ ctx, id, asked, keep }: { ctx: PluginContext; id: string; asked: boolean; keep: Keep }) {
   const { status, inbox, paused } = useGlobalInbox(ctx)
+  const submitted = useActionExecutor(ctx).submittedQuestion(id)
   return <CapabilityGate status={status} requires={['v2_inbox']} surface="This gate" onRetry={() => { void status.refetch() }}>
       {() => <>
         <ReadNotes key="reads" reads={inbox.data === undefined ? [] : [{ id: 'inbox', what: 'the list', query: inbox }]} paused={paused} />
@@ -83,8 +80,8 @@ function SelectedGate({ ctx, id, asked, keep }: { ctx: PluginContext; id: string
           {data => {
             const item = data.items.find(i => i.id === id)
             // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
-            return <DepartedQuestions key={id} ctx={ctx} items={item ? [item] : []} place="page">
-              {item === undefined ? <ClosedGate ctx={ctx} id={id} unsure={inbox.isError || paused || asked} /> : <GateDetail ctx={ctx} item={item} keep={keep} />}
+            return <DepartedQuestions key={id} ctx={ctx} submitted={submitted} items={item ? [item] : []} place="page">
+              {item === undefined ? <ClosedGate unsure={inbox.isError || paused || asked} /> : <GateDetail ctx={ctx} item={item} keep={keep} />}
             </DepartedQuestions>
           }}
         </ScreenState>
@@ -124,20 +121,10 @@ const viewOf = (served: boolean, status: string | null): View => (!served ? 'lim
 
 const gateTarget = (item: string | null | undefined): Selection => (item == null ? null : { item })
 
-/** What was just answered, on its Workstream when the list has rows for those. */
-function useAnswered(ctx: PluginContext, view: View): Selection {
-  const ends = useAnswerEnds(ctx)
-  const id = ends.latest()
-  const ws = id === null || view === 'limited' ? null : ends.get(id)?.item.workstream ?? null
-  return ws === null ? gateTarget(id) : { ws, unit: null }
-}
-
-/** Shown with nothing picked: what was just answered (its receipt), else the first that needs the owner; All has none. */
+/** Shown with nothing picked: the first that needs the owner; All has none. */
 function useDefault(ctx: PluginContext, view: View, index: ActiveIndex | null): Selection {
-  const answered = useAnswered(ctx, view)
   const row = useHeldRow(index?.group('needs_you').rows ?? [])
   const gates = useActionExecutor(ctx).listed(useGlobalInbox(ctx).inbox.data?.items ?? [])
-  if (answered !== null) return answered
   if (view === 'limited') return gateTarget(gates[0]?.id)
   return view === 'all' || row === undefined ? null : targetOf(row)
 }
@@ -152,7 +139,7 @@ function useSelection(ctx: PluginContext, view: View, index: ActiveIndex | null)
   useEffect(() => {
     if (item !== null || ws !== null || (held && held.view !== view)) {
       if (held) setHeld(null)
-    } else if (!held && shown && gates?.some(i => i.kind === 'decision' && ('item' in shown ? i.id === shown.item : i.workstream === shown.ws))) setHeld({ view, sel: shown })
+    } else if (!held && shown && gates?.some(i => i.actions.some(a => a.kind === 'decide') && ('item' in shown ? i.id === shown.item : i.workstream === shown.ws))) setHeld({ view, sel: shown })
   }, [held, view, item, ws, shown, gates])
   if (item !== null) return { sel: { item }, picked: true }
   const current = held?.view === view ? held.sel : shown
@@ -221,15 +208,13 @@ const isFilter = (next: Partial<WsRoute>): boolean => next.ws === undefined && n
 interface Filters { readonly status: string | null; readonly repo: string | null }
 
 /** What changes the route: from the detail (`go`), from the list, and its filters, which never change what is selected. */
-function useMoves(ctx: PluginContext, { sel, view, visited, onLeave }: { sel: Selection; view: View; visited: Visited; onLeave: () => void }) {
+function useMoves({ view, visited, onLeave }: { view: View; visited: Visited; onLeave: () => void }) {
   const [route, goTo] = useWorkstreamsRoute()
   const { item } = useRoute()
   const { tell, setAll, all } = visited
   const filters: Filters = { status: route.status, repo: route.repo }
-  const leave = (to: Parameters<typeof navigatePage>[0]) => { onLeave(); answerEndsFor(ctx).forgetSettled(); navigatePage(to) }
+  const leave = (to: Parameters<typeof navigatePage>[0]) => { onLeave(); navigatePage(to) }
   const go: Go = next => {
-    // Into a Unit of the shown Workstream and back is no leaving: what was just answered there stays said.
-    if (sel === null || !('ws' in sel) || next.ws !== sel.ws) answerEndsFor(ctx).forgetSettled()
     if (isFilter(next)) tell({ kind: 'filter' }, () => goTo(next))
     else if (next.unit != null) tell({ opener: openerFor(next.unit) }, () => goTo(next))
     else goTo(next)
@@ -320,7 +305,7 @@ function Work({ ctx, isSwitch }: { ctx: PluginContext; isSwitch: boolean }) {
   const [panes] = useState(newPanes)
   const { arrival } = visited
   const bulk = useBulk(ctx, arrival.visit.id, repo, panes.listRef)
-  const moves = useMoves(ctx, { sel, view, visited, onLeave: bulk.drop })
+  const moves = useMoves({ view, visited, onLeave: bulk.drop })
   const { route, go, onRepo } = moves
   useKeptForms(ctx)
   const { filters, list, read } = useAll(ctx, view === 'all', { moves, sel, row, visited, toRow: index => { panes.toRow(arrival, index) } })

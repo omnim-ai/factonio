@@ -505,7 +505,7 @@ class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
     setUp = TestOwnerContextCli.setUp
 
     def _answer(self, fx: Any, *argv: str, typed: str = "") -> tuple[int, dict[str, Any], str]:
-        """``(exit code, JSON result, what the terminal showed)`` of ``merge-only-limit``. ``typed`` replaces the shown
+        """``(exit code, JSON result, what the terminal showed)`` of ``decide``. ``typed`` replaces the shown
         code; ``"^D"`` closes the terminal's input. Use the same owner shell as the other decision tests."""
         controller, terminal = pty.openpty()
         shown: list[str] = []
@@ -540,46 +540,49 @@ class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
         with merge_only.fixture(merge_only.CONFLICT) as fx:
             source, request_id = self._asked(fx)
             refs, cards, retries = fx.refs(), merge_only.cards(), merge_only.retries()
-            code, res, shown = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
-            self.assertEqual((code, res["ok"], res["choice"], res["admitted_card_id"]), (0, True, "grant", None), res)
-            for exact in (request_id, fx.ref("feat/unit"), fx.ref("main"), *res["earlier_card_ids"]):
+            code, res, shown = self._answer(fx, "decide", request_id, "--option", "grant")
+            self.assertEqual((code, res["ok"], merge_only.answers(request_id)), (0, True, ["grant"]), res)
+            terms = merge_only.limit_question(request_id).asked.data["facts"]["terms"]
+            self.assertEqual((terms["old_head_sha"], terms["target_base_sha"]), (fx.ref("feat/unit"), fx.ref("main")))
+            self.assertFalse(any(r["evidence"]["choice_id"] for r in merge_only._trail_rows("spawn_build")))
+            for exact in (request_id, fx.ref("feat/unit")[:12], fx.ref("main")[:12], *terms["earlier_card_ids"]):
                 self.assertIn(exact, shown)
             self.assertEqual((fx.refs(), merge_only.cards(), merge_only.retries()), (refs, cards, retries))
-            code, again, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
+            code, again, _ = self._answer(fx, "decide", request_id, "--option", "grant")
             self.assertEqual((code, again["decision_id"]), (0, res["decision_id"]))
-            code, other, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "decline")
+            code, other, _ = self._answer(fx, "decide", request_id, "--option", "decline")
             self.assertEqual((code, other["ok"]), (1, False))
             built = merge_only.ask(fx, "mo-3", card_id=source)
             self.assertEqual((built["ok"], built["count_used"]), (True, 3), built)
             self.assertFalse(merge_only.ask(fx, "mo-4", card_id=source)["ok"])
-            self.assertEqual([r["result"] for r in merge_only._trail_rows("merge_only_choice")], ["grant"])
+            self.assertEqual(merge_only.answers(request_id), ["grant"])
             for name in ("land_change", "publish_change", "retry_limit_decision", "rebase_change"):
                 self.assertEqual(merge_only._trail_rows(name), [], name)
 
     def test_merge_only_decline_keeps_the_cap_closed(self) -> None:
         with merge_only.fixture(merge_only.CONFLICT) as fx:
             source, request_id = self._asked(fx)
-            code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "decline")
-            self.assertEqual((code, res["choice"]), (0, "decline"), res)
+            code, res, _ = self._answer(fx, "decide", request_id, "--option", "decline")
+            self.assertEqual((code, merge_only.answers(request_id)), (0, ["decline"]), res)
             self.assertFalse(merge_only.ask(fx, "mo-3", card_id=source)["ok"])
 
     def test_merge_only_wrong_code_cancellation_and_drift_record_nothing(self) -> None:
         with merge_only.fixture(merge_only.CONFLICT) as fx:
             _, request_id = self._asked(fx)
             for typed, why in (("00000000", "does not match"), ("yes", "does not match"), ("^D", "Cancelled")):
-                code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant", typed=typed)
+                code, res, _ = self._answer(fx, "decide", request_id, "--option", "grant", typed=typed)
                 self.assertEqual((code, res["ok"]), (1, False), (typed, res))
                 self.assertIn(why, res["error"])
             fx.move_base({"drift.txt": "d\n"})
-            code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
+            code, res, _ = self._answer(fx, "decide", request_id, "--option", "grant")
             self.assertEqual((code, res["ok"]), (1, False), res)
-            self.assertIn("not the live head of main", res["error"])
-            self.assertEqual(merge_only._trail_rows("merge_only_choice"), [])
+            self.assertIn("Change, its base or its earlier Builds changed", res["error"])
+            self.assertEqual(merge_only.answers(request_id), [])
 
     def test_merge_only_grant_does_not_survive_a_moved_base(self) -> None:
         with merge_only.fixture(merge_only.CONFLICT) as fx:
             source, request_id = self._asked(fx)
-            self.assertEqual(self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")[0], 0)
+            self.assertEqual(self._answer(fx, "decide", request_id, "--option", "grant")[0], 0)
             fx.move_base({"drift.txt": "d\n"})
             res = merge_only.ask(fx, "mo-3", card_id=source)
             self.assertEqual((res["ok"], res["blocked_by"]), (False, "merge_only_limit"))

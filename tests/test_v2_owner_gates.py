@@ -42,9 +42,8 @@ from tests.test_rejection_retry_repos import _register as _register_other  # noq
 from tests.test_retry_limit import D1, SPEC, _db, _define_card, amendment_card, at_limit  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
-PLAN = PROMISE = "/v2/decide"
-LIMIT = "/v2/merge-only-limit"
-KINDS = {PLAN: "decide", LIMIT: "merge_only_limit"}
+PLAN = PROMISE = LIMIT = "/v2/decide"
+KINDS = {PLAN: "decide"}
 QUESTION = "May the greeting change?"
 OTHER = "other/project"
 
@@ -72,7 +71,7 @@ class _Api:
         assert [a for _, a in found] == served, (found, served)
         for item, _ in found:
             assert self.get(f"/v2/inbox/{item['id']}", **kw)["item"]["actions"] == item["actions"]
-        return {str(a["pins"].get("choice", "")): a for _, a in found}
+        return {str(a["pins"]["option"]): a for _, a in found}
 
     def post(self, path: str, body: Any) -> Any:
         return self.client.post(f"{API}{path}", json=body)
@@ -123,10 +122,9 @@ class TestWorkerRefusal(_Case):
             self.assertEqual(self.api.get("/v2/trail"), before)
 
     def test_the_recorders_refuse_a_worker_themselves(self) -> None:
-        from factonio.orchestrator.merge_only import record_desktop_limit_choice
-
         with isolated_hermes_home(stores=True), worker_origin("ancestor"):
-            self.assertRaises(PermissionError, record_desktop_limit_choice, {}, "w")
+            self.assertRaises(PermissionError, decisions.decide, "w", "e_123456789abc", "grant", "", "0" * 64,
+                              Caller("desktop", True, (), True))
             self.assertRaises(PermissionError, decisions.decide, "w", "e_123456789abc", "approve_plan", "", "0" * 64,
                               Caller("desktop", True, (), True))
 
@@ -135,6 +133,7 @@ class TestWorkerRefusal(_Case):
             capabilities = self.api.get("/status")["capabilities"]
         self.assertLessEqual({*KINDS.values(), "v2_question"}, {*capabilities})
         self.assertNotIn("plan_decision", capabilities)
+        self.assertNotIn("merge_only_limit", capabilities)
 
 
 class TestPlanGate(_Case):
@@ -840,21 +839,28 @@ class TestMergeOnlyGate(_Case):
             offers = self.offers()
             pins = offers["grant"]["pins"]
             self.assertEqual([*offers], ["grant", "decline"])
-            self.assertEqual((pins["request_id"], pins["source_card_id"], pins["head_sha"], pins["base_sha"], pins["count_used"],
-                              pins["cap"], pins["change_id"], pins["unit"]),
+            question = mo.limit_question(pins["question"])
+            self.assertEqual(pins["digest"], question.asked.data["digest"])
+            terms = question.asked.data["facts"]["terms"]
+            self.assertEqual((pins["question"], terms["source_card_id"], terms["old_head_sha"], terms["target_base_sha"],
+                              terms["count_used"], mo.core.CAP, terms["change"]["change_id"], terms["unit"]),
                              (request_id, source, fx.ref(mo.BRANCH), fx.ref("main"), 2, 2, mo.PR, "u1"))
-            for text in (request_id, source, pins["head_sha"], pins["base_sha"], f"{mo.REPO}#{mo.PR}", WS):
+            self.assertTrue(item["unit_key"])
+            self.assertEqual(item["card_id"], source)
+            for text in (request_id, source, fx.ref(mo.BRANCH)[:12], fx.ref("main")[:12], f"{mo.REPO}#{mo.PR}", WS):
                 self.assertIn(text, item["context"])
             before = (len(mo.cards()), mo.retries())
-            done = self.recorded(self.post(fx, body(offers["grant"], "One more is fine.")))
+            sent = dict(body(offers["grant"]), note="One more is fine.")
+            done = self.recorded(self.post(fx, sent))
             self.assertEqual((len(mo.cards()), mo.retries()), before)
             self.assertEqual(self.offers(warm=True), {})
-            [row] = mo._trail_rows("merge_only_choice")
-            self.assertEqual((row["id"], row["actor"], row["why"]), (done["decision_id"], "human", "One more is fine."))
-            self.assertEqual(self.recorded(self.post(fx, body(offers["grant"], "Other words.")), 200)["decision_id"], done["decision_id"])
-            self.refused(self.post(fx, body(offers["decline"], "No.")), 409, "conflict")
-            self.assertEqual(mo.answer(request_id, "grant", fx=fx), done["decision_id"])
-            self.assertEqual(len(mo._trail_rows("merge_only_choice")), 1)
+            row = mo.limit_question(request_id).end
+            self.assertEqual((row.id, row.actor, row.data["note"]), (done["decision_id"], "owner", "One more is fine."))
+            self.assertEqual(self.recorded(self.post(fx, sent), 200)["decision_id"], done["decision_id"])
+            self.refused(self.post(fx, dict(sent, note="Other words.")), 409, "conflict")
+            self.refused(self.post(fx, dict(body(offers["decline"]), note="No.")), 409, "conflict")
+            self.assertEqual(mo.answer(request_id, "grant", fx=fx, note=sent["note"]), done["decision_id"])
+            self.assertEqual(mo.answers(request_id), ["grant"])
             self.assertTrue(mo.ask(fx, "mo-3", card_id=source)["ok"])
             self.assertFalse(mo.ask(fx, "mo-again", card_id=source)["ok"])
 
@@ -863,7 +869,7 @@ class TestMergeOnlyGate(_Case):
             offers = self.offers()
             given = mo.answer(request_id, "decline", fx=fx)
             self.assertEqual(self.offers(warm=True), {})
-            self.assertEqual(self.recorded(self.post(fx, body(offers["decline"], "No.")), 200)["decision_id"], given)
+            self.assertEqual(self.recorded(self.post(fx, body(offers["decline"])), 200)["decision_id"], given)
             self.assertIn("declined", mo.ask(fx, "mo-3", card_id=source)["error"])
 
     def test_a_moved_base_or_other_pins_grant_nothing(self) -> None:
@@ -872,20 +878,21 @@ class TestMergeOnlyGate(_Case):
             for name, value in (("count_used", 1), ("cap", 3), ("head_sha", "0" * 40), ("base_sha", "0" * 40), ("change_id", 9),
                                 ("source_card_id", "t_b1"), ("terms_digest", "0" * 64), ("unit", None)):
                 with self.subTest(pin=name):
-                    self.refused(self.post(fx, {**body(offer, "ok"), name: value}), 409, "conflict")
-            self.refused(self.post(fx, {**body(offer, "ok"), "request_id": "d_000000000000"}), 404, "not_found")
-            self.refused(self.post(fx, body(offer)), 422, "invalid_request")
+                    self.refused(self.post(fx, {**body(offer), name: value}), 422, "invalid_request")
+            self.refused(self.post(fx, dict(body(offer), question="e_000000000000")), 409, "conflict")
+            self.refused(self.post(fx, dict(body(offer), digest="0" * 64)), 409, "conflict")
+            self.refused(self.post(fx, body(offer, "ok")), 422, "invalid_request")
             with mock.patch("factonio.repos._run_gh", side_effect=OSError("/home/x")):
-                self.refused(self.api.post(LIMIT, body(offer, "ok")), 503, "store_unavailable")
+                self.refused(self.api.post(LIMIT, dict(body(offer), note="ok")), 503, "store_unavailable")
             fx.move_base({"moved.txt": "m\n"})
-            self.refused(self.post(fx, body(offer, "ok")), 409, "conflict")
-            self.assertEqual(mo._trail_rows("merge_only_choice"), [])
+            self.refused(self.post(fx, dict(body(offer), note="ok")), 409, "conflict")
+            self.assertEqual([e for e in ledger.read(WS) if e.type == "decision.made"], [])
 
     def test_a_board_that_cannot_be_read_is_unavailable_and_a_closed_workstream_a_conflict(self) -> None:
         from factonio.orchestrator import guards
 
         with self.asked() as (fx, _, _):
-            sent = [body(self.offers()[choice], "ok") for choice in ("grant", "decline")]
+            sent = [dict(body(self.offers()[choice]), note="ok") for choice in ("grant", "decline")]
             board = os.environ["HERMES_KANBAN_DB"]
 
             def both(status: int, code: str) -> None:
@@ -909,7 +916,7 @@ class TestMergeOnlyGate(_Case):
             closed = {"ok": True, "closed": True, "reason": "abandoned"}
             with mock.patch.object(guards.facade(), "_closure_snapshot", return_value=(closed, [], {})):
                 both(409, "conflict")
-            self.assertEqual(mo._trail_rows("merge_only_choice"), [])
+            self.assertEqual([e for e in ledger.read(WS) if e.type == "decision.made"], [])
             self.recorded(self.post(fx, sent[0]))
 
     def test_an_unreadable_plan_or_design_is_unavailable_and_a_waiting_one_a_conflict(self) -> None:
@@ -918,8 +925,8 @@ class TestMergeOnlyGate(_Case):
         from factonio.verification.plan_review import DesignFacts, PlanRefused, PlanUnavailable
 
         with self.asked() as (fx, _, _):
-            offer = body(self.offers()["grant"], "ok")
-            mo._set_repo_field(offer["repo"], plan_approval="ask", plan_approval_period="a" * 32)
+            offer = dict(body(self.offers()["grant"]), note="ok")
+            mo._set_repo_field(mo.limit_question(offer["question"]).asked.data["repo"], plan_approval="ask", plan_approval_period="a" * 32)
             plan = mock.patch.object(plan_checkpoint.facade(), "current_plan", side_effect=PlanUnavailable("Unreadable."))
             with plan:
                 self.refused(self.post(fx, offer), 503, "store_unavailable")
@@ -935,7 +942,7 @@ class TestMergeOnlyGate(_Case):
                 with mock.patch.object(plan_design, "read_confined", side_effect=failure), self.assertRaises(PlanRefused) as got:
                     plan_design._design_dir(WS, design)
                 self.assertEqual(isinstance(got.exception, PlanUnavailable), unknown)
-            self.assertEqual(mo._trail_rows("merge_only_choice"), [])
+            self.assertEqual([e for e in ledger.read(WS) if e.type == "decision.made"], [])
 
 
 if __name__ == "__main__":

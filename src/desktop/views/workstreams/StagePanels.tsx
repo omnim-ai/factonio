@@ -2,6 +2,7 @@
 // Verification, a served Retry assessment and Merge Gate, each rendering only served fields.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
+import { questionId } from '../directives/DecisionCard'
 import { actionId, useActionExecutor } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { RETRY_STAGE } from '../../api/routes'
@@ -54,8 +55,10 @@ export const DESIGN_TOPIC = 'approve_design'
 /** A worker's own reply controls stay on its card. They must not mask a separate question here. */
 function designActions({ detail, item, step }: FramingPanelProps) {
   if (!item && step.status !== 'awaiting') return []
-  const own = item?.actions.filter(a => a.kind === 'decide') ?? []
-  return own.length > 0 ? own : detail.actions.filter(a => a.kind === 'decide')
+  const worker = item?.kind === 'reply_blocked' ? questionId(item) : null
+  const separate = (a: { kind: string; pins: Record<string, unknown> }) => a.kind === 'decide' && a.pins['question'] !== worker
+  const own = item?.actions.filter(separate) ?? []
+  return own.length > 0 ? own : detail.actions.filter(separate)
 }
 
 /** A new Design waiting for approval replaces the previous receipt, even when listed above. */

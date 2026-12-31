@@ -11,7 +11,7 @@ import type { Disclosure, Go, RailFocus } from '../../api/host'
 import { getOrCreate } from '../../api/registry'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { scopeOf } from '../../api/scope'
-import { ANSWER_END } from '../../api/workerAnswer'
+import { focusIsFree } from '../../components/actionParts'
 import { isDone } from '../../components/DoneSection'
 import { nextAsk, placeAsks, slot } from '../../pure/cards'
 import type { Place } from '../../pure/cards'
@@ -81,7 +81,7 @@ const readAll = (el: Element | null, names: readonly string[]) => names.map(a =>
 /** What tells one control of a row from its others, whichever element shows it: its own names and those of the action or
  * option it belongs to (every open form has a `Confirm`). */
 const nameOf = (el: Element): string => JSON.stringify([el.tagName, el.id, ...readAll(el, ['data-action', 'data-part', 'name', 'aria-label', 'aria-controls', 'href']),
-  ...readAll(el.closest('.fc2-act, [data-option]'), ['data-kind', 'data-option', 'aria-label'])])
+  ...readAll(el.closest('.fc2-act'), ['data-kind', 'aria-label']), el.closest('[data-option]')?.getAttribute('data-option')])
 
 /** The one control of `row` named as `was`; null when none or several are, so a sibling is never taken for it. */
 function sameIn(row: Element | null | undefined, was: Element): HTMLElement | null {
@@ -102,26 +102,30 @@ function refocusAs(row: Element | null | undefined, from: Element, was: HTMLElem
   return now !== null && now === now.ownerDocument.activeElement
 }
 
-/** The result shown in `row` of the worker's answer that `was` was part of, if any. */
-const resultFor = (row: Element | null | undefined, was: Element): HTMLElement | null =>
-  (was.closest(ANSWER_END) === null ? null : [...row?.getElementsByTagName('div') ?? []].find(el => el.matches(ANSWER_END)) ?? null)
+function questionResult(row: Element | null | undefined) {
+  const result = '[data-part="question-result"]'
+  return [...row?.getElementsByTagName('div') ?? []].find(el => el.matches(result))
+}
 
 /** A row that a refresh moved to another place while it held the focus takes it back, on the same control (else the
- * result of the worker's answer it was in, else its head), without scrolling; the focus of a row that left the list goes nowhere. */
+ * result of the answer it was in, else its head), without scrolling; when its row leaves, focus goes to the pending count. */
 function useKeptFocus() {
-  const heldRef = useRef<{ readonly id: string; readonly row: Element; readonly el: HTMLElement } | null>(null)
+  const heldRef = useRef<{ readonly id: string; readonly row: Element; readonly el: HTMLElement; readonly result: boolean } | null>(null)
   useEffect(() => {
     const held = heldRef.current
     const doc = globalThis.document
-    if (held === null || held.row.isConnected || (doc.activeElement !== null && doc.activeElement !== doc.body)) return
+    if (held === null || held.row.isConnected || !focusIsFree()) return
     heldRef.current = null
     const head = doc.getElementById(headId(held.id))
     const row = head?.closest('.fc2-item')
-    if (!refocusAs(row, held.row, held.el)) (resultFor(row, held.el) ?? head)?.focus({ preventScroll: true })
+    if (!refocusAs(row, held.row, held.el)) {
+      const target = (held.result ? questionResult(row) : null) ?? head ?? doc.getElementById('fc2-needs-h')
+      target?.focus({ preventScroll: true })
+    }
   })
   return (id: string | null, el: HTMLElement | null) => {
     const row = el?.closest('.fc2-item')
-    heldRef.current = id === null || el === null || row == null ? null : { id, row, el }
+    heldRef.current = id === null || el === null || row == null ? null : { id, row, el, result: !!el.closest('[data-part="question-result"]') }
   }
 }
 

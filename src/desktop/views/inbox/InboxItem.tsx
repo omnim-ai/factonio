@@ -5,7 +5,6 @@ import type { Go } from '../../api/host'
 import { RETRY_KIND, inboxItemHref, itemHref, pageHref } from '../../api/routes'
 import { host } from '../../api/runtime'
 import { actionId, rowActions, useActionExecutor, useFailedPosts } from '../../api/actions'
-import { answerActions, useCurrentItem } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import type { Lane } from '../../api/lanes'
 import { taxonomyLabel } from '../../api/v2'
@@ -257,7 +256,7 @@ function useFeedback(ctx: PluginContext, item: InboxItemV2, closed: boolean): Sa
   const executor = useActionExecutor(ctx)
   const failed = useFailedPosts(ctx)
   if (!closed || laneOf(item) !== 'needs_you') return QUIET
-  const actions = [...rowActions(item.actions), ...answerActions(item)]
+  const actions = rowActions(item.actions)
   const recorded = executor.handled(item)
   const settled = actions.map(a => executor.settled(a)).find(s => s?.mine === true && (recorded || s.phase !== 'reconciled'))
   const progress = actions.map(a => progressOf(executor.busy(a), executor.refreshing(a), false)).find(p => p !== null)
@@ -274,7 +273,7 @@ const Feedback = ({ line, error }: Said) => <>
 /** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link.
  * After an answer it is the item its card shows (`useCurrentItem`). */
 export function InboxItem({ ctx, item: listed, open, onToggle, taxonomy, variant = 'page', focus, go, rowRef, headRef, onShowUnit }: InboxItemProps) {
-  const item = useCurrentItem(ctx, listed)
+  const item = listed
   const bodyId = `fc2-ib-${domSafe(item.id)}`
   const rail = variant === 'rail'
   const said = useFeedback(ctx, item, rail && !open)

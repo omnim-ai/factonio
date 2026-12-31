@@ -213,6 +213,15 @@ def handled_checks() -> set[str]:
             return {key for key, in db.execute("SELECT key FROM events WHERE key GLOB 'check:*'")}
 
 
+def asked_limits() -> set[str]:
+    with _guard() as path:
+        if path is None:
+            return set()
+        with _snapshot(path) as db:
+            return {key for key, in db.execute("SELECT json_extract(data, '$.facts.request_id') FROM events "
+                                               "WHERE type='decision.asked' AND json_extract(data, '$.kind')='merge_only'")}
+
+
 def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
     """Handoffs already asked about, open or answered. Do not decode historic streams on idle turns."""
     with _guard() as path:
@@ -221,9 +230,9 @@ def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
         with _snapshot(path) as db:
             return set(db.execute("SELECT stream, json_extract(data, '$.facts.card_id'), json_extract(data, '$.facts.run_id'), "
                                   "json_extract(data, '$.facts.block') FROM events WHERE type='decision.asked' AND "
-                                  "json_extract(data, '$.kind') IN ('retry_limit','promise_change','plan','design') AND id NOT IN "
+                                  "json_extract(data, '$.kind') IN ('retry_limit','promise_change','worker_question','plan','design') AND id NOT IN "
                                   "(SELECT cause FROM events WHERE type='decision.withdrawn' OR "
-                                  "(type='decision.made' AND json_extract(data, '$.kind') IN ('plan','design') AND cause IS NOT NULL))"))
+                                  "(type='decision.made' AND json_extract(data, '$.kind') IN ('plan','design','worker_question') AND cause IS NOT NULL))"))
 
 
 

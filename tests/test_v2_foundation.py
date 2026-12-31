@@ -146,9 +146,8 @@ class TestActions(unittest.TestCase):
                    f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
                    **{path: tuple(getattr(_schemas(), model).model_fields) for path, model in (
                        ("/v2/decide", "DecideRequest"),
-                       ("/v2/merge-only-limit", "MergeOnlyLimitRequest"), ("/specialists/rerun", "SpecialistRerunRequest"))}}
+                       ("/specialists/rerun", "SpecialistRerunRequest"))}}
         built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM),
-            actions.merge_only_limit_action(pins=self._sample_pins("MergeOnlyLimitRequest"), label="L", consequence="C"),
             actions.rerun_specialist_action(pins=self._sample_pins("SpecialistRerunRequest"), name="SDK", required=True),
             actions.decide_action(pins={"stream": "ws-a", "question": "e_0123456789ab", "option": "ok", "digest": "f" * 64},
                                   label="L", consequence="C")]
@@ -163,7 +162,7 @@ class TestActions(unittest.TestCase):
                 self.assertIn(("POST", path), routes)
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
-                if act["kind"] in ("decide", "merge_only_limit"):  # every pin is posted, null too
+                if act["kind"] == "decide":  # every pin is posted, null too
                     self.assertEqual(set(body), set(allowed[act["endpoint"]]))
                 if act["kind"] == "rerun_specialist":  # the client adds only its key
                     self.assertEqual({*body, "idempotency_key"}, set(allowed[act["endpoint"]]))
@@ -172,7 +171,7 @@ class TestActions(unittest.TestCase):
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
-                         [False, False, True, True, False, False, True, False, False, True, False, False, True, False])
+                         [False, False, True, True, False, False, True, False, False, True, False, True, False])
         self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions",
                                                         "/specialists/rerun"})
         for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),

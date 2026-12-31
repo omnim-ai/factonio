@@ -1,10 +1,6 @@
-"""`GET /v2/inbox` ``intervention``: the pure core of `projections/interventions.py` (request validation, run-id
-binding, briefs, draft-only responses) and its thin read shell `projections/intervention_reads.py` over real Kanban
-and Trail stores (structured / legacy / unavailable / role-drift blocker / parked / gate items, the answered-then-
-parked replay, constant query count). Every fixture is synthetic.
+"""Inbox interventions: pure validation and briefs, then real Kanban and Trail reads.
 
-The Hypothesis property runs where Hypothesis is installed (`tests/property_tests.py` imports it for the required
-`property-tests` hook); everything else needs only the Hermes venv."""
+Synthetic fixtures; the property-tests hook supplies Hypothesis for the property test."""
 
 from __future__ import annotations
 
@@ -854,14 +850,14 @@ class TestInterventionDetail(unittest.TestCase):
         self.assertEqual([c["text"] for c in body["comments"]], ["c250", "c299", "c300", "c310"])
 
     def test_21_decisions_of_an_earlier_block_page_through_the_api_to_the_oldest(self):
+        import time
         from factonio import trail
         from hermes_cli import kanban_db
-
         with _store() as (home, conn):
             _seed(home, conn, "t_many")
             self.assertTrue(kanban_db.block_task(conn, "t_many", reason="Which?", kind="needs_input"))
-            logged = [trail.log_decision("pivot", card_id="t_many", workstream="ws-iv", actor="orchestrator",
-                                         why=f"owner instruction {n}", result="recorded")["id"] for n in range(21)]
+            logged = [trail.log_decision("pivot", card_id="t_many", workstream="ws-iv", actor="orchestrator", why=f"owner instruction {n}",
+                                         result="recorded")["id"] for n in range(21) if not time.sleep(0.002)]  # ordered by the millisecond
             self.assertTrue(kanban_db.unblock_task(conn, "t_many"))
             kanban_db.claim_task(conn, "t_many")
             self.assertTrue(kanban_db.block_task(conn, "t_many", reason="Again?", kind="needs_input"))
@@ -1622,9 +1618,13 @@ class TestRecheckRoute(unittest.TestCase):
                                why="ask", result="recorded", evidence=_request(run))
             from hermes_cli import kanban_db
             self.assertTrue(kanban_db.block_task(conn, "t_dec", reason="Which?", kind="needs_input"))
+            from factonio.orchestrator.handoffs import handoff_question
+            conn.execute("UPDATE tasks SET body=? WHERE id='t_dec'", (f"- Repository: `acme/sample` (`{local}`)\n",))
+            conn.commit()
+            handoff_question(task_id="t_dec")
             items = _items()
             rc, dec = items["t_rc"]["id"], items["t_dec"]["id"]
-            self.assertEqual({a["kind"] for a in items["t_dec"]["actions"]}, {"answer_worker"})
+            self.assertEqual({a["kind"] for a in items["t_dec"]["actions"]}, {"decide"})
             cases = [(rc, {"why": "x"}, 422, "invalid_request"), (rc, {"confirmed": False}, 422, "invalid_request"),
                      (rc, [1], 422, "invalid_request"), ("REPLY-x", {}, 422, "invalid_request"),
                      ("reply_blocked-0000000000000000", {}, 404, "not_found"), (dec, {}, 409, "not_recheckable")]

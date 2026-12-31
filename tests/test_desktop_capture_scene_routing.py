@@ -125,8 +125,8 @@ ROUTING_JS = r"""window.__routing = async (mode, args) => {
   /** Answer the recommendation, then try a different answer. The overview tests stale terms. */
   const transition = async (prefix, ask, family, seen) => {
     const ids = new Set(seen.ids), items = new Set(seen.items);
-    const retry = family === 'retry-limit';
-    const item = retry && ask('/v2/inbox', 'scope=session').items.find(i => i.kind === 'decision');
+    const retry = family === 'retry-limit' || prefix.includes('interventions:answer/');
+    const item = retry && ask('/v2/inbox', 'scope=session').items.find(i => i.kind === 'decision' || i.kind === 'reply_blocked');
     const act = retry ? ['/v2/decide'] : [...items].map(i => `/v2/inbox/${i}/recheck`);
     const recommended = item && item.intervention.options.find(o => o.recommended).id;
     await reads(`${prefix} before`, ask, ids, items);

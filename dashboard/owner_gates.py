@@ -1,19 +1,11 @@
-"""The owner's decisions: `POST /v2/decide` and
-`/v2/merge-only-limit` (Thin Shell, mounted by `dashboard/plugin_api.py`).
-
-The boundary is `POST /v2/decide`'s and Land's: the host authenticated the caller, a worker is refused (``403``)
-before the body is read, and the body is exactly the served pins, the declared inputs and ``confirmed: true``. The host's
-decision-host report is a separate protocol and grants nothing here. Each write is its gate's one domain operation, which
-checks the pins again under the locks and transaction the CLI uses; a refusal records nothing.
-"""
+"""The host authenticates the owner. All answers go through POST /v2/decide."""
 
 from __future__ import annotations
 
 import importlib
-from typing import Any, Callable, NoReturn, Optional
+from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel
 
 from . import bootstrap, validation
 from .v2_envelope import as_v2_error, refusal_text, v2_error, v2_public, v2_query
@@ -24,21 +16,18 @@ _schemas = bootstrap.schemas
 _decisions = importlib.import_module(f"{_PKG}.orchestrator.decisions")
 _actions = importlib.import_module(f"{_PKG}.orchestrator.actions")
 _validators = importlib.import_module(f"{_PKG}.foundation.validators")
-_orchestrator = importlib.import_module(f"{_PKG}.orchestrator")
 _config = importlib.import_module(f"{_PKG}.config.config")
-_merge_rules = importlib.import_module(f"{_PKG}.verification.merge_only")
 
 router = APIRouter(route_class=DocumentedBodyRoute)
 
 OWNER_ONLY = "This decision is owner-only: it cannot be recorded from a Factonio worker."
 UNCONFIRMED = ("Factonio's stores could not be read or written, so this decision could not be confirmed as recorded. "
-               "Check the Decision Trail before deciding again.")
+               "Check the Decision Trail before you try again.")
 CHANGED = "What you reviewed changed or was already decided; nothing was recorded. Review it again."
-UNKNOWN = "There is no such Repository, Workstream or request."
 
 
 def refuse_worker() -> Any:
-    """The host authenticates direct Desktop actions. Refuse a worker before reading any body."""
+    """Refuse a worker before reading any body."""
     caller = _decisions.Caller(surface="desktop", worker=_config.in_worker_context(), automation=(), interactive=True)
     if not _decisions.confirmed_desktop(caller):
         raise v2_error(403, "forbidden", OWNER_ONLY)
@@ -50,83 +39,22 @@ async def _body(request: Request) -> Any:
 
 
 _OWNER = Depends(refuse_worker)
-_BODY = Depends(_body)  # read only after `refuse_worker`, a dependency of each route
-
-
-def _decision(model: type[BaseModel], payload: Any) -> tuple[dict[str, Any], Optional[str]]:
-    """``(the reviewed pins, why)`` of a strictly validated body; ``422`` on anything else, naming fields but never
-    values. Nothing is coerced."""
-    with as_v2_error():
-        body = validation.require_json_object(payload)
-        why = validation.validate_action_body(model, body, "the reviewed action's pins, its inputs and confirmed: true")
-        try:
-            _validators.validate_workstream_slug(body["workstream"])
-        except ValueError:
-            raise validation.unprocessable("workstream is not a Workstream name.") from None
-    return {k: v for k, v in body.items() if k not in ("why", "confirmed")}, why
-
-
-def _repo(slug: str) -> dict[str, Any]:
-    with as_v2_error():
-        entry = validation.registered_repos().get(slug)
-    if entry is None:
-        raise v2_error(404, "not_found", UNKNOWN)
-    return {**entry, "slug": slug}
-
-
-def _refused(status: int, exc: Exception, fallback: str) -> NoReturn:
-    code = {404: "not_found", 409: "conflict", 422: "invalid_request", 503: "store_unavailable"}[status]
-    raise v2_error(status, code, refusal_text(exc, fallback)) from None
-
-
-_ERRORS: dict[int | str, dict[str, Any]] = {code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}
-
-
-def _responses(model: Any, *codes: int) -> dict[int | str, dict[str, Any]]:
-    return {**{code: {"model": model} for code in codes}, **_ERRORS}
-
-
-def _attempt(write: Callable[[], Any], unknown: tuple[type[Exception], ...], unavailable: tuple[type[Exception], ...],
-             refused: tuple[type[Exception], ...], unconfirmed: str = UNCONFIRMED) -> Any:
-    """``write()`` with its refusals as ``404``, ``422``, ``503`` and ``409``. Any other failure is reported as unconfirmed: a
-    commit may have happened, so it never claims that nothing was recorded."""
-    try:
-        return write()
-    except PermissionError:
-        raise v2_error(403, "forbidden", OWNER_ONLY) from None
-    except _decisions.NoteNeeded as exc:
-        _refused(422, exc, CHANGED)
-    except _decisions.command_questions.CheckUnavailable:
-        raise v2_error(503, "store_unavailable", _decisions.command_questions.RETRY) from None
-    except unknown as exc:
-        _refused(404, exc, UNKNOWN)
-    except unavailable as exc:
-        _refused(503, exc, unconfirmed)
-    except refused as exc:
-        _refused(409, exc, CHANGED)
-    except Exception:  # its own text can name host paths or stores
-        raise v2_error(503, "store_unavailable", unconfirmed) from None
-
-
-def _answer(model: Any, response: Response, result: dict[str, Any]) -> dict[str, Any]:
-    response.status_code = 200 if result["replayed"] else 201
-    return v2_public(model, {"ok": True, **result}, omit_unset=True)
+_BODY = Depends(_body)
+_RESPONSES: dict[int | str, dict[str, Any]] = {code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}
+_RESPONSES[200] = _RESPONSES[201] = {"model": _schemas.DecideResponse}
 
 
 def read_question(question_id: str) -> dict[str, Any]:
     try:
         data = _decisions.read_question(question_id)
     except Exception:
-        raise v2_error(503, "store_unavailable", "The question could not be checked.") from None
+        raise v2_error(503, "store_unavailable", "The question could not be checked. Try again.") from None
     if data is None:
         raise v2_error(404, "not_found", "This question is not available here.")
-    return dict(data)
+    return dict(data, worker_context=_config.in_worker_context())
 
 
-_RECORDED = {False: "Decision recorded.", True: "This decision was already recorded; nothing new was written."}
-
-
-@router.post("/v2/decide", status_code=201, responses=_responses(_schemas.DecideResponse, 200, 201))
+@router.post("/v2/decide", status_code=201, responses=_RESPONSES)
 @documents_body(_schemas.DecideRequest)
 def decide(request: Request, response: Response, caller: Any = _OWNER, payload: Any = _BODY) -> dict[str, Any]:
     """Record one offered option, or return the original receipt on an identical press."""
@@ -139,24 +67,18 @@ def decide(request: Request, response: Response, caller: Any = _OWNER, payload: 
         note = body.get("note", "")
         if "\0" in note:
             raise validation.unprocessable("A note cannot contain NUL.")
-    result = _attempt(lambda: _decisions.decide(stream, body["question"], body["option"], note, body["digest"], caller),
-                      (), (), (_decisions.Conflict,))
-    return _answer(_schemas.DecideResponse, response, {**result, **_actions.receipt(stream, result["decision_id"], result["replayed"])})
-
-
-@router.post("/v2/merge-only-limit", status_code=201, responses=_responses(_schemas.MergeOnlyLimitResponse, 200, 201),
-             dependencies=[_OWNER])
-@documents_body(_schemas.MergeOnlyLimitRequest)
-def merge_only_limit(request: Request, response: Response, payload: Any = _BODY) -> dict[str, Any]:
-    """The owner's one answer to a merge-only question: ``201`` new, ``200`` the same answer again. It starts nothing."""
-    v2_query(request, ())
-    pins, why = _decision(_schemas.MergeOnlyLimitRequest, payload)
-    if not all(_validators.is_full_sha(pins[name]) for name in ("head_sha", "base_sha")):
-        raise v2_error(422, "invalid_request", "head_sha and base_sha must be full commit SHAs.")
-    _repo(pins["repo"])
-    decision_id, replayed = _attempt(
-        lambda: _orchestrator.record_desktop_limit_choice(pins, why), (_merge_rules.MergeOnlyNotFound,),
-        (_merge_rules.MergeOnlyUnavailable,), (_merge_rules.MergeOnlyRefused,))
-    return _answer(_schemas.MergeOnlyLimitResponse, response, {
-        "decision_id": decision_id, "workstream": pins["workstream"], "replayed": replayed,
-        "message": _RECORDED[replayed]})
+    try:
+        result = _decisions.decide(stream, body["question"], body["option"], note, body["digest"], caller)
+    except PermissionError:
+        raise v2_error(403, "forbidden", OWNER_ONLY) from None
+    except _decisions.NoteNeeded as exc:
+        raise v2_error(422, "invalid_request", refusal_text(exc, CHANGED)) from None
+    except _decisions.command_questions.CheckUnavailable:
+        raise v2_error(503, "store_unavailable", _decisions.command_questions.RETRY) from None
+    except _decisions.Conflict as exc:
+        raise v2_error(409, "conflict", refusal_text(exc, CHANGED)) from None
+    except Exception:
+        raise v2_error(503, "store_unavailable", UNCONFIRMED) from None
+    response.status_code = 200 if result["replayed"] else 201
+    receipt = _actions.receipt(stream, result["decision_id"], result["replayed"])
+    return v2_public(_schemas.DecideResponse, {"ok": True, **result, **receipt}, omit_unset=True)

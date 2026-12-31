@@ -17,7 +17,6 @@ const HARNESS: ReadonlySet<string> = new Set(['approve_harness', 'revoke_harness
 /** The decision an action answers: the choices offered on one served ask share it, any other action is its own. */
 export function decisionId(action: Identity): string {
   if (action.kind === 'decide') return `decide ${pinned({ ...action.pins, option: null })}`
-  if (action.kind === 'merge_only_limit') return `${action.kind} ${pinned({ ...action.pins, choice: null, terms_digest: null })}`
   return HARNESS.has(action.kind) ? `harness ${action.endpoint}` : actionId(action)
 }
 

@@ -7,10 +7,9 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
-import { ANSWER_ACTIONS, actionId, useActionExecutor } from '../../api/actions'
+import { actionId, useActionExecutor } from '../../api/actions'
 import { onPage, useCarried } from '../../api/carried'
 import type { Settled } from '../../api/settlement'
-import { answerActions, useCurrentItem } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
@@ -25,7 +24,6 @@ import { itemSig, useDiscs, useSnapshot } from './snapshot'
 import type { CardSnapshot, DetailState } from './snapshot'
 import { RejectionChoice, isDismissed, pairOf, rejectionChoice } from './RejectionChoice'
 import { FileName, Tone, createdAgo } from './text'
-import { WorkerAnswer } from './WorkerAnswer'
 import type { Keep } from '../../components/Disclosure'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
@@ -224,10 +222,8 @@ function Decision({ iv, slot }: { iv: InterventionV2; slot: DecisionSlot | undef
 interface ActsProps { ctx: PluginContext; actions: readonly ActionV2[]; fill: boolean; onDone: (result: unknown) => void; compact: boolean; item: InboxItemV2; focus: unknown }
 
 /** The served actions (`Check again`, a gate's action); with `fill` the first is the card's one filled button;
- * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. An answer is
- * sent only beside its option (`WorkerAnswer`). */
-function ServedActions({ ctx, actions: served, fill, onDone, compact, item, focus }: ActsProps) {
-  const actions = served.filter(a => !ANSWER_ACTIONS.has(a.kind))
+ * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. */
+function ServedActions({ ctx, actions, fill, onDone, compact, item, focus }: ActsProps) {
   if (actions.length === 0) return null
   return <div className="fc2-item-act" data-part="actions" data-emphasis={fill ? 'primary' : undefined}>
     {actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} onDone={onDone} explain density={compact ? 'compact' : 'regular'}
@@ -402,8 +398,7 @@ const offersDrafts = (item: InboxItemV2, compact: boolean) => {
   return lane !== 'handled' && (!compact || lane === 'needs_you') && responsesOf(item).length > 0
 }
 
-/** Whether the owner answers this question in the card itself: its served answer (or resume) actions, enabled or not. */
-const answerable = (item: InboxItemV2) => ivOf(item)?.provenance === 'structured' && ivOf(item)?.type === 'decision' && answerActions(item).length > 0
+const answerable = (item: InboxItemV2) => item.kind === 'reply_blocked' && (questionId(item) != null || item.intervention?.answer != null)
 
 /** Which control of an opened card a sidebar reveal focuses: its first draft button, else its first action (else
  * none: the row's head takes it). */
@@ -432,14 +427,19 @@ function Respond({ ctx, item, actions, compact, onDone, focus, own }: RespondPro
 }
 
 /** An answerable question: the goal it serves and why it is asked now, the answers, then any other served action. */
-function AnswerBody({ ctx, item, iv, actions, compact, onDone }: { iv: InterventionV2 } & Pick<BodyProps, 'ctx' | 'item' | 'actions' | 'compact' | 'onDone'>) {
+function AnswerBody({ ctx, item, iv, compact, own, actions, onDone }: { iv: InterventionV2 } & Omit<BodyProps, 'detail' | 'slot'>) {
+  const question = questionId(item)
+  const others = actions.filter(a => a.kind !== 'decide' || a.pins['question'] !== question)
   return <>
     <div key="work" className="fc2-wa-work" data-part="work">
       {iv.goal == null ? null : <p key="g" data-part="goal">{marked(`Goal: ${iv.goal}`)}</p>}
-      {iv.why === null ? null : <p key="w" data-part="why" data-by="worker">{marked(iv.why)}</p>}
+      {iv.why ? <p key="why" className="fc2-iv-text">{marked(iv.why)}</p> : null}
     </div>
-    <WorkerAnswer key="answer" ctx={ctx} item={item} />
-    <ServedActions key="acts" ctx={ctx} actions={actions} fill={false} onDone={onDone} compact={compact} item={item} focus={undefined} />
+    {iv.answer ? <p key="saved" role="status">{marked(`Recorded answer: ${iv.answer.label}. ${item.sentence}`)}</p> : <>
+      <p key="effect" data-part="effect">{'Factonio records your answer, adds it as a comment and resumes only this Card when it can.'}</p>
+      <DecisionCard key="answer" ctx={ctx} question={question} place={compact ? 'rail' : 'page'} />
+    </>}
+    {own ? <ServedActions key="rest" ctx={ctx} actions={others} fill={false} onDone={onDone} compact={compact} item={item} focus={undefined} /> : null}
   </>
 }
 
@@ -499,11 +499,10 @@ const useChecked = (ctx: PluginContext, id: string, variant: Variant) =>
  * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
  * part renders from one snapshot (`useSnapshot`): the list's item, with the detail's supporting material only while
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
- * After an answer, the item read since stands in for whatever its own list still holds (`useCurrentItem`).
  */
 export function InterventionCard(props: CardProps) {
   const { ctx, item, variant, focus } = props
-  return item.kind === 'decision'
+  return item.kind === 'decision' || item.kind === 'merge_only_limit'
     ? <DecisionCard ctx={ctx} question={questionId(item)} place={variant ?? 'page'} focus={focus} />
     : <Intervention {...props} />
 }
@@ -511,7 +510,7 @@ export function InterventionCard(props: CardProps) {
 function Intervention({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere, keep }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
   const executor = useActionExecutor(ctx)
-  const listed = useCurrentItem(ctx, given)
+  const listed = given
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
   const { fold, onFold } = useDiscs(ctx, listed.id, keep)

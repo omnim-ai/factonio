@@ -201,7 +201,8 @@ HELD_REVIEW_JS = r"""(() => {
   let gone = false, id = '';
   window.__edit = served => served;
   window.__fcV2Scene = (route, query) => {
-    if (window.__lost && route.endsWith('/answer')) return Promise.reject({ status: 503, body: { detail: { code: 'x', message: 'Nope.' } } });
+    if (window.__lost && route === '/v2/decide') window.__failed = true;
+    if (window.__failed && (route === '/v2/decide' || route.startsWith('/v2/questions/'))) return Promise.reject({ status: 503, body: { detail: { code: 'x', message: 'Nope.' } } });
     const served = window.__edit(base(route, query), route);
     return gone && route === '/v2/workstreams' ? { ...served, workstreams: [] } : served;
   };
@@ -237,7 +238,7 @@ PLAN_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/decide').map(r
 # The worker question's detail, with an earlier block of its Card.
 EARLIER = """(served, route) => (!route.startsWith('/v2/inbox/reply_blocked') ? served : { ...served, prior_total: 1, prior: [{ type: 'decision', headline: 'Which month?',
   message: null, asked_ms: null, closed: null, replies: [], replies_total: 0, decisions: [], decisions_total: 0, decisions_next: null }] })"""
-ANSWERS_SENT = "window.__harnessRequests.filter(r => r.path.endsWith('/answer')).length"
+ANSWERS_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/decide').length"
 
 
 class TestMovedFocusInChromium(unittest.TestCase):
@@ -267,7 +268,7 @@ class TestMovedFocusInChromium(unittest.TestCase):
 
         cases = {
             ("direct-gates", PLAN_ID): (PLAN_FORMS, {f"{form} / {do}" for form in PLAN_FORMS for do in ("confirm", "cancel")} | {f"{form} / note" for form in PLAN_FORMS}),
-            ("direct-gates", LIMIT_ID): (LIMIT_FORMS, {f"{form} / {do}" for form in LIMIT_FORMS for do in ("confirm", "cancel")}),
+            ("direct-gates", LIMIT_ID): (LIMIT_FORMS, {f"{form} / {do}" for form in LIMIT_FORMS for do in ("confirm", "cancel", "note")}),
             ("cards", "land_change:omnim-ai-factonio:521"): ([], {"hold / Land #521", "type-sha / Type SHA instead"}),
             ("sign", SIGN[1]): ([SIGN[2]], {f"Countersign / {do}" for do in ("hold", "cancel", "sha", "confirm-sha")}),
             ("answer", ANSWER_ID): ([], {"Card details", "Comments", "What the worker tried", "Technical details", "Earlier on this card"}),
@@ -305,8 +306,9 @@ class TestMovedFocusInChromium(unittest.TestCase):
         self.assertEqual(self._review("direct-gates", PLAN_ID, ["Decide"] * 3, confirm, same), (["Decide / confirm", HEAD], []))
 
     def _send(self, page: Any) -> None:
-        page.evaluate("document.querySelector('.fc2-asks [data-open=\"true\"] [data-action=\"answer_worker\"]').focus()")
-        page.press("Enter", 700)
+        for action in ('open-confirm', 'confirm'):
+            page.evaluate(f"document.querySelector('.fc2-asks [data-open=true] [data-action={action}]').focus()")
+            page.press('Enter', 700)
 
     def _ended(self, item: str, button: str, lost: bool, gone: bool) -> Any:
         """Send an answer that leaves `button`, then refresh with it focused and press Enter."""
@@ -321,37 +323,35 @@ class TestMovedFocusInChromium(unittest.TestCase):
         return self._review("answer", item, [], answer)
 
     def test_the_button_of_a_worker_answers_result_keeps_focus_when_its_row_moves(self):
-        for item, button, lost, posts in ((SAVED_ID, "resume_worker", False, 1), (ANSWER_ID, "check-answer", True, 0)):
+        for item in (SAVED_ID, ANSWER_ID):
             for gone in (False, True):
-                with self.subTest(button=button, gone=gone):
-                    # The submission's own result takes focus first; a refresh then never does.
-                    self.assertEqual(self._ended(item, button, lost, gone), (["answer-end", button, button], posts))
+                with self.subTest(item=item, gone=gone):
+                    self.assertEqual(self._ended(item, 'check-answer', True, gone), (['question-result', 'check-answer', 'check-answer'], 0))
 
     def test_a_moved_result_takes_the_focus_its_button_can_no_longer_hold(self):
         def withheld(page: Any) -> Any:
+            page.evaluate('window.__lost = true')
             self._send(page)
-            page.evaluate("window.__hold('resume_worker')")
-            page.evaluate("""window.__edit = (served, route) => (route !== '/v2/inbox' ? served
-              : { ...served, items: served.items.map(i => ({ ...i, actions: i.actions.map(a => ({ ...a, enabled: false, disabled_reason: 'Wait.' })) })) })""")
+            page.evaluate("window.__hold('check-answer')")
+            page.evaluate('window.__failed = false')
             return page.evaluate("window.__poll(true)")
 
-        self.assertEqual(self._review("answer", SAVED_ID, [], withheld), "answer-end")
+        self.assertEqual(self._review("answer", SAVED_ID, [], withheld), "question-result")
 
     def test_a_row_that_moves_while_its_answer_is_checked_keeps_focus_until_the_check_ends(self):
         def check(page: Any) -> Any:
             page.evaluate("window.__lost = true")
             self._send(page)
             page.evaluate("window.__hold('check-answer')")
-            page.evaluate("""(() => { const held = new Promise(r => { window.__answer = r; });
-              window.__edit = (served, route) => (route === '/v2/inbox' ? held.then(() => served) : served); })()""")
+            page.evaluate("""(() => { window.__failed = false; const held = new Promise(r => { window.__answer = r; });
+              window.__edit = (served, route) => (route.startsWith('/v2/questions/') ? held.then(() => served) : served); })()""")
             page.press("Enter", 300)
-            page.evaluate("window.__edit = served => served")
             at = [page.evaluate("window.__poll(true)")]
-            page.evaluate("window.__answer()")
+            page.evaluate("window.__edit = served => served; window.__answer()")
             page.settle(500)
             return [*at, page.evaluate("window.__at()")]
 
-        self.assertEqual(self._review("answer", ANSWER_ID, [], check), ["check-answer", "answer-end"])
+        self.assertEqual(self._review("answer", ANSWER_ID, [], check), ["check-answer", "question-result"])
 
 
 def assert_rail_traversal(test: unittest.TestCase, rows: list[dict[str, Any]]) -> None:
