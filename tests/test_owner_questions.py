@@ -93,6 +93,30 @@ class TestAnswering(QuestionCase):
         told = json.dumps(self.w.api("GET", f"/v2/trail?workstream={self.j.id}")[1])
         self.assertIn("Keep the limit", told)
 
+    def test_an_option_can_require_a_note_and_says_so_everywhere(self) -> None:
+        """Only Factonio's own questions may demand one; the orchestrator cannot."""
+        from factonio.orchestrator import decisions
+
+        self.refused(self.ask(options=[{**OPTIONS[0], "needs_note": True}, OPTIONS[1]]), "options")
+        prepare, authorize = decisions._KINDS["question"]
+
+        def demanding(args: dict[str, Any]) -> dict[str, Any]:
+            terms = prepare(args)
+            return {**terms, "options": [terms["options"][0], {**terms["options"][1], "needs_note": True}]}
+        with mock.patch.dict(decisions._KINDS, {"question": (demanding, authorize)}):
+            self.assertTrue(self.ask()["ok"])
+        refuse = self.option("refuse")
+        self.assertEqual([self.option(o)["inputs"][0]["required"] for o in ("allow", "refuse")], [False, True])
+        for note in ({}, {"note": "  \n"}):
+            self.assertEqual(self.w.press(refuse, **note)[0], 422)
+        pins = refuse["pins"]
+        said = self.w.owner_types("decide", pins["question"], "--option", "refuse")
+        self.assertNotEqual(said["exit"], 0)
+        self.assertIn("needs a note", str(said["error"]))
+        self.assertEqual(self.made(), [])
+        self.assertEqual([self.w.press(refuse, note="Too many already.")[0] for _ in range(2)], [201, 200])
+        self.assertEqual([e.data["note"] for e in self.made()], ["Too many already."])
+
     def test_a_second_press_is_the_same_answer_and_another_answer_is_refused(self) -> None:
         self.ask()
         allow, refuse = self.option("allow"), self.option("refuse")

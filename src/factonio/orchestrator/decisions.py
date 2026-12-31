@@ -13,7 +13,7 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import StateUnknown, is_utf8_text
 from ..ledger import Event, New
 from ..ledger.events import stored_text
-from ..ledger.questions import FIELDS, Conflict, Question, questions
+from ..ledger.questions import FIELDS, Conflict, NoteNeeded, Question, questions
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import RepairChanged, actions, limit_terms, pause_owner, promise_terms, refreshed_repair, repair_facts
@@ -465,7 +465,7 @@ def _owner(caller: Caller, command: dict[str, Any] | None, typed: str | None, st
     return confirmed_desktop(caller)
 
 
-def _prepare_answer(stream: str, question: str, digest: str, option: str) -> tuple[list[Event], dict[str, Any] | None]:
+def _prepare_answer(stream: str, question: str, digest: str, option: str, note: str) -> tuple[list[Event], dict[str, Any] | None]:
     """Do live checks before the transaction. Inside it, compare the stream or return a standing receipt."""
     if not question:
         return [], None
@@ -474,7 +474,10 @@ def _prepare_answer(stream: str, question: str, digest: str, option: str) -> tup
     if q.end:
         return snapshot, None
     _check_terms(q, q.asked.data, digest, question, option)
-    return snapshot, _KINDS[q.asked.data["kind"]][1](q, q.option(option), snapshot)
+    chosen = q.option(option)
+    if chosen.get("needs_note") and not note.strip():
+        raise NoteNeeded(f"\"{chosen['label']}\" needs a note that says why. Nothing was recorded.")
+    return snapshot, _KINDS[q.asked.data["kind"]][1](q, chosen, snapshot)
 
 
 def _requests(action: New) -> list[New]:
@@ -494,7 +497,7 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
     if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
         raise ValueError("A note can have at most 4000 characters and no NUL.")
     previous: list[Event] = []
-    snapshot, prepared = _prepare_answer(stream, question, digest, option)
+    snapshot, prepared = _prepare_answer(stream, question, digest, option, note)
 
     def answer(events: list[Event]) -> list[New]:
         q = _get(events, question) if question else None

@@ -54,8 +54,8 @@ def plan_decision_action(*, pins: dict[str, Pin], label: str, consequence: str, 
                          disabled_reason)
 
 
-def decide_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
-    note = text_input("note", "Note (optional)", multiline=True, required=False, max_length=WHY_MAX_LENGTH)
+def decide_action(*, pins: dict[str, Pin], label: str, consequence: str, needs_note: bool = False) -> dict[str, Any]:
+    note = text_input("note", "Note" if needs_note else "Note (optional)", multiline=True, required=needs_note, max_length=WHY_MAX_LENGTH)
     return _owner_action("decide", "/v2/decide", pins, label, consequence, [note])
 
 

@@ -14,6 +14,10 @@ class Conflict(ValueError):
     """The question cannot be answered on these terms."""
 
 
+class NoteNeeded(ValueError):
+    """The chosen option asks the owner for a reason and none was given. Nothing was recorded."""
+
+
 @dataclass(frozen=True)
 class Question:
     asked: Event

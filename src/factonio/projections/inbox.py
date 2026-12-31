@@ -319,7 +319,8 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
 
 def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence[str] = ()) -> Item:
     pins = {"stream": name, "question": data["id"], "digest": data["digest"]}
-    choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"])
+    choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"],
+                                     needs_note=bool(o.get("needs_note")))
                for o in data["options"]]
     kind = data.get("kind", "question")
     sentence = "Retry limit: choose what happens next" if kind == "retry_limit" else data["question"]
@@ -331,7 +332,8 @@ def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence
         item["sentence"] = sentence
     why = data["why"] + (f" Blocked: {data['blocks']}" if data["blocks"] else "")
     item["intervention"].update(type="decision", headline=data["question"], why=why,
-                                options=[{**o, "recommended": o["id"] == data["recommended"]} for o in data["options"]])
+                                options=[{**{k: o[k] for k in ("id", "label", "consequence")}, "recommended": o["id"] == data["recommended"]}
+                                         for o in data["options"]])
     state = data.get("state", "open")
     if state == "open":
         if data.get("paused"):

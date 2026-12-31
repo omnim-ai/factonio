@@ -128,7 +128,8 @@ def _render_question(row: dict[str, Any]) -> str:
         lines.append(f"Blocked: {row['blocks']!r}")
     for item in row["options"]:
         recommended = " (recommended)" if item["id"] == row["recommended"] else ""
-        lines.append(f"  {item['id']}{recommended}: {item['label']!r} — {item['consequence']!r}")
+        note = " (needs --note)" if item.get("needs_note") else ""
+        lines.append(f"  {item['id']}{recommended}: {item['label']!r} — {item['consequence']!r}{note}")
     return "\n".join(lines) + "\n"
 
 

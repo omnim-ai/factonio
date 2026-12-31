@@ -90,12 +90,14 @@ def _responses(model: Any, *codes: int) -> dict[int | str, dict[str, Any]]:
 
 def _attempt(write: Callable[[], Any], unknown: tuple[type[Exception], ...], unavailable: tuple[type[Exception], ...],
              refused: tuple[type[Exception], ...], unconfirmed: str = UNCONFIRMED) -> Any:
-    """``write()`` with its refusals as ``404``, ``503`` and ``409``. Any other failure is reported as unconfirmed: a
+    """``write()`` with its refusals as ``404``, ``422``, ``503`` and ``409``. Any other failure is reported as unconfirmed: a
     commit may have happened, so it never claims that nothing was recorded."""
     try:
         return write()
     except PermissionError:
         raise v2_error(403, "forbidden", OWNER_ONLY) from None
+    except _decisions.NoteNeeded as exc:
+        _refused(422, exc, CHANGED)
     except unknown as exc:
         _refused(404, exc, UNKNOWN)
     except unavailable as exc:
