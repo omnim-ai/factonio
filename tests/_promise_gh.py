@@ -4,14 +4,25 @@ State is one JSON file; heads and merges are real commits in the bare origin it 
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
+import signal
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 STATE = "PROMISE_FORGE_STATE"
+VICTIM = "PROMISE_VICTIM"  # the process that `Forge.dies` ends, as a crash or a power cut would
+# What the server does with a push: it counts it, and may end the sender before or after the branch moves.
+HOOKS = {hook: f"""#!/bin/sh
+cat >> "$GIT_DIR/{log}"
+[ -e "$GIT_DIR/die-{when}" ] && rm "$GIT_DIR/die-{when}" && kill -9 "${VICTIM}" && exit 1
+exit 0
+""" for hook, log, when in (("pre-receive", "sent", "before"), ("post-receive", "moved", "after"))}
 
 
 def _git(origin: str, *args: str, check: bool = True, **env: str) -> str:
@@ -50,7 +61,8 @@ def node(state: dict[str, Any], number: int) -> dict[str, Any]:
     """Pull request ``number`` as the forge describes it now, its head read live from the bare origin."""
     pr = state["prs"][str(number)]
     owner, name = state["repo"].split("/")
-    head = pr["head_sha"] if pr["state"] == "MERGED" else _git(state["origin"], "rev-parse", f"refs/heads/{pr['head']}")
+    elsewhere = pr["state"] != "OPEN" or pr.get("fork")  # its branch is gone, or was never in this repository
+    head = pr["head_sha"] if elsewhere and pr["head_sha"] else _git(state["origin"], "rev-parse", f"refs/heads/{pr['head']}")
     base = _git(state["origin"], "rev-parse", f"refs/heads/{pr['base']}")
     threads = [{"id": f"th{i}", "isResolved": False, "isOutdated": False, "path": "app.py", "line": 1,
                 "comments": _conn([{"author": {"login": "reviewer"}, "body": body, "url": "u"}])}
@@ -60,8 +72,9 @@ def node(state: dict[str, Any], number: int) -> dict[str, Any]:
             "baseRefName": pr["base"], "baseRefOid": base, "baseRef": {"name": pr["base"], "target": {"oid": base}},
             "headRef": {"name": pr["head"], "target": {"oid": head}},
             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": pr["review"],
-            "isCrossRepository": False, "headRepository": {"nameWithOwner": state["repo"], "name": name},
-            "headRepositoryOwner": {"login": owner}, "author": {"login": "owner"},
+            "isCrossRepository": bool(pr.get("fork")),
+            "headRepository": {"nameWithOwner": f"{pr['fork']}/{name}" if pr.get("fork") else state["repo"], "name": name},
+            "headRepositoryOwner": {"login": pr.get("fork") or owner}, "author": {"login": "owner"},
             "mergedAt": "2026-12-30T00:00:00Z" if pr["state"] == "MERGED" else None,
             "mergeCommit": {"oid": pr["merged_sha"]} if pr["merged_sha"] else None, "closingIssuesReferences": _conn([]),
             "reviewThreads": _conn(threads), "reviews": _conn([]), "labels": _conn([]), "files": _conn([]),
@@ -89,8 +102,8 @@ def _create(state: dict[str, Any], argv: list[str], opt: dict[str, str]) -> str:
 
 def _listed(state: dict[str, Any], opt: dict[str, str]) -> list[dict[str, Any]]:
     head, wanted = opt.get("--head"), opt.get("--state", "open")
-    return [node(state, int(n)) for n, pr in state["prs"].items()
-            if head in (None, pr["head"]) and wanted in ("all", pr["state"].lower())]
+    return [node(state, int(n)) for n, pr in state["prs"].items() if int(n) not in state["hidden"]
+            and head in (None, pr["head"]) and wanted in ("all", pr["state"].lower())]
 
 
 def _asked_for(argv: list[str], opt: dict[str, str], fields: dict[str, str]) -> str | None:
@@ -114,6 +127,13 @@ def _graphql(state: dict[str, Any], argv: list[str], opt: dict[str, str], fields
 
 
 def _pr_create(state: dict[str, Any], argv: list[str], opt: dict[str, str], fields: dict[str, str]) -> str:
+    head, base = opt["--head"].split(":")[-1], opt["--base"]
+    for number, pr in state["prs"].items():
+        if (pr["head"], pr["base"], pr["state"], pr.get("fork")) == (head, base, "OPEN", None):
+            raise _Failed(f'a pull request for branch "{head}" into branch "{base}" already exists:\n'
+                          f"https://github.com/{state['repo']}/pull/{number}")
+    if not _git(state["origin"], "rev-parse", "--verify", "--quiet", f"refs/heads/{head}", check=False):
+        raise _Failed("pull request create failed: GraphQL: Head sha can't be blank, Head ref must be a branch (createPullRequest)")
     kept = json.loads(json.dumps(state["prs"]))
     number = _create(state, argv, opt)
     if state["ignore_create"]:
@@ -133,7 +153,7 @@ def _pr_merge(state: dict[str, Any], argv: list[str], opt: dict[str, str], field
 
 def _pr_view(state: dict[str, Any], argv: list[str], opt: dict[str, str], fields: dict[str, str]) -> str:
     number = argv[2].rsplit("/", 1)[-1]
-    if number not in state["prs"]:
+    if number not in state["prs"] or int(number) in state["hidden"]:
         raise _Failed("no pull requests found")
     return json.dumps(node(state, int(number)))
 
@@ -164,21 +184,53 @@ COMMANDS: dict[tuple[str, ...], Any] = {
 
 def main(argv: list[str]) -> int:
     path = Path(os.environ[STATE])
+    with open(path.with_suffix(".lock"), "w") as turn:
+        fcntl.flock(turn, fcntl.LOCK_EX)
+        return _answer(path, argv)
+
+
+def _ledger_held(ledger: str) -> bool:
+    """Whether someone keeps the ledger from being written for as long as this call lasts."""
+    if not os.path.exists(ledger):
+        return False
+    with contextlib.closing(sqlite3.connect(f"file:{ledger}?mode=rw", uri=True, timeout=3)) as db:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            db.rollback()
+        except sqlite3.OperationalError as exc:
+            return "locked" in str(exc)
+        except sqlite3.DatabaseError:
+            return False
+    return False
+
+
+def _answer(path: Path, argv: list[str]) -> int:
     state = json.loads(path.read_text(encoding="utf-8"))
+    if _ledger_held(state["ledger"]):
+        state["held"].append(argv[:3])
+    dies, creates = state["die"], argv[:2] == ["pr", "create"]
     state["calls"].append(argv)
     opt = {a: argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith("-")}
     fields = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv[:-1]) if a in ("-f", "-F") and "=" in argv[i + 1])
     command = COMMANDS.get(tuple(argv[:2])) or (_rest if argv[0] == "api" else None)
     asked = _asked_for(argv, opt, fields)
     try:
-        if state["down"]:
+        if state["down"] or state["blind"] and not creates:
             raise _Failed("could not reach the forge")
+        if creates and dies == "before":
+            state["die"] = None
+            os.kill(int(os.environ[VICTIM]), signal.SIGKILL)
+            return 1
         if asked not in (None, state["repo"]):
             raise _Failed(f"Could not resolve to a Repository with the name '{asked}'.")
         if command is None:
             state["unexpected"].append(argv)
             raise _Failed(f"unexpected gh call: {argv}")
-        print(command(state, argv, opt, fields))
+        answer = command(state, argv, opt, fields)
+        if creates and dies == "after":
+            state["die"] = None
+            os.kill(int(os.environ[VICTIM]), signal.SIGKILL)
+        print(answer)
         state["answered"].append(len(state["calls"]) - 1)
     except _Failed as exc:
         print(exc, file=sys.stderr)
@@ -200,7 +252,13 @@ class Forge:
                         encoding="utf-8")
         shim.chmod(0o755)
         self.save({"repo": repo, "origin": str(origin), "prs": {}, "calls": [], "unexpected": [], "answered": [], "down": False, "lose_reply": False,
-                   "ignore_merge": False, "ignore_create": False})
+                   "ignore_merge": False, "ignore_create": False, "blind": False, "die": None,
+                   "hidden": [], "held": [], "ledger": ""})
+        for name, text in HOOKS.items():
+            hook = origin / "hooks" / name
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(text, encoding="utf-8")
+            hook.chmod(0o755)
 
     def load(self) -> dict[str, Any]:
         return dict(json.loads(self.path.read_text(encoding="utf-8")))
@@ -217,6 +275,22 @@ class Forge:
         state["prs"][str(number)].update(fields)
         self.save(state)
         return dict(state["prs"][str(number)])
+
+    def dies(self, step: str, when: str) -> None:
+        """The next ``push`` or ``create`` ends its sender ``before`` or ``after`` it took effect (`World.owner_dies`)."""
+        if step == "push":
+            (self.origin / f"die-{when}").touch()
+        else:
+            self.set(die=when)
+
+    def pushes(self, branch: str, *, sent: bool = False) -> int:
+        """How often a push moved ``branch``, or with ``sent`` how often one arrived at all."""
+        log = self.origin / ("sent" if sent else "moved")
+        return sum(line.endswith(f" refs/heads/{branch}") for line in log.read_text().splitlines()) if log.exists() else 0
+
+    def opened(self) -> list[int]:
+        """Every pull request there ever was, whatever became of it."""
+        return sorted(int(n) for n in self.load()["prs"])
 
     def did(self, *verb: str) -> int:
         """How many times `gh` was called with this verb, such as ``pr``, ``merge``."""

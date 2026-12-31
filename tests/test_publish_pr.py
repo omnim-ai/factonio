@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from tests._publication import publication
+
 import contextlib
 import json
 import os
@@ -21,25 +23,8 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import (
-    SHA,
-    SHA256,
-    TWO_VENDORS,
-    PublishFixture,
-    PublishGh,
-    _cli,
-    _commit,
-    _complete,
-    _FakeCtx,
-    _get_task,
-    _git,
-    _git_env,
-    _register,
-    _set_repo_field,
-    _store,
-    _task_count,
-    _tools,
-    _trail_rows,
-    auto_policy_gate,
+    SHA, SHA256, TWO_VENDORS, PublishFixture, PublishGh, _cli, _commit, _complete, _FakeCtx, _get_task,
+    _git, _git_env, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows, auto_policy_gate,
     seed_local_verification,
 )
 
@@ -58,9 +43,9 @@ def _register_stub(home: Path, spec: str = "acme/sample", **kw: Any) -> dict:
 
 
 def _publish_rows() -> list[dict]:
-    from factonio import trail
+    from factonio.ledger.publications import publications
 
-    return [r for r in trail.query_decisions(limit=500) if r["decision"] == "publish_change"]
+    return publications()
 
 
 class TestPublishPolicyConfig(unittest.TestCase):
@@ -283,10 +268,11 @@ class TestPublishPr(unittest.TestCase):
                  "--title", "Add x second line", "--body-file", gh.body_path],
             )
             self.assertNotIn("--draft", create)
-            self.assertEqual(gh.body_text, "## Why\nbecause\n")
+            self.assertRegex(gh.body_text, r"\A## Why\nbecause\n\n\nPublication: [0-9a-f]{32}\Z")
             self.assertFalse(Path(gh.body_path).exists())
             view = next(c for c in gh.calls if c[:2] == ["pr", "view"])
-            self.assertEqual(view[-1], "number,url,headRefOid,baseRefName,state,isDraft")
+            self.assertEqual(view[-1], "number,url,headRefOid,baseRefName,state,isDraft,headRefName,isCrossRepository,"
+                                       "headRepository,headRepositoryOwner,body")
 
             rows = _publish_rows()
             self.assertEqual(len(rows), 1)
@@ -319,7 +305,7 @@ class TestPublishPr(unittest.TestCase):
             create = next(c for c in gh.calls if c[:2] == ["pr", "create"])
             self.assertIn("--draft", create)
             self.assertEqual(create[create.index("--base") + 1], "release")
-            self.assertEqual(gh.body_text, "Ünïcode body `$(rm -rf /)`\n")
+            self.assertRegex(gh.body_text, re.escape("Ünïcode body `$(rm -rf /)`\n") + r"\n\nPublication: [0-9a-f]{32}\Z")
             self.assertFalse(Path(gh.body_path).exists())
             self.assertTrue(body.exists())
 
@@ -537,19 +523,27 @@ class TestPublishPr(unittest.TestCase):
             gh = PublishGh(head=fx.sha)
             made: list[str] = []
             import tempfile as _tempfile
-            real_mkstemp = _tempfile.mkstemp
+            real_mkstemp, real_open = _tempfile.mkstemp, os.fdopen
+            body_fds = set()
 
             def mkstemp(*a: Any, **k: Any) -> tuple[int, str]:
                 fd, path = real_mkstemp(*a, **k)
-                made.append(path)
+                if k.get("prefix") == "factonio-pr-body-":
+                    body_fds.add(fd)
+                    made.append(path)
                 return fd, path
 
-            with mock.patch("factonio.repos.tempfile.mkstemp", mkstemp), \
-                    mock.patch("factonio.repos._require_clean_str", lambda *a, **k: None):
-                res, _ = self._publish(fx, gh, body="bad \ud800 body")
+            def fail_write(fd, *args, **kwargs):
+                if fd not in body_fds:
+                    return real_open(fd, *args, **kwargs)
+                body_fds.remove(fd)
+                os.close(fd)
+                raise OSError("disk error")
+            with mock.patch("factonio.repos.tempfile.mkstemp", mkstemp), mock.patch("os.fdopen", fail_write):
+                res, _ = self._publish(fx, gh, body="valid body")
             self.assertEqual((res["ok"], res["pushed"], res["created"], res["refused"]), (False, True, False, False))
             self.assertIn("its request could not be prepared", res["error"])
-            self.assertEqual(gh.calls, [])
+            self.assertEqual([c[:2] for c in gh.calls], [["pr", "list"]] * 2)
             self.assertTrue(made)
             self.assertFalse(any(Path(p).exists() for p in made))
             self.assertEqual([r["result"] for r in _publish_rows()], ["error"])
@@ -578,7 +572,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertFalse(res["refused"])
             self.assertEqual((res["pushed"], res["created"], res["published"]), (False, False, False))
             self.assertIn("git push failed", res["error"])
-            self.assertEqual(gh.calls, [])
+            self.assertEqual([c[:2] for c in gh.calls], [["pr", "list"]])
             self.assertEqual(_publish_rows()[0]["result"], "error")
 
     def test_create_failure_cleans_body_file(self):
@@ -595,19 +589,15 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual(_publish_rows()[0]["result"], "error")
 
     def test_readback_failure_or_mismatch_is_not_published(self):
-        with isolated_hermes_home(stores=True) as home, _git_env():
-            fx = PublishFixture(home)
-            for name, gh in {
-                "view fails": PublishGh(head=fx.sha, view_rc=1),
-                "invalid json": PublishGh(head=fx.sha, view_stdout="not json"),
-                "head mismatch": PublishGh(head=fx.base_sha),
-                "base mismatch": PublishGh(head=fx.sha, base="develop"),
-            }.items():
-                with self.subTest(case=name):
-                    res, _ = self._publish(fx, gh)
-                    self.assertEqual((res["ok"], res["published"], res["created"]), (False, False, True))
-                    self.assertTrue(res["error"])
-            self.assertEqual({r["result"] for r in _publish_rows()}, {"error"})
+        for name, kw in {"view fails": {"view_rc": 1}, "invalid json": {"view_stdout": "not json"},
+                         "head mismatch": {}, "base mismatch": {"base": "develop"}}.items():
+            with self.subTest(case=name), isolated_hermes_home(stores=True) as home, _git_env():
+                fx = PublishFixture(home)
+                gh = PublishGh(head=fx.base_sha if name == "head mismatch" else fx.sha, **kw)
+                res, _ = self._publish(fx, gh)
+                self.assertEqual((res["ok"], res["published"], res["created"]), (False, False, True))
+                self.assertTrue(res["error"])
+                self.assertEqual([r["result"] for r in _publish_rows()], ["pending"])
 
     def test_unverified_or_rebased_target_is_refused_before_push(self):
         with isolated_hermes_home(stores=True) as home, _git_env():
@@ -672,7 +662,7 @@ class TestPublishPr(unittest.TestCase):
             gh = PublishGh(head=fx.sha)
             res, _ = self._publish(fx, gh, body=None, body_file="docs/pr.md")
             self.assertTrue(res["published"], res)
-            self.assertEqual(gh.body_text, "## Why\nok\n")
+            self.assertRegex(gh.body_text, r"\A## Why\nok\n\n\nPublication: [0-9a-f]{32}\Z")
             if Path("/proc/self/fd").is_dir():
                 from factonio.repos.publish_merge import _read_confined_body_file
 
@@ -699,7 +689,7 @@ class TestPublishPr(unittest.TestCase):
             audit = trail.audit_trail_evidence(workstream="t-pub")
             self.assertTrue(audit["clean"], audit["findings"])
 
-            trail.log_decision("publish_change", workstream="t-weak", phase="publish", why="no artifact",
+            publication(workstream="t-weak", phase="publish", why="no artifact",
                                evidence={"note": "x"}, result="published")
             kinds = {f["kind"] for f in trail.audit_trail_evidence(workstream="t-weak")["findings"]}
             self.assertEqual(kinds, {"weak_evidence"})
@@ -1760,18 +1750,18 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
             fx._insert_verified_local_unit(home / "kanban.db")
             mod = fx._load_plugin_api("factonio_publish_promote_matrix")
             client = fx._client(mod)
-            superseded = trail.log_decision("publish_change", workstream=fx.WS, why="x", evidence=good, result="published")
-            trail.log_decision("note", workstream=fx.WS, why="retracted", supersedes_id=superseded["id"])
+            publication(workstream=fx.WS, evidence=good, result="pending")
+            trail.log_decision("note", workstream=fx.WS, why="not proof", evidence=good)
             for over in bad:
                 ev = {k: v for k, v in {**good, **over}.items() if k != "result"}
-                trail.log_decision("publish_change", workstream=fx.WS, why="bad", evidence=ev,
+                publication(workstream=fx.WS, why="bad", evidence=ev,
                                    result=over.get("result", "published"))
             digest = hashlib.sha256((home / "kanban.db").read_bytes()).hexdigest()
             with mock.patch.object(mod._repos, "kick_gate_refresh_if_due") as kick:
                 cards = self._cards(client, fx.WS)
                 self.assertEqual([(c["pr"], c["local_target"] is not None) for c in cards], [(None, True)] * 3)
                 kick.assert_called_once_with([])
-                trail.log_decision("publish_change", workstream="", why="cli", evidence=good, result="published")
+                publication(workstream="", why="cli", evidence=good, result="published")
                 cards = self._cards(client, fx.WS)
             self.assertEqual({(c["pr"]["number"], c["pr"]["published"], c["change"]["change_id"]) for c in cards},
                              {(fx.CHANGE_ID, True, fx.CHANGE_ID)})
@@ -1815,7 +1805,7 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
         def publish(sha: str, branch: str = fx.BRANCH, workstream: str = fx.WS) -> dict:
             ev = {"repo": fx.REPO, "branch": branch, "base_branch": "main", "head_sha": sha, "change_id": fx.CHANGE_ID,
                   "url": f"https://github.com/{fx.REPO}/pull/{fx.CHANGE_ID}"}
-            return trail.log_decision("publish_change", workstream=workstream, why="p", evidence=ev, result="published")
+            return publication(workstream=workstream, why="p", evidence=ev, result="published")
 
         def view(client: Any) -> tuple[dict[str, Any], Any, list[tuple[str, str]]]:
             # A live refresh of this fictional Change could settle as unavailable before the Workstreams read.
@@ -1832,8 +1822,9 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
             self._insert_round(home / "kanban.db", "r2", new, fx.BRANCH, 100)
             client = fx._client(fx._load_plugin_api("factonio_publish_newest_round"))
             self.assertEqual(view(client)[1:], ("Ready to publish", [(f"local:{fx.BRANCH}", "Ready to publish")]))
-            old = publish(fx.SHA)
-            trail.log_decision("note", workstream=fx.WS, why="retracted", supersedes_id=old["id"])
+            publication(workstream=fx.WS, result="refused", evidence={"head_sha": fx.SHA, "branch": fx.BRANCH,
+                                                                     "change_id": fx.CHANGE_ID, "repo": fx.REPO})
+            trail.log_decision("note", workstream=fx.WS, why="not proof")
             publish(new, workstream="")
             cards, badge, units = view(client)
             self.assertEqual({cid: (c["pr"] or {}).get("number") for cid, c in cards.items()}, {
@@ -1912,11 +1903,12 @@ class TestPublishKeepsThePushedBranch(unittest.TestCase):
             if seed:
                 _git(fx.local, "push", "-q", "origin", f"{getattr(fx, seed)}:refs/heads/feat/x")
             create = mock.Mock(side_effect=gh or (lambda args, **_k: subprocess.CompletedProcess(args, 1, "", stderr)))
-            with mock.patch.object(repos, "_run_gh", create), patch or contextlib.nullcontext(), \
+            with mock.patch.object(repos, "_run_gh", lambda args, **kw: subprocess.CompletedProcess(args, 0, "[]", "")
+                                   if args[:2] == ["pr", "list"] else create(args, **kw)), patch or contextlib.nullcontext(), \
                     mock.patch.object(repos, "_run_git", wraps=repos._run_git) as git:
                 res = repos.publish_pr("acme/sample", "feat/x", expected_head_sha=fx.sha, title="T", workstream="t-pub")
             pushes = [c.args[0] for c in git.call_args_list if c.args[0][0] == "push"]
-            self.assertEqual(pushes, [["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"]])
+            self.assertEqual(pushes, [] if seed == "sha" else [["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"]])
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
             (row,) = _publish_rows()
             self.assertEqual([res[k] for k in ("ok", "refused", "check", "pushed", "created", "published")],
@@ -1934,8 +1926,8 @@ class TestPublishKeepsThePushedBranch(unittest.TestCase):
         noise = "HTTP 403: Resource not accessible token=ghp_s3cret /home/me/.config (https://api.github.com/graphql)"
         for seed in (None, "base_sha", "sha"):
             with self.subTest(seed=seed):
-                self.assertEqual(self._attempt(seed=seed, stderr=noise)[0],
-                                 "Kept origin/feat/x. GitHub denied permission to open a pull request on acme/sample.")
+                self.assertEqual(self._attempt(seed=seed, stderr=noise),
+                                 ("Kept origin/feat/x. GitHub denied permission to open a pull request on acme/sample.", 1))
 
     def test_a_call_that_never_returned_a_result_keeps_the_branch(self):
         from factonio import repos
@@ -1989,7 +1981,8 @@ class TestPublishMissingBase(unittest.TestCase):
                 self.assertIs(result[key], False)
             self.assertIn("redesign", result["error"])
             self.assertIn("acme/sample", result["error"])
-            rows = [r for r in trail.query_decisions(workstream="t-pub") if r["decision"] == "publish_change"]
+            rows = _trail_rows("publish_change", "t-pub")
+            self.assertFalse(any(r["decision"] == "publish_change" for r in trail.query_decisions(workstream="t-pub")))
             self.assertEqual([r["result"] for r in rows], ["refused"])
             self.assertEqual(rows[0]["evidence"]["gate"], {
                 "check": "base_missing", "pushed": False, "created": False, "published": False,

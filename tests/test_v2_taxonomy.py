@@ -21,7 +21,7 @@ from factonio.projections import taxonomy  # noqa: E402
 
 LEGACY_PAIRS = {
     "pr_gate": "change_gate", "spawn_implement": "spawn_build", "deterministic_verify": "mechanical_verify",
-    "merge_pr": "land_change", "publish_pr": "publish_change", "design_approved": "approve_design",
+    "merge_pr": "land_change", "design_approved": "approve_design",
     "restack_pr": "restack_change", "close_pr": "close_change",
 }
 

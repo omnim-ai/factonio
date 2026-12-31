@@ -184,7 +184,7 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - `round` and `history[]` rows carry what the round recorded of itself: `unit`, `head_sha`, `base_branch`, `base_commit`, `diff_base_sha`, `policy_revision` and `mechanical_verify_decision_id`. A value the round did not record is `null`.
 - When a specialist run ends, one reserved `specialist_result` row records its attempt, Card, run, state, Verdict and findings. It is history only: the gates read the Card.
 - `history[]` keeps each recorded round with its reviewers' Verdicts, findings and reviewed `brief_sha256`, including the deciding round once a policy edit makes it stale or removes its reviewers. A shown Verdict reports the brief digest it reviewed.
-- A local-first round counts for a numbered Change only through a `published` `publish_change` row linking that branch, head and base to the Change.
+- A local-first round counts for a numbered Change only through a completed publication in the ledger linking that branch, head and base to the Change.
 - An invalid stored policy, a malformed roster or an unreadable `trail.db` or `kanban.db` blocks both gates. It is never read as "no policy".
 - With no policy and no roster, both gates are exactly as before. A round with an advisory-only roster is still recorded on the gate's trail row.
 - `specialists status` (JSON and text) withholds a review reason or reviewer name, reason or finding (history included) naming a host path, such as the Hermes home, as `[redacted]`, as the Dashboard API does. Ids, digests, heads and revisions are kept.
@@ -217,8 +217,8 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - It covers a review only while every one of those fields equals the target's current facts (the failing set compared as a set). A fresh Verify round, a moved head or base, a new required revision, another Card or Verdict, a revoked or superseded row each cover nothing.
 - On a `local` forge the branch is the Change: its countersign covers that branch's specialist check at landing. On GitHub or GitLab a countersign of an unpublished branch covers that branch's specialist check at publication only and never covers the Change opened from it: landing needs its own countersign of the Change. It is never publish approval.
 - It never covers a built-in Code Check, Behavior Check or Panel rejection, and a `countersign_rejection` never covers a specialist. `--specialist` excludes `--card` and `--panel`.
-- `--revoke <decision_id>` supersedes an active specialist countersign with a `revoked` row, as for a built-in one. A countersign already cited by a merged `land_change` or published `publish_change` row cannot be revoked.
-- `publish_change` and `land_change` rows record `specialist_review` and, when a countersign decided it, `specialist_countersign_decision_id`.
+- `--revoke <decision_id>` supersedes an active specialist countersign with a `revoked` row, as for a built-in one. A countersign already cited by a merged `land_change` row or a completed publication in the ledger cannot be revoked.
+- The publication ledger receipt and the `land_change` Trail row record `specialist_review` and, when a countersign decided it, `specialist_countersign_decision_id`.
 
 ### Specialist reviews in the Dashboard API
 

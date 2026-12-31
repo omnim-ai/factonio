@@ -15,7 +15,7 @@ from ..foundation.validators import full_sha_or_none, validate_default_branch
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, stored_text
 from ..metrics.card_scope import linked_cards, without_replaced_attempts
 from ..trail import merge_only_rows, query_decisions_by_name, query_decisions_in_append_order
-from ..trail.countersign import active_publications
+from ..ledger.publications import publications as active_publications
 from ..verification.findings_ledger import GROUP_OPEN_CODE, build_findings_ledger, ledger_groups, unit_builds
 from ..verification.panel import parse_unit_slug
 from ..verification.pause import FORGE_DECISIONS, card_phase

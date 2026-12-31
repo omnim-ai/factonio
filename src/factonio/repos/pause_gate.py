@@ -60,7 +60,8 @@ def _published(repo: Optional[str], change: Any) -> tuple[set[str], set[str]]:
     if isinstance(change, bool) or not isinstance(change, int) or not repo:
         return set(), set()
     try:
-        rows = _active_rows(repo, "publish_change")
+        from ..ledger.publications import publications
+        rows = publications([repo, repo.lower(), str((get_repo(repo) or {}).get("slug"))])
     except (sqlite3.Error, OSError, ValueError) as exc:
         raise CardStateUnknown(f"the Decision Trail publish records are unreadable ({exc})") from None
     links = [r["evidence"] | {"workstream": r["workstream"]} for r in rows

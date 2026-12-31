@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -23,7 +24,7 @@ from unittest import mock
 from urllib.parse import urlencode
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._promise_gh import STATE, Forge, commit_on
+from tests._promise_gh import STATE, VICTIM, Forge, commit_on
 from tests._repo_fixtures import _cli, _commit, _git, _git_env
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -157,6 +158,22 @@ def _host(call: Callable[[Any, Any], Any]) -> Any:
         return call(kanban_db, conn)
 
 
+def _separate() -> None:
+    """The other side of `World.separately`: the test package gave this process a home of its own, so it takes back the one
+    it was sent, with the same stand-ins as `isolated_hermes_home`."""
+    from tests._env import _adapter_gh
+
+    sent = json.loads(sys.stdin.readline())
+    os.environ.clear()
+    os.environ.update({**sent, VICTIM: str(os.getpid())})
+    with mock.patch("factonio.config.config._ancestor_environs", return_value=[]), \
+            mock.patch("factonio.adapters.forges.github.run_gh", _adapter_gh):
+        code, out, err = _cli()(*sys.argv[1:])
+    print(out, end="")
+    print(err, end="", file=sys.stderr)
+    sys.exit(code)
+
+
 class _Terminal(io.StringIO):
     """The owner's own terminal: what it shows is kept, and a confirmation it asks for is typed back."""
 
@@ -191,6 +208,22 @@ class World:
         except ValueError:
             body = {"ok": False, "error": (out + err).strip(), "unreadable": True}
         return {**(body if isinstance(body, dict) else {"rows": body}), "exit": code}
+
+    def separately(self, *argv: str) -> subprocess.Popen[str]:
+        """The owner's command, started in a process of its own on this same installation."""
+        code = "from tests._promise_world import _separate; _separate()"
+        started = subprocess.Popen([sys.executable, "-B", "-c", code, *argv, "--json"], cwd=PLUGIN_ROOT, text=True,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert started.stdin is not None
+        started.stdin.write(json.dumps(dict(os.environ)) + "\n")
+        started.stdin.flush()
+        return started
+
+    def owner_dies(self, *argv: str) -> None:
+        """The owner's command in a process of its own, which `Forge.dies` ends at the step it names."""
+        started = self.separately(*argv)
+        out, err = started.communicate(timeout=90)
+        assert started.returncode == -signal.SIGKILL, (started.returncode, out[-900:], err[-900:])
 
     def owner_types(self, *argv: str, typed: Optional[str] = None, meanwhile: Callable[[], Any] = lambda: None) -> dict[str, Any]:
         """An owner's command that asks for a typed confirmation, confirmed with exactly what it shows. Factonio tells the
@@ -590,10 +623,14 @@ class Work:
                             "--workstream", self.id, *(x for card, verdict in self.verdicts.items() if verdict == "reject" for x in ("--card", card)),
                             "--why", "Known and harmless.", "--confirm")
 
+    def publishing(self, head: Optional[str] = None, *flags: str) -> tuple[str, ...]:
+        """The owner's command to publish the branch at ``head``."""
+        return ("publish-change", self.w.name, self.branch, "--expected-head-sha", head or self.head, "--title", "feat: value",
+                "--workstream", self.id, *flags)
+
     def publish(self, head: Optional[str] = None, *flags: str) -> dict[str, Any]:
         """The owner publishes the branch at ``head``."""
-        made = self.w.owner("publish-change", self.w.name, self.branch, "--expected-head-sha", head or self.head,
-                            "--title", "feat: value", "--workstream", self.id, *flags)
+        made = self.w.owner(*self.publishing(head, *flags))
         self.change = made.get("change_id") if made.get("published") else self.change
         return made
 
@@ -658,5 +695,12 @@ def world(*, hosted: bool = False, **settings: str) -> Iterator[World]:
             flags = [x for k, v in settings.items() for x in (f"--{k.replace('_', '-')}", v)]
             added = w.owner("add", name, "--path", str(w.repo), "--no-clone" if hosted else "--local", *flags)
             assert added["exit"] == 0, added
+            if forge is not None:
+                from factonio import ledger
+
+                forge.set(ledger=str(ledger.ledger_path()))
             yield w
-            assert forge is None or not forge.load()["unexpected"], forge.load()["unexpected"]
+            if forge is not None:
+                left = forge.load()
+                assert not left["unexpected"], left["unexpected"]
+                assert not left["held"], ("the forge was asked while the ledger could not be written", left["held"])

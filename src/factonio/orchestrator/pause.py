@@ -490,7 +490,10 @@ def forge_rows(workstream: str, active_pause: Optional[str]) -> list[dict[str, A
     refused or failed attempts sent nothing and are left out."""
     resumes = query_decisions_by_name(RESUME_WORKSTREAM_DECISION, workstream=workstream)
     since = forge_window_start(resumes, active_pause)
-    rows = [r for name in FORGE_DECISIONS for r in query_decisions_by_name(name, workstream=workstream)]
+    from ..ledger.publications import publications
+
+    rows = [r for name in FORGE_DECISIONS if name != "publish_change" for r in query_decisions_by_name(name, workstream=workstream)]
+    rows.extend(r for r in publications(complete=True) if r["workstream"] == workstream)
     return forge_operations(rows, since)
 
 

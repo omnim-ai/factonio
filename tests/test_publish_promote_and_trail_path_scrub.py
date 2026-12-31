@@ -100,10 +100,8 @@ def _insert_verified_local_unit(db_path: Path) -> None:
 
 
 def _publish_row(head_sha: str) -> None:
-    from factonio import trail
-
-    trail.log_decision(
-        "publish_change",
+    from tests._publication import publication
+    publication(
         workstream=WS,
         repo_slug="api",
         phase="publish",

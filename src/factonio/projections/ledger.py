@@ -569,6 +569,13 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
 
 def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]:
     rows: list[Keyed] = []
+    from ..ledger.publications import publications
+
+    for receipt in publications():
+        item = build_item(receipt, superseded_by=[], registered=slugs, flags={})
+        if receipt["result"] != "published":
+            item["label"] = "Publication not confirmed"
+        rows.append(((receipt["ts"], receipt["id"]), public(item)))
     for question in read_questions():
         event = question.end
         if event is None or event.type != "decision.made":

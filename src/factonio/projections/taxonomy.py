@@ -39,7 +39,7 @@ class DecisionType(NamedTuple):
 DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("change_gate", "Merge Gate check", "gate", "routine", ("pr_gate",)),
     DecisionType("land_change", "Change landed", "gate", "key", ("merge_pr",)),
-    DecisionType("publish_change", "Change published", "gate", "key", ("publish_pr",)),
+    DecisionType("publish_change", "Change published", "gate", "key"),
     DecisionType("restack_change", "Change restacked", "gate", "routine", ("restack_pr",)),
     DecisionType("rebase_change", "Change rebased", "gate", "routine"),
     DecisionType("close_change", "Change closed", "gate", "key", ("close_pr",)),

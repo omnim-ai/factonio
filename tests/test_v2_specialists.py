@@ -434,10 +434,9 @@ class TestCrossWorkstreamRoster(_Home):
         self.assertIsNone(self._unit_of(22))
 
     def test_a_linked_local_first_round_of_another_workstream_counts(self):
-        from factonio import trail
-
         lg._finish(lg._round(POLICY, pr=None, branch="feat/a", workstream=self.OTHER_WS)["sdk"], "pass", "sdk")
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+        from tests._publication import publication
+        publication(repo_slug="acme-sample", phase="publish", why="link", result="published",
                            evidence={"branch": "feat/a", "change_id": 21, "head_sha": SHA, "base_branch": "main"})
         self._remove_policy()
         review = self._unit_of(21)

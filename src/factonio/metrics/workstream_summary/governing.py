@@ -124,7 +124,6 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
     "merge_pr": {"pr_number": _pub_pr_number, "change_id": _pub_pr_number, "repo": _pub_repo, "url": _pub_change_url},
     # Published numbered Changes only (`published_changes_from_trail`), never a branch-string change id.
     "publish_change": _PUBLISH_FIELDS,
-    "publish_pr": {"pr_number": _pub_pr_number, **_PUBLISH_FIELDS},
 }
 
 
@@ -134,7 +133,7 @@ def _public_governing_evidence(decision: Any, ev: Any) -> dict[str, Any]:
     if not isinstance(ev, Mapping):
         return {}
     projected = {key: project(ev.get(key)) for key, project in fields.items()}
-    if decision in ("merge_pr", "publish_pr") and "change_id" in ev and projected["change_id"] is None:
+    if decision == "merge_pr" and "change_id" in ev and projected["change_id"] is None:
         # A present-but-invalid canonical key wins over the legacy one (`merged_prs_from_trail`): never expose
         # `pr_number` as a usable fallback target.
         projected["pr_number"] = None

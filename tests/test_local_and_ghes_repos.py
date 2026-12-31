@@ -894,6 +894,26 @@ class TestForgeRouting(unittest.TestCase):
         seed_local_verification("grp/sub/app", "feat/x", sha, "main")
         return checkout, remote, sha
 
+    def test_gitlab_recovers_the_created_number_after_a_failed_read_and_edit(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.foundation.ports import ChangeCreatedError
+        from factonio.ledger.publications import publications
+        from factonio.repos import publish_pr
+
+        with isolated_hermes_home(stores=True) as home:
+            _, remote, sha = self._gitlab_publish_fixture(home)
+            url = "https://gitlab.com/grp/sub/app/-/merge_requests/4"
+            mr = dict(state="opened", source_project_id=12, target_project_id=12, source_branch="feat/x",
+                      target_branch="main", sha=sha, draft=False, web_url=url, iid=4, description="Edited")
+            with mock.patch.object(GitLabForgeAdapter, "_paged", side_effect=[[], [], [], [mr], [mr]]), \
+                    mock.patch.object(GitLabForgeAdapter, "create_change", side_effect=ChangeCreatedError("lost", url=url)) as create:
+                results = [publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme") for _ in range(3)]
+            self.assertEqual([r["published"] for r in results], [False, True, True], results)
+            create.assert_called_once()
+            self.assertIn("Publication: ", create.call_args.args[0].body)
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/feat/x").strip(), sha)
+            self.assertEqual([r["evidence"]["url"] for r in publications(complete=True)], [url])
+
     def test_gitlab_publish_reports_a_created_mr_whose_readback_failed(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
         from factonio.foundation.ports import ChangeCreatedError
@@ -904,17 +924,20 @@ class TestForgeRouting(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _checkout, remote, sha = self._gitlab_publish_fixture(home)
             failure = ChangeCreatedError("glab mr create succeeded, but glab api failed: 503", url=url)
-            with mock.patch.object(GitLabForgeAdapter, "create_change", side_effect=failure) as create:
+            with mock.patch.object(GitLabForgeAdapter, "list_changes", return_value=()), \
+                    mock.patch.object(GitLabForgeAdapter, "create_change", side_effect=failure) as create:
                 pub = publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", body="B\n",
                                  remote="pushme")
             create.assert_called_once()
             self.assertEqual({k: pub[k] for k in ("ok", "pushed", "created", "published", "refused", "url")},
                              {"ok": False, "pushed": True, "created": True, "published": False, "refused": False,
                               "url": url})
-            self.assertEqual(pub["error"], f"change created, but its readback failed: {failure}")
+            self.assertEqual(pub["error"], "Live readback failed: no pull requests found or the forge could not be read. "
+                                           "Factonio will check again automatically.")
+            self.assertEqual(pub["change_id"], 4)
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/feat/x").strip(), sha)
             (row,) = _trail_rows("publish_change")
-            self.assertEqual(row["result"], "error")
+            self.assertEqual(row["result"], "pending")
             self.assertEqual(row["evidence"]["gate"],
                              {"check": "readback_failed", "pushed": True, "created": True, "published": False})
 
@@ -987,7 +1010,8 @@ class TestForgeRouting(unittest.TestCase):
                 if prepare:
                     prepare(remote, checkout)
                 kept = check == "create_failed"
-                with mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=forge or AssertionError("no creation")), \
+                with mock.patch("factonio.adapters.forges.gitlab.GitLabForgeAdapter.list_changes", return_value=()), \
+                        mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=forge or AssertionError("no creation")), \
                         mock.patch.object(repos, "_run_git", wraps=repos._run_git) as git:
                     pub = repos.publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
                 self.assertEqual((pub["check"], pub["refused"], pub["pushed"], pub["created"], pub["ok"], pub["error"]),
@@ -1086,6 +1110,7 @@ class TestForgeRouting(unittest.TestCase):
         argv = ["publish-change", "acme/sample", "feat/x", "--title", "T", "--expected-head-sha"]
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home)
+            _set_repo_field("acme-sample", publish_policy="auto")
             with auto_policy_gate(), mock.patch.object(repos, "_run_gh", PublishGh(head=fx.sha, create_rc=1)):
                 code, out, err = _cli()(*argv, fx.sha)
                 json_code, json_out, _ = _cli()(*argv, fx.sha, "--json")
@@ -1130,9 +1155,11 @@ class TestForgeRouting(unittest.TestCase):
                     raise subprocess.TimeoutExpired(["git", *args], kw["timeout"])
                 return real(args, **kw)
 
-            with mock.patch.object(repos, "_run_git", git):
+            with mock.patch("factonio.adapters.forges.gitlab.GitLabForgeAdapter.list_changes", return_value=()), \
+                    mock.patch.object(repos, "_run_git", git):
                 pub = repos.publish_pr("grp/sub/app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
             self.assertEqual((pub["check"], pub["error"]), ("push_failed", "git push failed: timed out after 120 seconds"))
+            self.assertIn("automatically", pub["next_step"])
 
     def test_a_background_lookup_never_asks_for_credentials(self):
         from factonio.foundation.git_cli import run_git_lookup
@@ -1507,6 +1534,8 @@ class _RecordingGh:
         self.calls.append((list(args), dict(kw)))
         for key, value in self.responses.items():
             if key in " ".join(args):
+                if key == "pr create" and "number,url,headRefOid" in self.responses:
+                    self.responses["pr list"] = [self.responses["number,url,headRefOid"]]
                 return _proc(json.dumps(value)) if not isinstance(value, subprocess.CompletedProcess) else value
         return _proc("{}")
 
@@ -1759,9 +1788,11 @@ class TestGhesPropagation(unittest.TestCase):
             _ghes_entry(home, repo_dir=repo)
             gh = _RecordingGh({
                 "pr create": _proc(f"https://{GHE}/acme/app/pull/9\n"),
-                "number,url,headRefOid": {"number": 9, "url": "u", "headRefOid": sha, "baseRefName": "trunk",
-                                          "state": "OPEN", "isDraft": False},
                 "pr list": [],
+                "number,url,headRefOid": {"number": 9, "url": f"https://{GHE}/acme/app/pull/9", "headRefOid": sha,
+                                          "baseRefName": "trunk", "headRefName": "feat/x", "isCrossRepository": False,
+                                          "headRepository": {"nameWithOwner": "acme/app"}, "body": "edited",
+                                          "state": "OPEN", "isDraft": False},
                 "issues/5": {"number": 5, "title": "x", "state": "open"},
                 "issues?state": [],
                 "graphql": {"data": {"repository": {"pullRequests": {
@@ -1775,6 +1806,7 @@ class TestGhesPropagation(unittest.TestCase):
                 self.assertNotIn("local-only", str(closed.get("error")))
                 self.assertEqual(close_archive._gh_pr_view("acme/app", 9, GHE), ({}, ""))
                 self.assertEqual(close_archive._gh_pr_close("acme/app", 9, True, GHE), "")
+                gh.responses["pr list"] = []  # the open list after close
                 self.assertTrue(restack_stack("acme-app", from_branch="feat/x")["ok"])
                 self.assertEqual(_list_prs_by_branch("acme/app"), ({}, None))
                 self.assertEqual(fetch_issue("acme/app", 5, host=GHE)["number"], 5)

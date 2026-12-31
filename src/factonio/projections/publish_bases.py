@@ -29,7 +29,11 @@ def load(registry: Mapping[str, Any]) -> PublishBases:
         except (AttributeError, ValueError):
             continue
         remotes[target["repo"]] = target
-    return PublishBases(remotes, {key: observed_state(seen, now_ms) for key, seen in read_remote_bases().items()})
+    from ..ledger.publications import publications
+    pending = frozenset((ev.get("repo"), ev.get("branch"), ev.get("expected_head_sha"))
+                        for row in publications() for ev in [row["evidence"]]
+                        if row["pending"] or ev.get("waiting_for_owner"))
+    return PublishBases(remotes, {key: observed_state(seen, now_ms) for key, seen in read_remote_bases().items()}, pending)
 
 
 class _Record(NamedTuple):

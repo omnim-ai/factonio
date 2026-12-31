@@ -638,17 +638,20 @@ def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: O
     if not decisions or not all(isinstance(d, str) and d.strip() for d in decisions):
         raise ValueError("decisions must be non-empty strings")
     path = resolve_db_path(db_path)
-    if not trail_db_exists(path):
-        return []
+    receipts = [r for r in reversed(facade()._publications()) if workstream is None or r["workstream"] == workstream] \
+        if "publish_change" in decisions else []
+    stored = [d for d in decisions if d != "publish_change"]
+    if not stored or not trail_db_exists(path):
+        return receipts
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         where_sql, params = filter_sql(
             workstream=workstream, repo=None, repo_slug=None, phase=None, card_id=None, since=None,
             include_superseded=True, workstream_col=workstream_column(conn, "decisions"),
         )
-        names = f"decision IN ({','.join('?' for _ in decisions)})"
+        names = f"decision IN ({','.join('?' for _ in stored)})"
         clause = f"{where_sql} AND {names}" if where_sql else f" WHERE {names}"
-        rows = conn.execute(f"SELECT * FROM decisions{clause} ORDER BY rowid", [*params, *decisions]).fetchall()
-        return enrich(conn, rows)
+        rows = conn.execute(f"SELECT * FROM decisions{clause} ORDER BY rowid", [*params, *stored]).fetchall()
+        return [*enrich(conn, rows), *receipts]
 
 
 def get_decision(decision_id: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
@@ -851,24 +854,17 @@ def _newest_repo_slugs(rows: Optional[Iterable[Any]], fail_closed: bool) -> dict
     return repos
 
 
-# Every panel / design / publish / merge decision the workstream summary reads: the exact `spawn_verify` /
-# `verify_panel_consensus` / `countersign_rejection` names, merged `land_change` (or historical read-only `merge_pr`)
-# rows, published `publish_change` (or historical `publish_pr`) rows, plus a case-insensitive ``design`` superset of
-# the design approval / revision names (consumers re-filter).
-# ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
     "AND (decision IN ('spawn_verify', 'verify_panel_consensus', 'countersign_rejection') "
     "OR (decision IN ('land_change', 'merge_pr') AND result = 'merged') "
-    "OR (decision IN ('publish_change', 'publish_pr') AND result = 'published') "
     "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
 )
 _GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
 
 
 def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[dict[str, Any]]:
-    """Enriched governing rows of ``workstreams`` (chunked ``IN``, newest first per workstream) in one read
-    transaction, so the rows and their supersession map come from one committed WAL revision."""
+    """Join governing Trail rows from one snapshot with completed publication receipts."""
     with read_trail_snapshot(conn):
         col = workstream_column(conn, "decisions")
         rows: list[sqlite3.Row] = []
@@ -876,7 +872,8 @@ def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[di
             chunk = workstreams[start:start + _GOVERNING_CHUNK]
             sql = _GOVERNING_SQL.format(ws=col, workstreams=",".join("?" for _ in chunk))
             rows += conn.execute(sql, chunk).fetchall()
-        return enrich(conn, rows)
+        receipts = [r for r in facade()._publications(complete=True) if r["workstream"] in workstreams]
+        return sorted([*enrich(conn, rows), *receipts], key=lambda r: r["ts"], reverse=True)
 
 
 def governing_decisions_from_trail(

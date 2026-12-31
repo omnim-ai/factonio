@@ -113,6 +113,8 @@ def _publish(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> li
     if found is None:
         return []
     reason = unavailable_reason(facts.publish_bases.state(found.repo, found.base), found.base, found.repo)
+    if not reason and (found.repo, found.branch, found.head_sha) in facts.publish_bases.pending:
+        return []
     return [actions.publish_change_action(
         repo=found.repo, branch=found.branch, expected_head_sha=found.head_sha, base_branch=found.base,
         title=served_text(unit["title"], 256, facts.host_roots) or found.branch, workstream=facts.workstream,

@@ -28,7 +28,7 @@ from ..foundation.validators import (
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference
 from .audit import evidence_object, evidence_rowids
-from .store import enrich, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
+from .store import enrich, facade, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 
 COUNTERSIGN_DECISION = "countersign_rejection"
 COUNTERSIGN_ACTORS = ("cli", "human")
@@ -329,15 +329,11 @@ def covering_specialist_countersign_id(rows: Iterable[Mapping[str, Any]], expect
     return next((str(r["id"]) for r in rows if specialist_countersign_covers(r, expected)), None)
 
 
-_SPECIALIST_USED_SQL = ("SELECT * FROM decisions WHERE (decision = 'land_change' AND result = 'merged') "
-                        "OR (decision = 'publish_change' AND result = 'published')")
-
-
 def specialist_countersign_used(conn: sqlite3.Connection, decision_id: str) -> bool:
-    """Whether an unsuperseded merged ``land_change`` or published ``publish_change`` row on the caller's ``conn``
-    cites ``decision_id`` as its ``specialist_countersign_decision_id``."""
-    return any(r.get("is_superseded") is False and r["evidence"].get("specialist_countersign_decision_id") == decision_id
-               for r in enrich(conn, conn.execute(_SPECIALIST_USED_SQL).fetchall()))
+    """A landing or publication has already relied on this countersign."""
+    landed = enrich(conn, conn.execute(_MERGED_LANDINGS_SQL).fetchall())
+    return any(not r["is_superseded"] and r["evidence"].get("specialist_countersign_decision_id") == decision_id
+               for r in [*landed, *facade()._publications(complete=True)])
 
 
 _FIND_SQL = "SELECT * FROM decisions WHERE decision = ? ORDER BY ts DESC, rowid DESC"
@@ -413,27 +409,6 @@ def _read_optional_snapshot(
             return read(conn)
     except (sqlite3.Error, OSError):
         return None
-
-
-_PUBLICATIONS_SQL = (
-    "SELECT * FROM decisions WHERE decision IN ('publish_change', 'publish_pr') ORDER BY ts DESC, rowid DESC"
-)
-
-
-def active_publications(*, db_path: Optional[Path] = None) -> Optional[list[dict[str, Any]]]:
-    """Every unsuperseded ``publish_change`` (or historical ``publish_pr``) row, enriched and exactly as recorded,
-    whatever its result, Workstream or repository spelling: never deduplicated, projected or windowed. Each row adds
-    ``evidence_readable``: whether its stored evidence is a JSON object (`audit.evidence_object`), read in the same
-    snapshot, since the public ``evidence`` reads a malformed or non-object value as an object. Strictly read-only: an
-    absent `trail.db` yields ``[]``, an unreadable one ``None`` (callers fail closed)."""
-    def active(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-        stored = conn.execute(_PUBLICATIONS_SQL).fetchall()
-        rows = enrich(conn, stored)
-        for row, raw in zip(rows, stored, strict=True):
-            row["evidence_readable"] = evidence_object(raw["evidence_json"]) is not None
-        return [r for r in rows if r["is_superseded"] is False]
-
-    return _read_optional_snapshot(db_path, active)
 
 
 def countersign_row(conn: sqlite3.Connection, decision_id: str,

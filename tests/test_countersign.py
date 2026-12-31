@@ -233,8 +233,19 @@ class TestOptionalTrailReaders(unittest.TestCase):
     """`active_publications` and `find_countersigns`: an absent `trail.db` reads ``[]`` and is never created, an
     unreadable one ``None`` (unknown, never empty), and successful rows keep their shape and order."""
 
-    _READERS = (("publications", lambda cs, **kw: cs.active_publications(**kw)),
-                ("countersigns", lambda cs, **kw: cs.find_countersigns("acme/sample", 7, **kw)))
+    _READERS = (("countersigns", lambda cs, **kw: cs.find_countersigns("acme/sample", 7, **kw)),)
+
+    def test_publications_distinguish_absent_and_corrupt_ledger(self):
+        from factonio import ledger
+        from factonio.ledger.publications import publications
+        with isolated_hermes_home(fresh=True):
+            self.assertEqual(publications(), [])
+            path = ledger.ledger_path()
+            self.assertFalse(path.exists())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"corrupt" * 1024)
+            with self.assertRaises(ledger.LedgerUnavailable):
+                publications()
 
     def test_an_absent_store_reads_empty_and_is_never_created(self):
         from factonio import trail
@@ -298,23 +309,21 @@ class TestOptionalTrailReaders(unittest.TestCase):
     def test_successful_rows_keep_their_shape_and_order(self):
         from factonio import trail
         from factonio.trail import countersign as cs
-        from tests.test_absorbed_stack_readback import _rewrite
+        from tests._publication import publication
+        from factonio.ledger.publications import publications
 
         with isolated_hermes_home():
             ev = {"repo": "acme/sample", "change_id": 7}
-            first = trail.log_decision("publish_change", workstream="ws-1", why="p", evidence=ev, result="published")
-            historical = trail.log_decision("publish_pr", workstream="ws-2", why="p", evidence=ev, result="error")
-            superseded = trail.log_decision("publish_change", why="p", evidence=ev)
-            trail.log_decision("publish_change_note", why="s", supersedes_id=superseded["id"])
-            damaged = trail.log_decision("publish_change", why="p", evidence=ev)
-            _rewrite(damaged["id"], {"evidence_json": "[7]"})
-            duplicate = trail.log_decision("publish_change", workstream="ws-1", why="p", evidence=ev,
-                                           result="published")
+            first = publication(workstream="ws-1", evidence=ev)
+            failed = publication(workstream="ws-2", evidence=ev, result="error")
+            trail.log_decision("publish_pr", why="not a receipt", evidence=ev, result="published")
+            damaged = publication(evidence=[7])
+            duplicate = publication(workstream="ws-1", evidence=ev)
             trail.log_decision("note", why="not a publication", evidence=ev)
-            expected = [(duplicate, True), (damaged, False), (historical, True), (first, True)]
-            self.assertEqual(cs.active_publications(),
-                             [{**trail.get_decision(row["id"]), "evidence_readable": ok} for row, ok in expected])
-            self.assertEqual(cs.active_publications()[1]["evidence"], {"value": [7]})
+            expected = [(duplicate, True), (damaged, False), (failed, True), (first, True)]
+            self.assertEqual([(r["id"], r["workstream"], r["evidence_readable"]) for r in publications()],
+                             [(r["id"], r["workstream"], ok) for r, ok in expected])
+            self.assertEqual(publications()[1]["evidence"], {"value": [7]})
             old = TestCountersignCore._countersign()
             new = TestCountersignCore._countersign(supersedes_id=old["id"], result="revoked", actor="human")
             self.assertEqual(cs.find_countersigns("acme/sample", 7),
@@ -1210,11 +1219,11 @@ class TestSpecialistCountersignFlow(_SpecialistFixture):
         self.assertEqual(_review({"pr_number": _PR})["state"], "countersigned")
 
     def test_a_branch_countersign_never_transfers_to_the_published_change(self):
-        from factonio import trail
         from tests.test_land_gate_wiring import _review
 
         self._rejected(pr=None, branch="feat/a")
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+        from tests._publication import publication
+        publication(repo_slug="acme-sample", phase="publish", why="link", result="published",
                            evidence={"branch": "feat/a", "change_id": _PR, "head_sha": _HEAD, "base_branch": "main"})
         self.assertEqual(_review({"pr_number": _PR})["countersignable"], True)  # the linked local-first round
         with mock_branch(_HEAD):

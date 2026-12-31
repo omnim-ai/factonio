@@ -180,15 +180,17 @@ def _publication(evidence_json: Optional[str], *, decision: str = "publish_chang
                  superseded: bool = False) -> None:
     """One active (or ``superseded``) publication row of child #7 on ``feat/parent`` whose stored evidence is
     ``evidence_json`` (``None``: as recorded, a canonical claim)."""
-    from factonio import trail
+    from tests._publication import publication
 
     known_workstream(workstream)
-    row = trail.log_decision(decision, workstream=workstream, repo_slug="acme-sample", phase="publish",
-                             why="published", result=result,
-                             evidence={"repo": REPO, "change_id": 7, "base_branch": "feat/parent", "url": url})
-    _rewrite(row["id"], {"repo_slug": repo_slug, **({} if evidence_json is None else {"evidence_json": evidence_json})})
-    if superseded:
-        trail.log_decision("publish_change_note", workstream=workstream, why="superseded", supersedes_id=row["id"])
+    evidence: Any = {"repo": REPO, "change_id": 7, "base_branch": "feat/parent", "url": url}
+    if evidence_json is not None:
+        try:
+            evidence = json.loads(evidence_json)
+        except ValueError:
+            evidence = evidence_json
+    publication(workstream=workstream, repo_slug=repo_slug, evidence=evidence,
+                result="pending" if superseded else result)
 
 
 def _text_only(ref: str, place: str) -> Callable[[dict[str, str]], None]:

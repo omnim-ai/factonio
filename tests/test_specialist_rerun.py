@@ -555,9 +555,8 @@ class Fx:
         return code, json.loads(out or err)
 
     def publish(self, change: int = 7, *, diff_base: Optional[str] = None) -> None:
-        from factonio.trail import log_decision
-
-        log_decision("publish_change", workstream=WS, repo_slug="acme-svc", phase="publish", result="published",
+        from tests._publication import publication
+        publication(workstream=WS, repo_slug="acme-svc", phase="publish", result="published",
                      evidence={"branch": "feat", "head_sha": self.head, "base_branch": "main", "change_id": change})
         self.forge.live = ChangeBase("main", self.base, self.head, diff_base)
 

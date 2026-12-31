@@ -99,6 +99,14 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return retry_pins.admit_amendment(*args, **kwargs)
 
+    from .foundation import host_bindings
+
+    def _submit_publication(*args: Any) -> dict[str, Any]:
+        from .orchestrator.decisions import publish
+
+        return publish(*args)
+
+    host_bindings.submit_publication = _submit_publication
     defer_adapters(_load_adapters)
     register_card_gate(_card_refusal, _record_board)
     register_forge_gate(_forge_refusal)

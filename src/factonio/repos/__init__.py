@@ -65,7 +65,7 @@ if TYPE_CHECKING:
         bind_live_branches, require_push_target,
         resolve_delivery_route,
     )
-    from .publish_change import publish_pr
+    from .publish_change import Publication as Publication, publish_pr
     from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
     from .git_ops import (
         assess_trunk_drift,
@@ -140,7 +140,7 @@ else:
         ".close_archive": "archive_workstream close_pr",
         ".base_refresh": "kick_base_refresh",
         ".delivery_target": "bind_live_branches require_push_target resolve_delivery_route",
-        ".publish_change": "publish_pr",
+        ".publish_change": "publish_pr Publication",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
         ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
         "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",

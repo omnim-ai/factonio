@@ -93,7 +93,7 @@ def _publish(repo: Any, call: Mapping[str, Any], facts: dict[str, Any]) -> dict[
     raw: Callable[[str], Any] = call.get
     return publish_pr(repo, raw("branch"), expected_head_sha=raw("expected_head_sha"), title=raw("title"),
                       body=raw("body"), base_branch=raw("base_branch"), draft=call.get("draft", False),
-                      remote=call.get("remote", "origin"), **facts)
+                      remote=call.get("remote", "origin"), agent=True, **facts)
 
 
 def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[DeliveryDecision],

@@ -64,15 +64,17 @@ def push_destination(entry: Mapping[str, Any], cwd: Path, remote: str) -> Option
     return None if _urls(cwd, push[0]) or _rewritten(cwd, push[0]) else push[0]
 
 
-def push_commit(cwd: Path, destination: str, remote: str, sha: str, branch: str) -> Optional[str]:
-    """Push exactly ``sha`` to ``branch`` on ``destination``, which the text names only as ``remote``."""
+def push_commit(cwd: Path, destination: str, remote: str, sha: str, branch: str) -> tuple[Optional[str], bool]:
+    """Error and whether Git definitely refused. Never include a push URL in the result."""
     try:
         push = _facade._run_git(["push", "--", destination, f"{sha}:refs/heads/{branch}"], cwd=cwd, timeout=120)
-    except subprocess.TimeoutExpired as exc:  # its text repeats the command, destination included
-        return f"git push failed: timed out after {exc.timeout} seconds"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"git push failed: {exc}"
-    return git_err(push, "push").replace(destination, remote) if push.returncode else None
+    except subprocess.TimeoutExpired as exc:
+        return f"git push failed: timed out after {exc.timeout} seconds", False
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return "git push failed before confirmation", isinstance(exc, (FileNotFoundError, PermissionError))
+    if not push.returncode:
+        return None, False
+    return git_err(push, "push").replace(destination, remote), core.push_refused(push.returncode, push.stderr or "")
 
 
 def check_base(entry: Mapping[str, Any], cwd: Path, remote: str, base: str) -> tuple[str, Optional[str]]:

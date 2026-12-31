@@ -107,7 +107,7 @@ def _kick_published_gate(entry: dict[str, Any], full_repo: str, repo_slug: str, 
         return
 
 
-def publish_change(payload: Any) -> Any:
+def publish_change(caller: Any, payload: Any) -> Any:
     body = validation.require_json_object(payload)
     validation.reject_unknown_keys(body, PUBLISH_FIELDS)
     validation.require_confirmed(body)
@@ -138,22 +138,13 @@ def publish_change(payload: Any) -> Any:
         refusal = f"base_branch {base_branch!r} differs from the verified base {status.get('base_branch')!r}"
     verification = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
     if refusal is not None:
-        _trail.record_transition(
-            "publish_change",
-            workstream=workstream or "",
-            repo_slug=repo_slug,
-            phase="publish",
-            card_id=card_id or "",
-            actor="human",
-            why=refusal[:500],
-            evidence={
-                "repo": full_repo, "branch": branch, "base_branch": base_branch, "head_sha": None,
-                "expected_head_sha": sha, "change_id": None, "url": None, "draft": draft,
-                "gate": {"check": "local_verification", "pushed": False, "created": False, "published": False},
-                "verification": verification,
-            },
-            result="refused",
-        )
+        publish = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.decisions").publish
+
+        publish(dict(kind="publish", workstream=workstream or "", slug=repo_slug, surface="human", card_id=card_id or "",
+                     initial=dict(repo=full_repo, branch=branch, base_branch=base_branch, expected_head_sha=sha,
+                                  ok=False, pushed=False, created=False, published=False, draft=draft, head_sha=None,
+                                  change_id=None, url=None, refused=True, error=refusal, check="local_verification",
+                                  verification=verification)), caller)
         raise HTTPException(
             status_code=409,
             detail=validation.scrub_public({
@@ -164,7 +155,7 @@ def publish_change(payload: Any) -> Any:
     res = _repos.publish_pr(
         full_repo, str(branch), expected_head_sha=sha, title=str(title), body=pr_body,
         base_branch=base_branch or status.get("base_branch"), draft=bool(draft), remote="origin",
-        workstream=workstream, card_id=card_id, actor="human",
+        workstream=workstream, card_id=card_id, actor="human", caller=caller,
     )
     public = validation.scrub_public({**res, "verification": verification})
     if res.get("ok") and res.get("published"):

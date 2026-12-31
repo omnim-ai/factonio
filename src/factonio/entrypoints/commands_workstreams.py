@@ -508,6 +508,8 @@ def print_publish(res: dict[str, Any]) -> None:
     label = "Refused" if res.get("refused") else "Error"
     print(f"{label}: {res.get('error')}", file=sys.stderr)
     print(f"  pushed={bool(res.get('pushed'))} created={bool(res.get('created'))}", file=sys.stderr)
+    if res.get("next_step"):
+        print(res["next_step"], file=sys.stderr)
 
 
 def build_land_change_parser(p: Any) -> Any:

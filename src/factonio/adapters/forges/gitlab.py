@@ -181,6 +181,7 @@ def _mr_summary(mr: Mapping[str, Any]) -> ChangeSummary:
         change_id=validate_change_id(mr.get("iid"), forge="gitlab"), head_branch=text_field(mr, "source_branch"),
         base_branch=text_field(mr, "target_branch"), head_sha=text_field(mr, "sha").lower(),
         title=text_field(mr, "title"), draft=mr.get("draft") is True or mr.get("work_in_progress") is True,
+        description=mr.get("description"),
         url=text_field(mr, "web_url") or None, source_repo=None if _mr_cross_project(mr) else target, target_repo=target,
         source_project_id=_project_id(mr.get("source_project_id")),
         target_project_id=_project_id(mr.get("target_project_id")),
@@ -198,6 +199,8 @@ def _listed_mr(mr: Mapping[str, Any]) -> ChangeSummary:
     except ValueError:
         sha = ""
     return replace(_mr_summary(mr), head_sha=sha, state=_LISTED_MR_STATES.get(text_field(mr, "state"), "open"),
+                   description=mr.get("description") if text_field(mr, "state") in _LISTED_MR_STATES and
+                   type(mr.get("draft", mr.get("work_in_progress"))) is bool else None,
                    is_cross_repository=_mr_cross_project(mr))
 
 

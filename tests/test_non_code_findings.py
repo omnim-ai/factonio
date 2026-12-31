@@ -1085,9 +1085,14 @@ class TestSelectedRetryBase(unittest.TestCase):
             with self.subTest(decision), case.factory():
                 build, finding = self.reviewed_change(case)
                 own = {"workstream": WS, "card_id": build} if decision == "spawn_build" else {"workstream": "another-stream"}
-                self.assertIsNotNone(record_transition(
-                    decision, repo_slug="acme-svc", phase="gate", why="x", result="failed", **own,
-                    evidence={"unit": "u1", "head_sha": OTHER_HEAD, **shapes.get(decision, {**change, "base_branch": "release"})}))
+                evidence = {"unit": "u1", "head_sha": OTHER_HEAD, **shapes.get(decision, {**change, "base_branch": "release"})}
+                if decision == "publish_change":
+                    from tests._publication import publication
+                    row = publication(repo_slug="acme-svc", evidence=evidence, result="error", **own)
+                else:
+                    row = record_transition(decision, repo_slug="acme-svc", phase="gate", why="x", result="failed",
+                                            evidence=evidence, **own)
+                self.assertIsNotNone(row)
                 with self.forge():
                     self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
                 with self.forge("main") as read:

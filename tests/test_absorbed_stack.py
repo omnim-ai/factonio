@@ -306,12 +306,12 @@ def _rival(kind: str, base: str, workstream: Optional[str], url: str = CANONICAL
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio import trail
+    from tests._publication import publication
 
     if workstream and workstream.strip():
         known_workstream(workstream)
     if kind == "publication":
-        trail.log_decision("publish_change", workstream=workstream, repo_slug="acme-sample", phase="publish",
+        publication(workstream=workstream, repo_slug="acme-sample", phase="publish",
                            why="published", result="published",
                            evidence={"repo": REPO, "change_id": 7, "head_sha": SHA_C, "branch": "feat/child",
                                      "base_branch": base, "url": url})
@@ -518,14 +518,14 @@ class TestAttribution(_Case):
         """One conflicting or unreadable identity item (a Build handoff, an older or a newer active publication)
         refuses the child, with or without a correct locator beside it and in either row order: the parent's landing
         stands, the child gets no merged row and is not even looked up. Items that all agree settle it once."""
-        from factonio import trail
+        from tests._publication import publication
 
         def cell(handoff: Optional[str], publications: tuple[str, ...], conflict: tuple[dict[str, Any], ...]
                  ) -> tuple[Any, ...]:
             def publish(stack: _Stack) -> None:
                 known_workstream(WS)
                 for kind in publications:
-                    trail.log_decision("publish_change", workstream=WS, repo_slug="acme-sample", phase="publish",
+                    publication(workstream=WS, repo_slug="acme-sample", phase="publish",
                                        why="published", result="published",
                                        evidence={"repo": REPO, "change_id": 7, "head_sha": stack.fx.child_sha,
                                                  "branch": "feat/child", "base_branch": "feat/parent",

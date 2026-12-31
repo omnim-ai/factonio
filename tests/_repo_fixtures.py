@@ -234,7 +234,10 @@ class PublishGh:
 
     def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         self.calls.append(list(args))
+        if args[:2] == ["pr", "list"]:
+            return _proc(json.dumps([self.live()] if self.body_path and not self.create_rc else []))
         if args[:2] == ["pr", "create"]:
+            self.branch = args[args.index("--head") + 1]
             self.body_path = args[args.index("--body-file") + 1]
             self.body_text = Path(self.body_path).read_text(encoding="utf-8")
             self.draft = "--draft" in args
@@ -247,15 +250,13 @@ class PublishGh:
                 return _proc("", rc=self.view_rc, stderr="not found")
             if self.view_stdout is not None:
                 return _proc(self.view_stdout)
-            return _proc(json.dumps({
-                "number": self.number,
-                "url": f"https://github.com/acme/sample/pull/{self.number}",
-                "headRefOid": self.head,
-                "baseRefName": self.base,
-                "state": "OPEN",
-                "isDraft": self.draft,
-            }))
+            return _proc(json.dumps(self.live()))
         raise AssertionError(f"unexpected gh call {args}")
+
+    def live(self) -> dict[str, Any]:
+        return dict(number=self.number, url=f"https://github.com/acme/sample/pull/{self.number}", headRefOid=self.head,
+                    baseRefName=self.base, state="OPEN", isDraft=self.draft, headRefName=self.branch, body=self.body_text,
+                    headRepository={"nameWithOwner": "acme/sample"}, isCrossRepository=False)
 
 
 # ---------------------------------------------------------------------------
@@ -508,6 +509,9 @@ def _task_count() -> int:
 def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
     from factonio.trail import query_decisions
 
+    if decision == "publish_change":
+        from factonio.ledger.publications import publications
+        return [r for r in publications() if workstream is None or r["workstream"] == workstream]
     return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
 
 

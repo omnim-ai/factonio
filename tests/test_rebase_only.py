@@ -796,11 +796,11 @@ class TestRebaseOnlyVerify(_Case):
             self.assertEqual(len(_trail_rows("rebase_change")), 1)
 
     def test_rebase_only_verify_follows_a_branch_published_after_its_build(self):
-        from factonio import trail
         from factonio.orchestrator.pause_owner import sent_restacks
 
         with fixture(runs=lambda h: {"t_b1": [run(repo=REPO, branch=BRANCH, head_sha=h, base_branch="main")]}) as fx:
-            trail.log_decision("publish_change", workstream=WS, repo_slug=REPO, phase="publish", result="published",
+            from tests._publication import publication
+            publication(workstream=WS, repo_slug=REPO, phase="publish", result="published",
                                evidence={"repo": REPO, "change_id": PR, "branch": BRANCH, "head_sha": fx.head})
             fx.move_base({"t.txt": "t\n"})
             [row] = _trail_rows("publish_change")

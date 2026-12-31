@@ -94,7 +94,7 @@ stated exception that the ledger removes.
 | R21 | Publishing sends exactly the verified commit, not whatever the branch has become |
 | R22 | A change lands only when its reviews, required reviewers, forge checks and forge reviews all allow it at that revision. *Until the ledger: a pull request that no review was ever asked for can still land.* |
 | R23 | Accepting a rejected review never waives the project's checks, CI or the forge's own protections |
-| R24 | **Planned.** Creating a Card, publishing or landing takes effect at most once, even after a crash. If it is unclear, Factonio stops and asks. *Until then: an interrupted publish can send the same request again.* |
+| R24 | **Planned.** Creating a Card, publishing or landing takes effect at most once, even after a crash. If it is unclear, Factonio stops and asks. *Until then: creating a Card or landing can still be repeated after an interruption.* |
 | R25 | "Published" or "merged" is reported only after reading it back from the forge |
 | R26 | Factonio acts only on the registered repository and its configured destination. *Until the ledger: your own land command also accepts a repository that is not registered.* |
 | R27 | Landing one change never silently strands the changes stacked on it |

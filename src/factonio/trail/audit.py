@@ -229,7 +229,7 @@ def _base_branch(evidence: Any) -> Optional[str]:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _resolver(raw: sqlite3.Row, row: Optional[dict[str, Any]] = None) -> _Resolver:
+def _resolver(raw: Any, row: Optional[dict[str, Any]] = None) -> _Resolver:
     evidence = (row_to_dict(raw) if row is None else row)["evidence"]
     cards, prs = _archived_scope(raw["decision"], raw["result"], evidence)
     return _Resolver(
@@ -543,15 +543,16 @@ def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any],
 
     ``built``: those rows' resolvers, already in ``(ts, seq)`` order (read in the caller's snapshot)."""
     index: _ResolverIndex = {}
-    if built is not None:
-        for r in built:
+    if built is None:
+        sql = f"SELECT rowid AS _seq, * FROM decisions{_RESOLVER_WHERE} ORDER BY ts ASC, rowid ASC"
+        built = [_resolver(raw) for raw in conn.execute(sql, _RESOLVER_PARAMS) if raw["id"] not in superseded]
+    for r in built:
+        index.setdefault(r.scope[0], []).append(r)
+    for receipt in facade()._publications(complete=True):
+        if _evidence_pr_number(receipt["evidence"]):
+            r = _resolver(dict(receipt, _seq=receipt["seq"]), receipt)
             index.setdefault(r.scope[0], []).append(r)
-        return {ws: _ordered(rs) for ws, rs in index.items()}
-    for raw in conn.execute(f"SELECT rowid AS _seq, * FROM decisions{_RESOLVER_WHERE} ORDER BY ts ASC, rowid ASC",
-                            _RESOLVER_PARAMS).fetchall():
-        if raw["id"] not in superseded:
-            r = _resolver(raw)
-            index.setdefault(r.scope[0], []).append(r)
+            index[r.scope[0]].sort(key=lambda item: (item.ts, item.seq))
     return {ws: _ordered(rs) for ws, rs in index.items()}
 
 
@@ -617,6 +618,13 @@ def audit_trail_on_conn(
     else:
         findings = _streamed_findings(conn, superseded, active, picked or set())
 
+    for receipt in facade()._publications(complete=True):
+        if all(not value or receipt.get(key) == value for key, value in
+               (("workstream", workstream), ("repo_slug", resolve_repo_slug(repo)), ("phase", phase), ("card_id", card_id))):
+            projected: Any = dict(receipt, _seq=receipt["seq"], evidence_json=None)
+            findings.extend(_row_findings(projected, {}, receipt))
+            rows.append(receipt)
+            active.append(receipt)
     counts = {kind: sum(1 for f in findings if f["kind"] == kind) for kind in AUDIT_FINDING_KINDS}
     return {
         "ok": True,
@@ -817,27 +825,10 @@ def merged_prs_from_trail(
     return {t: _dedupe_merged(v) for t, v in out.items()}
 
 
-_PUBLISHED_CHANGES_SQL = (
-    "SELECT d.{ws} AS workstream, d.decision, d.evidence_json FROM decisions d "
-    "WHERE d.decision IN ('publish_change', 'publish_pr') AND d.result = 'published' "
-    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
-    "ORDER BY d.ts DESC, d.rowid DESC"
-)
-
-
-def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
-    """``{"repo", "branch", "base_branch", "head_sha", "change_id", "url"}`` of one published ``publish_change`` (or
-    historical ``publish_pr``) row; ``None`` unless the change id is a positive int and repo / branch / head are valid.
-
-    ``base_branch`` is ``None`` when absent or invalid; ``url`` is kept only when it is the forge URL of that change."""
-    try:
-        ev = json.loads(row["evidence_json"] or "{}")
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(ev, dict):
-        return None
-    historical = row["decision"] == "publish_pr"
-    number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
+def _published_entry(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """A numbered publication with a valid repository, branch and head."""
+    ev = row["evidence"]
+    number = ev.get("change_id")
     if type(number) is not int or number < 1:
         return None
     try:
@@ -859,18 +850,10 @@ def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dic
 def published_changes_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{workstream: [published entry, ...]}`` (`_published_entry`) from non-superseded ``publish_change`` /
-    historical ``publish_pr`` rows with ``result = 'published'``, newest first, one per ``(repo, branch, head_sha)``.
+    """Newest ledger publication per exact target. An unscoped receipt needs an exact match too."""
 
-    A row belongs to a workstream by its own ``workstream`` column or, when that is blank (a CLI publish without
-    ``--workstream``), to every requested workstream; consumers still require an exact target match. Strictly
-    read-only: an absent or unreadable `trail.db` yields ``{}``.
-    """
     wanted = wanted_workstreams(workstreams)
-    if not wanted:
-        return {}
-    rows = read_rows_ro(resolve_db_path(db_path), _PUBLISHED_CHANGES_SQL, [], conn)
-    if rows is None:
+    if not wanted or not (rows := facade()._publications(complete=True)):
         return {}
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     seen: dict[str, set[tuple[str, str, str]]] = {t: set() for t in wanted}

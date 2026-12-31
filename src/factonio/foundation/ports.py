@@ -112,8 +112,7 @@ class CreateChangeReq:
 
 @dataclass(frozen=True)
 class ChangeSummary(ChangeEndpoints):
-    """One listed or created Change. ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that
-    as a fork."""
+    """One listed or created Change. Treat ``is_cross_repository=None`` (unknown) as a fork."""
 
     change_id: ChangeId
     head_branch: str
@@ -124,6 +123,7 @@ class ChangeSummary(ChangeEndpoints):
     url: Optional[str] = None
     state: str = "open"
     is_cross_repository: Optional[bool] = None
+    description: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")

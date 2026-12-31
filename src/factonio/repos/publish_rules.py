@@ -101,13 +101,24 @@ CREATE_CAUSES: Mapping[str, str] = {
     "denied": "{forge} denied permission to open a {change} on {repo}.",
     "not_found": _COULD_NOT + "it did not find {repo}, or this account cannot see it.",
     "rejected": "{forge} rejected the {change} (HTTP {status}).",
+    "no_drafts": _COULD_NOT + "{repo} does not support drafts.",
+    "too_long": _COULD_NOT + "its title or description is too long.",
 }
 # The causes that prove that no Change was opened. After any other the request may have arrived, or may still.
 NOT_OPENED = frozenset({
     "not_installed", "not_started", "not_prepared", "signed_out", "rate_limited", "existing", "missing_ref", "no_commits",
-    "denied", "not_found", "rejected",
+    "denied", "not_found", "rejected", "no_drafts", "too_long",
 })
 Cause = tuple[str, Optional[int]]  # a `CREATE_CAUSES` code and its HTTP status or exit code
+
+
+def push_refused(code: int, output: str) -> bool:
+    """A per-ref rejection or an access failure, not a connection lost during delivery."""
+    status = re.search(r"^\s*! .*\[(?:remote )?rejected\](.*)$", output, re.MULTILINE)
+    if status:
+        return not re.search("stale info|already exists", status[1], re.I)
+    return (code > 0 and not re.search(r"timed out|connection |hung up|disconnect|broken pipe|\beof\b|remote failure|failed to report", output, re.I)
+            and bool(re.search(r"authentication failed|permission denied|repository not found|returned error: 4(?!08)\d\d", output, re.I)))
 
 _GH_SIGNED_OUT = 4  # `gh help exit-codes`
 _SPAWN_FAILED = 128  # `git_cli.run_command` with ``capture_errors``: its own error text, which may repeat the command
@@ -163,6 +174,16 @@ def failed_cause(returncode: int, output: str) -> Cause:
     if said is not None:
         return said
     return (_STATUS_CAUSES.get(statuses[0], "rejected"), statuses[0]) if statuses else ("unknown", returncode)
+
+
+def github_failure(returncode: int, stderr: str, stdout: str) -> Cause:
+    if returncode == 1 and not stdout.strip():
+        prefix = r"(?:pull request create failed: )?(?:GraphQL: )?"
+        if re.fullmatch(prefix + r"Draft pull requests are not supported in this repository\. \(createPullRequest\)", stderr.strip()):
+            return "no_drafts", None
+        if re.fullmatch(prefix + r"(?:Title|Body) is too long \(maximum is \d+ characters\) \(createPullRequest\)", stderr.strip()):
+            return "too_long", None
+    return failed_cause(returncode, f"{stderr}\n{stdout}".strip())
 
 
 def raised_cause(exc: BaseException) -> Cause:

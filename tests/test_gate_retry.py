@@ -469,9 +469,8 @@ class TestGateEvidence(GateCase):
         return f"{lanes['code']}#1", head
 
     def _published(self, head, change=7, **fields):
-        from factonio import trail
-
-        trail.log_decision("publish_change", repo_slug="acme-svc", workstream=WS, phase="publish", why="link", result="published",
+        from tests._publication import publication
+        publication(repo_slug="acme-svc", workstream=WS, phase="publish", why="link", result="published",
                            evidence={"repo": REPO, "change_id": change, "branch": "feat/x", "base_branch": "main",
                                      "head_sha": head, **fields})
 

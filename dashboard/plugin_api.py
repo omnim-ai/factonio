@@ -381,7 +381,7 @@ def approve_repo_harness(slug: str, payload: Any = Body(None), profile: Optional
 @router.post("/publish-change")
 def publish_change_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Publish a locally verified branch at its exact verified SHA (explicit human confirmation)."""
-    return _change_actions.publish_change(payload)
+    return _change_actions.publish_change(_owner_gates.refuse_worker(), payload)
 
 
 @router.post("/changes/{slug}/{change_id}/refresh-gate")

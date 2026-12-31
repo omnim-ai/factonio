@@ -33,10 +33,16 @@ def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def cli_caller() -> Any:
+    from ..runtime import decision_host as dh
+
+    return dh.cli_caller(interactive=_interactive())
+
+
 def _owner_caller(as_json: bool) -> Any:
     from ..runtime import decision_host as dh
 
-    caller = dh.cli_caller(interactive=_interactive())
+    caller = cli_caller()
     verdict = caller_verdict(caller, dh.support())
     if not verdict.allowed:
         emit_error_and_exit(f"{verdict.reason} Nothing was recorded.", as_json)

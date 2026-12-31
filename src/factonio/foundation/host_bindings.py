@@ -105,6 +105,10 @@ def require_archive_board(workstream: str, here: str) -> None:
     _ARCHIVE_GATE[0](workstream, here)
 
 
+# Repositories expose publish_pr; only the orchestrator can admit and run an action.
+submit_publication: Callable[..., dict[str, Any]]
+
+
 _PLUGIN_LLM_LOCK = threading.Lock()
 _PLUGIN_LLM: dict[str, Any] = {"llm": None}
 

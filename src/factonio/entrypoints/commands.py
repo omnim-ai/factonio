@@ -334,6 +334,7 @@ def _parser_publish_change(sub: Any) -> Any:
 def _handle_publish_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("publish-change", as_json)
     from ..repos import publish_pr
+    from .commands_decision_host import cli_caller
 
     res = publish_pr(
         args.repo,
@@ -347,7 +348,7 @@ def _handle_publish_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
         remote=args.remote,
         workstream=args.workstream,
         card_id=args.card_id,
-        actor="cli",
+        actor="cli", caller=cli_caller(),
     )
     if as_json:
         emit_json(res)

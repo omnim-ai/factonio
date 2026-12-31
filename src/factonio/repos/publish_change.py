@@ -1,673 +1,481 @@
-"""Exact-SHA publishing (``publish_change`` rows): push a verified local branch by SHA and open its Change with
-live readback, routed per forge (GitHub ``gh``; GitLab through the Forge Adapter)."""
+"""Publish the exact reviewed commit. Read both effects before choosing a missing write."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
-from ..config.config import get_repo, single_line
-from ..foundation.git_cli import git_err
+from .. import ledger
+from ..config.config import get_repo, resolve_publish_policy, single_line
+from ..foundation import host_bindings
 from ..foundation.ports import ChangeCreatedError, CreateChangeReq
 from ..foundation.validators import (
-    normalize_repo,
-    validate_branch_field,
-    validate_default_branch,
-    validate_full_sha,
-    validate_git_ref_name,
-    validate_repo_path,
+    is_full_sha, normalize_repo, validate_branch_field, validate_default_branch, validate_full_sha,
+    validate_git_ref_name, validate_repo_path, validate_workstream_slug,
 )
-from ..foundation.vocabulary import contains_holdout_reference
+from ..foundation.vocabulary import StateUnknown, contains_holdout_reference
+from ..ledger.events import stored_text
+from ..verification.decision_host import Caller, terms_digest
 from ..verification.land_gate import approval_status, publish_authorization
-from . import publish_rules as remote_core
+from . import publish_rules as rules
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
 from .git_ops import (
-    gh_call_kwargs,
-    gh_repo_arg,
-    is_configured_remote,
-    is_local_only_repo,
-    local_only_error,
-    repo_host,
-    validate_remote,
-    verify_commit,
+    gh_call_kwargs, gh_repo_arg, is_configured_remote, is_local_only_repo, local_only_error, repo_host,
+    validate_remote, verify_commit,
 )
 from .pause_gate import delivery_held, forge_pause_refusal
-from .pr_gate import comment_id
 from .publish_body import read_confined_body_file
-from .publish_remote import check_base, push_commit
+from .publish_remote import check_base, push_commit, push_destination
 from .publish_verify import local_round_id, local_verification_refusal
 from .specialist_clearance import SpecialistClearance
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 
-
-# Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
+_FIELDS = "number,url,headRefOid,baseRefName,state,isDraft,headRefName,isCrossRepository,headRepository,headRepositoryOwner,body"
+Row = dict[str, Any]
 
 
-
-_PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
-_WHY_MAX_CHARS = 2000  # a creation failure names long refs several times: keep its whole explanation
-_PUBLISH_EVIDENCE_KEYS = (
-    "repo", "branch", "base_branch", "head_sha", "expected_head_sha", "change_id", "url", "draft", "worktree_cleanup",
-)
+def _echo(value: Any) -> str:
+    return value.encode("utf-8", "replace").decode().replace("\0", "") if isinstance(value, str) else ""
 
 
-def _echo(value: Any) -> Optional[str]:
-    """Bounded echo of caller input into results/trail evidence before it is validated."""
-    # Lone surrogates are replaced and NULs dropped so a refusal can still be written to trail.db.
-    if not isinstance(value, str):
-        return None
-    return value[:200].encode("utf-8", "replace").decode("utf-8").replace("\x00", "")
+def _pin(entry: Row, destination: str | None) -> str:
+    # Never store a checkout path, URL rewrite or credential.
+    return hashlib.sha256(json.dumps([str(repo_identity(entry)), entry.get("path"), entry.get("default_branch"),
+                                      destination]).encode()).hexdigest()
 
 
-def _trail_safe(value: Any) -> str:
-    """Untruncated UTF-8-safe, NUL-free form of a trail context field; non-strings become ``""``."""
-    if not isinstance(value, str):
-        return ""
-    return value.encode("utf-8", "replace").decode("utf-8").replace("\x00", "")
+def _checkout(spec: str) -> tuple[Row, Path]:
+    entry = get_repo(spec)
+    if entry is None:
+        raise ValueError(f"Repository {spec!r} is not registered with Factonio")
+    validate_repo_path(entry.get("repo"))
+    if is_local_only_repo(entry):
+        raise ValueError(local_only_error(entry, "publish (git push + PR)"))
+    repo_forge_id(entry)
+    repo_host(entry)
+    cwd = entry_checkout(entry)
+    if cwd is None:
+        raise ValueError(f"Local checkout for {entry['repo']} is not registered or missing")
+    return entry, cwd
 
 
-def _validate_git_ref_name(cwd: Path, name: str, field: str) -> None:
-    """Refuse anything git would not accept as a plain branch name (via the ``_run_git`` seam)."""
-    validate_git_ref_name(cwd, name, field, run_git=_facade._run_git)
+def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance) -> None:
+    branch, sha, base, repo = d["branch"], d["head"], d["base"], d["repo"]
+    ws = d["workstream"] or None
+    r["check"] = "missing_branch"
+    head = verify_commit(cwd, f"refs/heads/{branch}")
+    if not head:
+        raise ValueError(f"Local branch refs/heads/{branch} does not exist in {cwd}")
+    r["head_sha"] = head.lower()
+    consent = d["consent"]
+    if head.lower() != sha:
+        r["check"] = publish_authorization(head_status="stale", local_verified=False, specialist_state="blocked", **consent).check
+        raise ValueError(f"HEAD drift: refs/heads/{branch} is at {head}, expected verified {sha}")
+    r["check"] = "unknown_remote"
+    if not is_configured_remote(cwd, d["remote"]):
+        raise ValueError(f"remote {d['remote']!r} is not a configured git remote in {cwd}; refusing to push")
+    refusal, status = local_verification_refusal(repo, branch, sha, base, ws)
+    r["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
+    round_id = local_round_id(status, branch=branch, workstream=ws)
+    review = clearance.decide(lambda: specialist_review(repo, {"branch": branch}, live_head=sha,
+                                                        target_base=base, verify_round_id=round_id))
+    if review_applies(review):
+        r.update(specialist_row_evidence(review), specialist_review=review)
+    initial = d.get("initial", {}).get("specialist_review", {})
+    if initial and initial.get("generation") != review.get("generation") and review["state"] == "pass":
+        r["check"] = "specialist_review"
+        raise ValueError("The required specialist evidence changed after authorization.")
+    decision = publish_authorization(head_status="exact", local_verified=refusal is None, specialist_state=review["state"], **consent)
+    if not decision.allowed:
+        r["check"] = decision.check
+        if decision.check == "specialist_review":
+            raise ValueError(f"Specialist review blocks publishing: {review['reason']}")
+        raise ValueError(refusal if refusal and decision.check == "local_verification" else decision.reason)
+    shadows = [f"refs/{prefix}{sha}" for prefix in ("", "tags/", "heads/", "remotes/")]
+    refs = _facade._run_git(["for-each-ref", "--format=%(refname)", *shadows], cwd=cwd, timeout=30)
+    if refs.returncode or refs.stdout.strip():
+        r["check"] = "ambiguous_ref"
+        raise ValueError(f"Cannot exclude a local ref named after {sha}; git push could send its tip")
+    r.pop("check", None)
 
 
-def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_slug: str,
-                    workstream: Optional[str], card_id: Optional[str], actor: Optional[str]) -> None:
-    """Append the publish decision, including refusals."""
-    from ..trail import record_transition
-
-    evidence: dict[str, Any] = {k: result.get(k) for k in _PUBLISH_EVIDENCE_KEYS}
-    if "remote" in result:
-        evidence["remote"] = result["remote"]
-    evidence.update(specialist_row_evidence(result.get("specialist_review")))
-    # The `gate` artifact keeps every row (refusals included) auditable as a high-stakes decision.
-    evidence["gate"] = {
-        "check": reason,
-        "pushed": bool(result.get("pushed")),
-        "created": bool(result.get("created")),
-        "published": bool(result.get("published")),
-    }
-    if outcome == "published":
-        why = f"Published change {result.get('change_id')} at verified HEAD {result.get('head_sha')}"
-    else:
-        why = str(result.get("error") or f"publish {outcome}")
-    # Sanitized independently of preflight so the row lands even when these fields were the bad input.
-    record_transition(
-        "publish_change",
-        workstream=_trail_safe(workstream),
-        repo_slug=repo_slug,
-        phase="publish",
-        card_id=_trail_safe(card_id),
-        actor=_trail_safe(actor).strip() or "orchestrator",
-        why=why[:_WHY_MAX_CHARS],
-        evidence=evidence,
-        result=outcome,
-    )
+def _description(cwd: Path, r: Row, body: str | None, body_file: str | None) -> str:
+    if body_file is None:
+        return body or ""
+    if not body_file.strip():
+        raise ValueError("body_file must be a non-empty path")
+    try:
+        text = read_confined_body_file(cwd, body_file)
+    except (ValueError, OSError) as exc:
+        r["check"] = "body_file_unreadable"
+        raise ValueError(f"cannot read body_file {body_file!r} inside the repository checkout: {exc}") from exc
+    _facade._require_clean_str(text, "body_file content")
+    return text
 
 
-_Finish = Callable[..., dict[str, Any]]
-
-
-def _publish_preflight(
-    result: dict[str, Any],
-    repo_spec: str,
-    branch: str,
-    *,
-    expected_head_sha: str,
-    title: str,
-    body: Optional[str],
-    body_file: Optional[str],
-    base_branch: Optional[str],
-    draft: bool,
-    remote: str,
-    workstream: Optional[str],
-    card_id: Optional[str],
-    actor: Optional[str],
-) -> tuple[str, str, str, str, str, Optional[str]]:
-    for field, value, optional in (
-        ("repo", repo_spec, False), ("branch", branch, False), ("expected_head_sha", expected_head_sha, False),
-        ("title", title, False), ("body", body, True), ("body_file", body_file, True),
-        ("base_branch", base_branch, True), ("remote", remote, False),
-        ("workstream", workstream, True), ("card_id", card_id, True),
-    ):
-        _facade._require_clean_str(value, field, optional=optional)
+def _prepare(d: Row, r: Row, spec: str, branch: str, sha: str, title: str, body: str | None, body_file: str | None,
+             base: str | None, draft: bool, remote: str, ws: str | None, card: str | None, actor: str | None) -> None:
+    r["check"] = "invalid_input"
+    for key, value in (("repo", spec), ("branch", branch), ("expected_head_sha", sha), ("title", title), ("remote", remote)):
+        _facade._require_clean_str(value, key)
+    for key, optional in (("body", body), ("body_file", body_file), ("base_branch", base), ("workstream", ws), ("card_id", card)):
+        _facade._require_clean_str(optional, key, optional=True)
     _facade._require_clean_str(actor, "actor", optional=True, non_empty=True)
-    spec = repo_spec.strip()
-    if not spec:
+    if not spec.strip():
         raise ValueError("repo must be a registered slug or 'owner/repo'")
-    if not isinstance(draft, bool):
+    if type(draft) is not bool:
         raise ValueError(f"draft must be a boolean; got {type(draft).__name__}")
-    clean_branch = validate_branch_field(branch, "branch")
-    result["branch"] = clean_branch
-    clean_remote = validate_remote(remote)
-    sha = validate_full_sha(expected_head_sha)
-    result["expected_head_sha"] = sha
-    clean_title = single_line(title) if isinstance(title, str) else ""
-    if not clean_title:
+    branch = validate_branch_field(branch, "branch")
+    remote, sha = validate_remote(remote), validate_full_sha(sha)
+    r.update(branch=branch, expected_head_sha=sha)
+    if not (title := single_line(title)):
         raise ValueError("title must be a non-empty single line")
     if body is not None and body_file is not None:
         raise ValueError("pass either body or body_file, not both")
-    clean_base = validate_branch_field(base_branch, "base_branch") if base_branch is not None else None
-    return spec, clean_branch, clean_remote, sha, clean_title, clean_base
+    if base is not None:
+        base = validate_branch_field(base, "base_branch")
+    if ws:
+        validate_workstream_slug(ws)
+    _target(d, r, spec, ws, branch, sha, title, body, body_file, base, remote, draft)
 
 
-def _publish_body_text(
-    finish: _Finish, body: Optional[str], body_file: Optional[str], cwd: Path,
-) -> tuple[str, Optional[dict[str, Any]]]:
-    """The PR body: inline ``body``, or (CLI ``--body-file``) a regular non-symlink, non-hidden file confined to the
-    registered checkout ``cwd`` (a relative path below it)."""
-    if body_file is not None:
-        if not (isinstance(body_file, str) and body_file.strip()):
-            return "", finish("refused", "invalid_input", f"body_file must be a non-empty path; got {_echo(body_file)!r}")
-        try:
-            body_text = read_confined_body_file(cwd, body_file)
-        except (OSError, ValueError) as exc:
-            return "", finish("refused", "body_file_unreadable",
-                              f"cannot read body_file {_echo(body_file)!r} inside the repository checkout: {exc}")
-    else:
-        body_text = body or ""
+def _target(d: Row, r: Row, spec: str, ws: str | None, branch: str, sha: str, title: str, body: str | None,
+            body_file: str | None, base: str | None, remote: str, draft: bool) -> None:
+    r["check"] = "unregistered_repo"
     try:
-        _facade._require_clean_str(body_text, "body_file content" if body_file is not None else "body")
-    except ValueError as exc:
-        return "", finish("refused", "invalid_input", str(exc))
-    return body_text, None
-
-
-def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Optional[dict[str, Any]]:
-    """Refuse a PR title or body that references Holdouts before anything is pushed or created."""
-    if contains_holdout_reference(title) or contains_holdout_reference(body_text):
-        return finish("refused", "information_barrier",
-                      "PR title or body references hidden verification scenarios (Information Barrier); refusing to "
-                      "publish")
-    return None
-
-
-def _publish_authorization_refusal(
-    finish: _Finish, result: dict[str, Any], *, full_repo: str, branch: str, sha: str, target_base: str,
-    workstream: Optional[str], consent: dict[str, Any], clearance: SpecialistClearance,
-) -> Optional[dict[str, Any]]:
-    """Refuse unless `publish_authorization` allows: the exact ``(repo, branch, head_sha)`` passed local verification
-    against ``target_base`` and the ``consent`` facts (publish policy and approval) authorize the publish."""
-    refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
-    result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
-                                                          "base_branch")}
-    head, round_id = result.get("head_sha"), local_round_id(status, branch=branch, workstream=workstream)
-    review = clearance.decide(lambda: specialist_review(full_repo, {"branch": branch}, live_head=head,
-                                                        target_base=target_base, verify_round_id=round_id))
-    if review_applies(review):
-        result["specialist_review"] = review
-    decision = publish_authorization(head_status="exact" if result.get("head_sha") == sha else "stale",
-                                     local_verified=refusal is None, specialist_state=review["state"], **consent)
-    if decision.allowed:
-        return None
-    if decision.check == "local_verification" and refusal is not None:
-        return finish("refused", "local_verification", refusal)
-    if decision.check == "specialist_review":
-        return finish("refused", "specialist_review", f"Specialist review blocks publishing: {review['reason']}")
-    return finish("refused", decision.check, decision.reason)
-
-
-def _apply_normalized_repo(result: dict[str, Any], spec: str, repo_slug: str) -> str:
-    try:
-        result["repo"], repo_slug = normalize_repo(spec)
+        entry, cwd = _checkout(spec.strip())
     except ValueError:
-        pass
-    return repo_slug
+        entry = get_repo(spec.strip()) or {}
+        if entry:
+            r["check"] = "local_only" if is_local_only_repo(entry) else "missing_checkout" if not entry_checkout(entry) else "invalid_input"
+            r["repo"], d["slug"] = entry.get("repo"), entry.get("slug", "")
+        else:
+            r["repo"], d["slug"] = normalize_repo(spec.strip())
+        raise
+    repo = r["repo"] = entry["repo"]
+    d["slug"] = entry["slug"]
+    if paused := forge_pause_refusal(ws, repo, branch, "publishing"):
+        r.update(paused, check=paused.get("blocked_by", "workstream_paused"))
+        d["workstream"] = paused.get("workstream") or ""
+        raise ValueError(paused["error"])
+    r["check"] = "invalid_input"
+    body = _description(cwd, r, body, body_file)
+    if contains_holdout_reference(title) or contains_holdout_reference(body):
+        r["check"] = "information_barrier"
+        raise ValueError("PR title or body references hidden verification scenarios (Information Barrier); refusing to publish")
+    base = base or validate_default_branch(str(entry.get("default_branch") or "main"))
+    r.update(base_branch=base, remote=remote)
+    for field, name in (("branch", branch), ("base_branch", base)):
+        validate_git_ref_name(cwd, name, field, run_git=_facade._run_git)
+    if branch == base:
+        r["check"] = "branch_is_base"
+        raise ValueError(f"Refusing to publish {branch!r}: it is the target base branch; publish a feature branch")
+    d.update(repo=repo, branch=branch, head=sha, base=base, title=title, body=body, draft=draft, remote=remote,
+             marker=f"Publication: {secrets.token_hex(16)}")
+    if any(stored_text(v, "system") != v for v in d.values() if isinstance(v, str)):
+        raise ValueError("The publication contains private text that cannot be recorded.")
+    _verify(d, r, cwd, SpecialistClearance())
+    d["target"] = _pin(entry, push_destination(entry, cwd, remote))
 
 
-def _publish_target_base(
-    finish: _Finish,
-    result: dict[str, Any],
-    entry: dict[str, Any],
-    cwd: Path,
-    clean_branch: str,
-    clean_base: Optional[str],
-) -> tuple[str, Optional[dict[str, Any]]]:
+def publish_pr(repo_spec: str, branch: str, *, expected_head_sha: str, title: str, body: str | None = None,
+               body_file: str | None = None, base_branch: str | None = None, draft: bool = False, remote: str = "origin",
+               workstream: str | None = None, card_id: str | None = None, actor: str | None = "orchestrator",
+               publish_policy: str = "auto", approved_head_sha: str | None = None, agent: bool = False,
+               caller: Caller | None = None) -> Row:
+    r: Row = dict(ok=False, published=False, pushed=False, created=False, refused=False, repo=None, change_id=None,
+                  url=None, head_sha=None, expected_head_sha=_echo(expected_head_sha) or None, branch=_echo(branch) or None,
+                  base_branch=_echo(base_branch) or None, draft=draft if type(draft) is bool else None, state=None)
+    d: Row = dict(kind="publish", slug=_echo(repo_spec).strip(), card_id=_echo(card_id), workstream=_echo(workstream),
+                  surface="orchestrator" if agent else _echo(actor).strip() or "orchestrator", agent=agent,
+                  consent=dict(publish_policy=publish_policy, approval=approval_status(approved_head_sha, expected_head_sha)))
     try:
-        target_base = clean_base or validate_default_branch(str(entry.get("default_branch") or "main"))
-    except ValueError as exc:
-        return "", finish("refused", "invalid_input", str(exc))
-    result["base_branch"] = target_base
-    try:
-        _facade._require_clean_str(target_base, "base_branch")
-        _validate_git_ref_name(cwd, clean_branch, "branch")
-        _validate_git_ref_name(cwd, target_base, "base_branch")
-    except ValueError as exc:
-        return "", finish("refused", "invalid_input", str(exc))
-    except (OSError, subprocess.SubprocessError) as exc:
-        return "", finish("refused", "git_unavailable", f"cannot validate branch names: {exc}")
-    if clean_branch == target_base:
-        return "", finish(
-            "refused", "branch_is_base",
-            f"Refusing to publish {clean_branch!r}: it is the target base branch; publish a feature branch",
-        )
-    return target_base, None
+        with delivery_held(None) as stale:
+            if stale:
+                return {**r, "refused": True, **stale}
+            try:
+                _prepare(d, r, repo_spec, branch, expected_head_sha, title, body, body_file, base_branch, draft,
+                         remote, workstream, card_id, actor)
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                r.update(refused=True, error=str(exc))
+            if r.get("blocked_by") == "state_unknown":
+                return r
+            return host_bindings.submit_publication({**d, "initial": r}, caller)
+    except (StateUnknown, ValueError, PermissionError) as exc:
+        return {**r, "ok": False, "published": False, "recorded": False, "check": "record_failed",
+                "error": f"Could not record publication: {exc}"}
 
 
-def _publish_check_local(
-    finish: _Finish, result: dict[str, Any], cwd: Path, clean_branch: str, clean_remote: str, sha: str,
-    consent: dict[str, Any],
-) -> Optional[dict[str, Any]]:
-    try:
-        local_head = verify_commit(cwd, f"refs/heads/{clean_branch}")
-    except (OSError, subprocess.SubprocessError) as exc:
-        return finish("refused", "git_unavailable", f"cannot inspect local branch: {exc}")
-    if not local_head:
-        return finish("refused", "missing_branch", f"Local branch refs/heads/{clean_branch} does not exist in {cwd}")
-    result["head_sha"] = local_head.lower()
-    # Neither local verification nor the specialist review is read yet (fail closed): only a head drift, ordered
-    # first, decides here.
-    head_status = "exact" if local_head.lower() == sha else "stale"
-    if publish_authorization(head_status=head_status, local_verified=False, specialist_state="blocked",
-                             **consent).check == "head_drift":
-        return finish(
-            "refused", "head_drift",
-            f"HEAD drift: refs/heads/{clean_branch} is at {local_head}, expected verified {sha}",
-        )
-
-    try:
-        configured = is_configured_remote(cwd, clean_remote)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return finish("refused", "git_unavailable", f"cannot list git remotes: {exc}")
-    if not configured:
-        return finish(
-            "refused", "unknown_remote",
-            f"remote {clean_remote!r} is not a configured git remote in {cwd}; refusing to push",
-        )
-    return None
+def _gh(entry: Row, args: list[str]) -> Any:
+    host = repo_host(entry)
+    proc = _facade._run_gh(["pr", *args, "--repo", gh_repo_arg(entry["repo"], host), "--json", _FIELDS],
+                           **gh_call_kwargs(host, timeout=30))
+    if proc.returncode:
+        raise ValueError("Cannot read the pull requests.")
+    return json.loads(proc.stdout)
 
 
-def _shadow_refusal(finish: _Finish, cwd: Path, sha: str) -> Optional[dict[str, Any]]:
-    # Git matches a push source against local ref names (git-rev-parse(1) rules) before object ids, so a ref named
-    # like the SHA would push its own tip instead of the approved commit.
-    shadows = [f"refs/{sha}", f"refs/tags/{sha}", f"refs/heads/{sha}", f"refs/remotes/{sha}"]
-    try:
-        refs = _facade._run_git(["for-each-ref", "--format=%(refname)", *shadows], cwd=cwd, timeout=30)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return finish("refused", "git_unavailable", f"cannot list local refs: {exc}")
-    if refs.returncode != 0:
-        return finish("refused", "git_unavailable", git_err(refs, "for-each-ref"))
-    if refs.stdout.strip():
-        return finish("refused", "ambiguous_ref",
-                      f"A local ref is named after {sha}; git push would send its tip, not the verified commit")
-    return None
+def _listed(entry: Row, branch: str) -> list[Row]:
+    if is_github(entry):
+        rows = _gh(entry, ["list", "--state", "all", "--head", branch, "--limit", "1000"])
+        if not isinstance(rows, list) or len(rows) >= 1000:
+            raise ValueError("Incomplete pull request list.")
+        return rows
+    ident = repo_identity(entry)
+    changes = repo_forge(entry).list_changes(ident, checkout=entry_checkout(entry), head_branch=branch)
+    return [dict(number=c.change_id, url=c.url, headRefOid=c.head_sha, baseRefName=c.base_branch, state=c.state.upper(),
+                 isDraft=c.draft, headRefName=c.head_branch, isCrossRepository=c.is_cross_repository,
+                 headRepository={"nameWithOwner": c.source_repo}, body=c.description) for c in changes
+            if not (c.is_cross_repository and c.source_project_id and c.target_project_id and
+                    c.source_project_id != c.target_project_id)]
 
 
-def _publish_destination(
-    finish: _Finish, result: dict[str, Any], entry: dict[str, Any], cwd: Path, *, remote: str, sha: str,
-    target_base: str,
-) -> tuple[str, Optional[dict[str, Any]]]:
-    """Where the verified commit is pushed, once ``target_base`` is confirmed there."""
-    stop = _shadow_refusal(finish, cwd, sha)
-    if stop is not None:
-        return "", stop
-    result["remote"] = remote
-    repo = str(result["repo"])
-    state, destination = check_base(entry, cwd, remote, target_base)
-    if state == remote_core.MISSING:
-        return "", finish("refused", "base_missing", remote_core.base_missing_error(target_base, repo))
-    if state != remote_core.PRESENT or destination is None:
-        return "", finish("error", "base_check_failed", remote_core.check_failed_error(target_base, repo))
-    return destination, None
+def _same_repo(pr: Row, entry: Row, branch: str) -> bool:
+    """Exclude only proven forks. A contradictory source cannot prove absence."""
+    n = pr["number"]
+    if (type(n) is not int or n <= 0 or pr["url"] != repo_forge(entry).change_url(repo_identity(entry), n)
+            or pr["headRefName"] != branch or type(pr["isCrossRepository"]) is not bool):
+        raise ValueError("Invalid request identity.")
+    source, login = pr["headRepository"], pr.get("headRepositoryOwner") or {}
+    full = source.get("nameWithOwner") or ""
+    named = f"{login.get('login')}/{source.get('name')}" if login.get("login") and source.get("name") else ""
+    if full and named and full.lower() != named.lower():
+        raise ValueError("Contradictory request source.")
+    if not full and not named or ((full or named).lower() == entry["repo"].lower()) == pr["isCrossRepository"]:
+        raise ValueError("Unconfirmed request source.")
+    return not pr["isCrossRepository"]
 
 
-def _finish_create_failed(finish: _Finish, result: dict[str, Any], cause: remote_core.Cause, *,
-                          github: bool) -> dict[str, Any]:
-    """No confirmed Change came of the push: the pushed branch stays, and the one row names it and ``cause``. A result that
-    tracks ``unconfirmed`` effects keeps this one open unless ``cause`` proves that no Change was opened."""
-    if "unconfirmed" in result:
-        result["unconfirmed"] = cause[0] not in remote_core.NOT_OPENED
-    return finish("error", "create_failed", remote_core.create_failed_error(
-        cause, github=github, repo=str(result["repo"]), base=str(result["base_branch"]), remote=str(result["remote"]),
-        branch=str(result["branch"])))
+def _valid(pr: Row) -> bool:
+    return (pr["state"] in ("OPEN", "CLOSED", "MERGED") and type(pr["isDraft"]) is bool
+            and is_full_sha(pr["headRefOid"]) and isinstance(pr["body"], str)
+            and validate_branch_field(pr["baseRefName"], "base") == pr["baseRefName"])
 
 
-def _publish_create(
-    body_text: str,
-    *,
-    full_repo: str,
-    target_base: str,
-    clean_branch: str,
-    clean_title: str,
-    draft: bool,
-    host: Optional[str] = None,
-) -> tuple[Any, remote_core.Cause]:
-    """``(successful gh pr create result, _)``, or ``(None, why it failed)``."""
-    tmp_path: Optional[str] = None
+def _create(entry: Row, d: Row) -> tuple[int | None, rules.Cause | None]:
+    body = f"{d['body']}\n\n{d['marker']}"
+    if not is_github(entry):
+        try:
+            change = repo_forge(entry).create_change(CreateChangeReq(repo=repo_identity(entry), head_branch=d["branch"],
+                base_branch=d["base"], head_sha=d["head"], title=d["title"], body=body, draft=d["draft"], checkout=entry_checkout(entry)))
+            return int(change.change_id), None
+        except ChangeCreatedError as exc:
+            match = re.fullmatch(r"https://[^\s]+/merge_requests/([1-9]\d*)", exc.url or "")
+            return int(match[1]) if match and repo_forge(entry).change_url(repo_identity(entry), int(match[1])) == exc.url else None, None
+        except FORGE_ERRORS as exc:
+            return None, rules.raised_cause(exc)
+    host = repo_host(entry)
+    path = None
     try:
         try:
-            fd, tmp_path = _facade.tempfile.mkstemp(prefix="factonio-pr-body-", suffix=".md")
+            fd, path = _facade.tempfile.mkstemp(prefix="factonio-pr-body-", suffix=".md")
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(body_text)
-            args = [
-                "pr", "create", "--repo", gh_repo_arg(full_repo, host), "--base", target_base, "--head", clean_branch,
-                "--title", clean_title, "--body-file", tmp_path,
-            ]
+                fh.write(body)
         except (OSError, ValueError):
             return None, ("not_prepared", None)
-        if draft:
-            args.append("--draft")
+        args = ["pr", "create", "--repo", gh_repo_arg(d["repo"], host), "--base", d["base"], "--head", d["branch"],
+                "--title", d["title"], "--body-file", path, *(["--draft"] if d["draft"] else [])]
         created = _facade._run_gh(args, **gh_call_kwargs(host, timeout=60))
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        return None, remote_core.raised_cause(exc)
+        return None, rules.raised_cause(exc)
     finally:
-        if tmp_path:
+        if path:
             try:
-                os.unlink(tmp_path)
-            except OSError:  # never masks what became of the pushed branch
+                os.unlink(path)
+            except OSError:
                 pass
-    cause = remote_core.failed_cause(created.returncode, f"{created.stderr or ''}\n{created.stdout or ''}".strip())
-    return (created if created.returncode == 0 else None), cause
+    if created.returncode:
+        return None, rules.github_failure(created.returncode, created.stderr or '', created.stdout or '')
+    urls = {s.strip() for s in created.stdout.splitlines() if "://" in s}
+    match = re.fullmatch(r"https://\S+/pull/([1-9]\d*)", next(iter(urls), ""))
+    return int(match[1]) if match and urls == {repo_forge(entry).change_url(repo_identity(entry), int(match[1]))} else None, None
 
 
-def _publish_readback(full_repo: str, pr_ref: str, host: Optional[str] = None) -> tuple[Any, str]:
-    live: Any = None
-    detail = "invalid JSON"
-    try:
-        view = _facade._run_gh(
-            ["pr", "view", pr_ref, "--repo", gh_repo_arg(full_repo, host),
-             "--json", "number,url,headRefOid,baseRefName,state,isDraft"],
-            **gh_call_kwargs(host, timeout=30),
-        )
-        if view.returncode == 0:
-            live = json.loads(view.stdout or "")
+class Publication:
+    question: Row | None = None
+
+    def __init__(self, request: ledger.Event, events: list[ledger.Event]):
+        self.request, self.d = request, request.data
+        self.result = dict(self.d["initial"])
+        self.number = self.d.get("selected")
+        self.stage = ""
+        for e in events:
+            if e.type == "observation.recorded" and e.cause == request.id and e.data["kind"] != "waiting":
+                self.stage, self.number = e.data["kind"], e.data["number"]
+                self.result.update(e.data["progress"])
+
+    def stop(self, check: str, error: str, outcome: str = "refused") -> str:
+        self.result.update(check=check, error=error, refused=outcome == "refused", ok=False, published=False)
+        return outcome
+
+    def wait(self, check: str = "change_check_failed") -> str:
+        return self.stop(check, "Live readback failed: no pull requests found or the forge could not be read. "
+                         "Factonio will check again automatically.", "wait")
+
+    def unclear(self, number: int, reason: str) -> str:
+        d = self.d
+        subject = f"#{number}"
+        terms = {"question": f"Use {subject} for {d['repo']} from {d['branch']} into {d['base']} at {d['head']}?",
+                 "why": reason, "blocks": "Publication", "recommended": "leave", "options": [
+                    {"id": "use", "label": "Use", "consequence": "Confirm only this matching open request. Send nothing."},
+                    {"id": "leave", "label": "Leave", "consequence": "Stop without changing anything."}]}
+        self.question = dict(terms, kind="publication", digest=terms_digest(terms), repo=d["slug"], session="", number=number)
+        self.result.update(change_id=number, waiting_for_owner=True)
+        return self.stop(self.result.get("check", "readback_mismatch"), reason + " Waiting for the owner's decision.", "unknown")
+
+    def _base(self, entry: Row, cwd: Path, dest: str | None) -> str | None:
+        d = self.d
+        state, destination = check_base(entry, cwd, d["remote"], d["base"])
+        if state == rules.MISSING:
+            return self.stop("base_missing", rules.base_missing_error(d["base"], d["repo"]))
+        if state != rules.PRESENT or not dest or destination != dest:
+            self.result.update(check="base_check_failed", error=rules.check_failed_error(d["base"], d["repo"]))
+            return "wait" if dest else "refused"
+        return None
+
+    def look(self) -> str:
+        d = self.d
+        if d.get("leave"):
+            return self.stop("declined", "The owner left this request alone.")
+        try:
+            entry, cwd = _checkout(d["slug"])
+            dest = push_destination(entry, cwd, d["remote"])
+            if _pin(entry, dest) != d["target"]:
+                return self.stop("target_changed", "The registered destination changed.")
+            if not self.stage and not self.number and (failure := self._base(entry, cwd, dest)):
+                return failure
+            if not dest:
+                return self.stop("target_changed", "The registered destination changed.")
+            branch = d["branch"]
+            ref = f"refs/heads/{branch}"
+            proc = _facade._run_git(["ls-remote", "--exit-code", "--", dest, ref], cwd=cwd, timeout=20)
+            state = rules.lookup_state(proc.returncode, proc.stdout, ref)
+            if state == rules.UNKNOWN or len(proc.stdout.splitlines()) > 1:
+                return self.stop("base_check_failed", rules.check_failed_error(d["base"], d["repo"]) +
+                                 " Factonio will check again automatically.", "wait")
+            tip = proc.stdout.split("\t")[0].lower() if state == rules.PRESENT else None
+            return self._inspect(entry, cwd, tip, _listed(entry, branch))
+        except FORGE_ERRORS + (TypeError, AttributeError, KeyError):
+            return self.wait()
+
+    def _inspect(self, entry: Row, cwd: Path, tip: str | None, listed: list[Row]) -> str:
+        d = self.d
+        if len({p["number"] for p in listed}) != len(listed):
+            return self.wait()
+        local = [p for p in listed if _same_repo(p, entry, d["branch"])]
+        if not all(map(_valid, local)):
+            return self.wait()
+        opened = [p for p in local if p["state"] == "OPEN"]
+        if any(p["headRefOid"].lower() != tip for p in opened):
+            return self.wait()
+        ours = [p for p in local if d["marker"] in p["body"] or p["number"] == self.number]
+        if len(ours) > 1:
+            return self.wait()
+        if ours:
+            return self._confirm(entry, ours[0], True)
+        if self.number or d.get("confirm_only"):
+            return self.wait("readback_failed")
+        if tip != d["head"]:
+            return self._advance(cwd, tip, bool(opened))
+        blocking = [p for p in opened if p["baseRefName"] == d["base"]]
+        if len(blocking) > 1 or (not blocking and self.stage in ("existing", "created")):
+            return self.wait()
+        self.result["pushed"] = True
+        return self._confirm(entry, blocking[0], False) if blocking else "create"
+
+    def _confirm(self, entry: Row, pr: Row, marked: bool) -> str:
+        n, d = pr["number"], self.d
+        if is_github(entry):
+            live = _gh(entry, ["view", str(n)])
+            if not isinstance(live, dict) or any(live.get(k) != pr.get(k) for k in _FIELDS.split(",")):
+                return self.wait("readback_failed")
+        if self.number not in (None, n) or pr["baseRefName"] != d["base"]:
+            return self.wait("readback_mismatch")
+        self.result.update(change_id=n, url=pr["url"], state=pr["state"])
+        if pr["state"] != "OPEN":
+            return self.stop("request_ended", f"Request #{n} was {pr['state'].lower()}.")
+        if pr["headRefOid"].lower() != d["head"]:
+            return self.stop("source_moved", f"Request #{n} now points to another commit.")
+        if not marked:
+            return self.unclear(n, f"Cannot prove who opened #{n}.")
+        self.result.update(change_id=n, url=pr["url"], state="OPEN", head_sha=d["head"], ok=True, pushed=True,
+                           created=True, published=True)
+        self.result.pop("error", None)
+        self.result.pop("check", None)
+        self.entry = entry
+        return "done"
+
+    def confirmed(self) -> None:
+        branch = self.d["branch"]
+        self.result["worktree_cleanup"] = _facade._guarded_cleanup(self.entry, branch, lambda: _facade._branch_housekeeping(
+            self.entry, branch, self.d["head"], trigger="publish", delete_branch=False))
+
+    def _advance(self, cwd: Path, tip: str | None, opened: bool) -> str:
+        if opened or self.result["pushed"]:
+            return self.stop("source_moved", "The remote branch moved or has an open request. Nothing was changed.")
+        if tip and _facade._run_git(["merge-base", "--is-ancestor", tip, self.d["head"]], cwd=cwd, timeout=30).returncode:
+            return self.stop("source_moved", "The remote branch cannot be fast-forwarded to the reviewed commit.")
+        return "push"
+
+    def perform(self, step: str) -> str | None:
+        d, r = self.d, self.result
+        try:
+            entry, cwd = _checkout(d["slug"])
+            branch, remote, base = d["branch"], d["remote"], d["base"]
+            if paused := forge_pause_refusal(d["workstream"], d["repo"], branch, "publishing"):
+                return self.stop("workstream_paused", paused["error"], "wait")
+            state, dest = check_base(entry, cwd, remote, base)
+            if state == rules.MISSING:
+                return self.stop("base_missing", rules.base_missing_error(base, d["repo"]))
+            if state != rules.PRESENT or not dest:
+                return self.stop("base_check_failed", rules.check_failed_error(base, d["repo"]), "wait")
+            clearance = SpecialistClearance()
+            _verify(d, r, cwd, clearance)
+            with clearance.held() as moved:
+                if moved:
+                    return self.stop("specialist_review", moved)
+                current, here = _checkout(d["slug"])
+                if _pin(current, push_destination(current, here, remote)) != d["target"] or _pin(entry, dest) != d["target"]:
+                    return self.stop("target_changed", "The registered destination changed.")
+                if d["agent"] and resolve_publish_policy(repo=current) != d["consent"]["publish_policy"]:
+                    return self.stop("publish_policy", "Publication policy changed.")
+                return self._send(step, entry, cwd, dest)
+        except (OSError, subprocess.SubprocessError) as exc:  # nothing was found out, so nothing is refused
+            return self.stop(r.get("check", "target_changed"), f"Could not finish the last checks: {exc}", "wait")
+        except ValueError as exc:
+            return self.stop(r.get("check", "target_changed"), str(exc))
+
+    def _send(self, step: str, entry: Row, cwd: Path, dest: str) -> str | None:
+        d, r = self.d, self.result
+        remote, branch = d["remote"], d["branch"]
+        if step == "push":
+            error, refused = push_commit(cwd, dest, remote, d["head"], branch)
+            if error:
+                r.update(check="push_failed", error=error)
+                if refused:
+                    return "refused"
+            r["pushed"] = not error
+            stage, number = "uncertain" if error else "pushed", None
         else:
-            detail = (view.stderr or view.stdout or f"exit {view.returncode}").strip()
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        detail = str(exc)
-    return live, detail
-
-
-def _apply_live_pr(result: dict[str, Any], live: dict[str, Any]) -> tuple[str, str]:
-    number = comment_id(live.get("number"))
-    result["change_id"] = number if number and number > 0 else None
-    result["url"] = str(live.get("url") or "") or None
-    result["state"] = live.get("state")
-    result["draft"] = bool(live.get("isDraft"))
-    live_head = str(live.get("headRefOid") or "").lower()
-    live_base = str(live.get("baseRefName") or "")
-    return live_head, live_base
-
-
-def _publish_finisher(
-    result: dict[str, Any], slug: list[str], *,
-    workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
-) -> _Finish:
-    """Build the trail-recording ``finish``; ``slug[0]`` is read at call time so later re-resolution applies."""
-    def finish(outcome: str, reason: str, error: Optional[str] = None) -> dict[str, Any]:
-        if error:
-            result["error"] = error
-        result["refused"] = outcome == "refused"
-        if outcome != "published":
-            result["check"] = reason
-        _record_publish(result, outcome=outcome, reason=reason, repo_slug=slug[0],
-                        workstream=workstream, card_id=card_id, actor=actor)
-        return result
-    return finish
-
-
-def _paused_refusal(result: dict[str, Any], paused: dict[str, Any], slug: list[str], *, card_id: Optional[str],
-                    actor: Optional[str]) -> dict[str, Any]:
-    """A publish refused by the pause gate (`forge_pause_refusal`), recorded against the paused Workstream. A
-    ``state_unknown`` refusal records nothing: a row would become the Workstream's Trail history and read as known."""
-    result["workstream"] = paused["workstream"]
-    if "blocked_by" not in paused:
-        finish = _publish_finisher(result, slug, workstream=paused["workstream"], card_id=card_id, actor=actor)
-        return finish("refused", "workstream_paused", paused["error"])
-    result.update(blocked_by=paused["blocked_by"], check=paused["blocked_by"], refused=True, error=paused["error"])
-    return result
-
-
-def _admitted_checkout(
-    finish: _Finish, result: dict[str, Any], spec: str, slug: list[str], *, workstream: Optional[str], branch: str,
-    card_id: Optional[str], actor: Optional[str],
-) -> tuple[Any, Optional[Path], str, Optional[dict[str, Any]]]:
-    """`_resolve_publish_checkout`, then the pause gate (`forge_pause_refusal`) on the resolved Repository."""
-    entry, cwd, full_repo, stop = _resolve_publish_checkout(finish, result, spec, slug)
-    if stop is None and cwd is not None:
-        paused = forge_pause_refusal(workstream, full_repo, branch, "publishing")
-        if paused is not None:
-            stop = _paused_refusal(result, paused, slug, card_id=card_id, actor=actor)
-    return entry, cwd, full_repo, stop
-
-
-def _resolve_publish_checkout(
-    finish: _Finish, result: dict[str, Any], spec: str, slug: list[str],
-) -> tuple[Any, Optional[Path], str, Optional[dict[str, Any]]]:
-    entry = get_repo(spec)
-    cwd = entry_checkout(entry)
-    if entry is None:
-        slug[0] = _apply_normalized_repo(result, spec, slug[0])
-        return None, None, "", finish("refused", "unregistered_repo", f"Repository {spec!r} is not registered with Factonio")
-    slug[0] = str(entry.get("slug") or "")
-    full_repo = str(entry.get("repo") or "")
-    try:
-        validate_repo_path(full_repo)
-    except ValueError:
-        return None, None, "", finish(
-            "refused", "unregistered_repo", f"Registered entry for {spec!r} has no valid owner/repo"
-        )
-    result["repo"] = full_repo
-    if is_local_only_repo(entry):
-        return None, None, "", finish("refused", "local_only", local_only_error(entry, "publish (git push + PR)"))
-    try:
-        repo_forge_id(entry)
-        repo_host(entry)
-    except ValueError as exc:
-        return None, None, "", finish("refused", "invalid_input", str(exc))
-    if cwd is None:
-        return None, None, "", finish(
-            "refused", "missing_checkout", f"Local checkout for {full_repo} is not registered or missing"
-        )
-    return entry, cwd, full_repo, None
-
-
-def _create_via_forge(
-    finish: _Finish, result: dict[str, Any], body_text: str, entry: dict[str, Any], *, target_base: str,
-    clean_branch: str, clean_title: str, draft: bool, sha: str,
-) -> dict[str, Any]:
-    """Open the Change through the entry's Forge Adapter, which reads it back at the exact head SHA, branches and
-    repositories."""
-    try:
-        summary = repo_forge(entry).create_change(CreateChangeReq(
-            repo=repo_identity(entry), head_branch=clean_branch, base_branch=target_base, head_sha=sha,
-            title=clean_title, body=body_text, draft=draft, checkout=entry_checkout(entry),
-        ))
-    except ChangeCreatedError as exc:
-        result.update(created=True, url=exc.url, change_id=exc.change_id)
-        return finish("error", "readback_failed", f"change created, but its readback failed: {exc}")
-    except FORGE_ERRORS as exc:
-        return _finish_create_failed(finish, result, remote_core.raised_cause(exc), github=False)
-    result.update(created=True, change_id=summary.change_id, url=summary.url, draft=summary.draft, state="OPEN")
-    if summary.head_sha != sha or summary.base_branch != target_base:
-        return finish("error", "readback_mismatch",
-                      f"live change does not match the verified publish (head {summary.head_sha or '?'} vs {sha}, "
-                      f"base {summary.base_branch or '?'} vs {target_base})")
-    return _finish_published(finish, result, entry, clean_branch, sha)
-
-
-def _finish_published(finish: _Finish, result: dict[str, Any], entry: dict[str, Any], branch: str,
-                      sha: str) -> dict[str, Any]:
-    """The confirmed publish (pushed, open Change read back at exactly ``sha``): release the clean owned worktrees
-    holding ``branch`` at ``sha`` (the local branch is kept) into ``worktree_cleanup``, which never flips ``ok`` /
-    ``published``, then write the one ``published`` row carrying it."""
-    result.update(head_sha=sha, ok=True, published=True)
-    result["worktree_cleanup"] = _facade._guarded_cleanup(entry, branch, lambda: _facade._branch_housekeeping(
-        entry, branch, sha, trigger="publish", delete_branch=False))
-    return finish("published", "published")
-
-
-def _create_and_verify_pr(
-    finish: _Finish,
-    result: dict[str, Any],
-    body_text: str,
-    entry: dict[str, Any],
-    *,
-    full_repo: str,
-    target_base: str,
-    clean_branch: str,
-    clean_title: str,
-    draft: bool,
-    sha: str,
-    host: Optional[str] = None,
-) -> dict[str, Any]:
-    created, cause = _publish_create(
-        body_text, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
-        clean_title=clean_title, draft=draft, host=host,
-    )
-    if created is None:
-        return _finish_create_failed(finish, result, cause, github=True)
-    result["created"] = True
-
-    urls = _PR_URL_RE.findall(created.stdout or "")
-    pr_ref = urls[-1] if urls else clean_branch
-    live, detail = _publish_readback(full_repo, pr_ref, host)
-    if not isinstance(live, dict):
-        return finish("error", "readback_failed", f"gh pr create succeeded but live PR readback failed: {detail}")
-
-    live_head, live_base = _apply_live_pr(result, live)
-    if result["change_id"] is None or live_head != sha or live_base != target_base or result["state"] != "OPEN":
-        return finish(
-            "error", "readback_mismatch",
-            f"live PR does not match the verified publish (head {live_head or '?'} vs {sha}, "
-            f"base {live_base or '?'} vs {target_base}, state {result['state'] or '?'} vs OPEN)",
-        )
-    return _finish_published(finish, result, entry, clean_branch, live_head)
-
-
-def _local_preconditions(
-    finish: _Finish, result: dict[str, Any], entry: dict[str, Any], cwd: Path, *, title: str, body: Optional[str],
-    body_file: Optional[str], branch: str, base: Optional[str], remote: str, sha: str, consent: dict[str, Any],
-) -> tuple[str, str, Optional[dict[str, Any]]]:
-    """``(body text, target base, refusal)`` of what the checkout decides alone: the text to publish, both branch names,
-    the local head and the remote's name."""
-    body_text, stop = _publish_body_text(finish, body, body_file, cwd)
-    stop = stop or _publish_barrier_refusal(finish, title, body_text)
-    if stop is not None:
-        return "", "", stop
-    target_base, stop = _publish_target_base(finish, result, entry, cwd, branch, base)
-    stop = stop or _publish_check_local(finish, result, cwd, branch, remote, sha, consent)
-    return body_text, target_base, stop
-
-
-def _publish_write(
-    finish: _Finish, result: dict[str, Any], body_text: str, entry: dict[str, Any], cwd: Path,
-    clearance: SpecialistClearance, *, full_repo: str, remote: str, target_base: str, clean_branch: str,
-    clean_title: str, draft: bool, sha: str,
-) -> dict[str, Any]:
-    """The authorized publication: the push and the Change it opens, under one hold of the specialist ``clearance``."""
-    destination, stop = _publish_destination(finish, result, entry, cwd, remote=remote, sha=sha, target_base=target_base)
-    if stop is not None:
-        return stop
-    with clearance.held() as moved:
-        if review_applies(clearance.review):
-            result["specialist_review"] = clearance.review
-        if moved is not None:
-            return finish("refused", "specialist_review", moved)
-        error = push_commit(cwd, destination, remote, sha, clean_branch)
-        if error is not None:
-            return finish("error", "push_failed", error)
-        result["pushed"] = True
-        if not is_github(entry):
-            return _create_via_forge(finish, result, body_text, entry, target_base=target_base,
-                                     clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
-        return _create_and_verify_pr(
-            finish, result, body_text, entry, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
-            clean_title=clean_title, draft=draft, sha=sha, host=repo_host(entry))
-
-
-def publish_pr(
-    repo_spec: str,
-    branch: str,
-    *,
-    expected_head_sha: str,
-    title: str,
-    body: Optional[str] = None,
-    body_file: Optional[str] = None,
-    base_branch: Optional[str] = None,
-    draft: bool = False,
-    remote: str = "origin",
-    workstream: Optional[str] = None,
-    card_id: Optional[str] = None,
-    actor: Optional[str] = "orchestrator",
-    publish_policy: str = "auto",
-    approved_head_sha: Optional[str] = None,
-) -> dict[str, Any]:
-    """Push a verified local branch by exact SHA and open its GitHub PR (explicit publish step).
-
-    Every precondition is checked before any remote call: valid inputs, a registered repo with a
-    local checkout, ``branch`` distinct from the target base, and ``refs/heads/<branch>`` resolving
-    to exactly ``expected_head_sha``, which must have passed local verification
-    (`verification.local_branch_verification_status`) against the target base (``check: local_verification``),
-    and a title / body free of Holdout references (``information_barrier``). ``body_file`` (CLI only) is a
-    relative, non-hidden, regular non-symlink file inside the registered checkout. Any failure returns
-    ``ok: False`` with ``refused: True`` and nothing pushed. The target base must then exist right now on the remote
-    being pushed to (`repos.publish_remote.check_base`): its absence refuses (``base_missing``), an inconclusive lookup
-    is an error (``base_check_failed``), and neither pushes. A pushed branch is never
-    removed: a Change that could not be created is ``create_failed``, whose ``error`` names the kept branch and the
-    cause. The push sends
-    ``<expected_head_sha>:refs/heads/<branch>`` (never the moving branch name), the body travels via a temporary ``--body-file`` that is always removed, and
-    success is reported only after ``gh pr view`` confirms the live PR head and base. Each call
-    appends a ``publish_change`` row (``phase="publish"``) to ``trail.db``. The head drift, local verification and
-    ``publish_policy`` / ``approved_head_sha`` consent rules are `verification.land_gate.publish_authorization`'s
-    decision (the owner CLI / Dashboard call is itself the approval: ``auto``; the policy-gated agent tool passes
-    ``ask`` and the head its one-shot human approval names; any other policy refuses with ``check: publish_policy``).
-    While its Workstream (``workstream``, else each one whose Build Card recorded the branch) is paused, or its state
-    is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``).
-    """
-    result: dict[str, Any] = {
-        "ok": False,
-        "published": False,
-        "pushed": False,
-        "created": False,
-        "refused": False,
-        "repo": None,
-        "change_id": None,
-        "url": None,
-        "head_sha": None,
-        "expected_head_sha": _echo(expected_head_sha),
-        "branch": _echo(branch),
-        "base_branch": _echo(base_branch),
-        "draft": draft if isinstance(draft, bool) else None,
-        "state": None,
-    }
-    # trail.record_transition maps a registered spec to its slug and keeps unknown specs verbatim.
-    slug = [(_echo(repo_spec.strip()) or "") if isinstance(repo_spec, str) else ""]
-    finish = _publish_finisher(result, slug, workstream=workstream, card_id=card_id, actor=actor)
-
-    try:
-        spec, clean_branch, clean_remote, sha, clean_title, clean_base = _publish_preflight(
-            result, repo_spec, branch, expected_head_sha=expected_head_sha, title=title, body=body,
-            body_file=body_file, base_branch=base_branch, draft=draft, remote=remote,
-            workstream=workstream, card_id=card_id, actor=actor,
-        )
-    except ValueError as exc:
-        return finish("refused", "invalid_input", str(exc))
-
-    with delivery_held(None) as stale:
-        if stale is not None:
-            return {**result, "refused": True, **stale}
-        entry, cwd, full_repo, stop = _admitted_checkout(finish, result, spec, slug, workstream=workstream,
-                                                         branch=clean_branch, card_id=card_id, actor=actor)
-        if stop is not None or cwd is None:
-            return stop or result
-        consent = {"publish_policy": publish_policy, "approval": approval_status(approved_head_sha, sha)}
-        body_text, target_base, stop = _local_preconditions(
-            finish, result, entry, cwd, title=clean_title, body=body, body_file=body_file, branch=clean_branch,
-            base=clean_base, remote=clean_remote, sha=sha, consent=consent)
-        if stop is not None:
-            return stop
-        clearance = SpecialistClearance()
-        stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
-                                              target_base=target_base, workstream=workstream, consent=consent,
-                                              clearance=clearance)
-        if stop is not None:
-            return stop
-        return _publish_write(finish, result, body_text, entry, cwd, clearance, full_repo=full_repo, remote=clean_remote,
-                              target_base=target_base, clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
+            number, cause = _create(entry, d)
+            if cause:
+                r.update(check="create_failed", error=rules.create_failed_error(cause, github=is_github(entry),
+                         repo=d["repo"], base=d["base"], remote=remote, branch=branch))
+                if cause[0] in rules.NOT_OPENED and cause[0] != "existing":
+                    return "refused"
+            r.update(created=not cause, change_id=number)
+            if number:
+                r.update(url=repo_forge(entry).change_url(repo_identity(entry), number), check="readback_failed")
+            stage = "created" if not cause else "existing" if cause[0] == "existing" else "uncertain"
+        fact = ledger.New("observation.recorded", "system", {"kind": stage, "number": number, "progress": r}, cause=self.request.id)
+        ledger.append(self.request.stream, lambda _: [fact])
+        self.stage, self.number = stage, number
+        return "wait" if stage == "existing" else None

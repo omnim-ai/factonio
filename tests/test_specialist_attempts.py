@@ -521,9 +521,14 @@ class TestControllingAttemptGates(_Home):
         def after(module: Any, name: str, **kw: Any) -> Any:
             real = getattr(module, name)
 
+            admitted = False
+
             def checked(*a: Any, **k: Any) -> Any:
+                nonlocal admitted
                 out = real(*a, **k)
-                admit(**kw)
+                if not admitted:  # exactly one replacement, however many times the gate rechecks
+                    admitted = True
+                    admit(**kw)
                 return out
             return mock.patch.object(module, name, checked)
 
@@ -645,13 +650,12 @@ class TestControllingAttemptGates(_Home):
                                  (True, True, None, "d_1") if landed else (False, False, "specialist_review", None))
 
     def test_a_local_branch_and_the_change_it_became_share_the_replacement(self):
-        from factonio import trail
-
         lines = lg._local_lines("feat/a")
         cards = lg._round(TWO, pr=None, branch="feat/a")
         for rid in ("sdk", "api"):
             lg._finish(cards[rid], "pass", rid)
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+        from tests._publication import publication
+        publication(repo_slug="acme-sample", phase="publish", why="link", result="published",
                            evidence={"branch": "feat/a", "change_id": 21, "head_sha": SHA, "base_branch": "main"})
         targets: tuple[dict[str, Any], ...] = ({"branch": "feat/a"}, CHANGE)
         self.assertEqual([lg._review(t)["state"] for t in targets], ["pass", "pass"])

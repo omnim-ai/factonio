@@ -409,7 +409,6 @@ class TestUnresolved(_Landing):
         self._refused(f"{rejected[1]} is done with verdict reject", "ws-a")
 
     def test_unresolved_a_published_local_round_decides_its_own_change(self):
-        from factonio import trail
         from factonio.repos.round_scope import read_landing_round
 
         def local(workstream: str, verdict: str) -> tuple[list[str], str]:
@@ -421,7 +420,8 @@ class TestUnresolved(_Landing):
 
         cards, round_id = local("ws-a", "reject")
         self._ready()  # a shared head is no link: the Change was never reviewed
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+        from tests._publication import publication
+        publication(repo_slug="acme-sample", phase="publish", why="link", result="published",
                            evidence={"branch": "feat/a", "change_id": 21, "head_sha": SHA, "base_branch": "main"})
         self._refused(f"{cards[1]} is done with verdict reject", "ws-a")
         self.assertEqual(read_landing_round(REPO, {"pr_number": 21}).row["id"], round_id)  # type: ignore[index]

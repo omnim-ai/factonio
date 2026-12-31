@@ -16,10 +16,11 @@ import sys
 from typing import Any, Callable, Mapping, Optional, Union
 
 from ..foundation.store_kanban import task_workstream
-from ..foundation.vocabulary import StateUnknown, canonical_or_legacy
+from ..foundation.vocabulary import StateUnknown
 from ..metrics.build_progress import card_stamps
 from ..trail import log_decision_once
-from ..trail.countersign import active_publications, closed_record, merged_landing
+from ..ledger.publications import publications as active_publications
+from ..trail.countersign import closed_record, merged_landing
 from .absorption import (
     ChangeMerge,
     IdentityRecord,
@@ -103,8 +104,7 @@ def _publication_record(row: Mapping[str, Any]) -> IdentityRecord:
 def _published_locator(row: Mapping[str, Any], full_repo: str, head_branch: str) -> Optional[int]:
     """The Change number a published row of ``full_repo`` recorded against ``head_branch``, else ``None``."""
     ev = row["evidence"]
-    number = _number(ev.get("change_id") if row["decision"] == "publish_change"
-                     else canonical_or_legacy(ev, "change_id", "pr_number"))
+    number = _number(ev.get("change_id"))
     if row["result"] != "published" or not isinstance(ev.get("repo"), str) or ev["repo"].lower() != full_repo.lower() \
             or ev.get("base_branch") != head_branch:
         return None

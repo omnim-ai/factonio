@@ -1746,6 +1746,9 @@ def _cp_complete(task_id: str, verdict, **meta) -> None:
 def _trail_rows(decision: str) -> list[dict]:
     from factonio.trail import query_decisions
 
+    if decision == "publish_change":
+        from factonio.ledger.publications import publications
+        return publications()
     return [r for r in query_decisions(limit=1000) if r["decision"] == decision]
 
 

@@ -64,22 +64,14 @@ def _unrelated_build(forge: str, workstream: str = CHILD_WS) -> str:
 
 def _publish(fmt: str, forge: str, head: str, *, workstream: str = CHILD_WS, result: str = "published",
              **evidence: Any) -> dict[str, Any]:
-    """A ``fmt`` row of ``workstream`` recording child #7 published into ``feat/parent``: ``publish_change`` keys
-    it by ``change_id``, the historical ``publish_pr`` by ``pr_number``; ``evidence`` overrides any field."""
-    from factonio import trail
+    """A ledger receipt with either repository spelling. Only change_id identifies the child."""
+    from tests._publication import publication
 
     if workstream.strip():
         known_workstream(workstream)
-    number = "change_id" if fmt == "publish_change" else "pr_number"
-    return trail.log_decision(fmt, workstream=workstream, repo_slug="acme-sample", phase="publish", why="published",
-                              result=result, evidence={"repo": REPO, number: 7, "head_sha": head, "branch": "feat/child",
-                                                       "base_branch": "feat/parent", "url": _url(forge, 7), **evidence})
-
-
-def _supersede(row: dict[str, Any]) -> None:
-    from factonio import trail
-
-    trail.log_decision("publish_change_note", workstream=row["workstream"], why="superseded", supersedes_id=row["id"])
+    return publication(workstream=workstream, repo_slug="acme-sample" if fmt == "publish_change" else REPO,
+                       result=result, evidence={"repo": REPO, "change_id": 7, "head_sha": head, "branch": "feat/child",
+                                                "base_branch": "feat/parent", "url": _url(forge, 7), **evidence})
 
 
 def _child(stack: _Stack, forge: str = "github", fmt: str = "publish_change") -> None:
@@ -295,8 +287,8 @@ class TestPublicationClaims(_Case):
         """A child Workstream whose only publication failed or was superseded has no locator."""
         cases: dict[str, Hook] = {
             "failed": lambda s: _publish("publish_change", "github", s.fx.child_sha, result="error"),
-            "superseded": lambda s: _supersede(_publish("publish_change", "github", s.fx.child_sha)),
-            "superseded historical": lambda s: _supersede(_publish("publish_pr", "github", s.fx.child_sha)),
+            "refused": lambda s: _publish("publish_change", "github", s.fx.child_sha, result="refused"),
+            "pending": lambda s: _publish("publish_pr", "github", s.fx.child_sha, result="pending"),
         }
         for name, record in cases.items():
             with self.subTest(name), _world() as home:
@@ -308,8 +300,8 @@ class TestPublicationClaims(_Case):
         no claim, so the child settles once."""
         cases: dict[str, Hook] = {
             "rival Card text": lambda s: _define(OTHER_WS, body=f"Child {_url('github', 7)} is ours\n"),
-            "superseded rival publication": lambda s: _supersede(
-                _publish("publish_change", "github", s.fx.child_sha, workstream=OTHER_WS)),
+            "pending rival publication": lambda s: _publish("publish_change", "github", s.fx.child_sha,
+                                                              workstream=OTHER_WS, result="pending"),
         }
         for name, record in cases.items():
             with self.subTest(name), _world() as home:

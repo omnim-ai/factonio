@@ -796,7 +796,8 @@ class TestPauseEvidenceListsSentOperations(unittest.TestCase):
                 kb.claim_task(conn, verify)
                 _create(conn, "[define] queued", skill="factonio:define")
             _done(done)
-            trail.log_decision("publish_change", workstream=WS, card_id=done, result="published",
+            from tests._publication import publication
+            publication(workstream=WS, card_id=done, result="published",
                                evidence={"url": "https://example.test/pull/1", "head_sha": SHA_A})
             trail.log_decision("restack_change", workstream=WS, result="continuous",
                                evidence={"change_id": 1, "new_head_sha": SHA_B, "dry_run": True})
@@ -816,14 +817,14 @@ class TestPauseEvidenceListsSentOperations(unittest.TestCase):
         pause stays in force its sent forge operations stay listed; a finished resume ends the window."""
         from hermes_cli import kanban_db as kb
 
-        from factonio import trail
         from factonio.orchestrator.pause import pause_snapshot
 
         sent = [{"card_id": None, "kind": "publish_change", "url": "https://example.test/pull/7", "head_sha": SHA_B}]
         real = kb.complete_task
         with _paused():
             [hold] = _open_holds()
-            trail.log_decision("publish_change", workstream=WS, result="published",
+            from tests._publication import publication
+            publication(workstream=WS, result="published",
                                evidence={"url": "https://example.test/pull/7", "head_sha": SHA_B})
             with mock.patch.object(kb, "complete_task",
                                    side_effect=lambda c, t, **kw: False if t == hold else real(c, t, **kw)):

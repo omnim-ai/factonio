@@ -73,7 +73,7 @@ _WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`$", re.MULTILINE)
 _PR_LINE_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$", re.MULTILINE)
 _HEAD_LINE_RE = re.compile(r"^- Expected HEAD SHA: `(" + FULL_SHA_LOWER_PATTERN + r")`$", re.MULTILINE)
 _CARD_COLUMNS = ("id", "title", "status", "skills", "body")
-_ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?, ?, ?", where="AND d.repo_slug IN (?, ?, ?)").replace(
+_ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?, ?", where="AND d.repo_slug IN (?, ?, ?)").replace(
     "SELECT d.*", "SELECT d.*, d.rowid AS seq", 1)
 _RECORDED_SQL = "SELECT d.rowid, d.evidence_json FROM decisions d WHERE d.decision IN (?, ?) AND d.repo_slug IN (?, ?, ?)"
 
@@ -98,9 +98,7 @@ def _policy(entry: Optional[Mapping[str, Any]]) -> tuple[Optional[str], list[dic
 
 
 def _trail_rows(entry: Mapping[str, Any], conn: Any = _OWN) -> list[dict[str, Any]]:
-    """Every active ``spawn_verify``, ``publish_change`` and ``countersign_specialist`` row of the Repository, newest
-    first, then its ``rerun_specialist`` rows (superseded too) in append order, from one snapshot (``[]`` without a `trail.db`; read errors propagate). A lent ``conn`` (inside the
-    caller's read snapshot; ``None``: no `trail.db`) serves the read and is never closed."""
+    """Publication receipts, active rounds and countersigns, then reruns in append order. Never close a lent connection."""
     if conn is not _OWN:
         return [] if conn is None else _query_rows(conn, entry)
     path = resolve_db_path(None)
@@ -131,22 +129,24 @@ def round_recorded(full_repo: str, target: Target, links: Mapping[str, list[tupl
                                     lambda ev: ev is not None and _round_matches(ev, target, links)))
 
 
+def published_links(names: Iterable[str] | None = None) -> list[dict[str, Any]]:
+    from ..ledger.publications import publications
+    return publications(names, complete=True)
+
+
 def _query_rows(conn: sqlite3.Connection, entry: Mapping[str, Any]) -> list[dict[str, Any]]:
     try:
-        cursor = conn.execute(_ROUND_SQL, ["spawn_verify", "publish_change", SPECIALIST_COUNTERSIGN_DECISION,
-                                           *repo_spellings(entry)])
+        names = repo_spellings(entry)
+        cursor = conn.execute(_ROUND_SQL, ["spawn_verify", SPECIALIST_COUNTERSIGN_DECISION, *names])
     except sqlite3.OperationalError as exc:
-        # A `trail.db` whose schema is not created yet holds no round; any other error is unreadable.
         if str(exc) == "no such table: decisions":
             return []
         raise
-    return [*({**row_to_dict(r), "seq": r["seq"]} for r in cursor), *specialist_reruns_on(conn, repo_spellings(entry))]
+    return [*published_links(names), *({**row_to_dict(r), "seq": r["seq"]} for r in cursor), *specialist_reruns_on(conn, names)]
 
 
-# Only a row that may carry a roster or a published link (`index_rosters` checks each exactly).
 _INDEX_SQL = ("SELECT repo_slug, decision, result, evidence_json FROM decisions WHERE rowid > ? AND rowid <= ? AND "
-              "(decision = 'spawn_verify' AND instr(evidence_json, '\"specialists\"') > 0 OR "
-              "decision = 'publish_change' AND result = 'published')")
+              "decision = 'spawn_verify' AND instr(evidence_json, '\"specialists\"') > 0")
 
 
 def roster_index(conn: Optional[sqlite3.Connection], *, after: int = 0, upto: int) -> RosterIndex:
@@ -161,7 +161,8 @@ def roster_index(conn: Optional[sqlite3.Connection], *, after: int = 0, upto: in
         if str(exc) == "no such table: decisions":
             return RosterIndex()
         raise
-    return index_rosters((str(r[0] or ""), r[1], r[2], decode_evidence(r[3])) for r in rows)
+    return index_rosters((str(r[0] or ""), r[1], r[2], decode_evidence(r[3])) for r in rows).merged(
+        index_rosters((p["repo_slug"], p["decision"], p["result"], p["evidence"]) for p in published_links()))
 
 
 def _hashable(value: Any) -> bool:
@@ -983,8 +984,7 @@ def review_applies(review: Optional[Mapping[str, Any]]) -> bool:
 
 
 def specialist_row_evidence(review: Any) -> dict[str, Any]:
-    """The ``specialist_review`` (and, when an owner countersign decided it, ``specialist_countersign_decision_id``)
-    keys a ``publish_change`` / ``land_change`` row records for ``review`` (``{}`` without one)."""
+    """Specialist evidence for a publication receipt or landing, including any deciding countersign."""
     if not isinstance(review, Mapping):
         return {}
     signed = review.get("countersign_id") if review.get("state") == "countersigned" else None

@@ -345,8 +345,9 @@ def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: M
     governing: dict[str, GoverningRound] = {}
     decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, governing=governing, scopes={
         f"{n}\0{k}": n for n, reqs in requests.items() for k in reqs}) if flat else {}
+    from ..repos.specialist_gate import published_links
     for key, evidence in rerun_evidence(governing, trail_conn=trail_conn, kanban_conn=kanban_conn,
-                                        code_model=_code_model).items():
+                                        publications=published_links, code_model=_code_model).items():
         decided[key][RERUN_EVIDENCE] = evidence
     return {n: {k: decided[f"{n}\0{k}"] for k in reqs} for n, reqs in requests.items()}
 

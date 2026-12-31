@@ -20,6 +20,8 @@ from .common import facade
 
 def finished(stream: str) -> bool:
     """Use the board's archive rule and the same closure rule as Desktop, never a synthetic withdrawal."""
+    if stream.startswith("repo:"):
+        return False
     with open_board_ro(None) as conn:
         if pause_owner.archived(conn, stream):
             return True
@@ -148,51 +150,154 @@ def read_question(identity: str) -> dict[str, Any] | None:
 
 
 def _tell_session(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
-    _require_open(q.asked.stream)  # Recheck inside the answer append, after returning any standing receipt.
+    _require_open(q.asked.stream)
     return {"kind": "tell_session", "session": q.asked.data["session"], "question_id": q.asked.id,
             "question": q.asked.data["question"], "label": choice["label"]}
 
 
+def _resolve_publication(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
+    if not q.asked.stream.startswith("repo:"):
+        _require_open(q.asked.stream)
+    request = next(e for e in events if e.id == q.asked.cause and e.type == "action.requested")
+    resolution = dict(request.data, resolution_of=request.id, selected=q.asked.data["number"],
+                      confirm_only=True, leave=choice["id"] == "leave")
+    if not resolution["leave"]:
+        from ..repos import Publication
+        from dataclasses import replace
+
+        check = Publication(replace(request, data=resolution), [])
+        if check.look() != "done":
+            raise Conflict("Cannot confirm this open request on the terms shown. Leave it alone or check the forge.")
+    return resolution
+
+
 # One entry per kind: prepare the options and facts, then recheck them under append and name the action.
-_KINDS = {"question": (_terms, _tell_session)}
+_KINDS = {"question": (_terms, _tell_session), "publication": (_terms, _resolve_publication)}
+
+
+def _resume(data: dict[str, Any]) -> dict[str, Any] | None:
+    from ..ledger.publications import attempts
+    from ..repos import Publication
+
+    histories = ledger.histories("action.requested")
+    ordered = sorted((pair for events in histories.values() for pair in attempts(events)), key=lambda p: -p[0].seq)
+    for prior, end in ordered:
+        if prior.data["initial"].get("refused") or any(prior.data.get(k) != data[k] for k in ("repo", "branch", "head", "base")):
+            continue
+        if end and end.data["outcome"] == "refused":
+            if end.data["result"].get("check") == "request_ended":
+                return dict(end.data["result"])
+            break
+        if prior.data["draft"] != data["draft"]:
+            return dict(data["initial"], refused=True, check="draft_mismatch",
+                        error="A draft and a ready request are different. Nothing was changed.")
+        if end is None:
+            return actions.claimed(prior)
+        if end.data["outcome"] == "unknown":
+            return dict(end.data["result"])
+        if end.data["outcome"] == "done":
+            receipt = end.data["result"]
+            replay = Publication(prior, histories[prior.stream])
+            replay.number = receipt["change_id"]
+            return dict(receipt) if replay.look() == "done" else replay.result
+        break
+    return None
+
+
+def publish(data: dict[str, Any], caller: Caller | None) -> dict[str, Any]:
+    """The board lock covers admission and execution, including a concurrent dispatcher turn."""
+    from ..config.config import in_worker_context
+
+    if caller and (caller.worker is not False or in_worker_context()):
+        raise PermissionError("Workers cannot authorize publication.")
+    initial = data["initial"]
+    stream = data["workstream"] or f"repo:{data['slug']}"
+    try:
+        ledger.events.check_stream(stream)
+    except ValueError:
+        stream = "factory"
+    if (not initial["refused"] or initial.get("check") == "missing_branch") and (prior := _resume(data)) is not None:
+        return prior
+    if caller and _command_owner(caller):
+        return decide(stream, "", "publish", "", terms_digest(data), caller, command=data)
+    writes = [New("action.requested", "system" if caller else "orchestrator", data)]
+    if initial["refused"]:
+        writes.append(New("action.settled", "system", {"outcome": "refused", "result": initial}, cause=ledger.PREVIOUS))
+    request = ledger.append(stream, lambda _: writes)[0]
+    return initial if initial["refused"] else actions.claimed(request)
 
 
 def confirmation(stream: str, question: str, option: str, note: str, digest: str) -> Terms:
     return Terms(question, 1, digest, option, {"stream": stream, "note": note}, "cli")
 
 
-def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller,
-           *, typed: str | None = None) -> dict[str, Any]:
+def _check_terms(q: Question | None, data: dict[str, Any], digest: str, question: str, option: str) -> None:
+    if q:
+        if terms_digest(q.terms()) != digest or data["digest"] != digest or data["kind"] not in _KINDS:
+            raise Conflict("The question changed. Review it again.")
+    elif question or option != "publish" or data["kind"] != option or digest != terms_digest(data):
+        raise Conflict("The command changed.")
+
+
+def _command_owner(caller: Caller) -> bool:
+    return caller_verdict(caller, host.support()).allowed if caller.surface == "cli" else confirmed_desktop(caller)
+
+
+def _owner(caller: Caller, command: dict[str, Any] | None, typed: str | None, stream: str, question: str,
+           option: str, note: str, digest: str) -> bool:
+    if command is not None:
+        return _command_owner(caller)
     if caller.surface == "cli":
-        allowed = caller_verdict(caller, host.support()).allowed and typed_prefix_verdict(
+        return caller_verdict(caller, host.support()).allowed and typed_prefix_verdict(
             typed, confirmation(stream, question, option, note, digest)).allowed
-    else:
-        allowed = confirmed_desktop(caller)
-    if not allowed:
+    return confirmed_desktop(caller)
+
+
+def _prepare_answer(stream: str, question: str, digest: str, option: str) -> tuple[list[Event], dict[str, Any] | None]:
+    """Do live checks before the transaction. Inside it, compare the stream or return a standing receipt."""
+    if not question:
+        return [], None
+    snapshot = ledger.read(stream)
+    q = _get(snapshot, question)
+    if q.end:
+        return snapshot, None
+    _check_terms(q, q.asked.data, digest, question, option)
+    return snapshot, _KINDS[q.asked.data["kind"]][1](q, q.option(option), snapshot)
+
+
+def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller,
+           *, typed: str | None = None, command: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not _owner(caller, command, typed, stream, question, option, note, digest):
         raise PermissionError("Only the owner can confirm this answer.")
     if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
         raise ValueError("A note can have at most 4000 characters and no NUL.")
     previous: list[Event] = []
+    snapshot, prepared = _prepare_answer(stream, question, digest, option)
 
     def answer(events: list[Event]) -> list[New]:
-        q = _get(events, question)
-        data = q.asked.data
-        current = terms_digest(q.terms())
-        if current != data["digest"] or current != digest or data["kind"] not in _KINDS:
-            raise Conflict("The question changed. Review it again.")
-        choice = q.option(option)
-        made = {"kind": data["kind"], "option": option, "note": stored_text(note, "owner"), "digest": current}
-        if q.end:
+        q = _get(events, question) if command is None else None
+        data = q.asked.data if q else command
+        assert data is not None
+        _check_terms(q, data, digest, question, option)
+        made = {"kind": data["kind"], "option": option, "note": stored_text(note, "owner"), "digest": digest}
+        if q and q.end:
             if q.end.type != "decision.made" or q.end.data != made:
                 raise Conflict("This question was withdrawn or already has a different answer.")
             previous.append(q.end)
             return []
-        _, start = _KINDS[data["kind"]]
-        request = start(q, choice, events)
-        return [New("decision.made", "owner", made, cause=question),
-                New("action.requested", "system", request, cause=ledger.PREVIOUS)]
+        if q and (events != snapshot or prepared is None):
+            raise Conflict("The record changed while checking this answer. Review it again.")
+        request = prepared if q else data
+        assert request is not None
+        writes = [New("decision.made", "owner", made, cause=question or None),
+                  New("action.requested", "system", request, cause=ledger.PREVIOUS)]
+        if command and command["initial"]["refused"]:
+            writes.append(New("action.settled", "system", {"outcome": "refused", "result": command["initial"]}, cause=ledger.PREVIOUS))
+        return writes
 
     written = ledger.append(stream, answer)
+    if command:
+        return dict(command["initial"]) if command["initial"]["refused"] else actions.claimed(written[1])
     if written:
         actions.run(written[1])
     return {"decision_id": (written or previous)[0].id, "workstream": stream, "replayed": not written}

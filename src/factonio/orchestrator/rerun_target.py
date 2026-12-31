@@ -69,7 +69,9 @@ def _require_unpublished(repo: Row, branch: str, head: str) -> None:
     """A branch whose reviewed head became a Change is reviewed as that Change, so its closed or merged state counts. The
     forge is asked for this branch alone, however many Changes the Repository has. A listed Change that names no branch or
     no head may be the reviewed one, so it refuses too."""
-    links = published_as(_rows(repo, "publish_change"), branch, head)
+    from ..ledger.publications import publications
+
+    links = published_as(publications(repo_spellings(repo)), branch, head)
     if not links and not is_local_only_repo(repo):
         try:
             listed = repo_forge(repo).list_changes(repo_identity(repo), checkout=entry_checkout(repo), head_branch=branch)

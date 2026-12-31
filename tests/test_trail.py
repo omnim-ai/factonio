@@ -1952,25 +1952,24 @@ class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
             init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
             bad = [{"change_id": 0}, {"change_id": True}, {"change_id": "42"}, {"change_id": None}, {"repo": "x"},
                    {"repo": None}, {"branch": "a..b"}, {"branch": ""}, {"head_sha": "abc"}, {"head_sha": None}]
+            from tests._publication import publication
             for i, over in enumerate(bad):
-                trail.log_decision("publish_change", workstream="w", why=str(i), evidence={**good, **over},
+                publication(workstream="w", why=str(i), evidence={**good, **over},
                                    result="published")
-            trail.log_decision("publish_change", workstream="w", why="refused", evidence=good, result="refused")
-            trail.log_decision("publish_change", workstream="other", why="o", evidence=good, result="published")
+            publication(workstream="w", why="refused", evidence=good, result="refused")
+            publication(workstream="other", why="o", evidence=good, result="published")
             self.assertEqual(trail.published_changes_from_trail(["w"]), {"w": []})
-            old = trail.log_decision("publish_change", workstream="w", why="s", evidence=good, result="published")
-            trail.log_decision("note", workstream="w", why="undo", evidence={}, supersedes_id=old["id"])
+            publication(workstream="w", why="unconfirmed", evidence=good, result="error")
             self.assertEqual(trail.published_changes_from_trail(["w"]), {"w": []})
             legacy = {**good, "branch": "feat/y", "url": url}
             del legacy["change_id"]
-            trail.log_decision("publish_pr", workstream="w", why="legacy", result="published",
-                               evidence={**legacy, "pr_number": 8})  # url names another change: dropped
-            trail.log_decision("publish_pr", workstream="w", why="canonical wins", result="published",
+            publication(workstream="w", result="published", evidence={**legacy, "change_id": 8})  # mismatched URL
+            publication(workstream="w", why="canonical wins", result="published",
                                evidence={**legacy, "branch": "feat/q", "change_id": None, "pr_number": 9})
-            trail.log_decision("publish_change", workstream="", why="cli", result="published",
+            publication(workstream="", why="cli", result="published",
                                evidence={**good, "branch": "feat/cli", "change_id": 5, "base_branch": "a..b"})
-            trail.log_decision("publish_change", workstream="w", why="ok", evidence=good, result="published")
-            trail.log_decision("publish_change", workstream="w", why="dup", evidence=good, result="published")
+            publication(workstream="w", why="ok", evidence=good, result="published")
+            publication(workstream="w", why="dup", evidence=good, result="published")
             entries = trail.published_changes_from_trail(["w", "z"])
             cli = {**good, "branch": "feat/cli", "head_sha": sha.lower(), "change_id": 5, "url": None, "base_branch": None}
             self.assertEqual(entries["w"], [{**good, "head_sha": sha.lower()}, cli,
@@ -1984,7 +1983,7 @@ class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
             evs = [r["evidence"] for r in gov if r["decision"] in ("publish_change", "publish_pr")]
             low = {**legacy, "head_sha": sha.lower()}
             self.assertEqual(evs[:4], [{**good, "head_sha": sha.lower()}] * 2 + [
-                {**low, "branch": "feat/q"}, {**low, "pr_number": 8}])
+                {**low, "branch": "feat/q"}, {**low, "change_id": 8}])
 
 
 if __name__ == "__main__":

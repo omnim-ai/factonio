@@ -21,6 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from tests._repo_fixtures import (  # noqa: E402
+    _trail_rows,
     PublishFixture,
     PublishGh,
     _cli,
@@ -96,8 +97,9 @@ def _published_then_paused() -> Iterator[tuple[PublishFixture, str]]:
                 res = repos.publish_pr(REPO, branch, expected_head_sha=sha, title="t", workstream=workstream,
                                        actor="cli")
             assert (res["published"], res["change_id"]) == (True, number), res
-        assert [r["workstream"] for r in trail.query_decisions(limit=50)
-                if r["decision"] == "publish_change"] == [WS, ""]
+        from factonio.ledger.publications import publications
+        assert [r["workstream"] for r in publications()] == [WS, ""]
+        assert not any(r["decision"] == "publish_change" for r in trail.query_decisions(limit=50))
         paused = pause_workstream(WS)
         assert paused["ok"], paused
         yield fx, str(paused["decision_id"])
@@ -159,7 +161,7 @@ class TestPausedForgeGates(unittest.TestCase):
                     self.assertIn(f"is paused (decision {decision_id})", r.json()["detail"]["error"])
             self.assertIsNone(fx.origin_ref("feat/x"))
             refused = {(r["decision"], r["result"]) for name in ("publish_change", "land_change", "restack_change")
-                       for r in _rows(name)}
+                       for r in (_trail_rows(name) if name == "publish_change" else _rows(name))}
             self.assertEqual(refused, {("publish_change", "refused"), ("land_change", "refused"),
                                        ("restack_change", "refused")})
 

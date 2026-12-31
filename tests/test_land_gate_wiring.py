@@ -662,7 +662,7 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
             self.assertEqual(_review({"pr_number": 21})["reviewers"][0]["state"], "malformed", card)
 
     def test_local_first_round_counts_only_through_a_published_link(self):
-        from factonio import trail
+        from tests._publication import publication
 
         cards = _round(POLICY, pr=None, branch="feat/a")
         _finish(cards["sdk"], "pass", "sdk")
@@ -670,11 +670,11 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         self.assertEqual(_review({"pr_number": 21})["state"], "blocked")
         for head, base, result in ((OTHER, "main", "published"), (SHA, "release", "published"),
                                    (SHA, "main", "refused")):
-            trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link",
+            publication(repo_slug="acme-sample", phase="publish", why="link",
                                evidence={"branch": "feat/a", "change_id": 21, "head_sha": head, "base_branch": base},
                                result=result)
             self.assertEqual(_review({"pr_number": 21})["state"], "blocked", (head, base, result))
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link",
+        publication(repo_slug="acme-sample", phase="publish", why="link",
                            evidence={"branch": "feat/a", "change_id": 21, "head_sha": SHA, "base_branch": "main"},
                            result="published")
         self.assertEqual(_review({"pr_number": 21})["state"], "pass")
@@ -988,9 +988,9 @@ def _deferring_card(body: str, verdict: str = "pass", *, kind: str = "behavior",
 
 def _publish_link(change_id: int = 21, branch: str = "feat/a", head: str = SHA) -> None:
     """A ``published`` ``publish_change`` row linking ``branch`` at ``head`` (base ``main``) to Change ``change_id``."""
-    from factonio import trail
+    from tests._publication import publication
 
-    trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+    publication(repo_slug="acme-sample", phase="publish", why="link", result="published",
                        evidence={"branch": branch, "change_id": change_id, "head_sha": head, "base_branch": "main"})
 
 

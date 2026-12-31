@@ -932,7 +932,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
                 names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
                 fp, lin = mark.fingerprints(), mark.lineage()
-                extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
+                extra = (fp["c"], fp["r"], fp["e"], lin["ki"], lin["ti"], paths, roots)
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(audited), spec_inputs(names_all)
                 gate_tokens, gate_reads = owner_gate_reads.gate_tokens(
                     names_all, registry, owner_gate_reads.load_questions(tconn, registry))
@@ -942,7 +942,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                     for n in names_all}
                 grained, published = _grain_versions(bases, grain), publish_bases.load(registry)
                 based = publish_bases.versions(grained, published)
-                index = specialists.rosters(tconn, identity=lin["ti"], upto=mark.t,
+                index = specialists.rosters(tconn, identity=lin["ti"] + fp["e"], upto=mark.t,
                                             anchor=lambda rowid: trail_anchor(tconn, rowid))
                 final = specialists.review_versions(based, registry, store=mark, trail_conn=tconn, kanban_conn=kconn,
                                                     index=index)
@@ -978,7 +978,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     for name, done in reviewed.items():  # likewise recorded only from a clean read
         specialists.record_reviews(name, based[name], final[name], done)
         publish_bases.record(name, grained[name], based[name], fresh_views[name], published)
-    specialists.keep_rosters(lin["ti"], mark.t, lin["ta"], index)  # `lin["ta"]`: `trail_anchor` of ``mark.t``
+    specialists.keep_rosters(lin["ti"] + fp["e"], mark.t, lin["ta"], index)  # `lin["ta"]`: `trail_anchor` of ``mark.t``
     if fp["e"] != ABSENT:
         cached, final = dict(cached), dict(final)
         ledger.overlay_questions(cached, final, {"status": "needs_you", "status_label": STATUS_LABELS["needs_you"],
