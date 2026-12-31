@@ -99,7 +99,7 @@ class _Board:
 
         board = str(board_file(conn))
         committed, free = _outside(Path(board))
-        self.events.append({"at": at, "conn": id(conn), "board": board, "committed": committed, "free": free,
+        self.events.append({"at": at, "conn": conn, "board": board, "committed": committed, "free": free,
                             "trail": _trail(), **facts})
 
     @contextlib.contextmanager
@@ -184,12 +184,14 @@ def _no_write_primitive() -> Iterator[None]:
 @dataclass(frozen=True)
 class _Admission:
     """One public request that creates Cards. ``decision`` is its Trail entry, written before the Cards commit when
-    ``joined``, else after the subscriptions. ``after_lost_commit`` is what the same request then says."""
+    ``joined``, else after the subscriptions. ``after_lost_commit`` is what the same request then says. ``by_steps``: an
+    action of the ledger creates the Card and subscribes in two steps, so that a crash between them can be made good."""
 
     act: Callable[[], dict[str, Any]]
     decision: str
     joined: bool = False
     after_lost_commit: str = ""
+    by_steps: bool = False
 
     def error(self) -> str:
         """The refusal of one attempt; the plan CLI lets a host programming error escape instead of answering."""
@@ -243,7 +245,7 @@ def _revision_home() -> Iterator[_Admission]:
             except (ValueError, sqlite3.Error, OSError) as exc:
                 return {"ok": False, "error": str(exc)}
             return {"ok": "card_id" in result, "error": "Delivery not confirmed", **result}
-        yield _Admission(deliver, "spawn_revision", joined=True)
+        yield _Admission(deliver, "spawn_revision", joined=True, by_steps=True)
 
 
 @contextlib.contextmanager
@@ -295,8 +297,8 @@ class TestAdmission(unittest.TestCase):
         self.assertEqual(board.events, [write, *subscribed])
         self.assertEqual(sorted(event["card"] for event in subscribed), sorted(new))
         for event in subscribed:
-            self.assertEqual((event["conn"], event["board"], event["committed"], event["free"]),
-                             (write["conn"], write["board"], before + new, True))
+            self.assertEqual((event["board"], event["committed"], event["free"]), (write["board"], before + new, True))
+            self.assertIs(event["conn"] is write["conn"], not admission.by_steps)
             self.assertEqual(event["trail"], write["trail"], "an entry outside the write follows the subscriptions")
         self.assertEqual(len(_trail(admission.decision)) - rows, 1)
         for card in new:
@@ -312,6 +314,22 @@ class TestAdmission(unittest.TestCase):
     def test_admission_commits_once_then_subscribes_each_card(self) -> None:
         for admission, count in self.each():
             self.assert_admitted(admission, count)
+
+    def test_admission_by_steps_makes_a_lost_subscription_good_once(self) -> None:
+        from hermes_cli import kanban_db_notify
+
+        for admission, count in self.each():
+            if not admission.by_steps:
+                continue
+            before = _cards()
+            with mock.patch.object(kanban_db_notify, "add_notify_sub", side_effect=sqlite3.OperationalError("database or disk is full")):
+                admission.error()
+            new = _cards()[len(before):]
+            self.assertEqual((len(new), [_subs(card) for card in new]), (count, [[]] * count))
+            for turn, settled in (("the next turn", False), ("the one after it", True)):
+                self.assertEqual(admission.error() == "", not settled, f"{turn}: what is settled is not done again")
+                self.assertEqual(_cards(), before + new, "no second Card")
+                self.assertEqual([[sub["chat_id"] for sub in _subs(card)] for card in new], [[KEY]] * count)
 
     def test_admission_lost_commit_leaves_no_card_file_or_subscription(self) -> None:
         for admission, count in self.each():
