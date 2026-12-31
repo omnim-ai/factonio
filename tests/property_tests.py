@@ -3412,9 +3412,12 @@ class TestColdReadFastPathProperties(unittest.TestCase):
                                              st.sampled_from(['{"decision_kind": "note"}', '{"decision_kind": "x"}',
                                                               '{"\\u0064ecision_kind": "correction"}', ""]),
                                              ).map(lambda t: t.encode("utf-8", "replace").decode()),  # SQLite text
-                                   st.booleans()), max_size=8))
-    def test_human_counts_on_matches_base(self, rows: list[tuple[str, str, str, str, bool]]) -> None:
+                                   st.booleans()), max_size=8),
+           commands=st.lists(st.tuples(st.sampled_from(["w1", "w2", "w3"]), st.sampled_from(["owner", "orchestrator", "system"])), max_size=6))
+    def test_human_counts_on_matches_base(self, rows: list[tuple[str, str, str, str, bool]], commands: list[tuple[str, str]]) -> None:
         import sqlite3
+        from types import SimpleNamespace
+        from unittest import mock
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         conn.execute("CREATE TABLE decisions (id TEXT, ts TEXT, workstream TEXT, decision TEXT, actor TEXT, why TEXT, "
@@ -3429,7 +3432,10 @@ class TestColdReadFastPathProperties(unittest.TestCase):
         for ws, decision, actor, evidence_json, superseded in rows:
             category = ledger.classify_row(decision, actor, trail_store.decode_evidence(evidence_json))[1].category
             base[ws] += not superseded and category == "human"
-        self.assertEqual(ledger.human_counts_on(conn, ["w1", "w2", "w3"]), base)
+        for ws, actor in commands:  # pausing, resuming and Done are in the ledger
+            base[ws] += actor == "owner"
+        with mock.patch.object(ledger.events, "commands", return_value=[SimpleNamespace(stream=ws, actor=actor) for ws, actor in commands]):
+            self.assertEqual(ledger.human_counts_on(conn, ["w1", "w2", "w3"]), base)
 
 class TestBuildProgressProperties(unittest.TestCase):
     """`metrics.build_progress`: the state table is total and fail-closed, and ``key`` is deterministic."""

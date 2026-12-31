@@ -201,6 +201,8 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
                     init_trail_store()
                 yield home
         finally:
+            for turn in [t for t in threading.enumerate() if t.name == "factonio-actions"]:
+                turn.join(30)  # a dispatcher turn finishes in this home, before it goes and before the next one is set
             _join_gate_refresher()
             _join_verify_runs()
             _join_base_refreshers()
