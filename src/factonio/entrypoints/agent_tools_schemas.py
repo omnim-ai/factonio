@@ -241,9 +241,8 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
 
 
 PUBLISH_CHANGE_DESCRIPTION = (
-    "Explicitly publish a verified local branch (publish_policy: ask): refuse unless refs/heads/<branch> "
-    "is exactly expected_head_sha and passed local verification, push that SHA, open the Change on the "
-    "Repository's forge (GitHub PR / GitLab MR), and confirm it live."
+    "Publish a locally verified branch at exactly expected_head_sha. Under publish_policy: ask, "
+    "show the returned directive and end the turn. The owner's Publish answer pushes that SHA and opens the Change."
 )
 
 

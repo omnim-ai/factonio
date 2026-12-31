@@ -164,6 +164,20 @@ SSH_ORIGINS = ((SELF_HOSTED, "git@gitlab.internal:group/repo.git", "group/repo")
                ({}, "ssh://git@ssh.github.com:443/acme/app.git", "acme/app"))
 
 
+def _answer(result: dict[str, Any]) -> int:
+    from factonio.orchestrator.decisions import Conflict, decide, read_question
+    from factonio.verification.decision_host import Caller
+
+    assert "question_id" in result, result
+    q = read_question(result["question_id"])
+    assert q, result
+    try:
+        decide(q["workstream"], q["id"], "publish", "", q["digest"], Caller("desktop", False, (), True))
+    except Conflict:
+        return 409
+    return 0
+
+
 class TestTargetConsentFlow(unittest.TestCase):
     def test_auto_drops_only_its_own_prompt_in_an_unattended_driver_turn(self) -> None:
         """A notification-started turn has no human to answer, so each target's own policy decides alone."""
@@ -175,9 +189,12 @@ class TestTargetConsentFlow(unittest.TestCase):
                 for tool, args, field in cases:
                     with self.subTest(auto=auto, governed_by=field):
                         out, res = fx.ask(tool, args, human=False), fx.run(tool, args)
-                        if field == auto:
+                        if field == auto or tool == PUBLISH:
                             self.assertEqual((out, res), (None, {"ok": True}))
-                            self.assertEqual(fx.calls.pop()[0], "publish_pr" if field == "publish_policy" else "land_change")
+                            name, _, facts = fx.calls.pop()
+                            self.assertEqual(name, "publish_pr" if field == "publish_policy" else "land_change")
+                            self.assertEqual(facts.get(field, "auto"), "auto" if field == auto else "ask")
+                            self.assertNotIn("approved_head_sha", facts)
                         else:
                             self.assertEqual((out or {})["action"], "block")
                             self.assertIn(f"({field}: ask)", (out or {})["message"])
@@ -195,7 +212,7 @@ class TestTargetConsentFlow(unittest.TestCase):
                     stacked = {**DIRECT, "base_branch": "feat/parent", "remote": "mirror"}
                     landing = {**LAND_DIRECT, "allow_stacked_merge": True, "delete_branch": False}
                     if policy == "ask":
-                        self.assertIn("base_branch feat/parent", fx.approve(PUBLISH, stacked))
+                        self.assertIsNone(fx.ask(PUBLISH, stacked))
                         self.assertIn("onto branch feat/parent", fx.approve(LAND, landing))
                     self.assertEqual((fx.run(PUBLISH, stacked), fx.run(LAND, landing)), ({"ok": True},) * 2)
                     (_, _, land), (_, _, publish) = fx.calls.pop(), fx.calls.pop()
@@ -205,7 +222,8 @@ class TestTargetConsentFlow(unittest.TestCase):
                                      [True, False, "squash"])
                     self.assertEqual((land["expected_source_branch"], land["expected_base_branch"]),
                                      ("feat/z", "feat/parent") if policy == "ask" else (None, None))
-                    self.assertEqual("approved_head_sha" in publish, policy == "ask")
+                    self.assertEqual(publish.get("publish_policy", "auto"), policy)
+                    self.assertNotIn("approved_head_sha", publish)
                     self.assertEqual("approved_head_sha" in land, policy == "ask")
 
     def test_an_approved_direct_publish_really_pushes_only_the_approved_commit_to_origin(self) -> None:
@@ -218,22 +236,24 @@ class TestTargetConsentFlow(unittest.TestCase):
             fx = PublishFixture(home)
             fx.verify()
             args = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": fx.sha, "title": "Add x"}
-            out = agent_tools.make_pre_tool_call_hook(None)(tool_name=PUBLISH, args=args)
-            agent_tools.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
+            self.assertIsNone(agent_tools.make_pre_tool_call_hook(None)(tool_name=PUBLISH, args=args))
             with mock.patch("factonio.repos._run_gh", PublishGh(head=fx.sha)):
                 res = ask_suite._tool(PUBLISH)(args)
-                self.assertTrue(res["published"], res)
-                self.assertIn("one-shot", ask_suite._tool(PUBLISH)(args)["error"])
+                self.assertFalse(res["published"], res)
+                self.assertIsNone(fx.origin_ref("feat/x"))
+                self.assertEqual(_answer(res), 0)
+                self.assertTrue(ask_suite._tool(PUBLISH)(args)["published"])
+                self.assertEqual(_answer(res), 0)
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
 
     def test_a_direct_publish_to_the_upstream_pushes_once_under_either_policy(self) -> None:
         for policy in ("ask", "auto"):
             with self.subTest(policy=policy), _publishing(policy) as (fx, args, pushes):
+                self.assertIsNone(fx.ask(PUBLISH, args))
+                result = fx.handlers[PUBLISH](args)
                 if policy == "ask":
-                    self.assertIn("to remote origin (acme/app)", fx.approve(PUBLISH, args))
-                else:
-                    self.assertIsNone(fx.ask(PUBLISH, args))
-                fx.handlers[PUBLISH](args)
+                    self.assertEqual(pushes, [])
+                    self.assertEqual(_answer(result), 0)
                 self.assertEqual(pushes, ["https://github.com/acme/app.git"])
 
     def test_an_ssh_origin_of_the_registered_repository_is_a_direct_publish(self) -> None:
@@ -242,7 +262,8 @@ class TestTargetConsentFlow(unittest.TestCase):
                 with self.subTest(url=url, policy=policy), _delivery(publish_policy=policy, **config) as fx:
                     fx.fork.git("remote", "set-url", "origin", url)
                     if policy == "ask":
-                        self.assertIn(f"to remote origin ({repo})", fx.approve(PUBLISH, DIRECT))
+                        route = fx.gate._resolved(PUBLISH, fx.args(DIRECT)).route
+                        self.assertEqual((route.remote, route.push_repo), ("origin", repo))
                     self.assertEqual((fx.run(PUBLISH, DIRECT), len(fx.calls)), ({"ok": True}, 1))
 
     def test_an_expired_approval_never_hides_an_older_one_that_still_holds(self) -> None:
@@ -288,9 +309,10 @@ class TestTargetConsentFlow(unittest.TestCase):
                 with self.subTest(policy=policy, fetch=fetch), _publishing(policy) as (fx, args, pushes):
                     fx.fork.git("remote", "set-url", "origin", fetch if "://" in fetch else str(fx.fork.home / fetch))
                     fx.fork.git("remote", "set-url", "--push", "origin", upstream)
+                    result = fx.handlers[PUBLISH](args)
                     if policy == "ask":
-                        self.assertIn("to remote origin (acme/app)", fx.approve(PUBLISH, args))
-                    fx.handlers[PUBLISH](args)
+                        self.assertEqual(pushes, [])
+                        self.assertEqual(_answer(result), 0)
                     self.assertEqual(pushes, [upstream])
 
     def test_a_filesystem_origin_is_a_direct_publish_wherever_registration_accepts_it(self) -> None:
@@ -302,7 +324,8 @@ class TestTargetConsentFlow(unittest.TestCase):
                     fx.fork.git("remote", "set-url", "origin", path)
                     fx.fork.readd()  # registration accepts it
                     if policy == "ask":
-                        self.assertIn(f"to remote origin (local path {path})", fx.approve(PUBLISH, DIRECT))
+                        route = fx.gate._resolved(PUBLISH, fx.args(DIRECT)).route
+                        self.assertEqual((route.remote, route.push_repo), ("origin", f"local path {path}"))
                     self.assertEqual((fx.run(PUBLISH, DIRECT), len(fx.calls)), ({"ok": True}, 1))
 
     def test_an_auto_landing_may_still_omit_the_head_it_pins(self) -> None:
@@ -548,22 +571,27 @@ class TestTargetConsentGuard(unittest.TestCase):
     def test_a_publish_approval_dies_when_its_remote_is_repointed(self) -> None:
         fork = "https://github.com/me/app.git"
         with _publishing("ask") as (fx, args, pushes):
-            fx.approve(PUBLISH, args)
+            from factonio.ledger.publications import publications
+            from factonio.orchestrator.actions import run
+
+            question = fx.handlers[PUBLISH](args)
             fx.fork.git("remote", "set-url", "origin", fork)
             self.assertFalse(fx.handlers[PUBLISH](args)["ok"])
+            self.assertEqual(_answer(question), 409)
             fx.fork.git("remote", "set-url", "origin", str(fx.fork.home / "mirror.git"))  # allowed, but not approved
-            self.assertIn("one-shot", fx.handlers[PUBLISH](args)["error"])
+            self.assertEqual(_answer(question), 409)
             self.assertEqual(pushes, [])
             fx.fork.git("remote", "set-url", "origin", "https://github.com/acme/app.git")
-            consume = fx.gate.consume_authorized_escalation
+            fresh = fx.handlers[PUBLISH](args)
+            self.assertNotEqual(fresh["question_id"], question["question_id"])
 
-            def consume_then_repoint(key: Any) -> bool:
-                ok = consume(key)
+            def repoint_then_run(request: Any) -> Any:
                 fx.fork.git("remote", "set-url", "origin", str(fx.fork.home / "mirror.git"))
-                return bool(ok)
+                return run(request)
 
-            with mock.patch.object(fx.gate, "consume_authorized_escalation", consume_then_repoint):
-                self.assertIn("push destination changed", fx.handlers[PUBLISH](args)["error"])
+            with mock.patch("factonio.orchestrator.actions.run", repoint_then_run):
+                self.assertEqual(_answer(fresh), 0)
+            self.assertEqual(publications()[0]["evidence"]["check"], "target_changed")
             self.assertEqual(pushes, [])
 
     def test_a_landing_approval_is_refused_once_a_live_branch_differs(self) -> None:
@@ -609,14 +637,28 @@ class TestTargetConsentGuard(unittest.TestCase):
                  LAND: ({"change_id": 8}, {"expected_head_sha": OTHER}, {"method": "rebase"}, {"delete_branch": False},
                         {"allow_patch_continuity": True}, {"fetch": True}, {"workstream": "other"})}
         with _delivery() as fx:
-            for tool, args in ((PUBLISH, DIRECT), (LAND, LAND_DIRECT)):
-                fx.approve(tool, args)
-                for swap in swaps[tool]:
-                    with self.subTest(tool=tool, swap=swap):
-                        self._refused(fx, tool, {**args, **swap})
-                self.assertEqual(fx.run(tool, args), {"ok": True}, "the refusals left the approval alone")
-                fx.calls.clear()
-                self._refused(fx, tool, args, "one-shot")
+            fx.approve(LAND, LAND_DIRECT)
+            for swap in swaps[LAND]:
+                with self.subTest(tool=LAND, swap=swap):
+                    self._refused(fx, LAND, {**LAND_DIRECT, **swap})
+            self.assertEqual(fx.run(LAND, LAND_DIRECT), {"ok": True}, "the refusals left the approval alone")
+            fx.calls.clear()
+            self._refused(fx, LAND, LAND_DIRECT, "one-shot")
+        with _publishing("ask") as (fx, args, pushes):
+            question = fx.handlers[PUBLISH](args)
+            for swap in swaps[PUBLISH]:
+                with self.subTest(tool=PUBLISH, swap=swap):
+                    result = fx.handlers[PUBLISH]({**args, **swap})
+                    self.assertFalse(result.get("published"))
+                    if swap.keys() & {"title", "body", "draft"}:
+                        self.assertNotEqual(result["question_id"], question["question_id"])
+                        self.assertEqual(_answer(question), 409)
+                        question = result
+                    else:
+                        self.assertNotIn("question_id", result)
+                    self.assertEqual(pushes, [])
+            self.assertEqual((_answer(question), _answer(question)), (0, 0))
+            self.assertEqual(len(pushes), 1)
 
     def test_auto_never_gives_a_worker_authority(self) -> None:
         with _delivery(publish_policy="auto", merge_policy="auto") as fx:
@@ -627,17 +669,19 @@ class TestTargetConsentGuard(unittest.TestCase):
                         self._refused(fx, tool, args, "owner-only")
 
     def test_unattended_yolo_or_unapproved_ask_calls_are_blocked(self) -> None:
-        with _delivery() as fx:
+        with _publishing("ask") as (fx, args, pushes):
+            out = fx.handlers[PUBLISH](args)
+            self.assertFalse(out["published"])
             for off, yolo, human in ((True, False, True), (False, True, True), (False, False, False)):
                 with self.subTest(off=off, yolo=yolo, human=human), mock.patch.multiple(
                         fx.gate, _approvals_off=lambda off=off: off, _yolo_active=lambda yolo=yolo: yolo,
                         _interactive_human=lambda human=human: human):
-                    self.assertEqual(fx.hook(tool_name=PUBLISH, args=fx.args(DIRECT))["action"], "block")
-            out = fx.ask(PUBLISH, DIRECT) or {}
-            self._refused(fx, PUBLISH, DIRECT)
-            fx.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once",
+                    self.assertIsNone(fx.hook(tool_name=PUBLISH, args=args))
+                    self.assertEqual(fx.handlers[PUBLISH](args)["question_id"], out["question_id"])
+            fx.gate.post_approval_response(pattern_key=f"plugin_rule:{out['question_id']}", choice="once",
                                            decided_by="aux_llm")
-            self._refused(fx, PUBLISH, DIRECT)
+            self.assertEqual(fx.handlers[PUBLISH](args), out)
+            self.assertEqual(pushes, [])
 
 
 REG = DeliveryRegistration("acme-app", "acme/app", "github", "github.com", "main", "auto")

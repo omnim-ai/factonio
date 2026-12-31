@@ -43,15 +43,12 @@ def build_plan_parser(p: Any) -> Any:
     return p
 
 
-def _interactive(display: TextIO) -> bool:
-    return sys.stdin.isatty() and display.isatty()
-
-
-def _require_owner(what: str, display: TextIO, as_json: bool) -> tuple[Any, Any]:
+def _require_owner(what: str, as_json: bool) -> tuple[Any, Any]:
     """The owner's ``(caller, support)`` facts; anyone else is refused here."""
     from ..runtime import decision_host as dh
+    from .commands_decision_host import cli_caller
 
-    caller, support = dh.cli_caller(interactive=_interactive(display)), dh.support()
+    caller, support = cli_caller(as_json), dh.support()
     verdict = caller_verdict(caller, support)
     if not verdict.allowed:
         emit_error_and_exit(f"{what} is owner-only. {verdict.reason}", as_json)
@@ -102,7 +99,7 @@ def handle_ledger(args: Any, as_json: bool, plugin_dir: Path) -> None:
         return
 
     display = sys.stderr if as_json else sys.stdout
-    _require_owner("Restoring the ledger", display, as_json)
+    _require_owner("Restoring the ledger", as_json)
     path = args.file
     shown = ledger.preview_restore(path)
     terms = Terms("ledger", 1, shown.digest, "restore", {"file": str(path), "lost": shown.lost, "at": shown.at}, "cli")
@@ -153,7 +150,7 @@ def handle_decide(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..orchestrator.decisions import confirmation, decide, finished
 
     display = sys.stderr if as_json else sys.stdout
-    caller, _ = _require_owner("Answering a question", display, as_json)
+    caller, _ = _require_owner("Answering a question", as_json)
     q = next((q for q in all_questions() if q.asked.id == args.question), None)
     if q is None:
         emit_error_and_exit("Unknown question. Check `hermes factonio questions`.", as_json)
@@ -276,7 +273,7 @@ def _status(args: Any, as_json: bool, display: TextIO) -> None:
 
 
 def _review(args: Any, as_json: bool, display: TextIO) -> None:
-    owner = _require_owner("Reading a plan", display, as_json)
+    owner = _require_owner("Reading a plan", as_json)
     from ..orchestrator import current_plan
     from ..orchestrator.plan_choice import before_recording
     from ..orchestrator.plan_feedback import require_feedback
@@ -305,7 +302,7 @@ def _policy(args: Any, as_json: bool, display: TextIO) -> None:
 
     stored = ""
     if args.set_policy is not None:
-        caller, support = _require_owner("Changing plan approval", display, as_json)
+        caller, support = _require_owner("Changing plan approval", as_json)
         name, shown = read_plan_setting(args.repo)
         if shown.policy != args.set_policy or (shown.policy == "ask" and shown.period is None):
             _show(f"Repository: {name}\nPlan approval now: {shown.policy}\n", display, as_json)
@@ -363,7 +360,7 @@ def _choose_limit(args: Any, as_json: bool, display: TextIO) -> Optional[str]:
     """The decision id of the owner's answer, ``None`` for a plain read. The owner check precedes any lookup."""
     if args.choice is None:
         return None
-    caller, support = _require_owner("Deciding on a merge-only Build", display, as_json)
+    caller, support = _require_owner("Deciding on a merge-only Build", as_json)
     from ..orchestrator import read_limit_request, record_limit_choice, recorded_choice
     from ..verification.merge_only import choice_terms, render_question
 

@@ -348,7 +348,7 @@ def _handle_publish_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
         remote=args.remote,
         workstream=args.workstream,
         card_id=args.card_id,
-        actor="cli", caller=cli_caller(),
+        actor="cli", caller=cli_caller(as_json),
     )
     if as_json:
         emit_json(res)

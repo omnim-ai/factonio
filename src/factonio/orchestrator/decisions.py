@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import subprocess
 from typing import Any
 
 from .. import ledger
@@ -96,29 +98,59 @@ def ask_owner(args: dict[str, Any], session: str | None) -> dict[str, Any]:
     return ask(stream, "question", args, session)
 
 
+def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: list[Question]) -> list[New]:
+    writes = []
+    for q in history.values():
+        old = q.asked.data
+        if old["kind"] != data["kind"]:
+            continue
+        if data["kind"] != "publish":
+            if not q.end and old["digest"] == data["digest"]:
+                previous.append(q)
+            continue
+        prior, new = old["publication"], data["publication"]
+        if prior["slug"] != new["slug"] or (prior["branch"] != new["branch"] and prior["head"] != new["head"]):
+            continue
+        if _same_publish(prior, new):
+            if not q.end or q.end.data.get("option") == "not_now":
+                previous.append(q)
+        elif not q.end:
+            writes.append(New("decision.withdrawn", "system", {"reason": "The publication terms changed."}, cause=q.asked.id))
+    return writes
+
+
 def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> dict[str, Any]:
     """Ask once per kind and set of terms. A duplicate cannot redirect the answer."""
     prepare, _ = _KINDS[kind]
     fields = prepare(args)
-    if not isinstance(session, str) or not host.valid_session(session) or stored_text(session, "orchestrator") != session:
-        raise ValueError("The asking session is missing or cannot receive an answer.")
-    repo = pause_owner.repo_slug(stream)
+    publishing = kind == "publish"
+    if not (publishing and args["surface"] == "cli" and session is None):
+        if not isinstance(session, str) or not host.valid_session(session) or stored_text(session, "orchestrator") != session:
+            raise ValueError("The asking session is missing or cannot receive an answer.")
+    repo = args["slug"] if publishing else pause_owner.repo_slug(stream)
     if not repo:
         raise ValueError("Unknown Workstream. Ask about a Workstream that has started.")
-    digest = terms_digest(fields)
-    data = {**fields, "digest": digest, "kind": kind, "session": session, "repo": repo}
-    previous: list[Event] = []
+    data = {**fields, "digest": terms_digest(fields), "kind": kind, "session": session or "", "repo": repo}
+    if publishing:
+        data["publication"] = args
+    previous: list[Question] = []
 
     def open_once(events: list[Event]) -> list[New]:
         _require_open(stream)
-        for q in questions(events).values():
-            if not q.end and q.asked.data["kind"] == kind and q.asked.data["digest"] == digest:
-                previous.append(q.asked)
-                return []
-        return [New("decision.asked", "orchestrator", data)]
+        writes = _reconcile(questions(events), data, previous)
+        if not previous:
+            writes.append(New("decision.asked", "orchestrator", data))
+        return writes
 
-    asked, = ledger.append(stream, open_once) or previous
-    return {"ok": True, **Question(asked).view(), "directive": f'::decision{{question="{asked.id}"}}'}
+    written = ledger.append(stream, open_once)
+    question = previous[-1] if previous else Question(written[-1])
+    if question.end:
+        return {"ok": False, "published": False, **question.view()}
+    directive = f'::decision{{question="{question.asked.id}"}}'
+    if publishing:
+        return {"ok": False, "published": False, "question_id": question.asked.id, "directive": directive,
+                "error": "Publishing needs human approval (show this question and wait for the owner)."}
+    return {"ok": True, **question.view(), "directive": directive}
 
 
 def read_question(identity: str) -> dict[str, Any] | None:
@@ -150,14 +182,11 @@ def read_question(identity: str) -> dict[str, Any] | None:
 
 
 def _tell_session(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
-    _require_open(q.asked.stream)
     return {"kind": "tell_session", "session": q.asked.data["session"], "question_id": q.asked.id,
             "question": q.asked.data["question"], "label": choice["label"]}
 
 
 def _resolve_publication(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
-    if not q.asked.stream.startswith("repo:"):
-        _require_open(q.asked.stream)
     request = next(e for e in events if e.id == q.asked.cause and e.type == "action.requested")
     resolution = dict(request.data, resolution_of=request.id, selected=q.asked.data["number"],
                       confirm_only=True, leave=choice["id"] == "leave")
@@ -171,8 +200,62 @@ def _resolve_publication(q: Question, choice: dict[str, str], events: list[Event
     return resolution
 
 
-# One entry per kind: prepare the options and facts, then recheck them under append and name the action.
-_KINDS = {"question": (_terms, _tell_session), "publication": (_terms, _resolve_publication)}
+def _same_publish(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return all(a[k] == b[k] for k in ("slug", "repo", "branch", "head", "base", "remote", "target", "title", "body", "draft"))
+
+
+def _publish_terms(d: dict[str, Any]) -> dict[str, Any]:
+    mode = "draft" if d["draft"] else "ready for review"
+    return {"question": f"Publish {d['repo']} from {d['branch']} into {d['base']}?",
+            "why": f"Local review passed at {d['head']}. Remote: {d['remote']} ({d['host']}). Open as {mode}.\n"
+                   f"Title: {d['title']}\nDescription:\n{d['body']}\n\n{d['marker']}",
+            "blocks": "Publication", "recommended": "publish", "options": [
+                {"id": "publish", "label": "Publish", "consequence": "Push this commit and open the change. Do not merge it."},
+                {"id": "not_now", "label": "Not now", "consequence": "Keep the change local. Do not ask again on these terms."}]}
+
+
+def _check_publication(q: Question) -> dict[str, Any]:
+    from ..repos import Publication
+
+    d = q.asked.data["publication"]
+    if _publish_terms(d) != q.terms() or d["workstream"] != q.asked.stream:
+        raise Conflict("The publication no longer matches the question.")
+    try:
+        Publication.recheck(d)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StateUnknown(f"Cannot check whether this can still be published: {exc}. Try again.", q.asked.stream) from exc
+    except ValueError as exc:
+        writes = [New("decision.withdrawn", "system", {"reason": str(exc)}, cause=q.asked.id)]
+        if q.asked.data["session"]:
+            writes.append(actions.notice(q.asked, f"Withdrawn: {exc}", ledger.PREVIOUS))
+        ledger.append(q.asked.stream, lambda current: writes if _get(current, q.asked.id) == q else [])
+        raise Conflict(f"Publication withdrawn: {exc}") from exc
+    return dict(d)
+
+
+def withdraw_stale_publications() -> None:
+    for events in ledger.histories("decision.asked", unanswered_by="decision.made").values():
+        for q in questions(events).values():
+            if not q.end and q.asked.data["kind"] == "publish":
+                try:
+                    _check_publication(q)
+                except Conflict:
+                    continue
+                except StateUnknown as exc:
+                    logging.getLogger(__name__).warning("Question %s stays open: %s", q.asked.id, exc)
+
+
+def _authorize_publish(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
+    request = _check_publication(q)
+    if choice["id"] == "not_now":
+        return _tell_session(q, choice, events)
+    request["consent"] = {"publish_policy": "ask", "approval": "exact_head"}
+    return request
+
+
+# One entry per kind: prepare the options and facts, then recheck them and name the action.
+_KINDS = {"question": (_terms, _tell_session), "publication": (_terms, _resolve_publication),
+          "publish": (_publish_terms, _authorize_publish)}
 
 
 def _resume(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -204,9 +287,23 @@ def _resume(data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def publish(data: dict[str, Any], caller: Caller | None) -> dict[str, Any]:
+def _publish_command(stream: str, data: dict[str, Any], caller: Caller) -> dict[str, Any]:
+    if not data["initial"]["refused"]:
+        for q in questions(ledger.read(data.get("verified_stream") or stream)).values():
+            if q.end or q.asked.data["kind"] != "publish":
+                continue
+            proposal = q.asked.data["publication"]
+            if _same_publish(proposal, data):
+                return decide(q.asked.stream, q.asked.id, "publish", "", q.asked.data["digest"], caller, command=data)
+            if (proposal["repo"], proposal["head"]) == (data["repo"], data["head"]):
+                raise Conflict(f"Answer the open publication question {q.asked.id} first.")
+    return decide(stream, "", "publish", "", terms_digest(data), caller, command=data)
+
+
+def publish(data: dict[str, Any], caller: Caller | None, session: str | None = None) -> dict[str, Any]:
     """The board lock covers admission and execution, including a concurrent dispatcher turn."""
-    from ..config.config import in_worker_context
+    from ..config.config import in_worker_context, resolve_publish_policy
+    from ..repos import Publication
 
     if caller and (caller.worker is not False or in_worker_context()):
         raise PermissionError("Workers cannot authorize publication.")
@@ -219,11 +316,22 @@ def publish(data: dict[str, Any], caller: Caller | None) -> dict[str, Any]:
     if (not initial["refused"] or initial.get("check") == "missing_branch") and (prior := _resume(data)) is not None:
         return prior
     if caller and _command_owner(caller):
-        return decide(stream, "", "publish", "", terms_digest(data), caller, command=data)
-    writes = [New("action.requested", "system" if caller else "orchestrator", data)]
-    if initial["refused"]:
-        writes.append(New("action.settled", "system", {"outcome": "refused", "result": initial}, cause=ledger.PREVIOUS))
-    request = ledger.append(stream, lambda _: writes)[0]
+        return _publish_command(stream, data, caller)
+    if not initial["refused"] and (caller or data["agent"]):
+        policy = resolve_publish_policy(repo_slug=data["slug"])
+        if data["agent"] and policy != data["consent"]["publish_policy"]:
+            return dict(initial, refused=True, check="publish_policy", error="Publication policy changed.")
+        data.update(agent=True, consent={"publish_policy": policy, "approval": "none"})
+        if policy == "ask":
+            data["workstream"] = data["workstream"] or data.get("verified_stream")
+            if not data["workstream"]:
+                raise ValueError("Give the Workstream whose verified change should be published.")
+            proposal = Publication(New("action.requested", "orchestrator", data), [])
+            if proposal.look() not in ("push", "create"):
+                return dict(proposal.result, refused=True, waiting_for_owner=False)
+            return ask(data["workstream"], "publish", data, session)
+    action = New("action.requested", "system" if caller else "orchestrator", data)
+    request = ledger.append(stream, lambda _: _requests(action))[0]
     return initial if initial["refused"] else actions.claimed(request)
 
 
@@ -262,7 +370,19 @@ def _prepare_answer(stream: str, question: str, digest: str, option: str) -> tup
     if q.end:
         return snapshot, None
     _check_terms(q, q.asked.data, digest, question, option)
+    if not stream.startswith("repo:"):  # no kind of question can be answered for finished work
+        _require_open(stream)
     return snapshot, _KINDS[q.asked.data["kind"]][1](q, q.option(option), snapshot)
+
+
+def _requests(action: New) -> list[New]:
+    request = action.data
+    if request["kind"] == "tell_session" and not request["session"]:
+        return []
+    writes = [action]
+    if request.get("initial", {}).get("refused"):
+        writes.append(New("action.settled", "system", {"outcome": "refused", "result": request["initial"]}, cause=ledger.PREVIOUS))
+    return writes
 
 
 def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller,
@@ -275,7 +395,7 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
     snapshot, prepared = _prepare_answer(stream, question, digest, option)
 
     def answer(events: list[Event]) -> list[New]:
-        q = _get(events, question) if command is None else None
+        q = _get(events, question) if question else None
         data = q.asked.data if q else command
         assert data is not None
         _check_terms(q, data, digest, question, option)
@@ -289,15 +409,14 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
             raise Conflict("The record changed while checking this answer. Review it again.")
         request = prepared if q else data
         assert request is not None
-        writes = [New("decision.made", "owner", made, cause=question or None),
-                  New("action.requested", "system", request, cause=ledger.PREVIOUS)]
-        if command and command["initial"]["refused"]:
-            writes.append(New("action.settled", "system", {"outcome": "refused", "result": command["initial"]}, cause=ledger.PREVIOUS))
-        return writes
+        action = New("action.requested", "system", request, cause=ledger.PREVIOUS)
+        return [New("decision.made", "owner", made, cause=question or None), *_requests(action)]
 
     written = ledger.append(stream, answer)
     if command:
+        if not written:
+            raise Conflict("The publication has already been authorized. Check its status.")
         return dict(command["initial"]) if command["initial"]["refused"] else actions.claimed(written[1])
-    if written:
+    if len(written) > 1:
         actions.run(written[1])
     return {"decision_id": (written or previous)[0].id, "workstream": stream, "replayed": not written}

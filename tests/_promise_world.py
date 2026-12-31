@@ -19,7 +19,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 from unittest import mock
 from urllib.parse import urlencode
 
@@ -168,7 +168,7 @@ def _separate() -> None:
     os.environ.update({**sent, VICTIM: str(os.getpid())})
     with mock.patch("factonio.config.config._ancestor_environs", return_value=[]), \
             mock.patch("factonio.adapters.forges.github.run_gh", _adapter_gh):
-        code, out, err = _cli()(*sys.argv[1:])
+        code, out, err = _in_terminal(sys.argv[1:])
     print(out, end="")
     print(err, end="", file=sys.stderr)
     sys.exit(code)
@@ -179,6 +179,38 @@ class _Terminal(io.StringIO):
 
     def isatty(self) -> bool:
         return True
+
+
+@contextlib.contextmanager
+def _owners_terminal() -> Iterator[None]:
+    """Factonio tells the owner's terminal from an agent's by the host and by the processes above it, which no test can have, so
+    this stands in for them."""
+    from factonio.runtime import decision_host as dh
+    from factonio.verification.decision_host import HostFacts
+
+    host = HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True)
+    with mock.patch.object(dh, "host_facts", return_value=host), \
+            mock.patch.object(dh, "_process_environs", return_value=[{}, {"SHELL": "/bin/sh"}]):
+        yield
+
+
+def _in_terminal(argv: Sequence[str], typed: Optional[str] = None, meanwhile: Callable[[], Any] = lambda: None) -> tuple[int, str, str]:
+    """Run a command in the owner's terminal: its exit code, its output and what the owner saw."""
+    from tests._repo_fixtures import _cli_entry
+
+    entry, parser = _cli_entry()
+    out, screen, code = io.StringIO(), _Terminal(), 0
+
+    def types() -> str:
+        meanwhile()
+        return re.findall(r"Type (\S+) to confirm", screen.getvalue())[-1] if typed is None else typed
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(screen), mock.patch.object(sys, "stdin", _Terminal()), \
+            mock.patch("builtins.input", side_effect=lambda *_: types()), _owners_terminal():
+        try:
+            entry["handler_fn"](parser.parse_args([*argv, "--json"]))
+        except SystemExit as exc:
+            code = int(exc.code or 0)
+    return code, out.getvalue(), screen.getvalue()
 
 
 def finding(role: str, issue: str = "VALUE is wrong", location: str = "app.py:1") -> dict[str, Any]:
@@ -212,7 +244,7 @@ class World:
     def separately(self, *argv: str) -> subprocess.Popen[str]:
         """The owner's command, started in a process of its own on this same installation."""
         code = "from tests._promise_world import _separate; _separate()"
-        started = subprocess.Popen([sys.executable, "-B", "-c", code, *argv, "--json"], cwd=PLUGIN_ROOT, text=True,
+        started = subprocess.Popen([sys.executable, "-B", "-c", code, *argv], cwd=PLUGIN_ROOT, text=True,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert started.stdin is not None
         started.stdin.write(json.dumps(dict(os.environ)) + "\n")
@@ -226,32 +258,10 @@ class World:
         assert started.returncode == -signal.SIGKILL, (started.returncode, out[-900:], err[-900:])
 
     def owner_types(self, *argv: str, typed: Optional[str] = None, meanwhile: Callable[[], Any] = lambda: None) -> dict[str, Any]:
-        """An owner's command that asks for a typed confirmation, confirmed with exactly what it shows. Factonio tells the
-        owner's terminal from an agent's by the processes above it, which no test can have, so this stands in for them.
-        ``typed`` is typed instead, ``meanwhile`` happens before it. ``screen`` in the answer is what the owner saw."""
-        from factonio.runtime import decision_host as dh
-        from factonio.verification.decision_host import HostFacts
-        from tests._repo_fixtures import _cli_entry
-
-        host = HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True)
-
-        entry, parser = _cli_entry()
-        out, screen, code = io.StringIO(), _Terminal(), 0
-
-        def types() -> str:
-            meanwhile()
-            return re.findall(r"Type (\S+) to confirm", screen.getvalue())[-1] if typed is None else typed
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(screen), mock.patch.object(sys, "stdin", _Terminal()), \
-                mock.patch("builtins.input", side_effect=lambda *_: types()), \
-                mock.patch.object(dh, "host_facts", return_value=host), \
-                mock.patch.object(dh, "_process_environs", return_value=[{}, {"SHELL": "/bin/sh"}]):
-            try:
-                entry["handler_fn"](parser.parse_args([*argv, "--json"]))
-            except SystemExit as exc:
-                code = int(exc.code or 0)
-        text = out.getvalue()
-        return {**(json.loads(text) if text.startswith("{") else {"ok": False, "error": text + screen.getvalue()}), "exit": code,
-                "screen": screen.getvalue()}
+        """A command in the owner's own terminal. A confirmation it asks for is typed back exactly as shown, or ``typed``
+        instead; ``meanwhile`` happens before that. ``screen`` in the answer is what the owner saw."""
+        code, text, screen = _in_terminal(argv, typed, meanwhile)
+        return {**(json.loads(text) if text.startswith("{") else {"ok": False, "error": text + screen}), "exit": code, "screen": screen}
 
     def api(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
         if self._client is None:
@@ -630,7 +640,7 @@ class Work:
 
     def publish(self, head: Optional[str] = None, *flags: str) -> dict[str, Any]:
         """The owner publishes the branch at ``head``."""
-        made = self.w.owner(*self.publishing(head, *flags))
+        made = self.w.owner_types(*self.publishing(head, *flags))
         self.change = made.get("change_id") if made.get("published") else self.change
         return made
 

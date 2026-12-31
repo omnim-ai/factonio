@@ -137,7 +137,7 @@ Factonio delivers Changes into registered Repositories through Phases: Define, o
 - Register a Repository with `factonio_add_repo` (or `hermes factonio add <repo> --forge <forge>`); change its merge_method, max_retries (Retry limit), default_branch or design_provider with `factonio_update_repo`. Policy fields (merge_policy, publish_policy, default_rigor, ...) are owner-only: `hermes factonio update <repo>` or the Dashboard.
 - Start a Workstream with `factonio_start`, spawn Design with `factonio_spawn_design` for UI work (or on request), fan out parallel Build Units in Worktrees with `factonio_spawn_build`, and always Verify with `factonio_spawn_verify`: zero-LLM Mechanical Verification (Harness, Formal Check, CI pre-gate per `gate_verify_on_ci` `auto|always|never`) fails fast before AI Verification: parallel Code Check and Behavior Check (mutually exclusive inputs) that never repeat its checks.
 - Merge Gate: before calling a Change ready or landing it, check live HEAD and CI via `factonio_change_gate`; land with `factonio_land_change` only when CI and both Verdicts pass; `merge_policy: ask` needs a one-shot human approval of that exact Change and SHA (or the owner's `hermes factonio land-change`).
-- With `publish_policy: ask`, Build is local-only (no push/PR): Verify the local branch with `factonio_spawn_verify(branch=..., head_sha=...)`, then publish with `factonio_publish_change` only after explicit human approval.
+- `publish_policy: ask`: local-only Build. After `factonio_spawn_verify(branch=..., head_sha=...)` passes, call `factonio_publish_change`, show its `directive` and end the turn. Only the owner's Publish answer sends the change.
 - Stack a Unit on an unlanded parent Change with `factonio_spawn_build(base_branch=..., stack_parent_change_id=...)`; after the parent lands, run `factonio_restack_change` and re-Verify only when it reports `reverify_required`.
 - For risky Changes, `factonio_spawn_verify(rigor="high")` (or `default_rigor: high`) fans out a multi-vendor Verification Panel; land only when `factonio_evaluate_panel` returns `consensus: pass`.
 - For a contested Specification or Design, `factonio_spawn_arena` (opt-in Arena) runs competing cross-vendor candidates plus a judge; track it with `factonio_evaluate_arena`.
@@ -329,11 +329,12 @@ def _register_retry_continuation(ctx: Any) -> None:
 
     def _on_tick(**kwargs: Any) -> None:
         from .orchestrator.actions import retry_actions
+        from .orchestrator.decisions import withdraw_stale_publications
         from .orchestrator.retry_continuation import on_dispatch_tick
 
         on_dispatch_tick(**kwargs)
         if not kwargs.get("dry_run"):
-            retry_actions(kwargs.get("board"))
+            retry_actions(kwargs.get("board"), withdraw_stale_publications)
 
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 

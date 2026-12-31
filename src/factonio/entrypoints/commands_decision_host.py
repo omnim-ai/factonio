@@ -29,20 +29,20 @@ def build_decision_host_parser(p: Any) -> Any:
     return p
 
 
-def _interactive() -> bool:
-    return sys.stdin.isatty() and sys.stdout.isatty()
+def _interactive(as_json: bool) -> bool:
+    return sys.stdin.isatty() and (sys.stderr if as_json else sys.stdout).isatty()
 
 
-def cli_caller() -> Any:
+def cli_caller(as_json: bool) -> Any:
     from ..runtime import decision_host as dh
 
-    return dh.cli_caller(interactive=_interactive())
+    return dh.cli_caller(interactive=_interactive(as_json))
 
 
 def _owner_caller(as_json: bool) -> Any:
     from ..runtime import decision_host as dh
 
-    caller = cli_caller()
+    caller = cli_caller(as_json)
     verdict = caller_verdict(caller, dh.support())
     if not verdict.allowed:
         emit_error_and_exit(f"{verdict.reason} Nothing was recorded.", as_json)

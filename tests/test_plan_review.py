@@ -142,7 +142,7 @@ class _Fixture:
         return result
 
     def review(self, *argv: str) -> tuple[int, str, str]:
-        with mock.patch.object(commands_plan, "_interactive", return_value=True):
+        with mock.patch("factonio.entrypoints.commands_decision_host._interactive", return_value=True):
             return self.run("plan", "review", "acme/svc", WS, *argv)
 
     def owner(self, *argv: str, typed: Any = None) -> tuple[int, str, str]:
@@ -159,7 +159,7 @@ class _Fixture:
                 raise typed
             asked = re.findall(r"Type ([0-9a-f]{8}) to confirm", "".join(shown))
             return typed if isinstance(typed, str) else asked[-1]
-        with mock.patch.object(commands_plan, "_interactive", return_value=True), \
+        with mock.patch("factonio.entrypoints.commands_decision_host._interactive", return_value=True), \
                 mock.patch.object(commands_plan, "_show", side_effect=show), \
                 mock.patch("builtins.input", side_effect=answer):
             return self.run("plan", *argv)

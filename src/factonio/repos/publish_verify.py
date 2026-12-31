@@ -801,6 +801,12 @@ def _local_round_row(lane_ids: set[str], *, branch: str, workstream: Optional[st
     return None
 
 
+def verified_workstream(status: Mapping[str, Any], branch: str) -> str | None:
+    _, cards, _ = query_local_verify_cards(resolve_kanban_db_path(), branch=branch)
+    names = _card_workstreams({card["id"]: card for card in cards}, sorted(_lane_ids(status)))
+    return names[0] if len(names) == 1 else None
+
+
 def local_round_id(status: Mapping[str, Any], *, branch: str, workstream: Optional[str]) -> Optional[str]:
     """The ``spawn_verify`` round whose Cards a local verification ``status`` judged (``None``: none)."""
     row = _local_round_row(_lane_ids(status), branch=branch, workstream=workstream)

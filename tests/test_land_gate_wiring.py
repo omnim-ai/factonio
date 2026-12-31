@@ -388,7 +388,8 @@ class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
         publish = self.gate._resolved("factonio_publish_change",
                                       {**self.publish_args, "expected_head_sha": OTHER}).decision
         self.assertEqual(consent_kwargs(land), {"merge_policy": "ask", "approved_head_sha": SHA})
-        self.assertEqual(consent_kwargs(publish), {"publish_policy": "ask", "approved_head_sha": OTHER})
+        self.assertEqual(publish.head_sha, OTHER)
+        self.assertEqual(consent_kwargs(publish), {"publish_policy": "ask"})
         auto = dataclasses.replace(land, route=dataclasses.replace(land.route, policy="auto"))
         self.assertEqual(consent_kwargs(auto), {})
 
@@ -424,12 +425,22 @@ class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
             res = _tool("factonio_land_change")(self.merge_args)
         self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "merge_policy", []), res)
 
+
+class TestPublicationConsent(unittest.TestCase):
     def test_an_approved_publish_passes_the_approved_head(self):
-        self._approve("factonio_publish_change", self.publish_args)
-        with mock.patch("factonio.repos.publish_pr", return_value={"ok": True}) as fake:
-            _tool("factonio_publish_change")(self.publish_args)
-        self.assertEqual({k: fake.call_args.kwargs[k] for k in ("publish_policy", "approved_head_sha")},
-                         {"publish_policy": "ask", "approved_head_sha": SHA})
+        from tests._promise_world import world
+
+        with world(hosted=True) as w, _spy("factonio.repos.publish_change", "publish_authorization") as spy:
+            j = w.start()
+            j.build()
+            j.review()
+            question = j.agent("publish")
+            self.assertEqual(spy.call_args.kwargs["approval"], "none")
+            self.assertEqual(w.owner_types("decide", question["question_id"], "--option", "publish")["exit"], 0)
+            self.assertEqual({k: spy.call_args.kwargs[k] for k in ("publish_policy", "approval")},
+                             {"publish_policy": "ask", "approval": "exact_head"})
+            assert w.forge is not None
+            self.assertEqual(w.forge.branch(j.branch), j.head)
 
 
 class TestPublishMergeFacadeCompat(unittest.TestCase):

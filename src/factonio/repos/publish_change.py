@@ -67,7 +67,7 @@ def _checkout(spec: str) -> tuple[Row, Path]:
     return entry, cwd
 
 
-def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance) -> None:
+def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance, *, proposing: bool = False) -> None:
     branch, sha, base, repo = d["branch"], d["head"], d["base"], d["repo"]
     ws = d["workstream"] or None
     r["check"] = "missing_branch"
@@ -84,6 +84,10 @@ def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance) -> None:
         raise ValueError(f"remote {d['remote']!r} is not a configured git remote in {cwd}; refusing to push")
     refusal, status = local_verification_refusal(repo, branch, sha, base, ws)
     r["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
+    if not ws and not refusal and "initial" not in d and (d["agent"] or d["surface"] == "cli"):
+        from .publish_verify import verified_workstream
+
+        d["verified_stream"] = verified_workstream(status, branch)
     round_id = local_round_id(status, branch=branch, workstream=ws)
     review = clearance.decide(lambda: specialist_review(repo, {"branch": branch}, live_head=sha,
                                                         target_base=base, verify_round_id=round_id))
@@ -94,7 +98,9 @@ def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance) -> None:
         r["check"] = "specialist_review"
         raise ValueError("The required specialist evidence changed after authorization.")
     decision = publish_authorization(head_status="exact", local_verified=refusal is None, specialist_state=review["state"], **consent)
-    if not decision.allowed:
+    # Admission can propose a verified change. Execution always needs the actual approval.
+    awaiting_owner = proposing and decision.check == "publish_policy" and consent == {"publish_policy": "ask", "approval": "none"}
+    if not decision.allowed and not awaiting_owner:
         r["check"] = decision.check
         if decision.check == "specialist_review":
             raise ValueError(f"Specialist review blocks publishing: {review['reason']}")
@@ -182,15 +188,16 @@ def _target(d: Row, r: Row, spec: str, ws: str | None, branch: str, sha: str, ti
              marker=f"Publication: {secrets.token_hex(16)}")
     if any(stored_text(v, "system") != v for v in d.values() if isinstance(v, str)):
         raise ValueError("The publication contains private text that cannot be recorded.")
-    _verify(d, r, cwd, SpecialistClearance())
+    _verify(d, r, cwd, SpecialistClearance(), proposing=d["agent"])
     d["target"] = _pin(entry, push_destination(entry, cwd, remote))
+    d["host"] = repo_host(entry) or repo_forge_id(entry)
 
 
 def publish_pr(repo_spec: str, branch: str, *, expected_head_sha: str, title: str, body: str | None = None,
                body_file: str | None = None, base_branch: str | None = None, draft: bool = False, remote: str = "origin",
                workstream: str | None = None, card_id: str | None = None, actor: str | None = "orchestrator",
                publish_policy: str = "auto", approved_head_sha: str | None = None, agent: bool = False,
-               caller: Caller | None = None) -> Row:
+               caller: Caller | None = None, session: str | None = None) -> Row:
     r: Row = dict(ok=False, published=False, pushed=False, created=False, refused=False, repo=None, change_id=None,
                   url=None, head_sha=None, expected_head_sha=_echo(expected_head_sha) or None, branch=_echo(branch) or None,
                   base_branch=_echo(base_branch) or None, draft=draft if type(draft) is bool else None, state=None)
@@ -208,7 +215,7 @@ def publish_pr(repo_spec: str, branch: str, *, expected_head_sha: str, title: st
                 r.update(refused=True, error=str(exc))
             if r.get("blocked_by") == "state_unknown":
                 return r
-            return host_bindings.submit_publication({**d, "initial": r}, caller)
+            return host_bindings.submit_publication({**d, "initial": r}, caller, session)
     except (StateUnknown, ValueError, PermissionError) as exc:
         return {**r, "ok": False, "published": False, "recorded": False, "check": "record_failed",
                 "error": f"Could not record publication: {exc}"}
@@ -302,11 +309,22 @@ def _create(entry: Row, d: Row) -> tuple[int | None, rules.Cause | None]:
 class Publication:
     question: Row | None = None
 
-    def __init__(self, request: ledger.Event, events: list[ledger.Event]):
+    @staticmethod
+    def recheck(d: Row) -> None:
+        """The local facts must still hold. Pause and forge availability govern execution, not the answer."""
+        entry, cwd = _checkout(d["slug"])
+        dest = push_destination(entry, cwd, d["remote"])
+        if not dest or _pin(entry, dest) != d["target"]:
+            raise ValueError("The registered destination changed.")
+        _verify(d, {}, cwd, SpecialistClearance(), proposing=True)
+
+    def __init__(self, request: ledger.Event | ledger.New, events: list[ledger.Event]):
         self.request, self.d = request, request.data
         self.result = dict(self.d["initial"])
         self.number = self.d.get("selected")
         self.stage = ""
+        if isinstance(request, ledger.New):  # Admission uses only the runner's read side.
+            return
         for e in events:
             if e.type == "observation.recorded" and e.cause == request.id and e.data["kind"] != "waiting":
                 self.stage, self.number = e.data["kind"], e.data["number"]
@@ -413,6 +431,10 @@ class Publication:
         self.entry = entry
         return "done"
 
+    def told(self) -> str:
+        said = "Published" if self.result["published"] else f"Publication not confirmed: {self.result['error']}"
+        return f"{said} {self.result.get('url') or ''}".rstrip()
+
     def confirmed(self) -> None:
         branch = self.d["branch"]
         self.result["worktree_cleanup"] = _facade._guarded_cleanup(self.entry, branch, lambda: _facade._branch_housekeeping(
@@ -454,6 +476,8 @@ class Publication:
             return self.stop(r.get("check", "target_changed"), str(exc))
 
     def _send(self, step: str, entry: Row, cwd: Path, dest: str) -> str | None:
+        if not isinstance(self.request, ledger.Event):
+            raise ValueError("Publication needs a recorded request.")
         d, r = self.d, self.result
         remote, branch = d["remote"], d["branch"]
         if step == "push":

@@ -116,7 +116,9 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 - An absent or invalid stored value reads as `off`. `/v2` reports them with `source` `repo`, `default` or `invalid`.
 - They are not clearable: `null`, `inherit` and other values fail with HTTP `422` and no write.
 
-Publishing through a named remote requires that it push only to the registered Repository. A filesystem `origin` accepted at registration can also be used. The approval names the actual push destination.
+`publish_policy: ask` (default) keeps the verified commit local. An agent or non-owner terminal asks once in the Inbox. The question survives a restart and does not expire. Publish sends that commit. Not now keeps it local and returns your note on a repeat. Your own interactive terminal can publish directly. `auto` allows publishing without asking. Neither choice permits landing.
+
+A named remote must push only to the registered Repository. A filesystem `origin` accepted at registration can also be used. Changing the destination invalidates the question.
 
 ## Specialist reviewers
 

@@ -359,11 +359,7 @@ def _blocked(tool_name: str, reason: str) -> dict[str, Any]:
 
 
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
-    """``pre_tool_call`` directive for ``factonio_land_change`` / ``factonio_publish_change`` (``None`` for every other
-    tool or an explicit ``auto`` policy of the exact target): ``block`` in workers, for a request without a route and
-    whenever no human can approve an ``ask`` call, else ``approve`` with a per-invocation ``rule_key`` and a
-    NON-authorizing pending escalation for the exact decision (only a human approval seen by
-    ``post_approval_response`` arms it)."""
+    """Check both routes. Only landing can request a one-shot prompt; publication asks through the ledger."""
     if tool_name not in POLICY_GATED_TOOLS:
         return None
     if is_worker_profile(ctx):
@@ -371,6 +367,10 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
     route, decision, refusal = _resolved(tool_name, args if isinstance(args, dict) else {})
     if route is None:
         return {"action": "block", "message": f"BLOCKED: {tool_name} refused before any write: {refusal}."}
+    if route.operation == "publish":
+        if decision is None and needs_approval(route.policy):
+            return {"action": "block", "message": "Publishing needs a branch, full commit, single-line title and valid terms."}
+        return None
     gate = decide_policy_gate(is_worker=False, policy=route.policy, approvals_off=_approvals_off(),
                               yolo=_yolo_active(), interactive_human=_interactive_human())
     if gate == "allow":
@@ -381,8 +381,7 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
     if decision is None:
         return {"action": "block", "message": (
             f"BLOCKED: {tool_name} under {route.policy_field}: ask needs a registered repo, a full 40/64-hex "
-            "expected_head_sha and a valid change id, merge method and boolean flags (land) or single-line branch, "
-            "title, base_branch and remote, a boolean draft and an inline body instead of body_file (publish).")}
+            "expected_head_sha and a valid change id, merge method and boolean flags.")}
     decision = promptable(decision)
     return approve_directive(escalation_key(decision), approval_message(decision), _register_pending_escalation)
 
@@ -592,10 +591,7 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
 
 
 def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[DeliveryDecision]:
-    """Handler-side guard, before any ``git`` / ``gh`` call: refuse workers and requests without a route, and under an
-    ``ask`` policy consume the one-shot authorization a human approval armed for exactly this decision (missing,
-    denied, expired, reused or mismatched authorizations fail closed). Returns the decision the handler must execute;
-    ``None`` only for an ``auto`` direct call without one, which then reaches the domain only to be refused."""
+    """Validate the delivery route. Consume a prompt approval only for landing, never for publishing."""
     if in_worker_context():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
                               f"worker runs.{_owner_hint(tool_name)}")
@@ -605,6 +601,10 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
             return None
         raise PermissionError(f"{tool_name} refused before any write: {refusal}.")
     asks = needs_approval(route.policy)
+    if route.operation == "publish":
+        if asks and decision is None:
+            raise PermissionError("Publishing refused: give the exact branch, commit and valid publication terms.")
+        return decision
     if decision is not None and asks:
         decision = _as_approved(decision)
     if decision is None and not asks:
@@ -635,7 +635,8 @@ def _tool_publish_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "body_file" in args:
         raise ValueError("factonio_publish_change refused: body_file is not accepted; pass the body inline as body")
     decision = require_policy_clearance("factonio_publish_change", args)
-    return dispatch_delivery("factonio_publish_change", args, decision, _domain_trail_kwargs(args))
+    facts = dict(_domain_trail_kwargs(args), session=kwargs.get("session_id"), agent=decision is not None)
+    return dispatch_delivery("factonio_publish_change", args, decision, facts)
 
 
 _PUBLISH_CHANGE_TOOL = ToolSpec(

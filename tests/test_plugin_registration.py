@@ -973,13 +973,11 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
         prompt = factonio.ORCHESTRATOR_PROMPT_SECTION
         self._assert_all_in(prompt, (
-            "publish_policy",
-            "`publish_policy: ask`",
-            "local-only",
+            "publish_policy", "`publish_policy: ask`", "local-only",
             "factonio_spawn_verify(branch=..., head_sha=...)",
-            "`factonio_publish_change` only after explicit human approval",
-            "factonio_update_repo",
-            "hermes factonio update",
+            "call `factonio_publish_change`, show its `directive` and end the turn",
+            "Only the owner's Publish answer sends the change",
+            "factonio_update_repo", "hermes factonio update",
         ), "orchestrator prompt section")
         manifest = self._read("plugin.yaml")
         self._assert_all_in(manifest, ("default_publish_policy:", "- factonio_publish_change"), "plugin.yaml")
@@ -997,7 +995,9 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "Human Handoff (Ketchup)",
             "`pr_title`",
             "`pr_body`",
-            "Only after explicit user approval",
+            "Show the returned `directive` verbatim",
+            "end the turn",
+            "Publish sends the change; Not now keeps it local",
             "factonio_publish_change(",
             "factonio_change_gate",
             "`merge_policy`",

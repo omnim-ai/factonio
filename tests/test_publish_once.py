@@ -353,7 +353,7 @@ class TestItIsStillAllowed(PublishCase):
         self.assertTrue(j.publish()["published"])
         w.forge.pr(41, state="MERGED", head_sha=j.head, merged_sha=w.tip())
         sent = w.forge.did("pr", "create"), w.forge.pushes(j.branch, sent=True)
-        again = w.owner(*j.publishing())
+        again = w.owner_types(*j.publishing())
         self.assertFalse(again.get("published"), again)
         self.assertIn("merged", str(again["error"]).lower())
         self.assertEqual((w.forge.did("pr", "create"), w.forge.pushes(j.branch, sent=True), w.forge.opened()), (*sent, [41]))
@@ -369,12 +369,15 @@ class TestItIsStillAllowed(PublishCase):
         self.assertEqual((w.forge.opened(), w.forge.pr(41)["draft"]), ([41], True))
 
     def test_who_published_is_recorded_only_as_far_as_it_is_known(self) -> None:
-        """A terminal that nobody can tell from an agent's may publish, as today, but it is not written down as the owner."""
+        """Where Factonio may publish, a terminal that may be an agent's can too, but it is not written down as the owner."""
         def decided(j: Work) -> list[str]:
             return [e.actor for e in ledger.read(j.id) if e.type == "decision.made"]
+        w, j = self.reviewed(publish_policy="auto")
+        self.assertTrue(w.owner(*j.publishing())["published"])
+        self.assertEqual(decided(j), [])
         w, j = self.reviewed()
         self.assertTrue(j.publish()["published"])
-        self.assertEqual(decided(j), [])
+        self.assertEqual(decided(j), ["owner"])
         w, j = self.reviewed()
         self.assertEqual(w.press(w.ask("publish_change", j.id))[0], 200)
         self.assertEqual(decided(j), ["owner"])

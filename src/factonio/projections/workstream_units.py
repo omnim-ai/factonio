@@ -200,6 +200,7 @@ class PublishBases:
     remotes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     states: Mapping[str, str] = field(default_factory=dict)
     pending: frozenset[tuple[str, str, str]] = frozenset()
+    asked: frozenset[tuple[str, str]] = frozenset()
 
     def target(self, repo: str, base: Optional[str]) -> Optional[dict[str, Any]]:
         """The observation target of ``base`` on ``repo``; ``None`` when there is nothing to check."""

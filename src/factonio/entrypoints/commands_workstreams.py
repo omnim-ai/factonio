@@ -500,6 +500,9 @@ def build_publish_change_parser(p: Any) -> Any:
 
 
 def print_publish(res: dict[str, Any]) -> None:
+    if res.get("question_id"):
+        print(f"{res['question_id']}: {res.get('directive') or res['label']} {res.get('note', '')}", file=sys.stderr)
+        return
     if res.get("published"):
         state = "draft " if res.get("draft") else ""
         print(f"Published {state}change {res['repo']}#{res['change_id']}: {res['url'] or '(no URL)'}")

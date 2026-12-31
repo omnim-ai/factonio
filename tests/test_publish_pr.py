@@ -960,7 +960,8 @@ class TestPublishToolAndCli(unittest.TestCase):
                 self.assertIn("publish_policy", err)
                 self.assertEqual(_store(home)["acme-sample"]["publish_policy"], bad)
 
-    def test_cli_publish_pr_exit_codes_and_json_placement(self):
+    @mock.patch("factonio.entrypoints.commands_decision_host._interactive", return_value=True)
+    def test_cli_publish_pr_exit_codes_and_json_placement(self, terminal):
         code, out, _ = _run_cli("publish-change", "--help")
         self.assertEqual(code, 0)
         self.assertIn("--expected-head-sha", out)
@@ -969,7 +970,9 @@ class TestPublishToolAndCli(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("not allowed with", err)
 
-        with isolated_hermes_home(stores=True) as home, _git_env():
+        from tests._promise_world import _owners_terminal
+
+        with isolated_hermes_home(stores=True) as home, _git_env(), _owners_terminal():
             fx = PublishFixture(home)
             with mock.patch("factonio.repos._run_gh", PublishGh(head=fx.sha)):
                 code, out, err = _run_cli("publish-change", "acme/sample", "feat/x", "--expected-head-sha", fx.base_sha,

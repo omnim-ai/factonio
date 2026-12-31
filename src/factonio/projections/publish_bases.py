@@ -33,7 +33,10 @@ def load(registry: Mapping[str, Any]) -> PublishBases:
     pending = frozenset((ev.get("repo"), ev.get("branch"), ev.get("expected_head_sha"))
                         for row in publications() for ev in [row["evidence"]]
                         if row["pending"] or ev.get("waiting_for_owner"))
-    return PublishBases(remotes, {key: observed_state(seen, now_ms) for key, seen in read_remote_bases().items()}, pending)
+    from ..ledger.questions import all_questions
+    asked = frozenset((d["repo"], d["head"]) for q in all_questions()
+                      if not q.end and q.asked.data["kind"] == "publish" for d in [q.asked.data["publication"]])
+    return PublishBases(remotes, {key: observed_state(seen, now_ms) for key, seen in read_remote_bases().items()}, pending, asked)
 
 
 class _Record(NamedTuple):

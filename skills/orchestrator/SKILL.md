@@ -65,9 +65,9 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 1. Call `factonio_spawn_verify(repo, workstream, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>, impl_card_id=...)` with no `change_id` (CI pre-gate `skipped`); `rigor="high"` reads consensus via `factonio_evaluate_panel(panel_id=..., branch=<branch>)`.
 2. On `reject`, run bounded local Retries; re-verify the new `head_sha`.
-3. On pass, present a Human Handoff (Ketchup) (`pr_title`, `pr_body`, `head_sha`, diff stat, Verdicts). Use `factonio_ask_owner` for publish or hold; the publish gate still applies.
-4. Only after explicit user approval, call `factonio_publish_change(repo, branch, expected_head_sha=..., title=<pr_title>, body=<pr_body>, base_branch=...)`; never on silence.
-5. Then CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).
+3. On pass, call `factonio_publish_change(repo, branch, workstream=..., expected_head_sha=..., title=<pr_title>, body=<pr_body>, base_branch=...)` with the Build’s `pr_title` and `pr_body`.
+4. Show the returned `directive` verbatim with the Human Handoff (Ketchup) and end the turn. Do not ask a second question or run the tool again for approval. Publish sends the change; Not now keeps it local. Respect the owner’s note.
+5. After confirmed publication, check CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).
 6. **Merge Gate criteria** (`forge_checks`, `forge_review`) defer by rule (`deferred_criteria`): no `run_hint`. On a deferral-only `inconclusive` (`inconclusive_cause`), amend the acceptance contract (reference), re-verify the same SHA. Never archive a `reject` / `inconclusive` Verify card to unblock publishing.
 
 ### 5. Merge Gate
@@ -90,7 +90,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 ## Decision Trail (Show Your Work)
 
-- Factory transitions (`publish_change`, `land_change`, ...) land in `trail.db` automatically; log judgment calls with `factonio_log_decision` (checkable `evidence`).
+- The Decision Trail shows `publish_change` from the ledger and `land_change` from `trail.db`. Log judgment calls with `factonio_log_decision` (checkable `evidence`).
 - **Pre-Workstream recall:** `factonio_start` injects `## Prior Institutional Memory (Recall)` (`recall_count`); if contested, run `hermes factonio trail --recall --repo <repo> --query '<request>'`.
 - **Pre-handoff Decision Trail audit (multi-PR and `rigor: "high"` runs):** run `hermes factonio trail --audit --workstream <w> --json` (prefer different vendor family); list `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` under **Attention**.
 

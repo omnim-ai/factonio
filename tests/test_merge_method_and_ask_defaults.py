@@ -106,7 +106,7 @@ def _tool(name: str):
     ctx = _Ctx()
     register_tools(ctx)
     handler = ctx.tools[name]["handler"]
-    return lambda args: json.loads(handler(args))
+    return lambda args: json.loads(handler(args, session_id="policy-test"))
 
 
 def _cli(*argv: str) -> tuple[int, str, str]:
@@ -1079,11 +1079,13 @@ def _cli_parse_only(*argv: str) -> None:
 
 
 class TestPolicyGate(unittest.TestCase):
-    """`pre_tool_call` enforcement of merge_policy / publish_policy: ask; only `post_approval_response` with a human
-    approval arms a one-shot authorization bound to every argument of the exact call."""
+    """Landing uses one-shot approval. Publication asks through the ledger instead."""
 
     def setUp(self) -> None:
         from factonio.entrypoints import agent_tools
+        from factonio.repos import _run_gh
+
+        self.run_gh = _run_gh
 
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -1195,13 +1197,13 @@ class TestPolicyGate(unittest.TestCase):
 
     def test_ask_blocks_when_no_human_can_approve(self):
         for session in ({"off": True}, {"yolo": True}, {"human": False}):
-            for tool, args, surface in (("factonio_land_change", self.merge_args, "hermes factonio land-change"),
-                                        ("factonio_publish_change", self.publish_args, "hermes factonio publish-change")):
-                with self.subTest(session=session, tool=tool), self._session(**session):
-                    out = self.hook(tool_name=tool, args=args)
-                    self.assertEqual(out["action"], "block")
-                    self.assertIn(surface, out["message"])
-                    self.assertIn("Dashboard", out["message"])
+            with self.subTest(session=session), self._session(**session):
+                out = self.hook(tool_name="factonio_land_change", args=self.merge_args)
+                self.assertEqual(out["action"], "block")
+                self.assertIn("hermes factonio land-change", out["message"])
+                self.assertIn("Dashboard", out["message"])
+                self.assertIsNone(self.hook(tool_name="factonio_publish_change", args=self.publish_args))
+                self.assertEqual(self.gate._PENDING_ESCALATIONS, {})
         res, gh = self._merge_tool(self.merge_args)
         self.assertEqual((res["ok"], gh.calls), (False, []))
 
@@ -1229,12 +1231,14 @@ class TestPolicyGate(unittest.TestCase):
             {"choice": "ONCE"}, {"choice": ""}, {"choice": None}, {"choice": ["once"]},
         )
         for extra in outcomes:
-            for tool, args in (("factonio_land_change", self.merge_args), ("factonio_publish_change", self.publish_args)):
-                with self.subTest(extra=extra, tool=tool):
-                    out = self._approve(tool, args, **extra)
-                    self._refused_before_domain(tool, args)
-                    self.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
-                    self._refused_before_domain(tool, args)  # a resolved prompt never re-resolves
+            with self.subTest(extra=extra):
+                out = self._approve("factonio_land_change", self.merge_args, **extra)
+                self._refused_before_domain("factonio_land_change", self.merge_args)
+                self.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
+                self._refused_before_domain("factonio_land_change", self.merge_args)  # a resolved prompt never re-resolves
+                self.assertIsNone(self.hook(tool_name="factonio_publish_change", args=self.publish_args))
+                self.gate.post_approval_response(pattern_key="plugin_rule:factonio_publish_change", **extra)
+                self.assertEqual(self.gate._AUTHORIZED_ESCALATIONS, [])
         self.assertEqual((self.gate._PENDING_ESCALATIONS, self.gate._AUTHORIZED_ESCALATIONS), ({}, []))
         self.gate.post_approval_response(pattern_key="plugin_rule:unknown", choice="once")
         self.gate.post_approval_response(pattern_key=None, choice="once")
@@ -1274,21 +1278,34 @@ class TestPolicyGate(unittest.TestCase):
         self.assertTrue(res["merged"], res)
         self._refused_before_domain("factonio_land_change", flagged)
 
-    def test_changed_publish_arguments_are_refused_before_publish_pr(self):
-        publish = _tool("factonio_publish_change")
-        out = self._approve("factonio_publish_change", self.publish_args)
-        self.assertRegex(out["rule_key"], rf"^factonio_publish_change:acme-sample:feat/a@{SHA}:[0-9a-f]{{16}}:[0-9a-f]{{24}}$")
-        for part in ("'Add a'", "base_branch main", "draft=False", "remote origin", "body: 0 chars"):
-            self.assertIn(part, out["message"])
-        for tampered in ({"title": "Other"}, {"branch": "feat/b"}, {"body": "x"}, {"base_branch": "dev"},
-                         {"draft": True}, {"remote": "fork"}, {"body_file": "/tmp/body.md"}, {"draft": "false"}):
-            with self.subTest(tampered=tampered):
-                self._refused_before_domain("factonio_publish_change", {**self.publish_args, **tampered})
-        explicit = {**self.publish_args, "base_branch": "main", "body": None, "draft": False, "remote": "origin"}
-        with mock.patch("factonio.repos.publish_pr", return_value={"ok": True, "published": True}) as fake:
-            self.assertTrue(publish(explicit)["published"])  # explicit defaults normalize to the approved call
-            self.assertFalse(publish(self.publish_args)["ok"])
-        self.assertEqual(fake.call_count, 1)
+    def test_changed_publish_arguments_cannot_reuse_a_question(self):
+        from tests._promise_world import world
+
+        with mock.patch("factonio.repos._run_gh", self.run_gh), world(hosted=True) as w:
+            j = w.start()
+            j.build()
+            j.review()
+            first = j.agent("publish")
+            self.assertRegex(first["question_id"], r"^e_[0-9a-f]{12}$")
+            shown = w.owner("questions")["questions"][0]
+            for part in ("feat: value", "into main", "ready for review", "Remote: origin", "Description:\n\n", j.head):
+                self.assertIn(part, shown["question"] + shown["why"])
+            for bad in ({"branch": "feat/b"}, {"base_branch": "dev"}, {"remote": "fork"}, {"body_file": "/tmp/body.md"}):
+                self.assertNotIn("question_id", j.agent("publish", **bad))
+            # Hermes normalizes the string "false". The handler itself must reject the raw string.
+            self._refused_before_domain("factonio_publish_change", {**self.publish_args, "draft": "false"})
+            self.assertEqual(j.agent("publish", draft="false"), first)
+            explicit = j.agent("publish", base_branch="main", body=None, draft=False, remote="origin")
+            self.assertEqual(explicit, first)
+            for change in ({"title": "Other"}, {"body": "x"}, {"draft": True}):
+                stale = w.ask("decide", j.id, option="publish")
+                self.assertNotEqual(j.agent("publish", **change)["question_id"], first["question_id"])
+                self.assertEqual(w.press(stale)[0], 409)
+            assert w.forge is not None
+            self.assertEqual(w.forge.pushes(j.branch, sent=True), 0)
+            yes = w.ask("decide", j.id, option="publish")
+            self.assertEqual([w.press(yes)[0], w.press(yes)[0]], [201, 200])
+            self.assertEqual(w.forge.pushes(j.branch), 1)
 
     def test_auto_policy_still_rejects_non_boolean_flags_before_the_domain_call(self):
         from factonio.repos import update_repo
@@ -1330,21 +1347,23 @@ class TestPolicyGate(unittest.TestCase):
         self.assertTrue(res["merged"], res)
         self.assertEqual(gh.merge_flags(), ["--rebase"])
 
-    def test_approved_publish_runs_the_clearance_time_base_after_a_default_branch_change(self):
+    def test_a_default_branch_change_withdraws_the_publish_question(self):
         from factonio.repos import update_repo
+        from tests._promise_world import world
 
-        self._approve("factonio_publish_change", self.publish_args)  # base_branch omitted: resolved to main
-        real_consume = self.gate.consume_authorized_escalation
-
-        def consume_then_owner_edits(key: Any) -> bool:
-            ok = real_consume(key)
-            update_repo(REPO, default_branch="release")
-            return ok
-
-        with mock.patch.object(self.gate, "consume_authorized_escalation", side_effect=consume_then_owner_edits), \
-                mock.patch("factonio.repos.publish_pr", return_value={"ok": True, "published": True}) as fake:
-            self.assertTrue(_tool("factonio_publish_change")(self.publish_args)["published"])
-        self.assertEqual(fake.call_args.kwargs["base_branch"], "main")
+        with mock.patch("factonio.repos._run_gh", self.run_gh), world(hosted=True) as w:
+            j = w.start()
+            j.build()
+            j.review()
+            asked = j.agent("publish")
+            yes = w.ask("decide", j.id, option="publish")
+            self.assertIn("into main", w.owner("questions")["questions"][0]["question"])
+            update_repo(w.name, default_branch="release")
+            self.assertEqual(w.press(yes)[0], 409)
+            self.assertEqual(w.owner("questions")["questions"], [])
+            self.assertEqual(w.api("GET", "/v2/questions/" + asked["question_id"])[1]["actions"], [])
+            assert w.forge is not None
+            self.assertEqual(w.forge.pushes(j.branch, sent=True), 0)
 
     def test_land_prompt_labels_a_numeric_local_branch_as_a_branch_and_a_forge_number_as_a_change(self):
         from factonio.repos import add_repo
@@ -1397,14 +1416,14 @@ class TestPolicyGate(unittest.TestCase):
 
     def test_e2e_hermes_denial_timeout_or_cancel_leaves_handlers_closed(self):
         for answer in ("deny", "timeout", "cancelled"):
-            for tool, args in (("factonio_land_change", self.merge_args), ("factonio_publish_change", self.publish_args)):
-                with self.subTest(answer=answer, tool=tool), self._hermes_gate(answer) as prompt:
-                    from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
+            with self.subTest(answer=answer), self._hermes_gate(answer) as prompt:
+                from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
 
-                    block, _ = _dispatch_pre_tool_call_hooks(tool, args)
-                    self.assertIsNotNone(block)
-                    self.assertEqual(prompt.call_count, 1)
-                    self._refused_before_domain(tool, args)
+                self.assertIsNotNone(_dispatch_pre_tool_call_hooks("factonio_land_change", self.merge_args)[0])
+                self._refused_before_domain("factonio_land_change", self.merge_args)
+                self.assertIsNone(_dispatch_pre_tool_call_hooks("factonio_publish_change", self.publish_args)[0])
+                self.assertEqual(prompt.call_count, 1)
+                self.assertFalse(_tool("factonio_publish_change")(self.publish_args).get("published"))
         self.assertEqual(self.gate._AUTHORIZED_ESCALATIONS, [])
 
     def test_e2e_session_or_always_answers_are_never_reused_from_the_hermes_cache(self):
@@ -1424,7 +1443,7 @@ class TestPolicyGate(unittest.TestCase):
                                  {**self.publish_args, "body": "more"}, self.publish_args)
                 for args in publish_calls:
                     self.assertEqual(_dispatch_pre_tool_call_hooks("factonio_publish_change", args)[0], None)
-                self.assertEqual(prompt.call_count, 3 + len(publish_calls))
+                self.assertEqual(prompt.call_count, 3, "Publishing never uses the prompt cache")
 
     @contextlib.contextmanager
     def _hermes_gate(self, answer: str) -> Iterator[mock.MagicMock]:

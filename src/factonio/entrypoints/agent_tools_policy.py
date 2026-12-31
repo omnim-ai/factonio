@@ -109,7 +109,7 @@ def _land_terms(entry: dict[str, Any], args: Mapping[str, Any], route: DeliveryR
 
 
 def _publish_terms(entry: dict[str, Any], args: Mapping[str, Any], route: DeliveryRoute) -> _Terms:
-    """``body_file`` is refused under ``ask``: its content could change between approval and the push."""
+    """Exact inline publication terms for the owner's question or an automatic call."""
     body = args.get("body")
     if args.get("body_file") is not None or not isinstance(body, (str, type(None))):
         raise ValueError("body must be inline text")
@@ -145,9 +145,10 @@ def delivery_decision(entry: dict[str, Any], args: Mapping[str, Any], route: Del
 
 
 def escalation_key(decision: DeliveryDecision) -> EscalationKey:
-    """The one-shot consent identity of ``decision``, led by its tool name."""
-    tool = next(name for name, operation in OPERATION.items() if operation == decision.route.operation)
-    return (tool, *decision.consent_key[1:])
+    """Only a landing can consume a delivery prompt."""
+    if decision.route.operation != "land":
+        raise ValueError("Only landing uses a delivery approval prompt.")
+    return ("factonio_land_change", *decision.consent_key[1:])
 
 
 def undecided_consent(tool: str) -> dict[str, Any]:
@@ -157,12 +158,12 @@ def undecided_consent(tool: str) -> dict[str, Any]:
 
 
 def consent_kwargs(decision: Optional[DeliveryDecision]) -> dict[str, Any]:
-    """The consent facts a policy-gated handler passes to ``land_change`` / ``publish_pr``, whose
-    `verification.land_gate` authorization obeys them: none under ``auto``, else the ``ask`` policy and the head SHA
-    the consumed one-shot human approval names."""
+    """Only a landing can carry a prompt approval. Publishing proposes the exact head."""
     if decision is None or not needs_approval(decision.route.policy):
         return {}
-    return {_CONSENT_FIELD[decision.route.operation]: "ask", "approved_head_sha": decision.head_sha}
+    if decision.route.operation == "publish":
+        return {"publish_policy": "ask"}
+    return {"merge_policy": "ask", "approved_head_sha": decision.head_sha}
 
 
 def escalation_rule_key(key: EscalationKey) -> str:
@@ -186,25 +187,17 @@ def approve_directive(key: EscalationKey, message: str,
 
 def _route_text(route: DeliveryRoute) -> str:
     text = f"target {route.registered_repo} on {route.host}, Workstream {route.workstream or '(none given)'}"
-    return f"{text}, from {route.source_repo} branch {route.source_branch}" if route.operation == "land" else text
-
+    return f"{text}, from {route.source_repo} branch {route.source_branch}"
 
 
 def approval_message(decision: DeliveryDecision) -> str:
-    """The prompt shows exactly what the decision binds."""
+    """The landing prompt shows exactly what the decision binds."""
     route, terms = decision.route, dict(decision.terms)
     policy = f"{route.policy_field} is {route.policy}."
-    if route.operation == "land":
-        shown = ", ".join(f"{name}={terms[name]}" for name, _ in MERGE_FLAGS)
-        change = f"branch {decision.change}" if route.forge == "local" else f"#{decision.change}"
-        return (f"Land change {change} in {route.slug} onto branch {route.base_branch} at head "
-                f"{decision.head_sha} with method {terms['method']} ({shown}); {_route_text(route)}; {policy}")
-    body = terms["body"]
-    digest = f", sha256 {hashlib.sha256(body.encode('utf-8', 'replace')).hexdigest()[:16]}" if body else ""
-    push = f"to remote {route.remote} ({route.push_repo or 'no local checkout'})"
-    return (f"Publish branch {decision.change} of {route.slug} at head "
-            f"{decision.head_sha} {push} as a change to base_branch {route.base_branch} titled {terms['title']!r} (draft={terms['draft']}, body: "
-            f"{len(body)} chars{digest}); {_route_text(route)}; {policy}")
+    shown = ", ".join(f"{name}={terms[name]}" for name, _ in MERGE_FLAGS)
+    change = f"branch {decision.change}" if route.forge == "local" else f"#{decision.change}"
+    return (f"Land change {change} in {route.slug} onto branch {route.base_branch} at head "
+            f"{decision.head_sha} with method {terms['method']} ({shown}); {_route_text(route)}; {policy}")
 
 
 # --- Information Barrier on worker completion summaries: the Dashboard/API scrub any string naming a restricted
