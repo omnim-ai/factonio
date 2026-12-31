@@ -1143,12 +1143,12 @@ class TestV2Refresh(unittest.TestCase):
             api._schemas.V2RefreshResponse.model_validate(res.json())
 
     def test_workstream_refresh_kicks_its_open_unmerged_remote_changes(self):
-        from factonio import trail
         from tests.test_mechanical_verify_dashboard import GATE_HEAD
 
         with isolated_hermes_home() as home:
             self._seeded(home)
-            trail.log_decision("land_change", workstream="ws-ci", repo_slug="acme-sample", phase="merge",
+            from tests._landing import landing
+            landing(workstream="ws-ci", repo_slug="acme-sample", phase="merge",
                                why="merged", evidence={"change_id": 8, "repo": "acme/sample"}, result="merged")
             api, client = _client()
             for started, kicked in ((object(), True), (None, False)):

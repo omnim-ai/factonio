@@ -640,9 +640,9 @@ class TestStackParent(unittest.TestCase):
                                                    change_id=number, url=target[1].format(number), now=at or self.t0))
 
     def _land(self, number: int, slug: str, workstream: Optional[str]) -> None:
-        from factonio import trail
 
-        self.assertTrue(trail.log_decision("land_change", workstream=workstream, repo_slug=slug, phase="merge",
+        from tests._landing import landing
+        self.assertTrue(landing(workstream=workstream, repo_slug=slug, phase="merge",
                                            why="Landed", result="merged", evidence={"change_id": number})["id"])
 
     def _reason(self, client: Any, workstream: str = "ws-s", title: str = "t_kid") -> dict[str, Any]:

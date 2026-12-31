@@ -463,10 +463,10 @@ class TestSingleSources(unittest.TestCase):
         self.assertEqual(callers("specialist_evidence"), ["orchestrator.review_questions", "repos.specialist_gate"])
         self.assertEqual(callers("review_acceptance_id"), ["repos.publish_verify", "repos.specialist_gate"])
         merge = _source("repos.publish_merge")
-        for shell in ("_merge_pr", "_authorization_refusal"):
+        for shell, required in (("_prepare", "_check"), ("perform", "_check"), ("_check", "_authorize_gate"),
+                                ("_authorize_gate", "_authorization_refusal"), ("_authorization_refusal", "specialist_review")):
             body = next(n for n in _walk(_parse(merge)) if isinstance(n, ast.FunctionDef) and n.name == shell)
-            self.assertIn("specialist_review", {_dotted(c.func) for c in _walk(body) if isinstance(c, ast.Call)},
-                          shell)
+            self.assertIn(required, {_dotted(c.func) for c in _walk(body) if isinstance(c, ast.Call)}, shell)
 
 
 def _catches_recursion_error(handler: ast.ExceptHandler) -> bool:
@@ -1421,7 +1421,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("plugin", "plugin_registration", "plugin_first_use", "bench_discovery", "handoff_rediscovery", "plugin_load_deadline"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "direct_unittest", "timing_fallback", "journey_dogfood", "owner_release_policy", "suite_isolation", "git_maintenance_isolation",
               "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory", "sdk_inspection", "sdk_host_evidence", "sdk_host_reads", "sdk_host_observers"),
-    **_domain("repos", "accept_choice", "specialist_choice", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
+    **_domain("repos", "land_choice", "accept_choice", "specialist_choice", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
               "target_consent", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_asked", "publish_once", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
               "rebase_only", "merge_only_build", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",

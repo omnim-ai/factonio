@@ -37,7 +37,7 @@ _STATE_UNREAD = "its Workstream state could not be read"
 class Inventory:
     """The direct children one forge listing showed; not ``complete`` when it failed or was partial.
     ``source_protected``: whether the forge protects the source branch (``None``: not known)."""
-    rows: Mapping[int, ChangeSummary] = field(default_factory=dict)
+    rows: Mapping[int, ChangeSummary | None] = field(default_factory=dict)
     complete: bool = False
     source_protected: Optional[bool] = None
 

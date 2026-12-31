@@ -707,7 +707,8 @@ class TestJourneyReceiptMergePr(unittest.TestCase):
             log_decision(MECHANICAL_VERIFY_DECISION, workstream="t-pr", repo_slug=REPO, phase="verify", card_id="",
                          actor="test", evidence=receipt, result=receipt["status"], why="receipt")
             gh = FakeGh()
-            with mock.patch("factonio.repos._run_gh", gh):
+            # Compare independent forges with the same head, not repeated calls on a landed change.
+            with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.ledger.landings.previous", return_value=None):
                 return merge_pr(REPO, 21, expected_head_sha=PR_SHA), gh
 
         legacy, gh = merge(_receipt(repo=REPO, pr_number=21, head_sha=PR_SHA))

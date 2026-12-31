@@ -682,7 +682,7 @@ def _status_unresolved(
                 promote_published_groups(fresh_named, trail_db, cards, snapshot_rows, trail_conn=tconn)
                 merged = _facade().merged_prs_from_trail(
                     fresh_named, card_prs_by_workstream=collect_card_prs_by_workstream([*cards, *snapshot_rows]),
-                    repo_aliases=registered_repo_aliases(registry or {}), db_path=trail_db, **lent_trail_conn(tconn),
+                    repo_aliases=registered_repo_aliases(registry or {}), db_path=trail_db, strict=strict, **lent_trail_conn(tconn),
                 )
     reused = sum(int(known[k][0]) for k in named if k in known)
     return reused + _unresolved_attention_count(cards, merged_prs_by_workstream=merged)

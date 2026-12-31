@@ -165,9 +165,9 @@ class TestCountersignLandFlow(unittest.TestCase):
 
     @staticmethod
     def _rows(decision: str) -> list[dict[str, Any]]:
-        from factonio import trail
+        from tests._repo_fixtures import _trail_rows
 
-        return [r for r in trail.query_decisions(limit=500) if r["decision"] == decision]
+        return _trail_rows(decision)
 
     def test_covers_only_an_active_owner_row_pinned_to_the_exact_failing_set(self):
         from dataclasses import replace
@@ -271,9 +271,10 @@ class TestCountersignLandFlow(unittest.TestCase):
         red = self._land(RedCi())
         self.assertEqual((red["merged"], red.get("check")), (False, None), red)
         self.assertIn("merge gate", red["error"].lower())
-        with mock.patch("factonio.repos.publish_verify.read", side_effect=ledger.LedgerUnavailable("offline")), \
-                self.assertRaises(ledger.LedgerUnavailable):
-            self._land()
+        with mock.patch("factonio.repos.publish_verify.read", side_effect=ledger.LedgerUnavailable("offline")):
+            lost = self._land()
+            self.assertEqual((lost["refused"], lost["merged"], lost["recorded"]), (True, False, False))
+            self.assertIn("offline", lost["error"])
         pending = _verify_card("code")
         self.assertIn("Verification is pending", self._land()["error"])
         _complete(pending, "pass")

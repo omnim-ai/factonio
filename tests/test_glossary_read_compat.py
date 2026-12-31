@@ -1263,7 +1263,7 @@ class TestDropControlsCodepointParity(unittest.TestCase):
             self.assertEqual(vocabulary._drop_controls(ascii_text, keep), _reference_drop_controls(ascii_text, keep))
 
 class TestHistoricalMergeRows(unittest.TestCase):
-    """Pre-rename ``merge_pr`` rows settle only positive integer Changes; ``land_change`` never reads ``pr_number``."""
+    """Only a landing receipt can settle a change; its id never comes from ``pr_number``."""
 
     @staticmethod
     def _extract(decision: str, ev: Any) -> Any:
@@ -1274,8 +1274,9 @@ class TestHistoricalMergeRows(unittest.TestCase):
 
     def test_historical_merge_pr_reads_positive_int_change_id_or_pr_number_only(self):
         hit = {"repo": "omnim-ai/factonio", "number": 203}
-        self.assertEqual(self._extract("merge_pr", {"pr_number": 203}), hit)
-        self.assertEqual(self._extract("merge_pr", {"change_id": 203, "pr_number": 9}), hit)
+        self.assertIsNone(self._extract("merge_pr", {"pr_number": 203}))
+        self.assertIsNone(self._extract("merge_pr", {"change_id": 203, "pr_number": 9}))
+        self.assertEqual(self._extract("land_change", {"change_id": 203, "pr_number": 9}), hit)
         branch = {"change_id": "feat/x", "repo": "local/app", "base_branch": "main", "head_sha": "a" * 40}
         for ev in ({"pr_number": "203"}, {"pr_number": True}, {"pr_number": 203.0}, {"pr_number": 0},
                    {"pr_number": -2}, {}, branch, {"change_id": None, "pr_number": 203}):

@@ -21,7 +21,7 @@ from tests._env import PLUGIN_ROOT, init_land_stores, isolated_hermes_home
 from tests._repo_fixtures import PublishFixture, PublishGh, _commit, _git, _git_env, _trail_rows, seed_local_verification
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests.test_local_and_ghes_repos import _local_git, _NoGh
-from tests.test_merge_method_and_ask_defaults import REPO, SHA, FakeGh, _tool
+from tests.test_merge_method_and_ask_defaults import REPO, SHA, FakeGh
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -187,7 +187,7 @@ class TestUntrackedChangesAreNeverPass(unittest.TestCase):
             gh = FakeGh()
             with self.subTest(**kw), mock.patch("factonio.repos._run_gh", gh), \
                     _spy(PM, "land_authorization") as spy:
-                res = merge_pr(REPO, 21, expected_head_sha=SHA, **kw)
+                res = merge_pr(REPO, 21 + len(kw), expected_head_sha=SHA, **kw)
                 self.assertEqual((res["merged"], len(_merges(gh))), (merged, int(merged)), res)
                 self.assertEqual(spy.call_args.kwargs["verify_state"], "untracked")
 
@@ -377,17 +377,17 @@ class TestVerifiedHeadRefusalNeedsFullShas(unittest.TestCase):
 
 class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
     setUp = ask_suite.TestPolicyGate.setUp
-    _session = ask_suite.TestPolicyGate._session
-    _approve = ask_suite.TestPolicyGate._approve
 
     def test_consent_kwargs(self):
         from factonio.entrypoints.agent_tools_policy import consent_kwargs
 
-        self.assertEqual(consent_kwargs(None), {})
+        from factonio.entrypoints.agent_tools_policy import undecided_consent
+        self.assertEqual(undecided_consent("factonio_land_change"), {"merge_policy": "ask"})
         land = self.gate._resolved("factonio_land_change", self.merge_args).decision
         publish = self.gate._resolved("factonio_publish_change",
                                       {**self.publish_args, "expected_head_sha": OTHER}).decision
-        self.assertEqual(consent_kwargs(land), {"merge_policy": "ask", "approved_head_sha": SHA})
+        self.assertEqual(land.head_sha, SHA)
+        self.assertEqual(consent_kwargs(land), {"merge_policy": "ask"})
         self.assertEqual(publish.head_sha, OTHER)
         self.assertEqual(consent_kwargs(publish), {"publish_policy": "ask"})
         auto = dataclasses.replace(land, route=dataclasses.replace(land.route, policy="auto"))
@@ -396,34 +396,48 @@ class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
     def test_policy_gate_and_clearance_ask_land_gate_whether_approval_is_needed(self):
         from factonio.entrypoints import agent_tools_policy
 
-        decide = agent_tools_policy.decide_policy_gate
-        base = {"is_worker": False, "approvals_off": False, "yolo": False, "interactive_human": True}
+        tool = "factonio_land_change"
+        decision = self.gate._resolved(tool, self.merge_args).decision
+        auto = dataclasses.replace(decision, route=dataclasses.replace(decision.route, policy="auto"))
         with mock.patch.object(agent_tools_policy, "needs_approval", return_value=True):
-            self.assertEqual(decide(policy="auto", **base), "approve")
+            self.assertEqual(agent_tools_policy.consent_kwargs(auto), {"merge_policy": "ask"})
         with mock.patch.object(agent_tools_policy, "needs_approval", return_value=False):
-            self.assertEqual(decide(policy="ask", **base), "allow")
-        with mock.patch.object(self.gate, "needs_approval", return_value=False), \
-                mock.patch.object(self.gate, "consume_authorized_escalation") as consume:
-            cleared = self.gate.require_policy_clearance("factonio_land_change", self.merge_args)
-        self.assertEqual(cleared, self.gate._resolved("factonio_land_change", self.merge_args).decision)
-        consume.assert_not_called()
+            self.assertEqual(agent_tools_policy.consent_kwargs(decision), {})
+        self.assertEqual(self.gate.require_policy_clearance(tool, self.merge_args), decision)
 
+
+class TestLivePolicyGate(unittest.TestCase):
     def test_an_approved_tool_call_lands_under_the_approved_exact_head(self):
-        self._approve("factonio_land_change", self.merge_args)
-        gh = FakeGh()
-        with mock.patch("factonio.repos._run_gh", gh), _spy(PM, "land_authorization") as spy:
-            res = _tool("factonio_land_change")(self.merge_args)
-        self.assertTrue(res["merged"], res)
+        from tests._promise_world import world
+
+        with world(hosted=True) as w, _spy(PM, "land_authorization") as spy:
+            j = w.start()
+            j.build()
+            j.review()
+            self.assertTrue(j.publish()["published"])
+            question = j.agent("land")
+            self.assertEqual(w.owner_types("decide", question["question_id"], "--option", "land")["exit"], 0)
+            self.assertTrue(j.land()["merged"])
         self.assertEqual({k: spy.call_args.kwargs[k] for k in ("merge_policy", "approval")},
                          {"merge_policy": "ask", "approval": "exact_head"})
 
     def test_an_approved_tool_call_still_obeys_a_land_gate_refusal(self):
-        self._approve("factonio_land_change", self.merge_args)
-        gh = FakeGh()
+        from tests._promise_world import world
+
         refusal = GateDecision(False, "merge_policy", "the human approval to land names another head")
-        with mock.patch("factonio.repos._run_gh", gh), mock.patch(f"{PM}.land_authorization", return_value=refusal):
-            res = _tool("factonio_land_change")(self.merge_args)
-        self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "merge_policy", []), res)
+        with world(hosted=True) as w:
+            j = w.start()
+            j.build()
+            j.review()
+            self.assertTrue(j.publish()["published"])
+            question = j.agent("land")
+            assert w.forge is not None
+            before = w.forge.branch("main")
+            with mock.patch(f"{PM}.land_authorization", return_value=refusal) as gate:
+                res = w.owner_types("decide", question["question_id"], "--option", "land")
+            gate.assert_called()
+            self.assertNotEqual(res["exit"], 0, res)
+            self.assertEqual(w.forge.branch("main"), before)
 
 
 class TestPublicationConsent(unittest.TestCase):
@@ -1052,7 +1066,8 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
                                                                 **gate_over.get("blocker_categories", {})}}
 
         gh = _ContextsGh(contexts)
-        with mock.patch("factonio.repos._run_gh", gh), mock.patch(f"{PM}.inspect_pr_gate", side_effect=gate), \
+        with mock.patch("factonio.ledger.landings.previous", return_value=None), \
+                mock.patch("factonio.repos._run_gh", gh), mock.patch(f"{PM}.inspect_pr_gate", side_effect=gate), \
                 _spy(PM, "land_authorization") as spy:
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
         return res, gh, spy
@@ -1129,8 +1144,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
                            evidence={"pr_number": 21, "head_sha": SHA, "target_mode": "pr"})
         self.assertTrue(self._merge()[0]["merged"])  # control: the board still holds its bound cards
         board.unlink()
-        with closing(sqlite3.connect(board)) as conn:
-            conn.execute("CREATE TABLE tasks (id TEXT, title TEXT, status TEXT, skills TEXT, body TEXT, result TEXT)")
+        init_land_stores()
         res, gh, _ = self._merge()
         self._refused(res, gh, "none of its Verification cards is on kanban.db")
         self.assertEqual(res.get("check"), "verify_state", res)
@@ -1146,8 +1160,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         _publish_link()
         self._refused(*self._merge([])[:2], "forge_checks")  # control: the intact board names the deferred kind
         board.unlink()
-        with closing(sqlite3.connect(board)) as conn:
-            conn.execute("CREATE TABLE tasks (id TEXT, title TEXT, status TEXT, skills TEXT, body TEXT, result TEXT)")
+        init_land_stores()
         res, gh, _ = self._merge([])
         self._refused(res, gh, f"card(s) {card} are", "a lost or recreated board")
 
@@ -1280,6 +1293,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
             landed = LandResult(ok=True, change_id=3, method="squash", merged=True, landed_sha="c" * 40)
             with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
                     mock.patch("factonio.repos.pr_gate._local_gates", return_value=(None, None, None)), \
+                    mock.patch("factonio.ledger.landings.previous", return_value=None), \
                     mock.patch.object(GitLabForgeAdapter, "land_change", return_value=landed) as lands:
                 res = land_change("grp-svc", 3, expected_head_sha=SHA, check_trunk_drift=False, delete_branch=False)
             return res, lands

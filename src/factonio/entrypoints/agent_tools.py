@@ -6,13 +6,11 @@ import json
 import logging
 import os
 import threading
-import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, cast
 
 from ..config.config import (
     PLUGIN_ID,
-    active_config_reader,
     in_worker_context,
     is_worker_profile,
     resolve_merge_policy,
@@ -27,7 +25,7 @@ from .agent_tools_common import (
     slug_problems, ToolSpec,
 )
 from .agent_tools_delivery import (
-    approved_landing, change_problems, dispatch_delivery, domain_refuses, gate_request, promptable,
+    change_problems, dispatch_delivery, domain_refuses, gate_request,
     resolve_call, ResolvedCall,
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
@@ -36,24 +34,8 @@ from .agent_tools_retry import (
 )
 from .agent_tools_verify_handoff import amendment_submission, verify_handoff_gate
 from .agent_tools_policy import (
-    approval_message,
-    approve_directive,
-    APPROVING_CHOICES,
-    completion_barrier_block_message,
-    COMPLETION_BARRIER_TOOLS,
-    COMPLETION_SUMMARY_FIELDS,
-    decide_policy_gate,
-    escalation_key,
-    ESCALATION_TTL_SECONDS,
-    EscalationKey,
-    MAX_PENDING_ESCALATIONS,
-    needs_approval,
-    OWNER_SURFACE,
-    POLICY_GATED_TOOLS,
-    registered_entry,
-    strict_flag,
-    truthy,
-    UNATTENDED_PLATFORMS,
+    completion_barrier_block_message, COMPLETION_BARRIER_TOOLS, COMPLETION_SUMMARY_FIELDS,
+    needs_approval, OWNER_SURFACE, POLICY_GATED_TOOLS, registered_entry, strict_flag,
 )
 from .agent_tools_schemas import (
     BOOTSTRAP_VERIFY_DESCRIPTION,
@@ -231,124 +213,6 @@ def effective_tool_policy(tool_name: str, repo: Any) -> str:
     return "auto" if policy == "auto" else "ask"
 
 
-# Pending prompts are NEVER authorizing; only `post_approval_response` with a human approval arms a one-shot
-# entry in `_AUTHORIZED_ESCALATIONS`, which only `require_policy_clearance` consumes.
-_ESCALATION_LOCK = threading.Lock()
-_PENDING_ESCALATIONS: dict[str, tuple[EscalationKey, float]] = {}
-_AUTHORIZED_ESCALATIONS: list[tuple[EscalationKey, float]] = []
-
-
-def _clock() -> float:
-    return time.monotonic()
-
-
-def _register_pending_escalation(pattern_key: str, key: EscalationKey) -> None:
-    with _ESCALATION_LOCK:
-        now = _clock()
-        for stale in [k for k, (_, expires_at) in _PENDING_ESCALATIONS.items() if now > expires_at]:
-            del _PENDING_ESCALATIONS[stale]
-        while len(_PENDING_ESCALATIONS) >= MAX_PENDING_ESCALATIONS:
-            del _PENDING_ESCALATIONS[next(iter(_PENDING_ESCALATIONS))]
-        _PENDING_ESCALATIONS[pattern_key] = (key, now + ESCALATION_TTL_SECONDS)
-
-
-def post_approval_response(*, pattern_key: Any = "", choice: Any = "", decided_by: Any = "", **_: Any) -> None:
-    """``post_approval_response`` hook: resolve a pending escalation at most once, arming a one-shot authorization
-    only for an unexpired human ``once`` / ``session`` / ``always`` answer (never an ``aux_llm`` decision); deny,
-    timeout, cancellation, notify failure and every other outcome discard it."""
-    if not isinstance(pattern_key, str) or pattern_key not in _PENDING_ESCALATIONS:
-        return
-    with _ESCALATION_LOCK:
-        pending = _PENDING_ESCALATIONS.pop(pattern_key, None)
-        if pending is None:
-            return
-        now = _clock()
-        human = str(decided_by or "").strip().lower() != "aux_llm"
-        if isinstance(choice, str) and choice in APPROVING_CHOICES and human and now <= pending[1]:
-            _AUTHORIZED_ESCALATIONS[:] = [e for e in _AUTHORIZED_ESCALATIONS if now <= e[1]]
-            _AUTHORIZED_ESCALATIONS.append(pending)
-
-
-def consume_authorized_escalation(key: EscalationKey) -> bool:
-    """``True`` exactly once per human-approved escalation of ``key``, and only before it expires."""
-    with _ESCALATION_LOCK:
-        now = _clock()
-        _AUTHORIZED_ESCALATIONS[:] = [e for e in _AUTHORIZED_ESCALATIONS if now <= e[1]]
-        for entry in _AUTHORIZED_ESCALATIONS:
-            if entry[0] == key:
-                _AUTHORIZED_ESCALATIONS.remove(entry)
-                return True
-    return False
-
-
-def _as_approved(decision: DeliveryDecision) -> DeliveryDecision:
-    """``decision`` with the branches of its newest unexpired approval (`approved_landing`); unchanged without one."""
-    if not decision.needs_branches:
-        return decision
-    with _ESCALATION_LOCK:
-        now = _clock()
-        armed = [key for key, expires_at in reversed(_AUTHORIZED_ESCALATIONS) if now <= expires_at]
-    return next((d for d in (approved_landing(decision, key) for key in armed) if d is not None), decision)
-
-
-def _approvals_off() -> bool:
-    """``approvals.mode`` is ``off`` (YAML ``off`` loads as ``False``); unreadable or unknown values fail closed."""
-    try:
-        approvals = active_config_reader()().get("approvals") or {}
-        mode = approvals.get("mode", "manual") if isinstance(approvals, dict) else None
-    except Exception:
-        return True
-    return not (isinstance(mode, str) and mode.strip().lower() in ("manual", "smart"))
-
-
-def _yolo_active() -> bool:
-    """``HERMES_YOLO_MODE``, a session ``/yolo``, or an unattended ``hermes -z`` turn; errors fail closed."""
-    if truthy(os.environ.get("HERMES_YOLO_MODE")):
-        return True
-    try:
-        from gateway.session_finite import unattended_turn
-        from tools.approval import is_current_session_yolo_enabled
-
-        return bool(is_current_session_yolo_enabled()) or bool(unattended_turn())
-    except Exception:
-        return True
-
-
-def _session_reader() -> Callable[..., str]:
-    """Hermes's session context for the two consent checks below; routing reads its own in `kanban_subscribe`."""
-    from gateway.session_context import get_session_env
-
-    return get_session_env
-
-
-def _unattended_session() -> bool:
-    from gateway.session_finite import finite_turn_required
-
-    read_session = _session_reader()
-    if finite_turn_required() is True:
-        return True
-    if truthy(read_session("HERMES_SINGLE_QUERY_SESSION")) or truthy(read_session("HERMES_CRON_SESSION")):
-        return True
-    return read_session("HERMES_SESSION_PLATFORM").strip().lower() in UNATTENDED_PLATFORMS
-
-
-def _interactive_human() -> bool:
-    """A human can answer an approval prompt now: never in single-query, cron or unattended-platform sessions;
-    otherwise a local interactive session, a viewer turn with an approver, or the CLI/gateway ask markers."""
-    try:
-        if _unattended_session():
-            return False
-        from tools.approval_context import is_local_interactive_session, is_viewer_turn_with_approver
-
-        read_session = _session_reader()
-        if is_local_interactive_session() or is_viewer_turn_with_approver():
-            return True
-        markers = ("HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK")
-        return any(truthy(os.environ.get(m)) for m in markers) or bool(read_session("HERMES_SESSION_PLATFORM").strip())
-    except Exception:
-        return False
-
-
 def _resolved(tool_name: str, args: dict[str, Any]) -> ResolvedCall:
     return resolve_call(tool_name, args, _trail_context(args)["workstream"], effective_tool_policy)
 
@@ -362,7 +226,7 @@ def _blocked(tool_name: str, reason: str) -> dict[str, Any]:
 
 
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
-    """Check both routes. Only landing can request a one-shot prompt; publication asks through the ledger."""
+    """Block invalid proposals. Only a recorded owner answer can authorize them."""
     if tool_name not in POLICY_GATED_TOOLS:
         return None
     if is_worker_profile(ctx):
@@ -370,23 +234,9 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
     route, decision, refusal = _resolved(tool_name, args if isinstance(args, dict) else {})
     if route is None:
         return {"action": "block", "message": f"BLOCKED: {tool_name} refused before any write: {refusal}."}
-    if route.operation == "publish":
-        if decision is None and needs_approval(route.policy):
-            return {"action": "block", "message": "Publishing needs a branch, full commit, single-line title and valid terms."}
-        return None
-    gate = decide_policy_gate(is_worker=False, policy=route.policy, approvals_off=_approvals_off(),
-                              yolo=_yolo_active(), interactive_human=_interactive_human())
-    if gate == "allow":
-        return None
-    if gate == "block":
-        return _blocked(tool_name, f"needs human approval ({route.policy_field}: ask) but this session has approvals "
-                                   "off, YOLO active, or no interactive human to approve it")
-    if decision is None:
-        return {"action": "block", "message": (
-            f"BLOCKED: {tool_name} under {route.policy_field}: ask needs a registered repo, a full 40/64-hex "
-            "expected_head_sha and a valid change id, merge method and boolean flags.")}
-    decision = promptable(decision)
-    return approve_directive(escalation_key(decision), approval_message(decision), _register_pending_escalation)
+    if decision is None and needs_approval(route.policy):
+        return _blocked(tool_name, f"under {route.policy_field}: ask needs a full expected_head_sha and valid terms")
+    return None
 
 
 def completion_barrier_fields(args: Any) -> tuple[str, ...]:
@@ -590,7 +440,7 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
 
 
 def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[DeliveryDecision]:
-    """Validate the delivery route. Consume a prompt approval only for landing, never for publishing."""
+    """Validate the delivery route independently of the pre-call hook."""
     if in_worker_context():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
                               f"worker runs.{_owner_hint(tool_name)}")
@@ -599,27 +449,15 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
         if refusal is not None and domain_refuses(refusal, tool_name, args, effective_tool_policy):
             return None
         raise PermissionError(f"{tool_name} refused before any write: {refusal}.")
-    asks = needs_approval(route.policy)
-    if route.operation == "publish":
-        if asks and decision is None:
-            raise PermissionError("Publishing refused: give the exact branch, commit and valid publication terms.")
-        return decision
-    if decision is not None and asks:
-        decision = _as_approved(decision)
-    if decision is None and not asks:
-        return None
-    if decision is None or (asks and not consume_authorized_escalation(escalation_key(decision))):
-        why = "is ask and no matching human approval was granted" if asks else "cannot authorize invalid arguments"
-        raise PermissionError(
-            f"{tool_name} refused: {route.policy_field} {why} "
-            f"for this exact call (repo, target, Workstream, branches, head SHA and every method/title/flag argument; "
-            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name)}")
+    if decision is None and needs_approval(route.policy):
+        raise PermissionError(f"{tool_name} refused: give the exact commit and valid terms for {route.policy_field}: ask.")
     return decision
 
 
 def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     decision = require_policy_clearance("factonio_land_change", args)
-    return dispatch_delivery("factonio_land_change", args, decision, _domain_trail_kwargs(args))
+    facts = dict(_domain_trail_kwargs(args), session=kwargs.get("session_id"), agent=decision is not None)
+    return dispatch_delivery("factonio_land_change", args, decision, facts)
 
 
 _LAND_CHANGE_TOOL = ToolSpec(
@@ -991,4 +829,3 @@ def register_tools(ctx: Any) -> None:
 _tool_status = tool_status
 _SPAWN_VERIFY_TOOL = SPAWN_VERIFY_TOOL
 _tool_spawn_verify = tool_spawn_verify
-_approval_message = approval_message

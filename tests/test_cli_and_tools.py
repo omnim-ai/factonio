@@ -178,8 +178,9 @@ class TestUpdateCli(unittest.TestCase):
             merge.assert_called_once_with(
                 "acme/sample", "7", expected_head_sha=sha.lower(), method="rebase", delete_branch=False,
                 allow_patch_continuity=True, allow_stacked_merge=True, fetch=True, workstream="ten", card_id="t_1",
-                actor="cli",
+                actor="cli", caller=mock.ANY,
             )
+            self.assertEqual(merge.call_args.kwargs["caller"].surface, "cli")
             refused = {"ok": False, "merged": False, "queued": False, "refused": True, "error": "PR failed merge gate"}
             with mock.patch("factonio.repos.land_change", return_value=refused):
                 code, out, _ = run("land-change", "acme/sample", "7", "--expected-head-sha", sha, "--json")

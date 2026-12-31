@@ -420,6 +420,10 @@ class LocalForgeAdapter:
         if clash is not None:
             return land_refusal(req, branch, f"landing would overwrite the untracked or ignored path {clash!r} in the "
                                              f"checkout; {base!r} and the checkout were left untouched")
+        if req.before_update:
+            if _branch_sha(cwd, branch) != sha:
+                raise ForgeError("The source branch moved while preparing the landing.")
+            req.before_update(base_sha, landed)
         refused = _publish(cwd, branch, base, base_sha, landed)
         if refused:
             return land_refusal(req, branch, refused)

@@ -368,7 +368,7 @@ def missed(conn: sqlite3.Connection, finished: Callable[[str], bool]) -> None:
             return
         ws = workstream_column(trail, "decisions")
         versions = dict(trail.execute(f"SELECT {ws}, max(rowid) FROM decisions WHERE decision IN "
-                                      f"('land_change','spawn_verify','verify_panel_consensus','rerun_specialist') GROUP BY {ws}"))
+                                      f"('spawn_verify','verify_panel_consensus','rerun_specialist') GROUP BY {ws}"))
     for stream, cards in streams.items():
         token = versions.get(stream), receipts.get(stream)
         if stream not in versions or _checked.get(stream) == (cards, token):

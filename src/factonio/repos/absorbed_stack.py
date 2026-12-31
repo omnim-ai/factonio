@@ -1,10 +1,10 @@
 """Settle absorbed stacked Changes at the parent's landing (#620): a tracked direct child that the forge merged into the
-parent's head branch is delivered by the parent's verified landing on the default branch, so it gets one reserved
-merged ``land_change`` row attributed to that landing (``absorbed: true``).
+parent's head branch is delivered by the parent's verified landing on the default branch. Record one observation
+against that receipt (``absorbed: true``).
 
 Thin shell over the pure `repos.absorption` decision: it reads the board and the Decision Trail (the tracked Changes,
 a locator only, and every recorded identity claim about them), the forge (each candidate's merge record) and Git (commit ancestry), then appends in one serialized
-Trail transaction. Runs only after the parent's merged row is durable; any lookup or write failure leaves that child
+ledger transaction. Runs only after the parent's receipt is durable; any lookup or write failure leaves that child
 unsettled and never touches the parent's landing. No read path settles anything.
 """
 
@@ -18,9 +18,12 @@ from typing import Any, Callable, Mapping, Optional, Union
 from ..foundation.store_kanban import task_workstream
 from ..foundation.vocabulary import StateUnknown
 from ..metrics.build_progress import card_stamps
-from ..trail import log_decision_once
+from contextlib import closing
+from .. import ledger
+from ..trail import landings
 from ..ledger.publications import publications as active_publications
-from ..trail.change_receipts import closed_record, merged_landing
+from ..trail.change_receipts import closed_record
+from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
 from .absorption import (
     ChangeMerge,
     IdentityRecord,
@@ -186,25 +189,30 @@ def _evidence(full_repo: str, parent_row: Mapping[str, Any], parent: ParentLandi
 def record_absorbed(repo_spec: str, full_repo: str, parent_row: Mapping[str, Any], parent: ParentLanding,
                     landed_sha: Any, merge: ChangeMerge, *, workstream: str, card_id: str, actor: str
                     ) -> tuple[dict[str, Any], str]:
-    """``(row, status)`` of the child's one merged ``land_change`` row: in a single Trail write transaction the
-    parent's row must still be its active merged landing (else `ParentNotActive`), the child must have no active
-    closed record (else `ChildClosed`; either way nothing is written) and an existing
-    merged landing of the child (direct or absorbed) is returned instead of appending (``"existing"``)."""
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
-        if (merged_landing(conn, full_repo, parent.change_id) or {}).get("id") != parent_row["id"]:
+    """Serialize discovery with other landings. An absorbed Change is evidence, not another merge."""
+    prior: dict[str, Any] = {}
+    def record(events: list[ledger.Event]) -> list[ledger.New]:
+        active = {r["evidence"]["change_id"]: r for r in reversed(landings(complete=True))
+                  if str(r["evidence"].get("repo")).lower() == full_repo.lower() and _number(r["evidence"].get("change_id"))}
+        if active.get(parent.change_id, {}).get("id") != parent_row["id"]:
             raise ParentNotActive(f"Change #{parent.change_id}'s landing {parent_row['id']} is not active")
-        closed = closed_record(conn, full_repo, merge.change_id)
-        if closed is not None:
-            raise ChildClosed(f"Change #{merge.change_id} was recorded closed ({closed['id']})")
-        return (merged_landing(conn, full_repo, merge.change_id) or {}).get("id")
+        path = resolve_db_path(None)
+        if trail_db_exists(path):
+            with closing(query_trail_ro(path)) as conn:
+                if closed := closed_record(conn, full_repo, merge.change_id):
+                    raise ChildClosed(f"Change #{merge.change_id} was recorded closed ({closed['id']})")
+        if merge.change_id in active:
+            prior.update(active[merge.change_id])
+            return []
+        data = dict(kind="absorbed", slug=active[parent.change_id]["repo_slug"], surface=actor or "orchestrator",
+                    workstream=workstream, card_id=card_id, evidence=_evidence(full_repo, parent_row, parent, landed_sha, merge))
+        return [ledger.New("observation.recorded", "system", data, cause=parent_row["id"])]
 
-    return log_decision_once(
-        "land_change", existing=existing, repo_slug=str(repo_spec or ""), phase="merge",
-        why=f"Change #{merge.change_id} absorbed: merged into {parent.head_branch!r}, delivered by Change "
-            f"#{parent.change_id}'s landing",
-        evidence=_evidence(full_repo, parent_row, parent, landed_sha, merge), result="merged",
-        workstream=workstream, card_id=card_id, actor=actor or "orchestrator",
-    )
+    stream = next((s for s, history in ledger.histories("action.settled").items() if any(e.id == parent_row["id"] for e in history)), None)
+    if not stream:
+        raise ParentNotActive("No parent landing receipt.")
+    written = ledger.append(stream, record)
+    return ({"id": written[0].id}, "written") if written else (prior, "existing")
 
 
 def parent_landing(change_id: Any, res: Mapping[str, Any], repo: Any = None) -> ParentLanding:

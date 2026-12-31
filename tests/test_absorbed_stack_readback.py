@@ -27,7 +27,7 @@ class TestParentReadback(unittest.TestCase):
                     stack.nodes[5]["mergeCommit"] = None
                 return response
 
-            cli = _cli()
+            cli = _cli(owner=True)
             with mock.patch("factonio.repos._run_gh", forge), mock.patch("factonio.adapters.forges.github.run_gh", forge):
                 rc, out, err = cli("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                                    "--workstream", WS, "--json")

@@ -587,6 +587,7 @@ class TestMilestoneHooks(unittest.TestCase):
                 out = json.loads(tools["factonio_land_change"]["handler"](
                     {"repo": "acme/sample", "change_id": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
             self.assertTrue(out["queued"])
+            self.assertEqual([r["result"] for r in trail.landings()], ["queued"])
             self.assertEqual(trail.query_metric_snapshots(), [])
 
             merged = FakeGh(_pr(), readback={"state": "MERGED", "mergedAt": "2026-11-25T12:00:00Z", "baseRefName": "main"})
@@ -603,14 +604,15 @@ class TestMilestoneHooks(unittest.TestCase):
             self.assertEqual(snap["payload"]["extra"]["head_sha"], HEAD_SHA)
             # Factory-wide KPIs, not scoped to the triggering workstream.
             self.assertEqual(snap["workstreams_total"], 3)
-            merge_rows = [r for r in trail.query_decisions(workstream="acme-sample-i3") if r["decision"] == "land_change"]
-            self.assertEqual([r["result"] for r in merge_rows], ["merged", "queued"])
+            merge_rows = [r for r in trail.landings() if r["workstream"] == "acme-sample-i3"]
+            self.assertEqual([r["result"] for r in merge_rows], ["merged"])
+            self.assertFalse(any(c[:2] == ["pr", "merge"] for c in merged.calls))
 
             with mock.patch("factonio.trail._connect", side_effect=sqlite3.DatabaseError("file is not a database")):
                 with mock.patch("factonio.repos._run_gh", merged), self.assertLogs("factonio.metrics", level="WARNING"):
                     from factonio.repos import merge_pr
 
-                    res = merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA, workstream="acme-sample-i3")
+                    res = merge_pr("acme/sample", 13, expected_head_sha=HEAD_SHA, workstream="acme-sample-i3")
             self.assertTrue(res["merged"])
             self.assertIsNone(res["metrics_snapshot_id"])
 
@@ -1145,7 +1147,8 @@ class TestTrailReadPathsKeepJournalMode(unittest.TestCase):
 
         from factonio import trail
 
-        trail.log_decision("land_change", workstream="ws-u", repo_slug="acme/api", phase="merge",
+        from tests._landing import landing
+        landing(workstream="ws-u", repo_slug="acme/api", phase="merge",
                            evidence={"change_id": 7}, result="merged")
         trail.record_metric_snapshot({"trail": {}}, source="manual", workstream="ws-u")
         path = trail.trail_db_path()
@@ -1655,13 +1658,13 @@ class TestMergedPrVerifyParentFolding(unittest.TestCase):
     """A pre-PR Build child of a merged PR's verify cards must not fold into the merged PR unit."""
 
     def test_blocked_pre_pr_child_of_merged_pr_verify_cards_counts_as_unresolved_attention(self):
-        from factonio import metrics, trail
+        from factonio import metrics
 
         with isolated_hermes_home(stores=True) as home:
             workstream = "ws-merged-vp"
             _seed_merged_verify_parent_cards(home / "kanban.db", workstream)
-            trail.log_decision(
-                "land_change",
+            from tests._landing import landing
+            landing(
                 workstream=workstream,
                 repo_slug="omnim-ai/factonio",
                 evidence={"repo": "omnim-ai/factonio", "change_id": 192},

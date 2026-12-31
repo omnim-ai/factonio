@@ -199,7 +199,6 @@ class TestCiFreshnessReads(unittest.TestCase):
             self.assertEqual((unit["ci_freshness"]["state"], unit["merge_gate"]["observed_head_sha"]), ("unavailable", None))
 
     def test_missing_is_due_since_the_unit_and_settled_or_merged_work_has_no_target(self) -> None:
-        from factonio import trail
 
         with seeded() as home:
             reads = _Reads()
@@ -210,7 +209,8 @@ class TestCiFreshnessReads(unittest.TestCase):
             self.assertIsNone(reads.freshness(now))
             capture(T0, PASSING)
             self.assertEqual(reads.freshness(now)["state"], "expired")
-            trail.log_decision("land_change", workstream="ws-ci", repo_slug="acme-sample", phase="merge", why="merged",
+            from tests._landing import landing
+            landing(workstream="ws-ci", repo_slug="acme-sample", phase="merge", why="merged",
                                evidence={"change_id": 7, "repo": "acme/sample"}, result="merged")
             self.assertIsNone(reads.freshness(now))
             self.assertTrue((home / "kanban.db").exists())

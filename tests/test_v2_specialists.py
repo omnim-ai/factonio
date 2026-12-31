@@ -8,6 +8,8 @@ pins, fails closed and reads nothing for a Repository without a policy or roster
 
 from __future__ import annotations
 
+from tests._landing import landing as seed_landing
+
 import contextlib
 import json
 import os
@@ -546,9 +548,8 @@ class TestColdBatch(_Home):
 
     def _land(self, workstream: str, pr: int, repo: str, slug: str) -> None:
         """A merged landing recording the Change's newest round."""
-        from factonio import trail
 
-        trail.log_decision("land_change", workstream=workstream, repo_slug=slug, phase="merge", why="merged",
+        seed_landing(workstream=workstream, repo_slug=slug, phase="merge", why="merged",
                            result="merged", evidence={
                                "change_id": pr, "repo": repo, "head_sha": SHA, "specialist_review": {
                                    "state": "pass", "round_id": lg._round_id(), "policy_revision": lg._revision(POLICY)}})
@@ -891,11 +892,10 @@ class TestLandedReview(_Home):
         self.assertEqual(rows["sdk"]["findings"], ["removed Client.close"])
 
     def test_an_unrecorded_landing_is_not_recorded_and_a_same_head_re_verify_infers_nothing(self):
-        from factonio import trail
 
         cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "pass", "sdk")
-        trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
+        seed_landing(workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
                            result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA,
                                                       "landed_sha": "c" * 40})
         expected = {"state": "not_recorded", "label": "Not recorded", "round": None, "head_sha": None,
@@ -928,7 +928,7 @@ class TestLandedReview(_Home):
                                  result="spawned", evidence={"pr_number": 21, "head_sha": SHA,
                                                              "specialists": {"schema_version": 1}})
         for round_id in ("d_gone", bad["id"]):  # never recorded / superseded, then a malformed roster
-            trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
+            seed_landing(workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
                                result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA,
                                                           "specialist_review": {"state": "pass", "round_id": round_id,
                                                                                 "policy_revision": lg._revision(POLICY)}})
@@ -950,10 +950,9 @@ class TestLandedReview(_Home):
         self.assertEqual(review, landed)
 
     def test_an_unrecorded_landing_stays_not_recorded_when_a_later_rounds_card_is_unreadable(self):
-        from factonio import trail
         from factonio.repos import specialist_gate
 
-        trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
+        seed_landing(workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
                            result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA})
         lg._round(POLICY, reviewed_base_branch="main")  # a round after landing names Cards
         memo.clear()
@@ -979,12 +978,11 @@ class TestLandedReview(_Home):
         self.assertEqual(self._inbox(), [])
 
     def test_a_merged_unit_without_policy_or_roster_reads_nothing_and_serves_null(self):
-        from factonio import trail
         from factonio.repos import specialist_gate
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=[])
-        trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
+        seed_landing(workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
                            result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA})
         with mock.patch.object(specialist_gate, "_trail_rows", wraps=specialist_gate._trail_rows) as rows:
             self.assertIsNone(self._review())

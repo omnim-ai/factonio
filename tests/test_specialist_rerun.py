@@ -967,7 +967,6 @@ class TestLiveProof(_Case):
                 self.assert_refused(fx.tool(), sr.FULL_VERIFY, (_task_count(), 0))
 
     def test_a_branch_never_hides_a_landed_queued_or_published_change(self):
-        from factonio.trail import log_decision
 
         with fixture() as fx:
             fx.settle()
@@ -982,7 +981,8 @@ class TestLiveProof(_Case):
             _git(fx.repo, "update-ref", "refs/remotes/origin/main", fx.base)
             fx.publish()
             self.assert_refused(fx.tool(), "Change #7", before)
-            log_decision("land_change", workstream=WS, repo_slug="acme-svc", phase="merge", result="queued",
+            from tests._landing import landing
+            landing(workstream=WS, repo_slug="acme-svc", phase="merge", result="queued",
                          evidence={"change_id": 7, "head_sha": fx.head})
             self.assert_refused(fx.tool(change_id=7), "queued to merge", before)
 

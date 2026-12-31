@@ -87,7 +87,7 @@ class TestAbsorbedStack(unittest.TestCase):
                 return gh(args, **kwargs)
 
             with mock.patch("factonio.repos._run_gh", forge), mock.patch("factonio.adapters.forges.github.run_gh", forge):
-                cli = _cli()
+                cli = _cli(owner=True)
                 rc, out, err = cli("land-change", REPO, "5", "--expected-head-sha", head, "--method", "squash",
                                    "--workstream", WS, "--json")
                 self.assertEqual(rc, 0, (out, err))
@@ -260,7 +260,7 @@ class _Stack:
 
     def land(self, head: Optional[str] = None) -> tuple[int, dict[str, Any]]:
         with self.patched():
-            rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", head or self.head, "--method",
+            rc, out, err = _cli(owner=True)("land-change", REPO, "5", "--expected-head-sha", head or self.head, "--method",
                                   "squash", "--workstream", WS, "--json")
         return rc, json.loads(out) if out.strip() else {"stderr": err}
 
@@ -673,12 +673,12 @@ class TestAttribution(_Case):
             self.assertEqual({o["decision_id"] for o in outcomes}, {child["id"]})
 
     def test_a_direct_landing_is_never_duplicated_or_overwritten(self) -> None:
-        from factonio import trail
 
         with _world() as home:
             def direct(stack: _Stack) -> None:
                 known_workstream(WS)
-                trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="direct",
+                from tests._landing import landing
+                landing(workstream=WS, repo_slug="acme-sample", phase="merge", why="direct",
                                    evidence={"change_id": 7, "repo": REPO, "merged": True}, result="merged")
 
             stack, rc, res = self.run_stack(home, setup=direct)
@@ -697,8 +697,11 @@ class TestAttribution(_Case):
                 _stack, rc, res = self.run_stack(home)
             (parent,) = _merged_rows(5)
             merge = ChangeMerge(7, "merged", "feat/child", "feat/parent", SHA_B, "2026-12-17T10:00:00Z", SHA_C, False)
-            trail.log_decision("land_change_note", workstream=WS, why="supersede", supersedes_id=parent["id"])
-            for row in ({"id": "d_unknown"}, parent):
+            with self.assertRaises(trail.DecisionNotFoundError):
+                trail.log_decision("land_change_note", workstream=WS, why="supersede", supersedes_id=parent["id"])
+            from tests._landing import landing
+            refused = landing(workstream=WS, repo_slug="acme-sample", evidence={"change_id": 5}, result="refused")
+            for row in ({"id": "d_unknown"}, refused):
                 with self.subTest(row=row["id"]), self.assertRaises(ParentNotActive):
                     record_absorbed(REPO, REPO, row, parent_landing(5, res), None, merge, workstream=WS, card_id="",
                                     actor="orchestrator")
@@ -814,7 +817,7 @@ def land_gitlab(test: Any, home: Path, child: dict[str, Any], *, parent: Optiona
             mock.patch.object(GitLabForgeAdapter, "_api", api), \
             mock.patch.object(GitLabForgeAdapter, "source_branch_exists", return_value=True), \
             mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid, **_: mrs[iid]):
-        rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
+        rc, out, err = _cli(owner=True)("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                               "--workstream", WS, "--json")
     test.assertEqual(rc, 0, (out, err))
     return stack, json.loads(out)

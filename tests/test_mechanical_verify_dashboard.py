@@ -743,12 +743,12 @@ class TestCardsChangeGates(unittest.TestCase):
     def test_merged_changes_are_never_kicked(self):
         from unittest import mock
 
-        from factonio import trail
 
         with isolated_hermes_home() as home:
             _register(home)
             _seed_change_cards(home)
-            trail.log_decision("land_change", workstream="ws-ci", repo_slug="acme-sample", phase="merge",
+            from tests._landing import landing
+            landing(workstream="ws-ci", repo_slug="acme-sample", phase="merge",
                                why="merged", evidence={"change_id": 8, "repo": "acme/sample"}, result="merged")
             api = _load_plugin_api("factonio_test_change_gates")
             with mock.patch.object(api._repos, "kick_gate_refresh_if_due") as kick:

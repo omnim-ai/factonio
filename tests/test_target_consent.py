@@ -22,7 +22,6 @@ from tests._repo_fixtures import PublishFixture, PublishGh, _commit, _git_env, s
 from factonio.foundation.git_cli import clean_git_env
 from factonio.foundation.ports import ChangeCheck, ChangeState, LandResult
 from factonio.verification.delivery_target import (
-    DeliveryDecision,
     DeliveryRefused,
     DeliveryRegistration,
     DeliveryRequest,
@@ -112,16 +111,9 @@ class _Delivery:
         return {**args, "repo": self.fork.slug} if args.get("repo") == "acme/app" else args
 
     def ask(self, tool: str, args: dict[str, Any], *, human: bool = True) -> Optional[dict[str, Any]]:
-        with mock.patch.multiple(self.gate, _approvals_off=lambda: False, _yolo_active=lambda: False,
-                                 _interactive_human=lambda: human), \
+        with mock.patch.dict(os.environ, {"HERMES_INTERACTIVE": "1" if human else ""}), \
                 mock.patch("factonio.repos._run_gh", _Gh("feat/z", "feat/parent")):
             return self.hook(tool_name=tool, args=self.args(args))
-
-    def approve(self, tool: str, args: dict[str, Any]) -> str:
-        out = self.ask(tool, args)
-        assert out is not None and out["action"] == "approve", out
-        self.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
-        return str(out["message"])
 
     def run(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         """The registered handler with every delivery seam recorded instead of executed."""
@@ -141,12 +133,8 @@ class _Delivery:
 def _delivery(upstream: str = "acme/app", origin: str = "https://github.com/acme/app.git",
               fork: str = "https://github.com/me/app.git", **add: Any
               ) -> Iterator[_Delivery]:
-    from factonio.entrypoints import agent_tools
-
     with isolated_hermes_home(stores=True) as home, ask_suite._no_worker_env(), \
-            mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1"}), \
-            mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}), \
-            mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []):
+            mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1"}):
         os.environ.pop("HERMES_TENANT", None)
         fx = _Checkout(home, upstream, origin, fork, **add)
         yield _Delivery(fx)
@@ -164,7 +152,7 @@ SSH_ORIGINS = ((SELF_HOSTED, "git@gitlab.internal:group/repo.git", "group/repo")
                ({}, "ssh://git@ssh.github.com:443/acme/app.git", "acme/app"))
 
 
-def _answer(result: dict[str, Any]) -> int:
+def _answer(result: dict[str, Any], option: str = "publish") -> int:
     from factonio.orchestrator.decisions import Conflict, decide, read_question
     from factonio.verification.decision_host import Caller
 
@@ -172,7 +160,7 @@ def _answer(result: dict[str, Any]) -> int:
     q = read_question(result["question_id"])
     assert q, result
     try:
-        decide(q["workstream"], q["id"], "publish", "", q["digest"], Caller("desktop", False, (), True))
+        decide(q["workstream"], q["id"], option, "", q["digest"], Caller("desktop", False, (), True))
     except Conflict:
         return 409
     return 0
@@ -189,19 +177,15 @@ class TestTargetConsentFlow(unittest.TestCase):
                 for tool, args, field in cases:
                     with self.subTest(auto=auto, governed_by=field):
                         out, res = fx.ask(tool, args, human=False), fx.run(tool, args)
-                        if field == auto or tool == PUBLISH:
-                            self.assertEqual((out, res), (None, {"ok": True}))
-                            name, _, facts = fx.calls.pop()
-                            self.assertEqual(name, "publish_pr" if field == "publish_policy" else "land_change")
-                            self.assertEqual(facts.get(field, "auto"), "auto" if field == auto else "ask")
-                            self.assertNotIn("approved_head_sha", facts)
-                        else:
-                            self.assertEqual((out or {})["action"], "block")
-                            self.assertIn(f"({field}: ask)", (out or {})["message"])
-                            self.assertFalse(res["ok"])
+                        self.assertEqual((out, res), (None, {"ok": True}))
+                        name, _, facts = fx.calls.pop()
+                        self.assertEqual(name, "publish_pr" if field == "publish_policy" else "land_change")
+                        self.assertEqual(facts.get(field, "auto"), "auto" if field == auto else "ask")
+                        self.assertTrue(facts["agent"])
+                        self.assertNotIn("approved_head_sha", facts)
                         self.assertEqual(fx.calls, [])
             self.assertEqual(fx.hook(tool_name="terminal", args={"command": "git push fork feat/a"}), shell)
-            self.assertEqual((fx.gate._PENDING_ESCALATIONS, fx.gate._AUTHORIZED_ESCALATIONS), ({}, []))
+            self.assertEqual(fx.calls, [])
 
     def test_delivery_to_another_remote_of_the_registered_repository(self) -> None:
         with _delivery() as fx:
@@ -213,7 +197,10 @@ class TestTargetConsentFlow(unittest.TestCase):
                     landing = {**LAND_DIRECT, "allow_stacked_merge": True, "delete_branch": False}
                     if policy == "ask":
                         self.assertIsNone(fx.ask(PUBLISH, stacked))
-                        self.assertIn("onto branch feat/parent", fx.approve(LAND, landing))
+                        self.assertIsNone(fx.ask(LAND, landing))
+                        with _landing("github") as live:
+                            self.assertIn("onto branch feat/parent", live.offer({**live.args, "allow_stacked_merge": True},
+                                                                                base="feat/parent"))
                     self.assertEqual((fx.run(PUBLISH, stacked), fx.run(LAND, landing)), ({"ok": True},) * 2)
                     (_, _, land), (_, _, publish) = fx.calls.pop(), fx.calls.pop()
                     self.assertEqual([publish[k] for k in ("base_branch", "remote", "workstream")],
@@ -221,18 +208,16 @@ class TestTargetConsentFlow(unittest.TestCase):
                     self.assertEqual([land[k] for k in ("allow_stacked_merge", "delete_branch", "method")],
                                      [True, False, "squash"])
                     self.assertEqual((land["expected_source_branch"], land["expected_base_branch"]),
-                                     ("feat/z", "feat/parent") if policy == "ask" else (None, None))
+                                     (None, None), "the live gate binds both branches, not the pre-tool hook")
                     self.assertEqual(publish.get("publish_policy", "auto"), policy)
                     self.assertNotIn("approved_head_sha", publish)
-                    self.assertEqual("approved_head_sha" in land, policy == "ask")
+                    self.assertNotIn("approved_head_sha", land)
+                    self.assertTrue(land["agent"])
 
     def test_an_approved_direct_publish_really_pushes_only_the_approved_commit_to_origin(self) -> None:
         from factonio.entrypoints import agent_tools
 
-        with isolated_hermes_home(stores=True) as home, _git_env(), ask_suite._no_worker_env(), \
-                mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []), \
-                mock.patch.multiple(agent_tools, _approvals_off=lambda: False, _yolo_active=lambda: False,
-                                    _interactive_human=lambda: True):
+        with isolated_hermes_home(stores=True) as home, _git_env(), ask_suite._no_worker_env():
             fx = PublishFixture(home)
             fx.verify()
             args = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": fx.sha, "title": "Add x"}
@@ -266,26 +251,23 @@ class TestTargetConsentFlow(unittest.TestCase):
                         self.assertEqual((route.remote, route.push_repo), ("origin", repo))
                     self.assertEqual((fx.run(PUBLISH, DIRECT), len(fx.calls)), ({"ok": True}, 1))
 
-    def test_an_expired_approval_never_hides_an_older_one_that_still_holds(self) -> None:
+    def test_an_old_answer_never_hides_the_current_question(self) -> None:
         with _landing("github") as fx:
-            args, now = {**fx.args, "allow_stacked_merge": True}, [0.0]
-            with mock.patch.object(fx.gate, "_clock", lambda: now[0]):
-                first = fx.ask(args, base="main")
-                now[0] = 100.0
-                fx.approve(args, base="release")
-                fx.gate.post_approval_response(pattern_key=f"plugin_rule:{first['rule_key']}", choice="once")
-                now[0] = fx.gate.ESCALATION_TTL_SECONDS + 50.0  # the newest answer has expired, "release" has not
-                res, merges = fx.land(args, base="release")
-                self.assertEqual((res.get("merged"), merges), (True, 1), res)
-                self.assertEqual(fx.land(args, base="main")[1], 0, "the expired approval authorizes nothing")
+            args = {**fx.args, "allow_stacked_merge": True}
+            first = fx.ask(args, base="main")
+            fx.offer(args, base="release")
+            self.assertEqual(_answer(first, "land"), 409)
+            res, merges = fx.land(args, base="release")
+            self.assertEqual((res.get("merged"), merges), (True, 1), res)
+            self.assertEqual(fx.land(args, base="main")[1], 0, "a stale question authorizes nothing")
 
     def test_an_approved_direct_landing_names_its_branches_and_merges_once(self) -> None:
         for forge in ("github", "gitlab"):
             for base, stacked in (("main", False), ("feat/parent", True)):
                 with self.subTest(forge=forge, base=base), _landing(forge) as fx:
                     args = {**fx.args, "allow_stacked_merge": stacked}
-                    message = fx.approve(args, base=base)
-                    for term in (f"onto branch {base} at head {SHA}", f"from {fx.repo} branch feat/a", f"target {fx.repo}"):
+                    message = fx.offer(args, base=base)
+                    for term in (f"onto branch {base} at commit {SHA[:8]}", f"from {fx.repo} branch feat/a", f"Target {fx.repo}"):
                         self.assertIn(term, message)
                     res, merges = fx.land(args, base=base)
                     self.assertEqual((res["ok"], res["merged"], res["base_branch"], merges), (True, True, base, 1), res)
@@ -296,8 +278,11 @@ class TestTargetConsentFlow(unittest.TestCase):
                                        (False, None, "grp/sample"), (True, None, "an unidentified repository")):
             with self.subTest(cross=cross, attested=attested), _landing("gitlab") as fx:
                 fx.source = {"is_cross_repository": cross, "source_repo": attested}
-                self.assertIn(f"from {named} branch feat/a", fx.approve(fx.args))
-                self.assertIn(("source_repo", named), fx.gate._AUTHORIZED_ESCALATIONS[0][0])
+                from factonio import ledger
+                self.assertIn(f"from {named} branch feat/a", fx.offer(fx.args))
+                assert fx.question
+                proposal = next(e.data["landing"] for e in ledger.read(fx.question["workstream"]) if e.id == fx.question["id"])
+                self.assertEqual(proposal["source"], None if named.startswith("an ") else named)
                 res, merges = fx.land(fx.args)
                 self.assertEqual((res["merged"], merges), (True, 1), res)
                 self.assertEqual(res["head_repository"], None if named.startswith("an ") else named)
@@ -336,7 +321,8 @@ class TestTargetConsentFlow(unittest.TestCase):
 
     def test_the_merge_gate_reports_the_governing_restriction_and_never_authorizes_landing(self) -> None:
         with _delivery(merge_policy="auto") as fx:
-            fx.gate._AUTHORIZED_ESCALATIONS.append(("sentinel", 1e12))
+            from factonio import ledger
+            before = ledger.histories("decision.asked")
             ready = {"ok": True, "ready_to_merge": True}
             with mock.patch("factonio.repos.inspect_change_gate", return_value=dict(ready)) as gate:
                 direct = ask_suite._tool(GATE)(fx.args({"repo": "acme/app", "change_id": 9, "workstream": FREE}))
@@ -344,13 +330,14 @@ class TestTargetConsentFlow(unittest.TestCase):
             self.assertEqual((direct["ready_to_merge"], direct["merge_restriction"]), (True, {
                 "target_repo": "acme/app", "policy_field": "merge_policy", "policy": "auto",
                 "approval_required": False, "authorized": False}))
-            self.assertEqual((fx.gate._PENDING_ESCALATIONS, fx.gate._AUTHORIZED_ESCALATIONS),
-                             ({}, [("sentinel", 1e12)]))
+            self.assertEqual(ledger.histories("decision.asked"), before)
             fx.fork.update(merge_policy="ask")
             with mock.patch("factonio.repos.inspect_change_gate", return_value=dict(ready)):
                 watched = ask_suite._tool(GATE)(fx.args(LAND_DIRECT))
             self.assertTrue(watched["merge_restriction"]["approval_required"])
-            self.assertFalse(fx.run(LAND, LAND_DIRECT)["ok"], "reading the gate is not consent")
+            with mock.patch("factonio.repos._run_gh", _Gh()) as gh:
+                self.assertFalse(fx.handlers[LAND](fx.args(LAND_DIRECT))["ok"], "reading the gate is not consent")
+                self.assertEqual(gh.merge_flags(), [])
 
 
 @contextlib.contextmanager
@@ -421,30 +408,44 @@ class _Landing:
             yield lambda: land.call_count
 
     def ask(self, args: dict[str, Any], source: str = "feat/a", base: str = "main", default: str = "main") -> Any:
-        with self.live(source, base, default), mock.patch.multiple(
-                self.gate, _approvals_off=lambda: False, _yolo_active=lambda: False, _interactive_human=lambda: True):
-            return self.gate.make_pre_tool_call_hook(None)(tool_name=LAND, args=args)
+        with self.live(source, base, default):
+            return ask_suite._tool(LAND)(args)
 
-    def approve(self, args: dict[str, Any], **live: str) -> str:
+    question: dict[str, Any] | None = None
+
+    def offer(self, args: dict[str, Any], **live: str) -> str:
+        from factonio.orchestrator.decisions import read_question
+
         out = self.ask(args, **live)
-        assert out["action"] == "approve", out
-        self.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
-        return str(out["message"])
+        assert "question_id" in out, out
+        self.question = read_question(out["question_id"])
+        assert self.question
+        return self.question["question"] + "\n" + self.question["why"]
 
     def land(self, args: dict[str, Any], source: str = "feat/a", base: str = "main", default: str = "main",
              merged_base: Optional[str] = None) -> tuple[dict[str, Any], int]:
         with self.live(source, base, default, merged_base) as merges:
-            return ask_suite._tool(LAND)(args), merges()
+            if not self.question:
+                return ask_suite._tool(LAND)(args), merges()
+            from factonio.orchestrator.decisions import Conflict, decide
+            from factonio.verification.decision_host import Caller
+
+            q = self.question
+            try:
+                result = decide(q["workstream"], q["id"], "land", "", q["digest"], Caller("desktop", False, (), True))
+            except Conflict as exc:
+                return {"ok": False, "merged": False, "refused": True, "error": str(exc)}, merges()
+            from factonio import ledger
+            events = ledger.read(q["workstream"])
+            request = next(e for e in events if e.cause == result["decision_id"] and e.data["kind"] == "land")
+            end = next(e for e in events if e.cause == request.id and e.type == "action.settled")
+            return end.data["result"], merges()
 
 
 @contextlib.contextmanager
 def _landing(forge: str) -> Iterator[_Landing]:
-    from factonio.entrypoints import agent_tools
-
     spec = "acme/sample" if forge == "github" else "https://gitlab.com/grp/sample"
-    with isolated_hermes_home(stores=True) as home, ask_suite._no_worker_env(), \
-            mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}), \
-            mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []):
+    with isolated_hermes_home(stores=True) as home, ask_suite._no_worker_env():
         ask_suite._register(home, spec, checkout=False) if forge == "github" else _register_gitlab(home, spec)
         yield _Landing(forge, spec.removeprefix("https://gitlab.com/"))
 
@@ -559,14 +560,16 @@ class TestTargetConsentGuard(unittest.TestCase):
     def test_a_change_retargeted_during_the_merge_is_reported_merged_but_not_ok(self) -> None:
         for forge in ("github", "gitlab"):
             with self.subTest(forge=forge), _landing(forge) as fx:
-                fx.approve(fx.args)
+                fx.offer(fx.args)
                 res, merges = fx.land(fx.args, merged_base="release")
                 self.assertEqual((res["ok"], res["merged"], res["merged_base_branch"], merges),
                                  (False, True, "release", 1), res)
                 self.assertIn("merged onto 'release', not the approved base 'main'", res["error"])
                 self.assertEqual([r["result"] for r in ask_suite._merge_rows()], ["merged"])
+            with self.subTest(forge=forge, policy="auto"), _landing(forge) as fx:
                 fx.update(merge_policy="auto")
-                self.assertTrue(fx.land(fx.args, merged_base="release")[0]["ok"], "an unpinned landing has no approved base")
+                result, count = fx.land(fx.args, merged_base="release")
+                self.assertEqual((result["merged"], result["ok"], count), (True, False, 1), "auto also pins its target")
 
     def test_a_publish_approval_dies_when_its_remote_is_repointed(self) -> None:
         fork = "https://github.com/me/app.git"
@@ -602,12 +605,12 @@ class TestTargetConsentGuard(unittest.TestCase):
             ):
                 with self.subTest(forge=forge, stacked=stacked, live=live), _landing(forge) as fx:
                     args = {**fx.args, "allow_stacked_merge": stacked}
-                    fx.approve(args, **approved)
+                    fx.offer(args, **approved)
                     if default is not None:
                         fx.update(default_branch=default)
                     res, merges = fx.land(args, **live)
                     self.assertEqual((res["ok"], res["merged"], res["refused"], merges), (False, False, True, 0), res)
-                    self.assertIn("request a new approval", res["error"])
+                    self.assertIn("Landing withdrawn:", res["error"])
                     self.assertEqual(fx.land(args, **approved)[1], 0, "the refused landing spent its approval")
 
     def test_a_landing_whose_branches_cannot_be_read_is_never_asked(self) -> None:
@@ -615,9 +618,9 @@ class TestTargetConsentGuard(unittest.TestCase):
             for live in ({"base": ""}, {"source": "two\nlines"}):
                 with self.subTest(forge=forge, live=live), _landing(forge) as fx:
                     out = fx.ask(fx.args, **live)
-                    self.assertEqual(out["action"], "block")
-                    self.assertIn("branches cannot be read", out["message"])
-                    self.assertEqual(fx.gate._PENDING_ESCALATIONS, {})
+                    self.assertTrue(out["refused"], out)
+                    self.assertRegex(out["error"], "branch|base")
+                    self.assertNotIn("question_id", out)
 
     def test_an_auto_call_without_a_decision_reaches_the_domain_only_to_be_refused(self) -> None:
         """Even arguments the domain alone would accept carry no consent."""
@@ -636,14 +639,18 @@ class TestTargetConsentGuard(unittest.TestCase):
                            {"draft": True}, {"workstream": "other"}),
                  LAND: ({"change_id": 8}, {"expected_head_sha": OTHER}, {"method": "rebase"}, {"delete_branch": False},
                         {"allow_patch_continuity": True}, {"fetch": True}, {"workstream": "other"})}
-        with _delivery() as fx:
-            fx.approve(LAND, LAND_DIRECT)
+        with _landing("github") as fx:
+            fx.offer(fx.args)
+            assert fx.question
             for swap in swaps[LAND]:
-                with self.subTest(tool=LAND, swap=swap):
-                    self._refused(fx, LAND, {**LAND_DIRECT, **swap})
-            self.assertEqual(fx.run(LAND, LAND_DIRECT), {"ok": True}, "the refusals left the approval alone")
-            fx.calls.clear()
-            self._refused(fx, LAND, LAND_DIRECT, "one-shot")
+                with self.subTest(tool=LAND, swap=swap), fx.live("feat/a", "main", "main") as merges:
+                    result = ask_suite._tool(LAND)({**fx.args, **swap})
+                    self.assertFalse(result["ok"])
+                    self.assertNotEqual(result.get("question_id"), fx.question["id"])
+                    self.assertEqual(merges(), 0)
+            fx.offer(fx.args)
+            self.assertEqual(fx.land(fx.args)[1], 1)
+            self.assertEqual(fx.land(fx.args)[1], 0)
         with _publishing("ask") as (fx, args, pushes):
             question = fx.handlers[PUBLISH](args)
             for swap in swaps[PUBLISH]:
@@ -673,13 +680,12 @@ class TestTargetConsentGuard(unittest.TestCase):
             out = fx.handlers[PUBLISH](args)
             self.assertFalse(out["published"])
             for off, yolo, human in ((True, False, True), (False, True, True), (False, False, False)):
-                with self.subTest(off=off, yolo=yolo, human=human), mock.patch.multiple(
-                        fx.gate, _approvals_off=lambda off=off: off, _yolo_active=lambda yolo=yolo: yolo,
-                        _interactive_human=lambda human=human: human):
+                with self.subTest(off=off, yolo=yolo, human=human), mock.patch.dict(os.environ, {
+                        "HERMES_EXEC_ASK": str(int(not off)), "HERMES_YOLO_MODE": str(int(yolo)),
+                        "HERMES_INTERACTIVE": str(int(human))}):
                     self.assertIsNone(fx.hook(tool_name=PUBLISH, args=args))
                     self.assertEqual(fx.handlers[PUBLISH](args)["question_id"], out["question_id"])
-            fx.gate.post_approval_response(pattern_key=f"plugin_rule:{out['question_id']}", choice="once",
-                                           decided_by="aux_llm")
+            self.assertFalse(hasattr(fx.gate, "post_approval_response"))
             self.assertEqual(fx.handlers[PUBLISH](args), out)
             self.assertEqual(pushes, [])
 
@@ -716,15 +722,18 @@ class TestTargetConsentGuardCore(unittest.TestCase):
             [("feat/z", "main", None), (None, None, None)])
 
     def test_a_landing_decision_needs_and_is_identified_by_its_branches(self) -> None:
-        publish = DeliveryDecision(delivery_route(REG, DeliveryRequest("publish", "feat/z")), "feat/z", SHA, ())
-        land = DeliveryDecision(delivery_route(REG, DeliveryRequest("land", 7)), "7", SHA, ())
-        pins = {"source_repo": "acme/app", "source_branch": "feat/z", "base_branch": "main"}
-        bound = land.landing(**pins)
-        self.assertEqual((publish.needs_branches, land.needs_branches, bound.needs_branches), (False, True, False))
-        self.assertEqual([land.landing(**{**pins, name: None}).needs_branches for name in ("source_branch", "base_branch")],
-                         [True, True])
-        for name in pins:
-            self.assertNotEqual(bound.consent_key, land.landing(**{**pins, name: "other"}).consent_key)
+        from factonio import ledger
+        from factonio.orchestrator.land_questions import same_land
+        with _landing("github") as fx:
+            fx.offer(fx.args)
+            assert fx.question
+            bound = next(e.data["landing"] for e in ledger.read(fx.question["workstream"]) if e.id == fx.question["id"])
+            self.assertEqual((bound["branch"], bound["base"]), ("feat/a", "main"))
+            self.assertTrue(same_land(bound, bound))
+            for name in ("source", "branch", "base"):
+                self.assertFalse(same_land(bound, {**bound, name: "other"}))
+            for name in ("branch", "base"):
+                self.assertFalse(same_land(bound, {**bound, name: None}))
 
     def test_only_publishing_uses_the_publish_policy(self) -> None:
         for policy in ("ask", "auto"):

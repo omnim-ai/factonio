@@ -8,6 +8,8 @@ transaction instead of re-running the fsync-heavy schema init and one autocommit
 
 from __future__ import annotations
 
+from tests._landing import landing as seed_landing
+
 import atexit
 import contextlib
 import importlib.util
@@ -1074,7 +1076,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
     """Additive ``max_retries`` / ``merged_prs`` on ``thread_cards()`` ``workstreams`` (read-only, fail-closed)."""
 
     def _merge(self, trail, number, *, workstream="", repo="acme/api", result="merged", **evidence):
-        return trail.log_decision("land_change", workstream=workstream, repo_slug=repo, phase="merge",
+        return seed_landing(workstream=workstream, repo_slug=repo, phase="merge",
                                   evidence={"change_id": number, **evidence}, result=result)
 
     def test_workstream_repos_newest_public_slug_and_read_only(self):
@@ -1089,7 +1091,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             trail.log_decision("start_workstream", workstream="ws", repo_slug="")
             trail.log_decision("start_workstream", workstream="ws-leak", repo_slug="acme-ok")
             trail.log_decision("start_workstream", workstream="ws-leak", repo_slug="acme/holdout-x")
-            trail.log_decision("land_change", workstream="ws-merge", repo_slug="acme-api")
+            seed_landing(workstream="ws-merge", repo_slug="acme-api")
             before = db.read_bytes()
             self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak", "ws-merge", "", "ws-none"]),
                              {"ws": "acme-api", "ws-leak": "acme-ok"})
@@ -1105,8 +1107,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self.assertFalse(missing.parent.exists())
 
     def test_merged_prs_match_exclude_dedupe_sort_and_withhold_barrier(self):
-        from factonio import trail
-
+        from factonio import ledger, trail
         with isolated_hermes_home(fresh=True) as home:
             db = trail.trail_db_path()
             self.assertEqual(trail.merged_prs_from_trail(["ws-a"]), {})
@@ -1123,14 +1124,13 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self._merge(trail, 13, workstream="ws-a", repo="", url="https://github.com/acme/holdouts/pull/13")
             self._merge(trail, 9, workstream="ws-a", result="refused")
             self._merge(trail, 10, workstream="ws-a", result="queued")
-            sup = self._merge(trail, 11, workstream="ws-a")
-            trail.log_decision("land_change", workstream="ws-a", repo_slug="acme/api", evidence={"change_id": 11},
-                               result="refused", supersedes_id=sup["id"])
+            self._merge(trail, 11, workstream="ws-a", result="queued")
+            seed_landing(workstream="ws-a", repo_slug="acme/api", evidence={"change_id": 11}, result="refused")
             for bad in (True, "6", 0, -1, 6.0, None):
                 self._merge(trail, bad, workstream="ws-a")
             self._merge(trail, 20, workstream="ws-b")
             self._merge(trail, 21, repo="acme/other")                  # blank workstream, on no card
-            trail.log_decision("land_change", workstream="ws-a", repo_slug="acme/api", evidence=None, result="merged")
+            seed_landing(workstream="ws-a", repo_slug="acme/api", evidence=None, result="merged")
             trail.log_decision("change_gate", workstream="ws-a", repo_slug="acme/api", evidence={"pr_number": 30},
                                result="merged")
             before = db.read_bytes()
@@ -1161,9 +1161,11 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self.assertEqual(trail.merged_prs_from_trail([]), {})
             corrupt = home / "corrupt.db"
             corrupt.write_bytes(b"not sqlite" * 50)
-            self.assertEqual(trail.merged_prs_from_trail(["ws-a"], db_path=corrupt), {})
-            missing = home / "nope" / "trail.db"
-            self.assertEqual(trail.merged_prs_from_trail(["ws-a"], db_path=missing), {})
+            with mock.patch("factonio.ledger.store.ledger_path", return_value=corrupt), self.assertRaises(ledger.LedgerUnavailable):
+                trail.merged_prs_from_trail(["ws-a"])
+            missing = home / "nope" / "ledger.db"
+            with mock.patch("factonio.ledger.store.ledger_path", return_value=missing):
+                self.assertEqual(trail.merged_prs_from_trail(["ws-a"]), {})
             self.assertFalse(missing.parent.exists())
 
     def test_thread_cards_max_retries_and_merged_prs(self):
@@ -1272,12 +1274,12 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
-            trail.log_decision("land_change", workstream="other-unrelated-workstream", repo_slug="", phase="merge",
+            seed_landing(workstream="other-unrelated-workstream", repo_slug="", phase="merge",
                                result="merged",
                                evidence={"change_id": 7, "url": "https://github.com/acme/api/pull/" + "7" * 4400})
-            trail.log_decision("land_change", workstream="acme-api-i1", repo_slug="acme/api", phase="merge",
+            seed_landing(workstream="acme-api-i1", repo_slug="acme/api", phase="merge",
                                result="merged", evidence={"change_id": 7})
-            trail.log_decision("land_change", workstream="ws-other", repo_slug="", phase="merge", result="merged",
+            seed_landing(workstream="ws-other", repo_slug="", phase="merge", result="merged",
                                evidence={"change_id": 9, "url": "https://github.com/acme/web/pull/9"})
             for direct in self._both(home):
                 self.assertEqual(direct["merged_prs"], [{"repo": "acme/api", "number": 7, "ts": mock.ANY}])
@@ -3025,9 +3027,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
     REPOS = {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_retries": 2, "max_fix_rounds": 5}}
 
     def _merge(self, number: int, workstream: str = "ws-u") -> None:
-        from factonio import trail
 
-        trail.log_decision("land_change", workstream=workstream, repo_slug="acme/api", phase="merge",
+        seed_landing(workstream=workstream, repo_slug="acme/api", phase="merge",
                            evidence={"change_id": number}, result="merged")
 
     def test_units_unify_repeat_build_cards_and_runs(self):
@@ -3109,7 +3110,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             self.assertEqual((ws["closed"], ws["waiting_reason"]), (False, "between_units"))
 
     def test_closure_and_merges_independent_of_card_page(self):
-        from factonio import metrics, trail
+        from factonio import metrics
 
         now = time.time()
         with isolated_hermes_home(stores=True) as home:
@@ -3120,7 +3121,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_3", "unit": "search", "runs": [_pr_meta(9)]},
             ], now)
             for number in (7, 8, 9):  # workstream-less rows: correlated only through a card's PR
-                trail.log_decision("land_change", repo_slug="acme/api", phase="merge",
+                seed_landing(repo_slug="acme/api", phase="merge",
                                    evidence={"change_id": number}, result="merged")
             expected = [{"repo": "acme/api", "number": n, "ts": mock.ANY} for n in (7, 8, 9)]
             for limit in (1, 2, 100):

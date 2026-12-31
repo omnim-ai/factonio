@@ -1282,7 +1282,7 @@ def discover(force=False):
     return found
 m = discover()
 def dispatch(tool, args):
-    return json.loads(registry.dispatch(tool, args, scope=m.scope_key))
+    return json.loads(registry.dispatch(tool, args, scope=m.scope_key, session_id="native-consent"))
 def tools():
     return sorted(k[5:] for k in inventory(m) if k.startswith("tool:"))
 '''
@@ -1301,7 +1301,7 @@ for force in (False, True):
 out["again"] = surface()
 out["store"] = str(importlib.import_module(NS + ".trail").trail_db_path())
 '''
-HOOK_ORDER = ["pre_tool_call", "post_approval_response", "on_kanban_dispatch_tick", "kanban_task_blocked",
+HOOK_ORDER = ["pre_tool_call", "on_kanban_dispatch_tick", "kanban_task_blocked",
               "kanban_task_completed", "on_kanban_worker_exited", "on_kanban_dispatch_tick", "kanban_task_completed",
               "kanban_task_blocked", "on_kanban_worker_exited", "kanban_task_completed", "on_kanban_worker_exited",
               "kanban_task_completed", "on_kanban_worker_exited", "pre_llm_call", "post_compaction", "post_api_request",
@@ -1409,6 +1409,13 @@ def ask(answer=None, **change):
     answers[:], shown = [answer], len(prompts)
     blocked = resolve_pre_tool_block("factonio_land_change", {**args, **change}, tool_call_id=f"c{next(calls)}")
     return [blocked is not None, len(prompts) - shown]
+def answer(option):
+    decisions = importlib.import_module(NS + ".orchestrator.decisions")
+    offer = dispatch("factonio_land_change", args)
+    assert "question_id" in offer, offer
+    q = decisions.read_question(offer["question_id"])
+    result = decisions.decide(q["workstream"], q["id"], option, "", q["digest"], decisions.Caller("desktop", False, (), True))
+    return [bool(result["decision_id"]), len(merges)]
 def land(**change):
     """``[ok, merges run]`` of a direct dispatch."""
     before = len(merges)
@@ -1433,30 +1440,31 @@ class TestAuthorityConsent(unittest.TestCase):
     def test_authority_one_human_answer_lands_one_exact_target_once(self) -> None:
         out = self.consent('''
 out["unasked"] = land()
-out["denied"] = [ask("deny"), land()]
-out["approved"] = ask("once")
 out["retargeted"] = [land(change_id=22), land(expected_head_sha="b" * 40), land(method="rebase")]
-out["landed"] = land(); out["replayed"] = land(); out["asked_again"] = ask("deny")
-out["always"] = [ask("always"), land(), land(), ask("deny")]
+out["always"] = [ask("always"), land()]
+out["landed"] = answer("land")
+out["replayed"] = land(); out["asked_again"] = ask("deny")
 ''')
         self.assertEqual(out, {
-            "unasked": [False, 0], "denied": [[True, 1], [False, 0]], "approved": [False, 1],
-            "retargeted": [[False, 0]] * 3, "landed": [True, 1], "replayed": [False, 0], "asked_again": [True, 1],
-            "always": [[False, 1], [True, 1], [False, 0], [True, 1]]})
+            "unasked": [False, 0], "retargeted": [[False, 0]] * 3,
+            "landed": [True, 1], "replayed": [True, 0], "asked_again": [False, 0],
+            "always": [[False, 0], [False, 0]]})
+        denied = self.consent('out["denied"] = [answer("not_now"), land()]')
+        self.assertEqual(denied, {"denied": [[True, 0], [False, 0]]})
 
     def test_authority_a_chat_destination_is_no_consent_without_readable_approvals(self) -> None:
         out = self.consent('''
 import hermes_cli.config as host
 with env(HERMES_SESSION_PLATFORM="telegram", HERMES_SESSION_CHAT_ID="c1", HERMES_SESSION_KEY="k"):
-    out["chat"] = gate(m, "factonio_land_change", args, "g0")[0][:7]
+    out["chat"] = [ask("once"), land()]
     with mock.patch.object(host, "load_config_readonly", side_effect=OSError("unreadable")):
-        out["unreadable"] = [gate(m, "factonio_land_change", args, "g2")[0][:5], ask("once"), land()]
+        out["unreadable"] = [ask("once"), land()]
     with mock.patch.dict(sys.modules, {"hermes_cli.config": None}):
-        out["no_reader"] = [gate(m, "factonio_land_change", args, "g1")[0][:5], land()]
+        out["no_reader"] = [ask("once"), land()]
 out["readable"] = [ask("once"), land()]
 ''')
-        self.assertEqual(out, {"chat": "approve", "unreadable": ["block", [True, 0], [False, 0]],
-                               "no_reader": ["block", [False, 0]], "readable": [[False, 1], [True, 1]]})
+        expected = dict.fromkeys(("chat", "unreadable", "readable"), [[False, 0], [False, 0]])
+        self.assertEqual(out, {**expected, "no_reader": [[True, 0], [False, 0]]})
 
     def test_authority_only_an_attended_turn_may_be_asked(self) -> None:
         out = self.consent('''
@@ -1469,23 +1477,24 @@ out["refused"] = [attempt(HERMES_CRON_SESSION="1"), attempt(HERMES_SINGLE_QUERY_
                   attempt(HERMES_INTERACTIVE=""), attempt(HERMES_KANBAN_TASK="t_w"), attempt(HERMES_PROFILE="factonio")]
 from gateway import session_context, session_finite
 with mock.patch.object(session_context, "get_session_env", side_effect=RuntimeError("host")):
-    out["unknown_session"] = gate(m, "factonio_land_change", args, "g1")[0][:5]
+    out["unknown_session"] = attempt()
 with mock.patch.object(session_finite, "finite_turn_required", return_value=True):
-    out["finite"] = gate(m, "factonio_land_change", args, "g2")[0][:5]
+    out["finite"] = attempt()
 from tools import approval_context
 with env(HERMES_INTERACTIVE=""):
     for n, probe in enumerate(("is_local_interactive_session", "is_viewer_turn_with_approver")):
         for known in ({"return_value": True}, {"side_effect": RuntimeError("host")}):
             with mock.patch.object(approval_context, probe, **known):
-                out.setdefault(probe, []).append(gate(m, "factonio_land_change", args, f"p{n}{sorted(known)}")[0][:7])
+                out.setdefault(probe, []).append(attempt())
 ''')
-        self.assertEqual(out, {"attended": [[False, 1], [True, 1]], "refused": [[[True, 0], [False, 0]]] * 7,
-                               "unknown_session": "block", "finite": "block",
-                               "is_local_interactive_session": ["approve", "block B"],
-                               "is_viewer_turn_with_approver": ["approve", "block B"]})
+        pending, blocked = [[False, 0], [False, 0]], [[True, 0], [False, 0]]
+        self.assertEqual(out, {"attended": pending, "refused": [pending] * 5 + [blocked] * 2,
+                               "unknown_session": pending, "finite": pending,
+                               "is_local_interactive_session": [pending, pending],
+                               "is_viewer_turn_with_approver": [pending, pending]})
 
     def test_authority_approval_mode_defaults_to_asking_and_never_guesses(self) -> None:
-        asked, refused = [[False, 1], [True, 1]], [[True, 0], [False, 0]]
+        asked = refused = [[False, 0], [False, 0]]  # no host mode answers the ledger question
         cases = {"": asked, "approvals: {}\n": asked, "approvals:\n  mode: off\n": refused, "approvals:\n  mode: bogus\n": refused,
                  "approvals: later\n": refused, "approvals:\n  mode: manual\n": asked}
         out = self.consent(f'''

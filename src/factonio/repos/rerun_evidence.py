@@ -21,8 +21,7 @@ from .roster_index import GoverningRound, repo_spellings
 
 Row = Mapping[str, Any]
 UNREADABLE = "the records a rerun must prove cannot be read"
-_CLOSING_SQL = ("SELECT * FROM decisions WHERE decision = 'land_change' "
-                "AND result IN ('merged', 'queued', 'published') AND repo_slug IN (?, ?, ?) ORDER BY ts DESC, rowid DESC")
+
 
 
 def rerun_evidence(asked: Mapping[str, GoverningRound], *, trail_conn: Optional[sqlite3.Connection],
@@ -42,7 +41,8 @@ def rerun_evidence(asked: Mapping[str, GoverningRound], *, trail_conn: Optional[
         parents = {str(b["parent"]) for b in bindings.values() if b["parent"]}
         builds = {str(r[0]) for r in chunked_in_query(
             kanban_conn, "SELECT id FROM tasks WHERE id IN ({placeholders})", sorted(parents))}
-        closing = {s: publications(s) + [r for r in enrich(trail_conn, trail_conn.execute(_CLOSING_SQL, s).fetchall()) if not r["is_superseded"]]
+        from ..trail import landings
+        closing = {s: publications(s) + landings(s)
                    for s in {repo_spellings(a.entry) for a in asked.values()}}
     except (sqlite3.Error, OSError, ValueError):
         return {k: {"binding": b, "problem": UNREADABLE, "reviewers": {}} for k, b in bindings.items()}

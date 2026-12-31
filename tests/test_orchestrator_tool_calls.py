@@ -62,7 +62,7 @@ class World:
     def effects(self) -> dict[str, Any]:
         """Cards, Trail rows, metric snapshots, forge calls, owner approvals and files (without SQLite sidecars)."""
         from factonio import trail
-        from factonio.entrypoints import agent_tools
+        from factonio import ledger
 
         with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
             cards = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
@@ -70,7 +70,7 @@ class World:
                        if not p.name.endswith(("-wal", "-shm", "-journal", ".lock")))
         return {"cards": cards, "trail": len(trail.query_decisions(limit=500)),
                 "snapshots": len(trail.query_metric_snapshots()), "forge": self.forge(),
-                "approvals": len(agent_tools._PENDING_ESCALATIONS) + len(agent_tools._AUTHORIZED_ESCALATIONS),
+                "approvals": sum(e.type == "decision.asked" for events in ledger.histories("decision.asked").values() for e in events),
                 "files": files}
 
 

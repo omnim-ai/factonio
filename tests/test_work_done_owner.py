@@ -159,7 +159,8 @@ class TestConfirm(Owner):
             add_repo("acme/web", local_path=str(home / "dev" / "web"), clone=False, inspect_remote=False)
             _start("web-one")
             _insert(home, "web-one", [{**_build("t_web", 7), "meta": {"repo": "acme/web", "pr_number": 7}}])
-            trail.log_decision("land_change", workstream="web-one", repo_slug="acme/web", phase="merge", why="merged",
+            from tests._landing import landing
+            landing(workstream="web-one", repo_slug="acme/web", phase="merge", why="merged",
                                evidence={"change_id": 7}, result="merged")
             memo.clear()
             whole, web = self.review(), self.review(repo="acme-web")

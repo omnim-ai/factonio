@@ -131,8 +131,7 @@ class ChangeSummary(ChangeEndpoints):
 
 @dataclass(frozen=True)
 class LandReq:
-    """Land ``change_id`` only while its head is exactly ``expected_head_sha`` (``method``: merge / squash / rebase;
-    the local forge also lands ``fast-forward``)."""
+    """Land only this head. Local Git reports the old and proposed target commits before compare-and-swap."""
 
     repo: RepoIdentity
     change_id: ChangeId
@@ -142,6 +141,7 @@ class LandReq:
     delete_branch: bool = False
     commit_title: Optional[str] = None
     checkout: Optional[Path] = None
+    before_update: Optional[Callable[[str, str], None]] = None
 
 
 @dataclass(frozen=True)

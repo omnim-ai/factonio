@@ -736,7 +736,7 @@ def _inspect_pr_gate(
         **head_repository(full_repo, data.get("isCrossRepository"), data.get("headRepository", _UNSET)),
         "head_sha": head_sha,
         "base_branch": base_branch,
-        "diff": github_diff(data, cwd),
+        "base_sha": data.get("baseRefOid"), "diff": github_diff(data, cwd),
         "mergeable": raw_mergeable,
         "merge_state_status": raw_merge_state,
         "checks": {"passed": passed, "failed": failed, "pending": pending},

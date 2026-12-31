@@ -24,7 +24,7 @@ SUBMODULES = (
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_history", "pause_owner", "pause_resume", "workstream_done",
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "review_questions", "run_documents", "driver",
     "plan_review", "plan_checkpoint", "plan_questions", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
-    "merge_only", "mechanical_stamp", "worker_questions", "actions", "decisions", "handoffs", "publish_questions",
+    "delivery", "land_questions", "merge_only", "mechanical_stamp", "worker_questions", "actions", "decisions", "handoffs", "publish_questions",
     "specialist_rerun", "rerun_target", "amendment_history",
 )
 SEAMS = {

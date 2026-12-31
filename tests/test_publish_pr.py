@@ -707,9 +707,7 @@ def _run_cli(*argv: str) -> tuple[int, str, str]:
 
 class TestPublishToolAndCli(unittest.TestCase):
     def setUp(self) -> None:
-        gate = auto_policy_gate()
-        gate.start()
-        self.addCleanup(gate.stop)
+        self.enterContext(auto_policy_gate())
 
     def test_tools_registered_with_manifest_parity(self):
         import hermes_yaml as yaml

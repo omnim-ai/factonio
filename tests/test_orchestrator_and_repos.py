@@ -370,7 +370,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
 
             with mock.patch(
                 "factonio.repos._run_gh",
-                side_effect=[_proc(green_payload), _proc(""), _proc(merged_readback)],
+                side_effect=[_proc(green_payload)] * 3 + [_proc(""), _proc(merged_readback)],
             ):
                 merged = merge_pr("acme/sample", 12, expected_head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                 self.assertTrue(merged["ok"])

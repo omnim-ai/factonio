@@ -13,6 +13,12 @@ from .store import (
 from .owed import delayed as delayed, outstanding as outstanding
 
 
+def attempts(events: list[Event], kind: str) -> list[tuple[Event, Event | None]]:
+    ends = {e.cause: e for e in events if e.type == "action.settled"}
+    return [(e, ends.get(e.id)) for e in reversed(events)
+            if e.type == "action.requested" and e.data["kind"] == kind]
+
+
 def check_location(check: Callable[[Path], Path]) -> None:
     check(ledger_path())
 

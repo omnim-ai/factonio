@@ -21,7 +21,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     # it runs (domain packages, adapters) is imported on that first use; a gate that cannot import its rules refuses.
     from .entrypoints.commands import register_cli
     from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
-    from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
+    from .entrypoints.agent_tools import make_pre_tool_call_hook, register_tools
     from .entrypoints.agent_tools_revision import pin_worker_revision
     from .foundation.host_bindings import (
         ARENA_EVALUATE_LISTENERS,
@@ -88,10 +88,10 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
     from .foundation import host_bindings
 
-    def _submit_publication(*args: Any) -> dict[str, Any]:
-        from .orchestrator.decisions import publish
+    def _submit_delivery(*args: Any) -> dict[str, Any]:
+        from .orchestrator.decisions import deliver
 
-        return publish(*args)
+        return deliver(*args)
 
     def _record_command(*args: Any, **kwargs: Any) -> dict[str, Any]:
         from .orchestrator.decisions import record_command
@@ -99,7 +99,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
         return record_command(*args, **kwargs)
 
     host_bindings.record_command = _record_command
-    host_bindings.submit_publication = _submit_publication
+    host_bindings.submit_delivery = _submit_delivery
     defer_adapters(_load_adapters)
     register_card_gate(_card_refusal, _record_board)
     register_forge_gate(_forge_refusal)
@@ -128,7 +128,7 @@ Factonio delivers Changes into registered Repositories through Phases: Define, o
 - For Repository work through Factonio, load `factonio:orchestrator` via `skill_view(name="factonio:orchestrator")` for the full workflow.
 - `factonio_add_repo` registers. `factonio_update_repo` edits merge_method, default_branch or design_provider. Policies including Retry need the owner (`hermes factonio update`), as does resume. Workers cannot pause.
 - Start a Workstream with `factonio_start`, spawn Design with `factonio_spawn_design` for UI work (or on request), fan out parallel Build Units in Worktrees with `factonio_spawn_build`, and always Verify with `factonio_spawn_verify`: zero-LLM Mechanical Verification (Harness, Formal Check, CI pre-gate per `gate_verify_on_ci` `auto|always|never`) fails fast before AI Verification: parallel Code Check and Behavior Check (mutually exclusive inputs) that never repeat its checks.
-- Merge Gate: before calling a Change ready or landing it, check live HEAD and CI via `factonio_change_gate`; land with `factonio_land_change` only when CI and both Verdicts pass; `merge_policy: ask` needs a one-shot human approval of that exact Change and SHA (or the owner's `hermes factonio land-change`).
+- Merge Gate: before calling a Change ready or landing it, check live HEAD and CI via `factonio_change_gate`; land with `factonio_land_change` only when CI and both Verdicts pass; `merge_policy: ask` opens an owner question for that exact Change and SHA (or the owner's `hermes factonio land-change`).
 - `publish_policy: ask`: local-only Build. After `factonio_spawn_verify(branch=..., head_sha=...)` passes, call `factonio_publish_change`, show its `directive` and end the turn. Only the owner's Publish answer sends the change.
 - Stack a Unit on an unlanded parent Change with `factonio_spawn_build(base_branch=..., stack_parent_change_id=...)`; after the parent lands, run `factonio_restack_change` and re-Verify only when it reports `reverify_required`.
 - For risky Changes, `factonio_spawn_verify(rigor="high")` (or `default_rigor: high`) fans out a multi-vendor Verification Panel; land only when `factonio_evaluate_panel` returns `consensus: pass`.
@@ -435,7 +435,6 @@ def register(ctx: Any) -> None:
     _register_worker_section(ctx)
     register_tools(ctx)
     ctx.register_hook("pre_tool_call", make_pre_tool_call_hook(ctx))
-    ctx.register_hook("post_approval_response", post_approval_response)
     register_cli(ctx, PLUGIN_DIR)
     _register_watchdog(ctx)
     _register_summary_hooks(ctx)

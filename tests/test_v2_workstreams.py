@@ -1379,7 +1379,6 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual((res.status_code, res.json()["panel_id"]), (200, PANEL), res.text)
 
     def test_merged_pr_fixture_is_done_with_a_passing_merge_gate_stage(self):
-        from factonio import trail
 
         with _home() as home:
             pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 152}
@@ -1391,7 +1390,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                 {"id": "t_c", "title": "[verify:code] #152", "status": "done", "skill": "factonio:verify-code",
                  "offset": 10, "meta": {"verdict": "pass"}},
             ], links=[("t_i", "t_c")])
-            trail.log_decision("land_change", workstream="ws-pr152", repo_slug="omnim-ai/factonio", why="Gate green",
+            from tests._landing import landing
+            landing(workstream="ws-pr152", repo_slug="omnim-ai/factonio", why="Gate green",
                                evidence={"repo": "omnim-ai/factonio", "change_id": 152}, result="merged")
             _, client = _client()
             detail = self._get(client, "/v2/workstreams/ws-pr152").json()

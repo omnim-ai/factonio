@@ -567,8 +567,11 @@ class TestLandChangeRoute(unittest.TestCase):
                 self.assertEqual(gh.calls, [])
                 drift = post(url, json={**good, "expected_head_sha": "b" * 40})
                 self.assertEqual((drift.status_code, drift.json()["detail"]["refused"]), (409, True))
-            with mock.patch("factonio.repos._run_gh", FakeGh(_pr(), merge_rc=1)):
-                self.assertEqual(post(url, json=good).status_code, 502)
+            # A failed send is still outstanding; the successful rebase below must be a different PR.
+            failed = FakeGh(_pr(number=13, url="https://github.com/acme/sample/pull/13"), merge_rc=1)
+            with mock.patch("factonio.repos._run_gh", failed):
+                self.assertEqual(post(url, json={**good, "change_id": 13}).status_code, 502)
+                self.assertTrue(any(c[:2] == ["pr", "merge"] for c in failed.calls))
             merged_view = {"state": "MERGED", "mergedAt": "2026-12-01T12:00:00Z", "baseRefName": "main"}
             gh = FakeGh(_pr(), readback=merged_view)
             with mock.patch("factonio.repos._run_gh", gh):
@@ -578,7 +581,7 @@ class TestLandChangeRoute(unittest.TestCase):
             merge_call = next(c for c in gh.calls if c[:2] == ["pr", "merge"])
             self.assertIn("--rebase", merge_call)
             self.assertNotIn("--delete-branch", merge_call)
-            rows = [r for r in trail.query_decisions(limit=20) if r["decision"] == "land_change"]
+            rows = trail.landings()
             self.assertEqual(rows[0]["actor"], "human")
             self.assertEqual(rows[0]["evidence"]["expected_head_sha"], HEAD_SHA)
             self.assertEqual(res.json()["child_protection"]["branch_action"], "kept")
@@ -1122,12 +1125,13 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
                              (now, now + 1, json.dumps({"repo": "omnim-ai/factonio", "pr_number": 7})))
                 conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_b', 't_v')")
                 conn.commit()
-            trail.log_decision("land_change", workstream="ws-merged", repo_slug="omnim-ai/factonio",
+            from tests._landing import landing
+            landing(workstream="ws-merged", repo_slug="omnim-ai/factonio",
                                evidence={"repo": "omnim-ai/factonio", "change_id": 7}, result="merged")
             url, db = "/api/plugins/factonio/status", home / "kanban.db"
             healthy = client.get(url).json()["counts"]
             self.assertEqual((healthy["blocked"], healthy["unresolved_attention"]), (1, 0), "merged unit settles")
-            locked = mock.patch.object(trail, "_open_trail_ro", side_effect=sqlite3.OperationalError("database is locked"))
+            locked = mock.patch.object(trail, "landings", side_effect=sqlite3.OperationalError("database is locked"))
             with locked:
                 self.assertEqual(metrics.status_counts(db)["unresolved_attention"], 1, "legacy read degrades")
                 with self.assertRaises(sqlite3.OperationalError):
@@ -1136,8 +1140,9 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
             real = api._metrics.status_counts_or_raise
 
             def fault_after_watermark(*args, **kwargs):
+                # Force a fresh nested read, not a count already proven by the sidebar snapshot.
                 with locked:
-                    return real(*args, **kwargs)
+                    return real(*args, **{**kwargs, "shares": None})
 
             with mock.patch.object(api._metrics, "status_counts_or_raise", side_effect=fault_after_watermark) as core:
                 self.assertEqual(client.get(url).status_code, 200)

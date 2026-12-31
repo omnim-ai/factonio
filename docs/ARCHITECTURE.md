@@ -235,8 +235,8 @@ before the admission. It judges the round that `round_scope` selected and never 
 | Store | Location | Writer | Readers |
 | --- | --- | --- | --- |
 | `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](../src/factonio/foundation/store_kanban.py), or a `query_only` snapshot (`projections/watermark.py`) |
-| `ledger.db` (event ledger) | `<root HERMES_HOME>/plugin-data/factonio/` | Only [ledger/](../src/factonio/ledger/__init__.py) opens the store. A rule reads its stream and appends under one `BEGIN IMMEDIATE`. `ledger.lock` remembers first use and protects every open connection against replacement. Checked online backups live in `backups/`; restore keeps the prior file and atomically replaces it. | Doctor checks readability. Owner questions and publication use the ledger. `ledger/publications.py` projects receipts for the gates, history and screens. |
-| `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](../src/factonio/trail/store.py), append-only (a parent's `land_change` may append one absorbed `land_change` per proven stacked child, linked by `parent_land_decision_id`) | CLI, Dashboard, Orchestrator |
+| `ledger.db` (event ledger) | `<root HERMES_HOME>/plugin-data/factonio/` | Only [ledger/](../src/factonio/ledger/__init__.py) opens the store. A rule reads its stream and appends under one `BEGIN IMMEDIATE`. `ledger.lock` remembers first use and protects every open connection against replacement. Checked online backups live in `backups/`; restore keeps the prior file and atomically replaces it. | Doctor checks readability. Owner questions, publication and landing use the ledger. `ledger/publications.py` and `ledger/landings.py` project receipts for the gates, history and screens. |
+| `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](../src/factonio/trail/store.py), append-only; no publication or landing writes | CLI, Dashboard, Orchestrator |
 | `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](../src/factonio/summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
 | `observations.db` (worker model-call measurements) | `<root HERMES_HOME>/plugin-data/factonio/` (file `0600`, never through a symlink) | [metrics/worker_observation.py](../src/factonio/metrics/worker_observation.py): the observer hooks of a `factonio` Kanban worker apply turn / compaction markers in memory and hand whitelisted timing / output-token scalars to one bounded, non-blocking writer thread, which proves board generation / Card / run / admitted primary-loop attribution read-only and stores them through [metrics/observation_store.py](../src/factonio/metrics/observation_store.py) (rules in [metrics/observation.py](../src/factonio/metrics/observation.py)); per-call rows expire after 30 days, compact per-run summaries stay | `card_repos.observation_run_keys` scopes board-proven runs by explicit registered Repository evidence before `observation_store.read_run_summaries` / `read_run_calls`, read-only. Complete means no detected gap, not a census: a hard exit or shutdown timeout can lose in-flight evidence. |
 | `repos.json` and `config.yaml` | Plugin data / root Hermes home | [config/config/](../src/factonio/config/config/) atomic writes | Every layer through `config` |
@@ -329,8 +329,11 @@ with `$FACTONIO_TLA2TOOLS_JAR`, rejecting a replay whose distinct-states count i
 
 Landing never asks a remote forge to delete the source branch, because that can close the open Changes based on it.
 The pure [child_protection.py](../src/factonio/repos/child_protection.py) decides which open children may move
-to the branch their parent merged into, and builds the `child_protection` report shared by the land result and its
-`land_change` row. Its thin shell [land_children.py](../src/factonio/repos/land_children.py) lists the children
+to the branch their parent merged into, and builds the `child_protection` report after the landing receipt.
+The `land` action reads the target before acting, repeats the gates and confirms the result on the forge or in Git.
+For a local squash, it records the proposed commit before moving the ref. A retry can recognize it even if the source is gone.
+The receipt makes `finish_land` due. Proven absorbed children link to that receipt by `parent_land_decision_id`.
+The child protection shell [land_children.py](../src/factonio/repos/land_children.py) lists the children
 through the Forge Adapter. Changes based on a long-lived branch (default or protected on the forge) never move. After a confirmed GitHub merge with `delete_branch` it retargets each eligible one and reads
 it back. GitLab children are reported, not moved. A `local` landing releases only its own local branch.
 
@@ -438,7 +441,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   missing receipt with one that holds nothing, so it never adds, drops or replaces a hold on landing.
 - `stack_parent.py` explains a Queued Unit whose passed Build is stacked on an unlanded PR or MR of its own
   Workstream (`queue_reason` `stack_parent`). The view memoizes clock-free candidates. The router decides per request
-  which still hold, by the stored Merge Gate snapshot's own deadline and one Decision Trail read of recorded landings.
+  which still hold, by the stored Merge Gate snapshot's own deadline and one ledger projection of confirmed landings.
   Unclear evidence keeps the ordinary reason. It is display only.
 - `workstream_pause.py` serves `paused` on both reads, `null` when the pause state cannot be established. It is read
   per request, outside every memo. The list reads only its page's rows, in one batch (`orchestrator.listed_paused`).

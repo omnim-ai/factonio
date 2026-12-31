@@ -12,7 +12,7 @@ from ..foundation.ports import ChangeBase
 from ..repos.forge import FORGE_ERRORS, entry_checkout, inspect_forge_change_base, repo_forge, repo_identity
 from ..repos.git_ops import is_local_only_repo, merge_base
 from ..repos.roster_index import repo_spellings
-from ..trail import get_decision, query_decisions_by_name, scrub_public
+from ..trail import get_decision, scrub_public
 from ..verification.rerun_proof import landing_problem, published_as, published_problem, receipt_problem
 from ..verification.specialist_rerun import FULL_VERIFY
 from .mechanical_verify import canonical_receipt, git_ok, mv_base_ref, mv_journey_errors
@@ -44,13 +44,9 @@ def same_registration(repo: Row, judged: Row) -> bool:
     return (repo_identity(repo), repo["path"]) == (repo_identity(judged), judged["path"])
 
 
-def _rows(repo: Row, decision: str) -> list[dict[str, Any]]:
-    spellings = repo_spellings(repo)
-    return [r for r in query_decisions_by_name(decision, include_superseded=False) if r["repo_slug"] in spellings]
-
-
 def _require_unlanded(repo: Row, ids: tuple[Any, ...], head: str) -> None:
-    if (problem := landing_problem(_rows(repo, "land_change"), ids, head)) is not None:
+    from ..ledger.landings import landings
+    if (problem := landing_problem(landings(repo_spellings(repo)), ids, head)) is not None:
         raise ValueError(problem)
 
 

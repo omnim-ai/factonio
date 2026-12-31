@@ -335,11 +335,13 @@ def _set(home: Path, card: str, **ages: Optional[float]) -> None:
 
 
 def _merge(workstream: str, number: int, age_days: float = 0) -> None:
-    from factonio import trail
 
-    at = datetime.fromtimestamp(time.time() - age_days * DAY, timezone.utc).isoformat()
-    with mock.patch("factonio.trail.decisions.now_iso", return_value=at):  # the trail's own clock
-        trail.log_decision("land_change", workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
+    from factonio.foundation.vocabulary import iso
+
+    at = iso(datetime.fromtimestamp(time.time() - age_days * DAY, timezone.utc))
+    with mock.patch("factonio.ledger.store.now_iso", return_value=at):
+        from tests._landing import landing
+        landing(workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
                            evidence={"change_id": number}, result="merged")
 
 
@@ -487,6 +489,7 @@ class TestRoute(unittest.TestCase):
         with _store() as home:
             _insert(home, "ws-new", [_build("t_n", 15, age_days=2)])
             _insert(home, "ws-known", [_build("t_k", 16, age_days=20, body="- Unit: `core`\n")])
+            _start("ws-new", "ws-known")
             for name, number, age in (("ws-new", 15, 2), ("ws-known", 16, 20)):
                 _merge(name, number, age)
             _, client = _client()

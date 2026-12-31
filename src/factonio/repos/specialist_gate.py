@@ -658,7 +658,6 @@ def _repo_trail_rows(entries: Sequence[Mapping[str, Any]], trail_conn: Any,
     return rows_by_repo
 
 
-_LANDED_SQL = ACTIVE_DV_SQL.format(decisions="?", where="AND d.result = 'merged' AND d.repo_slug IN (?, ?, ?)")
 LANDED_REASON = "the Change landed on this review; results that arrive later are shown read-only"
 NOT_RECORDED_REASON = "the landing recorded no specialist review; none is inferred"
 UNAVAILABLE_REASON = ("the landing's recorded specialist round is missing, superseded or malformed; no other round is "
@@ -666,16 +665,9 @@ UNAVAILABLE_REASON = ("the landing's recorded specialist round is missing, super
 
 
 def _landing_rows(entry: Mapping[str, Any], conn: Optional[sqlite3.Connection]) -> list[dict[str, Any]]:
-    """Every active merged ``land_change`` row of the Repository on the lent ``conn``, newest first."""
-    if conn is None:
-        return []
-    try:
-        cursor = conn.execute(_LANDED_SQL, ["land_change", *repo_spellings(entry)])
-    except sqlite3.OperationalError as exc:
-        if str(exc) == "no such table: decisions":
-            return []
-        raise
-    return [row_to_dict(r) for r in cursor]
+    """Every confirmed landing of this Repository, newest first."""
+    from ..ledger.landings import landings
+    return landings(repo_spellings(entry), complete=True)
 
 
 def _landed_round(rounds: list[tuple[dict[str, Any], Any]], recorded: Mapping[str, Any]) -> Optional[int]:

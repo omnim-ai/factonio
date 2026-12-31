@@ -35,7 +35,6 @@ When an import goes away, remove its finding from the baseline and correct its r
 | **Pause and resume:** `src/factonio/orchestrator/pause.py`, `src/factonio/orchestrator/pause_owner.py`, `src/factonio/orchestrator/pause_resume.py` | 15 |
 | **Guarded resume:** `src/factonio/orchestrator/guarded_resume.py` | 2 |
 | **Session routing:** `src/factonio/foundation/kanban_subscribe.py` | 4 |
-| **Owner consent:** `src/factonio/entrypoints/agent_tools.py` | 6 |
 | **Settings and YAML:** `src/factonio/config/config/panel.py`, `src/factonio/config/config/settings.py`, `src/factonio/adapters/stacks/__init__.py` | 5 |
 | **Worker identity:** `src/factonio/config/config/workers.py` | 1 |
 | **Projects and workspaces:** `src/factonio/repos/registry.py`, `src/factonio/repos/worktree_ownership.py` | 2 |
@@ -62,10 +61,6 @@ When an import goes away, remove its finding from the baseline and correct its r
   - *Stays because* the SDK trial has shown no durable way to reach the original session.
   - *Fails by* creating the Card without a subscription, or by not waking anyone. The recorded decision stands. An unreadable setting leaves notifications on.
   - *Retired by* the [durable wake](#durable-targeted-wake).
-- **Owner consent.** Whether approvals are on, whether the turn is unattended, and whether a human can answer now.
-  - *Stays because* these facts decide if an owner tool may ask at all. A session that can be notified is not a human who agreed.
-  - *Fails by* refusing. Unreadable approvals, an unknown mode or a failed session read never authorize a call.
-  - *Retired by* an [authenticated owner choice](#authenticated-owner-choices).
 - **Settings and YAML.** The active configuration, and reading and writing root settings and Stack Packs.
   - *Stays because* settings merge the active profile with the root file, and the panel slot holds a list that Hermes's slot reader drops.
   - *Fails by* using the root file when the active read fails. Without any reader, loading settings raises. Strict readers report an unreadable root file instead of using defaults, and a failed write raises. Stack Packs try two other YAML readers first and then a strict parser of their own.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from .land_gate import needs_approval
@@ -36,8 +36,7 @@ class DeliveryRequest:
 @dataclass(frozen=True)
 class DeliveryRoute:
     """``base_branch`` and ``source_branch`` are ``None`` only for a direct landing of a numbered Change whose branches
-    were not read from its forge: an ``ask`` landing always binds them (`DeliveryDecision.landing`), an ``auto`` one has
-    no approval to compare. ``push_repo`` is what ``remote`` pushes to (``None``: no checkout, so nothing can be
+    are bound later by the Merge Gate. ``push_repo`` is what ``remote`` pushes to (``None``: no checkout, so nothing can be
     pushed)."""
 
     operation: str
@@ -65,21 +64,6 @@ class DeliveryDecision:
     head_sha: Optional[str]
     terms: tuple[tuple[str, Any], ...]
 
-    @property
-    def consent_key(self) -> tuple[Any, ...]:
-        """The hashable identity one approval authorizes: equal only when every route field and term is equal."""
-        return (self.route.operation, self.route.slug, self.change, self.head_sha,
-                *asdict(self.route).items(), *self.terms)
-
-    @property
-    def needs_branches(self) -> bool:
-        """Whether an approval of this landing must first bind the branches only the Change's forge knows."""
-        return self.route.operation == "land" and None in (self.route.source_branch, self.route.base_branch)
-
-    def landing(self, *, source_repo: Any, source_branch: Any, base_branch: Any) -> DeliveryDecision:
-        """This decision bound to exactly these branches of its Change."""
-        return replace(self, route=replace(self.route, source_repo=source_repo, source_branch=source_branch,
-                                           base_branch=base_branch))
 
 
 class DeliveryRefused(PermissionError):

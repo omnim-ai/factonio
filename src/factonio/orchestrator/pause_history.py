@@ -19,8 +19,9 @@ def forge_rows(workstream: str, active_pause: str | None) -> list[dict[str, Any]
 
     resumes = [row for row in pauses([workstream]) if row["decision"] == RESUME_WORKSTREAM_DECISION]
     since = forge_window_start(resumes, active_pause)
-    rows = [r for name in FORGE_DECISIONS if name != "publish_change" for r in query_decisions_by_name(name, workstream=workstream)]
-    rows.extend(r for r in publications(complete=True) if r["workstream"] == workstream)
+    rows = [r for name in FORGE_DECISIONS if name not in ("publish_change", "land_change") for r in query_decisions_by_name(name, workstream=workstream)]
+    from ..ledger.landings import landings
+    rows.extend(r for r in [*publications(complete=True), *landings()] if r["workstream"] == workstream)
     return forge_operations(rows, since)
 
 

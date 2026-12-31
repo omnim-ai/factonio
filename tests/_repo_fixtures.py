@@ -29,10 +29,15 @@ SHA256 = "cd" * 32
 TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
 
 
-def auto_policy_gate() -> Any:
+@contextlib.contextmanager
+def auto_policy_gate() -> Iterator[None]:
     """Run `factonio_land_change` / `factonio_publish_change` handlers as under an explicit `auto` policy (no `ask` escalation
     token needed), for tests that exercise the domain behind the tool; the worker-profile refusal still applies."""
-    return mock.patch("factonio.entrypoints.agent_tools.effective_tool_policy", return_value="auto")
+    with contextlib.ExitStack() as stack:
+        for path in ("entrypoints.agent_tools.effective_tool_policy", "orchestrator.delivery.resolve_merge_policy",
+                     "repos.publish_merge.resolve_merge_policy"):
+            stack.enter_context(mock.patch(f"factonio.{path}", return_value="auto"))
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -509,6 +514,9 @@ def _task_count() -> int:
 def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
     from factonio.trail import query_decisions
 
+    if decision == "land_change":
+        from factonio.ledger.landings import landings
+        return [r for r in landings() if workstream is None or r["workstream"] == workstream]
     if decision == "publish_change":
         from factonio.ledger.publications import publications
         return [r for r in publications() if workstream is None or r["workstream"] == workstream]

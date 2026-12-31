@@ -1,12 +1,5 @@
-"""Regression tests for merged PR unit settlement and superseded hard-blocks / triage cards.
-
-Exercises public boundaries (`metrics.thread_cards`, `GET /api/plugins/factonio/cards`,
-`GET /api/plugins/factonio/status`) against isolated `kanban.db` and `trail.db` fixtures:
-1. Trigger 1: confirmed-merged PR with leftover Retry-2 blocked/triage cards settles to 0 alerts.
-2. Trigger 2: confirmed-merged PR (merged under another workstream) with an unsuperseded inconclusive
-   verdict in the feature workstream settles to 0 alerts, and fails closed when `trail.db` is unreadable.
-3. Unmerged unit supersession: strictly newer Build supersedes older non-`needs_input` blocked and
-   triage cards in the same unit while preserving `needs_input` blocks.
+"""Ledger landings settle alerts across Workstreams, including an inconclusive verdict on an older round.
+A newer Build supersedes older hard blocks and triage, but never a needs_input block.
 """
 
 from __future__ import annotations
@@ -87,7 +80,7 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
     """Public API & metrics regression suite for merged PR units and superseded hard-blocks."""
 
     def test_trigger1_merged_pr_with_stale_retry_blocks_settles_to_zero_attention(self):
-        from factonio import metrics, trail
+        from factonio import metrics
 
         with isolated_hermes_home() as home:
             pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 152}
@@ -118,8 +111,8 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
                     ("t_r3_i", "t_r3_b"),
                 ],
             )
-            trail.log_decision(
-                "land_change",
+            from tests._landing import landing
+            landing(
                 workstream="ws-pr152",
                 repo_slug="omnim-ai/factonio",
                 evidence={"repo": "omnim-ai/factonio", "change_id": 152},
@@ -136,7 +129,7 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             self.assertEqual(r_status.json()["counts"]["unresolved_attention"], 0)
 
     def test_trigger2_cross_workstream_merged_pr_settles_inconclusive_and_fails_closed_without_trail(self):
-        from factonio import metrics, trail
+        from factonio import metrics
 
         with isolated_hermes_home() as home:
             pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 155}
@@ -158,7 +151,8 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             self.assertEqual(before["counts"]["unresolved_attention"], 1)
 
             # Merged under a dedicated re-verification workstream for the same (repo, pr_number).
-            trail.log_decision("land_change", workstream="ws-reverify-155", repo_slug="omnim-ai/factonio",
+            from tests._landing import landing
+            landing(workstream="ws-reverify-155", repo_slug="omnim-ai/factonio",
                                evidence={"repo": "omnim-ai/factonio", "change_id": 155}, result="merged")
             client = _client(_load_plugin_api("factonio_repro_merged_t2"))
             r_cards = client.get("/api/plugins/factonio/cards?workstream=ws-feat-155")
@@ -175,11 +169,18 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             landed_ms = int(datetime.fromisoformat(landed["ts"]).timestamp() * 1000)
             self.assertEqual([(u["merge_state"], u["change"]["merged_ms"]) for u in units], [("merged", landed_ms)])
 
-            # Corrupt trail.db fails closed: zero PRs treated as merged.
-            corrupt = home / "corrupt-trail.db"
+            # Only a readable ledger can establish a merge. A corrupt Trail cannot undo one.
+            from unittest import mock
+            from factonio import ledger
+            corrupt = home / "corrupt.db"
             corrupt.write_bytes(b"not sqlite" * 32)
-            degraded = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155", trail_db=corrupt)
-            self.assertEqual(degraded["counts"]["unresolved_attention"], 1)
+            independent = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155", trail_db=corrupt)
+            self.assertEqual(independent["counts"]["unresolved_attention"], 0)
+            with mock.patch("factonio.ledger.store.ledger_path", return_value=home / "empty.db"):
+                degraded = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155")
+                self.assertEqual(degraded["counts"]["unresolved_attention"], 1)
+            with mock.patch("factonio.ledger.store.ledger_path", return_value=corrupt), self.assertRaises(ledger.LedgerUnavailable):
+                metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155")
 
     def test_unmerged_retry_supersedes_hard_block_and_triage_but_preserves_needs_input(self):
         from factonio import metrics

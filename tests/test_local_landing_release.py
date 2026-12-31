@@ -493,7 +493,8 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             self.assertNotIn("Traceback", out + err)
             res = json.loads(out)
             self.assertEqual((code, res["ok"], res["merged"], res["refused"]), (1, False, False, True), res)
-            self.assertEqual(res["error"], "kanban.db is unreadable or corrupt; refusing to land any Change until "
+            self.assertEqual(res["error"], "Change feat/x failed the Verify gate: "
+                                           "kanban.db is unreadable or corrupt; refusing to land any Change until "
                                            "Factonio's kanban.db is restored")
             self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, sha))
             self.assertTrue(path.is_dir())
@@ -723,7 +724,12 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                                  (True, True, False, None), again)
                 self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)  # no duplicate landing commit
                 self.assertEqual(self._branch(repo), "")
-                self.assertEqual([r["evidence"]["merged"] for r in _trail_rows("land_change")], [True, True])
+                self.assertEqual([r["evidence"]["merged"] for r in _trail_rows("land_change")], [True])
+                from factonio import ledger
+                jobs = [job for events in ledger.histories("action.requested").values()
+                        for job in ledger.attempts(events, "finish_land")]
+                self.assertEqual(len(jobs), 1)
+                self.assertEqual(jobs[0][1].data["outcome"], "done")
 
     def test_replay_still_refuses_a_moved_missing_or_conflicting_branch(self):
         with isolated_hermes_home(stores=True) as home:
@@ -1212,9 +1218,11 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
                     self.assertTrue(path.is_dir())
                     self.assertTrue((repo / ".git" / "worktrees" / "t_dead01").is_dir())
                     self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/x"), sha)
+        with isolated_hermes_home(stores=True) as home:
+            repo, path, sha = self._local_fixture(home)
             with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()), \
                     mock.patch(f"{_PM}.release_local_cleanup", side_effect=RuntimeError("boom")):
-                code, stdout, _ = _cli()("land-change", "local-app", "feat/x", "--expected-head-sha", sha,
+                code, stdout, _ = _cli(owner=True)("land-change", "local-app", "feat/x", "--expected-head-sha", sha,
                                          "--workstream", "t-pub", "--json")
             out = json.loads(stdout)
             self.assertEqual((code, out["ok"], out["merged"]), (0, True, True), out)
@@ -1255,7 +1263,8 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
 
         with _git_env(), mock.patch("factonio.repos._run_gh", Gh()), \
                 mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):
-            return land_change("acme/sample", 21, expected_head_sha=expected or sha, check_trunk_drift=False, **kw)
+            from factonio.trail import landings
+            return land_change("acme/sample", 21 + len(landings()), expected_head_sha=expected or sha, check_trunk_drift=False, **kw)
 
     def test_github_merge_releases_owned_worktrees_and_deletes_the_worker_branch(self):
         for ignored in (False, True):
@@ -1324,7 +1333,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
                         mock.patch(f"{_PM}.land_authorization", return_value=GateDecision(True, "ok", "")), \
                         mock.patch(f"{_PM}.forge_gate_facts", return_value={}), \
                         mock.patch(f"{_PM}.gate_refusal", return_value=None), \
-                        mock.patch(f"{_PM}._authorization_refusal", return_value=None), \
+                        mock.patch(f"{_PM}._authorization_refusal", side_effect=lambda r, *_: r.update(authorization={"round": None})), \
                         mock.patch(f"{_PM}._land_with_adapter", side_effect=landed):
                     res = land_change("grp-svc", 3, expected_head_sha=sha)
                 self.assertEqual((res["ok"], res["merged"]), (True, merged), res)

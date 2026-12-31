@@ -55,8 +55,8 @@ if TYPE_CHECKING:
         PLUGIN_ID as PLUGIN_ID,
         WORKSTREAM_MODES as WORKSTREAM_MODES,
         get_root_hermes_home_path as get_root_hermes_home_path,
+        normalize_repo as normalize_repo,
     )
-    from ..foundation.validators import normalize_repo as normalize_repo
     from ..foundation.vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
         AUDIT_FINDING_KINDS as AUDIT_FINDING_KINDS,
         GATE_LOOSENING_TOKENS as GATE_LOOSENING_TOKENS,
@@ -75,6 +75,7 @@ if TYPE_CHECKING:
         scrub_public as scrub_public,
     )
     from ..ledger.publications import publications as publications
+    from ..ledger.landings import landings as landings
     from .audit import audit_trail_evidence as audit_trail_evidence, evidence_object as evidence_object
     from .decisions import (
         MAX_QUERY_CHARS as MAX_QUERY_CHARS,
@@ -207,8 +208,7 @@ if TYPE_CHECKING:
     _recall_redact_text = redact_holdout_text
 else:
     __getattr__ = lazy_exports(globals(), {
-        "..config.config": "PLUGIN_ID WORKSTREAM_MODES get_root_hermes_home_path",
-        "..foundation.validators": "normalize_repo",
+        "..config.config": "PLUGIN_ID WORKSTREAM_MODES get_root_hermes_home_path normalize_repo",
         "..foundation.vocabulary": "AUDIT_FINDING_KINDS GATE_LOOSENING_TOKENS HOLDOUT_RE HOLDOUT_REDACTED "
         "RECALL_CATEGORIES TRAIL_PHASES TRAIL_SIGNALS contains_holdout_reference fold_text fold_text_plain "
         "has_holdout_reference norm_token_text redact_holdout_text scrub_loosening_hints scrub_public "
@@ -216,6 +216,7 @@ else:
         "_HOLDOUT_REDACTED=HOLDOUT_REDACTED _recall_fold=fold_text _recall_fold_plain=fold_text_plain "
         "_recall_has_holdout=has_holdout_reference _recall_redact_text=redact_holdout_text",
         "..ledger.publications": "publications _publications=publications",
+        "..ledger.landings": "landings",
         ".audit": "audit_trail_evidence evidence_object",
         ".decisions": "MAX_QUERY_CHARS DecisionNotFoundError IdempotencyConflictError RESERVED_SYSTEM_DECISIONS "
         "add_written_listener mechanical_verify_from_trail find_mechanical_verify_receipt "

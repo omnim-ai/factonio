@@ -34,8 +34,10 @@ def load(registry: Mapping[str, Any]) -> PublishBases:
                         for row in publications() for ev in [row["evidence"]]
                         if row["pending"] or ev.get("waiting_for_owner"))
     from ..ledger.questions import all_questions
-    asked = frozenset((d["repo"], d["head"]) for q in all_questions()
-                      if not q.end and q.asked.data["kind"] == "publish" for d in [q.asked.data["publication"]])
+    # The precise offer replaces the generic prompt, including after Not now for this commit.
+    asked = frozenset((q.asked.stream, d["repo"].lower(), d.get("change_id", d["branch"]), d["head"])
+                      for q in all_questions() if not q.end or q.end.data.get("option") == "not_now"
+                      for field in ("publication", "landing") if (d := q.asked.data.get(field)))
     return PublishBases(remotes, {key: observed_state(seen, now_ms) for key, seen in read_remote_bases().items()}, pending, asked)
 
 

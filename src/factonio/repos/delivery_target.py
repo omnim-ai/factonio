@@ -6,10 +6,9 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
 from ..foundation.validators import (
-    DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, validate_branch_field, validate_change_id,
+    DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, validate_change_id,
 )
 from ..verification.delivery_target import (
-    DeliveryDecision,
     DeliveryRefused,
     DeliveryRegistration,
     DeliveryRequest,
@@ -17,13 +16,10 @@ from ..verification.delivery_target import (
     delivery_route,
     push_target,
 )
-from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, inspect_forge_change_identity, repo_forge_id, repo_identity
-from .gate_query import GateQueryError, gate_graphql
-from .git_ops import gh_call_kwargs, repo_host, validate_remote
-from .pr_gate import head_repository
+from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change_identity, repo_forge_id, repo_identity
+from .git_ops import repo_host, validate_remote
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
 
-_LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)
 _DEFAULT_HOSTS = {"github": DEFAULT_GITHUB_HOST, "gitlab": DEFAULT_GITLAB_HOST}
 
 
@@ -67,27 +63,6 @@ def require_push_target(route: DeliveryRoute) -> None:
     if push_target(route.registered_repo, route.remote, _push(get_repo(route.slug) or {}, route.remote)) \
             != route.push_repo:
         raise DeliveryRefused("remote", "refused before any write: the remote's push destination changed")
-
-
-def bind_live_branches(entry: Mapping[str, Any], decision: DeliveryDecision) -> DeliveryDecision:
-    """``decision``, a landing of a numbered Change, bound to the source and base branches its forge reports now (one
-    read-only query). Refuse before asking for approval if either branch cannot be read."""
-    change, repo = dict(decision.terms)["change_id"], str(entry["repo"])
-    try:
-        if repo_forge_id(entry) == "github":
-            live = gate_graphql(repo, int(change), **gh_call_kwargs(repo_host(entry)))
-            source, base = live.get("headRefName"), live.get("baseRefName")
-            cross = head_repository(repo, live.get("isCrossRepository"), live.get("headRepository"))
-        else:
-            state = inspect_forge_change(entry, change)
-            source, base = state.head_branch, state.base_branch
-            attested = {"nameWithOwner": state.source_repo} if state.source_repo else None
-            cross = head_repository(repo, state.is_cross_repository, attested)
-        return decision.landing(source_repo=cross["head_repository"] or "an unidentified repository",
-                                source_branch=validate_branch_field(source, "source branch"),
-                                base_branch=validate_branch_field(base, "base branch"))
-    except _LIVE_ERRORS as exc:
-        raise DeliveryRefused("branches", f"the Change's live source and base branches cannot be read ({exc})") from exc
 
 
 def resolve_delivery_route(entry: Mapping[str, Any], operation: str, args: Mapping[str, Any], *,

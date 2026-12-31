@@ -947,15 +947,14 @@ class TestSelectedRetryBase(unittest.TestCase):
     def land_parent(self, base: Optional[str], *, repo: str = REPO, child: int = 7) -> None:
         """Record the landing of Change #5 that left ``child`` on ``base`` (``None``: not read back)."""
         from factonio.repos.child_protection import branch_kept
-        from factonio.repos.publish_merge import record_land
+        from tests._landing import landing
 
         moved = {"change_id": child, "outcome": "retargeted", "base_branch": base, "reason": "confirmed"}
         protection = {"branch_action": "kept", "reason": "x", "discovery": "complete",
                       "children": [moved if base else branch_kept(child, "its result could not be read")]}
-        self.assertIsNotNone(record_land(
-            repo, 5, {"merged": True, "repo": repo, "head_sha": "d" * 40, "child_protection": protection},
-            expected_head_sha="d" * 40, method="squash", delete_branch=True, allow_patch_continuity=False,
-            allow_stacked_merge=False, workstream="another-stream", card_id="", actor="orchestrator"))
+        self.assertIsNotNone(landing(repo_slug=repo, workstream="another-stream", evidence={
+            "change_id": 5, "repo": repo, "head_sha": "d" * 40, "child_protection": protection,
+            "expected_head_sha": "d" * 40, "method": "squash", "delete_branch": True}))
 
     def test_a_landed_stack_parent_never_leaves_the_retry_on_its_branch(self):
         case = self.case()
@@ -1089,6 +1088,9 @@ class TestSelectedRetryBase(unittest.TestCase):
                 if decision == "publish_change":
                     from tests._publication import publication
                     row = publication(repo_slug="acme-svc", evidence=evidence, result="error", **own)
+                elif decision == "land_change":
+                    from tests._landing import landing
+                    row = landing(repo_slug="acme-svc", evidence=evidence, result="refused", **own)
                 else:
                     row = record_transition(decision, repo_slug="acme-svc", phase="gate", why="x", result="failed",
                                             evidence=evidence, **own)

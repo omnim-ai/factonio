@@ -38,7 +38,7 @@ PUBLIC = {
     "SPECIALIST_POLICY_OWNER_ONLY_ERROR", "SpecialistPolicyConflictError", "SpecialistPolicyOwnerOnlyError",
     "SpecialistPolicyUnavailableError", "write_specialist_policy", "RegistryUnavailableError",
     "resolve_delivery_route",
-    "bind_live_branches", "require_push_target",
+    "require_push_target",
 }
 # Names the former ``repos.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {

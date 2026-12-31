@@ -14,7 +14,7 @@ from ..config.config import in_worker_context, kanban_spawn_lock
 from ..foundation.store_kanban import gate_state, open_board_ro, resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
-from ..repos import Publication
+from ..repos import FinishLand, Landing, Publication
 from . import Repair, SpecialistAttempt, WorkerRelease, guarded_resume
 from ..runtime.decision_host import keyed_route
 
@@ -83,7 +83,7 @@ def _revision(request: Event, events: list[Event]) -> Action:
 
 _HANDLERS: dict[str, Callable[[Event, list[Event]], Action]] = {
     "plan": _revision, "design": _revision, "worker_question": WorkerRelease,
-    "retry_specialist": SpecialistAttempt,
+    "retry_specialist": SpecialistAttempt, "land": Landing, "finish_land": FinishLand,
     "tell_session": Notice, "publish": Publication, "retry_limit": Repair, "promise_change": Repair,
 }
 
@@ -120,6 +120,34 @@ def notice(asked: Event, label: str, cause: str | ledger.events.Cause) -> New:
                                               "question": asked.data["question"], "label": label}, cause=cause)
 
 
+def resume_publish(data: dict[str, Any]) -> dict[str, Any] | None:
+    if data["initial"]["refused"] and data["initial"].get("check") != "missing_branch":
+        return None
+    histories = ledger.histories("action.requested")
+    ordered = sorted((pair for events in histories.values() for pair in ledger.attempts(events, "publish")), key=lambda p: -p[0].seq)
+    for prior, end in ordered:
+        if prior.data["initial"].get("refused") or any(prior.data.get(k) != data[k] for k in ("repo", "branch", "head", "base")):
+            continue
+        if end and end.data["outcome"] == "refused":
+            if end.data["result"].get("check") == "request_ended":
+                return dict(end.data["result"])
+            break
+        if prior.data["draft"] != data["draft"]:
+            return dict(data["initial"], refused=True, check="draft_mismatch",
+                        error="A draft and a ready request are different. Nothing was changed.")
+        if end is None:
+            return claimed(prior)
+        if end.data["outcome"] == "unknown":
+            return dict(end.data["result"])
+        if end.data["outcome"] == "done":
+            receipt = end.data["result"]
+            replay = Publication(prior, histories[prior.stream])
+            replay.number = receipt["change_id"]
+            return {**receipt, "draft": replay.result["draft"]} if replay.look() == "done" else replay.result
+        break
+    return None
+
+
 def claimed(request: Event) -> dict[str, Any]:
     """Under the board lock. A lookup never grants permission to repeat a step in this turn."""
     events = ledger.read(request.stream)
@@ -135,20 +163,47 @@ def claimed(request: Event) -> dict[str, Any]:
                 observed = New("observation.recorded", "system", {"kind": "waiting", "progress": action.result}, cause=request.id)
                 ledger.append(request.stream, lambda history: [observed] if request in ledger.outstanding(history) else [])
         return action.result
+    return _settle(action, outcome, request, events)
+
+
+def _settle(action: Action, outcome: str, request: Event, events: list[Event]) -> dict[str, Any]:
     if outcome == "done":
         action.confirmed()
     data: dict[str, Any] = {"outcome": outcome}
     if action.result:
         data["result"] = action.result
     writes = [New("action.settled", "system", data, cause=request.id)]
+    from ..ledger.landings import cleanup_request
+    cleanup = cleanup_request(request, action.result) if outcome == "done" else None
+    if cleanup:
+        writes.append(cleanup)
     if action.question:
         writes.append(New("decision.asked", "system", action.question, cause=request.id))
     if (told := action.told()) and (asked := _asker(events, request)):
         writes.append(notice(asked, told, str(request.cause)))
-    if not ledger.append(request.stream, lambda history: writes if request in ledger.outstanding(history) else []):
+    written = ledger.append(request.stream, lambda history: writes if request in ledger.outstanding(history) else [])
+    if not written:
         raise ledger.LedgerUnavailable("Cannot confirm the action's receipt.")
+    if cleanup:
+        finish_landing(written[1], action.result)
     _delivered.discard(request.id)
     return action.result
+
+
+def resume_land(request: Event, receipt: dict[str, Any] | None) -> dict[str, Any]:
+    if receipt is None:
+        return claimed(request)
+    if request.data["kind"] == "finish_land":
+        finish_landing(request, receipt)
+    return receipt
+
+
+def finish_landing(cleanup: Event, receipt: dict[str, Any]) -> None:
+    """A failure after the landing can never turn its receipt into a refusal."""
+    try:
+        receipt.update(claimed(cleanup))
+    except Exception:
+        logging.getLogger(__name__).exception("Landing confirmed; cleanup still owed")
 
 
 def run(request: Event, board: str | None = None) -> bool:

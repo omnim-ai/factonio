@@ -161,7 +161,7 @@ class TestPausedForgeGates(unittest.TestCase):
                     self.assertIn(f"is paused (decision {decision_id})", r.json()["detail"]["error"])
             self.assertIsNone(fx.origin_ref("feat/x"))
             refused = {(r["decision"], r["result"]) for name in ("publish_change", "land_change", "restack_change")
-                       for r in (_trail_rows(name) if name == "publish_change" else _rows(name))}
+                       for r in (_trail_rows(name) if name in ("publish_change", "land_change") else _rows(name))}
             self.assertEqual(refused, {("publish_change", "refused"), ("land_change", "refused"),
                                        ("restack_change", "refused")})
 

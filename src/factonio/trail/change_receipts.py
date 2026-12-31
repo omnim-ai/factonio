@@ -30,27 +30,6 @@ def _same_repo(stored: Any, wanted: Any) -> bool:
         return False
 
 
-_FIND_SQL = "SELECT * FROM decisions WHERE decision = ? ORDER BY ts DESC, rowid DESC"
-_MERGED_LANDINGS_SQL = (
-    "SELECT * FROM decisions WHERE decision = 'land_change' AND result = 'merged' ORDER BY ts DESC, rowid DESC"
-)
-
-
-def _change_rows(
-    conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], repo: Any, change_id: Any
-) -> list[dict[str, Any]]:
-    """Enriched rows of ``sql`` on ``conn`` whose evidence names ``repo`` (case-insensitive) and ``change_id``."""
-    rows = enrich(conn, conn.execute(sql, params).fetchall())
-    return [r for r in rows
-            if _same_repo(r["evidence"].get("repo"), repo) and _same_change(r["evidence"].get("change_id"), change_id)]
-
-
-def merged_landing(conn: sqlite3.Connection, repo: Any, change_id: Any) -> Optional[dict[str, Any]]:
-    """The newest unsuperseded merged ``land_change`` row of (``repo``, ``change_id``) on the caller's ``conn``."""
-    rows = _change_rows(conn, _MERGED_LANDINGS_SQL, (), repo, change_id)
-    return next((r for r in rows if r.get("is_superseded") is False), None)
-
-
 _CLOSINGS_SQL = (
     "SELECT * FROM decisions WHERE decision IN ('close_change', 'close_pr') ORDER BY ts DESC, rowid DESC"
 )

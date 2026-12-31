@@ -134,10 +134,9 @@ def _insert_card(
 
 
 def _record_merged_pr(workstream: str, pr_number: int) -> None:
-    from factonio import trail
+    from tests._landing import landing
 
-    trail.log_decision(
-        "land_change",
+    landing(
         workstream=workstream,
         repo_slug="omnim-ai-factonio",
         phase="merge",
@@ -1489,7 +1488,8 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                            why="holdout/s1.md agreed", evidence={"panel_id": "vp_abc"})
             panel = trail.log_decision("spawn_verify", workstream=self.T, phase="verify", card_id="t_v0", actor="human")
             _record_merged_pr(self.T, 7)
-            trail.log_decision("land_change", workstream=self.T, phase="merge", result="refused", evidence={"change_id": 7})
+            from tests._landing import landing
+            landing(workstream=self.T, result="refused", evidence={"change_id": 7})
             for _ in range(205):
                 trail.log_decision("change_gate", workstream=self.T, phase="verify", result="pending")
             client = _api_client()
@@ -1528,16 +1528,16 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                          "lanes": [{"task_id": "t_v0", "verdict": "pass", "report": "/srv/private/r"},
                                                    {"task_id": "t_v1", "verdict": "pass"}],
                                          "lane_fingerprint": [["t_v0", "pass"], ["t_v1", "pass"]]})
-            trail.log_decision("merge_pr", workstream=self.T, phase="merge", card_id="t_g", actor="human",
-                               result="merged", evidence=paths)
-            trail.log_decision("land_change", workstream=self.T, repo_slug="omnim-ai-factonio", phase="merge",
+            from tests._landing import landing
+            landing(workstream=self.T, card_id="t_g", actor="human", evidence=paths)
+            landing(workstream=self.T, repo_slug="omnim-ai-factonio", phase="merge",
                                result="merged", evidence={**paths, "repo": "omnim-ai/factonio", "change_id": 7,
                                                           "url": "https://github.com/omnim-ai/factonio/pull/7"})
             client = _api_client()
             body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
             self.assertEqual(body.status_code, 200, body.text)
             self.assertNotIn("/srv/private", body.text)
-            rows = {r["decision"]: r for r in body.json()["workstreams"][self.T]["governing_trail"]}
+            rows = {r["card_id"] or r["decision"]: r for r in body.json()["workstreams"][self.T]["governing_trail"]}
             self.assertEqual(rows["spawn_verify"]["evidence"], {
                 "panel_id": "vp_abc", "panel_lanes": [{"verify_code_task_id": "t_v0"}, {"verify_code_task_id": "t_v1"}]})
             consensus = rows["verify_panel_consensus"]
@@ -1546,8 +1546,8 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                                      "lanes": [{"task_id": "t_v0"}, {"task_id": "t_v1"}]})
             for row in rows.values():
                 self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS), row["decision"])
-            self.assertEqual((rows["merge_pr"]["card_id"], rows["merge_pr"]["phase"],
-                              rows["merge_pr"]["evidence"]), ("t_g", "merge", {}))
+            self.assertEqual((rows["t_g"]["decision"], rows["t_g"]["phase"],
+                              rows["t_g"]["evidence"]), ("land_change", "merge", {}))
             self.assertEqual(rows["land_change"]["evidence"], {"repo": "omnim-ai/factonio", "change_id": 7,
                                                             "url": "https://github.com/omnim-ai/factonio/pull/7"})
             self.assertEqual((rows["land_change"]["result"], rows["land_change"]["repo_slug"]), ("merged", "omnim-ai-factonio"))
@@ -1566,7 +1566,11 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             for decision, kwargs in decisions:
                 if kwargs.get("supersedes_id") == "<prev>":
                     kwargs = {**kwargs, "supersedes_id": prev["id"]}
-                prev = trail.log_decision(decision, workstream=self.T, **kwargs)
+                if decision == "land_change":
+                    from tests._landing import landing
+                    prev = landing(workstream=self.T, **kwargs)
+                else:
+                    prev = trail.log_decision(decision, workstream=self.T, **kwargs)
             body = _api_client().get(f"/api/plugins/factonio/cards?workstream={self.T}")
         self.assertEqual(body.status_code, 200, body.text)
         rows: dict[str, list[dict[str, Any]]] = {}
@@ -1581,13 +1585,13 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             ("request_design_revision", {"phase": "design", "card_id": "t_g", "evidence": {"panel_id": "vp_abc"}}),
             ("design_approved", {"phase": "design", "card_id": "t_g", "supersedes_id": "<prev>"}),
             ("land_change", {"phase": "merge", "result": "merged", "evidence": {"panel_id": "vp_abc"}}),
-            ("merge_pr", {"phase": "merge", "result": "merged", "supersedes_id": "<prev>",
+            ("land_change", {"phase": "merge", "result": "merged",
                           "evidence": {"repo": "file:///srv/private/repo", "url": "file:///srv/private/report",
                                        "pr_number": -1, "panel_id": "vp_deadbeef"}}),
         )
-        self.assertEqual(set(rows), {"land_change", "merge_pr"}, "Design-like notes do not govern anything")
-        self.assertEqual([r["evidence"] for r in rows["merge_pr"] + rows["land_change"]], [{}, {}])
-        self.assertEqual([r["is_superseded"] for r in rows["land_change"]], [True])
+        self.assertEqual(set(rows), {"land_change"}, "Design-like notes do not govern anything")
+        self.assertEqual([r["evidence"] for r in rows["land_change"]], [{}, {}])
+        self.assertEqual([r["is_superseded"] for r in rows["land_change"]], [False, False], "receipts are immutable")
         for needle in ("file://", "/srv/private", "supersedes_id", "superseded_by", "vp_deadbeef"):
             self.assertNotIn(needle, text)
 

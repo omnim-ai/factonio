@@ -364,6 +364,7 @@ def _parser_land_change(sub: Any) -> Any:
 def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("land-change", as_json)
     from ..repos import RepoNotFoundError, land_change
+    from .commands_decision_host import cli_caller
 
     try:
         res = land_change(
@@ -371,7 +372,7 @@ def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
             method=args.method, delete_branch=not args.keep_branch,
             allow_patch_continuity=bool(args.allow_patch_continuity),
             allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch),
-            workstream=args.workstream, card_id=args.card_id, actor="cli",
+            workstream=args.workstream, card_id=args.card_id, actor="cli", caller=cli_caller(as_json),
         )
     except (RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)

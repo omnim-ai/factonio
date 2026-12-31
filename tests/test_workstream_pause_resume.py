@@ -806,7 +806,8 @@ class TestPauseEvidenceListsSentOperations(unittest.TestCase):
                                                            "url": "https://example.test/pull/1", "head_sha": SHA_A}])
             [running] = paused["running"]
             self.assertEqual((running["card_id"], running["branch"], running["head_sha"]), (verify, "feat", SHA_B))
-            trail.log_decision("land_change", workstream=WS, card_id=done, result="queued",
+            from tests._landing import landing
+            landing(workstream=WS, card_id=done, result="queued",
                                evidence={"url": "https://example.test/pull/1"})
             status = workstream_status(workstream=WS)["pause"]
             self.assertEqual([op["kind"] for op in status["forge_operations"]], ["land_change", "publish_change"])

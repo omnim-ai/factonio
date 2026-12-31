@@ -133,6 +133,8 @@ def _api_client():
 def _rows(decision: str) -> list[dict[str, Any]]:
     from factonio import trail
 
+    if decision == "land_change":
+        return list(reversed(trail.landings()))
     return list(reversed([r for r in trail.query_decisions(limit=500) if r["decision"] == decision]))
 
 
@@ -246,7 +248,8 @@ class TestMergeParity(_Base):
     def test_merge_records_exactly_one_merge_row_and_no_gate_row(self):
         from factonio.repos import merge_pr
 
-        with mock.patch("factonio.repos._run_gh", FakeGh()), auto_policy_gate():
+        with mock.patch("factonio.repos._run_gh", FakeGh()), auto_policy_gate(), \
+                mock.patch("factonio.ledger.landings.previous", return_value=None):  # independent callers, not replay
             res = merge_pr(REPO, 21, expected_head_sha=SHA_A, workstream=WORKSTREAM, card_id="t_m", actor="orchestrator")
             tool = _tool("factonio_land_change")({"repo": REPO, "change_id": 21, "expected_head_sha": SHA_A, "workstream": WORKSTREAM})
         self.assertTrue(res["merged"] and tool["merged"])
@@ -256,6 +259,16 @@ class TestMergeParity(_Base):
             self.assertEqual((row["result"], row["phase"], row["repo_slug"]), ("merged", "merge", "acme-sample"))
             self.assertEqual(result["child_protection"]["branch_action"], "kept")
             self.assertEqual(row["evidence"], {
+                "authorization": {"approval": "none", "checks": ["lint"], "ci_status": "green", "conflict": False,
+                                  "head_status": "exact", "merge_policy": "auto", "panel_consensus": "none",
+                                  "review": "APPROVED", "rigor": "standard", "round": None,
+                                  "specialist_state": "not_applicable", "verify_state": "untracked"},
+                "forge": "github", "head_branch": "feat/a", "head_repository": None, "base_branch": "main",
+                "default_branch": "main", "is_cross_repository": None, "is_stacked": False, "local_synced": False,
+                "local_sync_note": result["local_sync_note"], "metrics_snapshot_id": result["metrics_snapshot_id"],
+                "merged_at": "2026-11-28T12:00:00Z", "merged_base_branch": "main", "merge_commit_sha": None,
+                "ok": True, "queued": False, "refused": False, "state": "MERGED", "workstream": WORKSTREAM,
+                "pr_number": 21, "verified_head_sha": None,
                 "child_protection": result["child_protection"],
                 "change_id": 21, "repo": REPO, "head_sha": SHA_A, "expected_head_sha": SHA_A, "landed_sha": None,
                 "method": "squash", "delete_branch": True, "merged": True, "url": f"https://github.com/{REPO}/pull/21",
@@ -276,7 +289,7 @@ class TestMergeParity(_Base):
             stale = merge_pr(REPO, 21, expected_head_sha=SHA_B, allow_patch_continuity=False, workstream=WORKSTREAM)
         bogus_gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", bogus_gh):
-            bogus = merge_pr(REPO, 21, method="octopus; rm -rf", workstream=WORKSTREAM, record_trail=True)
+            bogus = merge_pr(REPO, 21, method="octopus; rm -rf", workstream=WORKSTREAM)
         self.assertIn("allow_stacked_merge=True", stacked["error"], "the caller still sees the override hint")
         self.assertFalse(stale["ok"])
         self.assertEqual((bogus["ok"], bogus["merged"], bogus["queued"]), (False, False, False))
@@ -362,6 +375,9 @@ def _seed_board(db_path: Path, cards: list[tuple[str, str, str, int, dict[str, A
     """Seed Hermes's real kanban schema with ``(id, title, workstream, created_at, run_metadata)`` cards."""
     from hermes_cli.kanban_db_connect import connect_closing
 
+    from tests._repo_fixtures import known_workstream
+    for stream in {row[2] for row in cards if row[2]}:
+        known_workstream(stream)
     with connect_closing(db_path=db_path) as conn:
         for card_id, title, workstream, created, meta in cards:
             skill = "factonio:implement" if title.startswith("[implement]") else "factonio:verify-diff"
@@ -447,7 +463,8 @@ class TestMergeWorkstreamInference(_Base):
         from factonio.repos import merge_pr, publish_merge
 
         snap = mock.MagicMock(wraps=publish_merge.capture_metrics_snapshot)
-        with mock.patch("factonio.repos._run_gh", FakeGh()), mock.patch.object(publish_merge, "capture_metrics_snapshot", snap):
+        with mock.patch("factonio.repos._run_gh", FakeGh()), mock.patch.object(publish_merge, "capture_metrics_snapshot", snap), \
+                mock.patch("factonio.ledger.landings.previous", return_value=None):  # a new forge for each spelling
             res = merge_pr(REPO, 21, expected_head_sha=SHA_A, **kw)
         return res, _rows("land_change")[-1], snap
 
@@ -465,10 +482,10 @@ class TestMergeWorkstreamInference(_Base):
         ])
         for blank in (None, "", "   "):
             res, row, snap = self._merge(workstream=blank)
-            self.assertTrue(res["merged"])
+            self.assertTrue(res["merged"], res)
             self.assertEqual((row["workstream"], row["card_id"]), (self.WS, "t_imp69"), repr(blank))
             self.assertEqual(snap.call_args.kwargs["workstream"], self.WS, "the merge metrics snapshot gets it too")
-        visible = [r for r in trail.query_decisions(limit=50, workstream=self.WS) if r["decision"] == "land_change"]
+        visible = [r for r in trail.landings() if r["workstream"] == self.WS]
         self.assertEqual(len(visible), 3, "rows are visible to /trail?workstream=<ws>")
 
     def test_explicit_card_id_is_kept_when_workstream_is_inferred(self):

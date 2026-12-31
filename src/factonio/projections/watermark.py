@@ -431,5 +431,6 @@ def status_shares_key(paths: tuple[str, str]) -> tuple[str, str, str]:
 
 
 def status_version(mark: Watermark) -> Hashable:
-    """The `GET /status` ``counts`` memo version: `kanban.db` / `trail.db` watermark, lineage and registry."""
-    return (mark.k, mark.t, mark.lin, mark.fingerprints()["r"])
+    """Counts also depend on landing receipts, which need not change the board or Trail."""
+    fingerprints = mark.fingerprints()
+    return (mark.k, mark.t, mark.lin, fingerprints["r"], fingerprints["e"])

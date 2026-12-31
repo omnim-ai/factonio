@@ -354,7 +354,8 @@ class TestMergeReadbackAndLocalSync(unittest.TestCase):
         # cover readback and local sync, so the formal_spec gate (pinned in TestMergePinnedFormalGate) is stubbed.
         with mock.patch("factonio.repos._run_gh", fake), \
                 mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):
-            return merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA), fake
+            from factonio.trail import landings
+            return merge_pr("acme/sample", 12 + len(landings()), expected_head_sha=HEAD_SHA), fake
 
     def test_queued_closed_and_readback_failures(self):
         with isolated_hermes_home(stores=True):
@@ -368,7 +369,7 @@ class TestMergeReadbackAndLocalSync(unittest.TestCase):
             for key in ("repo", "pr_number", "url", "head_sha", "method"):
                 self.assertIn(key, res)
             view = [c for c in fake.calls if c[:2] == ["pr", "view"]][0]
-            self.assertEqual(view[view.index("--json") + 1], "state,mergedAt,baseRefName,mergeCommit")
+            self.assertEqual(view[view.index("--json") + 1], "state,mergedAt,baseRefName,mergeCommit,headRefOid,headRefName")
 
             res, _ = self._merge({"state": "CLOSED", "mergedAt": None, "baseRefName": "main"})
             self.assertFalse(res["ok"])
@@ -994,9 +995,9 @@ class TestTieredTrunkDrift(unittest.TestCase):
             _git(repo.seed, "push", "-q", "origin", "feat/x")
             _git(repo.seed, "checkout", "-q", "main")
             _git(repo.local, "fetch", "-q", "origin")
-            gh = Gh({12: _pr_node(head_sha=changed)}, views=views)
+            gh = Gh({13: _pr_node(head_sha=changed)}, views=views)
             with mock.patch("factonio.repos._run_gh", gh):
-                refused = merge_pr("acme/sample", 12, expected_head_sha=verified, allow_patch_continuity=True)
+                refused = merge_pr("acme/sample", 13, expected_head_sha=verified, allow_patch_continuity=True)
             self.assertFalse(refused["ok"])
             self.assertIn("patch continuity not proven", refused["error"])
             self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh.calls))
@@ -1382,8 +1383,7 @@ class TestStackGate(unittest.TestCase):
 class TestCliAndTools(unittest.TestCase):
     def setUp(self) -> None:
         gate = auto_policy_gate()  # exercise the merge domain behind factonio_land_change
-        gate.start()
-        self.addCleanup(gate.stop)
+        self.enterContext(gate)
 
     def _cli(self, prs: dict[int, dict], *argv: str) -> tuple[int, str]:
         from factonio.entrypoints.commands import register_cli
@@ -1505,7 +1505,7 @@ class TestCliAndTools(unittest.TestCase):
 
             from factonio import trail
 
-            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "land_change"]
+            rows = trail.landings()
             flags = sorted(bool((r.get("evidence") or {}).get("allow_stacked_merge")) for r in rows)
             self.assertEqual(flags, [False, True])
 
@@ -1517,8 +1517,7 @@ class TestMergeTrailAudit(unittest.TestCase):
 
     def setUp(self) -> None:
         gate = auto_policy_gate()  # exercise the merge domain behind factonio_land_change
-        gate.start()
-        self.addCleanup(gate.stop)
+        self.enterContext(gate)
 
     def _handler(self):
         from factonio.entrypoints.agent_tools import register_tools

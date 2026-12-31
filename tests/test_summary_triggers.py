@@ -427,16 +427,16 @@ class TestGateTriggers(unittest.TestCase):
         self.assertFalse(_only_waiting_on_ci(_gate(blockers=[])))
 
     def test_merge_refusals_are_queued_and_merges_are_not(self):
-        from factonio.repos.publish_merge import record_land
+        from factonio.repos import publish_merge as merge
 
-        common = dict(expected_head_sha=None, method="squash", delete_branch=True, allow_patch_continuity=False,
-                      allow_stacked_merge=False, workstream=None, card_id=None, actor=None)
         with isolated_hermes_home(stores=True) as home:
-            with _enabled():
-                record_land("acme/svc", 12, {"ok": False, "error": "PR failed merge gate: Failed checks: ci",
-                                               "gate": _gate()}, **common)
-                record_land("acme/svc", 20, {"ok": False, "error": "HEAD mismatch", "gate": None}, **common)
-                record_land("acme/svc", 21, {"ok": True, "merged": True, "gate": _gate(pr_number=21)}, **common)
+            with _enabled(), mock.patch.object(merge, "_prepare", side_effect=[
+                dict(refused=True, error="PR failed merge gate: Failed checks: ci", gate=_gate()),
+                dict(refused=True, error="HEAD mismatch", gate=None),
+                dict(refused=False, merged=True, gate=_gate(pr_number=21)),
+            ]):
+                for number in (12, 20, 21):
+                    merge.land_change("acme/svc", number)
             self.assertEqual(_keys(home), [("gate_hold", "acme/svc#12"), ("gate_hold", "acme/svc#20")])
             fields = _input(home, "gate_hold", "acme/svc#20")
             self.assertEqual((fields["decision"], fields["result"], fields["reason"]),

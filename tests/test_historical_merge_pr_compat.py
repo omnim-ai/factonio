@@ -166,13 +166,8 @@ class TestHistoricalMergePrReadOnlyCompat(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _seed_historical_workstream(home, self.WS, self.SID, 203)
-            trail.log_decision(
-                "merge_pr",
-                workstream=self.WS,
-                repo_slug="omnim-ai-factonio",
-                phase="merge",
-                why="Merged PR #203 before Wave 1.",
-                result="merged",
+            trail.log_decision("merge_pr", workstream=self.WS, repo_slug="omnim-ai-factonio", phase="merge",
+                why="Merged PR #203 before Wave 1.", result="merged",
                 evidence={
                     "pr_number": 203,
                     "repo": "omnim-ai/factonio",
@@ -183,16 +178,21 @@ class TestHistoricalMergePrReadOnlyCompat(unittest.TestCase):
             db = trail.trail_db_path()
             before_bytes = db.read_bytes()
 
+            self.assertEqual(trail.merged_prs_from_trail([self.WS]).get(self.WS, []), [])
+            from tests._landing import landing
+            landing(workstream=self.WS, repo_slug="omnim-ai/factonio", evidence={
+                "change_id": 203, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/203",
+                "repo_path": "/srv/private/checkout"})
             client = _api_client()
             cards_resp = client.get(f"/api/plugins/factonio/cards?workstream={self.WS}")
             self.assertEqual(cards_resp.status_code, 200, cards_resp.text)
             ws_meta = cards_resp.json()["workstreams"][self.WS]
             self.assertEqual(ws_meta["merged_prs"], [{"repo": "omnim-ai/factonio", "number": 203, "ts": unittest.mock.ANY}])
-            gov_merge = [r for r in ws_meta["governing_trail"] if r["decision"] == "merge_pr"]
+            gov_merge = [r for r in ws_meta["governing_trail"] if r["decision"] == "land_change"]
             self.assertEqual(len(gov_merge), 1, ws_meta["governing_trail"])
             self.assertEqual(
                 gov_merge[0]["evidence"],
-                {"pr_number": 203, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/203"},
+                {"change_id": 203, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/203"},
             )
             self.assertNotIn("/srv/private", cards_resp.text)
 

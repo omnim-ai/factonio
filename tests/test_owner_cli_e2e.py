@@ -296,7 +296,6 @@ class TestOwnerContextCli(unittest.TestCase):
         return git("rev-parse", "HEAD"), git("status", "--porcelain=v1", "-z", "--untracked-files=all")
 
     def test_done_marks_a_between_units_workstream_done_once(self) -> None:
-        from factonio import trail
         from factonio.trail.store import bootstrap_store
         from hermes_cli.kanban_db_connect import connect_closing
 
@@ -310,8 +309,10 @@ class TestOwnerContextCli(unittest.TestCase):
                 conn.commit()
             db = h.data / "trail.db"
             bootstrap_store(db)  # the Trail this Workstream's start created; Workstream writers never create it
-            trail.log_decision("land_change", workstream="acme-svc-ws", repo_slug="acme/svc", phase="merge",
-                               evidence={"change_id": 5}, result="merged", db_path=db)
+            from tests._landing import landing
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                landing(workstream="acme-svc-ws", repo_slug="acme/svc", phase="merge", why="merged",
+                        evidence={"change_id": 5}, result="merged")
             code, res = h.run("done", "acme-svc-ws", "--why", "No more units planned")
             self.assertEqual((code, res["ok"], res["done"], res["already_done"]), (0, True, True, False), res)
             code, again = h.run("done", "acme-svc-ws")

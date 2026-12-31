@@ -400,7 +400,7 @@ def refresh_change_gate_route(slug: str, change_id: str, payload: Any = Body(Non
 def land_change_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Land a verified Change (PR / MR number, or a local branch) at its exact HEAD SHA through the Merge Gate
     (explicit human confirmation, actor human)."""
-    return _change_actions.land_change(payload)
+    return _change_actions.land_change(_owner_gates.refuse_worker(), payload)
 
 
 @router.post("/panels/evaluate")

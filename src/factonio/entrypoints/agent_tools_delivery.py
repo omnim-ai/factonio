@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Optional
 from ..foundation.vocabulary import FORGE_IDS
 from .agent_tools_common import flag_problems, refuse_problems, text_problems
 from .agent_tools_policy import (
-    EscalationKey, MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, escalation_key, needs_approval,
+    MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, needs_approval,
     registered_entry, strict_flag, undecided_consent,
 )
 from .agent_tools_schemas import CHANGE_GATE_PARAMETERS, GATE_CHANGE_ID, GATE_STACK
@@ -53,25 +53,6 @@ def domain_refuses(refusal: DeliveryRefused, tool: str, args: Mapping[str, Any],
     return refusal.check == "repo" and not needs_approval(policy_of(tool, args.get("repo")))
 
 
-def promptable(decision: DeliveryDecision) -> DeliveryDecision:
-    """``decision`` with every term an approval must name; a numbered Change's branches are read from its forge."""
-    from ..repos import bind_live_branches
-
-    # A registration that vanished meanwhile raises, which blocks the call: never a prompt without its branches.
-    return bind_live_branches(registered_entry(decision.route.slug) or {}, decision) if decision.needs_branches \
-        else decision
-
-
-def approved_landing(decision: DeliveryDecision, key: EscalationKey) -> Optional[DeliveryDecision]:
-    """Use exactly the approved branches. The domain compares them with the live Change."""
-    named: dict[str, Any] = dict(part for part in key if isinstance(part, tuple))
-    pins = {name: named.get(name) for name in ("source_repo", "source_branch", "base_branch")}
-    bound = decision.landing(**pins)
-    if bound.needs_branches:
-        return None
-    return bound if escalation_key(bound) == key else None
-
-
 def _land(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], facts: dict[str, Any]) -> dict[str, Any]:
     from ..repos import land_change
 
@@ -110,6 +91,8 @@ def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[Del
         require_push_target(route)
         repo, call, consent = route.slug, {**args, **dict(decision.terms)}, consent_kwargs(decision)
     facts = {**trail, **consent}
+    if decision is None and OPERATION[tool] == "land":
+        facts.update(agent=False)  # domain refusal with no approval, never an automatic proposal
     return _land(repo, call, route, facts) if OPERATION[tool] == "land" else _publish(repo, call, facts)
 
 

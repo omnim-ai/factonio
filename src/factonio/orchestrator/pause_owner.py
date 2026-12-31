@@ -228,7 +228,8 @@ def _change_fact(row: Mapping[str, Any], repo: str, head: Any) -> dict[str, Any]
 
 def landed_changes(repo: str) -> list[dict[str, Any]]:
     """Every ``land_change`` row with result ``merged``, of any Workstream (a landing may record none)."""
-    return [_change_fact(r, repo, None) for r in query_decisions_by_name("land_change") if r.get("result") == "merged"]
+    from ..ledger.landings import landings
+    return [_change_fact(r, repo, None) for r in landings(complete=True)]
 
 
 def published_changes(workstream: str, repo: str) -> list[dict[str, Any]]:

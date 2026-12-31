@@ -224,7 +224,7 @@ def publish_pr(repo_spec: str, branch: str, *, expected_head_sha: str, title: st
                 r.update(refused=True, error=str(exc))
             if r.get("blocked_by") == "state_unknown":
                 return r
-            return host_bindings.submit_publication({**d, "initial": r}, caller, session)
+            return host_bindings.submit_delivery({**d, "initial": r}, caller, session)
     except (StateUnknown, ValueError, PermissionError) as exc:
         return {**r, "ok": False, "published": False, "recorded": False, "check": "record_failed",
                 "error": f"Could not record publication: {exc}"}

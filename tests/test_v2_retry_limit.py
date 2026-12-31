@@ -938,7 +938,8 @@ class TestSidebarRetryWrite(_Case):
                            why="x", evidence={"repo": REPO, "change_id": pr, "target_base": "release", "pushed": True})
 
     def parent_landing(self, pr: int = 7) -> None:
-        trail.log_decision("land_change", workstream="", repo_slug=SLUG, phase="merge", result="merged", why="x", evidence={
+        from tests._landing import landing
+        landing(workstream="", repo_slug=SLUG, phase="merge", result="merged", why="x", evidence={
             "repo": REPO, "change_id": 5, "child_protection": {"children": [{"change_id": pr, "outcome": "retargeted", "base_branch": "release"}]}})
 
     def test_conflict_when_the_reviewed_change_moves_to_another_base(self):

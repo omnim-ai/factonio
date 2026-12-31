@@ -13,6 +13,8 @@ FIELDS = ("question", "why", "options", "recommended", "blocks")
 def bound_terms(data: dict[str, Any]) -> dict[str, Any]:
     """The approval pins include the exact check and revision even when the display hides details."""
     more = ("check", "target", "live") if "check" in data else ("facts",) if data["kind"] in ("plan", "design", "worker_question", "merge_only", "review_rejected") else ()
+    if data["kind"] == "land":
+        more = ("landing",)
     return {k: data[k] for k in (*FIELDS, *more)}
 
 
@@ -47,6 +49,8 @@ class Question:
 
     def view(self) -> dict[str, Any]:
         view = {"question_id": self.asked.id, "workstream": self.asked.stream, **self.terms(), "state": "open"}
+        if self.asked.data["kind"] == "land":
+            view["expected_head_sha"] = self.asked.data["landing"]["head"]
         if self.end is None:
             return view
         if self.end.type == "decision.withdrawn":

@@ -148,7 +148,14 @@ if TYPE_CHECKING:
     from .merge_only import merge_terms as merge_terms, current_limit as current_limit, limit_facts as limit_facts
     from .worker_questions import WorkerRelease as WorkerRelease, worker_facts as worker_facts, worker_terms as worker_terms
     from .plan_review import current_plan
-    from . import plan_questions, plan_revision
+    from . import plan_questions, plan_revision, delivery
+    delivery_same = delivery.SAME
+    delivery_field = delivery.FIELD
+    delivery_policy = delivery.POLICY
+    related_delivery = delivery.related
+    delivery_command = delivery.command
+    delivery_stream = delivery.stream_of
+    propose_delivery = delivery.propose
     check_note = plan_questions.check_note
     design_terms = plan_questions.design_terms
     plan_terms = plan_questions.plan_terms
@@ -248,6 +255,8 @@ else:
         ".plan_review": "current_plan",
         ".plan_questions": "check_note design_terms plan_terms review_facts review_stamp",
         ".plan_revision": "RevisionAction",
+        ".delivery": "delivery_command=command delivery_stream=stream_of propose_delivery=propose "
+                     "delivery_same=SAME delivery_field=FIELD delivery_policy=POLICY related_delivery=related",
         ".mechanical_verify": "run_mechanical_verify run_mechanical_verification=run_mechanical_verify _mv_log=mv_log",
         ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist review_rerun=rerun_locked ReviewForgeUnproven=ForgeUnproven",
         ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",

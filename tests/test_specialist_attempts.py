@@ -691,14 +691,14 @@ class TestControllingAttemptGates(_Home):
     def test_a_landed_review_stays_on_the_attempt_it_landed_on(self):
         from contextlib import closing
 
-        from factonio import trail
         from factonio.config.config import list_repos
         from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
         from factonio.repos import specialist_gate as sg
         from factonio.trail.store import query_trail_ro, resolve_db_path
 
         cards = self.round()
-        trail.log_decision("land_change", workstream="t-sp", repo_slug="acme-sample", phase="merge", why="landed", result="merged",
+        from tests._landing import landing
+        landing(workstream="t-sp", repo_slug="acme-sample", phase="merge", why="landed", result="merged",
                            evidence={"change_id": 21, "head_sha": SHA, **sg.specialist_row_evidence(lg._review(CHANGE))})
         rerun("sdk")
         kanban = open_kanban_ro(resolve_kanban_db_path(), strict=True)

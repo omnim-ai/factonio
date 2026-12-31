@@ -109,6 +109,17 @@ class Seeder:
         from factonio.trail import log_decision
 
         self.rows += 1
+        if decision in ("land_change", "publish_change"):
+            from factonio import ledger
+            stream = workstream or self.ws
+            data = dict(kind=decision.removesuffix("_change"), slug=REPOS[repo], surface="cli",
+                        workstream=stream, card_id="", initial={})
+            facts = {str(result): True, **(evidence or {})}
+            events = ledger.append(stream, lambda _: [
+                ledger.New("action.requested", "orchestrator", data),
+                ledger.New("action.settled", "system", dict(outcome="done", result=facts), cause=ledger.PREVIOUS),
+            ])
+            return events[-1].id
         row = log_decision(decision, workstream=workstream or self.ws, repo_slug=REPOS[repo], phase="verify",
                            actor="cli", why="Synthetic benchmark history", evidence=evidence, result=result)
         return str(row["id"])
@@ -286,6 +297,10 @@ def facts(count: int) -> dict[str, Any]:
             "SELECT repo_slug, decision, COUNT(*) FROM decisions GROUP BY 1, 2 ORDER BY 1, 2")}
     from collections import Counter
     from factonio.ledger.reviews import review_rows
+    from factonio import ledger
+    deliveries = (event.data for history in ledger.histories("action.requested").values() for event in history
+                  if event.type == "action.requested" and event.data["kind"] in ("land", "publish"))
+    families.update(Counter(f"{data['slug']}:{data['kind']}_change" for data in deliveries))
     accepted = Counter(f"{row['repo_slug']}:review_rejected" for row in review_rows(specialists=True))
     return {"workstreams": count, "cards": cards, "trail_rows": sum(families.values()), "focus": focus,
             "families": {**families, **accepted}}

@@ -78,7 +78,7 @@ stated exception that the ledger removes.
 
 | | |
 |---|---|
-| R13 | Only you can record your decision. Workers, agents and automation are refused. *Until landing moves to the ledger: an agent with a shell can still land as if it were you.* Desktop is trusted through its Hermes sign-in: another program that is signed in there cannot be told apart from you. |
+| R13 | Only you can record your decision. Workers, agents and automation are refused. Desktop is trusted through its Hermes sign-in: another program that is signed in there cannot be told apart from you. |
 | R14 | A decision covers only the exact terms you were shown. If the facts have moved, you are asked again |
 | R15 | **Planned.** Silence, a timeout or a chat message is never approval. |
 | R16 | Answering the same question twice records one answer |
@@ -94,7 +94,7 @@ stated exception that the ledger removes.
 | R21 | Publishing sends exactly the verified commit, not whatever the branch has become |
 | R22 | A change lands only when its reviews, required reviewers, forge checks and forge reviews all allow it at that revision. *Until the ledger: a pull request that no review was ever asked for can still land.* |
 | R23 | Accepting a rejected review never waives the project's checks, CI or the forge's own protections |
-| R24 | **Planned.** Creating a Card, publishing or landing takes effect at most once, even after a crash. If it is unclear, Factonio stops and asks. *Until then: creating a Card or landing can still be repeated after an interruption.* |
+| R24 | **Planned.** Creating a Card, publishing or landing takes effect at most once, even after a crash. If it is unclear, Factonio stops and asks. *Until then: creating a Card can still be repeated after an interruption.* |
 | R25 | "Published" or "merged" is reported only after reading it back from the forge |
 | R26 | Factonio acts only on the registered repository and its configured destination. *Until the ledger: your own land command also accepts a repository that is not registered.* |
 | R27 | Landing one change never silently strands the changes stacked on it |

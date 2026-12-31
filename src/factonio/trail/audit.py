@@ -17,6 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional, Sequence, Union
 
+
 from ..config.config import resolve_repo_slug
 from ..foundation.validators import (
     OWNER_REPO_RE,
@@ -547,7 +548,7 @@ def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any],
         built = [_resolver(raw) for raw in conn.execute(sql, _RESOLVER_PARAMS) if raw["id"] not in superseded]
     for r in built:
         index.setdefault(r.scope[0], []).append(r)
-    for receipt in facade()._publications(complete=True):
+    for receipt in (*facade()._publications(complete=True), *facade().landings(complete=True)):
         if _evidence_pr_number(receipt["evidence"]):
             r = _resolver(dict(receipt, _seq=receipt["seq"]), receipt)
             index.setdefault(r.scope[0], []).append(r)
@@ -617,7 +618,7 @@ def audit_trail_on_conn(
     else:
         findings = _streamed_findings(conn, superseded, active, picked or set())
 
-    for receipt in facade()._publications(complete=True):
+    for receipt in (*facade()._publications(complete=True), *facade().landings(complete=True)):
         if all(not value or receipt.get(key) == value for key, value in
                (("workstream", workstream), ("repo_slug", resolve_repo_slug(repo)), ("phase", phase), ("card_id", card_id))):
             projected: Any = dict(receipt, _seq=receipt["seq"], evidence_json=None)
@@ -655,12 +656,6 @@ def findings_stored_under(conn: sqlite3.Connection, names: str, params: Sequence
 _REPO_PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
 _PR_URL_RE = re.compile(
     r"\Ahttps://[a-z0-9.:-]+/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/(?:pull|-/merge_requests)/([0-9]{1,18})(?![0-9])"
-)
-_MERGED_PRS_SQL = (
-    "SELECT d.{ws} AS workstream, d.ts, d.decision, d.repo_slug, d.evidence_json FROM decisions d "
-    "WHERE d.decision IN ('land_change', 'merge_pr') AND d.result = 'merged' "
-    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
-    "ORDER BY d.ts DESC, d.rowid DESC"
 )
 
 
@@ -717,19 +712,17 @@ def _landed_local_branch(ev: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 
 def extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: Mapping[str, str]) -> Optional[dict[str, Any]]:
     """``{"repo": path | None, "number": int}`` from one merged numbered ``land_change`` row, or a merged local
-    branch Change (`_landed_local_branch`, ``number`` ``None``); ``None`` when malformed.
-
-    A historical read-only ``merge_pr`` row (pre-rename) settles only a positive integer ``change_id`` /
-    ``pr_number``, never a local branch."""
+    branch Change (`_landed_local_branch`, ``number`` ``None``); ``None`` when malformed."""
+    if row["decision"] != "land_change":
+        return None
     try:
-        ev = json.loads(row["evidence_json"] or "{}")
+        ev = row["evidence"] if "evidence" in row.keys() else json.loads(row["evidence_json"] or "{}")
     except (TypeError, ValueError):
         return None
     if not isinstance(ev, dict):
         return None
-    historical = "decision" in row.keys() and row["decision"] == "merge_pr"
-    number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
-    if isinstance(number, str) and not historical:
+    number = ev.get("change_id")
+    if isinstance(number, str):
         return _landed_local_branch(ev)
     if type(number) is not int or number < 1:
         return None
@@ -785,13 +778,37 @@ def _dedupe_merged(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(kept, key=lambda e: ((e["repo"] or "").lower(), e["number"])) + [local[k] for k in sorted(local)]
 
 
+def with_landings(rows: list[dict[str, Any]], summary: dict[str, Any], filters: Mapping[str, Any],
+                  matches: Callable[[Any], bool]) -> list[dict[str, Any]]:
+    """Merge ledger receipts into the public Trail before clipping, never into its store."""
+    repo = filters.get("repo")
+    scope = {k: str(filters[k]).strip() for k in ("workstream", "card_id", "phase", "actor") if filters.get(k)}
+    repos = {repo, resolve_repo_slug(repo)} if repo else None
+    extra = []
+    for row in facade().landings(repos):
+        if any(row[key] != value for key, value in scope.items()):
+            continue
+        if filters.get("signal") == "attention" and row["result"] != "refused":
+            continue
+        if not matches(dict(row, evidence_json=json.dumps(row["evidence"]))):
+            continue
+        extra.append(row)
+        summary["total"] += 1
+        summary["active"] += 1
+        summary["latest_ts"] = max(summary["latest_ts"] or "", row["ts"])
+        for key in ("phase", "actor", "workstream"):
+            counts, value = summary["by_" + key], row[key] or "unknown"
+            counts[value] = counts.get(value, 0) + 1
+    return sorted(extra + rows, key=lambda row: row["ts"], reverse=True)[:filters["limit"]]
+
+
 def merged_prs_from_trail(
     workstreams: Iterable[str],
     *,
     card_prs_by_workstream: Optional[Mapping[str, Iterable[tuple[str, int]]]] = None,
     repo_aliases: Optional[Mapping[str, str]] = None,
     db_path: Optional[Path] = None,
-    conn: Optional[sqlite3.Connection] = None,
+    conn: Optional[sqlite3.Connection] = None, strict: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """``{workstream: [{"repo", "number", "ts"}, ...]}`` from non-superseded ``land_change`` rows with ``result =
     'merged'`` (``ts`` the newest such row's own), then the workstream's own landed local branches (``number``
@@ -799,13 +816,18 @@ def merged_prs_from_trail(
 
     A row matches a workstream by its ``workstream`` column or by ``(repo, change_id)`` against the PRs on that
     workstream's cards (``repo_aliases`` maps lowercase slugs / ``owner/repo`` to canonical ``owner/repo``).
-    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``. Barrier-tainted repos become ``None``.
+    A failed nested read cannot prove a merge. Snapshot callers propagate failures to avoid caching them.
     """
     wanted = wanted_workstreams(workstreams)
     if not wanted:
         return {}
-    rows = read_rows_ro(resolve_db_path(db_path), _MERGED_PRS_SQL, [], conn)
-    if rows is None:
+    try:
+        rows = facade().landings(complete=True)
+    except (sqlite3.Error, OSError):
+        if strict or conn is not None:
+            raise
+        return {}
+    if not rows:
         return {}
     aliases = {str(k).lower(): str(v) for k, v in (repo_aliases or {}).items()}
     names: dict[str, list[str]] = {}

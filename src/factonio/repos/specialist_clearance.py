@@ -60,6 +60,10 @@ class SpecialistClearance:
         self.review = now
         if now["state"] not in SPECIALIST_CLEAR_STATES:
             return f"the specialist review no longer clears this write: {now['reason']}"
-        if before is None or _evidence(now) != _evidence(before):
-            return "the required specialist evidence changed after this write was authorized; try again on the current one"
-        return None
+        return changed_review(before, now)
+
+
+def changed_review(before: Optional[Review], now: Review) -> Optional[str]:
+    if before is None or _evidence(now) != _evidence(before):
+        return "the required specialist evidence changed after this write was authorized; try again on the current one"
+    return None

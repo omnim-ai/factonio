@@ -105,7 +105,11 @@ def _db(sql: str, *params: Any) -> None:
 def _log(decision: str, result: str, **evidence: Any) -> None:
     from factonio.trail import log_decision
 
-    log_decision(decision, workstream=rr.WS, repo_slug="acme-svc", phase="merge", result=result, evidence=evidence)
+    if decision == "land_change":
+        from tests._landing import landing
+        landing(workstream=rr.WS, repo_slug="acme-svc", result=result, evidence=evidence)
+    else:
+        log_decision(decision, workstream=rr.WS, repo_slug="acme-svc", phase="merge", result=result, evidence=evidence)
 
 
 def _policy(**over: Any) -> None:

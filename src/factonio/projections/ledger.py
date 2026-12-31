@@ -766,7 +766,6 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
 
 def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]:
     rows: list[Keyed] = []
-    from ..ledger.publications import publications
 
     event: events.Event | None
     for event in events.commands(("pause", "resume", "done", "policy")):
@@ -783,10 +782,10 @@ def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]
                   "evidence": {k: data[k] for k in ("field", "old", "new", "units", "card_ids") if k in data}}
         item = build_item(record, superseded_by=[], registered=slugs, flags={})
         rows.append(((event.at, event.id), public({**item, "label": label})))
-    for receipt in publications():
+    for receipt in [*trail.publications(), *trail.landings()]:
         item = build_item(receipt, superseded_by=[], registered=slugs, flags={})
-        if receipt["result"] != "published":
-            item["label"] = "Publication not confirmed"
+        if receipt["result"] not in ("published", "merged"):
+            item["label"] = "Landing not confirmed" if receipt["decision"] == "land_change" else "Publication not confirmed"
         rows.append(((receipt["ts"], receipt["id"]), public(item)))
     for question in read_questions():
         event = question.end

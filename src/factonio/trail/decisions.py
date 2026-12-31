@@ -45,7 +45,7 @@ from .audit import (
     merged_prs_from_trail as merged_prs_from_trail,
     published_changes_from_trail as published_changes_from_trail,
     read_rows_ro,
-    wanted_workstreams,
+    wanted_workstreams, with_landings,
 )
 from .live_progress import gate_target, public_gate, repo_key
 from .store import (
@@ -632,7 +632,9 @@ def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: O
     path = resolve_db_path(db_path)
     receipts = [r for r in reversed(facade()._publications()) if workstream is None or r["workstream"] == workstream] \
         if "publish_change" in decisions else []
-    stored = [d for d in decisions if d != "publish_change"]
+    if "land_change" in decisions:
+        receipts.extend(r for r in reversed(facade().landings()) if workstream is None or r["workstream"] == workstream)
+    stored = [d for d in decisions if d not in ("publish_change", "land_change", "merge_pr")]
     if not stored or not trail_db_exists(path):
         return receipts
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
@@ -657,8 +659,9 @@ def verification_stops() -> list[str]:
 def get_decision(decision_id: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """One decision by id (enriched like `query_decisions`), or ``None`` when absent. Read-only."""
     key = str(decision_id or "").strip()
-    path = resolve_db_path(db_path)
-    if not key or not path.is_file():
+    if db_path is None and key.startswith("e_"):
+        return next((row for row in facade().landings() if row["id"] == key), None)
+    if not key or not (path := resolve_db_path(db_path)).is_file():
         return None
     with closing(query_trail_ro(path)) as conn:
         row = conn.execute("SELECT * FROM decisions WHERE id = ?", (key,)).fetchone()
@@ -760,6 +763,9 @@ def trail_payload(
         decisions, summary = _payload_on_one_snapshot(query, clamped)
     else:
         decisions, summary = seams.query_decisions(limit=clamped, **query), seams.summarize_trail(**query)
+    if db_path is None:
+        needle, names = _needle(q), _public_workstream_names(extra_workstream_names)
+        decisions = with_landings(decisions, summary, filters, lambda r: not needle or _public_match(r, needle, names))
     return {"decisions": decisions, "summary": summary, "filters": filters}
 
 
@@ -856,8 +862,7 @@ def _newest_repo_slugs(rows: Optional[Iterable[Any]], fail_closed: bool) -> dict
 
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
-    "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
-    "OR (decision IN ('land_change', 'merge_pr') AND result = 'merged')) ORDER BY ts DESC, rowid DESC"
+    "AND decision IN ('spawn_verify', 'verify_panel_consensus') ORDER BY ts DESC, rowid DESC"
 )
 _GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
 
@@ -874,19 +879,16 @@ def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[di
         receipts = [r for r in facade()._publications(complete=True) if r["workstream"] in workstreams]
         from ..ledger.reviews import review_rows
         accepted = review_rows(specialists=False, streams=workstreams, receipts=receipts)
+        receipts.extend(r for r in facade().landings(complete=True) if r["workstream"] in workstreams)
         return sorted([*enrich(conn, rows), *receipts, *accepted], key=lambda r: r["ts"], reverse=True)
 
 
 def governing_decisions_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
 ) -> dict[str, Optional[list[dict[str, Any]]]]:
-    """``{workstream: rows}``: every panel, design, owner review acceptance and merged ``land_change`` decision of
-    each workstream, newest first, never windowed.
+    """Panel, design, review and landing evidence per Workstream, newest first, never windowed.
 
-    Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
-    One read-only connection and read transaction for all workstreams: an absent `trail.db` yields ``[]`` per
-    workstream and is never created (or migrated); an unreadable, non-regular or corrupt one yields ``None`` per
-    workstream (trail unknown). A borrowed ``conn`` is read as is (never closed; its ``sqlite3.Error`` propagates).
+    Unknown Trail state yields None per Workstream. Borrowed connections propagate sqlite3.Error.
     """
     wanted = wanted_workstreams(workstreams)
     if not wanted:

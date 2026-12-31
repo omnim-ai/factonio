@@ -5,13 +5,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from ..foundation.vocabulary import StateUnknown
-from . import Event, histories
-
-
-def attempts(events: list[Event]) -> list[tuple[Event, Event | None]]:
-    ends = {e.cause: e for e in events if e.type == "action.settled"}
-    return [(e, ends.get(e.id)) for e in reversed(events)
-            if e.type == "action.requested" and e.data["kind"] == "publish"]
+from . import Event, attempts, histories
 
 
 def _project(request: Event, event: Event) -> dict[str, Any]:
@@ -44,7 +38,7 @@ def publications(repos: Iterable[str] | None = None, *, complete: bool = False) 
     for events in histories("action.requested").values():
         progress = {e.cause: e for e in events if e.type == "observation.recorded"}
         resolved = {e.data.get("resolution_of") for e in events if e.type == "action.requested"}
-        for request, end in attempts(events):
+        for request, end in attempts(events, "publish"):
             if request.id in resolved or repos is not None and request.data["slug"] not in repos:
                 continue
             if complete and (not end or end.data["outcome"] != "done"):

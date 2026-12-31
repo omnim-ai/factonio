@@ -115,7 +115,7 @@ def publish_change(caller: Any, payload: Any) -> Any:
         refusal = f"base_branch {base_branch!r} differs from the verified base {status.get('base_branch')!r}"
     verification = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
     if refusal is not None:
-        publish = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.decisions").publish
+        publish = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.decisions").deliver
 
         publish(dict(kind="publish", workstream=workstream or "", slug=repo_slug, surface="human", card_id=card_id or "",
                      initial=dict(repo=full_repo, branch=branch, base_branch=base_branch, expected_head_sha=sha,
@@ -207,7 +207,7 @@ def _require_remote_forge(entry: dict[str, Any]) -> None:
             "Merge Gate refresh needs a GitHub or GitLab repository; local Changes have no remote CI.")
 
 
-def land_change(payload: Any) -> Any:
+def land_change(caller: Any, payload: Any) -> Any:
     body = validation.require_json_object(payload)
     validation.reject_unknown_keys(body, LAND_FIELDS)
     validation.require_confirmed(body)
@@ -229,7 +229,7 @@ def land_change(payload: Any) -> Any:
     try:
         res = _repos.land_change(
             str(entry["slug"]), change_id, expected_head_sha=str(sha_raw).lower(), method=method,
-            workstream=workstream, card_id=card_id, actor="human", **flags,
+            workstream=workstream, card_id=card_id, actor="human", caller=caller, **flags,
         )
     except ValueError as exc:
         raise validation.unprocessable(str(exc)) from None

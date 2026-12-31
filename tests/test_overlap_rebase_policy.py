@@ -453,16 +453,16 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             merge_call = next(c for c in gh.calls if c[:2] == ["pr", "merge"])
             self.assertEqual(merge_call[merge_call.index("--match-head-commit") + 1], repo.head)
 
-            gh = Gh({12: _pr_node(head_branch="feat/x", head_sha=repo.head, mergeable="UNKNOWN")}, views=views)
+            gh = Gh({13: _pr_node(head_branch="feat/x", head_sha=repo.head, mergeable="UNKNOWN")}, views=views)
             with mock.patch("factonio.repos._run_gh", gh):
-                refused = merge_pr("acme/sample", 12, expected_head_sha=repo.head)
+                refused = merge_pr("acme/sample", 13, expected_head_sha=repo.head)
             self.assertFalse(refused["ok"])
             self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh.calls))
 
             _set_raw_policy("strict")
-            gh = Gh({12: _pr_node(head_branch="feat/x", head_sha=repo.head)}, views=views)
+            gh = Gh({13: _pr_node(head_branch="feat/x", head_sha=repo.head)}, views=views)
             with mock.patch("factonio.repos._run_gh", gh):
-                strict = merge_pr("acme/sample", 12, expected_head_sha=repo.head)
+                strict = merge_pr("acme/sample", 13, expected_head_sha=repo.head)
             self.assertFalse(strict["ok"])
             self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh.calls))
 

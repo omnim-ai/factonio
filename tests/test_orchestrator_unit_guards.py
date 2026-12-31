@@ -88,9 +88,9 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
 
 
 def _merged(number: int, workstream: str = WS) -> None:
-    from factonio import trail
 
-    trail.log_decision("land_change", workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
+    from tests._landing import landing
+    landing(workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
                        evidence={"change_id": number}, result="merged")
 
 

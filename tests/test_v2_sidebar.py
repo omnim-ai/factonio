@@ -3,6 +3,8 @@ strip, reviewers, pull request status and lines changed, and that the list and t
 
 from __future__ import annotations
 
+from tests._landing import landing as seed_landing
+
 import collections
 import itertools
 import json
@@ -818,13 +820,12 @@ class _Change(sr.Fx):
 
     def end(self, how: str, round_id: Optional[str] = None) -> None:
         """The pull request ends: ``merged`` or ``closed`` as the forge says, or ``landed`` by Factonio, on ``round_id``'s review."""
-        from factonio import trail
 
         if how != "landed":
             self.snapshot(state=how.upper())
             return
         review = {"specialist_review": {"state": "pass", "round_id": round_id, "policy_revision": self.row["evidence"]["specialists"]["policy_revision"]}} if round_id else {}
-        trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
+        seed_landing(workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
             "change_id": 7, "repo": "acme/svc", "head_sha": self.head, "landed_sha": "c" * 40, **review})
 
     def begin(self) -> None:
@@ -983,7 +984,6 @@ class TestRecordedRuns(unittest.TestCase):
                     self.assertEqual((_boxes(side)[:2], _said(side)), ([("round", 1, None), ("round", 2, now)], ["earlier round", WORDS[now]]))
 
     def test_the_last_round_after_every_ending_and_the_past_ones_before_it(self):
-        from factonio import trail
 
         def end(change: _Change, how: str, sdk: str) -> None:
             if how in ("merged", "closed"):
@@ -991,7 +991,7 @@ class TestRecordedRuns(unittest.TestCase):
                 return
             review = {"state": "pass" if sdk == "pass" else "countersigned", "round_id": "d_gone" if how == "round gone" else change.round_id,
                       "policy_revision": change.row["evidence"]["specialists"]["policy_revision"]} if how != "no review" else None
-            trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
+            seed_landing(workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
                 "change_id": 7, "repo": "acme/svc", "head_sha": change.head, "landed_sha": "c" * 40, **({"specialist_review": review} if review else {})})
 
         for how, passed, rejected in (("merged", "unknown", "unknown"), ("no review", "unknown", "unknown"), ("round gone", "unknown", "unknown"),
@@ -1011,7 +1011,6 @@ class TestRecordedRuns(unittest.TestCase):
         self.assertEqual(change.full, {"sdk": "pass", "maint": "pass"})
 
     def test_a_merged_unit_no_reviewer_applied_to_keeps_either_result_whoever_merged_it(self):
-        from factonio import trail
 
         for code, want in (("pass", "pass"), ("reject", "fail")):
             for how in ("factonio", "forge"):
@@ -1024,7 +1023,7 @@ class TestRecordedRuns(unittest.TestCase):
                     if how == "forge":
                         change.snapshot(state="MERGED")
                     else:
-                        trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged",
+                        seed_landing(workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged",
                                            evidence={"change_id": 7, "repo": "acme/svc", "head_sha": change.head, "landed_sha": "c" * 40})
                     after = change.sidebar()
                     self.assertEqual((after["pr_status"], after["reviewers"]["state"]), ("merged", "not_applicable"))

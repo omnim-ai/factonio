@@ -486,7 +486,6 @@ class TestUnitOrder(unittest.TestCase):
             self.assertEqual([u["key"] for u in detail["units"]], [f"u{i}" for i in range(len(units))])  # no mutation
 
     def test_list_and_detail_routes_serve_the_same_priority_order_on_warm_and_filtered_reads(self):
-        from factonio import trail
 
         with _home() as home:
             _fixtures()[1]._insert_cards(home / "kanban.db", "ws-order", [
@@ -497,7 +496,8 @@ class TestUnitOrder(unittest.TestCase):
                 {"id": "t_r", "title": "[build] R", "status": "running", "skill": "factonio:build", "offset": 20,
                  "meta": {"repo": "acme/api", "pr_number": 3}},
                 {"id": "t_q", "title": "[build] Q", "status": "ready", "skill": "factonio:build", "offset": 30}])
-            trail.log_decision("land_change", workstream="ws-order", repo_slug="acme/api", why="Gate green",
+            from tests._landing import landing
+            landing(workstream="ws-order", repo_slug="acme/api", why="Gate green",
                                evidence={"repo": "acme/api", "change_id": 2}, result="merged")
             api, client = _client()
             want = [("pr:acme/api#1", "needs_you"), ("pr:acme/api#3", "running"), ("card:t_q", "queued"),

@@ -781,7 +781,12 @@ class TestForgeRouting(unittest.TestCase):
             self.assertEqual((rejected["merged"], rejected["refused"]), (False, True))
             self.assertIn(f"Verify card {ids[0]} is done with verdict reject", rejected["error"])
             rows = _trail_rows("land_change")
-            self.assertEqual(len(rows), 2)
+            self.assertEqual(len(rows), 1)  # the refused retry settles the same waiting action
+            self.assertEqual(rows[0]["result"], "refused")
+            from factonio import ledger
+            waits = [e for events in ledger.histories("action.requested").values() for e in events
+                     if e.type == "observation.recorded" and e.data["kind"] == "waiting"]
+            self.assertEqual([e.data["progress"]["error"] for e in waits], [errored["error"]])
             self.assertEqual({r["evidence"]["change_id"] for r in rows}, {3})
 
     def test_gitlab_gate_applies_the_overlap_rebase_policy(self):
@@ -844,7 +849,7 @@ class TestForgeRouting(unittest.TestCase):
                 gate = inspect_change_gate("grp-sub-app", 7, fetch=True, verified_head_sha=sha, record_trail=False)
                 fetched.append(head_available())
                 self.assertFalse(head_available(drop=True))
-                out = land_change("grp-sub-app", 7, expected_head_sha=sha, fetch=True, record_trail=False)
+                out = land_change("grp-sub-app", 7, expected_head_sha=sha, fetch=True)
             fetched.append(head_available())
             self.assertFalse(head_available(drop=True))
             fetch_pr_commit(str(checkout), change_head_refspec(entry, 7), sha, "main")  # Mechanical Verification
@@ -1247,22 +1252,28 @@ class TestForgeRouting(unittest.TestCase):
             add_repo("local/app", local_path=str(repo))
             seed_local_verification("local/app", "feat/x", sha, "main")
             main = _git(repo, "rev-parse", "main").strip()
+            from factonio import ledger
+            from factonio.ledger.store import ledger_path
             self.assertTrue(trail.trail_writable())
-            with closing(sqlite3.connect(trail.trail_db_path())) as holder:
-                holder.execute("BEGIN IMMEDIATE")  # another writer holds trail.db's write lock
-                self.assertFalse(trail.trail_writable())
+            ledger.append("t-pub", lambda _: [ledger.New("observation.recorded", "system", {"kind": "fixture"})])
+            with closing(sqlite3.connect(ledger_path())) as holder:
+                holder.execute("BEGIN IMMEDIATE")  # no landing without a durable request
                 with _git_env():
                     locked = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False)
                 holder.rollback()
-            self.assertEqual((locked["ok"], locked["merged"], locked["refused"], locked["trail_recorded"]),
+            self.assertEqual((locked["ok"], locked["merged"], locked["refused"], locked["recorded"]),
                              (False, False, True, False), locked)
-            self.assertIn("trail.db is not writable", locked["error"])
-            self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)  # refused before any Git update
-            with _git_env(), mock.patch("factonio.repos.publish_merge.record_gate_row", return_value=None):
+            self.assertIn("Could not record landing", locked["error"])
+            self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)
+            with _git_env(), mock.patch("factonio.orchestrator.actions._settle", side_effect=SystemExit), self.assertRaises(SystemExit):
+                land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False)
+            moved = _git(repo, "rev-parse", "main").strip()
+            self.assertNotEqual(moved, main)
+            self.assertEqual(trail.landings(), [])
+            with _git_env():
                 landed = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False)
-            self.assertEqual((landed["ok"], landed["merged"], landed["trail_recorded"]), (False, True, False), landed)
-            self.assertEqual(landed["error"], "local git update succeeded, but its land_change trail row could not "
-                                              "be recorded: settlement is pending; do not land it again")
+            self.assertEqual((landed["ok"], landed["merged"], landed["landed_sha"]), (True, True, moved), landed)
+            self.assertEqual(len(trail.landings()), 1)
             self.assertEqual(_git(repo, "rev-parse", "main").strip(), landed["landed_sha"])
             self.assertNotEqual(landed["landed_sha"], main)
 
@@ -1455,7 +1466,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
                 for ws in ("ws-a", "ws-b") if branch == "feat/z" else ("ws-a",):
                     seed_local_verification("local/app", branch, shas[branch], "main", workstream=ws)
             with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
-                code, out, _ = _cli()("land-change", "local-app", "feat/x", "--expected-head-sha", shas["feat/x"],
+                code, out, _ = _cli(owner=True)("land-change", "local-app", "feat/x", "--expected-head-sha", shas["feat/x"],
                                       "--method", "fast-forward", "--keep-branch", "--json")
                 post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
                 body = {"confirmed": True, "repo": "local-app", "expected_head_sha": shas["feat/z"],
@@ -1763,7 +1774,7 @@ class TestGhesPropagation(unittest.TestCase):
                     mock.patch("factonio.repos.pr_gate._fetch_gate_refs", side_effect=AssertionError("network fetch")):
                 gate = inspect_pr_gate("acme-app", 4, check_trunk_drift=False, record_trail=False)
                 self.assertTrue(gate["ok"], gate)
-                merged = merge_pr("acme-app", 4, expected_head_sha=sha, check_trunk_drift=False, record_trail=False,
+                merged = merge_pr("acme-app", 4, expected_head_sha=sha, check_trunk_drift=False,
                                   method="squash")
             self.assertTrue(merged["merged"], merged)
             self._assert_all_routed(gh)

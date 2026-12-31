@@ -14,6 +14,8 @@ def outstanding(events: list[Event]) -> list[Event]:
 
 _ACTIONS = {
     "publish": ("Publishing the change", "the destination has not confirmed publication"),
+    "land": ("Landing the change", "the target has not confirmed the merge"),
+    "finish_land": ("Checking stacked changes and branches", "cleanup has not finished"),
     "tell_session": ("Notifying the asking session", "delivery has not been confirmed"),
     "plan": ("Starting the revised plan", "the new Define Card has not been confirmed"),
     "design": ("Starting the design revision", "the new Design Card has not been confirmed"),

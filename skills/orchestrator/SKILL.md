@@ -84,13 +84,13 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
      - **Rebase escalation cap:** before a **3rd rebase on the same PR**, stop rebasing and escalate to the user.
      - **Merge-result check on disjoint drift:** test it when trunk touched used APIs.
 5. **Stacked Changes:** land the bottom of `contiguous_ready_run` (`stack_change_ids=[...]`, CLI `--stack 12,13,14`), then `factonio_restack_change(repo, change_id=<child>, parent_change_id=<parent>, new_base=<base_branch>)` each open child in `child_protection.children`; landing settles merged ones (`absorbed_changes`), else use `factonio_ask_owner`. `allow_stacked_merge: true` only for a deliberate, logged merge.
-6. `merge_policy` `auto` calls `factonio_land_change(repo, change_id, expected_head_sha=...)` after both passes; `ask` presents Change, checks, Verdicts, limits, then needs one-shot user approval of that Change and `head_sha` (or `hermes factonio land-change`). Only the owner can accept a rejection. Recheck all gates.
+6. After both passes call `factonio_land_change(repo, change_id, expected_head_sha=...)`. Under `merge_policy: ask` show the returned question with the Change, checks, Verdicts and limits. Wait for the owner's answer. Respect Not now for that commit. Under `auto` no answer is needed. Only the owner can accept a rejection. A queued merge is not a landing.
 7. **Land refusals:** a deferred kind: wait for CI or clear review state; a missing, unreadable or corrupt `kanban.db` / `trail.db`: restore it, never recreate it empty (it erases Verify evidence).
 8. **Live merge readback:** report merged only on live `MERGED`, `queued` as queued, and `local_synced`.
 
 ## Decision Trail (Show Your Work)
 
-- The Decision Trail shows `publish_change` from the ledger and `land_change` from `trail.db`. Log judgment calls with `factonio_log_decision` (checkable `evidence`).
+- The Decision Trail shows `publish_change` and `land_change` from the ledger. Log judgment calls with `factonio_log_decision` (checkable `evidence`).
 - **Pre-Workstream recall:** `factonio_start` injects `## Prior Institutional Memory (Recall)` (`recall_count`); if contested, run `hermes factonio trail --recall --repo <repo> --query '<request>'`.
 - **Pre-handoff Decision Trail audit (multi-PR and `rigor: "high"` runs):** run `hermes factonio trail --audit --workstream <w> --json` (prefer different vendor family); list `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` under **Attention**.
 

@@ -444,7 +444,7 @@ class TestAutomaticTransitions(unittest.TestCase):
                     tools["factonio_land_change"]["handler"]({"repo": "acme/sample", "change_id": 21,
                                                            "expected_head_sha": head, "card_id": "t_w"})
 
-            rows = list(reversed(trail.query_decisions(workstream="acme-sample-i18")))
+            rows = trail.query_decisions_in_append_order(("change_gate", "land_change"), workstream="acme-sample-i18")
             self.assertEqual([(r["decision"], r["phase"], r["result"]) for r in rows], [
                 ("change_gate", "gate", "blocked"),
                 ("land_change", "merge", "refused"),
@@ -736,6 +736,12 @@ class TestTrailCliAndApi(unittest.TestCase):
             self.assertEqual(set(listing), {"decisions", "summary", "filters", "workstream_names"})
             self.assertEqual(listing["workstream_names"], {})
             self.assertEqual(listing["filters"], {"workstream": None, "repo": None, "phase": None, "card_id": None, "limit": 100})
+            from tests._landing import landing
+            receipt = landing(workstream="ws-a", evidence={"change_id": 42})
+            listed = client.get("/api/plugins/factonio/trail?workstream=ws-a&phase=merge").json()["decisions"]
+            detail = client.get(f"/api/plugins/factonio/trail/{receipt['id']}")
+            self.assertEqual(detail.status_code, 200)
+            self.assertEqual(detail.json()["decision"], next(row for row in listed if row["id"] == receipt["id"]))
 
     def test_trail_api_contract_and_metrics_summary(self):
         with isolated_hermes_home(stores=True):

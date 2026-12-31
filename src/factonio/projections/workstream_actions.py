@@ -72,6 +72,8 @@ def _land(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: Wor
     merge_policy, method, slug = unit_policy(unit, facts)
     if unit["kind"] != "pr" or unit["number"] is None or not head or method is None:
         return []
+    if (facts.workstream, str(unit["repo"]).lower(), unit["number"], head) in facts.publish_bases.asked:
+        return []
     return [actions.land_change_action(
         repo=slug or str(unit["repo"]), change_id=unit["number"], expected_head_sha=head, method=method,
         workstream=facts.workstream, disabled_reason=land_block_reason(unit, gate, merge_policy))]
@@ -109,7 +111,7 @@ def _publish(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> li
     if found is None:
         return []
     reason = unavailable_reason(facts.publish_bases.state(found.repo, found.base), found.base, found.repo)
-    if (found.repo, found.head_sha) in facts.publish_bases.asked:
+    if (facts.workstream, found.repo.lower(), found.branch, found.head_sha) in facts.publish_bases.asked:
         return []
     if not reason and (found.repo, found.branch, found.head_sha) in facts.publish_bases.pending:
         return []
