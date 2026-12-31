@@ -326,10 +326,9 @@ class TestNothingIsGuessed(PublishCase):
     def other(self, w: World, j: Work, **fields: Any) -> None:
         """Someone opened pull request 77 from our branch."""
         assert w.forge is not None
-        state = w.forge.load()
-        state["prs"]["77"] = {"head": j.branch, "base": "main", "title": "Theirs", "body": "Theirs.", "draft": False, "state": "OPEN",
-                              "checks": {"ci": "SUCCESS"}, "review": "APPROVED", "threads": [], "merged_sha": None, "head_sha": None, **fields}
-        w.forge.save(state)
+        with w.forge.changing() as state:
+            state["prs"]["77"] = {"head": j.branch, "base": "main", "title": "Theirs", "body": "Theirs.", "draft": False, "state": "OPEN",
+                                  "checks": {"ci": "SUCCESS"}, "review": "APPROVED", "threads": [], "merged_sha": None, "head_sha": None, **fields}
 
     def test_one_into_another_branch_is_not_in_the_way(self) -> None:
         w, j = self.crashed("push", "after")

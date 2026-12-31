@@ -12,6 +12,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -186,10 +187,17 @@ COMMANDS: dict[tuple[str, ...], Any] = {
 }
 
 
-def main(argv: list[str]) -> int:
-    path = Path(os.environ[STATE])
+@contextlib.contextmanager
+def _turn(path: Path) -> Iterator[None]:
+    """One reader or writer at a time. A `gh` whose caller died may still be writing when the test looks."""
     with open(path.with_suffix(".lock"), "w") as turn:
         fcntl.flock(turn, fcntl.LOCK_EX)
+        yield
+
+
+def main(argv: list[str]) -> int:
+    path = Path(os.environ[STATE])
+    with _turn(path):
         return _answer(path, argv)
 
 
@@ -281,30 +289,36 @@ class Forge:
         shim.write_text(f"#!{sys.executable} -B\nimport runpy\nrunpy.run_path({__file__!r}, run_name='__main__')\n",
                         encoding="utf-8")
         shim.chmod(0o755)
-        self.save({"repo": repo, "origin": str(origin), "prs": {}, "calls": [], "unexpected": [], "answered": [], "down": False, "lose_reply": False,
-                   "ignore_merge": False, "ignore_create": False, "blind": False, "die": None,
-                   "hidden": [], "held": [], "ledger": ""})
+        self.path.write_text(json.dumps({
+            "repo": repo, "origin": str(origin), "prs": {}, "calls": [], "unexpected": [], "answered": [], "down": False, "lose_reply": False,
+            "ignore_merge": False, "ignore_create": False, "blind": False, "die": None, "hidden": [], "held": [], "ledger": ""}), encoding="utf-8")
         for name, text in HOOKS.items():
             hook = origin / "hooks" / name
             hook.parent.mkdir(exist_ok=True)
             hook.write_text(text, encoding="utf-8")
             hook.chmod(0o755)
 
-    def load(self) -> dict[str, Any]:
-        return dict(json.loads(self.path.read_text(encoding="utf-8")))
+    @contextlib.contextmanager
+    def changing(self) -> Iterator[dict[str, Any]]:
+        """What the forge has now, kept as it is left."""
+        with _turn(self.path):
+            state = dict(json.loads(self.path.read_text(encoding="utf-8")))
+            yield state
+            self.path.write_text(json.dumps(state), encoding="utf-8")
 
-    def save(self, state: dict[str, Any]) -> None:
-        self.path.write_text(json.dumps(state), encoding="utf-8")
+    def load(self) -> dict[str, Any]:
+        with _turn(self.path):
+            return dict(json.loads(self.path.read_text(encoding="utf-8")))
 
     def set(self, **fields: Any) -> None:
-        self.save({**self.load(), **fields})
+        with self.changing() as state:
+            state.update(fields)
 
     def pr(self, number: int, **fields: Any) -> dict[str, Any]:
         """Pull request ``number`` after changing ``fields`` of it, as someone on the forge would."""
-        state = self.load()
-        state["prs"][str(number)].update(fields)
-        self.save(state)
-        return dict(state["prs"][str(number)])
+        with self.changing() as state:
+            state["prs"][str(number)].update(fields)
+            return dict(state["prs"][str(number)])
 
     def dies(self, step: str, when: str) -> None:
         """The next ``push``, ``create`` or ``merge`` ends its sender ``before`` or ``after`` it took effect (`World.owner_dies`)."""
@@ -320,9 +334,8 @@ class Forge:
 
     def merged_by_hand(self, number: int) -> None:
         """Somebody pressed Merge on GitHub."""
-        state = self.load()
-        _merge(state, number)
-        self.set(**state)
+        with self.changing() as state:
+            _merge(state, number)
 
     def opened(self) -> list[int]:
         """Every pull request there ever was, whatever became of it."""
