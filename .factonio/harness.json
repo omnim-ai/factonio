@@ -115,7 +115,6 @@
         "src/factonio/verification/findings_ledger.py",
         "src/factonio/verification/pause.py",
         "src/factonio/verification/merge_only.py",
-        "src/factonio/verification/plan_pins.py",
         "src/factonio/verification/plan_review.py",
         "src/factonio/verification/promise_wait.py",
         "src/factonio/verification/rounds.py",
@@ -123,7 +122,6 @@
         "src/factonio/verification/retry_charges.py",
         "src/factonio/verification/specialist_rerun.py",
         "src/factonio/verification/rerun_proof.py",
-        "src/factonio/verification/retry_wake_notice.py",
         "src/factonio/verification/review_correction.py",
         "src/factonio/verification/use_cases.py",
         "src/factonio/verification/definition/**"
@@ -176,7 +174,7 @@
         "src/factonio/orchestrator/**"
       ],
       "commands": [
-        "PYTHONPATH=src python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_publish_pr tests.test_verify_harness tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards tests.test_owner_questions tests.test_promises -v"
+        "PYTHONPATH=src python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_publish_pr tests.test_verify_harness tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards tests.test_owner_questions tests.test_promises tests.test_limit_choice tests.test_repair_questions tests.test_repair_start tests.test_plan_choice tests.test_commands_choice tests.test_worker_choice tests.test_owner_commands tests.test_accept_choice tests.test_specialist_choice tests.test_leave_review -v"
       ],
       "scenarios": [
         "Information barrier holds across all phases: `define` handoffs (`spec.md` / `acceptance.md`), `design`, `build`, and `verify-code` never leak `holdout/`; `verify-behavior` receives `acceptance.md` (when valid), `holdout/`, and `.factonio/` without source code.",
@@ -207,7 +205,7 @@
         "src/factonio/adapters/**"
       ],
       "commands": [
-        "PYTHONPATH=src python3 -m unittest tests.test_pr_gate_and_git tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_watchdog_metrics_api tests.test_forge_contracts -v"
+        "PYTHONPATH=src python3 -m unittest tests.test_pr_gate_and_git tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_watchdog_metrics_api tests.test_forge_contracts tests.test_publish_once tests.test_publish_asked -v"
       ],
       "scenarios": [
         "`pr-gate` queries live GitHub state and classifies blockers in priority tiers (conflicts/drift -> unresolved threads -> CI -> merge gates), respecting `overlap_rebase_policy`.",
@@ -774,24 +772,17 @@
       "PATCH /repos/{slug}",
       "POST /arenas/evaluate",
       "POST /changes/{slug}/{change_id}/refresh-gate",
-      "POST /countersign",
       "POST /land-change",
       "POST /panels/evaluate",
       "POST /publish-change",
       "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
-      "POST /retry-decision",
       "POST /specialists/rerun",
       "POST /trail/decisions",
       "POST /v2/decide",
       "POST /v2/decision-host/probes/{probe_id}/choices",
       "POST /v2/decision-host/probes/{probe_id}/reservations",
-      "POST /v2/inbox/{item_id}/answer",
       "POST /v2/inbox/{item_id}/recheck",
-      "POST /v2/inbox/{item_id}/rejection",
-      "POST /v2/merge-only-limit",
-      "POST /v2/plan-decision",
-      "POST /v2/promise-approval",
       "POST /v2/refresh",
       "POST /v2/trail/decisions",
       "POST /v2/trail/evidence-draft",
@@ -809,7 +800,6 @@
       "cache",
       "change-gate",
       "close-change",
-      "countersign",
       "decide",
       "decision-host",
       "doctor",
@@ -821,7 +811,6 @@
       "land-change",
       "ledger",
       "list",
-      "merge-only-limit",
       "metrics",
       "models",
       "panel",
@@ -833,7 +822,6 @@
       "resources",
       "restack-change",
       "resume",
-      "retry-decision",
       "specialists",
       "start",
       "status",
