@@ -81,6 +81,12 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
                 "VALUES (?, ?, ?, 'factonio', ?, ?, ?, ?)",
                 (card_id, title, body, status, workstream, json.dumps([skill]), 100 + i),
             )
+            if skill == "factonio:implement" and (status != "cancelled" or meta is not None):
+                from factonio.verification.panel import parse_unit_slug
+                from tests._repo_fixtures import seed_build
+                seq = conn.execute("SELECT rowid FROM tasks WHERE id=?", (card_id,)).fetchone()[0]
+                seed_build(workstream, card_id, parse_unit_slug(body), repository=REPO, created=100 + i, seq=seq,
+                           handoff=meta if meta and (meta.get("pr_number") or meta.get("head_sha")) else None)
             if meta is not None:
                 conn.execute(
                     "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "

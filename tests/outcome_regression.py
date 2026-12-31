@@ -45,6 +45,9 @@ def check_cli_outcome(test: unittest.TestCase, unit: str) -> None:
         output = io.StringIO()
         with patch.dict(os.environ, HERMES_HOME=tmp, HERMES_KANBAN_DB=str(db),
                         HERMES_KANBAN_WORKSPACES_ROOT=str(home / "workspaces")), contextlib.redirect_stdout(output):
+            if unit == "retry-budget":
+                from tests._repo_fixtures import seed_build
+                seed_build("proof", "a", "alpha", repository="acme/widgets", created=1, seq=1)
             handle_cli(parser.parse_args(argv), Path.cwd())
         result = json.loads(output.getvalue())
         if unit == "retry-budget":

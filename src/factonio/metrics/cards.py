@@ -49,7 +49,7 @@ from ..verification.panel import (
     parse_panel_tag,
     text_or_none,
 )
-from ..verification.retry_charges import RetryRecords, fold_retries, unit_retries
+from ..verification.retry_charges import RetryRecords, unit_retries
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
 from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, header_once, known_cards, remember_cards,
                         header_stamps, pr_runs, target_run, targets_once, with_units, workstream_mode_once)
@@ -277,6 +277,7 @@ def _unit_projection(
     max_retries: Optional[int],
     merged_prs: Sequence[Mapping[str, Any]],
     memo: Optional[CardMemo] = None,
+    workstream: str,
     required_units: tuple[str, ...],
     marks: Optional[Mapping[str, Any]] = None,
     inputs_sink: Optional[dict[str, Any]] = None,
@@ -295,13 +296,13 @@ def _unit_projection(
     closure = workstream_closure(**inputs)
     if inputs_sink is not None:
         inputs_sink.update(inputs, cards=[{**row, "runs": runs.get(row["id"], [])} for row in rows])
-    fold = fold_retries(rows, runs, records, max_retries=max_retries)
+    entries = unit_retries(rows, runs, records, max_retries=max_retries)["by_unit"]
     return {
         "closed": closure["closed"] is True,
         "closed_reason": closure["reason"],
         "waiting_reason": closure["waiting_reason"],
-        "units": {str(slug): {k: entry[k] for k in _UNIT_FIELDS} for slug, entry in fold.totals["by_unit"].items()},
-        **({"retry_explanation": explain_retries(fold, rows, runs, records)} if explain else {}),
+        "units": {str(slug): {k: entry[k] for k in _UNIT_FIELDS} for slug, entry in entries.items()},
+        **({"retry_explanation": explain_retries(entries, runs, records)} if explain else {}),
     }
 
 
@@ -406,7 +407,7 @@ def _resolve_workstreams(
         required = plans[workstream].unit_ids if snapshot is not None else ()
         entry["planned_units"] = len(required) or None
         entry.update(_unit_projection(
-            snapshot, mode=mode, report_exists=entry["report_exists"], max_retries=entry["max_retries"],
+            snapshot, workstream=workstream, mode=mode, report_exists=entry["report_exists"], max_retries=entry["max_retries"],
             merged_prs=entry["merged_prs"], memo=memo, required_units=required, marks=marks.get(workstream), records=records,
             explain=workstream == explained, inputs_sink=None if closure_inputs is None else closure_inputs.setdefault(workstream, {}),
         ))
@@ -472,7 +473,7 @@ def _load_thread_cards(
     trail_conn: Optional[sqlite3.Connection] = None,
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
     plans: Mapping[str, PlanRecord] | None = None,
-    closure_inputs: Optional[ClosureInputs] = None, explain: bool = False,
+    closure_inputs: Optional[ClosureInputs] = None, explain: bool = False, records: RetryRecords | None = None,
 ) -> Loaded:
     """``({cards, counts}, workstreams, workstream ids, run starts, complete live cards per workstream)`` read over
     ONE `kanban.db` connection and read transaction (the caller's lent ``conn`` when given: never closed, and any
@@ -493,11 +494,16 @@ def _load_thread_cards(
         workstream_ids = sorted({str(c["workstream"]) for c in result["cards"] if c.get("workstream")} | queried | scope_workstreams)
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee, strict=strict, memo=memo)
         complete = _complete_live_cards(conn, result["cards"], snapshots, assignee, strict=strict, memo=memo)
-    records = read_retry_records(conn=trail_conn, db_path=trail_db)
-    charges = {cid: charge for rows, runs in filter(None, snapshots.values()) for cid, charge in
-               unit_retries(with_units(rows, memo), runs, records)["by_card"].items()}
+    records = records or read_retry_records(conn=trail_conn, db_path=trail_db)
+    from .card_scope import recorded_cards
+    for name, snap in snapshots.items():
+        if snap is not None:
+            snap[0][:] = recorded_cards(records, name, snap[0])
+    delivered = {row["id"]: row for rows, _ in filter(None, snapshots.values()) for row in rows if "handoff" in row}
     for card in result["cards"]:
-        card["retries"] = charges.get(str(card["id"]), 0)
+        if source := delivered.get(card["id"]):
+            card.update({key: source[key] for key in ("unit", "pr", "local_target", "phase")})
+        card["retries"] = source["charge"] if source else int(any(r.get("card_id") == card["id"] for r in records.reruns or ()))
     page_ids = {id(c) for c in result["cards"]}
     promote_published_groups(workstream_ids, trail_db, result["cards"],
                        [c for cards in complete.values() for c in cards if id(c) not in page_ids],
@@ -527,7 +533,7 @@ def thread_cards(
     summary_keys: Optional[dict[str, WorkstreamKeys]] = None,
     summary_unread: Optional[set[str]] = None,
     status_shares: Optional[dict[str, StatusShare]] = None,
-    closure_inputs: Optional[ClosureInputs] = None, explain: bool = False,
+    closure_inputs: Optional[ClosureInputs] = None, explain: bool = False, records: RetryRecords | None = None,
 ) -> dict[str, Any]:
     """Return Factonio Kanban cards for a chat session, one ``workstream`` (or all active cards if omitted).
 
@@ -550,8 +556,7 @@ def thread_cards(
     result, metas, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
         trail_db=trail_db, gate_targets=gate_targets, workstreams=workstreams, conn=conn, trail_conn=trail_conn,
-        live_checks=live_checks, plans=plans, closure_inputs=closure_inputs, explain=explain,
-    )
+        live_checks=live_checks, plans=plans, closure_inputs=closure_inputs, explain=explain, records=records)
     for card in result["cards"]:
         card["workstream_mode"] = (metas.get(str(card.get("workstream") or "")) or {}).get("mode")
     result["workstreams"] = metas
@@ -809,7 +814,6 @@ def _thread_card(
         elapsed = max(0, int(end - float(created)))
     phase = classify_phase(r)
     verdict = card_verdict(phase, st, runs)
-    # Each stamp parser reads only `card_header_block(body)`, which is idempotent: cut the header once per card.
     header = header_once(r, memo)
     header = card_header_block(r.get("body")) if header is None else header
     panel_tag = parse_panel_tag(header) if phase in VERIFY_PHASES else None

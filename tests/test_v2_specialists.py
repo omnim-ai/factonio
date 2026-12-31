@@ -1207,6 +1207,8 @@ class TestRetryHistorySpecialist(_Home):
     def _retry(self) -> list[str]:
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
                                                                        "offset": 2}])
+        from tests._repo_fixtures import record_board
+        record_board(self.home / "kanban.db", WS, lg.REPO)
         _snapshot(head=OTHER)
         lg._finish(lg._round(POLICY, head=OTHER)["sdk"], "pass", "sdk", head=OTHER)
         unit = self._unit()
@@ -1234,6 +1236,8 @@ class TestRetryHistorySpecialist(_Home):
         self._sign()
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
                                                                        "offset": 2}])
+        from tests._repo_fixtures import record_board
+        record_board(self.home / "kanban.db", WS, lg.REPO)
         _snapshot(head=OTHER)
         bad = trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="bad",
                                  result="spawned", evidence={"pr_number": 21, "head_sha": OTHER,

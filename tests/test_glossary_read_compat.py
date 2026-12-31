@@ -22,6 +22,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._repo_fixtures import build_history
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -533,7 +534,7 @@ class TestUnitRetries(unittest.TestCase):
             _card("g", unit="u1", status="cancelled", created=7),
         ]
         runs = {"a": [{}, {}], "b": [], "c": [{}], "d": [{}, {}, {}], "e": [{}, {}], "g": [{}]}
-        out = verification.summarize_unit_retries(tasks, runs, max_retries=3)
+        out = build_history(tasks, runs, max_retries=3)
         u1 = out["by_unit"]["u1"]
         self.assertEqual(u1["card_ids"], ["a", "b", "g"])
         self.assertEqual((u1["card_count"], u1["run_count"], u1["executions"], u1["retries"]), (3, 3, 3, 2))
@@ -548,16 +549,16 @@ class TestUnitRetries(unittest.TestCase):
     def test_invalid_budget_and_multi_workstream_keys(self):
         tasks = [_card("a", unit="u1", workstream="t1"), _card("b", unit="u1", workstream="t2")]
         for bad in (None, 0, -1, True, 2.0, "3"):
-            out = verification.summarize_unit_retries(tasks, {}, max_retries=bad)  # type: ignore[arg-type]
+            out = build_history(tasks, {}, max_retries=bad)  # type: ignore[arg-type]
             entry = out["by_unit"][("t1", "u1")]
             self.assertEqual((entry["max_retries"], entry["retries_remaining"], entry["budget_exhausted"]),
                              (None, None, None))
         self.assertEqual(set(out["by_unit"]), {("t1", "u1"), ("t2", "u1")})
 
     def test_malformed_inputs_fail_closed(self):
-        empty = verification.summarize_unit_retries(None, None)
+        empty = build_history(None, None)
         self.assertEqual((empty["by_unit"], empty["by_card"], empty["units_total"]), ({}, {}, 0))
-        out = verification.summarize_unit_retries([None, {"title": "x"}, _card("a", unit="u")], {"a": "oops"})
+        out = build_history([None, {"title": "x"}, _card("a", unit="u")], {"a": "oops"})
         self.assertEqual(out["by_unit"]["u"]["executions"], 1)
 
     def test_check_unit_retry_budget(self):
@@ -579,22 +580,20 @@ class TestUnitRetries(unittest.TestCase):
             self.assertIn("malformed", why)
 
     def test_run_cause_evidence(self):
-        for run in EXEMPT_RUNS:
-            self.assertFalse(verification.run_spends_retry(run), run)
-        for run in COUNTED_RUNS:
-            self.assertTrue(verification.run_spends_retry(run), run)
-        self.assertTrue(verification.run_spends_retry({"outcome": "crashed", "metadata": {**_TP_META, "exit_code": True}}))
+        for run in (*EXEMPT_RUNS, *COUNTED_RUNS, {"outcome": "crashed", "metadata": {**_TP_META, "exit_code": True}}):
+            entry = build_history([_card("a", unit="u")], {"a": [run, run]})["by_unit"]["u"]
+            self.assertEqual((entry["executions"], entry["retries"], entry["run_count"]), (1, 0, 2), run)
 
     def test_runs_never_change_the_budget(self):
         base_tasks = [_card("a", unit="u"), _card("b", unit="u", status="blocked"), _card("c", unit="u", status="ready")]
         histories = [{"a": [{}], "b": [{}, {"outcome": "crashed"}]}, {"a": [{}]}, {"a": [{}], "b": [{}], "c": [{}, {}]}]
         for limit in (1, 2, 3, 5):
             for runs in histories:
-                base = verification.summarize_unit_retries(base_tasks, runs, max_retries=limit)["by_unit"]["u"]
+                base = build_history(base_tasks, runs, max_retries=limit)["by_unit"]["u"]
                 for i, stop in enumerate((*EXEMPT_RUNS, *COUNTED_RUNS)):
                     noisy = {tid: [*r[:i % (len(r) + 1)], stop, *r[i % (len(r) + 1):]] for tid, r in runs.items()}
                     tasks = [*base_tasks, _card("z", unit="u", status="cancelled")]
-                    out = verification.summarize_unit_retries(tasks, noisy, max_retries=limit)["by_unit"]["u"]
+                    out = build_history(tasks, noisy, max_retries=limit)["by_unit"]["u"]
                     keys = ("executions", "retries", "retries_remaining", "budget_exhausted")
                     with self.subTest(limit=limit, runs=runs, stop=stop):
                         self.assertEqual({k: out[k] for k in keys}, {k: base[k] for k in keys})
@@ -603,7 +602,7 @@ class TestUnitRetries(unittest.TestCase):
                                          verification.check_unit_retry_budget(base, limit))
 
     def test_retry_use_cases(self):
-        summarize, check = verification.summarize_unit_retries, verification.check_unit_retry_budget
+        summarize, check = build_history, verification.check_unit_retry_budget
         stops = [EXEMPT_RUNS[0], EXEMPT_RUNS[1], EXEMPT_RUNS[0], EXEMPT_RUNS[1], EXEMPT_RUNS[2]]
         first = summarize([_card("a", unit="u", status="ready")], {"a": stops}, max_retries=5)["by_unit"]["u"]
         self.assertEqual((first["executions"], first["retries_remaining"], first["run_count"]), (1, 5, 5))
@@ -624,7 +623,7 @@ class TestUnitRetries(unittest.TestCase):
 
     def test_looping_build_spends_no_retry_and_raw_runs_stay_raw(self):
         loop = [{"outcome": "crashed", "error": "pid 1 exited with code 1"}, EXEMPT_RUNS[0], {"outcome": "blocked"}]
-        out = verification.summarize_unit_retries([_card("a", unit="u", status="blocked")], {"a": loop * 3},
+        out = build_history([_card("a", unit="u", status="blocked")], {"a": loop * 3},
                                                   max_retries=5)
         entry = out["by_unit"]["u"]
         self.assertEqual((entry["run_count"], entry["executions"], entry["retries"], entry["budget_exhausted"]),
@@ -633,12 +632,16 @@ class TestUnitRetries(unittest.TestCase):
         self.assertTrue(verification.check_unit_retry_budget(entry, 5)[0])
 
     def test_rework_executions_match_the_budget(self):
-        from factonio.metrics.kpi import unit_executions
+        from factonio.metrics.kpi import executed_units
+        from factonio.metrics.card_scope import read_retry_records
 
         tasks = [_card("a", unit="u"), _card("b", unit="u"), _card("l"), _card("m")]
         runs = {"a": [EXEMPT_RUNS[0], {}], "b": [EXEMPT_RUNS[2]], "l": [EXEMPT_RUNS[4], {}, {}], "m": [EXEMPT_RUNS[1]]}
-        budget = verification.summarize_unit_retries(tasks[:2], runs)["by_unit"]["u"]
-        self.assertEqual(sorted(unit_executions(tasks, runs)), sorted([budget["executions"], 2, 0]))
+        budget = build_history(tasks[:2], runs)["by_unit"]["u"]
+        with isolated_hermes_home(stores=True):
+            build_history(tasks, runs, persist=True)
+            # The two unstamped Builds now share the implicit Unit, regardless of provider interruptions.
+            self.assertEqual(sorted(n for _, _, n in executed_units(read_retry_records())), [budget["executions"], 2])
         self.assertEqual(budget["executions"], 2)
 
 

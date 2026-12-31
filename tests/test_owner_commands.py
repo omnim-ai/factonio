@@ -97,8 +97,14 @@ class TestTheOwnersOtherChoices(unittest.TestCase):
         for who, does in (("owner", lambda w, j: w.owner_types("done", j.id)), ("orchestrator", lambda w, j: w.agent_types("done", j.id)),
                           ("orchestrator", lambda w, j: w.tool("factonio_mark_done", workstream=j.id)), ("system", lambda w, j: w.owner("done", j.id))):
             with self.subTest(who=who):
-                w, j = self.reviewed()
+                w: World = self.enterContext(world())
+                j = w.start(mode="feature")
+                self.assertTrue(j.define(units=("value", "other"))["ok"])
+                self.assertTrue(j.spawn_build(unit="value")["ok"])
+                self.assertTrue(j.build()["ok"])
+                j.review(unit="value")
                 self.assertTrue(j.land()["merged"])
+                self.assertNotEqual(j.shown()["status"], "done", "a Unit is left, and nobody has to build it")
                 with mock.patch("factonio.runtime.decision_host.cli_caller", return_value=script) if who == "system" else contextlib.nullcontext():
                     self.assertTrue(does(w, j)["done"])
                 self.assertEqual([e.actor for e in ledger.read(j.id) if e.data.get("kind") == "done"], [who])

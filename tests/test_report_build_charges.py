@@ -12,6 +12,7 @@ from unittest import mock
 from tests import test_merge_only_build as merge_only
 from tests import test_specialist_rerun as reruns
 from tests._env import isolated_hermes_home
+from tests._repo_fixtures import build_history, record_board, seed_build
 from tests.test_watchdog_metrics_api import _api, _write_registry
 
 
@@ -44,6 +45,7 @@ class TestReportBuildCharges(unittest.TestCase):
                             (cid, start, end, json.dumps({} if phase == "build" else {"verdict": "pass"})),
                         )
 
+            record_board(home / "kanban.db", "ws-free")
             app = FastAPI()
             app.include_router(router, prefix="/api/plugins/factonio")
             with TestClient(app) as client:
@@ -72,6 +74,7 @@ def _card(phase: str, at: int, *runs: tuple[int, Any], body: str = "", status: s
 
 
 def _seed(home: Path, workstream: Optional[str], cards: list[dict[str, Any]]) -> None:
+    tasks, runs = [], {}
     with closing(sqlite3.connect(home / "kanban.db")) as db, db:
         for card in cards:
             cid = f"t_{db.execute('SELECT COUNT(*) FROM tasks').fetchone()[0]:08x}"
@@ -84,6 +87,13 @@ def _seed(home: Path, workstream: Optional[str], cards: list[dict[str, Any]]) ->
                     "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
                     " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
                     (cid, end - 1, end, json.dumps({"verdict": meta} if isinstance(meta, str) else meta)))
+            if card["assignee"] == "factonio" and card["status"] != "todo":
+                tasks.append(dict(id=cid, phase=card["phase"], body=card["body"], created_at=card["at"],
+                                  status=card["status"], workstream=workstream or "before-reassignment"))
+                runs[cid] = [dict(outcome="completed", started_at=end - 1, ended_at=end,
+                                  metadata=json.dumps({"verdict": meta} if isinstance(meta, str) else meta))
+                             for end, meta in card["runs"]]
+    build_history(tasks, runs, persist=True)
 
 
 def _get(path: str) -> Any:
@@ -195,9 +205,10 @@ class TestReportPopulations(unittest.TestCase):
             self._history(home, int(time.time()))
             self.assertEqual(_get("metrics?range=7d&workstream=on-time")["rework"], _rework(0))
             self.assertEqual(_get("metrics?range=7d&workstream=late")["rework"], _rework(1))
-            self.assertEqual(_get("metrics?range=7d&workstream=queued")["rework"], _rework(runs=None))
+            # Delivery counts even before a worker runs; no duration or run is invented.
+            self.assertEqual(_get("metrics?range=7d&workstream=queued")["rework"], _rework(0, runs=None))
             week = _get("metrics?range=7d")
-            self.assertEqual(week["rework"], _rework(0, 1, 1), "a Build without a Workstream has its history too")
+            self.assertEqual(week["rework"], _rework(0, 1, 1, 0), "a reassigned Build has its history too")
             self.assertEqual((week["totals"]["cards"], week["phases"]["build"]["count"], week["phases"]["verify-code"]["count"]),
                              (4, 4, 0), "evidence is never counted")
             self.assertEqual(_get("metrics?range=all")["rework"], _rework(1, 2, 2, 1, runs=round(15 / 11, 2)))
@@ -225,6 +236,9 @@ class TestReportPopulations(unittest.TestCase):
                                  _card("build", t, (t + 1, {}), (t + 2, {}), (t + 3, {}), unit=None),
                                  _card("build", t, status="todo", unit=None), _card("build", t, status="todo", unit="unstarted"),
                                  _card("build", t, (t + 1, {}), unit="theirs", assignee="someone")])
+            # Two delivered repairs no longer have Cards. Multiple runs alone do not cost Retries.
+            for i in (1, 2):
+                seed_build("ws-b", f"removed-{i}", None, repository="acme/web", created=t + i, seq=20 + i)
             self.assertEqual(_get("metrics?range=all")["rework"], _rework(0, 1, 2, runs=round(6 / 4, 2)))
             for repo, want in (("acme-api", (0, 1)), ("acme-web", (3, 2))):
                 tile = _tile(_get(f"v2/insights?range=all&repo={repo}"))
@@ -277,10 +291,11 @@ class TestReportPopulations(unittest.TestCase):
             (home / "kanban.db").write_bytes(b"not a database, not a database, not a database")
             broken = _api().get(f"{API}/v2/insights?range=all")
             self.assertEqual((broken.status_code, broken.json()["detail"]["code"]), (503, "store_unavailable"))
+            self.assertIsNone(_get("metrics?range=all")["rework"]["total_retries"])
 
 
 class TestSpecialistBuildCharges(unittest.TestCase):
-    """The Decision Trail's proof reaches both reports; what a rerun spends does not."""
+    """The limit and both reports count accepted reruns, not the Cards left on the board."""
 
     def _reported(self, workstream: str) -> tuple[int, int]:
         """``(Retries, Units)``, the same in both reports."""
@@ -296,71 +311,71 @@ class TestSpecialistBuildCharges(unittest.TestCase):
     def _spent(self) -> int:
         return int(_get(f"cards?workstream={reruns.WS}")["workstreams"][reruns.WS]["units"][reruns.UNIT]["retries"])
 
-    def test_a_proven_timely_replacement_frees_the_build_and_its_spend_stays_out(self):
+    def test_a_timely_replacement_frees_the_build_but_costs_one_retry(self):
         for verdicts, charge in ((("reject",), 1), (("reject", "pass"), 0), (("reject", "reject", "pass"), 0), (("reject", "reject"), 1)):
             with self.subTest(verdicts=verdicts), reruns.fixture(max_retries=5) as fx:
                 self._review(fx, *verdicts)
-                self.assertEqual(self._reported(reruns.WS), (0, 1), "a rerun is no Build")
+                spent = len(verdicts) - 1
+                self.assertEqual(self._reported(reruns.WS), (spent, 1))
                 self.assertTrue(reruns._build()["ok"])
-                self.assertEqual((self._reported(reruns.WS), self._spent()), ((charge, 1), charge + len(verdicts) - 1))
+                self.assertEqual((self._reported(reruns.WS), self._spent()), ((charge + spent, 1), charge + spent))
 
-    def test_a_late_or_unproven_replacement_leaves_the_build_charged(self):
+    def test_later_evidence_cannot_change_a_charge(self):
         with self.subTest("late"), reruns.fixture(max_retries=5) as fx:
             self._review(fx, "reject")
             reruns._archive(reruns._build()["task_id"])
             fx.settle(card=fx.tool()["card_id"])
-            self.assertEqual(self._reported(reruns.WS), (1, 1))
+            self.assertEqual(self._reported(reruns.WS), (2, 1))
         for name, change in (("the round is gone", "DELETE FROM decisions WHERE decision = 'spawn_verify'"),
                              ("the round is torn", "UPDATE decisions SET evidence_json = '[' WHERE decision = 'spawn_verify'")):
             with self.subTest(name), reruns.fixture(max_retries=5) as fx:
                 self._review(fx, "reject", "pass")
                 reruns._build()
-                self.assertEqual(self._reported(reruns.WS), (0, 1))
+                self.assertEqual(self._reported(reruns.WS), (1, 1))
                 with closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as db, db:
                     for (guard,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
                         db.execute(f"DROP TRIGGER {guard}")
                     self.assertEqual(db.execute(change).rowcount, 1)
                 self.assertEqual(self._reported(reruns.WS), (1, 1))
 
-    def test_the_recorded_answer_decides_and_the_cards_decide_without_one(self):
+    def test_the_recorded_answer_outlives_both_cards(self):
         with reruns.fixture(max_retries=5) as fx:
             self._review(fx, "reject", "pass")
             build = reruns._build()["task_id"]
             with closing(sqlite3.connect(fx.home / "kanban.db")) as db, db:
-                [body] = db.execute("SELECT body FROM tasks WHERE id = ?", (build,)).fetchone()
-                plain = "".join(line for line in body.splitlines(True) if not line.startswith("- Answered rejections:"))
-                self.assertNotEqual(plain, body)
-                db.execute("UPDATE tasks SET body = ? WHERE id = ?", (plain, build))
-            self.assertEqual(self._reported(reruns.WS), (0, 1), "the passing Card answers for an unstamped Build")
-            with closing(sqlite3.connect(fx.home / "kanban.db")) as db, db:
-                db.execute("UPDATE tasks SET body = ? WHERE id = ?", (body, build))
+                self.assertEqual(db.execute("UPDATE tasks SET body = '' WHERE id = ?", (build,)).rowcount, 1)
+            self.assertEqual(self._reported(reruns.WS), (1, 1))
             passed = reruns._rows()[0]["card_id"]
-            reruns._archive(passed)
-            reruns._delete(passed)
-            self.assertEqual(self._reported(reruns.WS), (0, 1), "what the Build recorded outlives the Card")
-            with closing(sqlite3.connect(fx.home / "kanban.db")) as db, db:
-                db.execute("UPDATE tasks SET body = ? WHERE id = ?", (plain, build))
-            self.assertEqual(self._reported(reruns.WS), (1, 1), "nothing is left that proves the pass")
+            for card in (passed, build):
+                reruns._archive(card)
+                reruns._delete(card)
+                self.assertEqual((self._reported(reruns.WS), self._spent()), ((1, 1), 1))
 
     def test_a_proven_merge_only_build_neither_counts_nor_splits_the_round(self):
         from factonio.orchestrator import spawn_build_card
 
         with merge_only.fixture(merge_only.CONFLICT, tasks=merge_only.round_cards(), runs=merge_only.verified) as fx:
+            build_history(merge_only.round_cards(), merge_only.verified(fx.head), persist=True, repository=merge_only.REPO)
             fx.move_base(merge_only.TRUNK)
-            merge_only.finish(merge_only.ask(fx)["task_id"], merge_only.integrate(fx))
+            card, head = merge_only.ask(fx)["task_id"], merge_only.integrate(fx)
+            merge_only.finish(card, head)
+            seed_build(merge_only.WS, card, "u1", repository=merge_only.REPO, created=0, seq=0,
+                       handoff={"head_sha": head, "pr_number": merge_only.PR})
             self.assertEqual(self._reported(merge_only.WS), (0, 1))
             self.assertTrue(spawn_build_card(merge_only.REPO, merge_only.WS, "more", "more", unit="u1")["ok"])
             self.assertEqual((self._reported(merge_only.WS), merge_only.retries()), ((0, 1), 0))
-            with mock.patch("factonio.trail.reserved_rows.query_trail_ro", side_effect=sqlite3.OperationalError("gone")):
-                self.assertEqual(_get("metrics?range=all")["rework"]["total_retries"], 1, "an unreadable Trail exempts nothing")
+            with mock.patch("factonio.metrics.card_scope.specialist_reruns", side_effect=sqlite3.OperationalError("gone")):
+                unavailable = _get("metrics?range=all")["rework"]
+                for field in ("units_total", "total_retries", "first_pass_rate", "avg_retries_per_unit"):
+                    self.assertIsNone(unavailable[field], field)
 
 
 class TestRecoveredEvidence(unittest.TestCase):
-    """A charge decided while the Decision Trail could not be read lasts only as long as the failure."""
+    """Neither a cheaper figure nor a cached error may escape an incomplete read."""
 
     MODES = ("v2/insights?range=all", "v2/insights?range=all&performance=1")
 
-    def _recovers(self, workstream: str, *reads: str) -> None:
+    def _recovers(self, workstream: str, spent: int, *reads: str) -> None:
         """Each of ``reads`` fails during one cold Insights request, in either mode; no store changes afterwards."""
         from factonio.projections import insights, memo
         from factonio.projections.watermark import read_watermark
@@ -377,20 +392,23 @@ class TestRecoveredEvidence(unittest.TestCase):
             for first, other in (self.MODES, self.MODES[::-1]):
                 with self.subTest(read=read, first=first), mock.patch("time.time", return_value=time.time()):
                     memo.clear()  # a cold start; nothing is cleared between the requests below
-                    with mock.patch(read, side_effect=sqlite3.OperationalError("disk I/O error")) as failed:
-                        self.assertEqual(counted(first), (1, 1), "unproven evidence frees nothing")
+                    from factonio import ledger
+                    error = ledger.LedgerUnavailable("unavailable") if read == "factonio.ledger.histories" else sqlite3.OperationalError("disk I/O error")
+                    with mock.patch(read, side_effect=error) as failed:
+                        self.assertEqual(client.get(f"{API}/{first}").status_code, 503)
                     failed.assert_called()
                     after = [counted(path) for path in (first, other, f"metrics?range=all&workstream={workstream}", first)]
-                    self.assertEqual(after, [(0, 1)] * 4)
+                    expected = (spent, 1)
+                    self.assertEqual(after, [expected] * 4)
                     with mock.patch.object(insights, "_read_stores", side_effect=AssertionError("read again")):
-                        self.assertEqual([counted(first), counted(other)], [(0, 1)] * 2, "a complete read is kept")
+                        self.assertEqual([counted(first), counted(other)], [expected] * 2, "a complete read is kept")
                     self.assertEqual(read_watermark(), mark)
 
     def test_a_failed_replacement_read_charges_only_the_request_it_failed(self):
         with reruns.fixture(max_retries=5) as fx:
             reruns.TestSharedRetries._reviewed(self, fx, "reject", "pass")  # type: ignore[arg-type]
             self.assertTrue(reruns._build()["ok"])
-            self._recovers(reruns.WS, "factonio.metrics.card_scope.specialist_reruns_on", "factonio.metrics.card_scope.rerun_rounds")
+            self._recovers(reruns.WS, 1, "factonio.metrics.card_scope.specialist_reruns_on", "factonio.metrics.card_scope.rerun_rounds")
 
     def test_a_board_without_a_trail_is_read_once(self):
         from factonio.projections import insights, memo
@@ -408,7 +426,11 @@ class TestRecoveredEvidence(unittest.TestCase):
         from factonio.orchestrator import spawn_build_card
 
         with merge_only.fixture(merge_only.CONFLICT, tasks=merge_only.round_cards(), runs=merge_only.verified) as fx:
+            build_history(merge_only.round_cards(), merge_only.verified(fx.head), persist=True, repository=merge_only.REPO)
             fx.move_base(merge_only.TRUNK)
-            merge_only.finish(merge_only.ask(fx)["task_id"], merge_only.integrate(fx))
+            card, head = merge_only.ask(fx)["task_id"], merge_only.integrate(fx)
+            merge_only.finish(card, head)
+            seed_build(merge_only.WS, card, "u1", repository=merge_only.REPO, created=0, seq=0,
+                       handoff={"head_sha": head, "pr_number": merge_only.PR})
             self.assertTrue(spawn_build_card(merge_only.REPO, merge_only.WS, "more", "more", unit="u1")["ok"])
-            self._recovers(merge_only.WS, "factonio.trail.reserved_rows.merge_only_rows_on")
+            self._recovers(merge_only.WS, 0, "factonio.ledger.histories")

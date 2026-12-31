@@ -274,6 +274,24 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
             "report_path": report_path, "acceptance_path": acceptance_path, "repro_dir": repro_dir}
 
 
+def _start_options(mode: str, skip_define: bool, unit: Optional[str], request: str,
+                   escaped_from: Optional[str]) -> tuple[str, bool, Optional[str]]:
+    canon_mode = canonical_workstream_mode(mode)
+    if canon_mode is None:
+        raise ValueError(f"mode must be one of {', '.join(repr(k) for k in WORKSTREAM_MODES)}, got {mode!r}")
+    read_only = canon_mode == "investigate"
+    if read_only and skip_define:
+        raise ValueError(
+            "mode='investigate' is a read-only Definition-phase workstream and cannot skip_define; "
+            "use mode='bug' or 'quick' for a code change."
+        )
+    direct = skip_define or canon_mode == "quick"
+    clean_unit = direct_unit(unit, direct)
+    if direct:
+        require_supplied_unit_stamp(clean_unit, request, escaped_from)
+    return canon_mode, read_only, clean_unit
+
+
 def start_workstream(
     repo_spec: str,
     request: str,
@@ -293,18 +311,7 @@ def start_workstream(
     ``unit`` (direct ``quick`` / ``skip_define`` Build cards only) stamps a validated `Unit` slug on the card.
     """
     require_board_txn()
-    canon_mode = canonical_workstream_mode(mode)
-    if canon_mode is None:
-        raise ValueError(f"mode must be one of {', '.join(repr(k) for k in WORKSTREAM_MODES)}, got {mode!r}")
-    read_only = canon_mode == "investigate"
-    if read_only and skip_define:
-        raise ValueError(
-            "mode='investigate' is a read-only Definition-phase workstream and cannot skip_define; "
-            "use mode='bug' or 'quick' for a code change."
-        )
-    clean_unit = direct_unit(unit, bool(skip_define) or canon_mode == "quick")
-    if skip_define or canon_mode == "quick":
-        require_supplied_unit_stamp(clean_unit, request, escaped_from)
+    canon_mode, read_only, clean_unit = _start_options(mode, skip_define, unit, request, escaped_from)
 
     repo = facade().get_repo(repo_spec)
     if repo is None:
@@ -343,7 +350,7 @@ def start_workstream(
         # Cards always follow its Trail entry and a Trail missing later is lost state, never "never paused". The row
         # claims this board inside its own append transaction (`start_board_claim`): of two starts that passed the
         # gate on different boards, the loser raises `WorkstreamOnOtherBoard` and its Card rolls back.
-        with board_txn(conn):
+        def create() -> str:
             task_id = create_workstream_task(
                 conn,
                 title=plan["title"],
@@ -363,22 +370,33 @@ def start_workstream(
                 board=board,
                 completion_contract=plan["contract"],
             )
-            from .. import ledger
-            from .run_documents import board_id
-            accepted = {"repo": slug, "repository": full_repo, "mode": canon_mode, "title": short_title,
-                        "request": request.strip(), "card_id": task_id, "board": board_id(board),
-                        "skip_define": go_direct, "issue_number": issue_number, "escaped_from": escaped_from}
             trail.log_decision_once("start_workstream", existing=start_board_claim(conn, workstream),
                                     workstream=workstream, repo_slug=slug, phase=phase, card_id=task_id,
                                     why=short_title, evidence=evidence, result="spawned")
-            ledger.append(workstream, lambda _: [ledger.New("request.accepted", "orchestrator", accepted)])
+            if not go_direct:
+                from .run_documents import record_request
+                record_request(workstream, board, card_id=task_id, **accepted)
+            return task_id
+
+        accepted = dict(repo=slug, repository=full_repo, mode=canon_mode, title=short_title,
+                        request=request.strip(), skip_define=go_direct, issue_number=issue_number, escaped_from=escaped_from)
+        replay = False
+        if go_direct:
+            from .build_delivery import start_direct
+            from .run_documents import request_record
+            accepted["identity"] = request_record(request)
+            task_id, replay = start_direct(conn, workstream, clean_unit, board, accepted, plan["title"],
+                                           repo.get("default_branch") or "main", create)
+        else:
+            with board_txn(conn):
+                task_id = create()
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
     ctx, card_title = plan["ctx"], plan["title"]
     spec_path, holdout_dir = plan["spec_path"], plan["holdout_dir"]
     report_path, acceptance_path, repro_dir = plan["report_path"], plan["acceptance_path"], plan["repro_dir"]
     skill_name, contract, recall_count = plan["skill"], plan["contract"], plan["recall_count"]
 
-    if escaped_from:
+    if escaped_from and not replay:
         record_transition(
             "escaped_regression",
             workstream=workstream,
@@ -389,10 +407,12 @@ def start_workstream(
             evidence={"escaped_from": str(escaped_from), "fix_card_id": task_id},
             result="recorded",
         )
-    enqueue_start_summaries(ctx, task_id, card_title, phase=phase, go_direct=go_direct)
+    if not replay:
+        enqueue_start_summaries(ctx, task_id, card_title, phase=phase, go_direct=go_direct)
 
     return {
         "ok": True,
+        **({"replayed": True} if replay else {}),
         "task_id": task_id,
         "phase": phase,
         "skill": skill_name,

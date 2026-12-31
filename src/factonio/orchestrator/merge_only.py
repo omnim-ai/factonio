@@ -19,7 +19,7 @@ from ..config.config import (
     resolve_rigor, spec_file_path,
 )
 from ..foundation.store_kanban import (
-    CardStateUnknown, board_txn, create_workstream_task, find_idempotent_task, open_board, preflight_card_creation,
+    CardStateUnknown, create_workstream_task, find_idempotent_task, open_board, preflight_card_creation,
     read_task_row, resolve_calling_session_id, resolve_kanban_db_path, state_unknown_boundary,
 )
 from ..foundation.vocabulary import (
@@ -316,7 +316,9 @@ def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], sessi
     try:
         ensure_worktrees_excluded(str(repo["path"]))
         with open_board(board) as conn:
-            with board_txn(conn):
+            from .build_delivery import deliver
+
+            def create() -> str:
                 card_id = create_workstream_task(
                     conn, title=f"[build] Merge {found.target.base_branch} into #{req.change_id}"[:120], body=body,
                     assignee=WORKER_PROFILE, created_by=PLUGIN_ID, workspace_kind="worktree",
@@ -326,6 +328,12 @@ def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], sessi
                     reasoning_effort=model["reasoning_effort"], session_id=session, board=board,
                     completion_contract=contract, branch_name=branch)
                 _record(found, req, card_id, row_id, evidence)
+                return card_id
+
+            facts = dict(repo=repo["repo"], slug=slug, forge=repo.get("forge"), host=repo.get("host"),
+                         kind="merge_only", decision_id=grant[1], charge=0,
+                         reason="merge_only", base=found.target.base_branch, mandatory=[], change_id=req.change_id)
+            card_id = deliver(conn, req.workstream, unit, board, facts, create)
             subscribed = facade().auto_subscribe_task(conn, card_id, session_id=session)
     except BaseException as exc:
         if not _recorded(row_id):

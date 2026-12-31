@@ -501,7 +501,10 @@ class TestGateEvidence(GateCase):
             forge.prs[7] = pull(**FAILING, head_sha=OTHER)
             self.passed_again(repair["task_id"], advisory, head_sha=OTHER)
             self.refused(advisory, "no publication record links the branch head")
-            _complete(repair["task_id"], {**handoff, "pr_number": 7})  # the step the refusal gives
+            with self.assertRaisesRegex(ValueError, "handoff cannot be changed"):
+                _complete(repair["task_id"], {**handoff, "pr_number": 7})
+            self.refused(advisory, "no publication record links the branch head")
+            self._published(OTHER)
             self.assertIn(f"`{REPO}#7` at its verified head `{OTHER}`", self.repaired()[1])
 
     def test_a_branch_published_twice_or_onto_another_base_is_no_target(self):

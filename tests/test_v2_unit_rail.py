@@ -544,6 +544,8 @@ class TestHumanGateStatus(unittest.TestCase):
 
         with _home() as home:
             _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**r, "offset": 10 * i} for i, r in enumerate(rows)])
+            from tests._repo_fixtures import record_board
+            record_board(home / "kanban.db", WS_GATE)
             for row in rows:
                 if row["skill"] == "factonio:design" and row["status"] in ("done", "review"):
                     _design_question(WS_GATE, row["id"], approve=("approve_design", row["id"]) in decisions)

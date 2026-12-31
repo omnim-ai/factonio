@@ -63,18 +63,19 @@ def current_board() -> str:
         return "default"
 
 
+def board_id(board: Optional[str] = None) -> str:
+    """What a record says instead of the path of its board."""
+    import hashlib
+    return hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
+
+
 def resolve_kanban_db_path(board: Optional[str] = None) -> Path:
-    """Hermes's active `kanban.db`: Hermes ``kanban_db_path(board=)`` (which honors ``HERMES_KANBAN_DB``
-    and boards), else ``HERMES_KANBAN_DB``, else ``<root HERMES_HOME>/kanban.db``."""
+    """Hermes's active `kanban.db`: its ``kanban_db_path`` (boards, ``HERMES_KANBAN_DB``), else that variable, else the default."""
     try:
         from hermes_cli.kanban_db import kanban_db_path
-
         return Path(kanban_db_path(board=board))
     except Exception:
-        pinned = os.environ.get("HERMES_KANBAN_DB", "").strip()
-        if pinned:
-            return Path(pinned)
-        return get_root_hermes_home_path() / "kanban.db"
+        return Path(os.environ.get("HERMES_KANBAN_DB", "").strip() or get_root_hermes_home_path() / "kanban.db")
 
 
 def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = False,

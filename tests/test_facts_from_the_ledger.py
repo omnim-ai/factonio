@@ -19,12 +19,12 @@ SHOWS_ONLY = ("projections", "metrics", "summaries", "trail", "evals")
 CARD_TEXT = frozenset({
     "card_header_block", "header_stamp", "header_once", "header_stamps", "classify_phase", "parse_arena_tag", "parse_workstream_mode",
     "parse_unit_slug", "parse_panel_tag", "parse_specialist_stamp", "parse_prior_findings_stamp", "parse_prior_sources_stamp",
-    "parse_prior_sources", "parse_retry_decision_stamp", "parse_amendment_stamp", "parse_amendment_reason", "parse_promise_digest",
+    "parse_prior_sources", "parse_amendment_stamp", "parse_amendment_reason", "parse_promise_digest",
     "amendment_stamps", "stamped_delivery_work", "parse_repeated_blockers", "parse_mandatory_findings", "stamped_for", "stamped_parent",
     "stamped_version", "declared_outputs", "define_card_from_row"})
 RUN_RESULTS = frozenset({
     "load_runs_by_task", "explicit_verify_verdict", "newest_verdict_run", "card_verdict", "local_target_from_metadata", "has_pr_metadata",
-    "task_budgeted_runs", "task_run_count", "run_spends_retry", "stamped_run_seen"})
+    "stamped_run_seen"})
 OLD_RECORD = frozenset({"record_transition"})
 READERS = CARD_TEXT | RUN_RESULTS | OLD_RECORD
 
@@ -33,7 +33,7 @@ LEFT: dict[str, int] = {
     "arena.arena": 2,
     "dashboard.evidence_drafter": 1,
     "entrypoints.agent_tools_intervention": 1,
-    "entrypoints.agent_tools_verify_handoff": 3,
+    "entrypoints.agent_tools_verify_handoff": 2,
     "foundation.store_kanban": 3,
     "harness.audit": 1,
     "harness.prove_parts.bootstrap_steps": 3,
@@ -72,16 +72,14 @@ LEFT: dict[str, int] = {
     "runtime.summary_hooks": 4,
     "runtime.watchdog": 3,
     "verification.define_outputs": 8,
-    "verification.findings_ledger": 12,
+    "verification.findings_ledger": 11,
     "verification.panel": 28,
-    "verification.panel_parts.refs": 3,
     "verification.panel_parts.stamps": 4,
     "verification.pause": 3,
     "verification.promise_wait": 1,
-    "verification.retry_assessment": 21,
-    "verification.retry_charges": 4,
-    "verification.review_correction": 19,
-    "verification.specialist_rerun": 1,
+    "verification.retry_assessment": 17,
+    "verification.retry_charges": 2,
+    "verification.review_correction": 16,
 }
 
 

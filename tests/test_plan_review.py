@@ -912,6 +912,8 @@ class TestCheckpoint(_Refusals):
                                                             side_effect=skipped_mechanical_verify):
             define, head = fx.defined(), "a" * 40
             build = fx.build(unit="ledger-copy")["task_id"]
+            from factonio.entrypoints.agent_tools_verify_handoff import record_build
+            record_build(build, dict(repo="acme/svc", pr_number=7, head_sha=head))
             _complete(build, None, repo="acme/svc", pr_number=7, head_sha=head)
             lanes = json.loads(_tools()["factonio_spawn_verify"]["handler"]({
                 "repo": "acme/svc", "workstream": WS, "unit": "ledger-copy", "change_id": 7, "head_sha": head,
@@ -1637,11 +1639,12 @@ class TestRevision(unittest.TestCase):
     def test_a_request_leaves_retries_and_every_other_owner_decision_alone(self) -> None:
         from factonio import trail
         from factonio.foundation.store_kanban import query_workstream_cards
-        from factonio.verification.panel import summarize_unit_retries
+        from factonio.metrics.card_scope import read_retry_records
+        from factonio.verification.retry_charges import unit_retries
 
         def retries() -> Any:
             _, cards, runs = query_workstream_cards(Path(os.environ["HERMES_KANBAN_DB"]), workstream=WS)
-            return summarize_unit_retries(cards, runs, max_retries=3, implicit_unit=True)["by_unit"]
+            return unit_retries(cards, runs, read_retry_records(), max_retries=3, implicit_unit=True)["by_unit"]
         with _owner() as fx:
             fx.defined()
             for _ in range(2):

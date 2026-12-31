@@ -527,13 +527,15 @@ class TestFirstAttemptHandoff(unittest.TestCase):
                     self.assertEqual(json.dumps(handoff), sent)  # refused or accepted, never rewritten
                     self.assertEqual(measured, useful)
         stray = {"summary": DONE, "metadata": {**PUBLISHED, "corrections": [other]}}
-        for name, want in (("retry: a selected advisory", "lists `t_c1#3`"), ("first build: no obligation", None)):
+        from tests.test_retry_limit import recorded
+        for name in ("retry: a selected advisory", "first build: no obligation"):
             with self.subTest(name), _case(name).delivered() as (card_id, _), _worker() as submit:
-                got = submit(card_id, stray)  # an explicit `none` refuses what a Card without the stamp never checks
+                got = submit(card_id, stray)  # no debt: stray claims are neither checked nor kept
                 measured = not problems(_case(name), stray)
                 _report(control=f"stray correction, {name}", decision="accepted" if got is None else "refused", useful=measured)
                 self.assertFalse(measured)
-                self.assertIn(want, got) if want and got else self.assertEqual(got, want)
+                self.assertIsNone(got)
+                self.assertEqual(recorded(card_id).report.data["corrections"], [])
 
     def test_only_the_supplied_public_facts_count_as_useful(self) -> None:
         for name, limitless in (

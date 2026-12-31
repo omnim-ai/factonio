@@ -145,13 +145,9 @@ class _FakeCtx:
 def _seed_kanban_db(db_path: Path, now_ts: float) -> None:
     with _kanban_conn(db_path) as conn:
         # 1. Done Definition card (120s)
-        conn.execute(
-            """
-            INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)
-            VALUES (?, ?, 'factonio', 'done', 'acme-api-i1', 'sess_1', ?, ?, ?, ?)
-            """,
-            ("t_def1", "[define] Add webhooks", json.dumps(["factonio:define"]), now_ts - 600, now_ts - 600, now_ts - 480),
-        )
+        conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)"
+                     " VALUES (?, ?, 'factonio', 'done', 'acme-api-i1', 'sess_1', ?, ?, ?, ?)",
+                     ("t_def1", "[define] Add webhooks", json.dumps(["factonio:define"]), now_ts - 600, now_ts - 600, now_ts - 480))
         conn.execute(
             """
             INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)
@@ -160,7 +156,11 @@ def _seed_kanban_db(db_path: Path, now_ts: float) -> None:
             (now_ts - 600, now_ts - 480),
         )
 
-        # 2. Done Implement card with 2 runs (rework!)
+        # 2. A repair with two runs. The first Build's Card is already gone.
+        from tests._repo_fixtures import seed_build
+        seed_build("acme-api-i1", "t_gone", None, repository="acme/api", created=int(now_ts - 475), seq=1)
+        seed_build("acme-api-i1", "t_imp1", None, repository="acme/api", created=int(now_ts - 470), seq=2, handoff={"pr_number": 9})
+        seed_build("acme-api-i2", "t_stale1", None, repository="acme/api", created=int(now_ts - 2500), seq=5)
         conn.execute(
             """
             INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)
@@ -2967,22 +2967,22 @@ def _unit_body(unit: str | None, extra: str = "") -> str:
 
 
 def _seed_unit_cards(db: Path, cards: list[dict[str, Any]], now: float) -> None:
-    """Implement cards: ``{id, workstream, status, unit|body, runs: [metadata...], created, failures}``."""
+    from tests._repo_fixtures import build_history
+    tasks, runs = [], {}
     with _kanban_conn(db) as conn:
         for i, c in enumerate(cards):
-            conn.execute(
-                "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body,"
-                " consecutive_failures, result) VALUES (?, ?, 'factonio', ?, ?, 'sess_u', ?, ?, ?, ?, ?)",
-                (c["id"], c.get("title", f"[implement] {c['id']}"), c.get("status", "done"), c.get("workstream", "ws-u"),
-                 c.get("skills", IMPL_SKILLS), c.get("created", now - 5000 + i),
-                 c.get("body", _unit_body(c.get("unit"))), c.get("failures", 0), c.get("result")),
-            )
-            for meta in c.get("runs", []):
-                conn.execute(
-                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
-                    " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
-                    (c["id"], now - 4000, now - 3900, json.dumps(meta)),
-                )
+            task = dict(c, workstream=c.get("workstream", "ws-u"), skills=c.get("skills", IMPL_SKILLS),
+                        body=c.get("body", _unit_body(c.get("unit"))), created_at=c.get("created", now - 5000 + i))
+            tasks.append(task)
+            conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body,"
+                         " consecutive_failures, result) VALUES (?, ?, 'factonio', ?, ?, 'sess_u', ?, ?, ?, ?, ?)",
+                         (c["id"], c.get("title", f"[implement] {c['id']}"), c.get("status", "done"), task["workstream"],
+                          task["skills"], task["created_at"], task["body"], c.get("failures", 0), c.get("result")))
+            runs[c["id"]] = [dict(outcome="completed", metadata=json.dumps(meta), ended_at=now - 3900) for meta in c.get("runs", [])]
+            for run in runs[c["id"]]:
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                             " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)", (c["id"], now - 4000, now - 3900, run["metadata"]))
+    build_history([t for t in tasks if t.get("admitted", True)], runs, persist=True)
 
 
 def _pr_meta(number: int, repo: str = "acme/api") -> dict[str, Any]:
@@ -3274,7 +3274,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
         ]
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _seed_unit_cards(db, [{"id": "t_1", "unit": "auth", "runs": [_pr_meta(7), {}]}], now)
+            _seed_unit_cards(db, [{"id": "t_1", "unit": "auth", "runs": [{}, _pr_meta(7)]}], now)
             for overrides, settings, expected in cases:
                 with self.subTest(overrides=overrides, settings=settings):
                     (home / "config.yaml").unlink(missing_ok=True)
@@ -3313,8 +3313,8 @@ class TestReworkUnits(unittest.TestCase):
                 {"id": "t_a2", "unit": "auth", "runs": [{}, {}]},
                 {"id": "t_b1", "workstream": "ws-v", "unit": "auth", "runs": [{}]},  # same slug, other workstream
                 {"id": "t_l1", "body": "legacy\n", "runs": [{}]},
-                {"id": "t_l2", "body": "legacy\n"},  # never ran: not a Unit
-                {"id": "t_s1", "unit": "solo", "status": "todo"},  # stamped but never ran: not counted
+                {"id": "t_l2", "body": "legacy\n", "admitted": False},
+                {"id": "t_s1", "unit": "solo", "status": "todo", "admitted": False},
             ], now)
             rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
             self.assertEqual(rework, {
@@ -3336,8 +3336,8 @@ class TestReworkUnits(unittest.TestCase):
             db = home / "kanban.db"
             _seed_unit_cards(db, [
                 {"id": "t_1", "body": "x\n", "runs": [{}, {}]},
-                {"id": "t_2", "body": "x\n", "runs": [{}]},
-                {"id": "t_3", "body": "x\n"},
+                {"id": "t_2", "body": "x\n", "workstream": "ws-v", "runs": [{}]},
+                {"id": "t_3", "body": "x\n"},  # delivered repair of the implicit Unit in ws-u
             ], now)
             rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
             self.assertEqual((rework["avg_runs_per_build_card"], rework["cards_with_rework"],
@@ -3353,10 +3353,10 @@ class TestReworkUnits(unittest.TestCase):
              {"units_total": 1, "units_with_retries": 1, "total_retries": 1, "cards_with_rework": 1,
               "avg_executions_per_unit": 2, "avg_runs_per_build_card": None}),
             ([{"id": "t_q1", "unit": "auth", "status": "ready"}],
-             {"units_total": 0, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0,
-              "avg_executions_per_unit": None}),
+             {"units_total": 1, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0,
+              "avg_executions_per_unit": 1, "avg_runs_per_build_card": None}),
             ([{"id": "t_c1", "unit": "auth", "status": "cancelled"}, {"id": "t_q2", "unit": "auth", "status": "ready"}],
-             {"units_total": 0, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0}),
+             {"units_total": 1, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0}),
         ]
         for cards, expected in cases:
             with self.subTest(cards=[c["id"] for c in cards]), isolated_hermes_home(stores=True) as home:

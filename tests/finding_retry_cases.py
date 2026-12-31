@@ -55,9 +55,11 @@ def board(*, local: bool = False, unit: Optional[str] = "u1") -> Board:
 
 
 def select(b: Board, *ids: str) -> tuple[ReviewTarget, Any, list[dict[str, Any]]]:
-    ledger = fl.build_findings_ledger(b["tasks"], b["runs"], [], unit=b["unit"])
+    from tests._finding_builds import projected
+    tasks = projected(b["tasks"], b["runs"], entry=b.get("entry", ENTRY))
+    ledger = fl.build_findings_ledger(tasks, b["runs"], [], unit=b["unit"])
     return ra.select_findings(FindingFacts(
-        repo=b.get("entry", ENTRY), workstream=WS, unit=b["unit"], tasks=b["tasks"], runs=b["runs"], rounds=b["rounds"],
+        repo=b.get("entry", ENTRY), workstream=WS, unit=b["unit"], tasks=tasks, runs=b["runs"], rounds=b["rounds"],
         reviewers=b["reviewers"], identities=b["identities"], ledger=ledger, restricted_names=[]), ids)
 
 
@@ -80,10 +82,12 @@ class TestFindingRetryCore(unittest.TestCase):
         for body in ("", none, head, head + none, head + none + no_source, head + "- Workstream: `ws`\n" + no_source,
                      head + none + "## Unit\n- Unit: `u1`\n- Retry decision: `d`\n", None):
             self.assertIs(ra.stamped_delivery_work(body), False, body)
+        for prose in ("- Retry decision: `d_0123456789ab`", "- Retry decision: later", "  - Retry decision"):
+            self.assertFalse(ra.stamped_delivery_work(head + prose + "\n"))
         for stamp in ("- Mandatory findings: `t_v#1`", "- Mandatory findings:", "- Mandatory findings: None",
                       "- Mandatory findings: none yet", none + none, "- Prior finding sources: `t_v#1`=`3`@none",
                       no_source + no_source, "- Selected findings: `t_v#1`", "- Selected findings: none",
-                      "- Retry decision: `d_0123456789ab`", "- Retry decision: later", "  - Retry decision", "- Unit: Bad `Unit",
+                      "- Unit: Bad `Unit",
                       "- Seed branch: `b`", "- Target base branch: `b`", "- Stack parent Change: `o/r#1`",
                       "- Change: `o/r#1`"):
             for body in (f"{head}{stamp}\n", f"{head}{none}{no_source}{stamp}\n\n## Unit\nx\n", stamp):
@@ -112,8 +116,9 @@ class TestFindingRetryCore(unittest.TestCase):
                 b.update(entry={**ENTRY, "forge": "gitlab", "host": "git.example.com"}),
                 handoff(b, pr_url=f"https://git.example.com/{REPO}/-/merge_requests/7")),
             "a slug repository": lambda b: handoff(b, repo="acme-svc", pr_number=7),
-            "a header repository": lambda b: (handoff(b, repo=None, pr_number=7),
-                                              header(b, "t_b", f"- Repository: `{REPO}` (`/x`)")),
+            "repository already known at admission": lambda b: (
+                b["runs"].update(t_b=[run(head_sha=SHA2, pr_number=7)]),
+                header(b, "t_b", f"- Repository: `{REPO}` (`/x`)")),
             "an unlinked round": lambda b: b["rounds"][0].update(card_id=""),
             "a repository-named row": lambda b: b["rounds"][0].update(repo_slug=REPO),
             "a pending advisory": lambda b: (task(b, "t_s").update(status="running"),
@@ -149,10 +154,18 @@ class TestFindingRetryCore(unittest.TestCase):
             "a short head": {"pr_number": 7, "head_sha": SHA2[:12]}, "a branch without a base": {"branch": "feat/x"},
         }.items():
             with self.subTest(name):
-                self.assert_refused(lambda b, m=meta: handoff(b, **m), "records no single Repository")
+                if name == "a branch without a base":
+                    # Admission supplies a missing base; an explicitly invalid repository still refuses.
+                    b = board(local=True)
+                    handoff(b, **meta)
+                    self.assertEqual(select(b, "t_c#1")[1]["id"], "t_b")
+                else:
+                    self.assert_refused(lambda b, m=meta: handoff(b, **m), "Repository|pull request|head_sha|branch")
         for line in ("- Repository: `acme/other` (`/x`)", "- Workstream: `other`", "- Unit: broken stamp"):
             with self.subTest(line):
-                self.assert_refused(lambda b, x=line: header(b, "t_b", x), "records no single Repository")
+                b = board()
+                header(b, "t_b", line)
+                self.assertEqual(select(b, "t_c#1")[0], ReviewTarget(7, None, None, SHA2))
 
     def test_a_build_change_id_must_agree_with_its_own_delivery(self):
         for local, where, right, wrong in (
@@ -169,9 +182,10 @@ class TestFindingRetryCore(unittest.TestCase):
             for said in wrong:
                 with self.subTest(local=local, wrong=said):
                     self.assert_refused(lambda b, s=said, w=where: handoff(b, **w, change_id=s),
-                                        "t_b's `change_id` is malformed or is not", local=local)
-                    self.assert_refused(lambda b, s=said, w=where: (  # an unlinked round stays ambiguous between twins
-                        b["rounds"][0].update(card_id=""), handoff(b, "t_a", **w, change_id=s)),
+                                        "`change_id` is malformed or is not", local=local)
+                    self.assert_refused(lambda b, s=said, w=where: (  # even if a run is later corrupted
+                        b["rounds"][0].update(card_id=""), handoff(b, "t_a", **w),
+                        b["runs"]["t_a"].insert(0, run(**w, change_id=s))),
                         "did not review exactly", local=local)
 
     def test_the_newest_recorded_round_must_have_reviewed_that_delivery(self):

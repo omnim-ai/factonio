@@ -147,7 +147,7 @@ def _verify_again(fx: rr.Fx, build: str, branch: str = "feat", unit: Optional[st
     """The round of ``build`` at the same head becomes the one ``fx`` settles."""
     from factonio.orchestrator import spawn_verification_pair
 
-    _complete(build, None, repo="acme/svc", branch=branch, base_branch="main", head_sha=fx.head)
+    rr.complete_build(rr.WS, build, repo="acme/svc", branch=branch, base_branch="main", head_sha=fx.head)
     out = spawn_verification_pair("acme/svc", rr.WS, branch=branch, base_branch="main", head_sha=fx.head, unit=unit,
                                   impl_card_id=build, gate_verify_on_ci="never")
     assert out["ok"], out
@@ -242,8 +242,7 @@ class TestOffer(_Case):
                     _verify_again(fx, spawn_build_card("acme/svc", rr.WS, "More", "body", unit=second)["task_id"], unit=second)
                     _reviewed(fx)
                 if change == 7:
-                    fx.publish(diff_base=fx.base)
-                    _db("UPDATE task_runs SET metadata = json_set(metadata, '$.pr_number', 7) WHERE task_id = ?", fx.row["card_id"])
+                    fx.publish(diff_base=fx.base, repo="acme/svc")
                     memo.clear()
                     self.change = 7
                     _snapshot(fx, "OPEN")
@@ -409,6 +408,8 @@ class TestOffer(_Case):
             self.withheld("published as Change #7")
             _db("UPDATE task_runs SET metadata = json_set(metadata, '$.pr_number', 7) WHERE task_id = ?", fx.build)
             memo.clear()
+            self.withheld("published as Change #7")  # changing the finished report cannot supply the missing link
+            fx.publish(diff_base=fx.base, repo="acme/svc")
             self.change = 7
             _snapshot(fx, "OPEN")
             act = self.offer()
@@ -434,7 +435,7 @@ class TestOffer(_Case):
             moved = _git(fx.repo, "commit-tree", f"{fx.head}^{{tree}}", "-p", fx.head, "-m", "more")
             _git(fx.repo, "update-ref", "refs/heads/feat", moved)
             build = rr._build()["task_id"]
-            _complete(build, None, repo="acme/svc", branch="feat", head_sha=moved)
+            rr.complete_build(rr.WS, build, repo="acme/svc", branch="feat", head_sha=moved)
             out = spawn_verification_pair("acme/svc", rr.WS, branch="feat", base_branch="main", head_sha=moved, unit=rr.UNIT,
                                           impl_card_id=build, gate_verify_on_ci="never")
             self.assertTrue(out["ok"], out)

@@ -20,7 +20,7 @@ from ..foundation.store_kanban import (
     query_workstreams_cards, read_snapshot, resolve_kanban_db_path, resume_amendment,
 )
 from ..foundation.vocabulary import StateUnknown
-from ..ledger import Event
+from ..ledger import Event, LedgerUnavailable
 from ..ledger.events import stored_text
 from ..ledger.questions import Question, questions
 from ..metrics.card_scope import read_retry_records
@@ -33,10 +33,10 @@ from ..verification.decision_host import terms_digest
 from ..verification.merge_only import repair_cards
 from ..verification.promise_wait import RetryFacts, awaits_reply, retry_terms
 from ..verification.panel import parse_unit_slug
-from ..verification.review_correction import BASE_DECISIONS, ReviewTarget, assessment_stamps, continuation_route
+from ..verification.review_correction import BASE_DECISIONS, ReviewTarget, RetryRoute, assessment_stamps
 from .build import spawn_build_locked
 from .common import facade
-from .finding_retry import NO_ROUTE, finding_facts
+from .finding_retry import finding_facts
 from .guards import AutomaticStart, PRIVATE_PROMISE, public_promise, StoreUnreadable, mechanical_receipts, resolved_mode
 from .plan_checkpoint import PlanApprovalRequired
 from .retry_limit import spawn_amendment_locked, unit_retry_entry
@@ -100,7 +100,8 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
     if not change.base_branch:
         raise Changed("The reviewed base is no longer known.")
     build = next(t for t in tasks if t["id"] == review["build_card_id"])
-    route = continuation_route(change, build["body"], NO_ROUTE, base=change.base_branch)
+    admission = build["admission"]
+    route = RetryRoute(change.base_branch, change.branch, admission.get("stack_parent_pr") if admission["base"] == change.base_branch else None)
     if local and change.pr_number is not None:
         # The recorded delivery is enough to ask. A tick cannot undo a more recent forge observation.
         live = change._replace(head_sha=known_head or review["reviewed_head_sha"])
@@ -111,7 +112,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
             "build": build["id"], "route": route._asdict(), "target": live._asdict(), "reviewed": review["reviewed_head_sha"],
             "why": stored_text(meta["why"], "worker"), "recommendation": stored_text(meta["recommendation"], "worker"),
             "recommended": meta["outcome"], "listed": not rules.retry_choice_failures(meta, ids, "complete_fix"),
-            "context": _digest([card["body"], build["body"], facts.ledger, facts.rounds])}
+            "context": _digest([card["body"], build["report_id"], facts.ledger, facts.rounds])}
 
 
 def _promise(repo: dict[str, Any], stream: str, tasks: list[dict[str, Any]], runs: dict[str, Any],
@@ -179,7 +180,8 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             if record.submission:
                 token = record.submission.data["documents"]["spec.md"]
                 recorded_document(stream, "spec.md", token)
-            data = _assessment(repo, stream, unit, tasks, runs, token, local, known_head)
+            from ..ledger.builds import builds, review_inputs
+            data = _assessment(repo, stream, unit, review_inputs(builds(events), tasks), runs, token, local, known_head)
             # Even an identical Specification can answer a different plan request.
             data["submission"] = record.submission.id if record.submission else None
         return dict(data, slug=repo["slug"], repository=stamped, settings=settings, request=token, board=board)
@@ -331,9 +333,15 @@ class Repair:
             reason = "approach" if self.choice == "different_approach" else "spec_conflict"
             spawn_amendment_locked(repo, self.stream, f["unit"], reason, brief, None, None, None, start=start)
         else:
-            spawn_build_locked(repo, self.stream, self.label, brief, parents=None, session_id=None, board=None,
-                               idempotency_key=self.key, repro_test_path=None, clean_unit=f["unit"], allow_closed=False,
-                               start=start, **f["route"])
+            try:
+                spawn_build_locked(repo, self.stream, self.label, brief, parents=None, session_id=None, board=None,
+                                   idempotency_key=self.key, repro_test_path=None, clean_unit=f["unit"], allow_closed=False,
+                                   start=start, **f["route"])
+            except LedgerUnavailable:
+                # The board commit may have succeeded before confirmation was interrupted.
+                if self.look() == "done":
+                    self.confirmed()
+                raise
 
     def confirmed(self) -> None:
         # This runs for both creation and recovery by key, before the runner settles the action.

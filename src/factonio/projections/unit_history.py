@@ -3,7 +3,7 @@
 
 Nothing is re-decided here. `build_unit` already planned the rounds (`evidence.round_plan`: windows, scopes, heads,
 governing checks) and attributed their receipts (`evidence.attribute`, the current round's being the one its status
-read); the Build Retry budget is the stamped `summarize_unit_retries` entry (`WorkstreamFacts.budgets`), Panel holds
+read); the Build Retry budget is the recorded `unit_retries` entry (`WorkstreamFacts.budgets`), Panel holds
 are `units.verify_panel_hold`, countersigns `units.countersigned_round` and specialist results the recorded rounds of
 the served `specialist_review`, the live gate capping only the current round. Every round is marked by the same rules
 from its own evidence, so a new Build, a policy change or a later review never repaints an earlier round.

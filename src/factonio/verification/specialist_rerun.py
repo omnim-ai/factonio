@@ -23,8 +23,8 @@ from ..foundation.validators import (
     validate_unit_slug, validate_workstream_slug,
 )
 from ..foundation.vocabulary import SENSITIVE_TEXT_RE, WITHHELD_SENSITIVE
-from .panel import summarize_unit_retries
-from .retry_assessment import decision_effect, early_wait, parse_retry_decision_stamp, repeat_reason
+from .retry_charges import fresh_used
+from .retry_assessment import decision_effect, early_wait, repeat_reason
 from .rounds import MAX_RERUN_WHY_CHARS, RoundCard, RoundRecord, RoundSubject, subject_rounds
 
 Row = Mapping[str, Any]
@@ -224,7 +224,7 @@ def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int]
     if type(max_retries) is not int or max_retries < 1:
         return RerunAllowance(False, f"max_retries {max_retries!r} is not a positive integer", awaiting="none")
     effect = None if decision is None else decision_effect(mode, decision["choice"])
-    stamped = [] if decision is None else [b for b in builds if parse_retry_decision_stamp(b.get("body")) == decision["id"]]
+    stamped = [] if decision is None else [b for b in builds if b.get("decision_id") == decision["id"]]
     newest_stamped = bool(stamped) and stamped[-1] is builds[-1]
     used, epoch = (entry or {}).get("retries") or 0, None
     if decision is not None and effect in ("amendment", "directed_build"):
@@ -233,8 +233,7 @@ def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int]
         if not newest_stamped:
             return RerunAllowance(False, f"the fresh limit of the owner's decision {decision['id']} starts with the Build it "
                                          "allows, not with a specialist rerun", awaiting="none")
-        fresh = summarize_unit_retries(stamped, runs, max_retries=max_retries, implicit_unit=True)["by_unit"].values()
-        used, epoch = sum(e["retries"] for e in fresh) + epoch_used, str(decision["id"])
+        used, epoch = fresh_used(stamped, epoch_used), str(decision["id"])
     if used < max_retries:
         return RerunAllowance(True, epoch=epoch, used=used)
     reason = f"Retry budget exhausted: {used} of {max_retries} retries used"

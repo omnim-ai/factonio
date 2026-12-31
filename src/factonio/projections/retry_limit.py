@@ -22,12 +22,12 @@ from ..metrics.workstream_summary import block_display
 from ..verification.findings_ledger import (
     newest_round_has_evidence, newest_round_verdicts, unfinished_verify_cards, unit_builds,
 )
-from ..verification.panel import classify_phase_from_card, parse_unit_slug
+from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
     assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decided_assessment, decision_effect,
     governing_decision, ledger_open_code_ids, newest_build_rejected, parse_amendment_stamp,
-    parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
+    retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
 from ..verification.retry_charges import NO_RECORDS, RetryRecords, build_budget, epoch_charges, unit_retries
@@ -360,7 +360,7 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
                             unfinished=unfinished_verify_cards(inp.tasks, unit))
     if not assessable:
         spent_fix = decision is not None and decision["choice"] == "complete_fix" \
-            and parse_retry_decision_stamp(newest.get("body")) == decision["id"]
+            and newest.get("decision_id") == decision["id"]
         return ("build_allowed", decision, None) if spent_fix else ("verify", None, None)
     card = _current_card(ctx, unit, newest)
     if card is None:
@@ -413,7 +413,7 @@ def unit_views(inp: Optional[RetryInputs], workstream: str, cards: Sequence[Card
         return {}
     ctx = _Ctx(inp, workstream, {str(c.get("id")): c for c in cards}, attempts, roots)
     entries = unit_retries(inp.tasks, inp.runs, inp.records, max_retries=inp.max_retries, implicit_unit=True)["by_unit"]
-    units = {parse_unit_slug(t.get("body")) for t in inp.tasks if classify_phase_from_card(t) == "build"}
+    units = set(entries)
     views = (_unit_view(ctx, unit, entries.get(unit)) for unit in sorted(units, key=lambda u: (u is not None, u or "")))
     return {v["build_id"]: v for v in views if v is not None}
 

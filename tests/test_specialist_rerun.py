@@ -19,7 +19,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _git, _register_repo
-from tests._repo_fixtures import _complete, _get_task, _set_repo_field, _task_count, _trail_rows, known_workstream
+from tests._repo_fixtures import _complete, _get_task, _set_repo_field, _task_count, _trail_rows, build_records, complete_build, known_workstream
 from tests.test_verify_panel import _cli, _tools
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -54,6 +54,10 @@ def _task(cid: str, at: int, unit: Optional[str] = UNIT, *, body: str = "", phas
     stamp = "" if unit is None else f"- Unit: `{unit}`\n"
     return {"id": cid, "title": f"[{phase}] {cid}", "body": stamp + body, "status": "done", "created_at": at, "tenant": WS,
             "workstream": WS, "skills": json.dumps([f"factonio:{phase}"]), "assignee": "factonio", "parents": ()}
+
+
+def _budget(tasks: list[dict[str, Any]], runs: dict[str, Any], records: rc.RetryRecords, **kw: Any) -> dict[str, Any]:
+    return rc.unit_retries(tasks, runs, build_records(tasks, runs, records=records), **kw)
 
 
 class TestRerunCore(unittest.TestCase):
@@ -183,28 +187,28 @@ class TestRerunCore(unittest.TestCase):
 
     def test_each_rerun_is_one_retry_of_its_unit_and_never_a_build(self):
         tasks = [_task("t_b1", 1), _task("t_o", 2, "u2"), _task("t_r1", 3, phase="verify-specialist")]
-        base = rc.unit_retries(tasks, {}, rc.NO_RECORDS, max_retries=3)["by_unit"]
+        base = _budget(tasks, {}, rc.NO_RECORDS, max_retries=3)["by_unit"]
         self.assertEqual((base[UNIT]["retries"], base[UNIT]["retries_remaining"]), (0, 3))
         rows = [_row(), _row(card="t_gone"), _row(ws="t-elsewhere", card="t_x")]
-        out = rc.unit_retries(tasks, {}, rc.RetryRecords(reruns=rows), max_retries=3)
+        out = _budget(tasks, {}, rc.RetryRecords(reruns=rows), max_retries=3)
         got = out["by_unit"][UNIT]
         self.assertEqual((got["retries"], got["retries_remaining"], got["budget_exhausted"]), (2, 1, False))
         self.assertEqual((got["executions"], got["card_ids"]), (base[UNIT]["executions"], base[UNIT]["card_ids"]))
         self.assertEqual(out["by_unit"]["u2"], {**base["u2"]})
         self.assertEqual((out["total_retries"], out["units_with_retries"], out["units_total"]), (2, 1, 2))
-        spent = rc.unit_retries(tasks, {}, rc.RetryRecords(reruns=[*rows, _row(card="t_3")]), max_retries=3)["by_unit"][UNIT]
+        spent = _budget(tasks, {}, rc.RetryRecords(reruns=[*rows, _row(card="t_3")]), max_retries=3)["by_unit"][UNIT]
         self.assertEqual((spent["retries_remaining"], spent["budget_exhausted"]), (0, True))
 
     def test_a_unit_without_a_build_and_a_row_without_a_unit_still_count(self):
         code = _task("t_c", 1, phase="verify-code")
-        got = rc.unit_retries([code], {}, rc.RetryRecords(reruns=[_row()]), max_retries=2)["by_unit"][UNIT]
+        got = _budget([code], {}, rc.RetryRecords(reruns=[_row()]), max_retries=2)["by_unit"][UNIT]
         self.assertEqual((got["retries"], got["retries_remaining"], got["executions"]), (1, 1, 0))
         self.assertEqual(rc.build_budget(got, 2), (True, ""), "the first Build stays free")
         torn = {"workstream": WS, "card_id": "t_t", "evidence": {}}
-        by_unit = rc.unit_retries([_task("t_b1", 1), _task("t_o", 2, "u2")], {}, rc.RetryRecords(reruns=[torn]),
+        by_unit = _budget([_task("t_b1", 1), _task("t_o", 2, "u2")], {}, rc.RetryRecords(reruns=[torn]),
                                   max_retries=2)["by_unit"]
         self.assertEqual([by_unit[u]["retries"] for u in (UNIT, "u2")], [1, 1])
-        implicit = rc.unit_retries([_task("t_b", 1, None)], {}, rc.RetryRecords(reruns=[_row(None)]), max_retries=2,
+        implicit = _budget([_task("t_b", 1, None)], {}, rc.RetryRecords(reruns=[_row(None)]), max_retries=2,
                                    implicit_unit=True)["by_unit"][None]
         self.assertEqual(implicit["retries"], 1)
 
@@ -212,19 +216,19 @@ class TestRerunCore(unittest.TestCase):
         self.assertIs(rc.NO_RECORDS.complete, True)
 
     def test_unreadable_reruns_never_grant_capacity(self):
-        entry = rc.unit_retries([_task("t_b1", 1)], {}, rc.RetryRecords(reruns=None), max_retries=3)["by_unit"][UNIT]
+        entry = _budget([_task("t_b1", 1)], {}, rc.RetryRecords(reruns=None), max_retries=3)["by_unit"][UNIT]
         self.assertEqual((entry["retries_remaining"], entry["budget_exhausted"]), (None, None))
         self.assertIs(rc.build_budget(entry, 3)[0], False)
 
     def test_an_owner_decision_grants_nothing_while_its_reruns_are_unreadable(self):
         did = "e_0123456789ab"
         decision = {"id": did, "choice": "different_approach", "why": "owner direction", "assessment_card_id": "t_as"}
-        plain, build = _task("t_b0", 1), _task("t_b1", 2, body=ra.retry_decision_stamp_line(did) + "\n## Work\n")
+        plain, build = _task("t_b0", 1), dict(_task("t_b1", 2), decision_id=did, charge=1)
         known_empty, spent = rc.RetryRecords(reruns=[_row()]), rc.RetryRecords(reruns=[_row(epoch=did)])  # one of another epoch
         for records, charges, want in ((known_empty, 0, True), (spent, 1, False), (rc.RetryRecords(reruns=None), None, False)):
             charged = rc.epoch_charges(records, WS, UNIT, did)
             self.assertEqual(charged, charges)
-            budget = rc.build_budget(rc.unit_retries([build], {}, records, max_retries=1)["by_unit"][UNIT], 1)
+            budget = rc.build_budget(_budget([build], {}, records, max_retries=1)["by_unit"][UNIT], 1)
             for mode, choice, builds in (("feature", "different_approach", [build]), ("quick", "different_approach", [build]),
                                          ("feature", "spec_conflict", [build]), ("feature", "complete_fix", [plain])):
                 with self.subTest(charges=charges, mode=mode, choice=choice):
@@ -241,7 +245,7 @@ class TestRerunCore(unittest.TestCase):
         self.assertEqual(rc.epoch_charges(known_empty, WS, UNIT, None), 1)
 
     def test_a_fresh_limit_counts_stamped_builds_and_reruns_together(self):
-        builds = [_task("t_b1", 1), _task("t_b2", 2)]
+        builds = [dict(_task("t_b1", 1), charge=0), dict(_task("t_b2", 2), charge=1)]
         self.assertEqual(rc.fresh_budget(builds, {}, 3, 1), (True, ""))
         self.assertIs(rc.fresh_budget(builds, {}, 3, 2)[0], False)
         self.assertEqual(rc.fresh_budget([], {}, 1, 0), (True, ""))
@@ -257,7 +261,7 @@ class TestRerunCore(unittest.TestCase):
     def test_a_build_may_use_only_what_reruns_left(self):
         for reruns, allowed in ((1, True), (2, False)):
             rows = [_row(card=f"t_{i}") for i in range(reruns)]
-            entry = rc.unit_retries([_task("t_b1", 1)], {}, rc.RetryRecords(reruns=rows), max_retries=2)["by_unit"][UNIT]
+            entry = _budget([_task("t_b1", 1)], {}, rc.RetryRecords(reruns=rows), max_retries=2)["by_unit"][UNIT]
             self.assertIs(rc.build_budget(entry, 2)[0], allowed, reruns)
         self.assertEqual(rc.build_budget(None, 2), (True, ""))
 
@@ -272,9 +276,8 @@ class TestRerunCore(unittest.TestCase):
         for limit in (None, 0, True, 2.0):
             self.assertIs(allowed(0, limit=limit).allowed, False, limit)
         did = "d_0123456789ab"
-        stamped = [_task("t_b1", 1), _task("t_b2", 2, body=f"- Retry-limit decision: `{did}`\n")]
-        with mock.patch.object(sr, "parse_retry_decision_stamp", lambda body: did if did in str(body) else None):
-            for effect, builds, amended, epoch_used, want in (
+        stamped = [_task("t_b1", 1), dict(_task("t_b2", 2), decision_id=did, charge=1)]
+        for effect, builds, amended, epoch_used, want in (
                     ("one_build", stamped, False, 0, (False, None)), ("directed_build", stamped, False, 1, (True, did)),
                     ("directed_build", stamped, False, 2, (False, None)), ("directed_build", stamped[:1], False, 0, (False, None)),
                     ("amendment", stamped, True, 0, (True, did)), ("amendment", stamped, False, 0, (False, None)),
@@ -334,9 +337,12 @@ class TestRerunCore(unittest.TestCase):
                      "t_c": _task("t_c", 5, body=header, phase="verify-specialist")}
             runs = {"t_a": [run(first, 3)], "t_b": second, "t_c": third, "t_v": [run(code, 3)]}
             tasks = [_task("t_1", 1), _task("t_v", 2, phase="verify-code"), *(cards[c] for c in order)]
+            # The live admission cannot see an attempt made later, even if it is since deleted.
+            before = order[:order.index("t_2")]
+            ids = tuple(cid for cid, date in zip(ids, admitted, strict=False) if cid in before or
+                        (cid not in order and (not date or date <= at)))
             chain = [rn.ReplacedReviewer(repo, head, "sdk", ids, admitted[:len(ids)])] if replaced else []
-            out = rc.unit_retries(tasks, {k: v for k, v in runs.items() if v is not None},
-                                  rc.RetryRecords(replaced=chain), max_retries=3)
+            out = _budget(tasks, {k: v for k, v in runs.items() if v is not None}, rc.RetryRecords(replaced=chain), max_retries=3)
             self.assertEqual(set(out["by_card"]), {t["id"] for t in tasks}, "an answered Card is still counted")
             return out["by_card"]["t_2"]
 
@@ -379,14 +385,15 @@ class TestRerunCore(unittest.TestCase):
 
     def _explained(self, tasks: Any, runs: Any, records: rc.RetryRecords) -> Any:
         """``{unit: [(state, reason, card or decision, runs, checks)]}``, its charges checked against the totals."""
-        fold = rc.fold_retries(tasks, runs, records, max_retries=3)
-        self.assertEqual(fold.totals, rc.unit_retries(tasks, runs, records, max_retries=3))
-        told = explain_retries(fold, tasks, runs, records)
+        records = build_records(tasks, runs, records=records)
+        totals = rc.unit_retries(tasks, runs, records, max_retries=3)
+        self.assertEqual(totals, rc.unit_retries(tasks, {k: [{} for _ in v] for k, v in runs.items()}, records, max_retries=3))
+        told = explain_retries(totals["by_unit"], runs, records)
         if told["units"] is None:
             return told
         self.assertEqual((told["state"], told["reason"]), ("known", None))
         for unit, rows in told["units"].items():
-            self.assertEqual(sum(r["state"] == "charged" for r in rows), fold.totals["by_unit"][unit]["retries"])
+            self.assertEqual(sum(r["state"] == "charged" for r in rows), totals["by_unit"][unit]["retries"])
         return {unit: [(r["state"], r["reason"], r["card_id"] or r["decision_id"], r["run_count"], r["check_ids"])
                        for r in rows] for unit, rows in told["units"].items()}
 
@@ -468,29 +475,17 @@ class TestRerunCore(unittest.TestCase):
                 "t_b": [{"outcome": "completed", "started_at": 4, "ended_at": 5, "metadata": meta}]}
         records = rc.RetryRecords(replaced=[rn.ReplacedReviewer("acme/svc", "a" * 40, "sdk", ("t_a", "t_b"), (3, 4))])
 
-        def stamp(now: int, unit: str = UNIT, cards: Any = attempts, told: rc.RetryRecords = records) -> str:
-            return rc.answered_stamp_line([_task("t_1", 1), *cards], runs, told, WS, unit, now)
-
-        def charge(body: str, cards: Any = attempts) -> int:
-            tasks = [_task("t_1", 1), _task("t_v", 2, phase="verify-code"), *cards, _task("t_2", 9, body=body)]
-            return int(rc.unit_retries(tasks, runs, records, max_retries=3)["by_card"]["t_2"])
-
-        free, charged = "- Answered rejections: `t_a`\n", "- Answered rejections: none\n"
-        for name, want, got in (("answered", free, stamp(5)), ("not yet passed", charged, stamp(4)),
-                                ("the pass is gone", charged, stamp(9, cards=attempts[:1])),
-                                ("another Unit", "", stamp(9, "u2")), ("no rerun", "", stamp(9, told=rc.NO_RECORDS)),
-                                ("a newer Build came between", "", stamp(9, cards=[*attempts, _task("t_x", 8)]))):
+        for name, now, checks, proof, want in (
+                ("answered", 5, attempts, records, 0), ("not yet passed", 4, attempts, records, 1),
+                ("the pass is gone", 9, attempts[:1], records, 1), ("no rerun", 9, attempts, rc.NO_RECORDS, 1),
+                ("another Unit", 9, [attempts[0], dict(attempts[1], unit="u2")], records, 1),
+                ("a newer Build came between", 9, [*attempts, _task("t_x", 8)], records, 1)):
             with self.subTest(name):
-                self.assertEqual(got, want)
-        for name, body, cards, want in (
-                ("recorded, the pass deleted since", free, attempts[:1], 0), ("recorded as charged, passed since", charged, attempts, 1),
-                ("nothing recorded: the Cards decide", "", attempts, 0), ("nothing recorded, the pass deleted", "", attempts[:1], 1),
-                ("twice", free + free, attempts, 1), ("malformed", "- Answered rejections: t_a\n", attempts, 1),
-                ("empty", "- Answered rejections:\n", attempts, 1), ("trailing text", free[:-1] + " x\n", attempts, 1),
-                ("a Card no rerun replaced", "- Answered rejections: `t_b`\n", attempts, 1),
-                ("in free text, not the header", "\n## Unit\n" + free, attempts[:1], 1)):
-            with self.subTest(name):
-                self.assertEqual(charge(body, cards), want)
+                tasks = [_task("t_1", 1), _task("t_v", 2, phase="verify-code"), *checks, _task("t_2", now)]
+                history = build_records(tasks, runs, records=proof)
+                for later in (tasks, tasks[:2] + [dict(tasks[-1], body="All rejections answered.")], [tasks[-1]]):
+                    for results in (runs, {}):
+                        self.assertEqual(rc.unit_retries(later, results, history)["by_card"]["t_2"], want)
 
 
 # --- The admission, on a real board, Trail and checkout -------------------------------------------------------------------
@@ -524,7 +519,7 @@ class Fx:
         known_workstream(WS)
         self.unit = unit
         self.build = spawn_build_card("acme/svc", WS, "U", "body", unit=unit)["task_id"]
-        _complete(self.build, None, repo="acme/svc", branch="feat", base_branch="main", head_sha=self.head)
+        complete_build(WS, self.build, repo="acme/svc", branch="feat", base_branch="main", head_sha=self.head)
         out = spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=self.head, unit=unit,
                                       impl_card_id=self.build, gate_verify_on_ci="never")
         assert out["ok"], out
@@ -552,10 +547,10 @@ class Fx:
         code, out, err = _cli()("specialists", "rerun", "acme/svc", req["reviewer_id"], *argv, "--json", *extra)
         return code, json.loads(out or err)
 
-    def publish(self, change: int = 7, *, diff_base: Optional[str] = None) -> None:
+    def publish(self, change: int = 7, *, diff_base: Optional[str] = None, repo: Optional[str] = None) -> None:
         from tests._publication import publication
         publication(workstream=WS, repo_slug="acme-svc", phase="publish", result="published",
-                     evidence={"branch": "feat", "head_sha": self.head, "base_branch": "main", "change_id": change})
+                     evidence={"repo": repo, "branch": "feat", "head_sha": self.head, "base_branch": "main", "change_id": change})
         self.forge.live = ChangeBase("main", self.base, self.head, diff_base)
 
 
@@ -1287,7 +1282,7 @@ class TestSharedRetries(_Case):
                 self._reviewed(fx, *verdicts)
                 build = _build(unit=None)["task_id"]
                 self.assertEqual(self._counted(fx, build, None)[1], used)
-                _complete(build, None, repo="acme/svc", branch="feat", head_sha=fx.head)
+                complete_build(WS, build, repo="acme/svc", branch="feat", head_sha=fx.head)
                 [unit] = _client()[1].get(f"{API}/v2/workstreams/{WS}").json()["units"]
                 self.assertEqual((unit["retry_summary"] or {"used": 0})["used"], used)
 
@@ -1349,7 +1344,7 @@ class TestSharedRetries(_Case):
                 self.assertEqual(_get_task(build).body, recorded, "a replay records nothing anew")
                 if unit is not None:
                     self.assertEqual(_reviewer()["state"], "missing", "the review itself reads only what is there")
-                _complete(build, None, repo="acme/svc", branch="feat", head_sha=fx.head)
+                complete_build(WS, build, repo="acme/svc", branch="feat", head_sha=fx.head)
                 self.assertEqual((self._counted(fx, build, unit), shown()), ((0, 1), {1}))
                 following = _build(unit)
                 self.assertTrue(following["ok"], following)
@@ -1413,7 +1408,7 @@ class TestSharedRetries(_Case):
                 self.assertTrue(fx.tool()["ok"])
             self.assertEqual([b["id"] for b in wait.call_args.args[0]], [build])
 
-    def test_a_replacement_the_trail_cannot_prove_leaves_the_build_charged(self):
+    def test_losing_the_round_after_admission_cannot_change_the_charge(self):
         for name, sql in (("the round is gone", "DELETE FROM decisions WHERE decision = 'spawn_verify'"),
                           ("the round is torn", "UPDATE decisions SET evidence_json = '[' WHERE decision = 'spawn_verify'"),
                           ("a foreign record", "UPDATE decisions SET repo_slug = 'other' WHERE decision = 'rerun_specialist'"),
@@ -1426,7 +1421,7 @@ class TestSharedRetries(_Case):
                     for (guard,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
                         conn.execute(f"DROP TRIGGER {guard}")
                     self.assertEqual(conn.execute(sql).rowcount, 1)
-                self.assertEqual(self._counted(fx, build), (1, 2))
+                self.assertEqual(self._counted(fx, build), (0, 1))
 
     def test_below_the_limit_only_a_repeated_blocker_assessment_holds_a_rerun(self):
         from factonio.repos.registry import update_repo
@@ -1490,7 +1485,7 @@ class TestSharedRetries(_Case):
             result = answer(WS, assessment, "different_approach", "Another way.")
             self.assertFalse(result["replayed"])
             build = result["task_id"]
-            _complete(build, None, repo="acme/svc", branch="feat", head_sha=fx.head)
+            complete_build(WS, build, repo="acme/svc", branch="feat", head_sha=fx.head)
             pair = spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=fx.head, unit=UNIT,
                                            impl_card_id=build, gate_verify_on_ci="never")
             self.assertTrue(pair["ok"], pair)

@@ -146,16 +146,14 @@ class TestRetryEvidenceReadBinding(unittest.TestCase):
         now = fl.review_reports(tasks, {"t_a": [old, new]}, unit="u1")[0]
         told = {rid: fl.render_finding_evidence(fl.build_findings_ledger(tasks, {"t_a": [row]}, [], unit="u1"))
                 for rid, row in ((5, old), (9, new))}
-        for name, created, stamp, evidence, expected in (
-                ("stamped, tied", 105, src("9"), "", True), ("stamped with the replaced run", 106, src("5"), told[9], False),
-                ("stamp wins over evidence", 106, src("9"), told[5], True), ("unstamped", 106, None, "", True),
-                ("unstamped, tied", 105, None, told[9], False), ("unstamped, same evidence", 106, None, told[9], True),
-                ("unstamped, replaced evidence", 106, None, told[5], False)):
-            with self.subTest(name):
-                build = card("t_b2", "build", created, f"{rounds.PRIOR_SOURCES_LABEL} {stamp}\n" if stamp else "")
-                self.assertIs(fl.repair_saw({**build, "body": build["body"] + evidence}, [{"id": 11}], now, "t_a#1"), expected)
-        self.assertFalse(fl.repair_saw(card("t_b2", "build", 106), [{"id": 7}, {"id": 11}], now, "t_a#1"))
-        self.assertTrue(fl.repair_saw(card("t_b2", "build", 106), [], now, "t_a#1"))
+        for created in (105, 106):
+            for run_id, head, expected in (("9", SHA1, True), ("5", SHA1, False), ("9", SHA2, False), (None, SHA1, False)):
+                sources = {"t_a#1": [run_id, head]} if run_id else {}
+                for stamp, evidence in ((src("9"), told[5]), (src("5"), told[9]), (None, told[9]), (None, "")):
+                    with self.subTest(created=created, recorded=run_id, head=head, stamp=stamp):
+                        build = card("t_b2", "build", created, f"{rounds.PRIOR_SOURCES_LABEL} {stamp}\n" if stamp else "")
+                        build.update(body=build["body"] + evidence, admission={"sources": sources})
+                        self.assertIs(fl.repair_saw(build, now, "t_a#1"), expected)
 
 
 def panel_board(members: list[tuple[str, float, Optional[str], Optional[str]]], *, independent: bool = True

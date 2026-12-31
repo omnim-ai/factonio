@@ -1,16 +1,16 @@
 """Why each Build and specialist rerun of a Unit did or did not cost a Retry, as public JSON (pure core, zero I/O).
 
-`retry_charges.fold_retries` decides; this renders its decisions with fixed codes, counts and public ids only.
+`retry_charges.charge_rows` reads the recorded charges; this renders them with fixed codes, counts and public ids only.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import Any, Literal, Optional, TypedDict
 
 from ..foundation.validators import validate_decision_id, validate_unit_slug
-from ..verification.retry_charges import ChargeRow, RetryFold, RetryRecords, charge_rows
+from ..verification.retry_charges import ChargeRow, RetryRecords, charge_rows
 
 _PUBLIC_CARD_RE = re.compile(r"t_[0-9a-f]{8,16}")
 
@@ -56,11 +56,9 @@ def _explained(row: ChargeRow) -> ExplainedCharge:
             "check_ids": [cid for cid in row.check_ids if _public_card(cid)]}
 
 
-def explain_retries(fold: RetryFold, tasks: Sequence[Mapping[str, Any]], runs: Mapping[Any, Any], records: RetryRecords
-                    ) -> RetryExplanation:
-    """The explanation of ``fold`` over the same inputs. Unreadable reruns, or a Unit whose name cannot be shown, make the
-    whole explanation unknown, never a missing charge."""
-    if records.reruns is None or any(_valid(validate_unit_slug, unit) is None for unit in fold.totals["by_unit"]):
+def explain_retries(entries: Mapping[Any, Any], runs: Mapping[Any, Any], records: RetryRecords) -> RetryExplanation:
+    """Unreadable reruns or a Unit whose name cannot be shown make the whole explanation unknown."""
+    if records.reruns is None or any(_valid(validate_unit_slug, unit) is None for unit in entries):
         return unknown_explanation()
     return {"state": "known", "reason": None, "units": {
-        unit: [_explained(row) for row in rows] for unit, rows in charge_rows(fold, tasks, runs, records).items()}}
+        unit: [_explained(row) for row in rows] for unit, rows in charge_rows(entries, runs, records).items()}}

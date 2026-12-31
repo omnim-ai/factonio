@@ -23,6 +23,20 @@ MORE = "one more Build"
 ANOTHER = "another approach"
 
 
+def lose_receipt() -> Any:
+    append = ledger.append
+
+    def lose(stream: str, change: Any, **kw: Any) -> Any:
+        def checked(events: list[ledger.Event]) -> Any:
+            writes = change(events)
+            if any(e.type == "action.settled" for e in writes):
+                raise ledger.LedgerUnavailable("lost receipt")
+            return writes
+        return append(stream, checked, **kw)
+
+    return mock.patch.object(ledger, "append", lose)
+
+
 def branches(w: World) -> dict[str, str]:
     return dict(line.split() for line in w.git("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").splitlines())
 
@@ -161,7 +175,7 @@ class TestOneStart(RepairCase):
             with self.subTest(role=role):
                 w, j = self.at_limit(mode)
                 self.owed(j, choice)
-                with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("lost receipt")):
+                with lose_receipt():
                     w.tick()
                 first = j.ready(role)
                 self.assertTrue(_host(lambda kb, db, card=first.id: kb.archive_task(db, card)))
@@ -197,7 +211,7 @@ class TestOneStart(RepairCase):
         before = self.cards(j)
         with closing(sqlite3.connect(":memory:")) as saved:
             _host(lambda kb, db: db.backup(saved))
-            with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("lost receipt")):
+            with lose_receipt():
                 w.tick()
             first = self.new_build(j, before)
             tips = branches(w)
@@ -243,7 +257,7 @@ class TestOneStart(RepairCase):
         w, j = self.at_limit()
         before = self.cards(j)
         self.owed(j)
-        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("lost receipt")):
+        with lose_receipt():
             w.tick()
         first = self.new_build(j, before)
         j.advance(7)
@@ -273,7 +287,7 @@ class TestOneStart(RepairCase):
 
         w, j = self.at_limit()
         self.owed(j)
-        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("lost receipt")):
+        with lose_receipt():
             w.tick()
         card = j.ready("build")
         self.assertEqual(w.hears(card.id), [SESSION])
@@ -433,10 +447,15 @@ class TestCurrentTerms(RepairCase):
                 with w.messages() as told:
                     w.tick()
                     w.tick()
-                self.assertEqual((self.cards(j), branches(w)), (before, tips))
+                if change in ("target", "build run"):
+                    self.new_build(j, before)
+                    self.assertEqual(sum("is continuing" in m["content"] for m in told), 1)
+                    before, tips = self.cards(j), branches(w)
+                else:
+                    self.assertEqual((self.cards(j), branches(w)), (before, tips))
+                    self.assertFalse(any("is continuing" in m["content"] for m in told))
                 self.assertFalse(manual(j).get("ok"))
                 self.assertEqual((self.cards(j), branches(w)), (before, tips))
-                self.assertFalse(any("is continuing" in m["content"] for m in told))
 
     def test_changed_evidence_during_confirmation_needs_a_fresh_answer(self) -> None:
         w, j = self.at_limit()

@@ -12,6 +12,7 @@ from factonio import ledger
 from factonio.ledger import owed
 from factonio.ledger.questions import Conflict, questions
 from factonio.orchestrator import actions, decisions, handoffs
+from tests._promise_world import actions as started
 from factonio.orchestrator.common import facade
 from factonio.repos.specialist_gate import specialist_review
 from factonio.verification.decision_host import Caller
@@ -42,7 +43,7 @@ class SpecialistChoice(unittest.TestCase):
     def test_one_attempt_one_retry(self) -> None:
         self.answer("retry_sdk")
         self.assertTrue(self.answer("retry_sdk")["replayed"])
-        [attempt] = [e.data["result"] for e in ledger.read(rr.WS) if e.type == "action.settled" and "result" in e.data]
+        [attempt] = [e.data["result"] for e in started(rr.WS) if e.type == "action.settled" and "result" in e.data]
         self.assertEqual((attempt["reviewer_id"], attempt["attempt"], attempt["retries"]), ("sdk", 2, 1))
         self.assertNotEqual(attempt["card_id"], self.fx.cards["sdk"])
 
@@ -118,4 +119,4 @@ class NoticeRecovery(unittest.TestCase):
                 self.assertEqual([m["content"] for m in told], [told[0]["content"]] * 2)
             events = ledger.read(j.id)
             self.assertEqual([e.id for e in events if e.type == "decision.made"], [left.cause])
-            self.assertEqual([e.cause for e in events if e.type == "action.settled"], [left.id])
+            self.assertEqual([e.cause for e in started(j.id) if e.type == "action.settled"], [left.id])

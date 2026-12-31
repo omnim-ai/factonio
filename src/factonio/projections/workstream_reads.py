@@ -16,17 +16,16 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
 )
 from ..foundation.validators import FULL_SHA_RE
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
-from ..metrics.card_scope import read_retry_records, without_replaced_attempts
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
+from ..metrics.card_scope import without_replaced_attempts
 from ..metrics.cards import load_card_parents
 from ..verification.merge_only import repair_cards
-from ..verification.panel import classify_phase_from_card
 from .. import ledger
-from ..verification.retry_charges import NO_RECORDS
+from ..verification.retry_charges import RetryRecords
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
-_RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha", "block_kind", "id",
+_RUN_FIELDS = ("started_at", "ended_at", "outcome", "head_sha", "block_kind", "id",
                "unreadable", "verdict", "findings", "limits")
 # What `unit_history` reads to tell what blocks a card now: crashes, the breaker's give-up, whatever replaces or clears
 # it, and each new run (`claimed`: a card can leave ``blocked`` without an ``unblocked`` event).
@@ -38,11 +37,8 @@ def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str,
     """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded, the kind of
     the block that ended it, its id, whether its metadata is ``unreadable`` (present but no JSON object; absent is not),
     its recorded Verdict with the JSON text of a non-pass one's ``findings`` and disclosed ``limits`` (scrubbed by
-    `covered_failures` before any is served) and only the budget evidence `run_spends_retry` reads: the error of a
-    crashed or reclaimed run, a crashed run's metadata) and its board insertion order (``tasks`` rowid: the same-second
+    `covered_failures` before any is served), and its board insertion order (``tasks`` rowid: the same-second
     tie-break of `rounds.card_age_key`); never served as is."""
-    error = "CASE WHEN r.outcome IN ('crashed', 'reclaimed') THEN r.error END" \
-        if "error" in table_columns(conn, "task_runs") else "NULL"
     block = "CASE WHEN r.outcome = 'blocked' THEN (SELECT CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, " \
             "'$.kind') END FROM task_events e WHERE e.run_id = r.id AND e.task_id = t.id AND e.kind IN ('blocked', " \
             "'block_loop_detected') ORDER BY e.id DESC LIMIT 1) END" if has_table(conn, "task_events") else "NULL"
@@ -50,8 +46,7 @@ def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str,
                  "ELSE 1 END"
     said = "CASE WHEN json_valid(r.metadata) THEN json_extract(r.metadata, '$.verdict') END"
     failed = f"CASE WHEN LOWER(TRIM({said})) NOT IN ('pass', 'passed') THEN json_extract(r.metadata, '$.{{}}') END"
-    rows = chunked_in_query(conn, f"SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, {error}, CASE WHEN "
-                            "r.outcome = 'crashed' THEN r.metadata END, CASE WHEN json_valid(r.metadata) THEN "
+    rows = chunked_in_query(conn, "SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, CASE WHEN json_valid(r.metadata) THEN "
                             f"json_extract(r.metadata, '$.head_sha') END, {block}, {unreadable}, {said}, "
                             f"{failed.format('findings')}, {failed.format('disclosed_limits')} FROM tasks t LEFT JOIN "
                             f"task_runs r ON r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
@@ -61,8 +56,8 @@ def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str,
     for row in rows:
         seq[str(row[0])] = int(row[1])
         if row[2] is not None:
-            head = row[8].lower() if isinstance(row[8], str) and FULL_SHA_RE.fullmatch(row[8].lower()) else None
-            values = (*row[3:8], head, row[9], row[2], bool(row[10]), *row[11:14])
+            head = row[6].lower() if isinstance(row[6], str) and FULL_SHA_RE.fullmatch(row[6].lower()) else None
+            values = (*row[3:6], head, row[7], row[2], bool(row[8]), *row[9:12])
             runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, values, strict=True)))
     return runs, seq
 
@@ -112,27 +107,15 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Op
     return out
 
 
-def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> dict[str, int]:
-    """Each workstream's upper bound on the Build executions `guard_retry_limit` budgets: every worker Build Card
-    (archived too) counts its raw run count, at least one (a Card without a run reserves one, `task_budgeted_runs`)."""
-    col, out = KANBAN_WORKSTREAM_COLUMN, dict[str, int]()
-    for row in chunked_in_query(
-            conn, f"SELECT t.{col}, t.title, t.skills, COUNT(r.id) FROM tasks t LEFT JOIN task_runs r ON "
-                  f"r.task_id = t.id WHERE t.{col} IN ({{placeholders}}) AND t.assignee = ? GROUP BY t.id",
-            list(names), suffix_params=(WORKER_PROFILE,)):
-        if classify_phase_from_card({"title": row[1], "skills": row[2]}) == "build":
-            out[str(row[0])] = out.get(str(row[0]), 0) + max(1, int(row[3]))
-    return out
-
-
 RetryRepo = tuple[Optional[dict[str, Any]], Optional[int], Optional[str]]  # registry entry, max_retries, mode
 _NO_REPO: RetryRepo = (None, None, None)
 
 
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
-                      repos: dict[str, RetryRepo], reviewed: Sequence[str] = ()) -> dict[str, RetryInputs]:
+                      repos: dict[str, RetryRepo], records: RetryRecords, histories: Mapping[str, list[ledger.Event]],
+                      reviewed: Sequence[str] = ()) -> dict[str, RetryInputs]:
     """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, or more Build
-    executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more) or a specialist rerun offer
+    attempts and specialist reruns than its ``max_retries``: no Unit can spend more) or a specialist rerun offer
     (``reviewed``): the very rows `guard_retry_limit` reads (every Card, archived too, with its body, Kanban parents and
     idempotency key; full runs; the Trail rows), in one batch over the lent connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
     (the snapshot's, start evidence first; ``None``: unknown).
@@ -141,8 +124,8 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
 
     shortcut: a workstream at its limit re-parses its Card headers here (the Thread Card read already cut them once);
     share that read's header memo if limit-reaching workstreams ever dominate a scope."""
-    rows, bound = _retry_trail(tconn, names), _build_executions_bound(kconn, names) if names else {}
-    records = read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
+    rows = _retry_trail(tconn, names)
+    bound = {n: sum(len(g.ordinary) for g in records.units(n).values()) for n in names}
     for rerun in records.reruns or ():
         bound[str(rerun["workstream"])] = bound.get(str(rerun["workstream"]), 0) + 1
 
@@ -150,8 +133,8 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         limit = repos.get(name, _NO_REPO)[1]
         return limit is None or bound.get(name, 0) > limit
 
-    histories = ledger.histories("decision.made")
-    wanted = [n for n in names if rows is not None and (n in histories or bool(rows[n]) or n in reviewed or over(n))]
+    wanted = [n for n in names if rows is not None and (any(e.type == "decision.made" for e in histories.get(n, ()))
+                                                        or rows[n] or n in reviewed or over(n))]
     if not wanted:
         return {}
     status, tasks, runs = query_workstreams_cards(Path(), workstreams=wanted, conn=kconn, include_card_fields=True)
@@ -163,8 +146,10 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
+    from ..ledger.builds import review_inputs
     for name in wanted:
-        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), records.merge_only)]
+        joined = review_inputs(dict(records.units(name)), tasks.get(name, []))
+        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(joined, records.merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
             linked=mine if tconn is None else without_replaced_attempts(mine, conn=tconn),

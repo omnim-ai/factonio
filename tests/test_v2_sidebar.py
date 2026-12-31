@@ -67,6 +67,9 @@ def _opened(cards: list[dict[str, Any]], runs: Optional[dict[str, Any]] = None, 
     builds = [c for c in cards if c["phase"] == "build"]
     live = [c for c in cards if c["status"] != "archived"]
     kw = {"repo_policies": {"acme/api": ("ask", "squash", "acme-api")}, "builds": builds, **kw}
+    if "retries" not in kw:
+        from tests._repo_fixtures import build_records
+        kw["retries"] = build_records(cards, runs)
     detail = ws.project_workstream(fx._facts(live, attempts=ws.card_attempts(live, spans), runs=runs, **kw))
     _schemas().WorkstreamDetailResponse.model_validate(detail)
     summary = ws.summary_of(detail, [])
@@ -763,7 +766,7 @@ class _Change(sr.Fx):
         self.forge.live = sr.ChangeBase("main", self.base, self.head, None)  # type: ignore[assignment]
         self.local_runs, self.seen = 0, dict[str, dict[str, Any]]()
         self.build = spawn_build_card("acme/svc", sr.WS, "U", "b", unit=sr.UNIT)["task_id"]
-        sr._complete(self.build, None, repo="acme/svc", pr_number=7, head_sha=self.head)
+        sr.complete_build(sr.WS, self.build, repo="acme/svc", pr_number=7, head_sha=self.head)
 
     def force(self, card: str, status: str) -> None:
         """The board as if a worker had moved ``card``; the edit leaves no event, so no warm read could notice it."""
@@ -787,7 +790,7 @@ class _Change(sr.Fx):
             subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "fix"], check=True)
             self.head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
             self.forge.live = sr.ChangeBase("main", self.base, self.head, None)  # type: ignore[assignment]
-        sr._complete(self.build, None, repo="acme/svc", pr_number=7, head_sha=self.head)
+        sr.complete_build(sr.WS, self.build, repo="acme/svc", pr_number=7, head_sha=self.head)
 
     def snapshot(self, ci: str = "passed", state: str = "OPEN") -> dict[str, Any]:
         from factonio.trail.gate_snapshots import capture_gate_snapshot
@@ -1127,6 +1130,8 @@ class TestRecordedRuns(unittest.TestCase):
             change.review()
             fx._fixtures()[1]._insert_cards(change.home / "kanban.db", sr.WS, [
                 {"id": "t_b2", "title": "[build] again", "status": "ready", "skill": "factonio:build", "offset": 1000, "body": stamps}])
+            from tests._repo_fixtures import record_board
+            record_board(change.home / "kanban.db", sr.WS, "acme/svc")
             for step in ("ready", "running", "blocked", "done", "merged"):
                 with self.subTest(step, stamps=stamps):
                     if step == "merged":
@@ -1219,8 +1224,9 @@ class _Walk:
     # --- what happens ---
 
     def new_build(self, cid: str, **kw: Any) -> None:
-        stamp = f"- Retry decision: `{self.decisions[-1]['id']}`\n" if self.decisions and cid not in self.merge_only else ""
-        self.build = _card(cid, "build", "ready", int(self.now), unit="u1", repo_stamp="acme/api", seq=next(self.ids), body=f"- Unit: `u1`\n{stamp}", **kw)
+        decision_id = self.decisions[-1]["id"] if self.decisions and cid not in self.merge_only else None
+        self.build = _card(cid, "build", "ready", int(self.now), unit="u1", repo_stamp="acme/api", seq=next(self.ids),
+                           body="- Unit: `u1`\n", decision_id=decision_id, **kw)
         self.cards.append(self.build)
         self.links.asked[cid] = _iso(self.now)  # type: ignore[index]
 
@@ -1464,7 +1470,12 @@ class _Walk:
             if event.type == "decision.asked":
                 at = event.data["facts"]["at"]
             history.append(replace(event, at=at))
-        records = RetryRecords(merge_only=frozenset(self.merge_only), reruns=self.reruns)
+        from tests._repo_fixtures import build_records
+        charges: dict[str, Any] = {}
+        records = build_records(self.cards, {}, charges=charges, records=RetryRecords(merge_only=frozenset(self.merge_only), reruns=self.reruns))
+        for card in self.cards:
+            if card["id"] in charges:
+                card["charge"] = charges[card["id"]].retries
         outcome = [{"id": 1, "metadata": json.dumps({"outcome": "spec_conflict", "why": "w", "recommendation": "r"})}]
         inputs = RetryInputs({"slug": "acme-api", "repo": "acme/api"}, 3, [
             c for c in (*self.cards, *self.assessments, *self.amendments) if c["id"] not in self.merge_only], self.cards,

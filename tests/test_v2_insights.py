@@ -17,6 +17,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import build_records
 from tests.test_watchdog_metrics_api import (
     _api,
     _kanban_conn,
@@ -128,7 +129,10 @@ class TestCardFacts(unittest.TestCase):
         ]
         run = {"started_at": 100.0, "ended_at": 130.0, "outcome": "completed", "metadata": "{}"}
         runs = {"b1": [run], "b2": [run, run], "b3": [run, run, run]}
-        facts = insights.card_facts(tasks, runs)
+        # Two repairs have since left the board. The three runs of b3 still date just one Build.
+        delivered = [t for t in tasks if t["id"] in runs]
+        delivered.extend({**tasks[3], "id": cid, "created_at": at} for cid, at in (("b4", 51), ("b5", 52)))
+        facts = insights.card_facts(tasks, runs, build_records(delivered, runs))
         by_kind: dict[str, list[Fact]] = {}
         for f in facts:
             by_kind.setdefault(f.kind, []).append(f)
@@ -165,11 +169,11 @@ class TestCardFacts(unittest.TestCase):
                             created=300.0, ws="ws-b", body=stamped),
                  self._task("ran-b", "[build] b", "factonio:build", created=400.0, ws="ws-b", body=stamped)]
         run = {"started_at": 600.0, "ended_at": 630.0, "outcome": "completed", "metadata": "{}"}
-        units = sorted(f for f in insights.card_facts(tasks, {"ran": [run], "ran-c": [run], "ran-b": [run]})
-                       if f.kind == "unit")
+        runs = {"ran": [run], "ran-c": [run], "ran-b": [run]}
+        units = sorted(f for f in insights.card_facts(tasks, runs, build_records(tasks, runs)) if f.kind == "unit")
         self.assertEqual(units, [Fact("unit", 300_000, "ws-b", 2.0), Fact("unit", 500_000, "ws-a", 1.0)])
 
-    def test_the_passes_among_the_cards_decide_a_charge_nobody_supplied(self):
+    def test_passes_decide_a_charge_at_admission_only(self):
         for name, ended, selected, executions in (("timely, in the same second", 100.0, "", 1.0), ("a second late", 101.0, "", 2.0),
                                                   ("selected findings", 100.0, "- Selected findings: `t_x#1`\n", 2.0)):
             tasks = [self._task("b1", "[build] a", "factonio:build", created=10.0, body=_unit_body("u1")),
@@ -179,7 +183,9 @@ class TestCardFacts(unittest.TestCase):
             done = {"started_at": 90.0, "ended_at": ended, "outcome": "completed", "metadata": json.dumps({"verdict": "pass"})}
             runs = {"b1": [{**done, "ended_at": 15.0, "started_at": 11.0, "metadata": "{}"}], "c1": [done], "v1": [done]}
             with self.subTest(name):
-                units = [f for f in insights.card_facts(iter(tasks), runs) if f.kind == "unit"]
+                records = build_records(tasks, runs)
+                self.assertFalse(any(f.kind == "unit" for f in insights.card_facts(tasks, runs)))
+                units = [f for f in insights.card_facts(iter(tasks), {}, records) if f.kind == "unit"]
                 self.assertEqual(units, [Fact("unit", 10_000, "ws-a", executions)])
 
     def test_bad_timestamps_never_date_a_fact(self):
@@ -473,6 +479,7 @@ class TestInsightsRoute(unittest.TestCase):
                                    "acme-none": {"repo": "acme/none"}}, None)
             _seed_unit_cards(home / "kanban.db", [
                 {"id": "a1", "workstream": "ws-one", "runs": [{"repo": "acme/api", "pr_number": 1}] * 2},
+                {"id": "a2", "workstream": "ws-one", "runs": [{"repo": "acme/api", "pr_number": 1}]},
                 {"id": "w1", "workstream": "ws-two", "runs": [{"repo": "acme/web", "pr_number": 2}]},
                 {"id": "p1", "workstream": "acme-web-prefixed", "runs": [{}]},
             ], now)

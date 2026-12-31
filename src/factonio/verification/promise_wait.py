@@ -83,7 +83,7 @@ def _delivery(facts: RetryFacts, build: Mapping[str, Any]) -> tuple[ReviewTarget
     ``ValueError`` when no single one is on record. The base is ``None`` when the records do not settle it."""
     known = _known(facts)
     target = delivery_target(known, build)
-    if target is None or contradicts_target(known, build, completed_run(facts.runs, build)[1], target):
+    if target is None:
         raise ValueError(f"Build {build['id']} records no single Repository, Change (or branch and base) and full head")
     try:
         return target, target.base_branch or recorded_base(known, build, target, facts.bases), \

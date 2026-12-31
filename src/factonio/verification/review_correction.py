@@ -35,14 +35,14 @@ import json
 import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-# One Foundation edge: `registries` re-exports the vocabulary names.
+from ..foundation.vocabulary import WITHHELD_BARRIER
 from ..foundation.registries import (
     RepoIdentity, barrier_text, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id,
     validate_default_branch,
 )
 # Other names come through the `panel` facade (one edge, a stable module).
 from .panel import (
-    FULL_SHA_RE, classify_phase_from_card, local_target_from_body, local_target_from_metadata, parse_json_dict, parse_unit_slug,
+    FULL_SHA_RE, classify_phase_from_card, local_target_from_body, parse_json_dict, parse_unit_slug,
 )
 from .panel_parts.refs import identity_claims
 from .panel_parts.stamps import (
@@ -225,25 +225,9 @@ def correction_handoff_message(failures: Sequence[str]) -> str:
             "Fix each one in the kanban_complete metadata, then call kanban_complete again.")
 
 
-def build_corrections(card_id: str, runs: Any) -> Optional[dict[str, Any]]:
-    """``{card_id, run_id, items}`` of the newest run of a Build Card whose metadata records a ``corrections`` list."""
-    for run in reversed(runs if isinstance(runs, (list, tuple)) else []):
-        raw = run.get("metadata") if isinstance(run, Mapping) else None
-        try:
-            meta = json.loads(raw) if isinstance(raw, str) else raw
-        except ValueError:
-            continue
-        if isinstance(meta, Mapping) and isinstance(meta.get("corrections"), list):
-            return {"card_id": card_id, "run_id": None if run.get("id") is None else str(run["id"]),
-                    "items": meta["corrections"]}
-    return None
-
-
-def repaired_ids(build: Mapping[str, Any], runs: Mapping[str, Any]) -> set[str]:
-    """The finding ids the Build's completing (newest) run reports a well-formed correction of."""
-    reported = build_corrections(str(build["id"]), list(runs.get(build["id"]) or [])[-1:]) or {"items": []}
-    return {fid for item in reported["items"] if isinstance(item, Mapping) and isinstance(item.get("finding_ids"), list)
-            and not correction_failures({"corrections": [item]}, item["finding_ids"]) for fid in item["finding_ids"]}
+def repaired_ids(build: Mapping[str, Any]) -> set[str]:
+    """Only a checked handoff can say which findings the Build corrected."""
+    return {fid for item in (build.get("handoff") or {}).get("corrections", []) for fid in item["finding_ids"]}
 
 
 # --- Selected findings: a Retry the Orchestrator requests for named findings ---------------------------------------
@@ -378,6 +362,12 @@ def repo_names(repo: Mapping[str, Any]) -> set[str]:
 
 def completed_run(runs: Mapping[Any, Any], card: Mapping[str, Any]) -> tuple[Mapping[str, Any], dict[str, Any]]:
     """``(run, metadata)`` of a ``done`` Card's newest run when that run completed, else ``({}, {})``."""
+    if "handoff" in card:
+        h = card["handoff"]
+        if not h:
+            return {}, {}
+        return {"id": card["report_id"]}, {"head_sha": h["head"], "branch": h["branch"], "repo": card["repo"],
+                                           "base_branch": h["base"], "pr_number": h["change_id"], "corrections": h["corrections"]}
     rows = runs.get(card["id"]) or []
     run = rows[-1] if rows else {}
     done = str(card.get("status") or "").strip().lower() == "done" and run.get("outcome") == "completed"
@@ -395,21 +385,16 @@ def stamped_for(body: Any, unit: Optional[str]) -> bool:
 
 
 def delivery_target(facts: FindingFacts, build: Mapping[str, Any]) -> Optional[ReviewTarget]:
-    """The target the Build's completed handoff delivered, from structured fields and its trusted header only;
-    ``None`` when any part is missing, malformed or contradictory."""
-    _, meta = completed_run(facts.runs, build)
-    repos, numbers = change_refs(meta, facts.repo)
-    stamped_repo, stamped_workstream, _ = assessment_stamps(build.get("body"))
-    repos |= {_claimed_repo(stamped_repo, facts.repo)} if stamped_repo is not None else set()
-    if repos != {registered_repo(facts.repo)} or stamped_workstream not in (None, facts.workstream) \
-            or not stamped_for(build.get("body"), facts.unit):
+    """The recorded delivery for this Unit. A duplicate has no head and delivered no change."""
+    result = build.get("handoff")
+    if not result or not result.get("head") or (build.get("repo"), build.get("workstream"), build.get("unit")) != (
+            facts.repo["repo"], facts.workstream, facts.unit):
         return None
-    if not numbers:
-        local = local_target_from_metadata(meta)
-        return None if local is None or local["base_branch"] is None else \
-            ReviewTarget(None, local["branch"], local["base_branch"], local["head_sha"])
-    number, head = numbers.pop(), _full_head(meta.get("head_sha"))
-    return None if numbers or number is None or head is None else ReviewTarget(number, None, None, head)
+    if result["change_id"] is not None:
+        return ReviewTarget(result["change_id"], None, None, result["head"])
+    if not result.get("branch") or not result.get("base"):
+        return None
+    return ReviewTarget(None, result["branch"], result["base"], result["head"])
 
 
 def round_target(evidence: Mapping[str, Any]) -> Optional[ReviewTarget]:
@@ -556,8 +541,7 @@ def recorded_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewT
     was not read back), whatever their order, age or outcome; ``ValueError`` when one is malformed."""
     said = [base for row in rows for base in _row_bases(facts, row, build, target)]
     said.append(completed_run(facts.runs, build)[1].get("base_branch"))
-    if _header_has(build.get("body"), "- Target base branch:"):
-        said.append(header_stamp(_TARGET_BASE_RE, build.get("body")) or "")  # an unreadable stamp is malformed, not absent
+    said.append(build["admission"]["base"])
     try:
         bases = {base if base is _UNREAD else validate_default_branch(base) for base in said if base is not None}
     except ValueError:
@@ -636,8 +620,10 @@ def _claim_lines(corrections: Optional[Mapping[str, Any]], marks: frozenset[str]
     if not corrections:
         return []
     items = [i for i in corrections["items"] if isinstance(i, Mapping)]
+    # Redaction at recording may have removed the Behavior Check id. Never show the other half of that claim.
     shown = [i for i in items if isinstance(i.get("finding_ids"), list)
-             and not any(names_any(str(v), marks) for v in (*i["finding_ids"], *(i.get(k) for k in CORRECTION_FIELDS)))]
+             and not any(v == WITHHELD_BARRIER or names_any(str(v), marks)
+                         for v in (*i["finding_ids"], *(i.get(k) for k in CORRECTION_FIELDS)))]
     lines = [f"- Build Card `{corrections['card_id']}`: {', '.join(_shown_id(fid) for fid in item['finding_ids'])}: "
              + "; ".join(f"{key} {_literal(_safe(item.get(key), hidden))}" for key in CORRECTION_FIELDS)
              for item in shown]
@@ -658,7 +644,7 @@ def render_review_history(lane: str, entries: Sequence[Mapping[str, Any]], repor
                           restricted_names: Optional[Sequence[str]]) -> str:
     """The ``## Prior Review History`` section of a ``lane`` Verify Card (``""`` with nothing to show): the lane's
     fixed ledger ``entries``, the unchecked coverage of its completed ``reports`` and, Code Check only, the newest
-    Build's ``corrections`` (`build_corrections`)."""
+    Build's recorded correction claims."""
     # one name set from every source report, so a basename a restricted path names anywhere is hidden everywhere
     sources = [*([r.get("metadata"), r.get("coverage")] for r in reports),
                *([e.get("evidence"), e.get("status_reports")] for e in entries), (corrections or {}).get("items")]

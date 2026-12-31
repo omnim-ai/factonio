@@ -1,4 +1,4 @@
-"""`summarize_unit_retries` charges Build Cards, never runs: the first Build of a Unit is free and a later one is free
+"""`build_history` charges Build Cards, never runs: the first Build of a Unit is free and a later one is free
 only after a Verify pass of the Build Card before it, unless it was requested for selected findings. A charge is never
 refunded."""
 
@@ -14,7 +14,8 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.verification.panel import BuildCharge, check_unit_retry_budget, summarize_unit_retries  # noqa: E402
+from factonio.verification.panel import BuildCharge, check_unit_retry_budget  # noqa: E402
+from tests._repo_fixtures import build_history  # noqa: E402
 from factonio.verification.panel_parts.stamps import specialist_stamp_line  # noqa: E402
 from factonio.verification.review_correction import selected_findings_stamp  # noqa: E402
 
@@ -43,7 +44,7 @@ def _panel(vendor: str, panel: str = "vp_1") -> str:
 
 def _retries(tasks: list[dict[str, Any]], runs: dict[str, Any], **kw: Any) -> int:
     unit = kw.pop("unit", "u")
-    return summarize_unit_retries(tasks, runs, max_retries=5, **kw)["by_unit"][unit]["retries"]
+    return build_history(tasks, runs, max_retries=5, **kw)["by_unit"][unit]["retries"]
 
 
 class TestRoundCharge(unittest.TestCase):
@@ -54,7 +55,7 @@ class TestRoundCharge(unittest.TestCase):
 
     def test_round_charge_twelve_runs_of_one_build_spend_nothing(self):
         for limit in (1, 5):
-            entry = summarize_unit_retries([_card("b1", status="running")], {"b1": TWELVE_RUNS},
+            entry = build_history([_card("b1", status="running")], {"b1": TWELVE_RUNS},
                                            max_retries=limit)["by_unit"]["u"]
             self.assertEqual((entry["run_count"], entry["card_count"], entry["executions"], entry["retries"]),
                              (12, 1, 1, 0))
@@ -124,7 +125,7 @@ class TestRoundCharge(unittest.TestCase):
                 ("another Card", [build, check, queued, other], {"c": earlier, "c2": [late_pass]}),
             ):
                 with self.subTest(first=first, later_pass=label):
-                    out = summarize_unit_retries(tasks, {"b1": [{}], **runs}, max_retries=1)
+                    out = build_history(tasks, {"b1": [{}], **runs}, max_retries=1)
                     entry = out["by_unit"]["u"]
                     self.assertEqual((entry["retries"], entry["budget_exhausted"], out["by_card"]["b2"]), (1, True, 1))
                     self.assertFalse(check_unit_retry_budget(entry, 1)[0])
@@ -203,7 +204,7 @@ class TestRoundCharge(unittest.TestCase):
     def test_round_charge_by_card_is_each_cards_own_charge(self):
         tasks = [_card("b1"), _card("c1", "verify-code"), _card("b2"), _card("c2", "verify-code"), _card("b3"),
                  _card("o1", unit="other"), _card("legacy", unit=None), _card("b4", status="ready")]
-        out = summarize_unit_retries(tasks, {"b1": TWELVE_RUNS, "c1": _said("reject") * 2, "b2": TWELVE_RUNS,
+        out = build_history(tasks, {"b1": TWELVE_RUNS, "c1": _said("reject") * 2, "b2": TWELVE_RUNS,
                                              "c2": _said("pass"), "legacy": [CRASH, CRASH]}, max_retries=5)
         self.assertEqual(out["by_card"], {"b1": 0, "c1": 0, "b2": 1, "c2": 0, "b3": 0, "o1": 0, "legacy": 0, "b4": 1})
         for entry in out["by_unit"].values():
@@ -227,7 +228,7 @@ class TestRoundCharge(unittest.TestCase):
         ):
             with self.subTest(verdict=verdict, stamp=stamp):
                 tasks = [_card("b1", stamp=one), _card("c", "verify-code"), _card("b2", stamp=stamp)]
-                out = summarize_unit_retries(tasks, {"c": _said(verdict), "b2": TWELVE_RUNS}, max_retries=1)
+                out = build_history(tasks, {"c": _said(verdict), "b2": TWELVE_RUNS}, max_retries=1)
                 self.assertEqual(out["by_card"], {"b1": 0, "c": 0, "b2": expected})
                 self.assertEqual((out["by_unit"]["u"]["retries"], out["by_unit"]["u"]["budget_exhausted"]),
                                  (expected, expected == 1))
@@ -284,8 +285,8 @@ class TestRoundReason(unittest.TestCase):
         tasks = [_card("b1", stamp=stamp), *(card for card, _ in checks), {**_card("b2", stamp=stamp), "created_at": at}]
         runs = {"b1": TWELVE_RUNS, **{card["id"]: listed for card, listed in checks}}
         charges: dict[str, BuildCharge] = {}
-        out = summarize_unit_retries(tasks, runs, max_retries=5, charges=charges)
-        self.assertEqual(out, summarize_unit_retries(tasks, runs, max_retries=5))
+        out = build_history(tasks, runs, max_retries=5, charges=charges)
+        self.assertEqual(out, build_history(tasks, runs, max_retries=5))
         self.assertEqual(charges["b1"], ("first_build", ()), "the first Build wins over any stamp")
         self.assertEqual({cid: c.retries for cid, c in charges.items()}, {cid: out["by_card"][cid] for cid in ("b1", "b2")})
         return charges["b2"]
@@ -385,14 +386,13 @@ class TestStatusExplanation(unittest.TestCase):
 
         from factonio.metrics import cards
         from factonio.orchestrator import workstream_status
-        from factonio.verification.retry_charges import RetryRecords
-
         row = {"id": "d_0123456789ab", "workstream": "ws-u", "card_id": self.B1, "evidence": {"round": {"unit": "demo"}}}
         with isolated_hermes_home(stores=True) as home:
             self._seed(home)
+            history = cards.read_retry_records()
             # A second read would see one more rerun than the first.
             with mock.patch.object(cards, "read_retry_records", side_effect=[
-                    RetryRecords(reruns=[row]), RetryRecords(reruns=[row, row])]) as read:
+                    history._replace(reruns=[row]), history._replace(reruns=[row, row])]) as read:
                 res = workstream_status(workstream="ws-u")
             entry = res["workstreams"]["ws-u"]
             charged = [r for r in entry["retry_explanation"]["units"]["demo"] if r["state"] == "charged"]

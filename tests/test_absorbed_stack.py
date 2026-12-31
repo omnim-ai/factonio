@@ -43,6 +43,9 @@ def _cards(parent: str, child: str) -> None:
             body += f"- Stack parent Change: `{REPO}#5`\n"
         _complete(card(f"[build] {unit}", body, "build"), None, repo=REPO, unit=unit, branch=f"feat/{unit}",
                   base_branch=base, head_sha=sha, pr_number=number, published_pr=f"https://github.com/{REPO}/pull/{number}")
+    from tests._repo_fixtures import record_board
+    from factonio.foundation.store_kanban import resolve_kanban_db_path
+    record_board(resolve_kanban_db_path(), WS, REPO)
     checks = {}
     for kind in ("code", "behavior"):
         check = card(f"[verify:{kind}] {REPO}#5", f"- Unit: `parent`\n- Expected HEAD SHA: `{parent}`\n", f"verify-{kind}")
@@ -184,6 +187,9 @@ def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any
                                       "head_sha": sha, "pr_number": number, "published_pr": url(repo, number),
                                       **({"published_pr": child_url} if unit != "parent" and child_url else {}),
                                       **((unit != "parent" and handoff) or {})})
+    from tests._repo_fixtures import record_board
+    from factonio.foundation.store_kanban import resolve_kanban_db_path
+    record_board(resolve_kanban_db_path(), WS, REPO)
     if verify:
         pin = verify in (True, "legacy pinned")
         checks = {}

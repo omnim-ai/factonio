@@ -7,20 +7,15 @@ import re
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
-from ..verification.panel import classify_phase_from_card, evaluate_workstream_closure, extract_pr_ref, parse_json_dict, parse_unit_slug
-from ..verification.pause import PAUSE_BLOCK_PREFIX
-from ..verification.retry_assessment import stamped_delivery_work
+from ..verification.panel import evaluate_workstream_closure, extract_pr_ref
 
 BETWEEN_UNITS = "between_units"
 # Change states that settle a started unit for manual Done (`ports.CHANGE_STATES` minus ``open``).
 SETTLED_CHANGE_STATES: tuple[str, ...] = ("merged", "closed")
 
-# The completion fields that together record a Build an earlier Change already covered (`_records_duplicate`).
-_DUPLICATE_KEYS = frozenset({"duplicate_of", "fix_commit", "verified_at", "changed_files", "pr_opened"})
 # Completion fields naming a Change or branch of the Card's own: any of them, whatever its value, contradicts that.
 _OWN_TARGET_KEYS = frozenset({"pr", "pr_number", "pr_url", "published_pr", "pr_title", "pr_body", "mr_number", "mr_url",
                               "change_id", "branch", "base_branch", "head_sha"})
-_HANDOFF_OUTCOMES = frozenset({"completed", "review_requested"})
 _REVISION = r"(?:[0-9a-fA-F]{7,40}|[0-9a-fA-F]{64})"  # recorded revisions may be abbreviated
 _REVISION_RE = re.compile(_REVISION)
 _VERIFIED_AT_RE = re.compile(rf"[!-~]+ {_REVISION}")  # `<ref> <revision>`
@@ -86,6 +81,9 @@ def workstream_closure(
     merged and no card is active; else with ``marked_done`` when a Done row exists, no card is active and none is new
     since (`_reopened`). Not closed with every unit merged and no active card: ``waiting_reason`` ``between_units``.
     Malformed input stays open."""
+    from .workstream_summary.core import local_target_landed
+    if isinstance(cards, (list, tuple)) and isinstance(merged_prs, (list, tuple)):
+        cards = [dict(c, landed=bool(c.get("handoff")) and local_target_landed(c, merged_prs)) for c in _rows(cards)]
     base = evaluate_workstream_closure(mode, cards, merged_prs, report_exists=report_exists)
     out = {**base, "waiting_reason": None}
     if mode == "investigate":
@@ -100,10 +98,8 @@ def workstream_closure(
         for card in rows:
             if not missing:
                 break
-            if card.get("status") == "done" and classify_phase_from_card(card) == "build":
-                unit = card["unit"] if "unit" in card else parse_unit_slug(card.get("body"))
-                if isinstance(unit, str):
-                    missing.discard(unit)
+            if card.get("handoff"):
+                missing.discard(card["handoff"]["unit"])
         if not missing:
             return {**out, "closed": True, "reason": "planned_units_merged"}
     if base["active_cards"] == 0 and done_row_current(rows, marks):
@@ -111,7 +107,7 @@ def workstream_closure(
     return {**out, "closed": False, "reason": None, "waiting_reason": BETWEEN_UNITS if all_merged else None}
 
 
-def _records_duplicate(meta: Mapping[str, Any]) -> bool:
+def records_duplicate(meta: Mapping[str, Any]) -> bool:
     """Does one run's ``meta`` hold the complete, well-typed duplicate record and no target of its own?"""
     prior, fix, verified = (meta.get(k) for k in ("duplicate_of", "fix_commit", "verified_at"))
     return (meta.get("pr_opened") is False and meta.get("changed_files") == [] and not _OWN_TARGET_KEYS & meta.keys()
@@ -121,18 +117,10 @@ def _records_duplicate(meta: Mapping[str, Any]) -> bool:
 
 
 def _is_duplicate_side_card(row: Mapping[str, Any]) -> bool:
-    """A done, unstamped Card whose last run completed with `_records_duplicate`, every run ended and no
-    earlier run handed off (a pause block included) or recorded anything about a Change."""
-    runs = row.get("runs") or ()
-    if row.get("status") != "done" or not runs:
-        return False
-    if stamped_delivery_work(row.get("body")) or any(r.get("ended_at") is None for r in runs):
-        return False
-    *earlier, last = runs
-    if any(r.get("outcome") in _HANDOFF_OUTCOMES or str(r.get("summary") or "").strip().startswith(PAUSE_BLOCK_PREFIX)
-           or (_DUPLICATE_KEYS | _OWN_TARGET_KEYS) & parse_json_dict(r.get("metadata")).keys() for r in earlier):
-        return False
-    return last.get("outcome") == "completed" and _records_duplicate(parse_json_dict(last.get("metadata")))
+    """Only a recorded duplicate with no delivery obligation can be set aside."""
+    admission = row.get("admission")
+    return (admission is not None and row.get("status") == "done" and bool(row.get("duplicate_of"))
+            and not row.get("handoff") and admission["unit"] is None and not admission["mandatory"])
 
 
 def duplicate_side_units(units: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> set[str]:

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import re
 import sqlite3
 import sys
@@ -22,10 +21,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
-from factonio.verification.panel import summarize_unit_retries  # noqa: E402
+from tests._repo_fixtures import build_history  # noqa: E402
+from tests._finding_builds import REPO, WS, _board, _seed, projected  # noqa: E402
 
-REPO = "acme/svc"
-WS = "acme-svc-ledger"
 SHA1, SHA2, SHA3, SHA4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
 HIDDEN = "/home/x/plugin-data/factonio/runs/ws/holdout/u1/login.md"
 SKILLS = {"build": "factonio:build", "code": "factonio:verify-code", "behavior": "factonio:verify-behavior",
@@ -33,8 +31,7 @@ SKILLS = {"build": "factonio:build", "code": "factonio:verify-code", "behavior":
 SPECIALIST = "- Specialist reviewer: `sec` (role=`{role}`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
 
 
-def card(cid: str, kind: str, n: int, *, unit: Optional[str] = "u1", status: str = "done", header: str = "",
-         ) -> dict[str, Any]:
+def card(cid: str, kind: str, n: int, *, unit: Optional[str] = "u1", status: str = "done", header: str = "") -> dict[str, Any]:
     stamp = f"- Unit: `{unit}`\n" if unit is not None else ""
     return {"id": cid, "title": f"[{kind}] {cid}", "status": status, "workstream": WS, "created_at": 100 + n,
             "skills": json.dumps([SKILLS[kind]]), "body": f"## Factonio Card\n{stamp}{header}\n## Unit\nwork\n"}
@@ -332,7 +329,8 @@ class TestLedgerRules(unittest.TestCase):
 
     def test_mechanical_receipts_take_their_build_round_and_a_later_pass_fixes_them(self):
         tasks = [card("t_b1", "build", 0), card("t_b2", "build", 1)]
-        runs = {"t_b1": [run(head_sha=SHA1)], "t_b2": [run(head_sha=SHA2)]}
+        runs = {"t_b1": [run(head_sha=SHA1, pr_number=7)], "t_b2": [run(head_sha=SHA2, pr_number=7)]}
+        tasks = projected(tasks, runs)
         rows = [receipt("d_1", "fail", ["lint", "types"], card_id="t_b1", head=SHA2), receipt("d_2", "fail", ["e"], head=SHA2),
                 receipt("d_3", "fail", ["?"], head="f" * 40), receipt("d_x", "fail", ["other"], unit="u2"),
                 receipt("d_4", "pass", [])]
@@ -392,13 +390,13 @@ class TestImplicitUnitRetrySummary(unittest.TestCase):
     def test_switch_groups_unstamped_builds_and_leaves_stamped_units_identical(self):
         tasks = [card("t_a", "build", 0), card("t_n1", "build", 1, unit=None), card("t_n2", "build", 2, unit=None)]
         runs = {"t_a": [{}, {}]}
-        legacy = summarize_unit_retries(tasks, runs, max_retries=3)
-        implicit = summarize_unit_retries(tasks, runs, max_retries=3, implicit_unit=True)
+        legacy = build_history(tasks, runs, max_retries=3)
+        implicit = build_history(tasks, runs, max_retries=3, implicit_unit=True)
         self.assertEqual(list(legacy["by_unit"]), ["u1"])
         self.assertEqual(implicit["by_unit"]["u1"], legacy["by_unit"]["u1"])
         self.assertEqual(implicit["by_unit"][None]["executions"], 2)
         self.assertEqual(implicit["by_unit"][None]["unit"], None)
-        self.assertEqual(summarize_unit_retries(tasks, runs, max_retries=3, implicit_unit=1)["by_unit"].keys(),
+        self.assertEqual(build_history(tasks, runs, max_retries=3, implicit_unit=1)["by_unit"].keys(),
                          legacy["by_unit"].keys())
 
 
@@ -539,27 +537,6 @@ def _register(home: Path, **kw: Any) -> None:
         pass
     trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, phase="define", result="spawned")
     write_spec(WS, repository=REPO)
-
-
-def _board() -> Path:
-    return Path(os.environ["HERMES_KANBAN_DB"])
-
-
-def _seed(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]]) -> None:
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing(db_path=_board()) as conn:
-        for t in tasks:
-            conn.execute("INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at) "
-                         "VALUES (?, ?, ?, 'factonio', ?, ?, ?, ?)",
-                         (t["id"], t["title"], t["body"], t["status"], WS, t["skills"], t["created_at"]))
-            for r in runs.get(t["id"], []):
-                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, error, "
-                             "metadata) VALUES (?, 'factonio', ?, ?, ?, ?, ?, ?)",
-                             (t["id"], r["outcome"], t["created_at"], r.get("ended_at", t["created_at"] + 1), r["outcome"],
-                              r.get("error"), r["metadata"]))
-            for parent in t.get("parents", ()):
-                conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, t["id"]))
 
 
 def _bodies() -> dict[str, str]:
@@ -758,7 +735,7 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
         for outcome in UNBUDGETED_RUNS:
             with self.subTest(outcome=outcome):
                 tasks, runs = self._earlier_build(outcome, "done")
-                entry = summarize_unit_retries(tasks, runs, implicit_unit=True)["by_unit"]["u1"]
+                entry = build_history(tasks, runs, implicit_unit=True)["by_unit"]["u1"]
                 self.assertEqual((entry["executions"], entry["retries"]), (1, 0))  # one Build Card
                 self.assertTrue(fl.has_build_card(tasks, "u1"))
         self.assertTrue(fl.has_build_card([card("t_b1", "build", 0, status="archived")], "u1"))
@@ -1179,7 +1156,8 @@ class TestPriorFindingsSection(unittest.TestCase):
             fl.prior_findings(ledger, "code", {})
         self.assertEqual(fl.completed_verdict_lanes(tasks, runs, unit="u1"), frozenset({"code", "behavior"}))
         self.assertEqual(fl.completed_verdict_lanes(tasks, runs, unit="u2"), frozenset())
-        self.assertEqual((fl.build_card_count(tasks, "u1"), fl.build_card_count(tasks, None)), (2, 0))
+        units = build_history(tasks, runs, implicit_unit=True)["by_unit"]
+        self.assertEqual((units["u1"]["card_count"], units.get(None, {}).get("card_count", 0)), (2, 0))
         running = [{**t, "status": "running"} if t["id"] in ("t_beh", "t_beh2") else t for t in tasks]
         self.assertEqual(fl.completed_verdict_lanes(running, runs, unit="u1"), frozenset({"code"}))
 

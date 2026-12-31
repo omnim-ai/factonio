@@ -34,7 +34,7 @@ from ..verification.retry_assessment import (
     decision_effect, newest_build_rejected, parse_promise_digest, render_amendment_card, render_assessment_card,
     repeat_reason, retry_allowance,
 )
-from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
+from ..verification.retry_charges import RetryRecords, admission_charge, build_budget, epoch_charges, unit_retries
 from ..foundation.worker_execution import definition_command
 from .common import facade, meant_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
@@ -64,7 +64,10 @@ def unit_retry_entry(repo: Mapping[str, Any], unit: Optional[str], tasks: list[d
 def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]],
                             runs: Mapping[str, Any]) -> RetryContext:
     """The `RetryContext` a Build and a specialist rerun of ``unit`` share. Must run under `kanban_spawn_lock`."""
+    from ..ledger.builds import review_inputs
+
     records = read_retry_records()
+    tasks = review_inputs(dict(records.units(workstream)), tasks)
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     tasks = repair_cards(tasks, records.merge_only)
     builds = unit_builds(tasks, unit)
@@ -73,7 +76,7 @@ def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Opti
     reruns = epoch_charges(records, workstream, unit, None if decision is None else str(decision["id"]))
     return RetryContext(limit, entry, tasks, builds, build_budget(entry, limit), decision,
                         amendment_done(tasks, decision, workstream, unit), resolved_mode(workstream, tasks, runs), reruns,
-                        answered_stamp_line(tasks, runs, records, workstream, unit, int(time.time())))
+                        records)
 
 
 def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
@@ -84,11 +87,11 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no Card,
     assessment or Retry (not when ``selected``: validated `retry_finding_ids` are the reason). Only then ``repair``
     (`gate_retry.gate_repair`) returns the refusal's next step (a ``str``) or the reason that lifts it. Returns the retry
-    entry, the decision to stamp (``None``: plain budget), the `answered_stamp_line`, the ``## Fix Inventory`` and that
-    reason, all without merge-only Builds (`merge_only.repair_cards`). An automatic ``start`` is allowed only by its own
+    entry, the governing decision (``None``: plain budget), the admission charge and that reason, all without
+    merge-only Builds (`merge_only.repair_cards`). An automatic ``start`` is allowed only by its own
     decision and never starts an assessment. Must run under `kanban_spawn_lock`.
     """
-    limit, entry, tasks, builds, budget, decision, amended, mode, reruns, answered = load_unit_retry_context(
+    limit, entry, tasks, builds, budget, decision, amended, mode, reruns, records = load_unit_retry_context(
         workstream, repo, unit, tasks, runs)
     reason = None if selected else _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision, repair)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
@@ -106,7 +109,11 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
         if not first or not any(c["id"] == first for c in tasks):
             raise ValueError("Factonio must finish the owner's first action before another Build can start.")
     if allowed:
-        return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason, "answered": answered,
+        from ..ledger.builds import UnitBuilds
+        earlier = records.units(workstream).get(unit, UnitBuilds()).ordinary
+        previous = earlier[-1].delivery.data["result"] if earlier else None
+        charge = admission_charge(tasks, runs, records, unit, previous, int(time.time()), selected)
+        return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason, "charge": charge,
                 "decision_section": decision_section(decision, runs, mode) if decision else ""}
     payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"]}

@@ -18,7 +18,7 @@ from unittest import mock
 from factonio import ledger
 from factonio.foundation.store_kanban import resolve_kanban_db_path
 from factonio.orchestrator import guarded_resume
-from tests._promise_world import SESSION, Offer, Work, World, _host, nothing_is_asked, world
+from tests._promise_world import SESSION, Offer, Work, World, _host, actions, nothing_is_asked, world
 
 NOTE = "Because the old one is used elsewhere."
 
@@ -145,7 +145,7 @@ class TestItHoldsWhenThingsGoWrong(AskedCase):
                 with w.messages():
                     self.goes_on_once(w, card)
                 self.assertEqual(self.made(j), ["b"])
-                ends = {e.data["outcome"] for e in ledger.read(j.id) if e.type == "action.settled"}
+                ends = {e.data["outcome"] for e in actions(j.id) if e.type == "action.settled"}
                 code, again = w.press(answer.action, note=NOTE)
                 self.assertEqual((ends, code, again["delivery"]), ({"done"}, 200, "done"), "a Card that went on is never reported as one that did not")
 

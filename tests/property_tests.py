@@ -1451,7 +1451,8 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
     @given(cards=st.lists(RETRY_CARD, max_size=8), limit=st.one_of(st.none(), st.integers(-1, 4), st.booleans()))
     def test_unit_retries_are_consistent_and_budgeted(self, cards: list[dict[str, Any]], limit: Any) -> None:
         tasks, runs = _retry_inputs(cards)
-        out = verification.summarize_unit_retries(tasks, runs, max_retries=limit)
+        from tests._repo_fixtures import build_history
+        out = build_history(tasks, runs, max_retries=limit)
         valid = limit if type(limit) is int and limit >= 1 else None
         self.assertEqual(out["max_retries"], valid)
         for entry in out["by_unit"].values():

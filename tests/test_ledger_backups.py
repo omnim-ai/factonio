@@ -184,10 +184,13 @@ class TestPuttingOneBack(BackupCase):
 
     def test_what_was_replaced_is_kept(self) -> None:
         files, events = set(ledger.ledger_path().parent.rglob("*.db")), self.events(ledger.ledger_path())
-        start, *asked = ledger.read(self.j.id)
+        start, attempt, action, receipt, settled, *asked = ledger.read(self.j.id)
         self.assertEqual(start.type, "request.accepted")
+        self.assertEqual([attempt.type, action.type, receipt.type, settled.type],
+                         ["attempt.started", "action.requested", "observation.recorded", "action.settled"])
+        self.assertEqual((attempt.cause, action.cause, receipt.cause, settled.cause), (start.id, attempt.id, action.id, action.id))
         self.assertEqual([e.type for e in asked], ["decision.asked"] * 3)
-        self.assertEqual(events, [start.id, *(e.id for e in asked)])
+        self.assertEqual(events, [e.id for e in (start, attempt, action, receipt, settled, *asked)])
         self.restore()
         [kept] = set(ledger.ledger_path().parent.rglob("*.db")) - files
         self.assertEqual(self.events(kept), events)

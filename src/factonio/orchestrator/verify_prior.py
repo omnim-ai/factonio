@@ -9,17 +9,16 @@ import sqlite3
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..trail import merge_only_card_ids, query_decisions_in_append_order
+from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import (
-    REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger,
+    REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_findings_ledger,
     completed_verdict_lanes, non_code_recurrences, parse_prior_findings_stamp, parse_prior_sources_stamp,
     prior_findings, prior_findings_stamp, prior_sources_stamp, recorded_findings, render_prior_findings,
-    requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section, unit_builds,
+    requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section,
     verdict_report_section,
 )
-from ..verification.merge_only import repair_cards
 from ..verification.review_correction import (
-    REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
+    REVIEW_CONTRACT_STAMP, render_review_history, requires_review_contract,
 )
 from .guards import finding_sources, linked_cards, restricted_scenario_names, unit_label
 
@@ -37,15 +36,22 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
     if status == "unreadable":
         raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; the Verify Cards' Prior Findings cannot be "
                          "assembled.")
+    from ..ledger import read
+    from ..ledger.builds import UnitBuilds, builds, review_inputs
+    groups = builds(read(workstream))
+    group = groups.get(unit, UnitBuilds())
+    tasks = review_inputs(groups, tasks)
     lanes = completed_verdict_lanes(tasks, runs, unit=unit) & set(VERIFY_LANES)
-    out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {}}
+    out: dict[str, Any] = {"code": None, "behavior": None, "builds": len(group.attempts), "history": {}}
     if lanes:
         cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
         recorded = recorded_findings(cards, runs, unit=unit)
         out.update({lane: prior_findings(ledger, lane, recorded) for lane in lanes})
-        builds, reports = unit_builds(repair_cards(cards, merge_only_card_ids()), unit), review_reports(cards, runs, unit=unit)
-        corrections = build_corrections(str(builds[-1]["id"]), runs.get(builds[-1]["id"])) if builds else None
+        reports = review_reports(cards, runs, unit=unit)
+        last = group.ordinary[-1] if group.ordinary else None
+        corrections = ({"card_id": last.card_id, "run_id": last.report.id, "items": last.report.data["corrections"]}
+                       if last and last.report and last.report.data["corrections"] else None)
         out["history"] = {lane: render_review_history(lane, ledger["entries"], reports, corrections, hidden)
                           for lane in lanes}
     return out

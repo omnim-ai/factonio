@@ -1633,12 +1633,12 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         return card
 
     def test_summarize_unit_retries_exact_counts(self):
-        from factonio.verification.panel import summarize_unit_retries
+        from tests._repo_fixtures import build_history
 
         tasks = [self._card("a", unit="u"), self._card("b", unit="u"), self._card("c", unit="u", status="cancelled"),
                  self._card("d", unit="u", status="Cancelled"), self._card("e", skill="factonio:verify-diff", unit="u")]
         runs = {"a": [{}, {}, {}], "c": [{}], "e": [{}, {}]}
-        out = summarize_unit_retries(tasks, runs, max_retries=2)
+        out = build_history(tasks, runs, max_retries=2)
         u = out["by_unit"]["u"]
         self.assertEqual(u["card_ids"], ["a", "b", "c"])
         self.assertEqual((u["card_count"], u["run_count"], u["executions"], u["retries"]), (3, 4, 3, 2))
@@ -1647,16 +1647,16 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         self.assertEqual(out["by_card"], {"a": 0, "b": 1, "c": 1, "e": 0})
         self.assertEqual((out["units_total"], out["units_with_retries"], out["total_retries"], out["total_executions"]),
                          (1, 1, 2, 3))
-        one = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}]}, max_retries=1)["by_unit"]["u"]
+        one = build_history([self._card("a", unit="u")], {"a": [{}]}, max_retries=1)["by_unit"]["u"]
         self.assertEqual((one["executions"], one["retries"], one["retries_remaining"], one["budget_exhausted"]),
                          (1, 0, 1, False))
-        self.assertEqual(summarize_unit_retries([self._card("a", unit="u")], {}, max_retries=1)["units_with_retries"], 0)
-        edge = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}, {}, {}]}, max_retries=2)["by_unit"]["u"]
+        self.assertEqual(build_history([self._card("a", unit="u")], {}, max_retries=1)["units_with_retries"], 0)
+        edge = build_history([self._card("a", unit="u")], {"a": [{}, {}, {}]}, max_retries=2)["by_unit"]["u"]
         self.assertEqual((edge["retries"], edge["retries_remaining"], edge["budget_exhausted"]), (0, 2, False))
-        multi = summarize_unit_retries([self._card("a", unit="u"), self._card("b", unit="u", workstream="t2")], {})
+        multi = build_history([self._card("a", unit="u"), self._card("b", unit="u", workstream="t2")], {})
         self.assertEqual(sorted(multi["by_unit"]), [("t", "u"), ("t2", "u")])
-        self.assertIsNone(summarize_unit_retries([], {}, max_retries=0)["max_retries"])
-        self.assertEqual(summarize_unit_retries([{"id": None}, "x", {"id": "z", "runs": 1}], {"z": ({},)})["by_card"], {"z": 0})
+        self.assertIsNone(build_history([], {}, max_retries=0)["max_retries"])
+        self.assertEqual(build_history([{"id": None}, "x", {"id": "z", "runs": 1}], {"z": ({},)})["by_card"], {"z": 0})
 
     def test_check_unit_retry_budget_boundaries(self):
         from factonio.verification.panel import check_unit_retry_budget as check

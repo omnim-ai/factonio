@@ -195,17 +195,19 @@ def read(stream: str) -> list[Event]:
             return _events(db, stream)
 
 
-def histories(event_type: str, *, unanswered_by: str | None = None) -> dict[str, list[Event]]:
+def histories(event_type: str | tuple[str, ...], *, unanswered_by: str | None = None) -> dict[str, list[Event]]:
     """One snapshot of matching streams. Skip completed streams before decoding any history on a tick."""
     with _guard() as path:
         if path is None:
             return {}
         with _snapshot(path) as db:
             withdrawn = "decision.withdrawn" if unanswered_by == "decision.made" else None
+            types = (event_type,) if isinstance(event_type, str) else event_type
+            slots = ','.join('?' for _ in types)
             rows = db.execute("SELECT * FROM events WHERE stream IN "
-                              "(SELECT stream FROM events WHERE type=? AND id NOT IN "
+                              f"(SELECT stream FROM events WHERE type IN ({slots}) AND id NOT IN "
                               "(SELECT cause FROM events WHERE type IN (?, ?) AND cause IS NOT NULL)) "
-                              "ORDER BY stream, seq", (event_type, unanswered_by, withdrawn))
+                              "ORDER BY stream, seq", (*types, unanswered_by, withdrawn))
             return {name: _history(group) for name, group in groupby(rows, key=lambda row: row[2])}
 
 

@@ -516,6 +516,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
             self.assertIn("merge", "\n".join(logs.output))
             self.assertEqual(metrics["history"], {"snapshot_count": 0, "latest_ts": None})
             self.assertIn("totals", metrics)
+            self.assertIsNone(metrics["rework"]["total_retries"])
             leaked = [w for w in caught if issubclass(w.category, ResourceWarning)]
             self.assertEqual(leaked, [], [str(w.message) for w in leaked])
 
@@ -847,6 +848,7 @@ class TestHistoryApiAndCli(unittest.TestCase):
             code, out, _ = run("metrics", "--json")
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out)["history"]["snapshot_count"], 0)
+            self.assertIsNone(json.loads(out)["rework"]["total_retries"])
 
 
 _FLOCK_HOLDER = """
@@ -1380,14 +1382,20 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            with mock.patch.object(metrics, "compute_metrics", return_value={"k": 1}) as compute, \
+            result = {"k": 1, "rework": {"total_retries": 1}}
+            with mock.patch.object(metrics, "compute_metrics", return_value=result) as compute, \
                     mock.patch.object(metrics, "record_metric_snapshot", return_value={"id": "s"}) as record, \
                     mock.patch.object(metrics, "default_kanban_db_path", return_value=db) as default:
                 self.assertEqual(metrics.capture_metrics_snapshot(trail_db=home / "t.db"), {"id": "s"})
             default.assert_called_once_with()
             compute.assert_called_once()
             self.assertEqual(compute.call_args.args, (db,))
-            self.assertEqual(record.call_args.args, ({"k": 1},))
+            self.assertEqual(record.call_args.args, ({"k": 1, "rework": {"total_retries": 1}},))
+            with mock.patch.object(metrics, "compute_metrics", return_value={"rework": {"total_retries": None}}), \
+                    mock.patch.object(metrics, "record_metric_snapshot") as unrecorded, \
+                    self.assertLogs("factonio.metrics", level="WARNING"):
+                self.assertIsNone(metrics.capture_metrics_snapshot(db, trail_db=home / "t.db"))
+                unrecorded.assert_not_called()
             with mock.patch.object(metrics, "record_metric_snapshot", side_effect=RuntimeError("boom")), \
                     self.assertLogs("factonio.metrics", level="WARNING"):
                 self.assertIsNone(metrics.capture_metrics_snapshot(db, trail_db=home / "t.db"))

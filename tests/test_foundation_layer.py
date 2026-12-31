@@ -1058,7 +1058,12 @@ class TestVerificationExtract(unittest.TestCase):
             )
             conn.commit()
             conn.close()
+            from tests._repo_fixtures import seed_build
+            for i in (0, n - 1):
+                seed_build("ten", f"t{i}", "one", repository="acme/api", created=int(now - 100), seq=i + 1)
             result = compute_metrics(db, range_key="all", trail_db=home / "trail.db", now=now)
+            self.assertEqual(result["rework"]["total_retries"], 1)
+            self.assertEqual(result["phases"]["build"]["median_seconds"], 30.0)
         self.assertEqual(result["phases"]["build"]["count"], n)
         self.assertEqual(result["rework"]["cards_with_rework"], 1)
         self.assertEqual(result["rework"]["avg_runs_per_build_card"], round((n + 1) / n, 2))

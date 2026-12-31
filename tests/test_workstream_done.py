@@ -169,7 +169,9 @@ def _status(client: Any) -> tuple[str, Optional[str]]:
 
 
 def _finish(card_id: str, pr: int) -> None:
-    """Mark a spawned card ``done`` with a run that published Change ``pr``."""
+    """Hand over the spawned Build before Hermes closes its Card."""
+    from factonio.entrypoints.agent_tools_verify_handoff import record_build
+    record_build(card_id, {"pr_number": pr, "repo": REPO, "branch": f"change-{pr}", "head_sha": "a" * 40})
     with contextlib.closing(sqlite3.connect(_board())) as conn:
         conn.execute("UPDATE tasks SET status = 'done', created_at = 150 WHERE id = ?", (card_id,))
         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "

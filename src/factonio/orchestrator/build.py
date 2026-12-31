@@ -51,7 +51,7 @@ from .common import (
     unit_line,
 )
 from ..verification.findings_ledger import parse_prior_sources_stamp, prior_sources_stamp
-from ..verification.retry_assessment import ledger_open_code_ids, retry_decision_stamp_line
+from ..verification.retry_assessment import ledger_open_code_ids
 from ..verification.review_correction import (
     RetryRoute, correction_section, mandatory_findings_stamp, parse_finding_selection, parse_mandatory_findings,
 )
@@ -179,15 +179,27 @@ def _create_build(conn: Any, replay: Optional[str], reviewed: Optional[ReviewedS
     """`create_admitted_task` of a Build; a ``reviewed`` start commits only while what it was admitted on still holds. One
     that failed before that was settled committed nothing and takes back only the branch ``created`` for it that nobody
     touched since."""
-    if reviewed is None:
+    from ..foundation.store_kanban import create_workstream_task
+    from .build_delivery import deliver
+
+    facts = card.pop("facts")
+    unit = card.pop("unit")
+    automatic = card.pop("automatic")
+    if replay:
         return create_admitted_task(conn, replay, "Build", **card)
     admitted: list[str] = []
-    try:
+
+    def create() -> str:
+        if reviewed is None:
+            return create_workstream_task(conn, **card)
         with reviewed.fence() as fence:
             def last(board: Any, card_id: str) -> None:
                 fence(board, card_id)
                 admitted.append(card_id)
-            return create_admitted_task(conn, replay, "Build", fence=last, **card)
+            return create_workstream_task(conn, fence=last, **card)
+
+    try:
+        return deliver(conn, card["workstream"], unit, card["board"], facts, create, automatic=automatic)
     except Exception:
         for made in created if not admitted else ():
             withdraw_seed(Path(repo_path).expanduser(), made)
@@ -252,12 +264,14 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     if mandatory and not parse_mandatory_findings(mandatory) == owed == list(parse_prior_sources_stamp(mandatory) or {}):
         raise ValueError("Generated Build card body: the Mandatory findings stamps do not parse back.")
     return {
-        **({"retry_decision_id": decision_id} if decision_id else {}),
+        "decision_id": decision_id, "charge": limit["charge"].retries, "reason": limit["charge"].reason,
+        "check_ids": list(limit["charge"].check_ids), "mandatory": owed,
+        "sources": {fid: list(source) for fid, source in sources.items()},
         **({"closed_workstream_override": True} if closed_override else {}),
         **(approved.evidence if approved else {}),
         **({"retry_finding_ids": finding_ids} if finding_ids is not None else {}),
     }, None, (approved.card_line if approved else "") + \
-        (retry_decision_stamp_line(decision_id) if decision_id else "") + limit["answered"] + mandatory + \
+        mandatory + \
         (selected.stamp if selected else ""), \
         limit["decision_section"] + (selected.section if selected else "") + ledger + correction_section(owed) + corrections_example(owed), \
         approved, selected
@@ -286,7 +300,7 @@ def spawn_build_card(
     ``unit`` stamps a validated `Unit` slug and enforces the unified `Retry` budget (``resolve_repo_max_retries``;
     unstamped Builds share the Workstream's implicit Unit): a repeat Build card past the budget raises
     `retry_limit.RetryLimitReached` and spawns at most one assessment Card; only the owner's recorded
-    ledger answer allows Builds past it, each stamped ``- Retry decision:``. A Retry is refused while any
+    ledger answer allows Builds past it, each recorded under that answer. A Retry is refused while any
     Verify Card of the Unit is unfinished, and its body ends with the generated ``## Findings Ledger``
     (`verification.findings_ledger`). A closed
     workstream raises unless ``allow_closed_workstream=True``. Both guards run read-only before any card,
@@ -461,6 +475,10 @@ def spawn_build_locked(
             reviewed,
             repo_path,
             created,
+            facts=dict(overrides, repo=full_repo, slug=slug, forge=repo.get("forge"), host=repo.get("host"),
+                       title=card_title, kind="build", base=target_base,
+                       seed_branch=seed_branch, stack_parent_pr=stack_parent_pr, parents=parents or []),
+            automatic=start is not None, unit=clean_unit,
             title=card_title,
             body=body,
             assignee=WORKER_PROFILE,

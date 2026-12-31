@@ -47,7 +47,7 @@ from .panel_parts.stamps import (
     panel_roster as panel_roster, panel_shortfall as _panel_shortfall, PanelRoster as PanelRoster,
     recorded_lane_ids as recorded_lane_ids,
     parse_panel_tag, parse_specialist_stamp as _parse_specialist_stamp, phase_passed as _phase_passed,
-    REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE, selected_finding_ids as _selected_finding_ids,
+    REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
     status_result as _status_result, UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
 )
 from .panel_parts.consensus import (
@@ -59,13 +59,11 @@ from .panel_parts.consensus import (
 )
 from .panel_parts.refs import (
     card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
-    agreed_change as _agreed_change, closure as _closure, counted_cards as _counted_cards,
+    agreed_change as _agreed_change, closure as _closure,
     extract_pr_ref as extract_pr_ref, identity_claims as _identity_claims, of_repository as _of_repository,
     recorded_change as recorded_change,
     merged_keys as _merged_keys, parse_json_dict, parse_json_object_or_none as parse_json_object_or_none,
-    positive_int as _positive_int, pr_ref_from_text as pr_ref_from_text, retry_entry as _retry_entry,
-    run_spends_retry as run_spends_retry,
-    task_budgeted_runs as task_budgeted_runs,
+    pr_ref_from_text as pr_ref_from_text,
 )
 
 
@@ -372,6 +370,13 @@ def card_targets(task: dict[str, Any], runs: list[dict[str, Any]], *, header: Op
     target (PR or local handoff) wins, then the Card's own identity fields. A caller that already cut the body's
     `card_header_block` passes it as ``header``.
     """
+    if "handoff" in task:
+        result = task["handoff"]
+        if not result:
+            return None, None
+        if result["change_id"] is not None:
+            return {"repo": task["repo"], "number": result["change_id"], "url": None}, None
+        return None, {"repo": task["repo"], "branch": result["branch"], "base_branch": result["base"], "head_sha": result["head"]}
     text = _card_header_block(task.get("body") if header is None else header)
     stamped = local_target_from_body(text)
     if stamped is not None:
@@ -729,7 +734,7 @@ class BuildCharge(NamedTuple):
         return int(self.reason not in ("first_build", "round_passed"))
 
 
-def _round_charge(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any], cutoff: Any) -> BuildCharge:
+def round_charge(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any], cutoff: Any) -> BuildCharge:
     """What the Verify Cards that followed a Build Card make the next Build Card (created at ``cutoff``) cost.
 
     Any recorded rejection (a required specialist's too) charges it, whatever passed later. Otherwise the newest
@@ -753,78 +758,6 @@ def _round_charge(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any], cuto
     if failing or not lanes:
         return BuildCharge("no_pass", tuple(failing))
     return BuildCharge("round_passed", tuple(sorted(cid for cid, _ in lanes.values())))
-
-
-def _build_charge(build: Mapping[str, Any], before: Optional[list[Mapping[str, Any]]], runs: Mapping[Any, Any]) -> BuildCharge:
-    """The charge of ``build``, given the round ``before`` it (that Build Card, then its Verify Cards)."""
-    if before is None:
-        return BuildCharge("first_build")
-    if _selected_finding_ids(build.get("body")):
-        return BuildCharge("selected_findings")
-    return _round_charge(before[1:], runs, build.get("created_at"))
-
-
-def summarize_unit_retries(
-    tasks: Any,
-    runs_by_task: Any,
-    *,
-    max_retries: Optional[int] = None,
-    implicit_unit: bool = False,
-    charges: Optional[dict[str, BuildCharge]] = None,
-) -> dict[str, Any]:
-    """`Retry` accounting per ``(workstream, unit)``: Build Cards are counted, never their runs.
-
-    Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one Unit per
-    ``(workstream, unit)``. The first is free; each later one is charged once unless the Unit's Verify Cards between
-    the Build Card before it and itself passed (`_round_charge`), so a caller supplying Build Cards alone shows no
-    pass. A Retry requested for named findings (`selected_finding_ids`) is charged once whatever that round's Verdict.
-    A later pass never refunds a charge. ``executions = retries + 1``, budgeted against a positive-int
-    ``max_retries`` (else ``None``); ``run_count`` stays raw. ``by_unit`` is keyed by slug when every Unit shares one
-    workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own charge: 1 for a charged Build Card, else 0.
-    Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order. ``implicit_unit``
-    also groups unstamped cards into their workstream's implicit Unit (``unit: None``); stamped Units are
-    unchanged either way. ``charges`` receives the decision behind each counted Build Card's charge.
-    """
-    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
-    limit = _positive_int(max_retries)
-    groups: dict[tuple[str, Optional[str]], list[list[Mapping[str, Any]]]] = {}  # per round: [Build, *Verify Cards]
-    by_card: dict[str, int] = {}
-    for task in _counted_cards(tasks, runs):
-        by_card[str(task["id"])] = 0
-        phase = classify_phase_from_card(task)
-        if phase not in ("build", SPECIALIST_PHASE, *VERIFY_PHASES):
-            continue
-        unit = _card_unit(task)
-        if unit is None and implicit_unit is not True:
-            continue
-        key = (str(task.get("workstream") or ""), unit)
-        if phase == "build":
-            groups.setdefault(key, []).append([task])
-        elif key in groups:
-            groups[key][-1].append(task)
-    for rounds in groups.values():
-        for before, (build, *_) in zip([None, *rounds], rounds, strict=False):
-            charge = _build_charge(build, before, runs)
-            by_card[str(build["id"])] = charge.retries
-            if charges is not None:
-                charges[str(build["id"])] = charge
-    single_workstream = len({workstream for workstream, _ in groups}) <= 1
-    by_unit: dict[Any, dict[str, Any]] = {
-        (unit if single_workstream else (workstream, unit)): _retry_entry(
-            workstream, unit, [rnd[0]["id"] for rnd in rounds], runs, limit,
-            sum(by_card[str(rnd[0]["id"])] for rnd in rounds))
-        for (workstream, unit), rounds in groups.items()
-    }
-    entries = list(by_unit.values())
-    return {
-        "max_retries": limit,
-        "by_unit": by_unit,
-        "by_card": by_card,
-        "units_total": len(entries),
-        "units_with_retries": sum(1 for e in entries if e["retries"] > 0),
-        "total_retries": sum(e["retries"] for e in entries),
-        "total_executions": sum(e["executions"] for e in entries),
-    }
 
 
 def classify_phase_from_card(card: Mapping[str, Any]) -> str:
@@ -883,7 +816,7 @@ def evaluate_workstream_closure(
         if classify_phase_from_card(card) != "build" or _card_status(card) in ("archived", "cancelled"):
             continue
         pr = _card_pr_key(card)
-        merged = pr is not None and (pr in keyed or pr[1] in repo_less)
+        merged = card.get("landed") is True or pr is not None and (pr in keyed or pr[1] in repo_less)
         key = _build_unit_key(card)
         units[key] = units.get(key, False) or merged
     merged_units = sum(1 for merged in units.values() if merged)

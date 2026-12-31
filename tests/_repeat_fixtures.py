@@ -36,6 +36,17 @@ def repeat_facts(*edits: Edit, lane: str = "code") -> Board:
         "t_v2": {"verdict": "reject", "findings": [], "prior_findings": _open("t_v1#1"), "head_sha": SHA2}}
     for edit in edits:
         edit((tasks, runs))
+    from factonio.verification.review_correction import SEED_BRANCH_RE, correction_failures, header_stamp
+    for cid, meta in runs.items():
+        if cid not in tasks or not tasks[cid]["title"].startswith("[build]"):
+            continue
+        tasks[cid]["seed_branch"] = header_stamp(SEED_BRANCH_RE, tasks[cid]["body"])
+        if meta.get("corrections"):
+            if correction_failures(meta, [F1]):
+                # A rejected claim never enters the handoff.
+                meta.pop("corrections")
+            else:
+                tasks[cid]["mandatory"] = (F1,)
     return tasks, runs
 
 
@@ -51,6 +62,12 @@ def confirmed_repeats(*edits: Edit, lane: str = "code", outcome_only: Sequence[s
     facts, metas = repeat_facts(*edits, lane=lane)
     tasks, runs = list(facts.values()), {cid: [run(**meta)] for cid, meta in metas.items()}
     runs.update({cid: [{**run(**{**metas[cid], "verdict": None}), "outcome": "changes_requested"}] for cid in outcome_only})
+    from tests._finding_builds import projected
+    runs["t_v1"][0]["id"] = 5
+    for task in tasks:
+        if task.get("mandatory"):
+            task["sources"] = {F1: ["5", SHA1]}
+    tasks = projected(tasks, runs)
     return ra.repeated_blockers(fl.build_findings_ledger(tasks, runs, [], unit="u1"), fl.review_reports(tasks, runs, unit="u1"),
                                 fl.unit_builds(tasks, "u1"), tasks, runs, repo=REPO)
 
@@ -176,12 +193,22 @@ def reran(ended: Optional[int], *edits: Edit, first: int = 11, lane: str = "code
     tasks, runs = list(facts.values()), {cid: [run(**meta)] for cid, meta in metas.items()}
     runs["t_v1"] = [{**runs["t_v1"][0], "id": 5, "ended_at": 101}, {**runs["t_v1"][0], "id": 9, "ended_at": ended}]
     runs["t_b2"] = [{"id": first, "outcome": "crashed"}, {**runs["t_b2"][0], "id": 12}]
+    from tests._finding_builds import projected
+    tasks = projected(tasks, runs)
     return ra.repeated_blockers(fl.build_findings_ledger(tasks, runs, [], unit="u1"), fl.review_reports(tasks, runs, unit="u1"),
                                 fl.unit_builds(tasks, "u1"), tasks, runs, repo=REPO)
 
 
 def _issued(value: str) -> Edit:
-    return _header("t_b2", f"- Prior finding sources: {value}")
+    def issue(board: Board) -> None:
+        repair = board[0]["t_b2"]
+        _header("t_b2", f"- Prior finding sources: {value}")(board)
+        try:
+            sources = fl.parse_prior_sources_stamp(repair["body"]) or {}
+        except ValueError:
+            sources = {}
+        repair["sources"] = {fid: list(pair) for fid, pair in sources.items()}
+    return issue
 
 
 def _told(run_id: int) -> str:
@@ -243,11 +270,13 @@ class TestRepeatedBlockerCore(unittest.TestCase):
                 ("no recorded run", [], reran(101, _issued(f"`{F1}`=none@`{SHA1}`"))),
                 ("stamped without the id", [], reran(101, _issued("none"))),
                 ("a malformed stamp", [], reran(101, _issued(current), _issued(current))),
-                ("unstamped, rerun ended before the repair was issued", [F1], reran(101)),
+                ("without a recorded source even an earlier run proves nothing", [], reran(101)),
+                ("admission records the earlier run", [F1], reran(101, _issued(current))),
                 ("unstamped, tied", [], reran(102)), ("unstamped, ended later", [], reran(103)),
                 ("unstamped, end unknown", [], reran(None)),
                 ("unstamped, first attempt began before the rerun", [], reran(101, first=7)),
-                ("unstamped, its evidence names the selected run", [F1], reran(101, _body(_told(5) + _told(9)))),
+                ("prose alone names the selected run", [], reran(101, _body(_told(5) + _told(9)))),
+                ("an edit cannot replace the issued source", [F1], reran(101, _issued(current), _body(_told(9) + _told(5)))),
                 ("unstamped, its evidence names the replaced run", [], reran(101, _body(_told(9) + _told(5)))),
                 ("unstamped, evidence cannot settle a tie", [], reran(102, _body(_told(9)))),
                 ("behavior, selected run", [F1], reran(102, _issued(current), lane="behavior")),

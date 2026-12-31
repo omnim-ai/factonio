@@ -49,7 +49,6 @@ from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail
 from ..trail.reserved_rows import round_links_on
-from ..verification.retry_charges import NO_RECORDS
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
 from .work_facts import last_activity, reviewed_digest, work_facts
@@ -682,7 +681,8 @@ def _facts(ws: str, record: PlanRecord, result: Mapping[str, Any], registry: Map
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
-                   index: specialists.RosterIndex, plans: Mapping[str, PlanRecord], reads: Optional[dict[str, ReadSet]] = None,
+                   index: specialists.RosterIndex, plans: Mapping[str, PlanRecord], histories: Mapping[str, list[Event]],
+                   reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
                    reviewed: Optional[dict[str, specialists.Reviewed]] = None,
                    published: PublishBases = NO_PUBLISH_BASES) -> dict[str, WorkstreamView]:
@@ -693,7 +693,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys, unread, snapshots = dict[str, Any](), set[str](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
-    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live, plans=plans,
+    records = read_retry_records(conn=tconn, events=histories)
+    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live, plans=plans, records=records,
                                   gate_targets=gates, summary_keys=keys, summary_unread=unread, status_shares=shares, closure_inputs=snapshots)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
@@ -706,10 +707,10 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans, remotes = ledger.human_counts_on(tconn, names), stack_parent.registered(registry)
     metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
-    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
+    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, records, histories, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
     links = round_links_on(tconn, names)
-    batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
+    batch: dict[str, WorkstreamFacts] = {}
     for ws in names:
         mine = by_ws.get(ws, [])
         if reads is not None:
@@ -877,7 +878,7 @@ def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Co
     tanchors = trail_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
     return (names, focused, names_all, {n: format_version(*maxima[n]) for n in names_all},
             {n: (kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0]) for n in names_all},
-            {n: governing_plan(histories.get(n, [])) for n in names_all})
+            {n: governing_plan(histories.get(n, [])) for n in names_all}, histories)
 
 
 def _scope(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
@@ -926,7 +927,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 audited = ledger.flagged_on(tconn, registry, only) if flagged is None else flagged  # one Workstream's: never shared
                 # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
-                names, focused, names_all, versions, anchors, plans = _scope(kconn, tconn, mark, scope_key, tokens)
+                names, focused, names_all, versions, anchors, plans, histories = _scope(kconn, tconn, mark, scope_key, tokens)
                 fp, lin = mark.fingerprints(), mark.lineage()
                 shared, local = ledger.view_anchors(names_all) if fp["e"] != ABSENT else (None, {})
                 extra = (fp["c"], fp["r"], shared, lin["ki"], lin["ti"], paths, roots)
@@ -947,7 +948,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 def compute(own: list[str]) -> dict[str, Any]:
                     names_own = [n for n in own if n != _STATUS_SHARES]
                     out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                        o, registry, versions, roots, kconn, tconn, live, audits, index, plans, reads, shares, specs, reviewed, published)) \
+                        o, registry, versions, roots, kconn, tconn, live, audits, index, plans, histories, reads, shares, specs, reviewed, published)) \
                         if kconn is not None and names_own else {}
                     fresh_views.update(out)
                     if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it

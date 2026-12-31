@@ -94,15 +94,36 @@ class TestDirectSpecAtStart(unittest.TestCase):
             self.assertEqual(define["phase"], "define")
             self.assertFalse(Path(define["spec_path"]).exists())  # Define still authors its own Specification
 
+    def test_an_unrecordable_request_never_starts_its_build(self) -> None:
+        from factonio import ledger
+        from factonio.orchestrator import start_workstream
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, _ = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            before = _task_count()
+            with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("unavailable")):
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    start_workstream("acme/svc", REQUEST, mode="quick")
+            self.assertEqual((_task_count(), _trail_rows("start_workstream")), (before, []))
+            self.assertEqual(ledger.histories("attempt.started"), {})
+            started = start_workstream("acme/svc", REQUEST, mode="quick")
+            self.assertEqual(ledger.read(started["workstream"])[0].type, "request.accepted")
+
     def test_retry_keeps_an_amendment_and_a_colliding_request_is_refused(self) -> None:
         with isolated_hermes_home(stores=True) as home:
             repo, _, _ = _feature_repo(home, harness=False)
             _register_repo(repo)
             run = _cli()
-            spec = Path(_start(run, REQUEST, "--mode", "quick", "--title", "Rows")["spec_path"])
+            from factonio import ledger
+            first = _start(run, REQUEST, "--mode", "quick", "--title", "Rows")
+            recorded = ledger.read(first["workstream"])
+            spec = Path(first["spec_path"])
             amended = spec.read_text(encoding="utf-8") + "\n## Amendment\n- Also keep the header row.\n"
             spec.write_text(amended, encoding="utf-8")
-            _start(run, REQUEST, "--mode", "quick", "--title", "Rows")
+            again = _start(run, REQUEST, "--mode", "quick", "--title", "Rows")
+            self.assertEqual(again["task_id"], first["task_id"])
+            self.assertEqual(ledger.read(first["workstream"]), recorded)
             self.assertEqual(spec.read_text(encoding="utf-8"), amended)
             before = _task_count()
             code, out, _ = run("start", "acme/svc", "Something else entirely.", "--mode", "quick", "--title", "Rows",
@@ -153,7 +174,7 @@ class TestDirectSpecRequestIdentity(unittest.TestCase):
                     spec.write_text(amended, encoding="utf-8")
                     retry = _start(run, original, *argv, "--title", title)
                     self.assertEqual((retry["phase"], retry["workstream"]), ("build", ws))
-                    self.assertNotEqual(retry["task_id"], first["task_id"])
+                    self.assertEqual(retry["task_id"], first["task_id"])
                     self.assertEqual(spec.read_text(encoding="utf-8"), amended)
                     colliding = {
                         "title only": title,

@@ -316,7 +316,7 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
         from unittest import mock
         from factonio.metrics.workstream_summary import units as mu
         from factonio.projections import workstreams as ws
-        from tests.test_v2_workstreams import _facts
+        from tests.test_v2_retry_history import _facts
 
         n = 32
         cards, rows = [], []
@@ -382,7 +382,7 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
         from unittest import mock
         from factonio.metrics.workstream_summary import units as mu
         from factonio.projections import unit_history as uh, workstreams as ws
-        from tests.test_v2_workstreams import _facts
+        from tests.test_v2_retry_history import _facts
 
         for phase, verdict in (("verify-code", "reject"), ("verify-behavior", "inconclusive")):
             with self.subTest(phase=phase, verdict=verdict):
@@ -424,7 +424,8 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
         import dis
         import types
         from factonio.projections import workstream_units as wu, workstreams as ws
-        from tests.test_v2_workstreams import PANEL, _facts
+        from tests.test_v2_retry_history import _facts
+        from tests.test_v2_workstreams import PANEL
 
         def _codes(code):
             yield code

@@ -118,7 +118,9 @@ def unit_cards(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
     """The Build and ledger-lane Verify Cards stamped ``unit`` (``None``: unstamped), input order, with ``phase``."""
     out: list[dict[str, Any]] = []
     for task in tasks if isinstance(tasks, (list, tuple)) else []:
-        if not isinstance(task, Mapping) or task.get("id") is None or parse_unit_slug(task.get("body")) != unit:
+        if not isinstance(task, Mapping) or task.get("id") is None:
+            continue
+        if (task["unit"] if "unit" in task else parse_unit_slug(task.get("body"))) != unit:
             continue
         projected = {**task, "phase": classify_phase_from_card(task)}
         if projected["phase"] == "build" or card_lane(projected) is not None:
@@ -438,11 +440,8 @@ def _build_heads(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, 
                  rounds: Mapping[str, int]) -> dict[str, int]:
     heads: dict[str, int] = {}
     for card in cards:
-        runs = runs_by_task.get(card["id"])
-        for run in runs if card["phase"] == "build" and isinstance(runs, (list, tuple)) else []:
-            sha = _full_sha(parse_json_dict(run.get("metadata") if isinstance(run, Mapping) else None).get("head_sha"))
-            if sha is not None:
-                heads[sha] = rounds[str(card["id"])]
+        if card["phase"] == "build" and card.get("handoff"):
+            heads[card["handoff"]["head"]] = rounds[str(card["id"])]
     return heads
 
 
@@ -679,19 +678,10 @@ def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> lis
              "coverage": v["meta"].get("coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
 
 
-def repair_saw(build: Mapping[str, Any], runs: Sequence[Any], report: Mapping[str, Any], finding_id: str) -> bool:
-    """Was the Retry ``build`` issued for ``finding_id`` of the run ``report`` (`review_reports`) selects now (`_seen`)?
-    An older Card without a source stamp is read by its creation and first run, unless its own evidence names another."""
-    stamp, first = _card_stamp(parse_prior_sources_stamp, build), runs[0] if runs else {}
-    told = re.search(rf"^#### `{re.escape(finding_id)}`\n- group: .*\n- source: (.*), finding [0-9]+;",
-                     str(build.get("body")).rpartition(f"\n{EVIDENCE_HEADING}\n")[2], re.M) if stamp is None else None
-    return (told is None or told[1] == _source_ref({k: report[k] for k in ("card_id", "run_id")})) and _seen(
-        {"sources": stamp, "created": build.get("created_at"), "run": first}, report, finding_id)[0] == "bound"
-
-
-def build_card_count(tasks: Any, unit: Optional[str]) -> int:
-    """How many Build Cards ``unit`` has (archived ones included): more than one means a Retry is being verified."""
-    return sum(1 for c in unit_cards(tasks, unit) if c["phase"] == "build")
+def repair_saw(build: Mapping[str, Any], report: Mapping[str, Any], finding_id: str) -> bool:
+    """Only the source run and head recorded at admission can bind a repair to this review."""
+    sources = build["admission"].get("sources", {})
+    return report["run_id"] is not None and sources.get(finding_id) == [report["run_id"], report["head_sha"]]
 
 
 def recorded_findings(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> dict[str, Any]:

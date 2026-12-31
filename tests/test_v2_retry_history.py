@@ -27,10 +27,24 @@ from factonio.projections import workstreams as ws  # noqa: E402
 from factonio.projections.workstream_reads import load_runs, load_stop_events  # noqa: E402
 from factonio.trail import receipt_history_from_trail  # noqa: E402
 from tests.test_v2_workstreams import (  # noqa: E402
-    API, OTHER_SHA, SHA, T0, _card, _client, _facts, _gate, _home, _kinds, _pr, _schemas, _verified_pr_unit,
+    API, OTHER_SHA, SHA, T0, _card, _client, _facts as _board_facts, _gate, _home, _kinds, _pr, _schemas, _verified_pr_unit,
 )
 
 MANUAL_RECLAIM = "manual_reclaim: switched model"
+
+
+def _facts(cards: list[dict[str, Any]], **kw: Any) -> ws.WorkstreamFacts:
+    from factonio.ledger.builds import builds
+    from factonio.verification.retry_charges import RetryRecords
+    from tests._repo_fixtures import seed_build
+
+    history: list[Any] = []
+    for i, card in enumerate(cards, 1):
+        if card["phase"] == "build":
+            seed_build("ws-a", card["id"], card.get("unit"), repository="acme/api",
+                       created=int(card.get("created_at") or 0), seq=i, events=history)
+    kw.setdefault("retries", RetryRecords(histories={"ws-a": builds(history)}))
+    return _board_facts(cards, **kw)
 
 
 def _run(start: Any, end: Optional[float] = None, outcome: Optional[str] = "completed", **kw: Any) -> dict[str, Any]:
@@ -480,9 +494,11 @@ class TestThinReads(unittest.TestCase):
                          "VALUES (?, ?, ?, ?, ?, ?)", rows)
         got, seq = load_runs(conn, ["ws-a"])
         self.assertEqual((list(got), seq), (["t_1"], {"t_1": 1}))
-        self.assertEqual([(r["outcome"], r["error"], r["metadata"]) for r in got["t_1"]],
-                         [("crashed", "boom", '{"exit_kind": "x"}'), ("completed", None, None),
-                          ("reclaimed", MANUAL_RECLAIM, None)])
+        self.assertEqual([(r["outcome"], r["id"]) for r in got["t_1"]],
+                         [("crashed", 1), ("completed", 2), ("reclaimed", 3)])
+        for row in got["t_1"]:
+            self.assertNotIn("error", row)
+            self.assertNotIn("metadata", row)
 
     def test_receipt_history_needs_a_lent_connection_and_tolerates_a_store_without_decisions(self):
         keep = lambda *_: True  # noqa: E731
@@ -836,7 +852,8 @@ class TestRetryHistoryOnARealBoard(unittest.TestCase):
                          {"published_pr": URL, "pr_number": 42, "repo": "demo/app"}, {"pr_number": 7}):
                 with self.subTest(meta=meta):
                     self.board.edit("UPDATE tasks SET status = 'ready' WHERE id = ?", retry)
-                    review._complete(retry, meta)
+                    with self.assertRaisesRegex(ValueError, "pull request|Repository|head_sha"):
+                        review._complete(retry, dict(meta, head_sha=SHA) if "published_pr" in meta else meta)
                     seen = self.board.surfaces()
                     self.assertEqual((seen["targets"][retry], seen["repo"]), (None, ("acme/svc", "acme/svc")))
 

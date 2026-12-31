@@ -49,9 +49,11 @@ class RetryBoard(review.FindingRetryCase):
         repo, head = review.TestFindingRetryBinding.local_repo(self, home)  # type: ignore[arg-type]
         first = {"branch": "feat/x", "base_branch": "main"}
         review_1 = self.rejecting_round(str(self.spawned()["task_id"]), head, first, first, ["one", "two"])
-        out = self.spawned(seed_branch="feat/x", parents=[review_1])
-        branch, owed = str(out["branch_name"]), [f"{review_1}#1", f"{review_1}#2"]
-        review._git(repo, "checkout", "-q", branch)
+        # A replacement branch, not another head of the same change: a repeated
+        # blocker on the latter would rightly stop here for assessment.
+        out = self.spawned(parents=[review_1])
+        branch, owed = "feat/replacement", [f"{review_1}#1", f"{review_1}#2"]
+        review._git(repo, "checkout", "-q", "-b", branch, "feat/x")
         review._write(repo, "a.py", "a = 3\n")
         head = review._commit_all(repo, "round 2")
         review._git(repo, "checkout", "-q", "main")
@@ -60,7 +62,7 @@ class RetryBoard(review.FindingRetryCase):
                  {"id": owed[1], "status": "open" if carried else "fixed", "evidence": "ran it"}]
         review_2 = self.rejecting_round(
             str(out["task_id"]), head, second, {"change_id": 7} if published else second, ["three"] if linked else [],
-            corrections=[{"finding_ids": owed[:1], "scope": "s", "proof": "p"}], prior_findings=prior,
+            corrections=[{"finding_ids": owed, "scope": "s", "proof": "p"}], prior_findings=prior,
             review_linked=review_linked)
         retry = str(self.spawned(**({"parents": [review_2]} if linked else {}),
                                  **({"seed_branch": branch} if linked and review_linked and not published else {}))["task_id"])

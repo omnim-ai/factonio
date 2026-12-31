@@ -25,7 +25,7 @@ from ..config.config import contract_version_path, get_root_hermes_home_path
 from ..foundation.confined_fs import open_parent
 from ..foundation.host_bindings import CardFence
 from ..foundation.run_files import intact_version
-from ..foundation.store_kanban import resolve_kanban_db_path
+from ..foundation.store_kanban import board_id as board_id
 from ..foundation.validators import validate_workstream_slug
 from ..harness.checked_directory import open_checked_dir, publish_new_file
 from ..verification.use_cases import ACCEPTANCE_DOCUMENT
@@ -79,7 +79,7 @@ def _starts_with(path: Path, prefix: bytes) -> bool:
     return _read_regular_prefix(path, len(prefix)) == prefix
 
 
-def _request_record(request: str) -> str:
+def request_record(request: str) -> str:
     """The first line of a direct Build Specification: the digest of the owner's original (stripped) request, which
     identifies a retried start without reading the request back from document text."""
     digest = hashlib.sha256(request.strip().encode("utf-8")).hexdigest()
@@ -94,7 +94,7 @@ def render_direct_spec(request: str, *, title: str, mode: str, workstream: str) 
     fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", body)), default=0))
     heading = " ".join(title.split()) or workstream
     return (
-        f"{_request_record(request)}\n"
+        f"{request_record(request)}\n"
         f"# {heading}\n\n"
         "## Goals and acceptance criteria\n\n"
         f"The owner's full request below, verbatim, is the Goals and Acceptance Criteria of this direct Build "
@@ -112,7 +112,7 @@ def publish_direct_spec(path: Path, request: str, *, title: str, mode: str, work
     symlink. ``False`` when ``path`` already exists with this exact request's record as its first line (a retried start; any amendment is kept). Raises ``ValueError`` (no Card is created) for
     any other existing entry, which is never overwritten or merged, or for a failed write."""
     if os.path.lexists(path):
-        if _starts_with(path, f"{_request_record(request)}\n".encode("utf-8")):
+        if _starts_with(path, f"{request_record(request)}\n".encode("utf-8")):
             return False
         raise ValueError(
             f"Workstream `{workstream}` already has a Specification `{path}` that records a different request; it is "
@@ -229,9 +229,10 @@ def amendment_fence(plan: Plan, reason: str, unit: str | None, fence: CardFence 
     return recorded
 
 
-def board_id(board: Optional[str] = None) -> str:
-    """What a record says instead of the path of its board."""
-    return hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
+def record_request(stream: str, board: Optional[str], **accepted: Any) -> None:
+    """Keep the original request and the board it belongs to for later plan revisions."""
+    accepted["board"] = board_id(board)
+    ledger.append(stream, lambda _: [ledger.New("request.accepted", "orchestrator", accepted)])
 
 
 def _contract_side(stream: str, submission: ledger.Event | None) -> Gap | Version:

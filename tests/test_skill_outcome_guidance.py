@@ -999,7 +999,15 @@ _BOARD_READS = {"linked_cards": lambda _board, cards: cards, "restricted_scenari
 def code_card(tasks: list[dict[str, Any]], runs: dict[str, Any], sha: str) -> str:
     """A Code Check Card body as `verify_round_inputs` + `lane_body` assemble it, its board reads served ``tasks`` and
     ``runs`` (no kanban.db, Card links or scenario listing)."""
-    with mock.patch.multiple(vp, resolve_kanban_db_path=lambda _board: None, **_BOARD_READS, query_workstream_cards=lambda _db, workstream: ("ok", tasks, runs)):
+    from tests._repo_fixtures import seed_build
+    events: list[Any] = []
+    for i, task in enumerate(tasks):
+        if "factonio:build" in task["skills"]:
+            last = (runs.get(task["id"]) or [{}])[-1]
+            seed_build("w", task["id"], "u1", repository="acme/kiln", created=task["created_at"], seq=i + 1,
+                       handoff=json.loads(last["metadata"]) if last else None, events=events)
+    with mock.patch("factonio.ledger.read", return_value=events), mock.patch.multiple(
+            vp, resolve_kanban_db_path=lambda _board: None, **_BOARD_READS, query_workstream_cards=lambda _db, workstream: ("ok", tasks, runs)):
         inputs = vp.verify_round_inputs("w", None, "u1")
     return vp.lane_body(inputs, "code", lambda stamp: f"## Factonio Code Check Card\n- Unit: `u1`\n- Expected HEAD "
                         f"SHA: `{sha}`\n{stamp}", "\n## Information Barrier\nAudit the diff against `spec.md`.\n")

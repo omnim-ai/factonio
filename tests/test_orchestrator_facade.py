@@ -25,7 +25,7 @@ SUBMODULES = (
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "review_questions", "run_documents", "driver",
     "plan_review", "plan_checkpoint", "plan_questions", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
     "delivery", "land_questions", "merge_only", "mechanical_stamp", "worker_questions", "actions", "decisions", "handoffs", "publish_questions",
-    "specialist_rerun", "rerun_target", "plan_submission",
+    "specialist_rerun", "rerun_target", "plan_submission", "build_delivery",
 )
 SEAMS = {
     "review_rerun", "ReviewForgeUnproven",
@@ -104,7 +104,7 @@ LEGACY_REEXPORTS = {
     "verification.panel": (
         "BEHAVIOR_CHECK_MODE_FULL", "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts",
         "card_targets", "check_unit_retry_budget", "evaluate_workstream_closure", "expected_panel_lane_ids",
-        "load_panel_lanes", "parse_unit_slug", "parse_workstream_mode", "summarize_panel", "summarize_unit_retries",
+        "load_panel_lanes", "parse_unit_slug", "parse_workstream_mode", "summarize_panel",
         "valid_mechanical_checks_receipt",
     ),
     "foundation.vocabulary": ("MECHANICAL_VERIFY_DECISION", "canonical_glossary_phase"),
@@ -139,11 +139,11 @@ class TestFacadeSurface(unittest.TestCase):
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
         self.assertEqual(len(PUBLIC), 30)
-        self.assertEqual(len(reexports), 85)
+        self.assertEqual(len(reexports), 84)  # Card-derived retry summaries are no longer public.
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 131)
+        self.assertEqual(len(orchestrator.__all__), 130)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name

@@ -816,7 +816,8 @@ class TestDefineHandoffGate(unittest.TestCase):
                 "\n## Request\nx\n"))
             other = kb.create_task(conn, title="plain card")
         self.assertEqual(self._failed(self._complete(arena)), ["outputs_undeclared"])
-        for card_id in (quick["task_id"], other, "t_missing"):
+        self.assertIsNone(self._complete(quick["task_id"], {**self.clean, "metadata": {"branch": "fix", "head_sha": "a" * 40}}))
+        for card_id in (other, "t_missing"):
             with self.subTest(card=card_id):
                 self.assertIsNone(self._complete(card_id))
         self.assertIsNone(self.hook(tool_name="kanban_complete", args=self.clean))
@@ -1642,7 +1643,9 @@ class TestRoleDriftGuard(unittest.TestCase):
 
         with connect_closing() as conn:
             build = kb.create_task(conn, title="[build] unit", skills=["factonio:build"], body="## Factonio Build Card\n",
-                                   workspace_kind="dir", workspace_path=str(self.workspace))
+                                   tenant="ws-build", workspace_kind="dir", workspace_path=str(self.workspace))
+            from tests._repo_fixtures import seed_build
+            seed_build("ws-build", build, None, repository="acme/sample", created=1, seq=1)
             shared = kb.create_task(conn, title="[define] shared checkout", workspace_kind="dir",
                                     workspace_path=str(self.workspace))
         (self.workspace / "README.md").write_text("edited\n")
@@ -1650,8 +1653,11 @@ class TestRoleDriftGuard(unittest.TestCase):
         with mock.patch.object(self.dg, "run_git_ro", side_effect=AssertionError("git ran")), \
                 mock.patch.object(self.dg, "read_task_row", wraps=self.dg.read_task_row) as opened:
             for card in (build, shared, self._start("quick"), "t_missing"):
-                for tool in ("terminal", "read_file", "kanban_complete"):
+                for tool in ("terminal", "read_file"):
                     self.assertIsNone(self._call(card, tool), (card, tool))
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card}):
+                    args = {"metadata": {"branch": "fix", "head_sha": "a" * 40}}
+                    self.assertIsNone(self.hook(tool_name="kanban_complete", args=args), card)
             self.assertEqual(opened.call_count, 4)
             self.assertIsNone(self.hook(tool_name="terminal", args={}))
             self.assertEqual(opened.call_count, 4)

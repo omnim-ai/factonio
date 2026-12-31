@@ -55,7 +55,8 @@ def _run_id(card_id: str) -> int:
 
 
 def _events(kind: str) -> list[ledger.Event]:
-    return [e for e in ledger.read(WS) if e.type == kind]
+    from tests._promise_world import actions
+    return [e for e in (actions(WS) if kind.startswith("action.") else ledger.read(WS)) if e.type == kind]
 
 
 def _pins(action: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -116,12 +117,11 @@ class _Case(unittest.TestCase):
     def build(self, unit: str | None = "u1", **extra: Any) -> dict[str, Any]:
         return _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Again", body="Fix", unit=unit, **extra)
 
-    def assess(self, mode: str = "feature", unit: str | None = "u1") -> str:
+    def assess(self, mode: str = "feature", unit: str | None = "u1", *, delivery: dict[str, Any] | None = None) -> str:
         _mode(mode)
         if mode == "feature":
             _seed([_define_card()], {})
-        at_limit(unit=unit)
-        sql("UPDATE task_runs SET metadata = ? WHERE task_id = 't_b2'", json.dumps(DELIVERY))
+        at_limit(unit=unit, delivery=delivery)
         return str(self.build(unit)["retry_limit"]["assessment_task_id"])
 
     def ready(self, mode: str = "feature", unit: str | None = "u1", **meta: Any) -> str:
@@ -973,7 +973,7 @@ class TestSidebarRetryWrite(_Case):
 
     def assert_coherence(self, delivered: dict[str, Any], coherent: list[tuple[dict[str, Any], str]],
                          broken: list[tuple[str, dict[str, Any], str]]) -> None:
-        cid = self.assess()
+        cid = self.assess(delivery=delivered)
         _complete(cid, _full_fix(cid))
         said = {"t_b2": delivered, "t_c2": {"verdict": "reject", "findings": ["x"], "head_sha": SHA2}}
         for name, data in said.items():
@@ -981,8 +981,12 @@ class TestSidebarRetryWrite(_Case):
         for name, claims, header in broken:
             with self.subTest(card=name, claims=claims, header=header):
                 self.rewrite(name, {**said[name], **claims}, header)
-                self.assertIsNone(question(WS, cid))
-                self.assertEqual(self.api.inbox(), [])
+                if name == "t_b2":
+                    self.assertEqual(question(WS, cid).asked.data["facts"]["target"]["pr_number"], 7)
+                    self.assertEqual(len(self.api.inbox()), 1)
+                else:
+                    self.assertIsNone(question(WS, cid))
+                    self.assertEqual(self.api.inbox(), [])
                 self.rewrite(name, said[name])
         for claims, header in coherent:
             with self.subTest(coherent=claims, header=header):
@@ -1042,8 +1046,7 @@ class TestSidebarRetryWrite(_Case):
 
     def test_storage_binds_a_local_branch_and_a_round_known_only_by_its_receipt(self):
         with self.home(), mock.patch.object(repair_questions, "git_read", return_value=SHA2):
-            cid = self.assess()
-            self.rewrite("t_b2", {"branch": "feat/x", "base_branch": "main", "head_sha": SHA2, "repo": REPO})
+            cid = self.assess(delivery={"branch": "feat/x", "base_branch": "main", "head_sha": SHA2, "repo": REPO})
             sql("DELETE FROM task_runs WHERE task_id = 't_c2'")
             sql("DELETE FROM tasks WHERE id = 't_c2'")
             trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
@@ -1087,6 +1090,10 @@ class TestSidebarRetryWrite(_Case):
                 body = _pins(self.api.offers()["different_approach"])
                 self.changes(cid)[name]()
                 before = ledger.read(WS)
+                if name in {"delivered head", "other Change", "target no longer provable"}:
+                    self.assertEqual(self.api.post(body).status_code, 201)
+                    self.assertEqual(_events("decision.made")[0].cause, body["question"])
+                    continue
                 self.refused(body)
                 if name == "Specification":
                     self.assertEqual(ledger.read(WS), before)
@@ -1118,7 +1125,23 @@ class TestSidebarRetryWrite(_Case):
             with self.subTest(name), self.home():
                 cid = self.ready()
                 body = _pins(self.api.offers()["different_approach"])
-                if name == "Specification":
+                if name in {"delivered head", "other Change", "target no longer provable", "newer Build"}:
+                    prepare, change = decisions._prepare_answer, self.changes(cid)[name]
+
+                    def intervene(*args: Any, original: Any = prepare, edit: Any = change) -> Any:
+                        prepared = original(*args)
+                        edit()
+                        return prepared
+
+                    with mock.patch.object(decisions, "_prepare_answer", intervene):
+                        result = self.api.post(body)
+                    if name == "newer Build":
+                        self.assertEqual(result.status_code, 409)
+                        self.assertEqual(_events("decision.made"), [])
+                    else:
+                        self.assertEqual(result.status_code, 201)
+                        self.assertIn(self.started(result.json()["decision_id"]), _cards())
+                elif name == "Specification":
                     # A submitted plan changes the ledger itself. The conditional append
                     # must now refuse the answer, not commit it and refuse delivery later.
                     from factonio.orchestrator.handoffs import check_questions
@@ -1192,7 +1215,10 @@ class TestSidebarRetryWrite(_Case):
                 body = _pins(self.api.offers()["different_approach"])
                 self.refused(dict(body, option="complete_fix"))
                 self.rewrite(cid, meta)
-                self.refused(body)
+                if cid == "t_b2":
+                    self.assertEqual(self.api.post(body).status_code, 201)
+                else:
+                    self.refused(body)
 
     def test_refusal_of_a_worker_comes_before_the_body(self):
         with self.home():

@@ -125,7 +125,6 @@ if TYPE_CHECKING:
         parse_unit_slug,
         parse_workstream_mode,
         summarize_panel,
-        summarize_unit_retries,
         valid_mechanical_checks_receipt,
     )
     from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, canonical_glossary_phase
@@ -232,7 +231,7 @@ else:
         "validate_unit_slug",
         "..verification.panel": "BEHAVIOR_CHECK_MODE_FULL BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY aggregate_panel_verdicts "
         "card_targets check_unit_retry_budget evaluate_workstream_closure expected_panel_lane_ids load_panel_lanes "
-        "parse_unit_slug parse_workstream_mode summarize_panel summarize_unit_retries valid_mechanical_checks_receipt",
+        "parse_unit_slug parse_workstream_mode summarize_panel valid_mechanical_checks_receipt",
         ".review_questions": "SpecialistAttempt review_terms=terms review_answer=authorize review_follow_up=follow_up review_lock=lock "
                              "missed_reviews=missed sync_reviews=sync check_review=check_local",
         "..foundation.vocabulary": "MECHANICAL_VERIFY_DECISION canonical_glossary_phase",
@@ -374,7 +373,6 @@ __all__ = [
     "stable_unit_key",
     "stamp_token",
     "summarize_panel",
-    "summarize_unit_retries",
     "unit_entity_key",
     "valid_mechanical_checks_receipt",
     "validate_branch_field",

@@ -151,10 +151,11 @@ def record_round(head: str) -> None:
 
 def retries() -> int:
     from factonio.foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-    from factonio.verification.panel import summarize_unit_retries
+    from factonio.metrics.card_scope import read_retry_records
+    from factonio.verification.retry_charges import unit_retries
 
     _, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=WS)
-    return summarize_unit_retries(tasks, runs, max_retries=5, implicit_unit=True)["by_unit"]["u1"]["retries"]
+    return unit_retries(tasks, runs, read_retry_records(), max_retries=5, implicit_unit=True)["by_unit"]["u1"]["retries"]
 
 
 def used_builds(count: int) -> tuple[list[dict[str, Any]], Any]:

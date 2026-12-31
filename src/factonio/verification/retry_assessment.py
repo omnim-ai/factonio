@@ -5,7 +5,7 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   decides. The governing decision is the Unit's newest valid ledger answer (`governing_decision`):
   ``complete_fix`` allows exactly one Build stamped with it, ``verification_problem`` none, ``different_approach`` /
   ``spec_conflict`` none until a Card stamped ``- Amendment for decision:`` with it is ``done``, then the existing
-  budget (`summarize_unit_retries` / `check_unit_retry_budget`) over only the Builds stamped with it: a fresh
+  budget (`unit_retries` / `check_unit_retry_budget`) over only the Builds recorded under it: a fresh
   ``max_retries`` Retries after the first. A refusal that is not the owner's choice is the **limit**: the shell then
   assesses.
 - **Owner-directed Builds** (`decision_effect`): in a Workstream whose resolved mode is ``quick`` (no amendable Define
@@ -62,7 +62,7 @@ from .panel import (
 from .panel_parts.stamps import REPO_LINE_RE, SELECTED_FINDINGS_LABEL, card_header_block
 from .pause import round_card_ids, round_lane_ids
 from .review_correction import (
-    MANDATORY_LABEL, SEED_BRANCH_RE, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, completed_run,
+    MANDATORY_LABEL, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, completed_run,
     delivered_target, header_stamp as _one, lane_cards, mandatory_findings_stamp, repaired_ids, reports_target,
     round_mismatch, round_reviewed, selection_refusal, specialist_finding,
 )
@@ -81,9 +81,7 @@ INVENTORY_FIELDS: tuple[str, ...] = ("location", "violation", "fix")
 FIX_INVENTORY_HEADING = "## Fix Inventory"
 OWNER_DIRECTION_HEADING = "## Owner Direction"
 _DECISION_ID = r"e_[0-9a-f]{12}"
-RETRY_DECISION_LABEL = "- Retry decision:"
-_RETRY_DECISION_RE = re.compile(rf"^{RETRY_DECISION_LABEL} `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
-_RETRY_LABELS = (MANDATORY_LABEL, PRIOR_SOURCES_LABEL, SELECTED_FINDINGS_LABEL, RETRY_DECISION_LABEL)
+_RETRY_LABELS = (MANDATORY_LABEL, PRIOR_SOURCES_LABEL, SELECTED_FINDINGS_LABEL)
 _DELIVERY_RE = re.compile(r"^\s*- (?:Unit|Local branch target|Target base branch|Stack parent|Seed branch|Change|"
                           rf"{'|'.join(label[2:-1] for label in _RETRY_LABELS)})\b", re.MULTILINE)
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
@@ -102,22 +100,9 @@ _AMENDMENT_LABEL_RE = re.compile(r"^- (?:Amendment|Amendment for decision|Promis
 # --- Trusted header stamps ---------------------------------------------------------------------------------------
 
 
-def parse_retry_decision_stamp(body: Any) -> Optional[str]:
-    """The decision id of a Build Card's one ``- Retry decision:`` header stamp, else ``None``."""
-    return _one(_RETRY_DECISION_RE, body)
-
-
 def parse_amendment_stamp(body: Any) -> Optional[str]:
     """The decision id of a Card's one ``- Amendment for decision:`` header stamp, else ``None``."""
     return _one(_AMENDMENT_RE, body)
-
-
-def retry_decision_stamp_line(decision_id: str) -> str:
-    """The ``- Retry decision:`` header line; ``ValueError`` unless it parses back to ``decision_id``."""
-    line = f"{RETRY_DECISION_LABEL} `{decision_id}`\n"
-    if parse_retry_decision_stamp(line) != decision_id:
-        raise ValueError(f"retry decision id {decision_id!r} is not a ledger event id")
-    return line
 
 
 def stamped_delivery_work(body: Any) -> bool:
@@ -272,7 +257,7 @@ def _verdict(allowed: bool, reason: str, *, awaiting: Optional[str] = None, limi
 
 
 def _stamped(builds: Sequence[Mapping[str, Any]], decision_id: str) -> int:
-    return sum(1 for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id)
+    return sum(1 for b in builds if b.get("decision_id") == decision_id)
 
 
 def newest_build_rejected(builds: Sequence[Mapping[str, Any]], verdicts: Sequence[Any], unfinished: Sequence[str]
@@ -289,7 +274,7 @@ def _unrejected_refusal(builds: Sequence[Mapping[str, Any]], decision: Mapping[s
     """The refusal of a ``directed_build`` decision with fresh budget left: Builds already stamped with it but the
     Unit's newest Build is not one of them with a new Verify rejection of its round."""
     choice, did = decision["choice"], decision["id"]
-    if _stamped(builds, did) and not (newest_rejected and parse_retry_decision_stamp(builds[-1].get("body")) == did):
+    if _stamped(builds, did) and not (newest_rejected and builds[-1].get("decision_id") == did):
         return _verdict(False, f"the Build the owner's {choice} decision {did} directed has no new Verify rejection; "
                                "a further Build under it needs one", awaiting="verify", decision=decision)
     return None
@@ -311,7 +296,7 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
         stamped = _stamped(builds, decision["id"])
         allowed, why = stamped < 1, f"{stamped} of 1"
     else:
-        mine = [b for b in builds if parse_retry_decision_stamp(b.get("body")) == decision["id"]]
+        mine = [b for b in builds if b.get("decision_id") == decision["id"]]
         allowed, why = fresh_budget(mine, runs, max_retries, reruns)
     if not allowed:  # before the rejection rule: a spent budget is assessed even when the last round rejected nothing
         return _verdict(False, f"the Builds the owner's {choice} decision {decision['id']} allows are spent ({why})",
@@ -372,26 +357,31 @@ def assessment_awaiting(card_status: Any) -> str:
 # --- Repeated blockers -------------------------------------------------------------------------------------------
 
 
-def _branch_roots(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any]) -> dict[str, str]:
-    """Each unpublished Build branch -> the first branch of its Change: a local Retry continues its stamped seed."""
+def _branch_roots(builds: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """Each unpublished Build branch -> the first branch of its Change, following the seed at admission."""
     roots: dict[str, str] = {}
     for build in builds:
-        local = card_targets({}, list(runs.get(build["id"]) or []))[1]
-        if local is not None:
-            source = _one(SEED_BRANCH_RE, build.get("body")) or local["branch"]
-            roots[local["branch"]] = roots.get(source, source)
+        result = build.get("handoff")
+        if result and result["change_id"] is None:
+            source = build["admission"].get("seed_branch") or result["branch"]
+            roots[result["branch"]] = roots.get(source, source)
     return roots
 
 
 def _change(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], roots: Mapping[str, str], repo: str
             ) -> Optional[tuple[str, Any]]:
-    """The one Change a Verify Card and its round's Build (``cards``) name, from header stamps (which win) and run
-    metadata only; ``None`` when they name none or disagree."""
+    """The recorded Build delivery and its Verify Card must agree on one Change."""
     found = set()
     for card in cards:
         phase = classify_phase_from_card(card)
-        verify = phase != "build"
-        named = {"phase": phase, "body": card_header_block(card.get("body"))} if verify else {}
+        if phase == "build":
+            handoff = card.get("handoff")
+            if not handoff or not handoff["head"]:
+                return None
+            branch = handoff["branch"]
+            found.add((card["repo"].lower(), handoff["change_id"] or roots.get(branch, branch)))
+            continue
+        named = {"phase": phase, "body": card_header_block(card.get("body"))}
         pr, local = card_targets(named, [])
         if pr is None and local is None:
             pr, local = card_targets(named, list(runs.get(card["id"]) or []))
@@ -422,7 +412,7 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
     if not builds or str(builds[-1].get("status") or "").strip().lower() != "done":
         return []
     cards, by_card = {str(t["id"]): t for t in tasks}, {r["card_id"]: r for r in reports}
-    repaired, roots = repaired_ids(builds[-1], runs), _branch_roots(builds, runs)
+    repaired, roots = repaired_ids(builds[-1]), _branch_roots(builds)
     rejects = {r["card_id"] for n in range(1, len(builds) + 1) for r, lanes in round_lanes(reports, n)
                if r["lane"] in lanes and _rejects(r)}
 
@@ -432,7 +422,7 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
             and change == _change([cards[last["card_id"]], builds[-1]], runs, roots, repo)
 
     def repeats(entry: Mapping[str, Any]) -> bool:
-        if not repair_saw(builds[-1], runs.get(builds[-1]["id"]) or [], by_card[entry["source"]["card_id"]], entry["id"]):
+        if not repair_saw(builds[-1], by_card[entry["source"]["card_id"]], entry["id"]):
             return False
         seen = [r for r in entry["status_reports"]
                 if r["status"] == "open" and r["relation"] == "bound" and r["card_id"] in rejects]

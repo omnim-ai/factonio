@@ -249,6 +249,16 @@ def _in_terminal(argv: Sequence[str], typed: Optional[str] = None, meanwhile: Ca
     return code, out.getvalue(), screen.getvalue()
 
 
+def actions(stream: str) -> list[Any]:
+    """Every action of ``stream`` that was asked for and how it ended, without the Card of each Build: that a Build starts is no
+    answer to anything."""
+    from factonio import ledger
+
+    events = ledger.read(stream)
+    cards = {e.id for e in events if e.type == "action.requested" and e.data["kind"] == "build_card"}
+    return [e for e in events if e.type.startswith("action.") and e.id not in cards and e.cause not in cards]
+
+
 def finding(role: str, issue: str = "VALUE is wrong", location: str = "app.py:1") -> dict[str, Any]:
     return {"rule": "r1", "kind": "code" if role.endswith("code") else "scenario", "severity": "blocking",
             "location": location, "issue": issue, "input": "app.VALUE", "observed": "1", "expected": "2",
@@ -660,8 +670,6 @@ class Work:
         self.head = same_as or _commit(tree, files, f"feat: value {value}")
         if self.change is not None:
             _git(tree, "push", "-q", "origin", f"HEAD:refs/heads/{self.branch}")
-            url = f"https://github.com/{self.w.name}/pull/{self.change}"
-            report = {"pr_opened": True, "pr_number": self.change, "pr_url": url, **report}
         else:
             self.branch = _git(tree, "branch", "--show-current").strip()
         if opens_pr and self.change is None:
@@ -669,11 +677,12 @@ class Work:
             made = subprocess.run(["gh", "pr", "create", "--head", self.branch, "--base", "main", "--title", "feat: value",
                                    "--body", "Sets VALUE."], capture_output=True, text=True, check=True).stdout
             self.change = int(made.strip().rsplit("/", 1)[1])
-            report = {"pr_opened": True, "pr_number": self.change, "pr_url": made.strip(), **report}
-        return self.w.work(card.id, metadata={
-            "phase": "build", "repo": self.w.name, "branch": self.branch, "base_branch": "main", "head_sha": self.head,
-            "pr_title": f"feat: value {value}", "pr_body": "Sets VALUE.", "changed_files": sorted(files),
-            "pr_opened": False, **report})
+        # Exactly what `skills/build` asks for: a published Build names its pull request and no branch.
+        target = {"publish_policy": "ask", "branch": self.branch, "base_branch": "main", "pr_title": f"feat: value {value}",
+                  "pr_body": "Sets VALUE."} if self.change is None else {
+                      "pr_number": self.change, "published_pr": f"https://github.com/{self.w.name}/pull/{self.change}"}
+        return self.w.work(card.id, metadata={"phase": "build", "repo": self.w.name, "head_sha": self.head,
+                                              "changed_files": sorted(files), "checks_run": [], **target, **report})
 
     def advance(self, value: int) -> str:
         """The built branch gains one more commit after its hand-off; its id."""

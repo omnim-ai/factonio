@@ -148,12 +148,14 @@ def resume_publish(data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def claimed(request: Event) -> dict[str, Any]:
+def claimed(request: Event, *, board: str | None = None) -> dict[str, Any]:
     """Under the board lock. A lookup never grants permission to repeat a step in this turn."""
     events = ledger.read(request.stream)
     if request not in ledger.outstanding(events):
         return {}
-    action = _HANDLERS[request.data["kind"]](request, events)
+    from .build_delivery import BuildCard
+    action: Action = (BuildCard(request, events, board=board) if request.data["kind"] == "build_card"
+                      else _HANDLERS[request.data["kind"]](request, events))
     outcome = _execute(action)
     if outcome == "wait":
         if action.result:
@@ -212,7 +214,7 @@ def run(request: Event, board: str | None = None) -> bool:
         with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board_ro(board) as conn:
             if not request.stream.startswith("repo:") and gate_state(conn, request.stream) is not None:
                 return False
-            claimed(request)
+            claimed(request, board=board)
     except (StateUnknown, OSError, sqlite3.Error, ValueError, KeyError, TypeError, StopIteration):
         logging.getLogger(__name__).warning("Could not confirm delivery of action %s", request.id)
     return True

@@ -346,7 +346,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
             _register(home)
             _seed()
             for kwargs in ({"mode": "quick"}, {"mode": "bug", "skip_define": True}):
-                res = start_workstream("acme/sample", "Add write-through caching", **kwargs)
+                res = start_workstream("acme/sample", "Add write-through caching", title=f"Caching {kwargs['mode']}", **kwargs)
                 self.assertEqual(res["phase"], "build")
                 self.assertEqual(res["recall_count"], 0)
                 self.assertNotIn("Prior Institutional Memory", _task(res["task_id"]).body)

@@ -1384,7 +1384,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         with _home() as home:
             _register(home, "omnim-ai/factonio")
             seed_plan("ws-pr152", definition("retry"), repository="omnim-ai/factonio", card="t_d")
-            pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 152}
+            pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 152, "head_sha": SHA}
             _fixtures()[1]._insert_cards(home / "kanban.db", "ws-pr152", [
                 {"id": "t_d", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": -5,
                  "meta": {"planned_units": 1}},
@@ -1394,6 +1394,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                  "offset": 10, "meta": {"verdict": "pass"}},
             ], links=[("t_i", "t_c")])
             from tests._landing import landing
+            from tests._repo_fixtures import record_board
+            record_board(home / "kanban.db", "ws-pr152", "omnim-ai/factonio")
             landing(workstream="ws-pr152", repo_slug="omnim-ai/factonio", why="Gate green",
                                evidence={"repo": "omnim-ai/factonio", "change_id": 152}, result="merged")
             _, client = _client()
@@ -1402,7 +1404,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         self.assertEqual((detail["status"], detail["status_reason"], unit["state"], unit["spine"][-1], unit["actions"]),
                          ("done", None, "merged", "pass", []))
         self.assertEqual({k: unit["merge_gate"][k] for k in ("state", "head_sha", "cells", "snapshot_ms", "stale")},
-                         {"state": "pass", "head_sha": None, "cells": [], "snapshot_ms": None, "stale": False})
+                         {"state": "pass", "head_sha": SHA, "cells": [], "snapshot_ms": None, "stale": False})
         self.assertEqual([c["active_seconds"] for c in unit["rounds"][0]["cards"]], [5, 5])
         self.assertEqual((unit["active_seconds"], unit["anchor_epoch_ms"]), (10, None))
 

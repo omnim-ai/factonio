@@ -17,7 +17,7 @@ from typing import Any, Optional
 from ..config.config.specialists import parse_roster
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, SPECIALIST_PHASE, WORKER_PROFILE
-from ..trail import merge_only_card_ids, rerun_rounds, specialist_reruns, specialist_reruns_on
+from ..trail import rerun_rounds, specialist_reruns, specialist_reruns_on
 from ..verification.panel import card_verdict, classify_phase, classify_phase_from_card
 from ..verification.rounds import ReplacedReviewer, replaced_card_ids, replaced_reviewers
 from ..verification.retry_charges import RetryRecords
@@ -224,7 +224,8 @@ def linked_cards(db_path: Path, tasks: list[dict[str, Any]]) -> list[dict[str, A
     return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
 
 
-def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None) -> RetryRecords:
+def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None,
+                       events: Mapping[str, list[Any]] | None = None) -> RetryRecords:
     """The Decision Trail's `RetryRecords`, read on ``conn`` when lent. Unreadable reruns are ``None``: what a Unit has
     left is then unknown, never more. Any failed read leaves them not ``complete``."""
     replaced, complete = list[ReplacedReviewer](), True
@@ -235,11 +236,31 @@ def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Op
         replaced = replaced_reviewers(rounds, reruns)
     except (sqlite3.Error, OSError):
         reruns, complete = None, False
-    try:
-        merge_only = merge_only_card_ids(conn=conn, db_path=db_path, strict=True)
-    except (sqlite3.Error, OSError):
-        merge_only, complete = frozenset(), False
-    return RetryRecords(merge_only, reruns, replaced, complete)
+    from .. import ledger
+    from ..ledger.builds import builds
+    if events is None:
+        events = ledger.histories("attempt.started")
+    histories = {name: builds(rows) for name, rows in events.items()}
+    merge_only = frozenset(a.card_id for groups in histories.values() for group in groups.values()
+                           for a in group.attempts if a.start.data["kind"] == "merge_only")
+    return RetryRecords(merge_only, reruns, replaced, complete, histories)
+
+
+def recorded_cards(records: RetryRecords, stream: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Use the recorded target, including the Publish dialog's suggested copy, even after a Card edit."""
+    from ..ledger.builds import review_inputs
+    from ..verification.panel import card_targets
+
+    rows = review_inputs(dict(records.units(stream)), cards)
+    for row in rows:
+        if "handoff" in row:
+            row["pr"], row["local_target"] = card_targets(row, [])
+            if row["pr"]:
+                row["pr"]["head_sha"] = row["handoff"]["head"]
+            elif row["local_target"]:
+                copy = {k: row["handoff"][k] for k in ("pr_title", "pr_body") if k in row["handoff"]}
+                row["local_target"].update(source="metadata", **copy)
+    return rows
 
 
 def without_replaced_attempts(cards: list[dict[str, Any]], *, conn: Optional[sqlite3.Connection] = None

@@ -384,6 +384,11 @@ def _owner_gate(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]
 
 def completion_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
     """The ``kanban_complete`` gates in order (barrier, Define, assessment and Verify handoff); each fails closed."""
+    # Hermes scopes completion to the worker's own Card. Reject a different target
+    # before any handoff can be recorded against the worker's actual assignment.
+    current = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if current and isinstance(args, dict) and str(args.get("task_id") or "").strip() not in ("", current):
+        return {"action": "block", "message": f"This worker is scoped to task {current}."}
     gates: tuple[tuple[str, Callable[[], Optional[dict[str, Any]]]], ...] = (
         ("completion barrier", lambda: completion_barrier_directive(ctx, tool_name, args)),
         ("define handoff", lambda: define_handoff_directive(args)),

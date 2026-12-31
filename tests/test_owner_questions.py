@@ -9,7 +9,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from tests._promise_world import SESSION, Work, World, world
+from tests._promise_world import SESSION, Work, World, actions, world
 
 from factonio import ledger
 
@@ -214,7 +214,7 @@ class TestGoingOn(QuestionCase):
         self.assertIn(SESSION, said)
         for text in ("Allow it", "Only this once."):
             self.assertIn(text, said)
-        kinds = [(e.type, e.data.get("kind") or e.data.get("outcome")) for e in ledger.read(self.j.id) if e.type.startswith("action")]
+        kinds = [(e.type, e.data.get("kind") or e.data.get("outcome")) for e in actions(self.j.id)]
         self.assertEqual(kinds, [("action.requested", "tell_session"), ("action.settled", "done")])
 
     def test_an_answer_that_could_not_be_delivered_is_kept_and_delivered_later(self) -> None:

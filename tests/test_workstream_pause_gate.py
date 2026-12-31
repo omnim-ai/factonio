@@ -427,6 +427,21 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             origins = [r["evidence"]["board"] for name in ("start_workstream", "workstream_board")
                        for r in _rows(name, ws)]
             self.assertEqual(origins, [other])
+            if mode == "quick":
+                from factonio import ledger
+                from factonio.ledger.builds import builds
+                from factonio.ledger.plans import governing_plan
+                events = ledger.read(ws)
+                self.assertFalse(ledger.outstanding(events))
+                plan = governing_plan(events)
+                if rival == "start":
+                    [delivery] = builds(events)[None].ordinary
+                    self.assertIsNotNone(plan.origin)
+                    assert plan.origin
+                    self.assertEqual((plan.origin.data["board"], plan.card_id), (sk.board_id("other"), delivery.card_id))
+                else:
+                    self.assertEqual(builds(events), {})
+                    self.assertIsNone(plan.origin)
             paused = pause_workstream(ws, board="other")
             self.assertEqual((paused["ok"], paused["paused"], len(paused["held"])), (True, True, 1), paused)
             self.assertEqual(_dispatch(3), [])

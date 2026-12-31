@@ -12,7 +12,7 @@ from typing import Any
 from unittest import mock
 
 from factonio import ledger
-from tests._promise_world import Work, World, commit_on, world
+from tests._promise_world import Work, World, actions, commit_on, world
 
 CRASHES = (("push", "before"), ("push", "after"), ("create", "before"), ("create", "after"))
 
@@ -281,7 +281,7 @@ class TestNothingIsGuessed(PublishCase):
                 w.git("push", "-q", "origin", "main:refs/heads/release")
                 w.forge.pr(41, base="release", state=state, head_sha=j.head)
                 w.tick()
-                [end] = [e for e in ledger.read(j.id) if e.type == "action.settled"]
+                [end] = [e for e in actions(j.id) if e.type == "action.settled"]
                 self.assertEqual(end.data["outcome"], "refused")
                 self.assertIn("release", end.data["result"]["error"])
                 self.assertEqual("merged" in end.data["result"]["error"], state == "MERGED")
@@ -294,7 +294,7 @@ class TestNothingIsGuessed(PublishCase):
         subprocess.run(["git", "-C", str(w.forge.origin), "update-ref", "-d", "refs/heads/main"], check=True)
         w.tick()
         self.assertEqual(w.forge.pushes(j.branch), 1)
-        [end] = [e.data["result"]["error"] for e in ledger.read(j.id) if e.type == "action.settled"]
+        [end] = [e.data["result"]["error"] for e in actions(j.id) if e.type == "action.settled"]
         self.assertNotIn("Nothing was pushed", end)
         self.assertIn("does not exist", end)
 

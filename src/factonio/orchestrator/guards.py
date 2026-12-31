@@ -111,6 +111,9 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
     if status == "unreadable":
         return {"ok": False, "workstream": workstream, "closed": False, "closed_reason": None,
                 "error": f"kanban.db at {db_path} is unreadable; workstream closure cannot be determined"}, [], {}
+    from ..ledger.builds import builds, review_inputs
+    events = ledger.read(workstream)
+    tasks = review_inputs(builds(events), tasks)
     cards = closure_cards(tasks, runs)
     promote_published_groups([workstream], trail_db, cards)
     mode, report_path = workstream_mode(workstream, cards, runs, trail_db)
@@ -119,7 +122,7 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
         db_path=trail_db,
     ).get(workstream, [])
     report_exists = mode == "investigate" and report_file_exists(workstream, report_path)
-    required = governing_plan(ledger.read(workstream)).unit_ids
+    required = governing_plan(events).unit_ids
     closure = workstream_closure(mode, cards, merged, planned_units=len(required) or None, required_units=required,
                                  marks=workstream_closure_marks_from_trail([workstream], db_path=trail_db).get(workstream),
                                  report_exists=report_exists)
@@ -299,7 +302,7 @@ class RetryContext(NamedTuple):
     Workstream's Cards and the Unit's Builds without merge-only ones; ``budget``: `build_budget` of ``entry``;
     ``decision``: the owner's governing Retry-limit decision, ``amended``: its amendment is done; ``mode``:
     `resolved_mode`; ``reruns``: what specialist reruns spent from that decision's fresh limit (``None``: unreadable);
-    ``answered``: the `answered_stamp_line` of a Build created now."""
+    ``records``: specialist replacements to consider if a Build is admitted."""
 
     limit: Optional[int]
     entry: Optional[Mapping[str, Any]]
@@ -310,7 +313,7 @@ class RetryContext(NamedTuple):
     amended: bool
     mode: Optional[str]
     reruns: Optional[int]
-    answered: str
+    records: Any
 
 
 def decision_section(decision: Mapping[str, Any], runs: Mapping[str, Any], mode: Optional[str]) -> str:

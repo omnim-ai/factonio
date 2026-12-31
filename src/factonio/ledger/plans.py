@@ -43,6 +43,17 @@ def _adopts(event: Event, submission: Event, by_id: dict[str, Event]) -> bool:
                 asked.data["facts"]["version"] == event.data["version"] and asked.seq > submission.seq)
 
 
+def _direct_request(event: Event, by_id: dict[str, Event]) -> Event | None:
+    """Only a delivered direct start governs. Refused board claims change no plan."""
+    if event.type != "action.settled" or event.data["outcome"] != "done":
+        return None
+    action = by_id.get(event.cause or "")
+    if not action or action.type != "action.requested" or not action.data.get("direct"):
+        return None
+    attempt = by_id[action.cause or ""]
+    return by_id[attempt.cause or ""]
+
+
 def governing_plan(events: Sequence[Event]) -> PlanRecord:
     origin = request = submission = adoption = returned = None
     card_id = None
@@ -50,9 +61,10 @@ def governing_plan(events: Sequence[Event]) -> PlanRecord:
     for event in events:
         by_id[event.id] = event
         data = event.data
-        if event.type == "request.accepted":
-            origin = request = event
-            card_id = data.get("card_id")
+        direct = _direct_request(event, by_id)
+        if direct or (event.type == "request.accepted" and "identity" not in data):
+            origin = request = direct or event
+            card_id = data["result"]["build_card_id"] if direct else data.get("card_id")
             submission = adoption = returned = None
         elif event.type == "action.requested" and (data["kind"] in ("plan", "amendment") or data.get("requests_plan")):
             returned = (submission or returned) if data["kind"] == "plan" else None

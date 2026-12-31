@@ -243,6 +243,11 @@ class TestWorkstreamFirstCardsPaginationRepro(unittest.TestCase):
             _register(home, "omnim-ai/factonio")
             seed_plan(two_unit_workstream, definition("planned-units-backend", "sidebar-collapsed-workstream-ui"),
                       repository="omnim-ai/factonio", card="t_two_define")
+            from tests._repo_fixtures import seed_build
+            for number, unit, start, count, step in ((176, "planned-units-backend", 60, 18, 3), (177, "sidebar-collapsed-workstream-ui", 500, 6, 2)):
+                for i in range(0, count, step):
+                    seed_build(two_unit_workstream, f"t_{number}_{i:02d}", unit, repository="omnim-ai/factonio",
+                               created=int(base_ts + start + i), seq=start + i, handoff={"pr_number": number})
             _record_merged_pr(vanished_workstream, 101)
             _record_merged_pr(two_unit_workstream, 176)
             _record_merged_pr(two_unit_workstream, 177)

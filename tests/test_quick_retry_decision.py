@@ -34,7 +34,8 @@ class TestQuickRetryDecision(unittest.TestCase):
         request = {"repo": "acme/svc", "workstream": ws, "unit": "rows", "title": "Repair", "body": "Fix rows"}
 
         def reject(build: str, sha: str) -> None:
-            _complete(build, None, branch="feat", base_branch="main", head_sha=sha, repo="acme/svc")
+            from tests.test_retry_limit import _complete as finish
+            finish(build, dict(branch="feat", base_branch="main", head_sha=sha, repo="acme/svc"))
             pair = cli("verify", *target, "--branch", "feat", "--base-branch", "main", "--head-sha", sha,
                        "--impl-card-id", build, "--rigor", "standard")
             _complete(pair["verify_code_task_id"], "reject", head_sha=sha,
@@ -61,7 +62,11 @@ class TestQuickRetryDecision(unittest.TestCase):
         decision = resumed = answer(ws, assessment, choice, reason)
         self.assertFalse(resumed["replayed"])
         body = _get_task(resumed["task_id"]).body
-        self.assertIn(f"- Retry decision: `{decision['decision_id']}`", body.split("\n## ", 1)[0])
+        from factonio import ledger
+        from factonio.ledger.builds import builds
+        latest = builds(ledger.read(ws))["rows"].attempts[-1]
+        self.assertEqual((latest.card_id, latest.decision, latest.start.cause),
+                         (resumed["task_id"], decision["decision_id"], decision["decision_id"]))
         self.assertIn(reason, body)
         self.assertFalse(json.loads(spawn(request))["ok"])
         self.assertEqual(_task_count(), before + 1)
@@ -95,7 +100,8 @@ class TestQuickFinalCheck(unittest.TestCase):
                 with _git_env():
                     sha = _commit(repo, {"svc/core.py": f"X = {n}\n"}, f"round {n}")
                 _git(repo, "checkout", "-q", "main")
-            _complete(build_id, None, branch="feat", base_branch="main", head_sha=sha, repo="acme/svc")
+            from tests.test_retry_limit import _complete as finish
+            finish(build_id, dict(branch="feat", base_branch="main", head_sha=sha, repo="acme/svc"))
             pair = cli("verify", "acme/svc", "--workstream", ws, "--unit", "rows", "--branch", "feat",
                        "--base-branch", "main", "--head-sha", sha, "--impl-card-id", build_id, "--rigor", "standard")
             findings = [{"rule": "keep rows", "kind": "code", "issue": "last row missing"}] if verdict == "reject" else []
@@ -149,7 +155,8 @@ class TestQuickFinalCheck(unittest.TestCase):
             with _git_env():
                 sha = _commit(repo, {"svc/core.py": f"X = {n}\n"}, f"round {n}") if n > 1 else head
             _git(repo, "checkout", "-q", "main")
-            _complete(build_id, None, branch="feat", base_branch="main", head_sha=sha, repo="acme/svc")
+            from tests.test_retry_limit import _complete as finish
+            finish(build_id, dict(branch="feat", base_branch="main", head_sha=sha, repo="acme/svc"))
             return sha
 
         def pair(build_id: str, sha: str) -> dict[str, Any]:

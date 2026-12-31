@@ -26,7 +26,6 @@ from ..metrics.workstream_summary.holds import round_checks
 from ..metrics.workstream_summary.units import CountersignIndex, countersigned_rounds, verify_panel_hold
 from ..trail.change_diff import normalize_diff
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
-from ..verification.retry_assessment import parse_retry_decision_stamp
 from ..verification.retry_charges import unit_reruns
 from .retry_limit import assessments_after
 from .served import served_text
@@ -149,7 +148,7 @@ def _amended(view: Optional[Row], build: Optional[Card], facts: WorkstreamFacts)
     if detail is None or detail["state"] != "amendment" and not (detail["state"] == "build_allowed" and detail["amendment"]):
         return False
     decision = detail["decision"] or {}
-    if any(parse_retry_decision_stamp(t.get("body")) == decision.get("id") for t in (facts.retry.tasks if facts.retry else ())):
+    if any(t.get("decision_id") == decision.get("id") for t in (facts.retry.tasks if facts.retry else ())):
         return False
     decided, built = decision.get("decided_ms"), epoch_ms(build.get("created_at")) if build else None
     return decided is None or built is None or built < decided or build is not None and str(build.get("id")) in facts.retries.merge_only

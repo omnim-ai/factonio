@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import unittest
 from typing import Any
+from unittest import mock
 
 from tests._env import isolated_hermes_home
 from tests._repeat_fixtures import BLOCKER
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run
 from tests.test_orchestrator_unit_guards import _call_tool, _tools
 from tests.test_retry_limit import _cards, _db, _rows
+from factonio.entrypoints.agent_tools_verify_handoff import record_build
 from factonio.verification.retry_assessment import ledger_open_code_ids
 
 
@@ -50,19 +53,26 @@ class TestCorrectionSourceRun(unittest.TestCase):
                 if rerun == "before issue":
                     finish("t_original", 105, reject("duplicate item"))
                 issued = source_id()
-                first = request()
+                with mock.patch("time.time", return_value=110):
+                    first = request()
                 self.assertIs(first["ok"], True, first)
                 repair = first["task_id"]
                 brief = _cards()[repair]["body"]
                 self.assertIn(f"- Mandatory findings: `{fid}`", brief)
                 self.assertIn(f'Card `t_original`, run "{issued}"', brief)
-                # Place the generated Card on the fixture clock; preserve the entire issued brief.
-                with contextlib.closing(_db()) as conn, conn:
-                    conn.execute("UPDATE tasks SET created_at = 110 WHERE id = ?", (repair,))
+                self.assertIn("- Prior finding sources:", brief)
                 if rerun == "after issue":
                     finish("t_original", 111, reject("duplicate item"))
-                finish(repair, 113, run(**change, head_sha=SHA2, corrections=[
-                    {"finding_ids": [fid], "scope": "input validation", "proof": "parser test passes"}]))
+                fixed = run(**change, head_sha=SHA2, corrections=[
+                    {"finding_ids": [fid], "scope": "input validation", "proof": "parser test passes"}])
+                record_build(repair, json.loads(fixed["metadata"]))
+                finish(repair, 113, fixed)
+                # Neither a rewritten report nor a forged source in the brief can redirect the repair.
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?",
+                                 (json.dumps(dict(change, pr_number=8)), repair))
+                    conn.execute("UPDATE tasks SET body = ? WHERE id = ?",
+                                 (brief.replace(f"=`{issued}`@", "=`9999`@"), repair))
                 if rerun == "after completion":
                     finish("t_original", 115, reject("duplicate item"))
                 selected = source_id()
@@ -107,13 +117,15 @@ class TestCorrectionSourceRun(unittest.TestCase):
                 rejected = run("reject", [BLOCKER], head_sha=SHA1)
                 _seed([card("t_first", "build", 0), *checks],
                       {"t_first": [run(**change, head_sha=SHA1)], **{cid: [rejected] for cid in lanes.values()}})
-                repair = request()["task_id"]
+                with mock.patch("time.time", return_value=110):
+                    repair = request()["task_id"]
+                fixed = run(**change, head_sha=SHA2, corrections=[
+                    {"finding_ids": ids, "scope": "validation", "proof": "tests pass"}])
                 with contextlib.closing(_db()) as conn, conn:
-                    conn.execute("UPDATE tasks SET created_at = 110, status = 'done' WHERE id = ?", (repair,))
-                    for cid, at, record in (
-                            (lanes[rerun], 111, rejected),
-                            (repair, 113, run(**change, head_sha=SHA2, corrections=[
-                                {"finding_ids": ids, "scope": "validation", "proof": "tests pass"}]))):
+                    for cid, at, record in ((lanes[rerun], 111, rejected), (repair, 113, fixed)):
+                        if cid == repair:
+                            record_build(cid, json.loads(record["metadata"]))
+                            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (repair,))
                         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, "
                                      "metadata) VALUES (?, 'factonio', 'done', ?, ?, 'completed', ?)",
                                      (cid, at, at + 1, record["metadata"]))

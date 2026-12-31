@@ -544,37 +544,34 @@ class TestMergeOnlyAccounting(_Case):
 
         with fixture(CONFLICT) as fx:
             fx.move_base(TRUNK)
-            admitted, opened = {ask(fx)["task_id"]}, reserved_rows.query_trail_ro
-            gone = sqlite3.OperationalError("gone")
-            for name, outcomes, want in (("neither", [None, None], (admitted, [], True)), ("reruns, read first", [gone, None], (admitted, None, False)),
-                                         ("merge-only", [None, gone], (set(), [], False)), ("both", [gone, gone], (set(), None, False))):
-                left = iter(outcomes)
-
-                def once(path: Any, left: Any = left) -> Any:
-                    failure = next(left)
-                    if failure is not None:
-                        raise failure
-                    return opened(path)
-
-                with self.subTest(name), mock.patch.object(reserved_rows, "query_trail_ro", once):
+            from factonio import ledger
+            admitted = {ask(fx)["task_id"]}
+            for unavailable in (False, True):
+                with self.subTest(trail_down=unavailable), contextlib.ExitStack() as stack:
+                    if unavailable:
+                        stack.enter_context(mock.patch.object(reserved_rows, "query_trail_ro", side_effect=sqlite3.OperationalError("gone")))
                     got = read_retry_records()
-                    self.assertEqual((set(got.merge_only), got.reruns, got.complete), want)
+                    self.assertEqual((set(got.merge_only), got.reruns, got.complete),
+                                     (admitted, None, False) if unavailable else (admitted, [], True))
+                    # No ledger means no accounting, even if the Trail still names the Card.
+                    with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("gone")):
+                        with self.assertRaises(ledger.LedgerUnavailable):
+                            read_retry_records()
 
     def test_accounting_keeps_the_last_repairs_corrections_for_the_next_review(self):
         from factonio.orchestrator import verify_prior
 
-        fixed = [{"finding_ids": ["t_code#1"], "status": "fixed"}]
-        tasks = [*round_cards(), card("t_b2", "build", 3)]
+        fixed = [{"finding_ids": ["t_code#1"], "scope": "handler", "proof": "regression passed"}]
+        tasks = [*round_cards(), dict(card("t_b2", "build", 3), mandatory=("t_code#1",))]
         runs = {"t_code": [run("reject", [FINDING])], "t_beh": [run("pass", [])]}
         with fixture(CONFLICT, tasks=tasks, runs=lambda head: {
                 "t_b1": [handoff(head)], **runs, "t_b2": [handoff(head, corrections=fixed)]}) as fx:
-            seen: list[str] = []
-            real = verify_prior.build_corrections
-            with mock.patch.object(verify_prior, "build_corrections", lambda cid, r: seen.append(cid) or real(cid, r)):
-                fx.move_base(TRUNK)
-                finish(ask(fx, card_id="t_b2")["task_id"], integrate(fx))
-                verify_prior.verify_round_inputs(WS, None, "u1")
-            self.assertEqual(seen, ["t_b2"])
+            fx.move_base(TRUNK)
+            merge = ask(fx, card_id="t_b2")["task_id"]
+            finish(merge, integrate(fx))
+            history = verify_prior.verify_round_inputs(WS, None, "u1")["history"]["code"]
+            self.assertIn('Build Card `t_b2`: `t_code#1`: scope "handler"; proof "regression passed"', history)
+            self.assertNotIn(merge, history)
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")

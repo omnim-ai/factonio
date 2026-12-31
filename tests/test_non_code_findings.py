@@ -488,7 +488,11 @@ class TestFindingRetryBinding(FindingRetryCase):
                 cards = {"build": build, **self.verify(build)}
                 self.reviewed({k: v for k, v in cards.items() if k != "build"}, code=[CODE])
                 self.edit(sql, old, new, cards[which])
-                self.assert_refused(self.retry(f"{cards['code']}#1"), "retry_finding_ids", self.state())
+                fid = f"{cards['code']}#1"
+                if which == "build":
+                    self.assert_built(self.retry(fid), fid)  # a finished run cannot change the handoff
+                else:
+                    self.assert_refused(self.retry(fid), "retry_finding_ids", self.state())
 
     def test_finding_retry_binding_stale_rounds_and_reruns_are_refused(self):
         with self.factory():
@@ -565,13 +569,14 @@ class TestFindingRetryBinding(FindingRetryCase):
                           json.dumps(said), build)
                 cards = self.verify(build)
                 self.reviewed(cards, code=[{**CODE, "severity": "non-blocking"}], behavior=[GAP])
-                fid, before = f"{cards['code']}#1", self.state()
-                out = self.retry(fid)
-                if ok:
-                    self.assert_built(out, fid)
-                else:
-                    self.assert_refused(out, f"{build}'s `change_id` is malformed or is not", before)
-                    self.assertNotIn("PRIVATE", out["error"])
+                from factonio.entrypoints.agent_tools_verify_handoff import _delivered
+                from tests.test_retry_limit import recorded
+                if not ok:
+                    with self.assertRaisesRegex(ValueError, "`change_id` is malformed or is not") as caught:
+                        _delivered(dict(change_id=said, pr_number=7, head_sha=HEAD), recorded(build).start.data)
+                    self.assertNotIn("PRIVATE", str(caught.exception))
+                fid = f"{cards['code']}#1"
+                self.assert_built(self.retry(fid), fid)
 
     def local_repo(self, home: Any) -> tuple[Any, str]:
         """The registered checkout on ``main`` with one reviewed commit on ``feat/x``: ``(path, its head)``."""
@@ -601,6 +606,20 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.report(cards[who], "reject", ["Client.get lost its timeout"], reviewer_id=who, reason="r", **said)
         return {"build": out["task_id"], **cards}, repo
 
+    def test_invalid_build_identity_is_refused_before_it_can_become_a_record(self):
+        from factonio.entrypoints.agent_tools_verify_handoff import _delivered
+
+        facts = dict(repo=REPO, slug="acme-svc", forge="github", host="github.com", base="main")
+        for fields in (CHANGE_FIELDS, LOCAL_FIELDS):
+            valid = {k: v for k, (v, _, _) in fields.items() if v is not None}
+            valid["head_sha"] = HEAD
+            for key, (_, contradictory, malformed) in fields.items():
+                # A coherent new head or base is checked against the review, not against the prior Build.
+                invalid = malformed if key in ("head_sha", "base_branch") else (*contradictory, *malformed)
+                for value in invalid:
+                    with self.subTest(local=fields is LOCAL_FIELDS, field=key, bad=value), self.assertRaises(ValueError):
+                        _delivered({**valid, key: value}, facts)
+
     def test_finding_retry_binding_every_identity_field_of_every_completion_names_the_registered_target(self):
         """One round per completing Card; each case edits one field of that Card and undoes what its request wrote."""
         from factonio.trail.store import resolve_db_path
@@ -621,6 +640,11 @@ class TestFindingRetryBinding(FindingRetryCase):
                               publish_policy="ask" if local else "auto") as home:
                 cards, repo = self.identity_round(home, local)
                 fid = f"{cards[who if who in ('sdk', 'api') else 'code']}#1"
+                from factonio.ledger.store import ledger_path
+                saved_history = sqlite3.connect(":memory:")
+                self.addCleanup(saved_history.close)
+                with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
+                    conn.backup(saved_history)
                 trail, saved = resolve_db_path(None), sqlite3.connect(":memory:")
                 self.addCleanup(saved.close)
                 with contextlib.closing(sqlite3.connect(trail)) as conn:
@@ -634,7 +658,7 @@ class TestFindingRetryBinding(FindingRetryCase):
                             self.edit("UPDATE task_runs SET metadata = json_set(metadata, ?, json(?)) WHERE task_id = ?",
                                       f"$.{field}", json.dumps(value), cards[who])
                         out = self.retry(fid)
-                        if ok:
+                        if who == "build" or ok:
                             self.assert_built(out, fid)
                             self.assertEqual(self.state()[1:], (before[1] + 1, before[2]))
                         else:
@@ -645,6 +669,8 @@ class TestFindingRetryBinding(FindingRetryCase):
                         self.edit("DELETE FROM tasks WHERE id = ?", out["task_id"])
                         with contextlib.closing(sqlite3.connect(trail)) as conn:
                             saved.backup(conn)
+                        with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
+                            saved_history.backup(conn)
                         if out.get("branch_seeded"):
                             _git(repo, "branch", "-D", out["branch_name"])
                     self.assertEqual((self.state(), refs(repo)), (before, tips))
@@ -654,19 +680,22 @@ class TestFindingRetryBinding(FindingRetryCase):
             with self.subTest(change_id=said), self.factory(publish_policy="ask") as home:
                 repo, head = self.local_repo(home)
                 spawned = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="b", unit="u1")
-                _complete(spawned["task_id"], {"repo": REPO, "branch": "feat/x", "base_branch": "main", "head_sha": head,
-                                               "change_id": said})
+                meta = {"repo": REPO, "branch": "feat/x", "base_branch": "main", "head_sha": head, "change_id": said}
+                if not ok:
+                    refs = _git(repo, "branch", "--list")
+                    before = self.state()
+                    with self.assertRaisesRegex(ValueError, "`change_id` is malformed or is not"):
+                        _complete(spawned["task_id"], meta)
+                    self.assertEqual((self.state(), _git(repo, "branch", "--list")), (before, refs))
+                    continue
+                _complete(spawned["task_id"], meta)
                 cards = self.verify(spawned["task_id"], branch="feat/x", base_branch="main", head_sha=head)
                 self.report(cards["code"], "pass", [{**CODE, "severity": "non-blocking"}], head_sha=head)
                 self.report(cards["behavior"], "inconclusive", [GAP], head_sha=head)
-                fid, before, refs = f"{cards['code']}#1", self.state(), _git(repo, "branch", "--list")
+                fid = f"{cards['code']}#1"
                 out = self.retry(fid)
-                if ok:
-                    self.assert_built(out, fid)
-                    self.assertEqual((out["branch_seeded"], _git(repo, "rev-parse", out["branch_name"])), (True, head))
-                else:
-                    self.assert_refused(out, "`change_id` is malformed or is not", before)
-                    self.assertEqual(_git(repo, "branch", "--list"), refs)
+                self.assert_built(out, fid)
+                self.assertEqual((out["branch_seeded"], _git(repo, "rev-parse", out["branch_name"])), (True, head))
 
     def test_finding_retry_binding_local_work_continues_the_reviewed_branch(self):
         with self.factory(publish_policy="ask") as home:
@@ -735,12 +764,9 @@ class TestFindingRetryLimits(FindingRetryCase):
             self.assertEqual(self.state()[0] - before[0], {out["retry_limit"]["assessment_task_id"]})
 
     def next_round(self, build_id: str, **findings: Any) -> list[str]:
-        """Verify ``build_id`` and report ``findings``: their ids. Every earlier Card gets an older creation second, so
-        the board order of the rounds is their creation order."""
-        self.edit("UPDATE tasks SET created_at = created_at - 10")
+        """Verify in creation order. The receipt and the board share a rowid even within one second."""
         cards = self.verify(build_id)
         self.reviewed(cards, **findings)
-        self.edit("UPDATE tasks SET created_at = created_at - 10")
         return [f"{cards[name]}#{n}" for name, found in findings.items() for n, f in enumerate(found, start=1)
                 if f is not GAP]
 
@@ -1173,7 +1199,10 @@ class TestSelectedRetryBase(unittest.TestCase):
             "no base": {"evidence": {"base_branch": None}},
         }.items():
             with self.subTest(name), case.factory():
+                # An unrelated Trail row cannot unset a known base. A conflicting
+                # move still requires live evidence at the reviewed head.
                 _, finding = self.reviewed_change(case, row)
+                self.land_parent("release")
                 for answer in ((None,), ("main", OTHER_HEAD), ("a b",)):
                     with self.forge(*answer):
                         for options in ({}, {"base_branch": "main"}):  # not even the caller naming the default

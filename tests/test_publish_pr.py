@@ -25,7 +25,7 @@ from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_st
 from tests._repo_fixtures import (
     SHA, SHA256, TWO_VENDORS, PublishFixture, PublishGh, _cli, _commit, _complete, _FakeCtx, _get_task,
     _git, _git_env, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows, auto_policy_gate,
-    seed_local_verification,
+    complete_build, seed_local_verification,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -1636,8 +1636,8 @@ class TestLocalTargetMetrics(unittest.TestCase):
         from factonio.metrics import thread_cards
         from factonio.orchestrator import workstream_status
 
-        _complete(task_id, None, branch=branch, base_branch="main", head_sha=SHA,
-                  pr_title="Fix widget", pr_body="## Why\nx", repo="acme/svc")
+        complete_build(workstream, task_id, branch=branch, base_branch="main", head_sha=SHA,
+                       pr_title="Fix widget", pr_body="## Why\nx", repo="acme/svc")
         want = {"repo": "acme/svc", "branch": branch, "base_branch": "main", "head_sha": SHA, "source": "metadata",
                 "pr_title": "Fix widget", "pr_body": "## Why\nx"}
         card = next(c for c in thread_cards(home / "kanban.db", workstream=workstream)["cards"] if c["id"] == task_id)
@@ -1711,8 +1711,8 @@ class TestLocalTargetMetrics(unittest.TestCase):
             _register(home, publish_policy="ask")
             record_start("t-hand")
             impl = spawn_build_card("acme/svc", "t-hand", "Unit", "Do it")
-            _complete(impl["task_id"], None, branch="factonio/t_1", base_branch="main", head_sha=SHA,
-                      pr_title="Add x", pr_body="## Why\nx", repo="acme/svc")
+            complete_build("t-hand", impl["task_id"], branch="factonio/t_1", base_branch="main", head_sha=SHA,
+                           pr_title="Add x", pr_body="## Why\nx", repo="acme/svc")
             card = next(c for c in thread_cards(home / "kanban.db", workstream="t-hand")["cards"] if c["id"] == impl["task_id"])
             self.assertEqual(card["local_target"], {"repo": "acme/svc", "branch": "factonio/t_1", "base_branch": "main",
                                                     "head_sha": SHA, "source": "metadata",

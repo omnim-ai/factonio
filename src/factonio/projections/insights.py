@@ -31,12 +31,12 @@ from ..foundation.store_kanban import (
     read_snapshot,
     resolve_kanban_db_path,
 )
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, WORKER_PROFILE
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, WORKER_PROFILE, StateUnknown
 from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
 from ..metrics.observation import RunSummary, finite_number, summary_matches
 from ..metrics.observation_store import read_run_calls, read_run_summaries
 from ..metrics.card_scope import read_retry_records
-from ..metrics.kpi import build_charges, executed_units, metric_runs, metric_tasks, percentile, phase_active_seconds, verdict_key
+from ..metrics.kpi import executed_units, metric_runs, metric_tasks, percentile, phase_active_seconds, verdict_key
 from .. import trail
 from ..trail.decisions import workstream_repos_on_conn
 from ..verification.panel import card_targets, card_verdict, classify_phase
@@ -90,15 +90,10 @@ def _workstream(task: Mapping[str, Any]) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
-def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
-                charges: Mapping[str, int]) -> list[Fact]:
-    """One ``unit`` fact per executed Build Unit (`kpi.executed_units`), dated by its earliest counted Build card."""
-    out = []
-    for group, executions in executed_units(builds, runs_by_task, charges):
-        dated = [ms for ms in (_ms(t.get("created_at")) for t in group) if ms is not None]
-        if dated:
-            out.append(Fact("unit", min(dated), _workstream(group[0]), float(executions)))
-    return out
+def _unit_facts(records: RetryRecords) -> list[Fact]:
+    """Date each Unit by its first recorded Build delivery."""
+    return [Fact("unit", ms, stream, float(count)) for stream, created, count in executed_units(records)
+            if (ms := _ms(created)) is not None]
 
 
 def _card_fact(task: dict[str, Any], runs: list[dict[str, Any]]) -> list[Fact]:
@@ -124,25 +119,19 @@ def _card_fact(task: dict[str, Any], runs: list[dict[str, Any]]) -> list[Fact]:
 
 
 def card_facts(tasks: Iterable[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
-               charges: Optional[Mapping[str, int]] = None) -> list[Fact]:
-    """Every fact of ``tasks`` (chronological Factonio cards, archived included) and their ``runs_by_task``;
-    ``charges`` (`kpi.build_charges`) are the Retries of their Builds, by default what ``tasks`` themselves prove."""
-    tasks = list(tasks)
-    charges = build_charges(tasks, runs_by_task) if charges is None else charges
+               records: RetryRecords = NO_RECORDS) -> list[Fact]:
+    """Board activity and recorded Units. Card history alone never proves a Build."""
     facts: list[Fact] = []
     first: dict[Optional[str], int] = {}
     started: dict[str, int] = {}
-    builds = []
     for task in tasks:
         ws, created = _workstream(task), _ms(task.get("created_at"))
         if created is not None:
             first[ws] = min(first.get(ws, created), created)
             if ws is not None and task.get("status") != "archived":
                 started[ws] = min(started.get(ws, created), created)
-        if classify_phase(task) == "build":
-            builds.append(task)
         facts += _card_fact(task, runs_by_task.get(task["id"], []))
-    facts += _unit_facts(builds, runs_by_task, charges)
+    facts += _unit_facts(records)
     facts += [Fact("started", ms, ws, 1.0) for ws, ms in started.items()]
     facts += [Fact("first", ms, ws, 0.0) for ws, ms in first.items()]
     return facts
@@ -395,7 +384,7 @@ def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, s
     transaction degrade by themselves (`read_retry_records`)."""
     with open_trail() as conn:
         if conn is None or not has_table(conn, "decisions"):
-            return {}, [], NO_RECORDS
+            return {}, [], read_retry_records()
         with read_snapshot(conn):
             repos = workstream_repos_on_conn(conn, workstreams, fail_closed=True)
             rows = conn.execute("SELECT id, ts, repo_slug, "
@@ -440,10 +429,8 @@ def _read_board(with_performance: bool) -> Board:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[PerformanceInputs], bool]:
-    """The quality `Snapshot`, ``with_performance`` its `PerformanceInputs`, and whether its charge evidence is
-    ``complete`` (`RetryRecords`): the registry, `kanban.db` and `trail.db` are each read once, so both halves come from
-    the same per-store revisions."""
+def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[PerformanceInputs]]:
+    """Quality and optional performance from the same per-store revisions, or refuse both."""
     repos = read_registry()
     tasks, history, workers, runs, events, generation = _read_board(with_performance)
     quality_runs = {t["id"]: runs[t["id"]] for t in tasks if t["id"] in runs}
@@ -451,50 +438,25 @@ def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[Performance
     worker_ws = _cards_by_workstream(workers, runs)
     try:
         newest, receipts, records = _read_trail(sorted({*by_ws, *worker_ws}), with_performance)
-    except (sqlite3.Error, OSError) as exc:
+        facts = card_facts(tasks, quality_runs, records)
+    except (sqlite3.Error, OSError, StateUnknown) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
-    quality = (card_facts(tasks, quality_runs, build_charges(history, runs, records)), workstream_repos, repos)
+    quality = (facts, workstream_repos, repos)
     if not with_performance:
-        return quality, None, records.complete
+        return quality, None
     cards = [c for group in worker_ws.values() for c in group]
     worker = performance.worker_runs(workers, runs, events, board=current_board(), generation=generation)
     return quality, PerformanceInputs(worker, cards, {w["id"]: _workstream(w) for w in workers}, newest,
-                                      observation_workstream_repos(cards, newest, repos), receipts), records.complete
+                                      observation_workstream_repos(cards, newest, repos), receipts)
 
 
 _T = TypeVar("_T")
 
 
-class _IncompleteReadError(Exception):
-    """Carries a ``value`` read without all its charge evidence past the memo, which never stores an exception: no
-    watermark moves when the evidence is readable again."""
-
-    def __init__(self, value: Any) -> None:
-        super().__init__("charge evidence was unreadable")
-        self.value = value
-
-
-def _keep_complete(value: _T, complete: bool) -> _T:
-    if not complete:
-        raise _IncompleteReadError(value)
-    return value
-
-
-def _quality() -> Snapshot:
-    quality, _, complete = _read_stores(False)
-    return _keep_complete(quality, complete)
-
-
 def load_snapshot() -> Snapshot:
-    """``(facts, {workstream: owner/repo or None}, registry)`` read-only, memoized per store watermark once its charge
-    evidence is complete; `StoreUnavailableError` when a store exists but cannot be read."""
-    mark = read_watermark()
-    try:
-        return memo.get_or_compute(("insights",), mark.token(), _quality)
-    except _IncompleteReadError as exc:
-        served: Snapshot = exc.value
-        return served
+    """Memoize only a complete read. An unreadable charge raises before the snapshot can be cached."""
+    return memo.get_or_compute(("insights",), read_watermark().token(), lambda: _read_stores(False)[0])
 
 
 PAIRED_READ_ATTEMPTS = 3
@@ -505,20 +467,16 @@ class _TornReadError(StoreUnavailableError):
 
 
 def _checked_paired(mark: str) -> tuple[Snapshot, PerformanceInputs]:
-    quality, inputs, complete = _read_stores(True)
+    quality, inputs = _read_stores(True)
     if inputs is None or read_watermark().token() != mark:
         raise _TornReadError(STORE_UNAVAILABLE)
-    return _keep_complete((quality, inputs), complete)
+    return quality, inputs
 
 
 def load_paired(mark: str) -> tuple[Snapshot, PerformanceInputs]:
     """The quality `Snapshot` and its `PerformanceInputs` from one read per store, memoized only when the store
     watermark ``mark`` held across the whole read (`_TornReadError` otherwise) and its charge evidence is complete."""
-    try:
-        return memo.get_or_compute(("insights-paired",), mark, lambda: _checked_paired(mark))
-    except _IncompleteReadError as exc:
-        served: tuple[Snapshot, PerformanceInputs] = exc.value
-        return served
+    return memo.get_or_compute(("insights-paired",), mark, lambda: _checked_paired(mark))
 
 
 def _scoped_runs(inputs: PerformanceInputs, registry: Mapping[str, Any], repo_slug: Optional[str]
