@@ -183,11 +183,13 @@ class _Terminal(io.StringIO):
 
 @contextlib.contextmanager
 def _owners_terminal(**above: str) -> Iterator[None]:
-    """Factonio tells the owner's terminal from an agent's by the processes above it. A test runs below an agent or a CI job, so
-    only those are replaced: by a plain shell, with ``above`` in its environment."""
+    """Factonio tells the owner's terminal from an agent's by the environment of this process and of those above it. A test runs
+    in an agent's terminal or a CI job, so only those are replaced: by a plain shell, with ``above`` in its environment."""
     from factonio.runtime import decision_host as dh
 
-    with mock.patch.object(dh, "ancestor_environs", return_value=[{"SHELL": "/bin/sh", **above}]):
+    shell = {"SHELL": "/bin/sh", **above}
+    with mock.patch.object(dh, "ancestor_environs", return_value=[shell]), \
+            mock.patch.object(dh, "_process_environs", return_value=[{}, shell]):
         yield
 
 
