@@ -563,17 +563,27 @@ def verify_commit(cwd: Path, rev: str) -> Optional[str]:
     return sha or None
 
 
+def read_remote_branch(cwd: Path, remote: str, branch: str) -> Optional[str]:
+    """Only a successful lookup or a confirmed missing branch can invalidate a pending decision."""
+    from ..foundation.validators import MISSING
+
+    ref = f"refs/heads/{validate_default_branch(branch)}"
+    proc = _facade._run_git(["ls-remote", "--exit-code", "--", remote, ref], cwd=cwd, timeout=60)
+    out = proc.stdout or ""
+    state = lookup_state(proc.returncode, out, ref)
+    if state == MISSING:
+        return None
+    if state != PRESENT:
+        raise OSError("Cannot read the remote branch.")
+    return next(sha for sha, name in (line.split("\t") for line in out.splitlines()) if name == ref).lower()
+
+
 def remote_branch_commit(cwd: Path, remote: str, branch: str) -> Optional[str]:
     """The live branch tip, or ``None`` for a missing, ambiguous or unreadable ref."""
     try:
-        ref = f"refs/heads/{validate_default_branch(branch)}"
-        proc = _facade._run_git(["ls-remote", "--exit-code", "--", remote, ref], cwd=cwd, timeout=60)
+        return read_remote_branch(cwd, remote, branch)
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
-    out = proc.stdout or ""
-    if lookup_state(proc.returncode, out, ref) != PRESENT:
-        return None
-    return next(sha for sha, name in (line.split("\t") for line in out.splitlines()) if name == ref).lower()
 
 
 def fetch_refspec(cwd: Path, remote: str, refspec: str) -> bool:

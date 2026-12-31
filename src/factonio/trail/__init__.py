@@ -142,7 +142,6 @@ if TYPE_CHECKING:
         record_remote_base as record_remote_base,
         remote_bases_dir as remote_bases_dir,
     )
-    from .loosening_acceptance import journey_acceptances as journey_acceptances
     from .recall import (
         RECALL_DEFAULT_LIMIT as RECALL_DEFAULT_LIMIT,
         RECALL_MAX_LIMIT as RECALL_MAX_LIMIT,
@@ -234,7 +233,6 @@ else:
         "read_gate_snapshots_for_targets write_gate_snapshot",
         ".live_progress": "LiveCheckTracker merge_live_gates read_live_check_progress",
         ".remote_bases": "base_key read_remote_bases record_remote_base remote_bases_dir",
-        ".loosening_acceptance": "journey_acceptances",
         ".recall": "RECALL_DEFAULT_LIMIT RECALL_MAX_LIMIT recall_decisions",
         ".render": "render_metric_snapshots_text render_recall_markdown render_recall_text render_trail_audit_markdown "
         "render_trail_audit_text render_trail_markdown render_trail_text",
@@ -288,7 +286,6 @@ __all__ = [
     "contains_holdout_reference",
     "mechanical_verify_from_trail",
     "find_mechanical_verify_receipt",
-    "journey_acceptances",
     "flatten_metrics",
     "fold_text",
     "fold_text_plain",

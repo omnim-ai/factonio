@@ -1,7 +1,7 @@
 """Read-only store watermark of the `/v2` read models and its opaque change-feed cursor codec.
 
 The watermark is the newest non-heartbeat `kanban.db` ``task_events`` id (``k``), the newest `trail.db` ``decisions``
-rowid (``t``), ``os.stat`` fingerprints (``f``) of `pr-gates/` with `publish-bases/`, `repos.json`, `harness_approvals.json` and the root
+rowid (``t``), ``os.stat`` fingerprints (``f``) of `pr-gates/` with `publish-bases/`, `repos.json` and the root
 `config.yaml`, the latest ledger event id fingerprint, and the lineage (``l``) of both board and Trail. Every store is read-only (``mode=ro``, or
 ``query_only`` in a pinned snapshot). Nothing is created, migrated, locked for writing or spawned.
 
@@ -36,13 +36,12 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.validators import no_duplicate_keys
-from ..harness.approval import APPROVALS_FILE
 from ..trail.store import busy_timeout_ms, enrich as enrich, query_trail_ro, trail_db_exists as trail_db_exists
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 512
-# Fingerprinted sources: approvals, root config, latest ledger event, gates with publish bases, and repositories.
-FINGERPRINT_KEYS: tuple[str, ...] = ("a", "c", "e", "g", "r")
+# Fingerprinted sources: root config, latest ledger event, gates with publish bases, and repositories.
+FINGERPRINT_KEYS: tuple[str, ...] = ("c", "e", "g", "r")
 # Lineage of `kanban.db` (``k*``) and `trail.db` (``t*``): ``a`` = anchor row digest, ``i`` = file identity digest.
 LINEAGE_KEYS: tuple[str, ...] = ("ka", "ki", "ta", "ti")
 ABSENT = "0"
@@ -123,7 +122,6 @@ def read_fingerprints() -> tuple[tuple[str, str], ...]:
     except ledger.LedgerUnavailable as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return (
-        ("a", _file_fingerprint(_plugin_data_dir() / APPROVALS_FILE)),
         ("c", _file_fingerprint(get_root_hermes_home_path() / "config.yaml")),
         ("e", _digest(latest) if latest else ABSENT),
         ("g", _observations_fingerprint()),

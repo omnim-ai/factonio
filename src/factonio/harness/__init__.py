@@ -144,7 +144,6 @@ if TYPE_CHECKING:
     from .gaps import gap_report as gap_report
     from .approval import (
         HarnessApprovalError as HarnessApprovalError,
-        approve_harness as approve_harness,
         compute_harness_command_digest as compute_harness_command_digest,
         enforce_harness_approval as enforce_harness_approval,
         evaluate_approval_match as evaluate_approval_match,
@@ -275,7 +274,7 @@ else:
         "_ARCHITECTURE_TEMPLATE=ARCHITECTURE_TEMPLATE _toolchain_prober=toolchain_prober",
         ".audit": "audit_harness classify_harness_drift",
         ".gaps": "gap_report",
-        ".approval": "HarnessApprovalError approve_harness compute_harness_command_digest enforce_harness_approval "
+        ".approval": "HarnessApprovalError compute_harness_command_digest enforce_harness_approval "
         "evaluate_approval_match extract_harness_commands get_harness_approval_status read_harness_at_ref "
         "require_harness_approved resolve_approval_key",
         ".reports": "canonical_report evaluate_report report_loosening",

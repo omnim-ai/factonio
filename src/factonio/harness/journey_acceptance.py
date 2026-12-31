@@ -19,7 +19,7 @@ from ..foundation.vocabulary import JOURNEY_ACCEPTANCE_SCHEMA_VERSION, redact_ho
 
 ACCEPTED_KEY = "accepted_journey_loosening"
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
-_DECISION_ID_RE = re.compile(r"d_[0-9a-f]{12}")
+_DECISION_ID_RE = re.compile(r"e_[0-9a-f]{12}")
 _ENTRY_KEYS = ("hook", "journey", "reason")
 
 
@@ -56,13 +56,23 @@ def journey_findings_digest(entries: Sequence[Mapping[str, Any]]) -> str:
 
 def accepted_digests(candidates: Iterable[Any], *, base_sha: str, head_sha: str) -> Optional[dict[str, Any]]:
     """``{"base_sha", "head_sha", "digests": {findings_digest: decision_id}}`` of the
-    `trail.loosening_acceptance.acceptance_candidate` entries bound to exactly ``base_sha`` and ``head_sha``
+    `repos.journey_acceptance.acceptance_candidate` entries bound to exactly ``base_sha`` and ``head_sha``
     (case-insensitive), ``None`` when none is."""
     base, head = str(base_sha).lower(), str(head_sha).lower()
     digests = {c["findings_digest"]: c["decision_id"] for c in candidates
                if isinstance(c, Mapping) and c.get("base_sha") == base and c.get("head_sha") == head
                and isinstance(c.get("findings_digest"), str) and isinstance(c.get("decision_id"), str)}
     return {"base_sha": base, "head_sha": head, "digests": digests} if is_full_sha(base) and digests else None
+
+
+def only_journey_findings(gate: Mapping[str, Any], base: str) -> bool:
+    entries = _entries(gate.get("loosened_journeys"))
+    findings = gate.get("findings")
+    if not entries or not isinstance(findings, list) or not all(isinstance(f, str) for f in findings):
+        return False
+    expected = {redact_holdout_text(journey_finding_text(dict(zip(_ENTRY_KEYS, e, strict=True)), base[:12]))
+                for e in entries}
+    return {redact_holdout_text(f) for f in findings} == expected
 
 
 def accept_journey_loosening(gate: Mapping[str, Any], accepted: Optional[Mapping[str, Any]], *,
@@ -80,13 +90,7 @@ def accept_journey_loosening(gate: Mapping[str, Any], accepted: Optional[Mapping
     base = accepted["base_sha"]
     if str(out.get("base_commit") or "").lower() != base:
         return out
-    entries = _entries(out.get("loosened_journeys"))
-    findings = out.get("findings")
-    if not entries or not isinstance(findings, list) or not all(isinstance(f, str) for f in findings):
-        return out
-    expected = {redact_holdout_text(journey_finding_text(dict(zip(_ENTRY_KEYS, e, strict=True)), base[:12]))
-                for e in entries}
-    if {redact_holdout_text(f) for f in findings} != expected:
+    if not only_journey_findings(out, base):
         return out  # mixed or unmatched findings: never accepted
     digest = journey_findings_digest(out["loosened_journeys"])
     decision = accepted["digests"].get(digest)

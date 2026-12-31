@@ -84,8 +84,7 @@ FAILURE_LOG_UNAVAILABLE = "unavailable"
 MECHANICAL_VERIFY_DECISION = "mechanical_verify"
 # Every decision name a reader accepts: the canonical one, then the historical pre-rename `trail.db` name.
 MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "deterministic_verify")
-# `trail.db` decision name of an owner's exact acceptance of one Change's journey-contract loosening (reserved).
-JOURNEY_ACCEPTANCE_DECISION = "journey_contract_acceptance"
+# Evidence schema of an owner's exact acceptance of a weakened journey check.
 JOURNEY_ACCEPTANCE_SCHEMA_VERSION = 1
 # `trail.db` decision names of an owner's Workstream pause / resume (reserved); the latest of the two is authoritative.
 PAUSE_WORKSTREAM_DECISION = "pause_workstream"
@@ -105,7 +104,6 @@ DESIGN_DECISION_CHOICES: dict[str, str] = {
 PAUSE_HOLD_KEY_PREFIX = "factonio-pause:"
 # Idempotency-key prefix of a Verify Card the owner's resume creates: ``<prefix><pause id>:<run nonce>:...``.
 RESUME_CARD_KEY_PREFIX = "factonio-resume:"
-JOURNEY_ACCEPTANCE_ACTOR = "cli"  # only the owner CLI writes one
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 # The modes whose Define Card writes `spec.md`, `acceptance.md` and hidden scenarios.
 SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")

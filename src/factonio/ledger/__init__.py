@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, overload
-
+from typing import Callable, Literal, overload
 from .store import (
     PREVIOUS, TYPES, Event, KeyReused, LedgerUnavailable, New, append, histories, latest_id, ledger_path, present,
     backup_age, preview_restore, read, restore, save_backup,
 )
+
+
+def check_location(check: Callable[[Path], Path]) -> None:
+    check(ledger_path())
+
 
 __all__ = ["PREVIOUS", "TYPES", "Event", "KeyReused", "LedgerUnavailable", "New", "append", "ledger_path",
            "histories", "latest_id", "present", "read", "preview_restore", "restore", "backup_age", "back_up", "KEEP_BACKUPS"]

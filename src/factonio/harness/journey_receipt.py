@@ -251,7 +251,7 @@ def claims_acceptance(receipt: Any) -> bool:
 def acceptance_receipt_errors(receipt: Any, candidates: Iterable[Any], base_sha: Optional[str]) -> list[str]:
     """Why a receipt that `claims_acceptance` may not be reused or landed against the current base commit
     ``base_sha`` (``None``: unresolvable): the acceptance is missing or malformed, no longer an active owner acceptance
-    of its head (`trail.loosening_acceptance.journey_acceptances` ``candidates``) or bound to another base. ``[]`` for any
+    of its head (`repos.journey_acceptance.journey_acceptances` ``candidates``) or bound to another base. ``[]`` for any
     other receipt."""
     if not claims_acceptance(receipt):
         return []

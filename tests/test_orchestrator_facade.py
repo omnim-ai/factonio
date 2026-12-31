@@ -20,7 +20,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._repo_fixtures import _git, _trail_rows
 
 SUBMODULES = (
-    "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
+    "command_owner", "command_questions", "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "run_documents", "design_decision",
     "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",

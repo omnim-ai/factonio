@@ -108,7 +108,7 @@ class TestMultiDigestMechanical(unittest.TestCase):
         self.assertEqual(_markers(marks), [])
 
     def test_multi_digest_mechanical_either_grant_order_runs_both_and_nothing_else(self):
-        from factonio.harness import approve_harness
+        from tests._harness_fixtures import approve_harness
 
         for order in ("main-first", "pr-first"):
             with self.subTest(order=order), isolated_hermes_home() as home:
@@ -138,7 +138,7 @@ class TestMultiDigestMechanical(unittest.TestCase):
                 self._assert_refused(marks, pr, main)
 
     def test_multi_digest_mechanical_unapproved_gap_waiver_is_refused_before_execution(self):
-        from factonio.harness import approve_harness
+        from tests._harness_fixtures import approve_harness
 
         run = harness_cli()
         with isolated_hermes_home() as home:
@@ -158,7 +158,7 @@ class TestMultiDigestMechanical(unittest.TestCase):
             self.assertEqual(_markers(marks), [])
 
     def test_multi_digest_mechanical_a_moved_ref_grants_nothing_new_and_same_digest_commits_extend(self):
-        from factonio.harness import approve_harness
+        from tests._harness_fixtures import approve_harness
 
         with isolated_hermes_home() as home:
             marks = home / "m"
@@ -182,56 +182,51 @@ class TestMultiDigestMechanical(unittest.TestCase):
             self.assertEqual(approve_harness("acme/svc", ref=same)["approval_change"], "unchanged")
             _git(repo, "checkout", "-q", "--detach", pr)
             self.assertEqual(approve_harness("acme/svc")["approval_change"], "unchanged")  # live pins nothing new
-            grants = json.loads(_store_path(home).read_text(encoding="utf-8"))["approvals"]["repo:acme-svc"]["grants"]
+            from factonio.harness.approval import load_approval_grants
+            grants = load_approval_grants("repo:acme-svc")
             self.assertEqual([(g["digest"], g["commit"]) for g in grants], [(first["digest"], pr), (first["digest"], same)])
 
 
-def _legacy_record(repo: Path, ref: str = "HEAD", **fields: Any) -> dict[str, Any]:
-    from factonio.harness.approval import compute_harness_command_digest, read_harness_at_ref
-
-    manifest, md, _ = read_harness_at_ref(repo, ref)
-    digest, commands = compute_harness_command_digest(manifest, md)
-    return {"digest": digest, "commands": commands, "approved_at": "2026-01-02T03:04:05Z", "actor": "cli",
-            "ref": None, "commit": None, **fields}
-
-
 def _store_files(store: Path) -> list[str]:
-    """The approval store's own files beside it: the store, its lock and any leftover temp file."""
-    return sorted(p.name for p in store.parent.iterdir() if "harness_approvals.json" in p.name)
+    return sorted(p.name for p in store.parent.glob("ledger.db*"))
 
 
-class TestMultiDigestLegacy(unittest.TestCase):
-    """v1 single-record stores keep working, reads never migrate, corrupt data confers no trust and is never
-    overwritten, concurrent grants all land and a failed write loses nothing."""
+class TestMultiDigestLedger(unittest.TestCase):
+    """Reads never write, corrupt grants confer no trust and a failed write loses nothing."""
 
     def _check(self, marks: Path) -> tuple[int, list[str]]:
         _clear(marks)
         code, out, _ = harness_cli()("harness", "check", "acme-svc", "--run-hooks", "--json")
         return code, _markers(marks)
 
-    def test_multi_digest_legacy_singleton_reads_unchanged_then_coexists_and_revokes_together(self):
-        from factonio.harness import approve_harness, get_harness_approval_status, require_harness_approved
+    def test_multi_digest_singleton_reads_unchanged_then_coexists_and_revokes_together(self):
+        from tests._harness_fixtures import approve_harness
+        from factonio.harness import get_harness_approval_status, require_harness_approved
+        from factonio.harness.approval import load_approval_snapshot
+        from factonio import ledger
 
         with isolated_hermes_home() as home:
             marks = home / "m"
             repo, main, pr, _ = _two_snapshots(home, marks)
-            legacy, foreign = _legacy_record(repo), _legacy_record(repo, pr, actor="human")
+            approve_harness("acme/svc", ref=pr, actor="human")
+            event = ledger.read("repo:acme-svc")[0]
+            ledger.append("repo:elsewhere", lambda _: [ledger.New(event.type, event.actor, event.data)])
+            approve_harness("acme/svc", revoke=True)
+            approve_harness("acme/svc")
+            legacy, foreign = (load_approval_snapshot()[k][0] for k in ("repo:acme-svc", "repo:elsewhere"))
             store = _store_path(home)
-            store.parent.mkdir(parents=True, exist_ok=True)
-            store.write_text(json.dumps({"schema_version": 1, "approvals": {
-                "repo:acme-svc": legacy, "path:/elsewhere": foreign}}), encoding="utf-8")
             before = store.read_bytes()
             status = get_harness_approval_status("acme/svc")
             self.assertEqual((status["approved"], status["approved_digests"], status["approved_at"]),
                              (True, [legacy["digest"]], legacy["approved_at"]))
             self.assertEqual(self._check(marks), (0, ["hook"]))
-            self.assertEqual((store.read_bytes(), _store_files(store)), (before, ["harness_approvals.json"]))
+            self.assertEqual((store.read_bytes(), _store_files(store)), (before, ["ledger.db"]))
             added = approve_harness("acme/svc", ref=pr)
             self.assertEqual((added["approval_change"], added["previous_digest"], added["approved_digests"]),
                              ("added", legacy["digest"], sorted([legacy["digest"], foreign["digest"]])))
-            doc = json.loads(store.read_text(encoding="utf-8"))
-            self.assertEqual(doc["approvals"]["repo:acme-svc"]["grants"][0], legacy)
-            self.assertEqual(doc["approvals"]["path:/elsewhere"], foreign)
+            doc = load_approval_snapshot()
+            self.assertEqual(doc["repo:acme-svc"][0], legacy)
+            self.assertEqual(doc["repo:elsewhere"], [foreign])
             self.assertEqual(self._check(marks), (0, ["hook"]))
             pr_snapshot = json.loads(_git(repo, "show", f"{pr}:.factonio/harness.json")), None
             self.assertTrue(require_harness_approved(repo, approval_key="repo:acme-svc", snapshot=pr_snapshot)["approved"])
@@ -240,53 +235,51 @@ class TestMultiDigestLegacy(unittest.TestCase):
                              ("revoked", added["approved_digests"], foreign["digest"]))
             self.assertEqual(self._check(marks), (1, []))
             self.assertFalse(require_harness_approved(repo, approval_key="repo:acme-svc", snapshot=pr_snapshot)["approved"])
-            self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["approvals"], {"path:/elsewhere": foreign})
+            self.assertEqual(load_approval_snapshot(), {"repo:elsewhere": [foreign]})
             after = store.read_bytes()
             again = approve_harness("acme/svc", revoke=True)
             self.assertEqual((again["approval_change"], again["revoked_digests"], store.read_bytes()),
                              ("unchanged", [], after))
 
-    def test_multi_digest_legacy_corrupt_or_unsupported_data_confers_no_trust_and_is_never_overwritten(self):
-        from factonio.harness import approve_harness, get_harness_approval_status
+    def test_multi_digest_corrupt_grants_confer_no_trust_and_are_never_overwritten(self):
+        from tests._harness_fixtures import approve_harness
+        from factonio.harness import get_harness_approval_status
+        from factonio import ledger
 
         with isolated_hermes_home() as home:
             marks = home / "m"
-            repo, _, pr, _ = _two_snapshots(home, marks)
-            good, other = _legacy_record(repo), _legacy_record(repo, pr)
-            cases = {
-                "digest its commands do not reproduce": {"approvals": {"repo:acme-svc": {
-                    **good, "digest": other["digest"]}}},
-                "twice-pinned grant": {"approvals": {"repo:acme-svc": {"grants": [good, good]}}},
-                "empty grants": {"approvals": {"repo:acme-svc": {"grants": []}}},
-                "grants not a list": {"approvals": {"repo:acme-svc": {"grants": good}}},
-                "unknown entry key": {"approvals": {"repo:acme-svc": {"grants": [good], "digest": good["digest"]}}},
-                "non-text commit": {"approvals": {"repo:acme-svc": {"grants": [{**good, "commit": 123}]}}},
-                "non-text actor": {"approvals": {"repo:acme-svc": {**good, "actor": 7}}},
-                "unsupported store_version": {"store_version": 99, "approvals": {"repo:acme-svc": good}},
-                "string store_version": {"store_version": "2", "approvals": {"repo:acme-svc": good}},
-            }
+            _, _, pr, _ = _two_snapshots(home, marks)
+            approve_harness("acme/svc")
+            stream = "repo:acme-svc"
+            data = ledger.read(stream)[0].data
+            good = data["grant"]
             store = _store_path(home)
-            store.parent.mkdir(parents=True, exist_ok=True)
-            for label, doc in cases.items():
+            original = store.read_bytes()
+            for label, bad in {"digest": {**good, "digest": "0" * 64}, "commands": {**good, "commands": {}},
+                               "empty": {}, "not a grant": [good], "null": None,
+                               "non-text commit": {**good, "commit": 123}, "non-text actor": {**good, "actor": 7}}.items():
                 with self.subTest(label=label):
-                    store.write_text(json.dumps(doc), encoding="utf-8")
+                    store.write_bytes(original)
+                    ledger.append(stream, lambda _, bad=bad: [ledger.New("decision.made", "owner", {**data, "grant": bad})])
                     before = store.read_bytes()
-                    status = get_harness_approval_status("acme/svc")
-                    self.assertEqual((status["approved"], status["approved_digests"]), (False, []))
+                    with self.assertRaises(ledger.LedgerUnavailable):
+                        get_harness_approval_status("acme/svc")
                     self.assertEqual(self._check(marks), (1, []))
                     for kwargs in ({}, {"ref": pr}, {"revoke": True}):
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises(ledger.LedgerUnavailable):
                             approve_harness("acme/svc", **kwargs)
                         self.assertEqual(store.read_bytes(), before)
-            corrupt_other = {"approvals": {"repo:zz-other": {"grants": "corrupt"}}}
-            store.write_text(json.dumps(corrupt_other), encoding="utf-8")
-            self.assertEqual(approve_harness("acme/svc")["approval_change"], "added")
-            doc = json.loads(store.read_text(encoding="utf-8"))
-            self.assertEqual(doc["approvals"]["repo:zz-other"], corrupt_other["approvals"]["repo:zz-other"])
+            store.write_bytes(original)
+            ledger.append(stream, lambda _: [ledger.New("decision.made", "owner", data)])  # the same approval again is one approval
+            self.assertEqual(len(get_harness_approval_status("acme/svc")["approved_digests"]), 1)
+            ledger.append("repo:zz-other", lambda _: [ledger.New("decision.made", "owner", {**data, "grant": None})])
+            before_other = ledger.read("repo:zz-other")
+            self.assertEqual(approve_harness("acme/svc", ref=pr)["approval_change"], "added")
+            self.assertEqual(ledger.read("repo:zz-other"), before_other)
             self.assertEqual(self._check(marks), (0, ["hook"]))
 
     def test_multi_digest_legacy_concurrent_grants_all_land_in_grant_order(self):
-        from factonio.harness import approve_harness
+        from tests._harness_fixtures import approve_harness
         from factonio.harness import approval as ha
 
         with isolated_hermes_home() as home:
@@ -296,7 +289,7 @@ class TestMultiDigestLegacy(unittest.TestCase):
                                    f"variant {i}") for i in range(4)]
             _git(repo, "checkout", "-q", "--detach", main)
             results: list[dict[str, Any]] = []
-            threads = [threading.Thread(target=lambda c=c: results.append(approve_harness("acme/svc", ref=c)))
+            threads = [threading.Thread(target=lambda c=c: results.append(approve_harness("acme/svc", ref=c, actor="human")))
                        for c in commits]
             for thread in threads:
                 thread.start()
@@ -306,7 +299,7 @@ class TestMultiDigestLegacy(unittest.TestCase):
             self.assertEqual(len(set(digests)), 4)
             self.assertEqual(approve_harness("acme/svc", ref=commits[0])["approved_digests"], digests)
             approve_harness("acme/svc", revoke=True)
-            with mock.patch.object(ha, "_now_iso", return_value="2026-01-01T00:00:00Z"):  # equal timestamps
+            with mock.patch.object(ha, "approval_time", return_value="2026-01-01T00:00:00Z"):  # equal timestamps
                 a = approve_harness("acme/svc", ref=commits[0])
                 b = approve_harness("acme/svc", ref=commits[1])
                 again = approve_harness("acme/svc", ref=commits[0])
@@ -315,8 +308,10 @@ class TestMultiDigestLegacy(unittest.TestCase):
             self.assertEqual(approve_harness("acme/svc", revoke=True)["previous_digest"], b["digest"])
 
     def test_multi_digest_legacy_a_failed_write_leaves_prior_grants_intact(self):
-        from factonio.harness import approve_harness, get_harness_approval_status
-        from factonio.harness import approval as ha
+        from tests._harness_fixtures import approve_harness
+        from factonio.harness import get_harness_approval_status
+        from factonio import ledger
+        import sqlite3
 
         with isolated_hermes_home() as home:
             marks = home / "m"
@@ -324,10 +319,10 @@ class TestMultiDigestLegacy(unittest.TestCase):
             first = approve_harness("acme/svc")
             store = _store_path(home)
             before = store.read_bytes()
-            with mock.patch.object(ha.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            with mock.patch("factonio.ledger.store._insert", side_effect=sqlite3.OperationalError("disk full")), self.assertRaises(ledger.LedgerUnavailable):
                 approve_harness("acme/svc", ref=pr)
             self.assertEqual(store.read_bytes(), before)
-            self.assertEqual(_store_files(store), ["harness_approvals.json", "harness_approvals.json.lock"])
+            self.assertEqual(_store_files(store), ["ledger.db"])
             status = get_harness_approval_status("acme/svc")
             self.assertEqual((status["approved"], status["approved_digests"]), (True, [first["digest"]]))
 
@@ -348,23 +343,30 @@ class TestMultiDigestCli(unittest.TestCase):
             code, out, _ = run("harness", "approve", "acme-svc", "--ref", pr)
             pr_digest = json.loads(run("harness", "approve", "acme-svc", "--ref", pr, "--json")[1])["digest"]
             self.assertEqual(code, 0, out)
-            self.assertIn(f"APPROVED: acme/svc harness commands at {pr} (commit {pr}) (repo:acme-svc; added)", out)
-            self.assertIn(f"  sha256: {pr_digest}", out)
-            self.assertIn(f"  approved digest: {first['digest']}\n", out)
-            self.assertIn(f"  approved digest: {pr_digest} (this approval)", out)
+            self.assertIn(f"APPROVED: acme/svc commands at {pr[:12]} (repo:acme-svc; added)", out)
+            self.assertIn(f"  sha256: {pr_digest[:12]}\n", out)
+            self.assertIn(f"  approved set: {first['digest'][:12]}\n", out)
+            self.assertIn(f"  approved set: {pr_digest[:12]} (this approval)", out)
+            self.assertNotRegex(out, r"[0-9a-f]{40}")
             code, out, _ = run("harness", "approve", "acme-svc", "--ref", pr, "--json")
-            self.assertEqual((code, json.loads(out)["approval_change"]), (0, "unchanged"))
+            approved = json.loads(out)
+            self.assertEqual((code, approved["approval_change"], approved["ref"], approved["commit"]), (0, "unchanged", pr, pr))
+            self.assertCountEqual(approved["approved_digests"], [first["digest"], pr_digest])
+            code, out, _ = run("harness", "approve", "acme-svc", "--revoke", "--dry-run", "--json")
+            self.assertEqual(code, 0, out)
+            self.assertCountEqual(json.loads(out)["revoked_digests"], [first["digest"], pr_digest])
             code, out, _ = run("harness", "approve", "acme-svc", "--revoke")
             self.assertEqual(code, 0, out)
-            self.assertIn("REVOKED: every acme/svc harness approval (repo:acme-svc; 2 digest(s))", out)
+            self.assertIn("REVOKED: every acme/svc command approval (repo:acme-svc; 2 sets)", out)
+            self.assertNotRegex(out, r"[0-9a-f]{40}")
             for digest in (first["digest"], pr_digest):
-                self.assertIn(f"  revoked: {digest}", out)
+                self.assertIn(f"  revoked: {digest[:12]}\n", out)
             code, out, _ = run("harness", "approve", "acme-svc", "--revoke", "--json")
             again = json.loads(out)
             self.assertEqual((code, again["ok"], again["approval_change"], again["revoked_digests"],
                               again["approved_digests"]), (0, True, "unchanged", [], []))
             code, out, _ = run("harness", "approve", "acme-svc", "--revoke")
-            self.assertEqual((code, out.strip()), (0, "UNCHANGED: acme/svc has no harness approval to revoke "
+            self.assertEqual((code, out.strip()), (0, "UNCHANGED: acme/svc has no command approval to revoke "
                                                       "(repo:acme-svc)"))
 
 

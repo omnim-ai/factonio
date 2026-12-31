@@ -22,10 +22,8 @@ from ..foundation.validators import (
     validate_idempotency_key,
 )
 from ..foundation.vocabulary import (
-    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
-    BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
+    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     HOLDOUT_REDACTED,
-    JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
     MERGE_ONLY_DECISIONS, PLAN_DECISION, SPECIALIST_ATTEMPT_DECISIONS,
     TRAIL_SIGNALS,
@@ -82,14 +80,12 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Retired system decision names stay reserved so no note can forge or supersede a historical system row.
     "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "close_workstream",
     "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_build", "spawn_design",
-    "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "harness_migrate",
+    "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
     "countersign_rejection", "countersign_specialist", "dismiss_rejection", "undo_rejection_dismissal", *SPECIALIST_ATTEMPT_DECISIONS,
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
     "update_specialist_policy", "spawn_assessment", "spawn_amendment", "spawn_revision",
-    # Owner-only: written by `hermes factonio harness approve --accept-journey-loosening`, never by an agent tool.
-    JOURNEY_ACCEPTANCE_DECISION,
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
     "role_drift",
     # Bound to a Card's current block by run id (`projections.interventions`): only Factonio's own request tool and
@@ -651,6 +647,14 @@ def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: O
         clause = f"{where_sql} AND {names}" if where_sql else f" WHERE {names}"
         rows = conn.execute(f"SELECT * FROM decisions{clause} ORDER BY rowid", [*params, *stored]).fetchall()
         return [*enrich(conn, rows), *receipts]
+
+
+def verification_stops() -> list[str]:
+    if not trail_db_exists(path := resolve_db_path(None)):
+        return []
+    sql = "SELECT id FROM decisions WHERE decision='mechanical_verify' AND result='fail' AND instr(evidence_json, '\"owner_check\"') > 0 ORDER BY rowid"
+    with closing(query_trail_ro(path)) as conn:
+        return [r[0] for r in conn.execute(sql)]
 
 
 def get_decision(decision_id: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:

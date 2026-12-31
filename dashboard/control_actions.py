@@ -192,6 +192,8 @@ def get_repo_harness_approval(slug: str) -> Any:
     repo_slug, _ = _registered_checkout(slug)
     try:
         res = _harness.get_harness_approval_status(repo_slug)
+    except _harness.approval.ledger.LedgerUnavailable:
+        return {"ok": False, "approved": False, "error": "Cannot read the command approvals."}
     except ValueError as exc:
         raise validation.unprocessable(validation.scrub_public(str(exc))) from exc
     return _approval_public(res, repo_slug)
@@ -210,7 +212,10 @@ def approve_repo_harness(slug: str, payload: Any) -> Any:
             "Send exactly one of expected_digest (the live digest you reviewed) or revoke: true.")
     repo_slug, _ = _registered_checkout(slug)
     try:
-        res = _harness.approve_harness(repo_slug, revoke=bool(revoke), expected_digest=digest, actor="human")
+        owner = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.command_owner")
+        owners = importlib.import_module(f"{bootstrap.PKG_NAME}.verification.decision_host")
+        caller = owners.Caller("desktop", False, (), True)
+        res = owner.approve_harness(repo_slug, revoke=bool(revoke), expected_digest=digest, caller=caller)
     except _harness.approval.HarnessOwnerOnlyError as exc:
         raise validation.forbidden(validation.scrub_public(str(exc))) from exc
     except ValueError as exc:

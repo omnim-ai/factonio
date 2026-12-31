@@ -98,6 +98,8 @@ def _attempt(write: Callable[[], Any], unknown: tuple[type[Exception], ...], una
         raise v2_error(403, "forbidden", OWNER_ONLY) from None
     except _decisions.NoteNeeded as exc:
         _refused(422, exc, CHANGED)
+    except _decisions.command_questions.CheckUnavailable:
+        raise v2_error(503, "store_unavailable", _decisions.command_questions.RETRY) from None
     except unknown as exc:
         _refused(404, exc, UNKNOWN)
     except unavailable as exc:
@@ -134,7 +136,8 @@ def decide(request: Request, response: Response, caller: Any = _OWNER, payload: 
     with as_v2_error():
         body = validation.require_json_object(payload)
         validation.validate_action_body(_schemas.DecideRequest, body, "stream, question, option, digest, optional note and confirmed: true")
-        stream = validation.validate_workstream_slug(body["stream"], "stream")
+        stream = body["stream"]
+        validation.validate_workstream_slug(stream.removeprefix("repo:"), "stream")
         note = body.get("note", "")
         if "\0" in note:
             raise validation.unprocessable("A note cannot contain NUL.")

@@ -19,6 +19,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import approve_harness
 from tests._harness_fixtures import (
     _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_cli_json, approve_test_repo, as_v2_manifest,
     fake_env_runner, harness_cli,
@@ -73,7 +74,7 @@ def _markers(marker_dir: Path) -> list[str]:
 
 
 def _store_path(home: Path) -> Path:
-    return home / "plugin-data" / "factonio" / "harness_approvals.json"
+    return home / "plugin-data" / "factonio" / "ledger.db"
 
 
 def _home_files(home: Path, repo: Path) -> dict[str, bytes]:
@@ -520,17 +521,18 @@ class TestResourceApproval(unittest.TestCase):
 
 class TestApprovalStore(unittest.TestCase):
     def test_approve_reapprove_revoke_and_the_store_lives_outside_the_repo(self):
-        from factonio.harness import approve_harness, get_harness_approval_status
+        from factonio.harness import get_harness_approval_status
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             first = approve_harness(str(repo))
             self.assertEqual((first["ok"], first["previous_digest"], first["approved_digest"]),
                              (True, None, first["digest"]))
-            key = f"path:{repo.resolve()}"
-            store = json.loads(_store_path(home).read_text(encoding="utf-8"))
-            self.assertEqual(list(store["approvals"]), [key])
-            self.assertEqual([g["digest"] for g in store["approvals"][key]["grants"]], [first["digest"]])
+            from factonio.harness.approval import approval_stream, load_approval_snapshot
+            key = approval_stream(f"path:{repo.resolve()}")
+            store = load_approval_snapshot()
+            self.assertEqual(list(store), [key])
+            self.assertEqual([g["digest"] for g in store[key]], [first["digest"]])
             self.assertEqual(_git(repo, "status", "--porcelain", "--untracked-files=all"), "")
             _write(repo, "svc/new.py", "x = 1\n")
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
@@ -540,17 +542,17 @@ class TestApprovalStore(unittest.TestCase):
             self.assertEqual((status["approved"], status["approved_digest"]), (False, first["digest"]))
             again = approve_harness(str(repo))
             self.assertEqual(again["previous_digest"], first["digest"])
-            self.assertEqual(len(json.loads(_store_path(home).read_text(encoding="utf-8"))["approvals"]), 1)
+            self.assertEqual(len(load_approval_snapshot()), 1)
             self.assertEqual(again["approved_digests"], sorted([first["digest"], again["digest"]]))
             self.assertTrue(get_harness_approval_status(str(repo))["approved"])
             revoked = approve_harness(str(repo), revoke=True)
             self.assertEqual((revoked["revoked"], revoked["previous_digest"], revoked["approved_digest"]),
                              (True, again["digest"], None))
-            self.assertEqual(json.loads(_store_path(home).read_text(encoding="utf-8"))["approvals"], {})
+            self.assertEqual(load_approval_snapshot(), {})
             self.assertFalse(get_harness_approval_status(str(repo))["approved"])
 
     def test_registered_repositories_share_one_key_by_slug_name_or_path(self):
-        from factonio.harness import approve_harness, resolve_approval_key
+        from factonio.harness import resolve_approval_key
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
@@ -564,7 +566,7 @@ class TestApprovalStore(unittest.TestCase):
                 resolve_approval_key("  ")
 
     def test_worker_profile_is_refused_with_zero_writes(self):
-        from factonio.harness import HarnessApprovalError, approve_harness
+        from factonio.harness import HarnessApprovalError
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
@@ -585,7 +587,6 @@ class TestApprovalStore(unittest.TestCase):
         ``HERMES_KANBAN_WORKSPACE`` or an ancestor process's initial environment gives it away."""
         from factonio.config import config
         from factonio.entrypoints import agent_tools, commands
-        from factonio.harness import approve_harness
         from factonio.harness.approval import HarnessOwnerOnlyError
         from factonio.repos import CountersignOwnerOnlyError, countersign_change
 
@@ -628,7 +629,7 @@ class TestApprovalStore(unittest.TestCase):
             self.assertTrue(approve_harness(str(repo))["approved"])  # the owner, outside any worker ancestry
 
     def test_ref_approval_is_read_only_and_pins_the_committed_harness(self):
-        from factonio.harness import approve_harness, compute_harness_command_digest, read_harness_at_ref
+        from factonio.harness import compute_harness_command_digest, read_harness_at_ref
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
@@ -651,7 +652,7 @@ class TestApprovalStore(unittest.TestCase):
                     approve_harness(str(repo), ref=bad)
 
     def test_expected_digest_mismatch_and_corrupt_store_write_nothing(self):
-        from factonio.harness import approve_harness, get_harness_approval_status
+        from factonio.harness import get_harness_approval_status
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
@@ -668,45 +669,52 @@ class TestApprovalStore(unittest.TestCase):
                 approve_harness(str(repo), actor="agent")
             self.assertTrue(approve_harness(str(repo), expected_digest=live, actor="human")["approved"])
             _store_path(home).write_text("{not json", encoding="utf-8")
-            self.assertFalse(get_harness_approval_status(str(repo))["approved"])
-            with self.assertRaises(ValueError):
+            from factonio import ledger
+            with self.assertRaises(ledger.LedgerUnavailable):
+                get_harness_approval_status(str(repo))
+            with self.assertRaises(ledger.LedgerUnavailable):
                 approve_harness(str(repo))
             self.assertEqual(_store_path(home).read_text(encoding="utf-8"), "{not json")
 
     def test_recursion_error_store_fails_closed_like_a_corrupt_one(self):
-        from factonio.harness import approval as ha, approve_harness, get_harness_approval_status
+        from factonio import ledger
+        from factonio.harness import approval as ha, get_harness_approval_status
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             self.assertTrue(approve_harness(str(repo), actor="human")["approved"])
-            stored = _store_path(home).read_text(encoding="utf-8")
-            with mock.patch("factonio.harness.approval.json.loads",
-                            side_effect=RecursionError("maximum recursion depth exceeded")):
-                self.assertEqual(ha._load_store(strict=False), {})
-                self.assertFalse(get_harness_approval_status(str(repo))["approved"])
-                with self.assertRaisesRegex(ValueError, r"^harness_approvals\.json is unreadable or corrupt "
-                                                        r"\(RecursionError\); fix or remove it and re-approve$"):
+            stored = _store_path(home).read_bytes()
+            with mock.patch("factonio.ledger.store.decode", side_effect=RecursionError("maximum recursion depth exceeded")):
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    ha.load_approval_snapshot()
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    get_harness_approval_status(str(repo))
+                with self.assertRaises(ledger.LedgerUnavailable):
                     approve_harness(str(repo))
-            self.assertEqual(_store_path(home).read_text(encoding="utf-8"), stored)
+            self.assertEqual(_store_path(home).read_bytes(), stored)
 
     def test_deeply_nested_store_fails_closed_like_a_corrupt_one(self):
-        from factonio.harness import approval as ha, approve_harness, get_harness_approval_status
+        from factonio import ledger
+        from factonio.harness import approval as ha, get_harness_approval_status
 
         deep = "[" * 100_000  # RecursionError or JSONDecodeError depending on the build's C stack
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             self.assertTrue(approve_harness(str(repo), actor="human")["approved"])
-            _store_path(home).write_text(deep, encoding="utf-8")
-            self.assertEqual(ha._load_store(strict=False), {})
-            self.assertFalse(get_harness_approval_status(str(repo))["approved"])
-            with self.assertRaisesRegex(ValueError, r"^harness_approvals\.json is unreadable or corrupt "
-                                                    r"\((?:RecursionError|JSONDecodeError)\); fix or remove it "
-                                                    r"and re-approve$"):
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(_store_path(home))) as conn, conn:
+                conn.execute("INSERT INTO events SELECT NULL, 'e_111111111111', stream, n+1, type, v, at, actor, NULL, NULL, ? FROM events", (deep,))
+            stored = _store_path(home).read_bytes()
+            with self.assertRaises(ledger.LedgerUnavailable):
+                ha.load_approval_snapshot()
+            with self.assertRaises(ledger.LedgerUnavailable):
+                get_harness_approval_status(str(repo))
+            with self.assertRaises(ledger.LedgerUnavailable):
                 approve_harness(str(repo))
-            self.assertEqual(_store_path(home).read_text(encoding="utf-8"), deep)
+            self.assertEqual(_store_path(home).read_bytes(), stored)
 
     def test_concurrent_approvals_keep_one_valid_record_per_key(self):
-        from factonio.harness import approve_harness
 
         with isolated_hermes_home() as home:
             repos = [_harness_repo(home, home / f"m{i}", name=f"svc{i}") for i in range(4)]
@@ -715,7 +723,7 @@ class TestApprovalStore(unittest.TestCase):
             def approve(repo: Path) -> None:
                 try:
                     for _ in range(3):
-                        approve_harness(str(repo))
+                        approve_harness(str(repo), actor="human")
                 except BaseException as exc:  # surfaced by the assertion below
                     errors.append(exc)
 
@@ -725,12 +733,42 @@ class TestApprovalStore(unittest.TestCase):
             for t in threads:
                 t.join()
             self.assertEqual(errors, [])
-            store = json.loads(_store_path(home).read_text(encoding="utf-8"))
-            self.assertEqual(sorted(store["approvals"]), sorted(f"path:{r.resolve()}" for r in repos))
+            from factonio.harness.approval import approval_stream, load_approval_snapshot
+            self.assertEqual(sorted(load_approval_snapshot()), sorted(approval_stream(f"path:{r.resolve()}") for r in repos))
 
 
 class TestEnforcement(unittest.TestCase):
     """Every entrypoint fails closed with zero repository commands run while unapproved, revoked or mismatched."""
+
+    def test_a_missed_stop_is_recovered_and_each_session_hears_once(self):
+        from tests._promise_world import world
+        from tests.test_promises import _harness
+        from factonio.ledger.questions import all_questions
+
+        with world() as w:
+            _harness(w, f"touch {w.home / 'ran'}")
+            j = w.start()
+            card = j.ready("build").id
+            self.assertTrue(j.build()["ok"])
+            with mock.patch("factonio.orchestrator.command_questions.stopped"):
+                self.assertFalse(j.verify()["ok"])
+            self.assertEqual(all_questions(), [])
+            w.tick()
+            w.tick()
+            [q] = all_questions()
+            [item] = [i for i in w.api("GET", "/v2/inbox")[1]["items"] if i["kind"] == "approve_harness"]
+            self.assertEqual(item["card_id"], card)
+            [unit] = w.api("GET", f"/v2/workstreams/{j.id}")[1]["units"]
+            self.assertEqual((unit["key"], unit["activity"]), (item["unit_key"], "needs_you"))
+            self.assertEqual(item["actions"][0]["pins"]["question"], q.asked.id)
+            with mock.patch("tests._promise_world.SESSION", "other-session"):
+                self.assertFalse(j.verify()["ok"])
+            with w.messages() as told:
+                self.assertEqual(w.owner_types("harness", "approve", w.name)["exit"], 0)
+                w.tick()
+                w.tick()
+            self.assertEqual(len(told), 2)
+            self.assertFalse((w.home / "ran").exists())
 
     def test_hooks_doctor_and_read_only_probe_entrypoints(self):
         from factonio import harness
@@ -967,7 +1005,7 @@ class TestEnforcement(unittest.TestCase):
                     mark.unlink()
 
     def test_check_harness_skips_all_execution_until_approved(self):
-        from factonio.harness import approve_harness, check_harness
+        from factonio.harness import check_harness
 
         with isolated_hermes_home() as home:
             marks = home / "m"
@@ -1000,7 +1038,7 @@ class TestEnforcement(unittest.TestCase):
             self.assertEqual(_markers(marks), [])
 
     def test_init_prove_needs_approval_rolls_back_and_never_writes_the_store(self):
-        from factonio.harness import HarnessApprovalError, approve_harness, bootstrap_verify_harness
+        from factonio.harness import HarnessApprovalError, bootstrap_verify_harness
 
         with isolated_hermes_home() as home:
             marks = home / "m"
@@ -1036,7 +1074,7 @@ class TestEnforcement(unittest.TestCase):
             self.assertEqual(_markers(marks), [])
 
     def test_mechanical_checks_and_mechanical_verify_use_the_registered_checkout_key(self):
-        from factonio.harness import approve_harness, run_mechanical_checks, run_mechanical_verify_local
+        from factonio.harness import run_mechanical_checks, run_mechanical_verify_local
 
         with isolated_hermes_home() as home:
             marks = home / "m"
@@ -1081,8 +1119,8 @@ class TestHardenedBoundaries(unittest.TestCase):
     def _assert_store_refused(self, home: Path, repo: Path, marks: Path) -> None:
         from factonio import harness
 
-        for call in (lambda: harness.run_harness_hooks(repo), lambda: harness.approve_harness(str(repo)),
-                     lambda: harness.approve_harness(str(repo), revoke=True),
+        for call in (lambda: harness.run_harness_hooks(repo), lambda: approve_harness(str(repo)),
+                     lambda: approve_harness(str(repo), revoke=True),
                      lambda: harness.get_harness_approval_status(str(repo))):
             with self.assertRaises(harness.HarnessApprovalError) as ctx:
                 call()
@@ -1099,7 +1137,7 @@ class TestHardenedBoundaries(unittest.TestCase):
         with isolated_hermes_home() as home:
             marks = home / "m"
             repo = _harness_repo(home, marks)
-            store = repo / "hh" / "plugin-data" / "factonio" / "harness_approvals.json"
+            store = repo / "hh" / "plugin-data" / "factonio" / "ledger.db"
             digest, commands = compute_harness_command_digest(*read_live_harness(repo))
             forged = {"approvals": {f"path:{repo.resolve()}": {"digest": digest, "commands": commands}}}
             _write(repo, str(store.relative_to(repo)), json.dumps(forged))
@@ -1107,7 +1145,7 @@ class TestHardenedBoundaries(unittest.TestCase):
             before = store.read_bytes()
             with mock.patch.dict(os.environ, {"HERMES_HOME": str(repo / "hh")}):
                 self._assert_store_refused(home, repo, marks)
-            self.assertEqual(sorted(p.name for p in store.parent.iterdir()), ["harness_approvals.json"])  # no lock
+            self.assertEqual(sorted(p.name for p in store.parent.iterdir()), ["ledger.db"])  # no lock
             self.assertEqual((store.read_bytes(), _git(repo, "status", "--porcelain")), (before, ""))
 
     def test_symlinked_store_or_plugin_data_into_a_git_repo_fails_closed(self):
@@ -1124,10 +1162,10 @@ class TestHardenedBoundaries(unittest.TestCase):
             self._assert_store_refused(home, repo, marks)
             data.unlink()
             data.mkdir()
-            (data / "harness_approvals.json").symlink_to(moved / "harness_approvals.json")
+            (data / "ledger.db").symlink_to(moved / "ledger.db")
             self._assert_store_refused(home, repo, marks)
             self.assertEqual({p.name: p.read_bytes() for p in moved.iterdir()}, snapshot)
-            self.assertEqual([p.name for p in data.iterdir()], ["harness_approvals.json"])  # no lock or temp file
+            self.assertEqual([p.name for p in data.iterdir()], ["ledger.db"])  # no lock or temp file
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
     def test_unreadable_factonio_dir_fails_closed_on_every_surface(self):
@@ -1151,7 +1189,7 @@ class TestHardenedBoundaries(unittest.TestCase):
             hdir.chmod(0)
             try:
                 for call in (lambda: harness.get_harness_approval_status(str(repo)),
-                             lambda: harness.approve_harness(str(repo)),
+                             lambda: approve_harness(str(repo)),
                              lambda: harness.run_harness_hooks(repo, hooks=hooks)):
                     with self.assertRaises(harness.HarnessApprovalError):
                         call()
@@ -1166,7 +1204,7 @@ class TestHardenedBoundaries(unittest.TestCase):
             self.assertEqual(_markers(marks), [])
 
     def test_padded_string_commands_run_after_approval(self):
-        from factonio.harness import approve_harness, bootstrap_verify_harness, check_harness, run_harness_hooks
+        from factonio.harness import bootstrap_verify_harness, check_harness, run_harness_hooks
 
         with isolated_hermes_home() as home:
             marks = home / "m"
@@ -1271,7 +1309,7 @@ class TestWorktreeHydration(unittest.TestCase):
             self.assertFalse((repo / "setup-env.json").exists())
 
     def test_env_and_setup_fail_closed_off_the_registered_worktree_list_or_approval(self):
-        from factonio.harness import HarnessApprovalError, approve_harness
+        from factonio.harness import HarnessApprovalError
 
         run = harness_cli()
         with isolated_hermes_home() as home:
@@ -1580,7 +1618,8 @@ class TestApproveDryRunWritesNothing(unittest.TestCase):
                              (True, "revoked", [real["digest"]]))
             self.assertEqual(store.read_bytes(), before)
             self.assertEqual(approve_cli_json(self, str(repo), "--revoke")["approval_change"], "revoked")
-            self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["approvals"], {})
+            from factonio.harness.approval import load_approval_snapshot
+            self.assertEqual(load_approval_snapshot(), {})
             after = store.read_bytes()
             self.assertEqual(self.assert_dry_run_unwritten(home, repo, "--revoke")["approval_change"], "unchanged")
             self.assertEqual(store.read_bytes(), after)
@@ -1623,7 +1662,7 @@ class TestActionsWithoutDryRunRefuseIt(unittest.TestCase):
 
     def test_init_prove_dry_run_is_refused_before_any_approved_hook_runs_in_the_checkout(self):
         from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
-        from factonio.harness import approve_harness, bootstrap_verify_harness
+        from factonio.harness import bootstrap_verify_harness
 
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
@@ -1696,13 +1735,24 @@ class TestApproveRefDryRunRefused(unittest.TestCase):
             self.assertEqual((real["approval_change"], real["digest"]), ("added", self._digest_at(origin, "HEAD~1")))
 
     def test_python_api_refuses_before_resolving_the_repository(self):
-        from factonio.harness import HarnessApprovalError, approve_harness
+        from factonio.harness import HarnessApprovalError
 
         with isolated_hermes_home() as home, \
                 mock.patch("factonio.harness.approval._resolve_target", side_effect=AssertionError("resolved")), \
                 mock.patch("factonio.harness.approval.run_git_ro", side_effect=AssertionError("ran git")):
             with self.assertRaisesRegex(HarnessApprovalError, "preview of a committed ref"):
                 approve_harness(str(home / "nowhere"), ref="HEAD", dry_run=True)
+            self.assertFalse(_store_path(home).exists())
+
+    def test_a_missing_required_blob_is_not_a_missing_manifest(self):
+        from factonio.harness import read_harness_at_ref
+
+        with isolated_hermes_home() as home:
+            _, clone = self._origin_and_clone(home, ".factonio/harness.json")
+            _git(clone, "remote", "set-url", "origin", (home / "gone").as_uri())
+            with self.assertRaisesRegex(OSError, "try again"):
+                read_harness_at_ref(clone, "HEAD~1", commands_only=True)
+            self.assertIn("try again", _refused_cli(self, "harness", "approve", str(clone), "--ref", "HEAD~1"))
             self.assertFalse(_store_path(home).exists())
 
     def test_real_ref_approve_offline_grants_without_an_immaterial_missing_verify_md(self):
@@ -1752,9 +1802,10 @@ class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
         return repo, base, _commit_all(repo, "relax the target")
 
     def _rows(self) -> list[dict[str, Any]]:
-        from factonio.trail import query_decisions_by_name
+        from factonio import ledger
 
-        return query_decisions_by_name("journey_contract_acceptance")
+        return [dict(id=e.id, actor=e.actor, **e.data) for events in ledger.histories("decision.made").values()
+                for e in events if e.type == "decision.made" and e.data["kind"] == "journey_loosened"]
 
     def test_accepts_once_binds_the_exact_change_and_approves_the_head(self):
         from factonio.harness import get_harness_approval_status, read_harness_at_ref, compute_harness_command_digest
@@ -1773,8 +1824,8 @@ class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
             self.assertEqual((res["approved"], res["approved_digest"], res["commit"]), (True, digest, head))
             self.assertEqual(res["journey_acceptance"]["status"], "written")
             [row] = self._rows()
-            self.assertEqual((row["actor"], row["why"], row["decision"], row["phase"]),
-                             ("cli", "owner relaxes the bound", "journey_contract_acceptance", "harness"))
+            self.assertEqual((row["actor"], row["note"], row["kind"], row["option"]),
+                             ("owner", "owner relaxes the bound", "journey_loosened", "accept_loosening"))
             self.assertEqual(row["evidence"], {
                 "schema_version": 1, "repo": "acme/svc", "base_sha": base, "head_sha": head,
                 "findings_digest": journey_findings_digest([entry]), "loosened_journeys": [entry],
@@ -1893,7 +1944,8 @@ class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
     def test_every_worker_origin_is_refused_with_zero_writes(self):
         from factonio.config import config
         from factonio.harness.approval import HarnessOwnerOnlyError
-        from factonio.repos.journey_acceptance import accept_journey_loosening_change
+        from factonio.orchestrator.command_owner import accept_journey_loosening_change
+        from factonio.verification.decision_host import Caller
 
         with isolated_hermes_home() as home:
             _, _, head = self._repo(home)
@@ -1915,9 +1967,9 @@ class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn("owner-only", json.loads(out)["error"])
                     with self.assertRaises(HarnessOwnerOnlyError):
-                        accept_journey_loosening_change("acme/svc", ref=head, base_ref="main", why="w")
+                        accept_journey_loosening_change("acme/svc", caller=Caller("cli", False, (), True), ref=head, base_ref="main", why="w")
                     with self.assertRaises(HarnessOwnerOnlyError):
-                        accept_journey_loosening_change("acme/svc", ref=head, base_ref="main", why="w",
+                        accept_journey_loosening_change("acme/svc", caller=Caller("cli", False, (), True), ref=head, base_ref="main", why="w",
                                                         allowed_paths=["README.md"])
             self.assertEqual(sorted(p.relative_to(home) for p in home.rglob("*")), before)
             self.assertEqual(self._rows(), [])

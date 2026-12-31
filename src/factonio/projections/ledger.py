@@ -549,6 +549,22 @@ def read_questions() -> list[Question]:
 
 def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
     data = q.asked.data
+    if "target" in data:
+        target = next(t for t in (data["target"], *q.waiting) if t["workstream"] == detail["workstream"])
+        ref = {"kind": data["kind"], "stream": q.asked.stream, "card_id": target["card_id"]}
+        keys = {key for key, stamp, repo in facts["unit_identities"] if (stamp, repo) == (target["unit"], data["repo"])}
+        branch_key = f"local:{target['branch']}" if target["branch"] else None
+        matches = [u for u in detail["units"] if u["key"] == branch_key or target["card_id"] and any(
+            c["id"] == target["card_id"] for r in u["rounds"] for c in r["cards"])]
+        if not matches:
+            matches = [u for u in detail["units"] if u["key"] in keys]
+        if len(matches) == 1:
+            unit = matches[0]
+            ref.update(unit_key=unit["key"], unit_title=unit["title"])
+            builds = [c["id"] for r in unit["rounds"] for c in r["cards"] if c["phase"] == "build"]
+            if not ref["card_id"] and len(builds) == 1:
+                ref["card_id"] = builds[0]
+        return ref
     if data["kind"] not in ("retry_limit", "promise_change"):
         return {"kind": data["kind"]}
     target = data["facts"]
@@ -573,12 +589,15 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
     Workstream that waits for its owner."""
     by_stream: dict[str, list[Question]] = {}
     for q in read_questions():
-        by_stream.setdefault(q.asked.stream, []).append(q)
+        targets = (q.asked.data.get("target", {"workstream": q.asked.stream}), *q.waiting)
+        for stream in {t["workstream"] for t in targets}:
+            by_stream.setdefault(stream, []).append(q)
     for name in by_stream.keys() & cached.keys():
         detail, facts = cached[name]
         opened = [{**q.terms(), **_question_target(q, detail, facts),
                    "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at,
-                   "repository": q.asked.data.get("facts", {}).get("repository") or detail["repo"]}
+                   "repository": q.asked.data.get("target", {}).get("repository") or
+                   q.asked.data.get("facts", {}).get("repository") or detail["repo"]}
                   for q in by_stream[name] if not q.end and not facts["closed"]]
         answered = sum(1 for q in by_stream[name] if q.end and q.end.type == "decision.made")
         changes: dict[str, Any] = {}

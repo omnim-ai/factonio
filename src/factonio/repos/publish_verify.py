@@ -18,7 +18,8 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
     task_workstream,
 )
-from ..trail import journey_acceptances, query_decisions_by_name_safe
+from ..trail import query_decisions_by_name_safe
+from .journey_acceptance import journey_acceptances
 from ..trail.countersign import (
     COUNTERSIGN_VERDICTS,
     countersign_covers,

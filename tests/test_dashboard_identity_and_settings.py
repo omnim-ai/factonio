@@ -488,7 +488,7 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
             app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
             client = TestClient(app)
             base = "/api/plugins/factonio/repos/acme-svc/harness"
-            store = home / "plugin-data" / "factonio" / "harness_approvals.json"
+            store = home / "plugin-data" / "factonio" / "ledger.db"
             status = client.get(f"{base}/approval").json()
             self.assertEqual((status["approved"], status["approval_key"], status["commands"]["hooks"]),
                              (False, "repo:acme-svc", ["true"]))

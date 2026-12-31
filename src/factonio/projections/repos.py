@@ -37,7 +37,7 @@ from ..foundation.vocabulary import (
     RIGOR_LEVELS,
 )
 from ..harness import approval
-from ..harness.approval import APPROVALS_FILE
+from .. import ledger
 from ..metrics import otlp
 from ..setup.profile_setup import run_doctor
 from . import memo, specialists
@@ -51,7 +51,7 @@ DOCTOR_TTL_S = 60.0
 DOCTOR_MEMO_MAX = 8
 REGISTRY_IDENTITY_FIELDS: tuple[str, ...] = ("repo", "path", "slug")
 SETTINGS_UNAVAILABLE = "config.yaml or the repository registry (repos.json) is unreadable or corrupt"
-APPROVALS_UNAVAILABLE = "the Harness approval store is unreadable"
+APPROVALS_UNAVAILABLE = "the command approval ledger is unreadable"
 
 Value = Optional[str | int]
 
@@ -314,15 +314,17 @@ def harness_view(slug: str, facts: HarnessFacts, *, worker: bool, aliases: Itera
     digest = record.get("digest")
     approved_digest = digest if isinstance(digest, str) and digest else None
     live = approval.flatten_commands(facts.commands) if live_digest is not None else []
+    shown = approval.flatten_commands(approval.display_commands(facts.commands or {})) if live_digest else []
     granted = approval.flatten_commands(record.get("commands"))
-    live_keys, granted_keys = ({approval.command_key(c) for c in group} for group in (live, granted))
+    live_keys, granted_keys = ({approval.command_key(c) for c in group} for group in (shown, granted))
     return {
         "present": facts.present, "approved": approved, "reason": _public(reason, aliases),
         "live_digest": live_digest, "approved_digest": approved_digest, "approved_digests": approval.grant_digests(grants),
         "approved_at": record.get("approved_at") if isinstance(record.get("approved_at"), str) else None,
         "approved_by": record.get("actor") if isinstance(record.get("actor"), str) else None,
         "commands": _command_texts(live, aliases),
-        "added_commands": _command_texts((c for c in live if approval.command_key(c) not in granted_keys), aliases),
+        "added_commands": _command_texts((c for c, display in zip(live, shown, strict=True)
+                                          if approval.command_key(display) not in granted_keys), aliases),
         "removed_commands": _command_texts((c for c in granted if approval.command_key(c) not in live_keys),
                                            aliases),
         "actions": harness_actions(slug, live_digest=live_digest, approved=approved, worker=worker,
@@ -472,14 +474,17 @@ def _version(registry: Mapping[str, Mapping[str, Any]]) -> tuple[Any, ...]:
     An unstat-able store is `StoreUnavailableError`; an unreadable checkout is reported by its harness view."""
     home = config.get_root_hermes_home_path()
     registry_path = config.repos_store_path()
-    stores = (home / "config.yaml", registry_path, registry_path.parent / APPROVALS_FILE,
-              home / "profiles" / config.WORKER_PROFILE / "config.yaml")
+    stores = (home / "config.yaml", registry_path, home / "profiles" / config.WORKER_PROFILE / "config.yaml")
+    try:
+        latest = ledger.latest_id()
+    except ledger.LedgerUnavailable as exc:
+        raise StoreUnavailableError(APPROVALS_UNAVAILABLE) from exc
     checkouts = []
     for slug, entry in registry.items():
         root = checkout_path(entry)
         files = () if root is None else (root, root / ".factonio" / "harness.json", root / ".factonio" / "verify.md")
         checkouts.append((slug, root is not None, tuple(_stat_token(p) for p in files)))
-    return tuple(_store_token(p) for p in stores), tuple(checkouts), config.in_worker_context()
+    return tuple(_store_token(p) for p in stores), tuple(checkouts), latest, config.in_worker_context()
 
 
 def read_approval_grants() -> dict[str, list[dict[str, Any]]]:
@@ -487,7 +492,7 @@ def read_approval_grants() -> dict[str, list[dict[str, Any]]]:
     `StoreUnavailableError`, never an empty one."""
     try:
         return approval.load_approval_snapshot()
-    except OSError:
+    except (OSError, ledger.LedgerUnavailable):
         raise StoreUnavailableError(APPROVALS_UNAVAILABLE) from None
 
 

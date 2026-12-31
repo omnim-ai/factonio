@@ -1,11 +1,9 @@
 """Owner approval of a Repository's auto-executed `.factonio/` commands, pinned by a canonical SHA-256 digest.
 
 Pure core: `extract_harness_commands` (the 6 auto-executed command sources, never metadata), the canonical
-`compute_harness_command_digest`, `evaluate_approval_match` and the grant set of one Repository key (`entry_grants`,
-`select_grant`, `plan_grant`): every approved digest coexists, each authorizing only its own commands. Thin shell:
-the grants per Repository key in ``<HERMES_HOME>/plugin-data/factonio/harness_approvals.json`` (outside every git
-repository; locked, atomic fsync + replace), the read-only `git show` reader for ``--ref`` approvals, the owner-only
-`approve_harness` and the fail-closed `require_harness_approved` / `enforce_harness_approval` guards that run before
+`compute_harness_command_digest`, `evaluate_approval_match` and the ledger grant set of one Repository key.
+Every approved digest coexists, each authorizing only its own commands. Thin shell: the read-only `git show`
+reader for ``--ref`` approvals and the fail-closed `require_harness_approved` / `enforce_harness_approval` guards that run before
 any Doctor command, hook, `mutation_proof`, sensitivity probe, read-only probe command, ``setup_command`` or schema-v3
 ``setup_steps`` executes. `find_worktree_owner` maps a registered checkout or one of its listed Worktrees to the
 registered Repository (pure decision: `resolve_worktree_owner`), so a Worktree always runs under ``repo:<slug>``.
@@ -17,7 +15,6 @@ that depends on it.
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import hashlib
 import json
@@ -25,28 +22,19 @@ import os
 import re
 import shlex
 import stat
-import tempfile
-import threading
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Collection, Iterable, Iterator, Optional
+from typing import Any, Collection, Iterable, Optional
 
-try:  # POSIX cross-process advisory locking; absent on Windows.
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock only)
-    fcntl = None  # type: ignore[assignment]
-
-from ..config.config import PLUGIN_ID, get_repo, get_root_hermes_home_path, in_worker_context, list_repos
+from .. import ledger
+from ..config.config import get_repo, in_worker_context, list_repos
 from ..foundation.git_cli import GIT_LOCATION_ENV_VARS, clean_git_env, run_git_ro
 from ..foundation.registries import pack_dep_trees, token_stack_ids, validate_report_config
 from ..foundation.vocabulary import is_v3_plus_manifest
 from .markdown import effective_hooks_and_phases, split_sections
 
 APPROVAL_SCHEMA_VERSION = 1  # part of every pinned digest: never bump for a store layout change
-# Layout of `APPROVALS_FILE` (v1: one record per key; v2: ``{"grants": [...]}`` per key, v1 records still read).
-STORE_VERSION = 2
-APPROVALS_FILE = "harness_approvals.json"
 # `harness.schema` owns these names; they are repeated here to keep this module off the schema dependency.
 _HARNESS_JSON_REL = ".factonio/harness.json"
 _VERIFY_MD_REL = ".factonio/verify.md"
@@ -58,7 +46,7 @@ COMMAND_SOURCES = ("setup_command", "doctor", "hooks", "mutation_proofs", "sensi
 # Schema-v3 executable fields, digested only for a v3 manifest (or one declaring any of them), so every v2 digest
 # stays byte-for-byte the 6-source digest.
 V3_COMMAND_SOURCES = ("setup_steps", "cache_env", "runtime")
-OWNER_ONLY_ERROR = ("Harness approval is owner-only: run `hermes factonio harness approve` outside the factonio worker "
+OWNER_ONLY_ERROR = ("Command approval is owner-only: run `hermes factonio harness approve` outside the factonio worker "
                     "profile and outside any Kanban worker run (HERMES_KANBAN_TASK).")
 
 
@@ -390,28 +378,46 @@ def active_runtime_entries(manifest: Any, runtime: Any = None) -> list[Any]:
     return v3_required_entries(runtime=manifest["runtime"])
 
 
-def valid_grant(record: Any) -> bool:
-    """Whether ``record`` is a consistent grant: a well-formed digest its own ``commands`` reproduce and text-or-null
-    provenance (``approved_at``, ``actor``, ``ref`` and the ``commit`` `read_harness_at_ref` resolved)."""
-    if not isinstance(record, dict) or not isinstance(record.get("commands"), dict):
-        return False
-    digest = record.get("digest")
-    if not isinstance(digest, str) or not _DIGEST_RE.match(digest) or commands_digest(record["commands"]) != digest:
-        return False
-    return all(isinstance(record.get(key), (str, type(None))) for key in _GRANT_TEXT_FIELDS)
+def display_commands(commands: dict[str, Any]) -> dict[str, Any]:
+    """Apply ledger privacy rules, retaining filenames but not host directories in absolute arguments."""
+    from ..foundation.vocabulary import PATH_TOKEN_RE, REDACTED_PATH, contains_holdout_path
+
+    def readable(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: readable(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [readable(v) for v in value]
+        if isinstance(value, str) and not contains_holdout_path(value):
+            value = PATH_TOKEN_RE.sub(lambda m: f"<path>/{Path(m[0]).name}" if m[0].startswith("/") and
+                                      ledger.events.stored_text(m[0], "system") == REDACTED_PATH else m[0], value)
+        return ledger.events.stored_text(value, "system") if isinstance(value, str) else value
+
+    return {k: readable(v) for k, v in commands.items()}
 
 
-def entry_grants(entry: Any) -> Optional[list[dict[str, Any]]]:
-    """The grants of one present Repository entry in grant order: a v1 record is a singleton grant, a v2 entry is
-    exactly ``{"grants": [...]}``. None when malformed (including an explicit ``null``), inconsistent or pinning a (digest, commit) twice:
-    such an entry confers no trust and is never overwritten."""
-    if isinstance(entry, dict) and "grants" not in entry:
-        return [dict(entry)] if valid_grant(entry) else None
-    grants = entry.get("grants") if isinstance(entry, dict) and set(entry) == {"grants"} else None
-    if not isinstance(grants, list) or not grants or not all(valid_grant(g) for g in grants):
-        return None
-    pins = {(g["digest"], g.get("commit")) for g in grants}
-    return [dict(g) for g in grants] if len(pins) == len(grants) else None
+def grants_from(events: list[ledger.Event]) -> list[dict[str, Any]]:
+    """Only a command decision grants execution. A note or journey decision never does."""
+    grants: list[dict[str, Any]] = []
+    for event in events:
+        data = event.data
+        if event.type != "decision.made" or data.get("kind") != "commands":
+            continue
+        if data.get("option") == "not_now" and not data.get("revoked"):
+            continue
+        if data.get("revoked"):
+            grants.clear()
+            continue
+        grant = data.get("grant")
+        if (event.actor != "owner" or data.get("option") != "approve_commands" or not isinstance(grant, dict)
+                or not isinstance(grant.get("commands"), dict) or not isinstance(grant.get("digest"), str)
+                or not _DIGEST_RE.fullmatch(grant["digest"]) or grant["digest"] != data.get("command_digest")
+                or not all(k in grant and isinstance(grant[k], (str, type(None))) for k in _GRANT_TEXT_FIELDS)
+                or grant["actor"] not in _ACTORS or not grant["approved_at"]
+                or grant.get("display_digest") != commands_digest(grant["commands"])):
+            raise ledger.LedgerUnavailable("Cannot verify the recorded command approval.")
+        if plan_grant(grants, grant)[0] != "unchanged":  # the same approval twice, from two places at once, is one
+            grants.append(grant)
+    return grants
 
 
 def select_grant(grants: list[dict[str, Any]], digest: Optional[str]) -> Optional[dict[str, Any]]:
@@ -486,7 +492,7 @@ def _has_git_entry(directory: Path) -> bool:
 
 def require_outside_git(path: Path) -> Path:
     """``path`` unchanged once neither its lexical nor its symlink-resolved location has an ancestor directory holding
-    ``.git``; otherwise `HarnessApprovalError` (checked before every store or lock read and write)."""
+    ``.git``; otherwise `HarnessApprovalError` (checked before reading or writing ledger grants)."""
     lexical = Path(os.path.abspath(path.expanduser()))
     try:
         resolved = lexical.resolve(strict=False)
@@ -499,119 +505,30 @@ def require_outside_git(path: Path) -> Path:
     return path
 
 
-def approvals_store_path() -> Path:
-    """The approvals store, validated to lie outside every git repository (`require_outside_git`)."""
-    return require_outside_git(get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / APPROVALS_FILE)
-
-
-_STORE_THREAD_LOCK = threading.RLock()
-_STORE_LOCK_STATE = threading.local()
-
-
-@contextlib.contextmanager
-def approval_store_lock() -> Iterator[None]:
-    """Re-entrant in-process lock plus an exclusive ``fcntl.flock`` on the sibling ``harness_approvals.json.lock``,
-    serializing read-modify-write transactions across threads and processes."""
-    with _STORE_THREAD_LOCK:
-        depth = getattr(_STORE_LOCK_STATE, "depth", 0)
-        if depth > 0:
-            _STORE_LOCK_STATE.depth = depth + 1
-            try:
-                yield
-            finally:
-                _STORE_LOCK_STATE.depth -= 1
-            return
-        lock_path = approvals_store_path().with_name(APPROVALS_FILE + ".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            _STORE_LOCK_STATE.depth = 1
-            try:
-                yield
-            finally:
-                _STORE_LOCK_STATE.depth = 0
-        finally:
-            os.close(fd)  # closing the only descriptor releases the flock
-
-
-def _load_store(*, strict: bool, raise_unreadable: bool = False) -> dict[str, Any]:
-    """The raw ``approvals`` mapping; a missing store is empty. A corrupt or unsupported store reads as empty (nothing
-    approved), and ``strict`` (writers) refuses it instead of silently overwriting it; ``raise_unreadable`` re-raises
-    an access `OSError` (a projection reports the store unavailable)."""
-    path = approvals_store_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError, RecursionError) as exc:
-        if raise_unreadable and isinstance(exc, OSError):
-            raise
-        if strict:
-            raise ValueError(f"{APPROVALS_FILE} is unreadable or corrupt ({type(exc).__name__}); fix or remove it "
-                             "and re-approve") from exc
-        return {}
-    # An absent store_version is a v1 store; an explicit null is unsupported, never read as absent.
-    version = data.get("store_version", 1) if isinstance(data, dict) else 1
-    if not (type(version) is int and 1 <= version <= STORE_VERSION):
-        if strict:
-            raise ValueError(f"{APPROVALS_FILE} has an unsupported store_version; nothing was written")
-        return {}
-    approvals: Any = data.get("approvals") if isinstance(data, dict) else None
-    problem = _container_problem(data, approvals)
-    if problem is None:
-        return dict(approvals)
-    if strict:
-        raise ValueError(f"{APPROVALS_FILE} {problem}")
-    return {}
-
-
-def _container_problem(data: Any, approvals: Any) -> Optional[str]:
-    """Why a supported-version store's ``approvals`` cannot be read, else None: it must be an object, and an explicitly
-    v1 store holds only singleton records (a v2 ``grants`` container contradicts its tag)."""
-    if not isinstance(approvals, dict):
-        return "has no approvals object; fix or remove it and re-approve"
-    if data.get("store_version") == 1 and any(isinstance(e, dict) and "grants" in e for e in approvals.values()):
-        return "is a v1 store holding v2 grants; nothing was written"
-    return None
-
-
-def _write_store(approvals: dict[str, Any]) -> None:
-    path = approvals_store_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"store_version": STORE_VERSION, "approvals": approvals}, indent=2,
-                         sort_keys=True) + "\n"
-    fd, tmp = tempfile.mkstemp(prefix=f".{APPROVALS_FILE}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+def approval_stream(key: str) -> str:
+    # A local, unregistered checkout has no public slug. Never put its path in the ledger.
+    return key if key.startswith("repo:") else "repo:local-" + hashlib.sha256(key.encode()).hexdigest()
 
 
 def load_approval_grants(approval_key: str) -> list[dict[str, Any]]:
-    """Every valid grant of ``approval_key`` in grant order (read-only; ``[]`` when absent, malformed or the store is
-    unreadable)."""
-    approvals = _load_store(strict=False)
-    return (entry_grants(approvals[approval_key]) if approval_key in approvals else None) or []
+    ledger.check_location(require_outside_git)
+    return grants_from(ledger.read(approval_stream(approval_key)))
 
 
-def load_approval_record(approval_key: str, digest: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """`select_grant` of ``approval_key`` for ``digest`` (read-only; None when nothing valid is granted)."""
-    return select_grant(load_approval_grants(approval_key), digest)
+def load_approval_record(approval_key: str, digest: str, commands: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Recover exact commands only from a matching snapshot, never by running the ledger's redacted display."""
+    grant = select_grant(load_approval_grants(approval_key), digest)
+    if not grant or grant["digest"] != digest:
+        return grant
+    if grant["commands"] != display_commands(commands):
+        raise ledger.LedgerUnavailable("Cannot verify the approved commands against their digest.")
+    return {**grant, "commands": commands}
 
 
 def load_approval_snapshot() -> dict[str, list[dict[str, Any]]]:
-    """Every key's valid grants from one store read (read-only): a missing or corrupt store is empty and a malformed
-    key has none; an inaccessible store raises `OSError`."""
-    return {str(key): entry_grants(entry) or [] for key, entry in _load_store(strict=False,
-                                                                            raise_unreadable=True).items()}
+    ledger.check_location(require_outside_git)
+    return {key: grants for key, events in ledger.histories("decision.made").items()
+            if key.startswith("repo:") and (grants := grants_from(events))}
 
 
 def _registered(spec: str) -> Optional[dict[str, Any]]:
@@ -762,24 +679,49 @@ def _valid_ref(ref: Any) -> str:
     return ref
 
 
-def _show(repo_path: Path, commit: str, rel: str) -> Optional[str]:
-    proc = run_git_ro(["show", "--no-textconv", f"{commit}:{rel}"], cwd=repo_path, text=False, capture_errors=True)
-    return proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else None
+class MissingRef(ValueError):
+    """Git answered that this ref no longer names a commit."""
 
 
-def read_harness_at_ref(repo_path: str | Path, ref: str) -> tuple[Optional[dict[str, Any]], Optional[str], str]:
-    """``(manifest, verify_md_text, commit)`` of `.factonio/` committed at ``ref``, read strictly read-only with
-    `git show` (no checkout, index or ref is touched). ``ValueError`` when ``ref`` does not name a commit."""
+def resolve_commit(root: Path, ref: str, what: str) -> str:
+    from ..foundation.validators import FULL_SHA_RE
+
+    proc = run_git_ro(["rev-parse", "--verify", "--quiet", "--end-of-options", f"{_valid_ref(ref)}^{{commit}}"],
+                      cwd=root, capture_errors=True)
+    if proc.returncode == 1 and not proc.stdout and not proc.stderr:
+        raise MissingRef(f"{what} does not resolve to a commit.")
+    if proc.returncode or not FULL_SHA_RE.fullmatch(proc.stdout.strip()):
+        raise OSError("Git could not read the commit. Please try again.")
+    return str(proc.stdout.strip()).lower()
+
+
+def read_harness_at_ref(repo_path: str | Path, ref: str, *, commands_only: bool = False
+                        ) -> tuple[Optional[dict[str, Any]], Optional[str], str]:
+    """List the committed files first: a failed `git show` is not evidence that a file was absent."""
     root = Path(repo_path).expanduser()
-    ref = _valid_ref(ref)
-    proc = run_git_ro(["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=root, capture_errors=True)
-    commit = proc.stdout.strip() if proc.returncode == 0 else ""
-    if not commit:
-        raise ValueError(f"ref {ref!r} does not resolve to a commit in {root}")
-    return _parse_manifest(_show(root, commit, _HARNESS_JSON_REL)), _show(root, commit, _VERIFY_MD_REL), commit
+    commit = resolve_commit(root, ref, "ref")
+    files = run_git_ro(["ls-tree", "--full-tree", "-z", "--name-only", commit, "--", _HARNESS_JSON_REL, _VERIFY_MD_REL],
+                       cwd=root, capture_errors=True)
+    if files.returncode:
+        raise OSError("Git could not list the project's checks. Please try again.")
+
+    def read(rel: str) -> Optional[str]:
+        if rel not in files.stdout.split("\0"):
+            return None
+        proc = run_git_ro(["show", "--no-textconv", f"{commit}:{rel}"], cwd=root, text=False, capture_errors=True)
+        if proc.returncode:
+            raise OSError("Git could not read the project's checks. Please try again.")
+        return proc.stdout.decode("utf-8", errors="replace")
+
+    manifest = _parse_manifest(read(_HARNESS_JSON_REL))
+    # With both sources supplied by JSON, verify.md contributes no commands. Do not fetch
+    # an unrelated prose blob in a partial clone. A required read must always succeed.
+    if commands_only and manifest and manifest.get("hooks") is not None and manifest.get("phases") is not None:
+        return manifest, None, commit
+    return manifest, read(_VERIFY_MD_REL), commit
 
 
-def _now_iso() -> str:
+def approval_time() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -794,29 +736,14 @@ def _validate_approve_args(actor: Any, revoke: bool, ref: Any, expected_digest: 
         raise ValueError("expected_digest must be a 64-character lowercase hex SHA-256 digest")
 
 
-def _store_approval(approval_key: str, record: Optional[dict[str, Any]], *, dry_run: bool = False) -> dict[str, Any]:
-    """Under the store lock, merge ``record`` into the latest grants of ``approval_key`` (`plan_grant`) or, with
-    ``record`` None, clear all of them; only that key is written, and only when it changes. Returns
-    ``{approval_change, previous_digest, approved_digests, revoked_digests}`` plus, for a grant, the persisted grant's
-    ``approved_at``; a malformed (or explicit ``null``) key is refused. ``dry_run`` plans the same change from a
-    lock-free read (the store is replaced atomically) and writes nothing, not even the lock file."""
-    with contextlib.nullcontext() if dry_run else approval_store_lock():
-        approvals = _load_store(strict=True)
-        grants = entry_grants(approvals[approval_key]) if approval_key in approvals else []
-        if grants is None:
-            raise ValueError(f"{APPROVALS_FILE} holds a corrupt or unsupported approval for {approval_key}; fix or "
-                             "remove it and re-approve (nothing was written)")
-        result: list[dict[str, Any]] = []
-        provenance: dict[str, Any] = {}
-        if record is None:
-            change = "revoked" if grants else "unchanged"
-            approvals.pop(approval_key, None)
-        else:
-            change, result, persisted = plan_grant(grants, record)
-            approvals[approval_key] = {"grants": result}
-            provenance = {"approved_at": persisted.get("approved_at")}
-        if change != "unchanged" and not dry_run:
-            _write_store(approvals)
+def grant_change(grants: list[dict[str, Any]], record: Optional[dict[str, Any]]) -> dict[str, Any]:
+    result: list[dict[str, Any]] = []
+    provenance: dict[str, Any] = {}
+    if record is None:
+        change = "revoked" if grants else "unchanged"
+    else:
+        change, result, persisted = plan_grant(grants, record)
+        provenance = {"approved_at": persisted["approved_at"]}
     return {"approval_change": change, "previous_digest": grants[-1]["digest"] if grants else None,
             "approved_digests": grant_digests(result),
             "revoked_digests": grant_digests(grants) if record is None else [], **provenance}
@@ -831,7 +758,7 @@ def _refuse_linked_worktree(repo_spec: Any, path: Path, key: str) -> None:
                          f"hermes factonio harness approve {slug}")
 
 
-def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
+def approval_target(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
                     expected_digest: Optional[str] = None, actor: str = "cli", dry_run: bool = False) -> dict[str, Any]:
     """Owner-only: grant the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
     `git show` and pinned to its commit) alongside the Repository's other grants, or ``revoke`` all of them. Every actor (``cli`` and the Dashboard's
@@ -851,9 +778,9 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
     base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor,
             **({"dry_run": True} if dry_run else {})}
     if revoke:
-        return {**base, "ok": True, "approved": False, "revoked": True, "approved_digest": None,
-                **_store_approval(key, None, dry_run=dry_run)}
-    manifest, md, commit = read_harness_at_ref(path, ref) if ref is not None else (*read_live_harness(path), None)
+        return {**base, "ok": True, "approved": False, "revoked": True, "approved_digest": None}
+    manifest, md, commit = (read_harness_at_ref(path, ref, commands_only=True) if ref is not None
+                            else (*read_live_harness(path), None))
     if manifest is None and md is None:
         raise ValueError(f"No {_VERIFY_MD_REL} or {_HARNESS_JSON_REL} to approve"
                          + (f" at {ref}" if ref is not None else ""))
@@ -861,11 +788,8 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
     out = {**base, "digest": digest, "commands": commands, "ref": ref, "commit": commit}
     if expected_digest is not None and expected_digest != digest:
         return {**out, "ok": False, "approved": False, "refused": True,
-                "error": "expected_digest does not match the harness commands; review the current list and retry"}
-    record = {"digest": digest, "commands": commands, "approved_at": _now_iso(), "actor": actor, "ref": ref,
-              "commit": commit}
-    change = _store_approval(key, record, dry_run=dry_run)
-    return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest, **change}
+                "error": "expected_digest does not match the project commands; review the current list and retry"}
+    return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest}
 
 
 def get_harness_approval_status(repo_spec: str) -> dict[str, Any]:
@@ -892,7 +816,7 @@ def approval_error(approval_key: str, live_digest: str, reason: Optional[str]) -
     ``path:<path>`` key (shell-quoted)."""
     kind, _, name = approval_key.partition(":")
     target = shlex.quote(name) if kind in ("repo", "path") and name else "<repo>"
-    return (f"Harness commands are not approved by the owner ({reason or 'not approved'}; key {approval_key}, live "
+    return (f"Project commands are not approved by the owner ({reason or 'not approved'}; key {approval_key}, live "
             f"digest {live_digest[:12]}): nothing was executed. Review the command list, then run `hermes factonio "
             f"harness approve {target}` as the owner (outside the factonio worker profile) or approve it in the "
             "Dashboard.")
@@ -926,8 +850,8 @@ def require_harness_approved(
         manifest, verify_md_text = snapshot
     elif manifest is None and verify_md_text is None:
         manifest, verify_md_text = read_live_harness(repo_path)
-    digest, _ = compute_harness_command_digest(manifest, verify_md_text)
-    record = load_approval_record(key, digest) or {}
+    digest, commands = compute_harness_command_digest(manifest, verify_md_text)
+    record = load_approval_record(key, digest, commands) or {}
     if required is not None:
         required = [*required, *active_runtime_entries(manifest, runtime)]
     approved, reason = evaluate_approval_match(digest, record, required_commands=required, hooks=hooks,

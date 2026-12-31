@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -634,8 +635,10 @@ def _run_harness_verify_model(args: Any) -> dict[str, Any]:
 def _run_harness_approve(args: Any) -> dict[str, Any]:
     """``harness approve``: the owner's Harness approval, or with ``--accept-journey-loosening`` the exact acceptance of
     one head's journey-contract loosening (`repos.journey_acceptance`)."""
-    from ..harness import approve_harness
-    from ..repos.journey_acceptance import accept_journey_loosening_change
+    from ..orchestrator.command_owner import approve_harness, accept_journey_loosening_change
+    from .commands_decision_host import cli_caller
+
+    caller = cli_caller(bool(getattr(args, "json", False)))
 
     accept = bool(getattr(args, "accept_journey_loosening", False))
     if getattr(args, "why", None) is not None and not accept:
@@ -643,7 +646,7 @@ def _run_harness_approve(args: Any) -> dict[str, Any]:
     if getattr(args, "allow_paths", None) and not accept:
         raise ValueError("--allow-path applies only to harness approve --accept-journey-loosening")
     if not accept:
-        return approve_harness(args.repo, ref=getattr(args, "ref", None), revoke=bool(getattr(args, "revoke", False)),
+        return approve_harness(args.repo, caller=caller, ref=getattr(args, "ref", None), revoke=bool(getattr(args, "revoke", False)),
                                dry_run=bool(getattr(args, "dry_run", False)))
     if getattr(args, "dry_run", False):
         raise ValueError("harness approve --accept-journey-loosening has no dry run (nothing was written): review the "
@@ -652,7 +655,7 @@ def _run_harness_approve(args: Any) -> dict[str, Any]:
         raise ValueError("--accept-journey-loosening cannot be combined with --revoke")
     if getattr(args, "ref", None) is None or getattr(args, "base_ref", None) is None:
         raise ValueError("harness approve --accept-journey-loosening requires --ref <full head SHA> and --base <ref>")
-    return accept_journey_loosening_change(args.repo, ref=args.ref, base_ref=args.base_ref, why=args.why,
+    return accept_journey_loosening_change(args.repo, caller=caller, ref=args.ref, base_ref=args.base_ref, why=args.why,
                                            allowed_paths=getattr(args, "allow_paths", None))
 
 
@@ -732,6 +735,10 @@ def _handle_harness(args: Any, as_json: bool, plugin_dir: Path) -> None:
         res = _run_harness(args)
     except ValueError as exc:  # verify-model: exit 2 on invalid args/config (1 stays its fail/unrunnable exit)
         emit_error_and_exit(exc, as_json, code=2 if action == "verify-model" else 1)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if action != "approve":
+            raise
+        raise StateUnknown("The project checks could not be read. Please try again.") from exc
     if as_json:
         emit_json(res if action == "env" else {"action": action, **res})  # env: exactly its documented keys
     else:

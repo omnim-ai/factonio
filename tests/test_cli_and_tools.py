@@ -863,7 +863,7 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
         run = harness_cli()
         with isolated_hermes_home() as home:
             repo, marks = self._repo(home)
-            store = home / "plugin-data" / "factonio" / "harness_approvals.json"
+            store = home / "plugin-data" / "factonio" / "ledger.db"
             with mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": "t_worker"}):
                 code, out, err = run("harness", "approve", str(repo), "--json")
             self.assertEqual((code, json.loads(out)["ok"], store.exists()), (1, False, False))
@@ -872,9 +872,9 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertIn("APPROVED:", out)
             self.assertIn(f"hooks: touch {marks}/hook", out)
-            [grant] = json.loads(store.read_text(encoding="utf-8"))["approvals"][f"path:{repo.resolve()}"]["grants"]
-            digest = grant["digest"]
-            self.assertIn(f"sha256: {digest}", out)
+            from factonio.harness.approval import load_approval_grants
+            digest = load_approval_grants(f"path:{repo.resolve()}")[0]["digest"]
+            self.assertIn(f"sha256: {digest[:12]}\n", out)
             code, out, _ = run("harness", "approve", str(repo), "--ref", "HEAD", "--json")
             payload = json.loads(out)
             self.assertEqual((code, payload["action"], payload["digest"], payload["ref"]), (0, "approve", digest, "HEAD"))
@@ -913,7 +913,7 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
             res = json.loads(tool["handler"]({"action": "check", "repo": str(repo), "run_hooks": True}))
             self.assertFalse(res["ok"])
             self.assertEqual((list(marks.iterdir()), list(fresh.iterdir())), ([], []))
-            self.assertFalse((home / "plugin-data" / "factonio" / "harness_approvals.json").exists())
+            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
 
 
 class TestHumanCliPrinters(unittest.TestCase):

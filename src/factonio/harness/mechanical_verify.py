@@ -859,7 +859,7 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     plan = _setup_plan(info)
     unapproved = _approval_failure(work, info, plan, progress[1]) if info.get("mode") != "absent" else None
     if unapproved is not None:
-        return _unapproved(result, unapproved, hidden)
+        return _unapproved(dict(result, commands_blocked=True), unapproved, hidden)
     flags: dict[str, bool] = {}
     if info.get("mode") == "absent":
         result.update(_absent_harness_result(work, base_ref, hidden))

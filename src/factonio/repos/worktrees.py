@@ -891,7 +891,7 @@ def _release_local_branch(
 
 
 # Implicit housekeeping (`worktree_housekeeping`), judging holders with this module's `_release_holder`.
-housekeep_branch = partial(_housekeep_branch, holder=_release_holder)
+housekeep_branch: partial[WorktreeCleanup] = partial(_housekeep_branch, holder=_release_holder)
 housekeep_card_exit = partial(_housekeep_card_exit, holder=_release_holder)
 sweep_archived_cards = partial(_sweep_archived_cards, holder=_release_holder)
 

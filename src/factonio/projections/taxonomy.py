@@ -72,8 +72,6 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("undo_rejection_dismissal", "Undid dismissal", "human", "key"),
     DecisionType("worker_answer", "Worker question answered", "human", "key"),
     DecisionType("decision.made", "Owner answered", "human", "key"),
-    DecisionType("journey_contract_acceptance", "Journey loosening accepted", "human", "attention"),
-    DecisionType("harness_approval", "Harness approval", "human", "key"),
     DecisionType("merge_only_request", "Merge-only Build limit reached", "lifecycle", "attention"),
     DecisionType("merge_only_choice", "Merge-only Build limit decided", "human", "key"),
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
@@ -120,7 +118,7 @@ _CARD_PHASE_WORDS = {"define": "Define", "design": "Design", "build": "Build", "
                      "verify-specialist": "Specialist review", "assess": "Retry assessment"}
 CARD_PHASES_LABELS: tuple[tuple[str, str], ...] = tuple((code, _CARD_PHASE_WORDS[code]) for code in CARD_PHASES)
 INBOX_KINDS: tuple[tuple[str, str], ...] = (
-    ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve harness"),
+    ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve commands"),
     ("reply_blocked", "Blocked card"), ("review_rejection", "Rejected"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
     ("specialist_rejection", "Specialist rejection"), ("retry_assessment", "Retry assessment"),

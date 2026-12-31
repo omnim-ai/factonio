@@ -532,6 +532,7 @@ def spawn_verification_pair(
     gate = facade().run_mechanical_verify(
         repo_spec, workstream, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
         rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_mechanical_checks_fn=run_mechanical_checks_fn,
+        session_id=resolve_calling_session_id(session_id),
         pr_gate_fn=pr_gate_fn, unit=clean_unit, round_id=round_id, **({"exact_commit": True} if resume_of is not None else {}),
     )
     if (mechanical_only or not gate["ok"]) and resume_of is None:

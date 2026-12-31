@@ -367,7 +367,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   post unchanged to an existing mutation route, and `accepts_idempotency_key` marks the endpoints that replay an
   `idempotency_key`.
 - `watermark.py` reads `kanban.db` / `trail.db` `mode=ro` plus `os.stat` fingerprints of `pr-gates/` with `publish-bases/`, `repos.json`,
-  `harness_approvals.json` and the root `config.yaml`. The long scope read of `workstreams.load_scope` and the
+  the latest ledger event (including command approvals and journey decisions) and the root `config.yaml`. The long scope read of `workstreams.load_scope` and the
   target read of `intervention_reads.load_recheck` hold one `query_only` WAL snapshot per store instead (`pin_kanban`,
   `pin_trail`), so commits neither tear them nor wait for them.
   SQLite removes its sidecars when it closes, which the last of this process's overlapping reads does
@@ -506,7 +506,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   `schemas_insights.py`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`. It computes pure Repository > global > default inheritance
   with an explicit `source` per setting, and approval policies fail closed to `ask`. It derives harness trust from
-  direct `.factonio/` and approval store reads, and builds a Doctor summary that spawns nothing. A corrupt
+  direct `.factonio/` and ledger reads, and builds a Doctor summary that spawns nothing. A corrupt
   `config.yaml` / `repos.json` is a `503`. Its `telemetry` block is `metrics.otlp.telemetry_view` plus an env
   auth-header count (never a path, invalid endpoint or header name / value). It creates no `traces/` file and opens no
   socket.

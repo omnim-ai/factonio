@@ -27,7 +27,7 @@ from ..foundation.git_cli import run_git
 from ..repos.change_diff import measure_diff
 from ..repos.forge import change_head_refspec
 from ..repos.git_ops import remote_branch_commit
-from ..trail.loosening_acceptance import journey_acceptances
+from ..repos.journey_acceptance import journey_acceptances
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
 from ..foundation.validators import (
@@ -164,6 +164,9 @@ def mv_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional
         evidence=receipt if diff is None else {**receipt, DIFF_EVIDENCE_KEY: diff},
         why=f"Mechanical Verification {receipt['status']} for {target} at {receipt['head_sha'][:12]}",
     )
+    if receipt.get("owner_check"):
+        from .command_questions import stopped
+        stopped(row)
     return str(row["id"])
 
 
@@ -183,6 +186,13 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
     receipt["unit"] = t["unit"]
     if "round_id" in t:
         receipt.update(round_id=t["round_id"], base_sha=mv_compared_base(t))
+    gate = fields.get("gate_loosening") or {}
+    if fields.get("commands_blocked") or gate.get("loosened") and gate.get("loosened_journeys"):
+        receipt["check_session"] = t.get("session_id")
+        receipt["owner_check"] = "commands" if fields.get("commands_blocked") else "journey_loosened"
+        if receipt["owner_check"] == "journey_loosened":
+            from ..harness.journey_acceptance import only_journey_findings
+            receipt["journey_only"] = only_journey_findings(gate, receipt.get("base_sha") or "")
     receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
     receipt["watched_file_changes"] = public_watched_files(fields.get("watched_file_changes"))
     receipt.update({"optional_not_run": optional_not_run(fields)} if optional_not_run(fields) else {})
@@ -395,6 +405,7 @@ def run_mechanical_verify(
     run_mechanical_checks_fn: Any = None,
     pr_gate_fn: Any = None,
     unit: Optional[str] = None, exact_commit: bool = False, round_id: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Mechanical Verification: the synchronous, zero-LLM, fail-closed gate before any AI Verification card.
 
@@ -423,6 +434,7 @@ def run_mechanical_verify(
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit,
                   round_id)
+    t["session_id"] = session_id
     t["exact_commit"] = exact_commit is True
     live = mv_live_tracker(t)
     try:

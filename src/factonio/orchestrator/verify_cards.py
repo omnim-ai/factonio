@@ -401,7 +401,7 @@ def behavior_entry(resolved: Mapping[str, Any]) -> dict[str, Any]:
             "label": f"{provider}/{model}" if provider and model else model}
 
 
-FAST_PATH_KEYS = frozenset({
+FAST_PATH_KEYS: frozenset[str] = frozenset({
     "enabled", "changed_files", "pure_core_globs", "required_hooks", "hook_results", "mechanical_checks_result",
     "holdout_scenarios", "has_ui", "formal_specs_in_sync",
 })

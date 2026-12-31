@@ -791,10 +791,8 @@ hermes factonio harness approve <repo> --ref <full head sha> --base <ref> --acce
   - The one exception is owner-named companion files: each repeatable `--allow-path <file>` names one exact, normalized repository-relative file (no glob, `.` / `..` segment, absolute path or trailing `/`).
   - The named set must equal the Change's files outside `.factonio/` and the journeys' `probe` / `fixtures` (`git diff base...head`). An unnamed file, or a named directory, unchanged file or yardstick path, refuses with zero writes.
   - `--allow-path` without `--accept-journey-loosening` exits 1.
-- It records one reserved `journey_contract_acceptance` row (`actor` `cli`) in `trail.db`.
-  - The row binds the Repository, base SHA, head SHA, the canonical journey-findings digest, the head's Harness approval digest and the rationale, plus `allowed_paths` (sorted) when files were named. A new head or base, and so any other file set, voids it.
-  - It then approves the head's Harness digest.
-- A repeat returns the existing row (`journey_acceptance.status: existing`) and writes no second row.
+- Desktop asks about a weakened journey in the Workstream. Acceptance needs a reason and applies only to the Repository, base SHA, head SHA and exact findings shown. A new head or base voids it.
+- The owner's terminal can answer the same question. The ledger records the decision, rationale, head's Harness digest and any explicitly named companion files. A repeat returns the existing decision (`journey_acceptance.status: existing`). The combined terminal command also approves that digest. Answering the journey question alone never approves commands.
 - Mechanical Verification treats the loosening as accepted only when every loosening finding is a journey finding and an active acceptance matches the Repository, base SHA, head SHA and digest exactly.
   - Its receipt then records `accepted_journey_loosening: {decision_id, findings_digest}`, keeps `gate_loosening.findings` and never earns the fast path.
   - Any other finding, another digest, base or head keeps the gate loosened.

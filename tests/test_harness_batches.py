@@ -103,7 +103,7 @@ def _checkout() -> Iterator[_Checkout]:
     with isolated_hermes_home() as home:
         checkout = _Checkout(home)
         with mock.patch.object(ha, "load_approval_record",
-                               side_effect=lambda _key, digest: ha.select_grant(checkout.grants, digest)):
+                               side_effect=lambda _key, digest, _commands: ha.select_grant(checkout.grants, digest)):
             yield checkout
 
 
@@ -117,7 +117,7 @@ class TestBatchApproval(unittest.TestCase):
                 self.assertEqual((status["commands"]["hook_batches"], status["approved"]), (batches, False))
                 digests.add(status["live_digest"])
             self.assertEqual(len(digests), 2)
-            self.assertFalse(ha.approvals_store_path().exists())
+            self.assertFalse(ha.ledger.ledger_path().exists())
             self.assertEqual(repo.ran(), [])
 
     def test_every_plan_edit_moves_the_digest(self) -> None:
@@ -405,7 +405,7 @@ class _Batched:
 def _batched() -> Iterator[_Batched]:
     with isolated_hermes_home(stores=True) as home, mock.patch("os.cpu_count", return_value=4):
         grants: list[dict[str, Any]] = []
-        with mock.patch.object(ha, "load_approval_record", side_effect=lambda _key, digest: ha.select_grant(grants, digest)):
+        with mock.patch.object(ha, "load_approval_record", side_effect=lambda _key, digest, _commands: ha.select_grant(grants, digest)):
             yield _Batched(home, grants)
 
 

@@ -1289,7 +1289,6 @@ class TestQualityFloor(unittest.TestCase):
     # in production Python (shrink-only ratchet; zero noqa suppressions allowed anywhere).
     TYPE_IGNORE_RATCHET: dict[str, int] = {
         "config.config": 1,
-        "harness.approval": 1,
         "harness.runtime": 1,
         "summaries.store": 1,
         "trail.store": 1,
@@ -1392,7 +1391,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports",
               "mutation_hardening_arch_rules", "mutation_hardening_land_gate", "mutation_hardening_cold_read",
               "mutation_hardening_panel"),
-    **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_approval_coexistence", "harness_approval_provenance", "harness_batches", "hook_accounting", "hook_reporting", "harness_gates_and_baselines",
+    **_domain("harness", "commands_choice", "code_health_and_profiles", "harness_approval", "harness_approval_coexistence", "harness_approval_provenance", "harness_batches", "hook_accounting", "hook_reporting", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",

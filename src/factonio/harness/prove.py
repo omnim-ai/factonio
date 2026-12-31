@@ -79,7 +79,7 @@ from .prove_parts.red_green import (
 )
 
 
-ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parent / "templates" / "python_architecture_invariants.py"
+ARCHITECTURE_TEMPLATE: Path = Path(__file__).resolve().parent / "templates" / "python_architecture_invariants.py"
 
 
 STARTER_TEMPLATE_DIR = ARCHITECTURE_TEMPLATE.parent

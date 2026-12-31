@@ -32,11 +32,10 @@ ALL = "*"
 _KANBAN_ENTITIES = frozenset({"inbox", "insights", "status"})
 _TRAIL_ENTITIES = frozenset({"trail", "inbox", "insights", "status"})
 # Effective policy (config.yaml, repos.json) drives workstream land readiness and `actions[]`, so it invalidates every
-# workstream; harness approvals only feed repo-level `approve_harness` items, never a workstream projection.
+# workstream. Ledger changes can also affect Repository command approvals.
 _FINGERPRINT_ENTITIES: dict[str, frozenset[str]] = {
-    "a": frozenset({"repos", "inbox", "status"}),  # harness approvals
     "c": frozenset({"workstream", "repos", "policy", "inbox", "insights", "status"}),  # root config.yaml
-    "e": frozenset({"workstream", "inbox", "trail", "status"}),  # ledger questions and answers
+    "e": frozenset({"workstream", "repos", "inbox", "trail", "status"}),  # ledger questions and answers
     "g": frozenset({"workstream", "inbox", "status"}),  # stored Merge Gate snapshots
     "r": frozenset({"workstream", "repos", "policy", "inbox", "insights", "status"}),  # repos.json
 }

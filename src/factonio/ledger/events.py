@@ -37,6 +37,7 @@ TYPES = frozenset(_REQUIRED)
 
 class Cause(Enum):
     PREVIOUS = auto()
+    DECISION = auto()  # several notices can share one answer in the same append
 
 
 PREVIOUS = Cause.PREVIOUS

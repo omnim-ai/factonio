@@ -10,6 +10,12 @@ from . import Event, LedgerUnavailable, histories
 FIELDS = ("question", "why", "options", "recommended", "blocks")
 
 
+def bound_terms(data: dict[str, Any]) -> dict[str, Any]:
+    """The approval pins include the exact check and revision even when the display hides details."""
+    keys = (*FIELDS, "check", "target", "live") if "check" in data else FIELDS
+    return {k: data[k] for k in keys}
+
+
 class Conflict(ValueError):
     """The question cannot be answered on these terms."""
 
@@ -22,6 +28,7 @@ class NoteNeeded(ValueError):
 class Question:
     asked: Event
     end: Event | None = None
+    waiting: tuple[dict[str, Any], ...] = ()
 
     def option(self, identity: str) -> dict[str, str]:
         for option in self.asked.data["options"]:
@@ -54,7 +61,12 @@ def questions(events: list[Event]) -> dict[str, Question]:
             prior = found.get(event.cause)
             if prior is None or prior.end is not None:
                 raise LedgerUnavailable("A question's history is inconsistent.")
-            found[event.cause] = Question(prior.asked, event)
+            found[event.cause] = Question(prior.asked, event, prior.waiting)
+        elif event.type == "observation.recorded" and event.data.get("kind") == "check_wait" and event.cause:
+            prior = found.get(event.cause)
+            if not prior or prior.end or not isinstance(event.data.get("target"), dict):
+                raise LedgerUnavailable("Cannot identify the review waiting for this decision.")
+            found[event.cause] = Question(prior.asked, prior.end, (*prior.waiting, event.data["target"]))
     return found
 
 

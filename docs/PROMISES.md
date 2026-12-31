@@ -83,7 +83,7 @@ stated exception that the ledger removes.
 | R15 | **Planned.** Silence, a timeout or a chat message is never approval. *Until then: an agent may record a design you approved in chat.* |
 | R16 | Answering the same question twice records one answer |
 | R17 | A decision grants only what it says. Accepting a review does not publish, and approving a plan does not approve a design |
-| R18 | **Planned.** Every decision can be made in Desktop, not only in a terminal. *Until then: accepting a weakened user-journey check needs the CLI.* |
+| R18 | **Planned.** Every decision can be made in Desktop, not only in a terminal. |
 | R19 | Only you can change who may publish or land, and which reviewers are required |
 | R20 | **Planned.** An agent's note never unlocks anything. *Until then: a note can clear a repeated verification problem.* |
 

@@ -13,10 +13,11 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import StateUnknown, is_utf8_text
 from ..ledger import Event, New
 from ..ledger.events import stored_text
-from ..ledger.questions import FIELDS, Conflict, NoteNeeded, Question, questions
+from ..ledger.questions import FIELDS, Conflict, NoteNeeded, Question, bound_terms, questions
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import RepairChanged, actions, limit_terms, pause_owner, promise_terms, refreshed_repair, repair_facts
+from . import command_questions
 from .common import facade
 
 
@@ -198,7 +199,7 @@ def read_question(identity: str) -> dict[str, Any] | None:
         if not q.end:
             if finished(stream):
                 return {**view, "state": "finished"}
-            if data["kind"] not in _KINDS or terms_digest(q.terms()) != data["digest"]:
+            if data["kind"] not in _KINDS or terms_digest(bound_terms(data)) != data["digest"]:
                 return {**view, "state": "changed"}
         elif q.end.type == "decision.withdrawn":
             return view
@@ -269,6 +270,7 @@ def _missed_handoffs() -> None:
     from ..foundation.store_kanban import WORKSTREAM_SELECT
     from ..ledger.store import asked_handoffs
 
+    command_questions.recover()
     with open_board_ro() as conn:
         candidates = conn.execute(
             f"SELECT {WORKSTREAM_SELECT}, id, (SELECT max(id) FROM task_runs WHERE task_id=tasks.id), "
@@ -338,6 +340,8 @@ def check_questions() -> None:
                 try:
                     if q.asked.data["kind"] == "publish":
                         _check_publication(q)
+                    elif q.asked.data["kind"] in command_questions.KINDS:
+                        command_questions.check(q, local=True)
                     elif "facts" in q.asked.data:
                         _check_repair(q, local=True)
                 except Conflict:
@@ -359,7 +363,8 @@ def _authorize_publish(q: Question, choice: dict[str, str], events: list[Event])
 _KINDS = {"question": (_terms, _tell_session), "publication": (_terms, _resolve_publication),
           "retry_limit": (limit_terms, _authorize_repair),
           "promise_change": (promise_terms, _authorize_repair),
-          "publish": (_publish_terms, _authorize_publish)}
+          "publish": (_publish_terms, _authorize_publish),
+          **{kind: (_terms, command_questions.authorize) for kind in command_questions.KINDS}}
 
 
 def _resume(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -419,7 +424,7 @@ def publish(data: dict[str, Any], caller: Caller | None, session: str | None = N
         stream = "factory"
     if (not initial["refused"] or initial.get("check") == "missing_branch") and (prior := _resume(data)) is not None:
         return prior
-    if caller and _command_owner(caller):
+    if caller and command_owner(caller):
         return _publish_command(stream, data, caller)
     if not initial["refused"] and (caller or data["agent"]):
         policy = resolve_publish_policy(repo_slug=data["slug"])
@@ -445,20 +450,22 @@ def confirmation(stream: str, question: str, option: str, note: str, digest: str
 
 def _check_terms(q: Question | None, data: dict[str, Any], digest: str, question: str, option: str) -> None:
     if q:
-        if terms_digest(q.terms()) != digest or data["digest"] != digest or data["kind"] not in _KINDS:
+        if terms_digest(bound_terms(data)) != digest or data["digest"] != digest or data["kind"] not in _KINDS:
             raise Conflict("The question changed. Review it again.")
+    elif data["kind"] in command_questions.KINDS and not question and digest == terms_digest(data):
+        return
     elif question or option != "publish" or data["kind"] != option or digest != terms_digest(data):
         raise Conflict("The command changed.")
 
 
-def _command_owner(caller: Caller) -> bool:
+def command_owner(caller: Caller) -> bool:
     return caller_verdict(caller, host.support()).allowed if caller.surface == "cli" else confirmed_desktop(caller)
 
 
 def _owner(caller: Caller, command: dict[str, Any] | None, typed: str | None, stream: str, question: str,
            option: str, note: str, digest: str) -> bool:
     if command is not None:
-        return _command_owner(caller)
+        return command_owner(caller)
     if caller.surface == "cli":
         return caller_verdict(caller, host.support()).allowed and typed_prefix_verdict(
             typed, confirmation(stream, question, option, note, digest)).allowed
@@ -490,12 +497,27 @@ def _requests(action: New) -> list[New]:
     return writes
 
 
+def _receipt(written: list[Event], previous: list[Event], stream: str, command: dict[str, Any] | None,
+             result: dict[str, Any]) -> dict[str, Any]:
+    if command and command["kind"] == "publish":
+        if not written:
+            raise Conflict("The publication has already been authorized. Check its status.")
+        return dict(command["initial"]) if command["initial"]["refused"] else actions.claimed(written[1])
+    for effect in written[1:]:
+        if effect.type == "action.requested":
+            actions.run(effect)
+    if result and command:
+        return result
+    return {"decision_id": (written or previous)[0].id, "workstream": stream, "replayed": not written}
+
+
 def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller,
            *, typed: str | None = None, command: dict[str, Any] | None = None) -> dict[str, Any]:
     if not _owner(caller, command, typed, stream, question, option, note, digest):
         raise PermissionError("Only the owner can confirm this answer.")
     if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
         raise ValueError("A note can have at most 4000 characters and no NUL.")
+    result: dict[str, Any] = {}
     previous: list[Event] = []
     snapshot, prepared = _prepare_answer(stream, question, digest, option, note)
 
@@ -506,7 +528,7 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
         _check_terms(q, data, digest, question, option)
         made = {"kind": data["kind"], "option": option, "note": stored_text(note, "owner"), "digest": digest}
         if q and q.end:
-            if q.end.type != "decision.made" or q.end.data != made:
+            if q.end.type != "decision.made" or any(q.end.data.get(k) != v for k, v in made.items()):
                 raise Conflict("This question was withdrawn or already has a different answer.")
             previous.append(q.end)
             return []
@@ -514,14 +536,12 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
             _require_answerable(stream, events == snapshot and prepared is not None)
         request = prepared if q else data
         assert request is not None
-        action = New("action.requested", "system", request, cause=ledger.PREVIOUS)
-        return [New("decision.made", "owner", made, cause=question or None), *_requests(action)]
+        if data["kind"] in command_questions.KINDS:
+            effects = command_questions.record(events, q, made, request, caller, command, result)
+            if effects is None:
+                return []
+        else:
+            effects = _requests(New("action.requested", "system", request, cause=ledger.PREVIOUS))
+        return [New("decision.made", "owner", made, cause=question or None), *effects]
 
-    written = ledger.append(stream, answer)
-    if command:
-        if not written:
-            raise Conflict("The publication has already been authorized. Check its status.")
-        return dict(command["initial"]) if command["initial"]["refused"] else actions.claimed(written[1])
-    if len(written) > 1:
-        actions.run(written[1])
-    return {"decision_id": (written or previous)[0].id, "workstream": stream, "replayed": not written}
+    return _receipt(ledger.append(stream, answer), previous, stream, command, result)

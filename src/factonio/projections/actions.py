@@ -203,8 +203,8 @@ def request_design_revision_action(*, workstream: str, card_id: Optional[str] = 
 
 def approve_harness_action(*, slug: str, expected_digest: str, disabled_reason: Optional[str] = None) -> dict[str, Any]:
     return action(
-        "approve_harness", "Approve harness",
-        f"Approves the reviewed .factonio/ command digest {expected_digest[:12]} of {slug} for Mechanical "
+        "approve_harness", "Approve commands",
+        f"Approves the reviewed commands ({expected_digest[:12]}) of {slug} for Mechanical "
         "Verification.", f"/repos/{_path_slug(slug)}/harness/approve",
         pins={"expected_digest": expected_digest}, confirmation="hold_or_sha", disabled_reason=disabled_reason,
     )
@@ -212,9 +212,9 @@ def approve_harness_action(*, slug: str, expected_digest: str, disabled_reason: 
 
 def revoke_harness_action(*, slug: str, disabled_reason: Optional[str] = None) -> dict[str, Any]:
     return action(
-        "revoke_harness", "Revoke harness approval",
-        f"Revokes every harness approval of {slug} (all approved digests, not only the live one); Mechanical "
-        "Verification stops until a digest is approved again.",
+        "revoke_harness", "Revoke command approval",
+        f"Revokes every command approval of {slug}, not just the current set. Mechanical "
+        "Verification stops until you approve commands again.",
         f"/repos/{_path_slug(slug)}/harness/approve", pins={"revoke": True}, disabled_reason=disabled_reason,
     )
 

@@ -36,7 +36,7 @@ SENTENCES: dict[str, str] = {
     "publish_change": "A verified local branch waits for you to publish it as a Change.",
     "land_change": "A verified Change with a green Merge Gate waits for you to land it.",
     "review_rejection": "Verification did not pass this unit; countersign the round to accept it.",
-    "approve_harness": "The live .factonio/ harness is not approved; Mechanical Verification waits for you.",
+    "approve_harness": "The current commands are not approved; Mechanical Verification waits for you.",
     "audit_finding": "The trail audit flagged this decision; add evidence to close it.",
     "specialist_rejection": "A required specialist reviewer rejected this unit or was inconclusive; countersign the "
                             "failing reviews to accept them.",
@@ -46,11 +46,11 @@ SENTENCES: dict[str, str] = {
     "merge_only_limit": "A Change reached its merge-only Build cap; decide whether it may have one more.",
 }
 CLOSED_REASON = "The workstream is closed."
-IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
+IDLE_HARNESS_REASON = "No workstream is waiting on these commands."
 # One-line Needs-you ``reason`` of the gate kinds (`make_item`; `rejection_reason` and `reply_reason` decide theirs).
 PUBLISH_REASON = "Verified branch ready to publish"
 DESIGN_REASON = "Design waits for your approval"
-HARNESS_REASON = "Harness waits for your approval"
+HARNESS_REASON = "Commands wait for your approval"
 PLAN_REASONS = {False: "Plan waits for your approval", True: "Plan on hold: waits for your approval"}
 LIMIT_REASON = "Merge-only Build cap reached"
 _TYPE_LABELS: dict[str, str] = dict(taxonomy.INTERVENTION_TYPES)
@@ -318,19 +318,20 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
 
 
 def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence[str] = ()) -> Item:
-    pins = {"stream": name, "question": data["id"], "digest": data["digest"]}
+    pins = {"stream": data.get("stream", name), "question": data["id"], "digest": data["digest"]}
     choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"],
                                      needs_note=bool(o.get("needs_note")))
                for o in data["options"]]
     kind = data.get("kind", "question")
     sentence = "Retry limit: choose what happens next" if kind == "retry_limit" else data["question"]
-    item = make_item("decision", (data["id"],), title=data.get("unit_title") or data["question"], actions_=choices, roots=roots,
+    category = "approve_harness" if kind == "commands" else "decision"
+    item = make_item(category, (data["id"],), title=data.get("unit_title") or data["question"], actions_=choices, roots=roots,
                      reason="The orchestrator needs your answer" if kind == "question" else sentence,
                      created_ms=ts_ms(data["at"]), unit_key=data.get("unit_key"), card_id=data.get("card_id"),
                      workstream=name, repo=repo, deep_link=f"/v2/workstreams/{name}")
     if kind != "question":
         item["sentence"] = sentence
-    why = data["why"] + (f" Blocked: {data['blocks']}" if data["blocks"] else "")
+    why = data["why"] + (f"\nBlocked: {data['blocks']}" if data["blocks"] else "")
     item["intervention"].update(type="decision", headline=data["question"], why=why,
                                 options=[{**{k: o[k] for k in ("id", "label", "consequence")}, "recommended": o["id"] == data["recommended"]}
                                          for o in data["options"]])
@@ -369,7 +370,7 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
     items = order_items(workstream_items(view, roots))
     needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
-    for item in sorted(items, key=lambda i: (i["kind"] != "decision", i["kind"] != "retry_assessment")):
+    for item in sorted(items, key=lambda i: (i["kind"] not in ("decision", "approve_harness"), i["kind"] != "retry_assessment")):
         if item["unit_key"] is not None:
             units.setdefault(item["unit_key"], item)
     loose = [i for i in needs if i["unit_key"] is None]
@@ -400,7 +401,7 @@ def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]]
             out.append(make_item("approve_harness", (slug, repo["harness"]["live_digest"]),
                                  lane="needs_you" if waiting else "maintenance",
                                  lane_reason=None if waiting else IDLE_HARNESS_REASON, reason=HARNESS_REASON,
-                                 title=f"Approve the harness of {slug}", context=repo["harness"]["reason"],
+                                 title=f"Approve the commands for {slug}", context=repo["harness"]["reason"],
                                  repo=slug, deep_link=f"/v2/repos/{slug}/harness", actions_=approve, roots=roots))
     return out
 
@@ -450,7 +451,10 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     items = [i for view in views for i in workstream_items(view, roots)]
     items += reply_items(loose, roots, workstream=None, repo=None, deep_link=LOOSE_LINK)
     active = {_lower(d["repo"]) for d, _ in views if d["active"]} - {""}
-    items += harness_items(repos_payload, lambda r: not session or bool(_repo_names(r) & repo_names), roots, active)
+    asked = {_lower(i["repo"]) for i in items if i["kind"] == "approve_harness"}
+    items = list({i["id"]: i for i in items}.values())
+    items += harness_items(repos_payload, lambda r: not (_repo_names(r) & asked) and (
+        not session or bool(_repo_names(r) & repo_names)), roots, active)
     audits = sum(len(f["audit"]) for _, f in views) if session else sum(1 for _ in flagged)
     if focus_ids is not None:
         items = [{**i, "in_session": i["id"] in focus_ids} for i in items]

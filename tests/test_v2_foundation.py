@@ -380,7 +380,7 @@ class TestV2Schemas(unittest.TestCase):
 # --- watermark, cursor codec, memo ----------------------------------------------------------------------------
 
 
-_FP = (("a", "0"), ("c", "1" * 16), ("e", "0"), ("g", "0"), ("r", "abcdef0123456789"))
+_FP = (("c", "1" * 16), ("e", "0"), ("g", "0"), ("r", "abcdef0123456789"))
 
 
 def _mark(k: int = 3, t: int = 4, **lineage: str) -> watermark.Watermark:
@@ -414,7 +414,7 @@ class TestCursorCodec(unittest.TestCase):
             _raw_cursor({k: v for k, v in body.items() if k != "t"}), _raw_cursor({**body, "x": 1}),
             _raw_cursor({**body, "k": -1}), _raw_cursor({**body, "k": True}), _raw_cursor({**body, "t": 1.0}),
             _raw_cursor({**body, "k": 2**63}), _raw_cursor({**body, "f": {**f, "z": "0"}}),
-            _raw_cursor({**body, "f": {k: v for k, v in f.items() if k != "a"}}),
+            _raw_cursor({**body, "f": {k: v for k, v in f.items() if k != "e"}}),
             _raw_cursor({**body, "f": {**f, "c": "XYZ"}}), _raw_cursor({**body, "f": {**f, "c": 0}}),
             _raw_cursor({**body, "f": []}), _raw_cursor({k: v for k, v in body.items() if k != "l"}),
             _raw_cursor({**body, "l": f}), _raw_cursor({**body, "l": {**lin, "ka": "A" * 16}}),
@@ -669,11 +669,15 @@ class TestWatermark(unittest.TestCase):
             self.assertEqual((m2.k, m2.t, m2.f), (m1.k, 1, m1.f))
             data = home / "plugin-data" / "factonio"
             for key, path in (("g", data / "pr-gates" / "acme__1.json"), ("r", data / "repos.json"),
-                              ("a", data / "harness_approvals.json"), ("c", home / "config.yaml")):
+                              ("e", data / "ledger.db"), ("c", home / "config.yaml")):
                 with self.subTest(source=key):
                     before = watermark.read_watermark()
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(f"{key}-{time.time_ns()}", encoding="utf-8")
+                    if key == "e":
+                        from factonio import ledger
+                        ledger.append("repo:acme", lambda _: [ledger.New("note.recorded", "system", {"text": "changed"})])
+                    else:
+                        path.write_text(f"{key}-{time.time_ns()}", encoding="utf-8")
                     after = watermark.read_watermark()
                     changed = {k for k in watermark.FINGERPRINT_KEYS
                                if before.fingerprints()[k] != after.fingerprints()[k]}
@@ -1042,7 +1046,8 @@ class TestV2Routes(unittest.TestCase):
             (data / "pr-gates").mkdir(parents=True, exist_ok=True)
             (data / "pr-gates" / "acme__1.json").write_text("{}", encoding="utf-8")
             (data / "repos.json").write_text("{}", encoding="utf-8")
-            (data / "harness_approvals.json").write_text('{"approvals": {}}', encoding="utf-8")
+            from factonio import ledger
+            ledger.append("repo:acme", lambda _: [ledger.New("note.recorded", "system", {"text": "changed"})])
             before, threads = _snapshot(home), {t.ident for t in threading.enumerate()}
             boom = mock.Mock(side_effect=AssertionError("side effect on a /v2 GET"))
             with mock.patch("subprocess.Popen", boom), mock.patch.object(api, "_kick_summary_drainer", boom), \

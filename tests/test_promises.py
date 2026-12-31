@@ -285,7 +285,7 @@ class TestIndependentChecking(PromiseCase):
     def test_r5_no_reviewer_starts_on_a_revision_the_projects_own_checks_reject(self) -> None:
         w = self.world()
         _harness(w, NOT_THREE)
-        self.ok(w.owner("harness", "approve", w.name))
+        self.ok(w.owner_types("harness", "approve", w.name))
         bad, good = w.start(), w.start(title="Good")
         self.ok(bad.build(3))
         self.refused(bad.verify(), "own check failed")
@@ -304,7 +304,7 @@ class TestIndependentChecking(PromiseCase):
         self.ok(j.build())
         self.refused(j.verify(), "commands not approved")
         self.assertFalse(first.exists(), "nothing runs before the owner approved it")
-        self.ok(w.owner("harness", "approve", w.name))
+        self.ok(w.owner_types("harness", "approve", w.name))
         self.ok(j.verify())
         self.assertTrue(first.exists())
         self.assertFalse((w.repo / "scratch.txt").exists(), "it ran away from the owner's checkout")
@@ -373,7 +373,7 @@ class TestWhatCountsAsAPass(PromiseCase):
     def test_r11_a_change_that_weakens_the_projects_checks_does_not_pass_unnoticed(self) -> None:
         w = self.world()
         strict = _harness(w, NOT_THREE)
-        self.ok(w.owner("harness", "approve", w.name))
+        self.ok(w.owner_types("harness", "approve", w.name))
         manifest = json.loads(strict)
         manifest["hooks"][0]["optional"] = True
         j = w.start()

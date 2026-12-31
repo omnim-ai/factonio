@@ -197,10 +197,21 @@ def histories(event_type: str, *, unanswered_by: str | None = None) -> dict[str,
         if path is None:
             return {}
         with _snapshot(path) as db:
+            withdrawn = "decision.withdrawn" if unanswered_by == "decision.made" else None
             names = db.execute("SELECT DISTINCT stream FROM events WHERE type=? AND id NOT IN "
-                               "(SELECT cause FROM events WHERE type=? AND cause IS NOT NULL)",
-                               (event_type, unanswered_by))
+                               "(SELECT cause FROM events WHERE type IN (?, ?) AND cause IS NOT NULL)",
+                               (event_type, unanswered_by, withdrawn))
             return {name: _events(db, name) for (name,) in names}
+
+
+def handled_checks() -> set[str]:
+    """Verification stops already reconciled, without decoding historic streams on a tick."""
+    with _guard() as path:
+        if path is None:
+            return set()
+        with _snapshot(path) as db:
+            return {key for key, in db.execute("SELECT key FROM events WHERE key GLOB 'check:*'")}
+
 
 def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
     """Handoffs already asked about, open or answered. Do not decode historic streams on idle turns."""
@@ -249,7 +260,10 @@ def _write(db: sqlite3.Connection, stream: str, known: set[str], pending: list[N
     written: list[Event] = []
     for new in pending:
         cause = new.cause
-        if cause is PREVIOUS and written:
+        from .events import Cause
+        if cause is Cause.DECISION:
+            cause = next(e.id for e in reversed(written) if e.type in ("decision.made", "decision.withdrawn"))
+        elif cause is PREVIOUS and written:
             cause = written[-1].id
         if cause is not None and (not isinstance(cause, str) or cause not in known):
             raise ValueError("An event must follow its cause in the same stream.")

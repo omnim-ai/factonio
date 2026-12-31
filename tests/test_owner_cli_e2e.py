@@ -1,5 +1,5 @@
-"""Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`,
-`specialists set|remove`, `pause`, `resume`).
+"""Real `hermes factonio` CLI subprocesses for worker refusals, setup, checks, cache, specialists, pause and
+resume. Owner approvals use the registered CLI in process with a simulated owner terminal.
 
 The worker-context refusal controls always run, Kanban workers included (the worker-ancestor ones need Linux
 `/proc`). The owner-context flows (register ->
@@ -37,10 +37,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.config.config import in_worker_context  # noqa: E402
 from factonio.harness import bootstrap_verify_harness  # noqa: E402
-from factonio.config import config as config_module  # noqa: E402
 from tests import test_merge_only_build as merge_only  # noqa: E402
 
-_REAL_ANCESTORS = config_module._ancestor_environs  # `isolated_hermes_home` replaces it for the suite
 CLI = (sys.executable, "-m", "hermes_cli.main", "factonio")
 CLI_TIMEOUT = 300
 # The setup step: fills the `node_modules` dep_cache tree from deps.lock and writes into the shared tool cache.
@@ -118,7 +116,13 @@ class _Hermes:
         return code, json.loads(out.getvalue())
 
     def run(self, *argv: str, **extra: str) -> tuple[int, Any]:
-        """``hermes factonio <argv> --json`` in a real subprocess: ``(exit code, parsed stdout)``."""
+        """Use the owner's terminal fixture for approvals; keep refusals and other commands in real subprocesses."""
+        if argv[:2] == ("harness", "approve") and not extra:
+            from tests._promise_world import _in_terminal
+
+            with mock.patch.dict(os.environ, self.env(), clear=True):
+                code, text, _ = _in_terminal(argv)
+            return code, json.loads(text)
         proc = subprocess.run([*CLI, *argv, "--json"], env=self.env(**extra), capture_output=True, text=True,
                               timeout=CLI_TIMEOUT, check=False)
         try:
@@ -142,8 +146,9 @@ class _Hermes:
         assert not {"HERMES_KANBAN_TASK", "HERMES_PROFILE"} & set(env), env
 
     def approvals(self) -> dict[str, Any]:
-        path = self.data / "harness_approvals.json"
-        return json.loads(path.read_text(encoding="utf-8"))["approvals"] if path.exists() else {}
+        from factonio.harness.approval import load_approval_snapshot
+        with mock.patch.dict(os.environ, self.env(), clear=True):
+            return load_approval_snapshot()
 
 
 def _remove_home(home: Path) -> None:
@@ -386,7 +391,7 @@ class TestOwnerContextCli(unittest.TestCase):
 
             code, res = h.run("harness", "approve", h.slug)
             self.assertEqual((code, res["ok"], res["approved"]), (0, True, True), res)
-            self.assertEqual([g["digest"] for g in h.approvals()[res["approval_key"]]["grants"]], [res["approved_digest"]])
+            self.assertEqual([g["digest"] for g in h.approvals()[res["approval_key"]]], [res["approved_digest"]])
 
             code, setup = h.run("harness", "setup", str(h.repo))
             self.assertEqual((code, setup["ok"], setup["setup"]["status"]), (0, True, "pass"), setup)
@@ -496,8 +501,7 @@ class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
 
     def _answer(self, fx: Any, *argv: str, typed: str = "") -> tuple[int, dict[str, Any], str]:
         """``(exit code, JSON result, what the terminal showed)`` of ``merge-only-limit``. ``typed`` replaces the shown
-        code; ``"^D"`` closes the terminal's input. The caller check reads this process's real ancestors; only the CI
-        runner's own markers are hidden from it."""
+        code; ``"^D"`` closes the terminal's input. Use the same owner shell as the other decision tests."""
         controller, terminal = pty.openpty()
         shown: list[str] = []
 
@@ -510,16 +514,12 @@ class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
                         os.write(controller, b"\x04" if typed == "^D" else f"{typed or asked[-1]}\n".encode())
                         return
 
-        def owned(env: Any) -> dict[str, str]:
-            return {k: v for k, v in env.items() if k not in ("CI", "GITHUB_ACTIONS")}
+        from tests._promise_world import _owners_terminal
 
-        ancestors = [owned(env) for env in _REAL_ANCESTORS()]
         thread = threading.Thread(target=owner, daemon=True)
         out, code = io.StringIO(), 0
         with open(terminal, encoding="utf-8") as tin, \
-                open(os.dup(terminal), "w", encoding="utf-8") as tout, \
-                mock.patch.object(config_module, "_ancestor_environs", return_value=ancestors), \
-                mock.patch.dict(os.environ, owned(os.environ), clear=True), \
+                open(os.dup(terminal), "w", encoding="utf-8") as tout, _owners_terminal(), \
                 mock.patch("factonio.repos._run_gh", fx.forge), mock.patch.object(sys, "stdin", tin), \
                 mock.patch.object(sys, "stderr", tout), contextlib.redirect_stdout(out):
             thread.start()
