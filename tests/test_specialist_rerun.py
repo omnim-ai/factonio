@@ -1575,6 +1575,19 @@ class TestSurfaces(_Case):
             self.assertEqual((code, res["ok"], res["attempt"]), (0, True, 2), res)
             self.assertEqual(_rows()[0]["actor"], "cli")
 
+    def test_the_record_names_who_typed_the_command(self):
+        """An agent may start an attempt. It is not the owner's, wherever it is typed."""
+        from factonio.verification.decision_host import Caller
+
+        for automation, interactive, actor in (((), True, "cli"), (("agent-terminal",), True, "orchestrator"), ((), False, "system")):
+            with self.subTest(actor=actor), fixture() as fx:
+                fx.settle()
+                caller = Caller(surface="cli", worker=False, automation=automation, interactive=interactive)
+                with mock.patch("factonio.runtime.decision_host.cli_caller", return_value=caller):
+                    code, res = fx.cli("--confirm")
+                self.assertEqual((code, res["attempt"], [r["actor"] for r in _rows()]), (0, 2, [actor]), res)
+                self.assertEqual((_reviewer()["state"], _reviewer()["controlling_attempt"]), ("pending", 2), "the attempt counts")
+
     def test_a_worker_is_refused_before_anything_is_read(self):
         from factonio.entrypoints.agent_tools import WORKER_SAFE_TOOLS
         from factonio.entrypoints.agent_tools_workflow import RERUN_SPECIALIST_TOOL

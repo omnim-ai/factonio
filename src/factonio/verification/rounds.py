@@ -623,7 +623,7 @@ def decide_round(target: ReviewTarget, policy: ReviewPolicy, policy_revision: Op
 
 RERUN_SCHEMA_VERSION = 1
 RERUN_RESULT = "admitted"
-RERUN_ACTORS = ("cli", "human", "orchestrator")
+RERUN_ACTORS = ("cli", "human", "orchestrator", "system")  # `cli` and `human`: the owner
 MAX_RERUN_WHY_CHARS = 4000
 RERUN_CHARGE = 1  # Unit Retries one admission spends
 PINS_SCHEMA_VERSION = 1

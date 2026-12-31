@@ -13,7 +13,7 @@ const STATES: Readonly<Record<string, string>> = {
   pending: 'Running', not_started: 'Not started', missing: 'No result', stale: 'Stale', crashed: 'Crashed', malformed: 'Unreadable',
   pass: 'Passed', reject: 'Rejected', inconclusive: 'Inconclusive',
 }
-const ACTORS: Readonly<Record<string, string>> = { human: 'Owner', cli: 'Owner (CLI)', orchestrator: 'Orchestrator' }
+const ACTORS: Readonly<Record<string, string>> = { human: 'Owner', cli: 'Owner (CLI)', orchestrator: 'Orchestrator', system: 'System' }
 const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v : null)
 const named = (names: Readonly<Record<string, string>>, v: unknown): string | null =>
   (typeof v === 'string' && Object.hasOwn(names, v) ? names[v] ?? null : null)

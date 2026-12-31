@@ -232,7 +232,7 @@ def handle_specialists_write(args: Any, as_json: bool) -> None:
         _print_write(res)
 
 
-def _rerun(args: Any) -> dict[str, Any]:
+def _rerun(args: Any, actor: str) -> dict[str, Any]:
     from ..orchestrator import rerun_specialist
 
     if _given(args, (*_FIELD_FLAGS, "expected_policy_digest", "head_sha", "base_branch")):
@@ -248,17 +248,19 @@ def _rerun(args: Any) -> dict[str, Any]:
     return rerun_specialist({
         "repo": args.repo, "workstream": args.workstream, "unit": args.unit, "reviewer_id": args.reviewer,
         "change_id": args.branch if args.change is None else args.change, "round_id": args.round_id,
-        "expected_attempt": args.expected_attempt, "why": args.why, "idempotency_key": args.idempotency_key}, actor="cli")
+        "expected_attempt": args.expected_attempt, "why": args.why, "idempotency_key": args.idempotency_key}, actor=actor)
 
 
 def handle_specialists_rerun(args: Any, as_json: bool) -> None:
-    """``rerun``: the worker origin is refused before any flag is read or validated."""
+    """``rerun``: a worker is refused before any flag is read; anyone else may start one, and the record says who did."""
     from ..orchestrator.retry_limit import RetryLimitReached
+    from .commands_decision_host import owner_caller
 
     if in_worker_context():
         emit_error_and_exit(RERUN_OWNER_ONLY_ERROR, as_json)
     try:
-        res = _rerun(args)
+        who = owner_caller(as_json, anyone=True)
+        res = _rerun(args, {"owner": "cli", "orchestrator": "orchestrator"}.get(who, "system"))
     except RetryLimitReached as exc:
         if not as_json:
             emit_error_and_exit(exc, as_json)

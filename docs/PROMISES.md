@@ -78,7 +78,7 @@ stated exception that the ledger removes.
 
 | | |
 |---|---|
-| R13 | Only you can record your decision. Workers, agents and automation are refused. *Until landing moves to the ledger: an agent with a shell can still land as if it were you.* |
+| R13 | Only you can record your decision. Workers, agents and automation are refused. *Until landing moves to the ledger: an agent with a shell can still land as if it were you.* Desktop is trusted through its Hermes sign-in: another program that is signed in there cannot be told apart from you. |
 | R14 | A decision covers only the exact terms you were shown. If the facts have moved, you are asked again |
 | R15 | **Planned.** Silence, a timeout or a chat message is never approval. |
 | R16 | Answering the same question twice records one answer |

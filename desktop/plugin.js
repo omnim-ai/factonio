@@ -20244,7 +20244,7 @@ var STATES2 = {
   reject: "Rejected",
   inconclusive: "Inconclusive"
 };
-var ACTORS = { human: "Owner", cli: "Owner (CLI)", orchestrator: "Orchestrator" };
+var ACTORS = { human: "Owner", cli: "Owner (CLI)", orchestrator: "Orchestrator", system: "System" };
 var text2 = (v) => typeof v === "string" && v.trim() !== "" ? v : null;
 var named2 = (names, v) => typeof v === "string" && Object.hasOwn(names, v) ? names[v] ?? null : null;
 var isOrdinal2 = (v) => Number.isSafeInteger(v) && Number(v) > 0;
