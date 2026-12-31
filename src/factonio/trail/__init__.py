@@ -74,7 +74,7 @@ if TYPE_CHECKING:
         scrub_loosening_hints as scrub_loosening_hints,
         scrub_public as scrub_public,
     )
-    from ..ledger.publications import publications as _publications
+    from ..ledger.publications import publications as publications
     from .audit import audit_trail_evidence as audit_trail_evidence, evidence_object as evidence_object
     from .decisions import (
         MAX_QUERY_CHARS as MAX_QUERY_CHARS,
@@ -197,6 +197,7 @@ if TYPE_CHECKING:
     _connect = _store.connect
     _open = _store.open_store
     _open_trail_ro = _store.open_trail_ro
+    _publications = publications
     _iso = _store.iso
     _now_iso = _store.now_iso
     _parse_iso = _store.parse_iso
@@ -218,7 +219,7 @@ else:
         "_GATE_LOOSENING_TOKENS=GATE_LOOSENING_TOKENS _norm_token_text=norm_token_text _HOLDOUT_RE=HOLDOUT_RE "
         "_HOLDOUT_REDACTED=HOLDOUT_REDACTED _recall_fold=fold_text _recall_fold_plain=fold_text_plain "
         "_recall_has_holdout=has_holdout_reference _recall_redact_text=redact_holdout_text",
-        "..ledger.publications": "_publications=publications",
+        "..ledger.publications": "publications _publications=publications",
         ".audit": "audit_trail_evidence evidence_object",
         ".decisions": "MAX_QUERY_CHARS DecisionNotFoundError IdempotencyConflictError RESERVED_SYSTEM_DECISIONS "
         "add_written_listener mechanical_verify_from_trail find_mechanical_verify_receipt "
