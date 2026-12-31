@@ -20,7 +20,8 @@ from ..foundation.validators import validate_idempotency_key, validate_workstrea
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..metrics.card_scope import read_retry_records
 from ..trail import record_transition
-from ..verification.define_outputs import carry_contract, contract_carried
+from ..verification.define_outputs import CONTRACT_STAMP
+from ..verification.plan_review import Plan
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
     newest_round_verdicts, open_advisories_only, render_findings_ledger, unfinished_verify_cards, unit_builds,
@@ -40,7 +41,7 @@ from .guards import (
     AutomaticStart, RetryContext, awaited_repeats, card_session, current_change, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
     resolved_mode, restricted_scenario_names, unit_label, unit_scenario_dir,
 )
-from .run_documents import retain_original
+from .plan_checkpoint import approved_plan, approved_spec_path
 
 OWNER_SURFACES = "the owner question in chat, the Inbox, the Inspector or `hermes factonio decide`"
 
@@ -189,7 +190,8 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "unit_line": unit_line(unit),
         "retries_used": payload["retries_used"], "max_retries": payload["max_retries"],
-        "spec_path": spec_file_path(workstream), "mode": mode, "repeated": repeats,
+        "spec_path": (approved_spec_path(workstream, admitted[1]) if (admitted := approved_plan(repo, workstream, "assessment", board))
+                      else spec_file_path(workstream)), "mode": mode, "repeated": repeats,
         "diff_command": change_diff_command(pr, local, forge=resolve_repo_forge_id(repo), repo_path=str(repo["path"]),
                                             default_branch=str(repo.get("default_branch") or "main")),
     }
@@ -259,13 +261,10 @@ def _amendment_inputs(workstream: Any, unit: Any, reason: Any, brief: Any, idemp
     return clean_unit
 
 
-def _spec_promise(workstream: str, reason: str) -> Optional[str]:
-    """The `promise_digest` of the Workstream's ``spec.md`` (``None`` for ``spec_conflict``); ``ValueError`` without a
-    ``spec.md`` to amend, or a digest reason whose promise cannot be read."""
-    try:
-        text = spec_file_path(workstream).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise ValueError("the Workstream has no spec.md to amend") from None
+def _spec_promise(plan: Plan, reason: str) -> Optional[str]:
+    text = plan.documents[0].text
+    if not text:
+        raise ValueError("The Workstream has no recorded Specification to amend.")
     if reason not in DIGEST_REASONS:
         return None
     try:
@@ -280,12 +279,12 @@ def _spec_promise(workstream: str, reason: str) -> Optional[str]:
 
 def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
                     decision: Optional[Mapping[str, Any]], tasks: list[dict[str, Any]], runs: Mapping[str, Any],
-                    ledger: Mapping[str, Any]) -> tuple[str, Optional[str]]:
+                    ledger: Mapping[str, Any], plan: Plan) -> tuple[str, Optional[str]]:
     """``(Card body, promise digest)``; ``ValueError`` before any Card when the Workstream has nothing to amend."""
     mode = resolved_mode(workstream, tasks, runs)
     if mode not in SPEC_MODES:
         raise ValueError(f"Workstream mode {mode!r} has no Specification to amend (only {', '.join(SPEC_MODES)})")
-    digest = _spec_promise(workstream, reason)
+    digest = _spec_promise(plan, reason)
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, read_retry_records())
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "mode": mode,
@@ -295,7 +294,8 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
         "change": current_change(unit_builds(tasks, unit), runs),
     }
     body = render_amendment_card(
-        header=carry_contract(header, tasks, generated_contract_rule(facade().acceptance_file_path(workstream))),
+        header={**header, "stamps": CONTRACT_STAMP + str(header["stamps"]),
+                "contract_rule": "\n\n" + generated_contract_rule(facade().acceptance_file_path(workstream)) + "\n"},
         decision=decision, brief=brief, assessment=decided_assessment(decision, runs),
         ledger=render_findings_ledger(ledger, retry_number=int((entry or {}).get("retries") or 0), max_retries=limit))
     require_unit_stamp(body, unit, "Generated amendment Card body")
@@ -351,16 +351,13 @@ def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optio
         _require_bound_replay(existing, tasks, workstream, unit, reason, decision_id)
         card = next(t for t in tasks if t["id"] == existing)
         return {**result, "task_id": existing, "replayed": True, "promise_digest": parse_promise_digest(card["body"])}
-    body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger)
-    fence = retain_original({"workstream": workstream, "repo": str(repo["repo"]), "unit": unit, "reason": reason, "decision_id": decision_id},
-                            board=board, generated=contract_carried(tasks), fence=start.fence if start else None)
+    from .run_documents import amendment_fence, amendment_source
+    plan = amendment_source(repo, workstream, start.key if start else None, board)
+    body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, plan)
+    fence = amendment_fence(plan, reason, unit, start.fence if start else None)
     task_id = _create_worker_card(repo, workstream, board, title=f"[define] [amend] {unit or workstream}: {reason}",
                                   body=body, key=key, skill="factonio:define", session_id=session_id, start=start,
                                   fence=fence, workspace_kind="worktree", workspace_path=str(repo["path"]), goal_mode=True)
-    record_transition("spawn_amendment", workstream=workstream, repo_slug=str(repo["slug"]), phase="define",
-                      card_id=task_id, why=f"{reason} amendment of {unit_label(unit)}", result="spawned",
-                      evidence={"reason": reason, "decision_id": decision_id, "promise_digest": digest,
-                                "idempotency_key": key, **unit_field(unit)})
     return {**result, "task_id": task_id, "replayed": False, "promise_digest": digest}
 
 

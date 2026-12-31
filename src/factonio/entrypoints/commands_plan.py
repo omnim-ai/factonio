@@ -245,7 +245,10 @@ def _status(args: Any, as_json: bool, display: TextIO) -> None:
     review = args.action == "review"
     if review:
         _require_owner("Reading a plan", as_json)
-    plan = current_plan(args.repo, args.workstream)
+        plan = current_plan(args.repo, args.workstream)
+    else:
+        from ..orchestrator.plan_review import recorded_plan
+        plan = recorded_plan(args.repo, args.workstream)
     result = plan_status(plan)
     if review:
         if not plan.version:

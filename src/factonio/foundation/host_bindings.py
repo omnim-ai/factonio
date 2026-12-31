@@ -30,9 +30,8 @@ class AdmittedDesign(NamedTuple):
     design_dir: Path
 
 
-# ``(repository entry, workstream) -> AdmittedDesign``, or ``None`` when plan approval is ``auto``; it raises while the
-# plan waits. Bound by the package: the Arena cannot import the orchestrator that owns the rule.
-DesignGate = Callable[[Mapping[str, Any], str], Optional[AdmittedDesign]]
+# The Arena cannot import the orchestrator that owns the rule. Use the board the Arena writes.
+DesignGate = Callable[[Mapping[str, Any], str, Optional[str]], Optional[AdmittedDesign]]
 _DESIGN_GATE: list[DesignGate] = []
 
 
@@ -40,11 +39,11 @@ def register_design_gate(gate: DesignGate) -> None:
     _DESIGN_GATE[:] = [gate]
 
 
-def admit_design_cards(repo: Mapping[str, Any], workstream: str) -> Optional[AdmittedDesign]:
+def admit_design_cards(repo: Mapping[str, Any], workstream: str, board: Optional[str]) -> Optional[AdmittedDesign]:
     """The registered gate's answer, under `kanban_spawn_lock` and `plan_approval_lock`; ``ValueError`` without one."""
     if not _DESIGN_GATE:
         raise ValueError("no plan approval gate is registered, so no Design was created")
-    return _DESIGN_GATE[0](repo, workstream)
+    return _DESIGN_GATE[0](repo, workstream, board)
 
 
 # Entered around the creation of a decision's first Card, it holds what that Card is allowed on until the Card is committed;

@@ -175,8 +175,9 @@ def assign_contract(ctx: dict[str, Any]) -> None:
     same read feeds its version, link, digest and receipt and, when it is of the Specification, the round's pinned digest
     of that. ``ValueError`` when none is certain and stored: never another source instead."""
     try:
-        contract, spec = capture_contract(ctx["workstream"], has_acceptance_file(ctx["workstream"]),
-                                          ctx["common"]["spec_path"])
+        # Only a recorded direct start has no Define contract. Its review keeps the original source selection.
+        document = ctx["acceptance"] if ctx["acceptance"] is not None else has_acceptance_file(ctx["workstream"])
+        contract, spec = capture_contract(ctx["workstream"], document, ctx["common"]["spec_path"])
     except (OSError, ValueError, ImportError) as exc:
         reason = exc.strerror or exc if isinstance(exc, OSError) else exc
         raise ValueError(f"Verify refused before creating any Card: the Acceptance Contract of the Behavior Check could not "

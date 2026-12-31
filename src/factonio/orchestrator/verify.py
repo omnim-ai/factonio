@@ -166,6 +166,15 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
                    gate: Optional[dict[str, Any]] = None, unit: Optional[str] = None,
                    mode: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """Everything both card bodies, the `spawn_verify` row and the result share for one verification target."""
+    from .plan_checkpoint import recorded_plan
+    from ..config.config import contract_version_path
+    plan = recorded_plan(repo, workstream, "Verify", board)
+    if plan.direct:
+        spec, acceptance = spec_file_path(workstream), None
+    elif plan.adopted and (digest := plan.documents[0].sha256):
+        spec, acceptance = contract_version_path(workstream, digest), plan.documents[1].text
+    else:
+        raise ValueError("Verify must wait for the newest requested plan to be finished and adopted.")
     full_repo, repo_path = str(repo["repo"]), str(repo["path"])
     pr_ref = f"{full_repo}@{local['branch']}" if local else f"{full_repo}#{pr}"
     zero = scope_is_zero(workstream, unit, mode)
@@ -190,6 +199,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "board": board,
         "holdout_dir": scoped_holdout_dir(workstream, unit),
         "zero_scope": zero,
+        "acceptance": acceptance.encode() if acceptance else None,
         "contract": None,  # set for a new round with a Behavior Check (`assign_contract`)
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
@@ -208,7 +218,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
             "pr_number": pr,
             "sha_line": f"- Expected HEAD SHA: `{head_sha}`\n" if head_sha else "",
             "workstream": workstream,
-            "spec_path": spec_file_path(workstream),
+            "spec_path": spec,
             "design_dir": design_for_verify(repo, workstream, board, impl_card_id),
             "local": local,
             "unit_line": unit_line(unit),

@@ -40,6 +40,7 @@ _VERIFY_PHASES = frozenset({"verify-code", "verify-behavior"})
 class _Item(NamedTuple):
     number: Optional[int]  # the explicit ``N.`` number; ``None`` for a bullet (its one-based position)
     slug: str
+    title: str
     refs: tuple[tuple[bool, str], ...]  # ``(backticked, token)`` of each ``depends on`` reference
 
 
@@ -114,9 +115,9 @@ def _item(match: re.Match[str]) -> Optional[_Item]:
     slug, rest = _slug(match.group(3)), match.group(4)
     clause = _CLAUSE_RE.fullmatch(rest) if rest.lower().count("(depends on:") == 1 else None
     refs = _refs(clause.group(2)) if clause is not None and clause.group(1).strip() else None
-    if slug is None or refs is None:
+    if slug is None or refs is None or clause is None:
         return None
-    return _Item(int(match.group(2)) if match.group(2) else None, slug, refs)
+    return _Item(int(match.group(2)) if match.group(2) else None, slug, clause.group(1).strip(), refs)
 
 
 def _items(lines: Sequence[str]) -> Optional[list[_Item]]:
@@ -155,7 +156,15 @@ def _parents(items: Sequence[_Item], numbers: Sequence[int]) -> Optional[list[li
 
 
 def parse_task_dag(text: Any) -> Optional[list[tuple[int, str, list[int]]]]:
-    """``(number, slug, direct parent numbers)`` of each Task DAG node in specification order, else ``None``: no
+    nodes = text if isinstance(text, list) else plan_units(text)
+    if not nodes:
+        return None
+    numbers = {n["id"]: n["number"] for n in nodes}
+    return [(n["number"], n["id"], [numbers[p] for p in n["depends_on"]]) for n in nodes]
+
+
+def plan_units(text: Any) -> Optional[list[dict[str, Any]]]:
+    """The number, slug, title and direct parents of each Task DAG node in specification order, else ``None``: no
     usable section, a non-blank line that is not a node (`_items`), an unparsable reference, numbers mixed with
     bullets, duplicate numbering, a duplicate slug, a dangling, ambiguous or self reference, a cycle or more than
     `MAX_NODES` nodes. Numbered items keep their explicit number, bullets (``-``, ``*`` or ``+``, mixed freely)
@@ -170,7 +179,8 @@ def parse_task_dag(text: Any) -> Optional[list[tuple[int, str, list[int]]]]:
     parents = _parents(items, numbers)
     if parents is None or not is_acyclic(dict(enumerate(parents))):
         return None
-    return [(numbers[i], item.slug, [numbers[j] for j in parents[i]]) for i, item in enumerate(items)]
+    return [{"number": numbers[i], "id": item.slug, "title": item.title,
+             "depends_on": [items[j].slug for j in parents[i]]} for i, item in enumerate(items)]
 
 
 def _build_slugs(units: Sequence[Sequence[Card]]) -> Optional[tuple[dict[str, int], bool]]:

@@ -25,20 +25,20 @@ def review_stamp(stream: str) -> tuple[Any, ...]:
     from ..foundation.store_kanban import open_board_ro, KANBAN_WORKSTREAM_COLUMN
 
     run = runs_root() / safe_workstream_dirname(stream)
-    files = [repos_store_path(), run / "spec.md", run / "acceptance.md", run / "holdout", run / "designs"]
+    from ..foundation.vocabulary import CONTRACT_VERSIONS_DIR
+    files = [repos_store_path(), run / "designs", run / "holdout", run / CONTRACT_VERSIONS_DIR]
     with open_board_ro() as conn:
         cards = tuple(tuple(row) for row in conn.execute(
             f"SELECT id, status, length(body), (SELECT max(id) FROM task_runs WHERE task_id=tasks.id) "
             f"FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN}=? "
-            "AND (skills LIKE '%factonio:define%' OR skills LIKE '%factonio:design%') ORDER BY rowid", (stream,)))
-    stamp: list[Any] = [run, cards]
+            "AND skills LIKE '%factonio:design%' ORDER BY rowid", (stream,)))
+    from .. import ledger
+    stamp: list[Any] = [run, cards, ledger.latest_id()]
     for path in files:
         try:
             info = path.lstat()
             stamp.append((path, info.st_ctime_ns, info.st_ino))
-            if path == run / "holdout" and path.is_symlink():
-                stamp.append(path.stat().st_ctime_ns)
-            if path.is_relative_to(run / "designs") and not path.is_symlink() and path.is_dir():
+            if path.is_relative_to(run) and not path.is_symlink() and path.is_dir():
                 files.extend(sorted(path.iterdir()))
         except FileNotFoundError:
             stamp.append(None)
@@ -59,18 +59,13 @@ def check_note(stream: str, note: str, *, exact: bool) -> None:
 
 def plan_terms(f: dict[str, Any]) -> dict[str, Any]:
     options: list[dict[str, Any]] = [{"id": APPROVE, "label": "Approve plan", "consequence": CHOICE_EFFECTS[APPROVE]}]
-    if f.get("returned"):
-        options.clear()
-    elif not f["held"]:
+    if not f["held"]:
         options.append({"id": HOLD, "label": "Hold", "consequence": CHOICE_EFFECTS[HOLD], "still_waits": True})
     if f["revise"]:
         options.append({"id": REQUEST_CHANGES, "label": "Request changes", "consequence": CHOICE_EFFECTS[REQUEST_CHANGES],
                         "needs_note": True})
     why = (f"Define Card {f['card_id']} for {f['repository']}\n\n{f['excerpt']}\n\n"
            f"Read the exact plan with `{review_command(f['repository'], f['stream'])}`.")
-    if f.get("returned"):
-        return {"question": "Request changes again?", "why": why + " The earlier request no longer applies. This plan cannot be approved.",
-                "blocks": "New Design and Build work", "recommended": REQUEST_CHANGES, "options": options}
     if f["held"]:
         why += " This plan is already on hold."
     if not f["revise"]:
@@ -117,14 +112,9 @@ def review_facts(stream: str, kind: str, repository: str, unit: str | None) -> d
             return None
         plan = facade().current_plan(repository, stream)
         state = plan_state(plan)
-        from ..verification.plan_review import CHANGES_REQUESTED, standing_request
-        returned = state == CHANGES_REQUESTED and not standing_request(plan)
-        if not isinstance(plan.result, Producer) or not plan.checkpoint.period or (not returned and state not in (AWAITING, HELD)):
+        if not isinstance(plan.result, Producer) or not plan.checkpoint.period or state not in (AWAITING, HELD):
             return None
-        revise = _can_revise(plan)
-        if returned and not revise:
-            return None
-        return dict(base, version=plan.version, period=plan.checkpoint.period, held=state == HELD, revise=revise, returned=returned,
+        return dict(base, version=plan.version, period=plan.checkpoint.period, held=state == HELD, revise=_can_revise(plan),
                     documents={doc.name: doc.sha256 for doc in plan.documents},
                     card_id=plan.result.card_id, run_id=plan.result.run_id, excerpt=plan_excerpt(plan) or "")
     except (PlanUnavailable, ValueError, OSError) as exc:

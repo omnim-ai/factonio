@@ -32,7 +32,8 @@ from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQ
 from .agent_tools_retry import (
     assessment_handoff_directive, SPAWN_AMENDMENT_TOOL,
 )
-from .agent_tools_verify_handoff import amendment_submission, verify_handoff_gate
+from .agent_tools_verify_handoff import verify_handoff_gate
+from .agent_tools_common import completion_metadata
 from .agent_tools_policy import (
     completion_barrier_block_message, COMPLETION_BARRIER_TOOLS, COMPLETION_SUMMARY_FIELDS,
     needs_approval, OWNER_SURFACE, POLICY_GATED_TOOLS, registered_entry, strict_flag,
@@ -269,22 +270,55 @@ def completion_barrier_directive(ctx: Any, tool_name: str, args: Any) -> Optiona
 
 
 def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
-    """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own factory Define Card (non-Arena, carrying
-    the Define skill): block until every declared output passes `define_guardrails.define_handoff_failures`, then
-    `amendment_submission` (``None`` for any other Card, a title-only Define Card included, or none)."""
+    """Block a Define handoff until its checks pass and its plan is recorded."""
     from ..orchestrator import define_guardrails
 
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if not card_id:
         return None
     card = define_guardrails.load_define_card(card_id)
-    if card is None or card.arena or not card.factory:
+    if card is None or not card.factory:
         return None
-    state = define_guardrails.read_handoff_state(card)
+    if card.arena:
+        from ..orchestrator.plan_submission import synthesis
+        result = synthesis(card)
+        if result is None:
+            return None
+        card, state = result
+    else:
+        state = define_guardrails.read_handoff_state(card)
     failures = define_guardrails.define_handoff_failures(card, state)
-    if not failures:
-        return amendment_submission(args, card, state.handed_over, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
-    return {"action": "block", "message": define_guardrails.handoff_message(failures)}
+    if failures:
+        return {"action": "block", "message": define_guardrails.handoff_message(failures)}
+    if not card.generated and card.mode != define_guardrails.INVESTIGATE_MODE:
+        return {"action": "block", "message": "The plan could not be recorded. Define must generate its Acceptance Contract."}
+    if card.mode == define_guardrails.INVESTIGATE_MODE:
+        return None
+    return _submit_define(card, state, args)
+
+
+def _submit_define(card: define_guardrails.DefineCard, state: Any, args: Any) -> Optional[dict[str, Any]]:
+    from ..foundation.vocabulary import StateUnknown
+    from ..orchestrator.plan_submission import record_plan
+
+    supplied = args.get("metadata") if isinstance(args, dict) else None
+    metadata = {} if supplied is None else completion_metadata(args)
+    if not isinstance(metadata, dict):
+        return {"action": "block", "message": "BLOCKED: kanban_complete metadata must be a JSON object."}
+    try:
+        record_plan(card, state, metadata, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
+    except StateUnknown:
+        reason = "The Workstream record is unavailable. Try again when it can be read and written."
+    except ValueError as exc:
+        reason = str(exc)
+    except OSError:
+        reason = "The plan documents could not be kept. Check the run directory and available space."
+    except Exception:
+        logger.exception("Unexpected failure recording the plan for %s", card.card_id)
+        reason = "An unexpected error occurred. Ask the operator to check the log."
+    else:
+        return None
+    return {"action": "block", "message": f"The plan could not be recorded. {reason}"}
 
 
 ROLE_DRIFT_EXEMPT_TOOL = "kanban_block"

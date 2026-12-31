@@ -347,9 +347,9 @@ class TestOwnerContextCli(unittest.TestCase):
             self.assertEqual(h.run("harness", "approve", h.slug)[0], 0)
             self.assertEqual(h.run("specialists", "set", h.slug, "sdk", "--name", "SDK", "--role", "required", "--brief",
                                    "Flag removed methods.", "--confirm")[0], 0)
-            spec = h.data / "runs" / "acme-ws" / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- It behaves.\n", encoding="utf-8")
+            from tests._env import write_spec
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                write_spec("acme-ws", repository=h.slug)
             from factonio.trail.store import bootstrap_store
             bootstrap_store(h.data / "trail.db")  # as start does; a reviewer policy now writes only to the ledger
             with connect_closing(db_path=h.home / "kanban.db"):  # creates the board a first `hermes kanban init` would

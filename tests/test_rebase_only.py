@@ -125,7 +125,7 @@ def fixture(*change: dict[str, Optional[str]], tasks: Optional[list[dict[str, An
         fx = Fixture(home, list(change) or [{"b.txt": "b\n"}], root or {})
         add_repo(REPO, local_path=str(fx.local), clone=False, inspect_remote=False, publish_policy="auto", **repo)
         trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, phase="define", result="spawned")
-        write_spec(WS)
+        write_spec(WS, repository=REPO)
         _seed(tasks or [card("t_b1", "build", 0)], runs(fx.head) if runs else {"t_b1": [handoff(fx.head)]})
         yield fx
 

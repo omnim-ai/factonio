@@ -330,8 +330,14 @@ def _review_design(ws: Workstream, card: Card, approval: str | None) -> None:
     from factonio.ledger.questions import questions
     from factonio.orchestrator.decisions import decide
     from factonio.orchestrator.handoffs import handoff_question
+    from factonio.orchestrator.run_documents import board_id
     from factonio.verification.decision_host import Caller
 
+    if not ws.repo:
+        raise SeedSetupError("a Design review needs a Repository")
+    request = dict(repo=ws.repo.slug, repository=ws.repo.full, board=board_id(), mode="quick",
+                   title=ws.name, request="Review the seeded design.", skip_define=True, card_id=None)
+    ledger.append(ws.name, lambda _: [ledger.New("request.accepted", "orchestrator", request)])
     directory = _design_dir(ws)
     directory.mkdir(parents=True)
     (directory / "DESIGN.md").write_text(f"# {card.title}\n", encoding="utf-8")

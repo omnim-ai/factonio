@@ -24,12 +24,12 @@ from tests.test_summary_api_enrichment import OTHER, WORKSTREAM, _seed_cards
 from tests.test_v2_inbox import _seed_mixed
 from tests.test_v2_workstreams import API, _client, _home
 
-from factonio import metrics, trail
+from factonio import ledger, metrics, trail
 from factonio.foundation.store_kanban import read_snapshot
 from factonio.orchestrator import pause, pause_owner, plan_review, repair_questions
 from factonio.projections import memo, watermark
 from factonio.projections.workstream_grains import VIEW
-from factonio.trail import store as trail_store
+from factonio.ledger import store as event_store
 
 
 class TestLiveReads(unittest.TestCase):
@@ -207,7 +207,9 @@ class TestCommitsDuringReads(unittest.TestCase):
 _READER = """
 import sys
 from unittest import mock
-from factonio.orchestrator import plan_review, repair_questions
+from factonio import ledger as events_db
+from factonio.ledger import store as event_store
+from factonio.orchestrator import repair_questions
 from factonio.projections import events, intervention_reads, ledger, watermark
 from factonio.trail import store
 
@@ -222,7 +224,7 @@ module, seam, read = {
     "events": (watermark, "watermark_on", lambda: events.changes_since(None)),
     "trail": (ledger, "_audit_flags", lambda: ledger.load_ledger(ledger.parse_query({}), {})),
     "card": (intervention_reads, "watermark_on", lambda: intervention_reads._card_facts("t_other", {})),
-    "plan": (plan_review, "query_workstream_cards", lambda: plan_review._read_stores("acme-api-other")),
+    "plan": (event_store, "_events", lambda: events_db.read("acme-api-other")),
     "promise": (repair_questions, "query_workstreams_cards", promise),
     "rows": (store, "workstream_rows_on_conn", lambda: store.read_workstream_rows("acme-api-other", ("approve",))),
 }[sys.argv[1]]
@@ -251,7 +253,7 @@ class TestOverlappingReads(unittest.TestCase):
         both = ("kanban.db", "trail.db")
         for reader, end, joined, commit, then in (
                 ("events", "serves", both, None, "read"), ("trail", "serves", ("trail.db",), None, "read"),
-                ("card", "serves", both, None, "read"), ("plan", "serves", ("kanban.db",), None, "read"),
+                ("card", "serves", both, None, "read"), ("plan", "serves", ("ledger.db",), None, "read"),
                 ("promise", "serves", ("kanban.db",), None, "read"), ("rows", "serves", ("trail.db",), None, "read"),
                 ("card", "fails", both, None, "read"), ("events", "serves", both, "joined", "read"),
                 ("events", "serves", both, "first", "read"), ("events", "serves", both, "joined", "write")):
@@ -267,6 +269,9 @@ class TestOverlappingReads(unittest.TestCase):
         _, client = _client()
         route = f"{API}/v2/workstreams/{OTHER}"
         stores = {path.name: path for path in (home / "kanban.db", trail.trail_db_path())}
+        if reader == "plan":
+            ledger.append(OTHER, lambda _: [ledger.New("note.recorded", "owner", {"text": "Other work"})])
+            stores["ledger.db"] = ledger.ledger_path()
         files, fetch, data = _files(home), metrics.thread_cards, [path.read_bytes() for path in stores.values()]
         self.assertEqual([f for f in files if f.endswith(("-wal", "-shm"))], [])
         others: list[subprocess.Popen[str]] = []
@@ -449,30 +454,35 @@ class TestCheckpointsDuringGuardedReads(unittest.TestCase):
             writer.commit()
 
     def test_plan_status_stays_available_and_a_genuine_error_does_not(self) -> None:
-        for name in ("kanban.db", "trail.db"):
-            with self.subTest(store=name), _owner() as fx:
-                card = fx.defined()
-                fx.policy("ask")
-                quiet = fx.status()
-                self.assertEqual((quiet["ok"], quiet["state"]), (True, "awaiting"), quiet)
-                module, seam, path, commit = {
-                    "kanban.db": (plan_review, "query_workstream_cards", Path(os.environ["HERMES_KANBAN_DB"]),
-                                  lambda card=card: self._heartbeat(card)),
-                    "trail.db": (trail_store, "workstream_rows_on_conn", trail.trail_db_path(),
-                                 lambda: trail.log_decision("note", workstream=WS, why="Unrelated note")),
-                }[name]
-                with self._checkpoint_after(module, seam, path, commit):
+        with _owner() as fx:
+            card = fx.defined()
+            fx.policy("ask")
+            quiet = fx.status()
+            self.assertEqual((quiet["ok"], quiet["state"]), (True, "awaiting"), quiet)
+            query = event_store._events
+
+            def note() -> None:
+                # The writer also reads the stream. Hold only the reader's snapshot.
+                with mock.patch.object(event_store, "_events", query):
+                    ledger.append(WS, lambda _: [ledger.New("note.recorded", "owner", {"text": "Note"})])
+
+            for path, commit in (
+                (Path(os.environ["HERMES_KANBAN_DB"]), lambda: self._heartbeat(card)),
+                (trail.trail_db_path(), lambda: trail.log_decision("note", workstream=WS, why="Unrelated note")),
+                (ledger.ledger_path(), note),
+            ):
+                with self.subTest(store=path.name), self._checkpoint_after(event_store, "_events", path, commit):
                     self.assertEqual(fx.status(), quiet)
                 self.assertEqual(fx.status(), quiet)
-                with mock.patch.object(module, seam, side_effect=sqlite3.OperationalError("disk I/O error")):
-                    self.assertFalse(fx.status()["ok"])
+            with mock.patch.object(event_store, "_events", side_effect=sqlite3.OperationalError("disk I/O error")):
+                self.assertFalse(fx.status()["ok"])
 
     def test_an_approval_is_recorded_once_and_reported_with_its_decision(self) -> None:
         with _owner() as fx:
             card = fx.defined()
             fx.policy("ask")
             version = fx.status()["version"]
-            with self._checkpoint_after(plan_review, "query_workstream_cards", Path(os.environ["HERMES_KANBAN_DB"]),
+            with self._checkpoint_after(plan_review, "observe_plan", Path(os.environ["HERMES_KANBAN_DB"]),
                                         lambda: self._heartbeat(card), due=fx.decisions):
                 result = fx.choose("approve")
             [row] = fx.decisions()

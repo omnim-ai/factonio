@@ -616,8 +616,10 @@ class TestDefinePlannedUnits(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in home.iterdir()), listing)
 
 
-USE_CASES = "## Goals and acceptance criteria\n### Use cases\n- Starting state: s. Action: a. Expected: e.\n## Non-goals\n"
-DAG_SPEC = "# Spec\n\n" + USE_CASES + "\n## Task DAG\n1. `unit-a`: the work (depends on: none)\n"
+USE_CASES = ("## Goals and acceptance criteria\n- [ ] e.\n### Use cases\n- Starting state: s. Action: a. Expected: e.\n"
+             "## Non-goals\n- n.\n## Verification commands\n- Run: make test\n")
+OUTLINE = "# Spec\n\n" + USE_CASES.replace("## Verification commands", "\n## Technical approach\n- a.\n## Verification commands")
+DAG_SPEC = OUTLINE + "## Task DAG\n1. `unit-a`: the work (depends on: none)\n"
 
 
 class TestDefineHandoffGate(unittest.TestCase):
@@ -645,12 +647,9 @@ class TestDefineHandoffGate(unittest.TestCase):
         self.clean = {"summary": "spec written", "metadata": {"holdout_count": 1}}
 
     def _start(self, mode: str, n: int = 1) -> dict:
-        """A Define Card from before `acceptance.md` was generated (`tests.test_define_use_cases` covers new ones)."""
         from factonio.orchestrator import start_workstream
-        from tests._repo_fixtures import unstamp_define
 
         res = start_workstream("acme/sample", f"Request {mode} {n}", mode=mode, issue_number=100 + n)
-        unstamp_define(res["task_id"])
         return res
 
     def _complete(self, card_id: str, args: Any = None) -> Any:
@@ -676,7 +675,10 @@ class TestDefineHandoffGate(unittest.TestCase):
     @staticmethod
     def _write(res: dict, spec: str = DAG_SPEC, scenarios: tuple[str, ...] = ("s1.md",)) -> None:
         Path(res["spec_path"]).write_text(spec)
-        Path(res["acceptance_path"]).write_text("# Acceptance\n" + USE_CASES)
+        from tests.test_define_use_cases import _generate
+        contract, failures = _generate(DAG_SPEC)
+        assert contract and not failures
+        Path(res["acceptance_path"]).write_text(contract)
         for name in scenarios:
             target = Path(res["holdout_dir"]) / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -702,6 +704,7 @@ class TestDefineHandoffGate(unittest.TestCase):
         from unittest import mock
 
         res = self._start("feature")
+        _claim(res["task_id"])
         status = _task(res["task_id"]).status
         self.assertEqual(self._failed(self._complete(res["task_id"])),
                          ["spec_missing", "acceptance_missing", "scenarios_missing"])
@@ -709,7 +712,7 @@ class TestDefineHandoffGate(unittest.TestCase):
         self._write(res, spec=f"# Spec\nSee {holdout}.\n{USE_CASES}", scenarios=("unit-a/login_flow.md", "check.py"))
         out = self._complete(res["task_id"])
         self.assertEqual(self._failed(out),
-                         ["spec_task_dag_missing", "spec_references_hidden_scenarios", "scenarios_not_prose"])
+                         ["spec_task_dag_missing", "spec_references_hidden_scenarios", "spec_references_private_material", "scenarios_not_prose"])
         self.assertIn("- scenarios_not_prose: 1 entry in the hidden scenario directory is not a prose .md file (.py).",
                       out["message"])
         for leak in ("login_flow.md", "unit-a/login_flow.md", "check.py"):
@@ -731,17 +734,22 @@ class TestDefineHandoffGate(unittest.TestCase):
         self.assertIn("- acceptance_missing:", str(block))
 
     def test_valid_outputs_pass_in_each_spec_mode_and_dag_shapes(self):
-        dags = ("## Task DAG\n1. `unit-a`: x\n", "## Task DAG\n- `unit-a` x\n", "## Task DAG\nIntro.\n\n  * `a1`\n")
+        dags = tuple(f"## Task DAG\n{bullet} `unit-a`: x (depends on: none)\n" for bullet in ("1.", "-", "*"))
         for n, mode in enumerate(("feature", "bug", "refactor", "perf")):
             with self.subTest(mode=mode):
                 res = self._start(mode, n)
-                self._write(res, spec="# S\n" + USE_CASES + dags[n % 3], scenarios=("unit-a/s1.md", "unit-a/empty-dir/.keep.md"))
+                _claim(res["task_id"])
+                self._write(res, spec=OUTLINE + dags[n % 3], scenarios=("unit-a/s1.md", "unit-a/empty-dir/.keep.md"))
                 self.assertIsNone(self._complete(res["task_id"]))
         res = self._start("feature", 9)
+        for line in ("1. `unit-a`: x", "- `unit-a` x", "Intro.\n\n  * `a1`"):
+            self._write(res, spec=OUTLINE + "## Task DAG\n" + line + "\n")
+            refusal = self._complete(res["task_id"])
+            self.assertIn("1. `unit-slug`: what it delivers (depends on: none)", refusal["message"])
         for spec in ("## Task DAG\nNone yet.\n## Other\n1. `unit-a`\n", "### Task DAG\n1. `unit-a`\n",
                      "## Task DAG\n1. unit-a\n", "## Task DAG\n1. `Unit_A`\n", "1. `unit-a`\n"):
             with self.subTest(spec=spec):
-                self._write(res, spec=USE_CASES + spec)
+                self._write(res, spec=OUTLINE + spec)
                 self.assertEqual(self._failed(self._complete(res["task_id"])), ["spec_task_dag_missing"])
 
     def test_scenario_entries_must_be_non_empty_prose_files(self):
@@ -752,6 +760,10 @@ class TestDefineHandoffGate(unittest.TestCase):
         (holdout / "README").write_text("x")
         (holdout / "evil.holdout-name").write_text("x")
         (holdout / "link.md").symlink_to(holdout / "s1.md")
+        self.assertIn("hidden scenario directory could not be read", self._complete(res["task_id"])["message"])
+        from tests._repo_fixtures import unstamp_define
+        unstamp_define(res["task_id"])
+        self.dg.clear_define_card_cache()
         out = self._complete(res["task_id"])
         self.assertEqual(self._failed(out), ["scenarios_not_prose"])
         self.assertIn("4 entries in the hidden scenario directory are not a prose .md file "
@@ -818,6 +830,7 @@ class TestDefineHandoffGate(unittest.TestCase):
         from unittest import mock
 
         res = self._start("feature")
+        _claim(res["task_id"])
         self._write(res)
         for target, exc, prefix in (
                 ("read_handoff_state", OSError(f"cannot read {res['holdout_dir']}/s1.md"), "handoff"),
@@ -834,7 +847,7 @@ class TestDefineHandoffGate(unittest.TestCase):
             self.addCleanup(acceptance.chmod, 0o600)
             out = self._complete(res["task_id"])
             assert out is not None
-            self.assertTrue(out["message"].startswith("BLOCKED: kanban_complete define handoff gate failed closed:"))
+            self.assertEqual(self._failed(out), ["acceptance_invalid"])
             acceptance.chmod(0o600)
             sub = Path(res["holdout_dir"]) / "unit-a"
             sub.mkdir()

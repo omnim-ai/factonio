@@ -62,10 +62,12 @@ def _cards(db: Optional[Path] = None) -> list[str]:
 
 
 def _trail(*names: str) -> list[str]:
-    """Decision names in append order (only ``names`` when given)."""
-    from factonio import trail
+    """Trail receipts and the ledger settlement that follows a revision's subscription."""
+    from factonio import ledger, trail
 
     rows = [row["decision"] for row in reversed(trail.query_decisions(limit=500))]
+    if not names or "action.settled" in names:
+        rows.extend(e.type for e in ledger.read(plan_suite.WS) if e.type == "action.settled")
     return [name for name in rows if not names or name in names]
 
 
@@ -136,9 +138,13 @@ class _Board:
 
 @contextlib.contextmanager
 def _trail_refuses(decision: str) -> Iterator[None]:
-    """`trail.db` itself aborts every append of ``decision``."""
-    from factonio import trail
+    """Refuse the receipt in its own store."""
+    from factonio import ledger, trail
 
+    if decision == "action.settled":
+        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("injected")):
+            yield
+        return
     path = trail.trail_db_path()
     _query(f"CREATE TRIGGER pin_fault BEFORE INSERT ON decisions WHEN NEW.decision = '{decision}' "
            "BEGIN SELECT RAISE(ABORT, 'injected'); END", db=path)
@@ -210,6 +216,8 @@ def _tool_home(name: str, decision: str, *, known: bool = False, joined: bool = 
     with isolated_hermes_home(stores=True) as home:
         _register(home)
         if known:
+            from tests._env import record_start
+            record_start(WS)
             trail.log_decision("start_workstream", workstream=WS, evidence={"board": os.path.realpath(_db())})
         yield _Admission(lambda: _call(name, repo="acme/svc", **args), decision, joined)
 
@@ -242,17 +250,17 @@ def _revision_home() -> Iterator[_Admission]:
             try:
                 with actions.kanban_spawn_lock(actions.resolve_kanban_db_path(None)):
                     result = actions.claimed(request)
-            except (ValueError, sqlite3.Error, OSError) as exc:
+            except (ValueError, sqlite3.Error, OSError, ledger.LedgerUnavailable) as exc:
                 return {"ok": False, "error": str(exc)}
             return {"ok": "card_id" in result, "error": "Delivery not confirmed", **result}
-        yield _Admission(deliver, "spawn_revision", joined=True, by_steps=True)
+        yield _Admission(deliver, "action.settled", by_steps=True)
 
 
 @contextlib.contextmanager
-def _verify_home(**args: Any) -> Iterator[_Admission]:
+def _verify_home(*, named: bool = False, **args: Any) -> Iterator[_Admission]:
     with mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify), \
             change_base_stub(), isolated_hermes_home(stores=True) as home:
-        _register(home, specs=(WS,))
+        _register(home, specs=() if named else (WS,))
         _set_repo_field("acme-svc", specialist_reviewers=SPECIALISTS)
         yield _Admission(lambda: _call("factonio_spawn_verify", repo="acme/svc", workstream=WS, change_id=7,
                                        head_sha="a" * 40, **args), "spawn_verify", joined=True,
@@ -361,6 +369,15 @@ class TestAdmission(unittest.TestCase):
                 self.assertNotEqual(error, "")
                 self.assert_nothing_new(board, before)
                 self.assert_admitted(admission, count)
+            elif admission.by_steps:
+                # A settlement follows the commit. It must be retried, without a second Card or subscription.
+                self.assertIn("injected", error)
+                cards = _cards()
+                self.assertEqual((len(cards) - len(before[0]), len(board.at("subscribe"))), (count, count))
+                self.assertEqual(admission.error(), "")
+                self.assertEqual((_cards(), _trail(admission.decision)), (cards, [admission.decision]))
+                for card in cards[len(before[0]):]:
+                    self.assertEqual([sub["chat_id"] for sub in _subs(card)], [KEY])
             else:
                 self.assertEqual((error, len(_cards()) - len(before[0]), len(board.at("subscribe"))), ("", count, count))
 
@@ -437,9 +454,13 @@ class TestAdmissionRaces(unittest.TestCase):
                 lambda: orchestrator.spawn_design_card("acme/svc", "ws-design", title="Pin", board=board),
                 lambda: orchestrator.spawn_verification_pair("acme/svc", WS, 7, head_sha="a" * 40, board=board))
 
-        with _verify_home():
+        from tests._env import record_start, write_spec
+        with _verify_home(named=True):
             create_board("other")
             other = Path(os.path.realpath(resolve_kanban_db_path("other")))
+            with mock.patch.dict(os.environ, HERMES_KANBAN_DB=str(other), HERMES_KANBAN_BOARD="other"):
+                record_start("ws-design")
+                write_spec(WS)
             for act in requests("other"):
                 before, board = _cards(other), _Board()
                 with board.watch():

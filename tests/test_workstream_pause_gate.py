@@ -310,6 +310,9 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             create_board("other")
             other = os.path.realpath(sk.resolve_kanban_db_path("other"))
             fresh = "fresh-ws"
+            from tests._env import record_start
+            with mock.patch.dict(os.environ, HERMES_KANBAN_DB=other, HERMES_KANBAN_BOARD="other"):
+                record_start(fresh, entry["slug"])
             self.assertTrue(spawn_design_card(entry["slug"], fresh, provider="off", board="other")["skipped"])
             with mock.patch.object(P, "log_decision_once", side_effect=sqlite3.OperationalError("disk I/O error")), \
                     self.assertRaises(sqlite3.OperationalError):

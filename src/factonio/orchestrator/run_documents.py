@@ -9,7 +9,6 @@ import contextlib
 import hashlib
 import os
 import re
-import sqlite3
 import stat
 import uuid
 from collections.abc import Callable, Iterator
@@ -17,24 +16,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, contract_version_path, get_root_hermes_home_path
+from .. import ledger
+from ..ledger.plans import governing_plan
+from ..projections.plan_source import observe_plan, recorded_document
+from ..verification.define_outputs import AmendmentRevision, Gap, Version, UNREADABLE, UNFINISHED
+from ..verification.plan_review import Plan, PlanRefused
+from ..config.config import contract_version_path, get_root_hermes_home_path
 from ..foundation.confined_fs import open_parent
 from ..foundation.host_bindings import CardFence
-from ..foundation.run_files import (
-    DOCUMENT_MAX_BYTES, DocumentChanged, ScenariosUnusable, confined_document, document_text, intact_version,
-    observe_public_document, private_names, read_private,
-)
-from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
-from ..foundation.validators import safe_workstream_dirname
+from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text, intact_version
+from ..foundation.store_kanban import resolve_kanban_db_path
+from ..foundation.validators import validate_workstream_slug
 from ..harness.checked_directory import open_checked_dir, publish_new_file
-from ..verification.define_outputs import (
-    INCONSISTENT, INELIGIBLE, ISSUED, MISSING, SUBMITTED, DefineCard, Gap, Read, Recorded, contract_failures, encode_record,
-)
 from ..verification.use_cases import ACCEPTANCE_DOCUMENT, REQUEST_RECORD, select_contract
 
 DIGEST_MAX_BYTES = 1 << 26  # per file; a larger review input has no digest, so nothing can prove it unchanged
 DIGEST_MAX_FILES = 1000
-RECORD_MAX_BYTES = 1 << 14  # an amendment record holds identities and digests only
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -87,18 +84,6 @@ def read_run_document(path: Path) -> Optional[bytes]:
     except ValueError:
         return None
     return raw
-
-
-def spec_token(workstream: str) -> str:
-    """The identity of the current content of the Workstream's `spec.md`, read as the served plan reads it: ``absent``
-    without one; `DocumentUnreadable` when it cannot be read whole as text, so it is never taken for known or unchanged.
-    The run directory is never created."""
-    home = get_root_hermes_home_path()
-    text, token = confined_document(
-        home, home / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream) / "spec.md")
-    if text is None and token != "absent":
-        raise DocumentUnreadable("the Workstream's spec.md cannot be read whole as text; repair it first")
-    return token
 
 
 def _starts_with(path: Path, prefix: bytes) -> bool:
@@ -221,16 +206,50 @@ def capture_contract(workstream: str, document: Optional[bytes], spec_path: Path
     return AssignedContract(source, digest, path), spec
 
 
-# --- The contract an amendment Card starts from and the one it hands over ----------------------------------------------
-#
-# `retain_original` stores the version present when the Card is issued, and its record commits with the Card.
-# `retain_submission` stores what each checked handoff delivers, under a name only that `kanban_complete` stores with its
-# run: whether Hermes accepted a handoff, and which, is then read from the board (`amendment_history`), needs no
-# notification and is never an earlier draft of the same run.
+def before_request(repo: Mapping[str, Any], stream: str, key: str) -> Plan:
+    """The version to revise is the one immediately before this outstanding action."""
+    events = ledger.read(stream)
+    active = governing_plan(events).request
+    if not active or key != f"decision:{active.id}":
+        raise PlanRefused("A newer plan was requested.")
+    return observe_plan(repo, stream, events[:active.n - 1])
 
 
-class ContractNotRetained(ValueError):
-    """The public contract could not be read or stored for certain; nothing was issued or handed over, so try again."""
+def restore_draft(plan: Plan) -> None:
+    """A revision starts from the checked bytes, even if somebody has edited the output paths."""
+    from ..config.config import run_data_dir
+    from ..foundation.run_files import replace_public_documents
+
+    replace_public_documents(run_data_dir(plan.target.workstream),
+                             {doc.name: doc.text for doc in plan.documents if doc.text is not None}, lambda: True)
+
+
+def amendment_source(repo: Mapping[str, Any], stream: str, key: str | None, board: str | None) -> Plan:
+    try:
+        plan = before_request(repo, stream, key) if key else observe_plan(repo, stream, ledger.read(stream))
+    except (PlanRefused, OSError, ValueError) as exc:
+        raise ValueError("The recorded plan cannot be read. No amendment was started.") from exc
+    if not plan.adopted or plan.target.board != board_id(board):
+        raise ValueError("The Workstream has no adopted plan to amend on this board.")
+    return plan
+
+
+def amendment_fence(plan: Plan, reason: str, unit: str | None, fence: CardFence | None) -> CardFence:
+    @contextlib.contextmanager
+    def recorded() -> Iterator[Callable[[Any, str], None]]:
+        with fence() if fence else contextlib.nullcontext() as last:
+            def commit(conn: Any, card_id: str) -> None:
+                if last:
+                    last(conn, card_id)
+                restore_draft(plan)
+                if not fence:
+                    request = ledger.New("action.requested", "orchestrator", dict(kind="amendment", reason=reason,
+                                                                                unit=unit, version=plan.version))
+                    end = ledger.New("action.settled", "system", {"outcome": "done", "result": {"card_id": card_id}},
+                                     cause=ledger.PREVIOUS)
+                    ledger.append(plan.target.workstream, lambda _: [request, end])
+            yield commit
+    return recorded
 
 
 def board_id(board: Optional[str] = None) -> str:
@@ -238,98 +257,38 @@ def board_id(board: Optional[str] = None) -> str:
     return hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
 
 
-def amendment_record_path(workstream: str, name: str) -> Path:
-    """The private record ``name`` of an amendment Card or of one of its handoffs; no directory is created."""
-    return contract_version_path(workstream, name).parents[1] / "amendment-records" / f"{name}.record"
-
-
-def _write_record(workstream: str, name: str, record: bytes) -> None:
-    path = amendment_record_path(workstream, name)
-    publish_private(path, record)
-    if read_private(get_root_hermes_home_path(), path, RECORD_MAX_BYTES) != record:
-        raise OSError("another record is stored there")
-
-
-def _stored(workstream: str, document: Read) -> Recorded:
-    """``document`` as a stored version; one that is missing or unusable is recorded as that."""
-    text, problem = document
-    if text is None:
-        return Gap(INELIGIBLE if problem else MISSING)
-    return store_contract(workstream, text.encode("utf-8"))[0]
-
-
-def _generated_pair(directory: Path, acceptance: Read) -> bool:
-    """Whether ``acceptance`` is shown to be what the Workstream's `spec.md` generates now: never while the hidden scenarios
-    it must not name hold a link or special file, which the amendment may be there to remove."""
-    spec, names = observe_public_document(directory, "spec.md"), None
-    with contextlib.suppress(ScenariosUnusable):
-        names = private_names(directory / "holdout")
-    if observe_public_document(directory, "acceptance.md") != acceptance:
-        raise DocumentChanged("acceptance.md changed while it was read")
-    if names is None:
-        return False
-    failures = contract_failures(spec, acceptance, directory / "holdout", names)
-    if any(line.startswith("use_cases_unverifiable") for line in failures):
-        raise OSError("the documents cannot be parsed here")
-    return not failures
-
-
-def _original(workstream: str, generated: bool) -> Recorded:
-    directory = contract_version_path(workstream, "").parents[1]
-    document = observe_public_document(directory, "acceptance.md")
-    if generated and document[0] is not None and not _generated_pair(directory, document):
-        return Gap(INCONSISTENT)
-    return _stored(workstream, document)
-
-
-def retain_original(identity: Mapping[str, Any], *, board: Optional[str], generated: bool,
-                    fence: Optional[CardFence]) -> CardFence:
-    """Store the contract present now, before the amendment Card of ``identity`` exists. The result is the ``fence`` that
-    Card is created under: its record commits with the Card or neither does. `ContractNotRetained` when a contract that may
-    be sound could not be kept; one that is missing, unsafe or (``generated``) not what `spec.md` generates is recorded as
-    such, since the amendment may repair it."""
-    workstream, refusal = str(identity["workstream"]), ContractNotRetained(
-        "the current Acceptance Contract could not be read and stored for certain, so no amendment Card was created. Try again.")
+def _contract_side(stream: str, submission: ledger.Event | None) -> Gap | Version:
+    if submission is None:
+        return Gap(UNFINISHED)
+    digest = submission.data["documents"]["acceptance.md"]
     try:
-        contract, here = _original(workstream, generated), board_id(board)
-    except OSError:
-        raise refusal from None
-
-    @contextlib.contextmanager
-    def recorded() -> Iterator[Callable[[Any, str], None]]:
-        with fence() if fence else contextlib.nullcontext() as last:
-            def commit(conn: Any, card_id: str) -> None:
-                try:
-                    _write_record(workstream, card_id, encode_record(
-                        ISSUED, {**identity, "board": here, "card_id": card_id}, contract))
-                except OSError:
-                    raise refusal from None
-                if last is not None:
-                    last(conn, card_id)
-            yield commit
-    return recorded
+        text = recorded_document(stream, "acceptance.md", digest).text
+    except (OSError, ValueError):
+        return Gap(UNREADABLE)
+    return Version(digest, text.encode()) if text else Gap(UNREADABLE)
 
 
-def retain_submission(card: DefineCard, document: Read, run_id: Optional[int]) -> str:
-    """Store the exact ``document`` a checked handoff of the amendment ``card`` delivers and return the name its completion
-    must carry (`SUBMISSION_KEY`). It proves nothing until a completed run does. `ContractNotRetained` when it could not
-    be kept."""
-    name = uuid.uuid4().hex
-    try:
-        if run_id is None:
-            row = read_task_row(resolve_kanban_db_path(), card.card_id, "current_run_id")
-            run_id = row["current_run_id"] if row else None
-        _write_record(card.workstream, name, encode_record(
-            SUBMITTED, submission_binding(card.workstream, card.card_id, board_id(), name, run_id), _stored(card.workstream, document)))
-    except (OSError, sqlite3.Error):
-        raise ContractNotRetained("the amended Acceptance Contract could not be stored for certain, so nothing was handed "
-                                  "off. Call kanban_complete again.") from None
-    return name
-
-
-def submission_binding(workstream: str, card_id: str, board: str, name: str, run_id: Optional[int]) -> dict[str, Any]:
-    """What the record of one handoff is bound to."""
-    return {"workstream": workstream, "card_id": card_id, "board": board, "submission": name, "run_id": run_id}
+def amendment_revision(workstream: str, card_id: str, *, board: str | None = None) -> AmendmentRevision:
+    """The two public contracts, independently checked. No Card, run or working file is evidence."""
+    validate_workstream_slug(workstream)
+    events = ledger.read(workstream)
+    by_id = {event.id: event for event in events}
+    for event in events:
+        if event.type != "action.settled" or event.data.get("result", {}).get("card_id") != card_id:
+            continue
+        request = by_id[event.cause or ""]
+        if request.data.get("kind") != "amendment" and not request.data.get("requests_plan"):
+            continue
+        before = governing_plan(events[:request.n - 1])
+        if not before.origin or before.origin.data["board"] != board_id(board) or not before.adoption:
+            break
+        result = next((e for e in reversed(events) if e.type == "plan.submitted" and e.cause == request.id
+                       and e.data["card_id"] == card_id), None)
+        return AmendmentRevision(workstream, card_id, before.origin.data["repository"], request.data["unit"],
+                                 request.data["reason"], request.cause, "completed" if result else UNFINISHED,
+                                 result.data["run_id"] if result else None, _contract_side(workstream, before.submission),
+                                 _contract_side(workstream, result))
+    raise ValueError("No such amendment on this board.")
 
 
 def document_refusal(path: Path) -> Optional[str]:

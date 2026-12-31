@@ -154,16 +154,16 @@ An incomplete `factonio_start`, `factonio_spawn_build`, `factonio_log_decision` 
 
 ### Recover the contract before and after an amendment
 
-Every new amendment Card keeps two versions of the public `acceptance.md`: the one present when the Card was issued and the one its successful handoff delivered. Both stay readable after a restart, later amendments and edits or loss of the working files.
+An amendment connects two versions of the public `acceptance.md`: the adopted plan it started from and the latest checked handoff for that request. Both stay readable after a restart, later amendments and edits or loss of the working files.
 
-1. Find the Card: `hermes factonio trail --workstream W --json` lists one `spawn_amendment` row per amendment, with its `card_id`.
+1. Use the Card id returned when the amendment was started.
 2. In the plugin checkout, with the Python of your Hermes environment, set the Workstream and the Card. The copies go to a new private directory, which the output names. Nothing else is written:
 
 ```sh
 out=$(mktemp -d) && PYTHONPATH=src python3 -B - my-workstream t_1234abcd "$out" <<'PY' && diff "$out/before.md" "$out/after.md"
 import sys
 from pathlib import Path
-from factonio.orchestrator.amendment_history import amendment_revision
+from factonio.orchestrator.run_documents import amendment_revision
 
 workstream, card_id, target = sys.argv[1:]
 found = amendment_revision(workstream, card_id)  # board="name" for another board
@@ -182,9 +182,9 @@ PY
 ```
 
 - `diff` runs only when this call exported both intact versions. When the lookup or an export fails, or a version is unavailable, the command ends with an error instead. A sound version is still copied.
-- `lifecycle` is `completed` only when Hermes recorded a completed run of that Card. `comparison` is `changed` or `unchanged` over every byte, and `None` unless both versions are intact.
-- A side that is unavailable names why, and the other side stays readable. Before the amendment, `acceptance.md` can be `missing` (or empty), `ineligible` (a link, no regular file, over 1 MiB, blank or no plain UTF-8 text) or `inconsistent` (not shown to be what `spec.md` generates). It is also `inconsistent` while the hidden scenario directory holds a link or special file. A record can be `unrecorded` (a Card from before these records), `unreadable` (lost, altered or unsafe) or `conflicting` (made for something else, or more than one completed run). A result can be `unfinished`, or `unlinked` when the Card was completed around the worker's checked `kanban_complete`.
-- A `ValueError` means the board has no such amendment that Factonio issued. An unreadable board or Trail raises `AmendmentStoreUnreadable`: try again.
+- `completed` means a checked handoff was recorded, even if Hermes could not close the Card. Until then the result is `unfinished`. A lost or damaged version is `unreadable`.
+- `comparison` is `changed` or `unchanged` over every byte, and `None` unless both versions are intact.
+- A `ValueError` means no such amendment is recorded for this board. If the ledger is unavailable, try again.
 - When a version cannot be stored, no Card is created or the handoff is refused, and the same call can be repeated.
 
 ## Bundled skills

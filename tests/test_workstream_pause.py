@@ -635,6 +635,7 @@ class TestPauseRealDispatchBoundary(unittest.TestCase):
                 other = _create(conn, "[build] other", ws=OTHER)
             A.pause_workstream(WS)
             self.assertEqual(_dispatch(1), [other])
+            write_spec(OTHER)
             created = spawn_build_card(entry["slug"], OTHER, "u", "body")
             self.assertEqual((_status(queued), _status(other), _status(created["task_id"])),
                              ("todo", "running", "ready"))

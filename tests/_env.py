@@ -235,13 +235,33 @@ def init_land_stores() -> None:
     init_trail_store()
 
 
-def write_spec(*workstreams: str) -> list[Path]:
-    """Supply each Workstream's `spec.md` in the current HERMES_HOME: Verify refuses a round whose linked Specification
-    is missing, so a fixture requesting a valid round writes the document a Define or direct start would have."""
+def record_start(stream: str, repository: str | None = None, *, define: str | None = None) -> None:
+    """The ledger part of a seeded start. No extra board rows: many fixtures count or supply their own Cards."""
+    from factonio import ledger
+    from factonio.config.config import get_repo, list_repos
+    from factonio.ledger.plans import governing_plan
+    from factonio.orchestrator.run_documents import board_id
+
+    if not define and governing_plan(ledger.read(stream)).origin:
+        return
+    if repository is None:
+        [entry] = list_repos().values()
+    else:
+        found = get_repo(repository)
+        assert found, repository
+        entry = found
+    request = dict(repo=entry["slug"], repository=entry["repo"], board=board_id(), mode="feature" if define else "quick",
+                   request="The fixture's change behaves.", title=stream, skip_define=not define, card_id=define)
+    ledger.append(stream, lambda _: [ledger.New("request.accepted", "orchestrator", request)])
+
+
+def write_spec(*workstreams: str, repository: str | None = None) -> list[Path]:
+    """Seed direct starts and the specifications linked by their reviews. A file alone is not a start."""
     from factonio.config.config import spec_file_path
 
     paths = [spec_file_path(ws) for ws in workstreams]
-    for path in paths:
+    for stream, path in zip(workstreams, paths, strict=True):
+        record_start(stream, repository)
         path.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- The fixture's change behaves.\n",
                         encoding="utf-8")
     return paths

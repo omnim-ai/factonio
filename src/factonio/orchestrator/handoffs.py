@@ -25,10 +25,13 @@ _checked: _Stamps = {}
 
 def _due(stream: str, phase: str | None, card: Any, card_id: str) -> tuple[str, dict[str, Any] | None] | None:
     """The kind of question this handoff may need, and its facts."""
-    if card["status"] == "done" and phase in ("define", "design"):
+    if card["status"] == "done" and phase == "define":
+        from ..ledger.plans import governing_plan
+        record = governing_plan(ledger.read(stream))
+        return "plan", review_facts(stream, "plan", record.origin.data["repository"], None) if record.origin else None
+    if card["status"] == "done" and phase == "design":
         repository, _, unit = assessment_stamps(card["body"])
-        kind = "plan" if phase == "define" else "design"
-        return kind, review_facts(stream, kind, repository, unit) if repository else None
+        return "design", review_facts(stream, "design", repository, unit) if repository else None
     if card["status"] == "done" and phase == "assess":
         return "retry_limit", repair_facts(stream, "retry_limit", card_id, parse_unit_slug(card["body"]), local=True)
     if phase == "define" and card["status"] in ("blocked", "triage") and amendment_stamps(card["body"])[1]:
@@ -85,6 +88,30 @@ def _missed_limits() -> None:
                     continue
 
 
+def _missed_plans() -> None:
+    from ..config.config import live_plan_approval, plan_approval_lock
+    from ..ledger.plans import adopt_waiting, governing_plan
+
+    for stream, events in ledger.histories("plan.submitted").items():
+        plan = governing_plan(events)
+        if not plan.origin or not plan.submission:
+            continue
+        try:
+            with plan_approval_lock():
+                if live_plan_approval(plan.origin.data["repo"]).policy == "auto":
+                    if not plan.adoption:
+                        ledger.append(stream, adopt_waiting(plan.submission.id))
+                    continue
+            if any(not q.end and q.asked.data["kind"] == "plan" and q.asked.seq > plan.submission.seq
+                   for q in questions(events).values()):
+                continue
+            facts = review_facts(stream, "plan", plan.origin.data["repository"], None)
+            if facts:
+                decisions.ask(stream, "plan", facts, starting_session(stream))
+        except (Conflict, StateUnknown, OSError):
+            continue
+
+
 def _missed_handoffs(current: _Stamps) -> None:
     """Recover a lost hook without rereading completed Workstreams or polling the forge."""
     from ..foundation.store_kanban import open_board_ro
@@ -93,6 +120,7 @@ def _missed_handoffs(current: _Stamps) -> None:
     _missed_limits()
     with open_board_ro() as conn:
         missed_reviews(conn, decisions.finished)
+    _missed_plans()
     candidates = handoff_candidates()
     if not candidates:
         return

@@ -106,8 +106,8 @@ stated exception that the ledger removes.
 | R28 | Repairs stop at the limit. Then there is one assessment and one question for you. *Until the ledger: each rejected attempt also asks separately whether you accept it.* |
 | R29 | A repair must account for every finding it was asked to fix |
 | R30 | A repair never changes the promised goals or non-goals without your approval |
-| R31 | **Planned.** Once a newer plan has been requested, the older one never governs again. *Until then: reassigning a Card can bring the older one back.* |
-| R32 | Workers and reviewers use the same version of the plan, and a later edit reaches only a later round. *Until the ledger: an edit during a round reaches the code reviewer at once.* |
+| R31 | Once a newer plan has been requested, the older one never governs again |
+| R32 | Workers and reviewers use the same version of the plan, and a later edit reaches only a later round |
 
 ### Stopping
 

@@ -191,17 +191,19 @@ class TestDeciding(PromiseCase):
         self.refused(j.spawn_build(unit="value"), "plan waits")
         self.assertTrue(approve.press().taken)
 
-    def test_r14_a_plan_edited_after_it_was_shown_is_asked_about_again(self) -> None:
+    def test_r14_a_plan_replaced_after_it_was_shown_is_asked_about_again(self) -> None:
         w = self.world()
         self.plans_wait(w)
         j = w.start(mode="feature")
         self.ok(j.define())
         shown = w.offers(j.id, "plan")["approve"]
-        j.edit_plan("app.VALUE is 2.", "app.VALUE is 9.")
+        j.replan(9, "app.VALUE is 9.")
         self.assertEqual(shown.press().why, "terms moved")
         self.refused(j.spawn_build(unit="value"), "plan waits")
+        w.tick()
         self.assertTrue(w.offers(j.id, "plan")["approve"].press().taken)
         self.ok(j.spawn_build(unit="value"))
+        self.assertIn("app.VALUE is 9.", j.reads("build"))
 
     def test_r13_a_worker_cannot_decide_for_the_owner(self) -> None:
         w = self.world()
@@ -625,6 +627,7 @@ ELSEWHERE = {
     "R27": ["test_land_child_protection.test_inventory_moves_every_open_direct_child_and_nothing_else"],
     "S8": ["test_limit_choice.test_every_choice_takes_a_note_and_starts_exactly_what_it_said"],
     "R30": ["test_amendment_history.test_an_invalid_pair_or_a_changed_promise_hands_nothing_over"],
+    "R31": ["test_plan_newer.test_the_older_plan_is_not_built", "test_plan_newer.test_after_something_else_was_asked_for"],
 }
 
 

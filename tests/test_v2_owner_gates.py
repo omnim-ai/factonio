@@ -21,18 +21,16 @@ from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import ledger, trail  # noqa: E402
+from factonio import ledger  # noqa: E402
 from tests._repair import question as repair_question  # noqa: E402
 from factonio.orchestrator.handoffs import check_questions  # noqa: E402
 from tests._promise_world import _in_terminal  # noqa: E402
 from factonio.foundation import run_files  # noqa: E402
-from factonio.foundation.shared_reads import StoreChangedError  # noqa: E402
 from factonio.orchestrator import actions, decisions, plan_review  # noqa: E402
 from factonio.projections import memo  # noqa: E402
-from factonio.trail import store  # noqa: E402
 from factonio.verification import retry_assessment as ra  # noqa: E402
 from factonio.verification.decision_host import Caller  # noqa: E402
-from factonio.verification.plan_review import Producer  # noqa: E402
+from tests._env import record_start  # noqa: E402
 from tests import test_merge_only_build as mo  # noqa: E402
 from tests import test_plan_review as pr  # noqa: E402
 from tests._repo_fixtures import interrupted_listing  # noqa: E402
@@ -85,7 +83,16 @@ def build_of(repo: str, workstream: str) -> None:
     """A Build of ``repo`` added to ``workstream`` with the public tool: the Workstream's newest Card."""
     call = {"repo": repo, "workstream": workstream, "title": "Other side", "body": "Do it.", "unit": "other-side"}
     out = json.loads(pr._tools()["factonio_spawn_build"]["handler"](call))
-    assert out["ok"], out
+    if repo != OTHER:
+        assert out["ok"], out
+        return
+    assert not out["ok"] and "Start this Workstream" in out["error"], out
+    # An unrelated Card can still be placed on this board outside Factonio.
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing() as conn:
+        assert kb.create_task(conn, title="[build] Other side", body=f"- Repository: `{repo}`\nDo it.",
+                              tenant=workstream, assignee="factonio", skills=["factonio:implement"])
 
 
 class _Case(unittest.TestCase):
@@ -240,10 +247,14 @@ class TestPlanGate(_Case):
                     self.refused(self.api.post(PLAN, {**body(fresh), name: value}), 409, "conflict")
             self.assertEqual(fx.decisions(), [])
 
-    def test_an_edited_document_drops_the_served_offer_on_a_warm_cache(self) -> None:
+    def test_a_new_request_not_a_draft_edit_drops_the_served_offer_on_a_warm_cache(self) -> None:
         with self.ready() as fx:
-            self.assertTrue(self.offers())
+            before = self.offers()
+            self.assertTrue(before)
             (fx.dir / "acceptance.md").write_text("changed after the handoff\n", encoding="utf-8")
+            check_questions()
+            self.assertEqual(self.offers(warm=True), before)
+            record_start(pr.WS, "acme/svc", define="t_new")
             check_questions()
             self.assertEqual(self.offers(warm=True), {})
 
@@ -288,7 +299,7 @@ class TestPlanGate(_Case):
                     self.assertEqual(self.offers(warm=True), {})
             pr.unstamp_define(fx.card)
             check_questions()
-            self.assertEqual((fx.status()["state"], [*self.offers(warm=True)]), ("awaiting", [*offers]), "older plans keep their rule")
+            self.assertEqual((fx.status()["state"], [*self.offers(warm=True)]), ("not_ready", []), "a Card edit cannot lift the barrier")
 
     def test_a_failed_inventory_read_is_forgotten_by_the_next_healthy_one(self) -> None:
         """A warm projection cannot bypass the actual inventory read at confirmation."""
@@ -303,17 +314,15 @@ class TestPlanGate(_Case):
                     sent = body(self.offers(warm=True)["approve_plan"])
                     failed = mock.Mock(side_effect=PermissionError(13, "denied", "/secret/s1.md"))
                     with interrupted_listing(private, failed, at) as seen:
-                        # Two incomplete observations invalidate a generated pair. One torn read is unavailable.
-                        invalid = not older and at is None
-                        self.refused(self.api.post(PLAN, sent), 409 if invalid else 503,
-                                     "conflict" if invalid else "store_unavailable")
+                        # The submitted version did not change. The safety check is unavailable.
+                        self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
                         self.assertGreaterEqual(len(seen), at or 1)
                     self.assertEqual(fx.decisions(), [])
                     _restart()
                     check_questions()
                     self.recorded(self.api.post(PLAN, body(self.offers(warm=True)["approve_plan"])))
 
-    def test_an_older_plan_follows_the_names_of_a_linked_inventory_on_a_warm_cache(self) -> None:
+    def test_a_linked_or_conflicting_inventory_blocks_even_an_unstamped_card_on_a_warm_cache(self) -> None:
         with pr._owner() as fx:
             card = pr.unstamp_define(fx.start())
             fx.write(pr.SPEC.replace("Copy, then switch.", "Copy, then switch. See late-count.md."))
@@ -323,13 +332,17 @@ class TestPlanGate(_Case):
             private, away = fx.dir / "holdout", fx.dir / "away"
             private.rename(away)
             private.symlink_to(away)
+            check_questions()
+            self.assertEqual((fx.status()["state"], self.offers(warm=True)), ("not_ready", {}))
+            private.unlink()
+            away.rename(private)
             for _ in range(2):
                 check_questions()
                 self.assertEqual([*self.offers(warm=True)], ["approve_plan", "hold_plan", "change_plan"])
-                (away / "late-count.md").write_text("Private steps.\n", encoding="utf-8")
+                (private / "late-count.md").write_text("Private steps.\n", encoding="utf-8")
                 check_questions()
                 self.assertEqual((fx.status()["state"], self.offers(warm=True)), ("not_ready", {}))
-                (away / "late-count.md").unlink()
+                (private / "late-count.md").unlink()
 
     def test_a_build_of_another_repository_keeps_the_plan_waiting(self) -> None:
         def seen(warm: bool = True) -> tuple[list[str], set[str], list[str], int, int]:
@@ -361,7 +374,7 @@ class TestPlanGate(_Case):
             sent = body(self.offers()["approve_plan"])
             _register_other(fx.home, OTHER)
             fx.owner("policy", OTHER, "--set", "ask")
-            trail.log_decision("start_workstream", workstream=pr.WS, repo_slug="other-project", phase="define", result="spawned")
+            record_start(pr.WS, OTHER, define="t_other")
             check_questions()
             self.assertEqual((self.offers(warm=True), self.api.items("plan_decision")), ({}, []))
             self.refused(self.api.post(PLAN, sent), 409, "conflict")
@@ -393,67 +406,61 @@ class TestPlanGate(_Case):
             self.assertIn(why, text)
             self.assertEqual((len(fx.revisions()), len(fx.decisions()), self.offers(warm=True)), (1, 1, {}))
 
-    def test_a_request_that_no_longer_applies_can_be_made_again(self) -> None:
+    def test_a_request_that_was_not_delivered_goes_through_whatever_the_setting_says_later(self) -> None:
+        """The owner said it once. Their words reach Define; they are neither lost nor asked for again."""
         from factonio.orchestrator import plan_revision
 
-        with self.ready() as fx:
-            first = self.offers()["change_plan"]
-            with mock.patch.object(plan_revision, "_create", side_effect=OSError):
-                pending = self.recorded(self.api.post(PLAN, dict(body(first), note="Add a rollback step.")))
-            self.assertIn("pending", pending["message"])
-            fx.policy("auto")
-            actions.run(next(e for e in ledger.read(pr.WS) if e.type == "action.requested" and e.cause == pending["decision_id"]))
-            self.assertEqual(fx.revisions(), [])
-            check_questions()
-            self.assertEqual(self.offers(warm=True), {})
-            fx.policy("ask")
-            check_questions()
-            offers = self.offers(warm=True)
-            self.assertEqual([*offers], ["change_plan"])
-            [item] = self.api.items("plan_decision")
-            with self.subTest("the owner knows the earlier request did not go through"):
-                self.assertRegex(item["intervention"]["why"].lower(), "no longer|expired|changed|not delivered|not sent|did not reach")
-            again = offers["change_plan"]
-            self.assertEqual((again["enabled"], again["label"], again["inputs"][0]["initial"]), (True, "Request changes", None))
-            self.assertNotEqual(self.facts(again)["period"], self.facts(first)["period"])
-            self.assertEqual((self.api.get("/v2/inbox")["summary"]["need_you_count"],
-                              self.api.get(f"/v2/workstreams/{pr.WS}")["needs_you_count"]), (1, 1))
-            for option in ("approve_plan", "hold_plan"):
-                self.refused(self.api.post(PLAN, dict(body(again), option=option)), 409, "conflict")
-            done = self.recorded(self.api.post(PLAN, dict(body(again), note="Add two rollback steps.")))
-            [(card_id, _)] = fx.revisions()
-            self.assertIn(card_id, done["message"])
-            self.assertEqual((len(fx.decisions()), self.offers(warm=True)), (2, {}))
+        for later in (("auto",), ("auto", "ask")):
+            with self.subTest(later=later), self.ready() as fx:
+                first = self.offers()["change_plan"]
+                with mock.patch.object(plan_revision, "_create", side_effect=OSError):
+                    pending = self.recorded(self.api.post(PLAN, dict(body(first), note="Add a rollback step.")))
+                self.assertIn("pending", pending["message"])
+                for value in later:
+                    fx.policy(value)
+                    check_questions()
+                    self.assertEqual(self.offers(warm=True), {})
+                    self.assertEqual(self.api.items("plan_decision"), [])
+                self.assertEqual(fx.revisions(), [])
+                actions.run(next(e for e in ledger.read(pr.WS) if e.type == "action.requested" and e.cause == pending["decision_id"]))
+                check_questions()
+                [(_, text)] = fx.revisions()
+                self.assertIn("Add a rollback step.", text)
+                self.assertEqual((len(fx.decisions()), self.offers(warm=True)), (1, {}))
+                for option in ("approve_plan", "hold_plan"):
+                    self.refused(self.api.post(PLAN, dict(body(first), option=option)), 409, "conflict")
 
     def test_an_unreadable_document_is_unavailable_and_a_replaced_one_a_conflict(self) -> None:
         from factonio.projections import plan_source
 
-        real = plan_source.read_confined
         with self.ready() as fx:
-            sent = body(self.offers()["approve_plan"])
+            offer = self.offers()["approve_plan"]
+            sent = body(offer)
+            real = plan_source.read_private
             for name in ("spec.md", "acceptance.md"):
-                def denied(root: Any, rel: str, limit: int, name: str = name) -> bytes:
-                    if rel.endswith(name):
-                        raise PermissionError(13, "Permission denied", f"/home/x/{rel}")
-                    return real(root, rel, limit)
+                path = plan_source.contract_version_path(pr.WS, self.facts(offer)["documents"][name])
+
+                def denied(root: Path, file: Path, limit: int, target: Path = path) -> bytes:
+                    if file == target:
+                        raise PermissionError(13, "Permission denied", f"/home/x/{file.name}")
+                    return real(root, file, limit)
+
                 with self.subTest(name=name):
-                    with mock.patch.object(plan_source, "read_confined", side_effect=denied):
+                    with mock.patch.object(plan_source, "read_private", side_effect=denied):
                         self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
-                    kept = fx.dir / f"{name}.kept"
-                    (fx.dir / name).rename(kept)
-                    self.refused(self.api.post(PLAN, sent), 409, "conflict")
-                    (fx.dir / name).symlink_to(kept)
-                    self.refused(self.api.post(PLAN, sent), 409, "conflict")
-                    (fx.dir / name).unlink()
-                    kept.rename(fx.dir / name)
+                    kept = path.with_suffix(".kept")
+                    path.rename(kept)
+                    self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+                    path.symlink_to(kept)
+                    self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+                    path.unlink()
+                    kept.rename(path)
                     check_questions()
                     sent = body(self.offers()["approve_plan"])
             self.assertEqual(fx.decisions(), [])
             self.recorded(self.api.post(PLAN, sent))
-            arena = (Producer("t_j", 1, "synthesis"), "ar_1", [], (), fx.dir)
-            self.assertIn("not shown to be", str(plan_source._origin_failure(*arena)))
-            with mock.patch.object(plan_source.Path, "read_bytes", side_effect=PermissionError(13, "x")):
-                self.assertRaises(PermissionError, plan_source._origin_failure, *arena)
+            record_start(pr.WS, "acme/svc", define="t_new")
+            self.assertEqual(fx.status()["state"], "not_ready")
 
     def test_feedback_that_cannot_be_checked_is_unavailable_and_unsafe_feedback_invalid(self) -> None:
         from factonio.orchestrator import plan_questions, plan_revision
@@ -462,7 +469,7 @@ class TestPlanGate(_Case):
             sent = dict(body(self.offers()["change_plan"]), note="Add a rollback step.")
             with mock.patch.object(plan_questions, "scan_scenarios", side_effect=OSError("/home/x")):
                 self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
-            with mock.patch.object(plan_revision, "query_workstream_cards", return_value=("unreadable", [], {})):
+            with mock.patch.object(plan_revision, "original_brief", side_effect=OSError("/home/x/ledger.db")):
                 self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
             (fx.dir / "holdout" / "ledger-secret.md").write_text("Private steps.\n", encoding="utf-8")
             self.assertNotIn("secret", self.refused(self.api.post(PLAN, {**sent, "note": "Run ledger-secret.md."}), 422, "invalid_request"))
@@ -482,7 +489,8 @@ class TestPlanGate(_Case):
 
             if point:
                 stopped, release = Event(), Event()
-                read = getattr(plan_review, point)
+                target = ledger if point == "read" else plan_review
+                read = getattr(target, point)
 
                 def paused(*args: Any, **kw: Any) -> Any:
                     value = read(*args, **kw)
@@ -491,7 +499,7 @@ class TestPlanGate(_Case):
                         self.assertTrue(release.wait(15))
                     return value
 
-                with mock.patch.object(plan_review, point, paused):
+                with mock.patch.object(target, point, paused):
                     first = pool.submit(self.api.post, PLAN, sent)
                     try:
                         self.assertTrue(stopped.wait(15))
@@ -511,7 +519,7 @@ class TestPlanGate(_Case):
             self.simultaneous(option, None)
 
     def test_a_confirmation_that_overlaps_the_recording_replays_it(self) -> None:
-        for point in ("observe_plan", "read_workstream_rows"):
+        for point in ("observe_plan", "read"):
             for option in ("approve_plan", "change_plan"):
                 self.simultaneous(option, point)
 
@@ -526,35 +534,36 @@ class TestPlanGate(_Case):
                     plan = read(*args)
                     if next(calls) == 0:
                         if name == "document":
-                            fx.write(spec=f"{pr.SPEC}\nLater.\n")
+                            from tests._repo_fixtures import complete_define
+                            complete_define(pr.WS, fx.card, seeded=(pr.SPEC.replace("Copy, then switch.", "Switch later."), pr.ACCEPTANCE))
                         else:
-                            pr._board("UPDATE tasks SET status = 'ready' WHERE id = ?", fx.card)
+                            record_start(pr.WS, "acme/svc", define="t_new")
                     return plan
 
                 with mock.patch.object(plan_review, "observe_plan", moved):
-                    self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+                    self.refused(self.api.post(PLAN, sent), 409, "conflict")
                 self.refused(self.api.post(PLAN, sent), 409, "conflict")
                 self.assertEqual(fx.decisions(), [])
 
-    def test_a_trail_that_stays_unreadable_records_nothing(self) -> None:
+    def test_a_ledger_that_stays_unreadable_records_nothing(self) -> None:
         with self.ready() as fx:
             sent = body(self.offers()["approve_plan"])
-            with mock.patch.object(store, "row_to_dict", side_effect=StoreChangedError("/home/x/trail.db")):
+            with mock.patch.object(ledger, "read", side_effect=ledger.LedgerUnavailable("/home/x/ledger.db")):
                 for _ in range(4):
                     self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
             self.assertEqual(fx.decisions(), [])
 
     def test_a_failure_before_the_write_records_nothing_and_one_during_it_stays_unknown(self) -> None:
         with self.ready() as fx:
-            sent, read = body(self.offers()["approve_plan"]), plan_review.read_workstream_rows
-            for torn in (0, 1):  # first observation, then the stability check
+            sent, read = body(self.offers()["approve_plan"]), ledger.read
+            for torn in (0, 1):  # the question, then its recorded plan
                 calls = iter(range(9))
 
                 def rows(*args: Any, torn: int = torn, calls: Iterator[int] = calls) -> Any:
                     if next(calls) == torn:
-                        raise StoreChangedError("/home/x/trail.db changed")
+                        raise ledger.LedgerUnavailable("/home/x/ledger.db changed")
                     return read(*args)
-                with self.subTest(torn=torn), mock.patch.object(plan_review, "read_workstream_rows", rows):
+                with self.subTest(torn=torn), mock.patch.object(ledger, "read", rows):
                     self.assertIn("could not be confirmed",
                                   self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
                     self.assertEqual(fx.decisions(), [])

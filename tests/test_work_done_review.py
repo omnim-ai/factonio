@@ -14,6 +14,7 @@ from unittest import mock
 from tests._env import WORKER_ORIGINS, worker_origin
 from tests.test_v2_trail_ledger import _untype_workstreams
 from tests.test_v2_workstreams import API, _client
+from tests._repo_fixtures import seed_plan
 from tests.test_work_active import DAG, _build, _entry, _insert, _item, _merge, _start, _store
 
 from factonio.config import config  # isort: skip
@@ -195,15 +196,14 @@ class TestReviewRoute(Route):
 
     def test_nothing_finished_or_a_part_unread_gives_no_review_and_says_why(self) -> None:
         with self.store() as home:
-            spec = home / "plugin-data" / "factonio" / "runs" / "ws-fin" / "spec.md"
-            spec.mkdir(parents=True)
+            spec = seed_plan("ws-fin", DAG)
+            saved = spec.rename(home / "saved.md")
             body = self.review()
             self.assertEqual((body["entries"], body["review"], body["disabled_reason"]), ([], None, work_done.PARTIAL_REASON))
-            spec.rmdir()
-            spec.write_text(DAG, encoding="utf-8")  # read, and not finished
+            saved.rename(spec)  # read, and not finished
             body = self.review()
             self.assertEqual((body["count"], body["review"], body["disabled_reason"]), (0, None, EMPTY))
-            spec.unlink()
+        with self.store():
             with mock.patch("factonio.summaries.store.open_summaries_ro", return_value=None), \
                     mock.patch("factonio.trail.store.busy_timeout_ms", return_value=20):
                 from factonio import summaries

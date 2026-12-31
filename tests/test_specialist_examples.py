@@ -218,8 +218,9 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
         _git(repo, "checkout", "-q", "-b", case["branch"], "main")
         head = self._commit(repo, case["changes"], case["message"])
         _git(repo, "checkout", "-q", "main")
-        write_spec(WORKSTREAM)
-        code, verify = _cli("verify", slug, "--workstream", WORKSTREAM, "--branch", case["branch"],
+        stream = f"{WORKSTREAM}-{slug}"
+        write_spec(stream, repository=slug)
+        code, verify = _cli("verify", slug, "--workstream", stream, "--branch", case["branch"],
                             "--head-sha", head, "--json")
         self.assertEqual(code, 0, verify)
         roster = verify["specialists"]["reviewers"]
@@ -234,7 +235,7 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
             self.assertFalse([f for f in others if (EXAMPLES / f).read_text(encoding="utf-8") in body])
             results[entry["id"]] = meta = _stand_in_review(repo, body)
             _complete(entry["card_id"], meta["verdict"], **{k: v for k, v in meta.items() if k != "verdict"})
-        return {"slug": slug, "branch": case["branch"], "head": head, "verify": verify, "results": results}
+        return {"slug": slug, "stream": stream, "branch": case["branch"], "head": head, "verify": verify, "results": results}
 
     def _status(self, run: dict[str, Any]) -> dict[str, Any]:
         code, res = _cli("specialists", "status", run["slug"], "--branch", run["branch"], "--head-sha", run["head"],
@@ -244,7 +245,7 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
 
     def _land(self, run: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return _cli("land-change", run["slug"], run["branch"], "--expected-head-sha", run["head"], "--keep-branch",
-                    "--workstream", WORKSTREAM, "--json")
+                    "--workstream", run["stream"], "--json")
 
     @staticmethod
     def _states(review: dict[str, Any]) -> dict[str, tuple[str, str]]:
@@ -284,7 +285,7 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
         code, refused = self._land(run)
         self.assertEqual((code, refused["merged"], refused["check"]), (1, False, "specialist_review"), refused)
         from tests._review import pending, answer
-        [asked] = pending(WORKSTREAM, "specialist")
+        [asked] = pending(run["stream"], "specialist")
         evidence = asked.data["facts"]["review"]
         self.assertEqual((evidence["head_sha"], evidence["policy_revision"]), (run["head"], review["policy_revision"]))
         self.assertEqual([r["id"] for r in evidence["reviewers"]], ["sdk-compat"])

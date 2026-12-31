@@ -111,7 +111,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
         from factonio.verification.panel import parse_unit_slug
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, specs=("acme-svc-ws",))
             res = spawn_build_card("acme/svc", "acme-svc-ws", "Unit A", "Do A", unit="unit-a")
             task = _task(res["task_id"])
             self.assertEqual(res["phase"], "build")

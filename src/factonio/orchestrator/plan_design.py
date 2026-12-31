@@ -13,11 +13,10 @@ from ..config.config import design_dir_path, live_plan_approval, resolve_design_
 from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.store_kanban import RunsByTask, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
-from ..verification.panel_parts.refs import parse_json_dict
 from ..verification.panel_parts.stamps import card_header_block, classify_phase
 from ..verification.plan_review import (
     AUTO, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, define_kind, design_key, due_design,
-    linked_design, newest_completed, stamped_version, ui_signal,
+    linked_design, newest_completed, stamped_version,
 )
 from .plan_checkpoint import ApprovedPlan, PlanApprovalRequired, admission_refusal, approved_plan
 from .run_documents import DOCUMENT_MAX_BYTES
@@ -31,15 +30,15 @@ class _Designs(NamedTuple):
     runs: RunsByTask
 
 
-def _designs(db_path: Path, workstream: str, define_id: str = "") -> _Designs:
+def _designs(db_path: Path, workstream: str, version: str = "") -> _Designs:
     status, cards, runs = query_workstream_cards(db_path, workstream=workstream)
     if status != "ok":
         raise PlanUnavailable("The board could not be read, so the state of the plan's Design is unknown.")
-    found, follows, headers = [], False, {}
+    found, headers = [], {}
     for card in cards:
         card_id = str(card["id"])
         headers[card_id] = header = card_header_block(card.get("body"))
-        follows = follows or card_id == define_id
+        follows = stamped_version(header) == version
         if classify_phase(dict(card)) != "design":
             continue
         kind, arena_id = define_kind(header, "")
@@ -120,12 +119,12 @@ def _design_dir(workstream: str, design: DesignFacts) -> Path:
     return run_dir / DESIGNS_DIR / str(design.key)
 
 
-def design_for_build(repo: Mapping[str, Any], plan: Plan) -> tuple[Optional[Path], str]:
+def design_for_build(repo: Mapping[str, Any], plan: Plan, board: Optional[str]) -> tuple[Optional[Path], str]:
     """The design directory a new Build of the approved ``plan`` links, ``None`` when no Design is due; `PlanRefused`
     while a due one is missing, unfinished, made for another plan, rejected or undecided."""
     assert isinstance(plan.result, Producer)
-    workstream, define = plan.target.workstream, plan.result
-    designs, _, runs = _designs(Path(plan.target.board), workstream, define.card_id)
+    workstream = plan.target.workstream
+    designs = _designs(resolve_kanban_db_path(board), workstream, plan.version or "").cards
     notes: dict[str, str] = {}
     latest = newest_completed(designs)
     if latest and latest.status == "done" and latest.version == plan.version:
@@ -135,10 +134,9 @@ def design_for_build(repo: Mapping[str, Any], plan: Plan) -> tuple[Optional[Path
         settings = resolve_design_provider(repo_slug=str(repo["slug"]))
     except ValueError:
         raise PlanUnavailable("The Repository's Design settings are invalid.") from None
-    metadata = next((run.get("metadata") for run in runs[define.card_id] if int(run["id"]) == define.run_id), None)
     enabled = settings["effective"] != "off"
     try:
-        design = due_design(plan.version, designs, choices, ui=ui_signal(parse_json_dict(metadata)), enabled=enabled,
+        design = due_design(plan.version, designs, choices, ui=plan.has_ui, enabled=enabled,
                             approval=str(settings["approval"]))
         return (None, "") if design is None else (_design_dir(workstream, design), notes.get(design.card_id, ""))
     except PlanRefused as exc:
@@ -147,15 +145,13 @@ def design_for_build(repo: Mapping[str, Any], plan: Plan) -> tuple[Optional[Path
         raise PlanRefused(f"{exc} The design provider is off, so a new Design must name its `provider`.") from None
 
 
-def admit_build(repo: Mapping[str, Any], workstream: str) -> Optional[ApprovedPlan]:
+def admit_build(repo: Mapping[str, Any], workstream: str, board: Optional[str]) -> Optional[ApprovedPlan]:
     """Apply the same Design rule under both plan policies."""
-    admitted = approved_plan(repo, workstream, "Build")
+    admitted = approved_plan(repo, workstream, "Build", board)
     if admitted is None:
         return None
     try:
-        design, note = design_for_build(repo, admitted[0])
-        if design is None and not admitted[1].decision_id:
-            return None
+        design, note = design_for_build(repo, admitted[0], board)
         return replace(admitted[1], design=design, notes=(*admitted[1].notes, note))
     except PlanRefused as exc:
         raise admission_refusal(exc)(f"No Build was created: the plan is approved, but its Design comes first. {exc}") from None
@@ -207,7 +203,7 @@ def design_for_verify(repo: Mapping[str, Any], workstream: str, board: Optional[
             return None if design is None else _design_dir(workstream, design)
         if auto:
             return design_files(workstream, board)
-        admitted = None if build_card_id else admit_build(repo, workstream)
+        admitted = None if build_card_id else admit_build(repo, workstream, board)
     except (PlanRefused, PlanApprovalRequired):
         return None
     return admitted.design if admitted else None

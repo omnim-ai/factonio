@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from tests.test_desktop_rail_chromium import _probe
 from tests.test_projection_store import _restart
 from tests.test_v2_workstreams import API, _client
+from tests._repo_fixtures import seed_plan
 from tests.test_work_active import DAG, ERRORS_JS, REPO, _build, _insert, _merge, _start, _store
 
 from factonio.projections import memo, work, work_all, workstreams  # isort: skip
@@ -164,12 +165,6 @@ class TestUnread(Route):
         self.assertEqual(body["total_count"], len(_names(body)))
         return body["partial"], sorted(_names(body))
 
-    def plan(self, home: Path, name: str, text: str = DAG) -> Path:
-        spec = home / "plugin-data" / "factonio" / "runs" / name / "spec.md"
-        spec.parent.mkdir(parents=True, exist_ok=True)
-        spec.write_text(text, encoding="utf-8")
-        return spec
-
     def test_an_unread_plan_is_never_no_match_open_or_done_alone_or_beside_other_matches(self) -> None:
         with _store() as home:
             _start("ws-past")
@@ -178,7 +173,7 @@ class TestUnread(Route):
             from factonio.orchestrator.decisions import record_command
             record_command("ws-past", "done", "owner", {"card_ids": ["t_p"]}, note="done")
             self.client = _client()[1]
-            left, done = self.plan(home, "ws-left"), self.plan(home, "ws-past")
+            left, done = seed_plan("ws-left", DAG), seed_plan("ws-past", DAG)
             self.assertEqual(self.said(q="docs"), (False, ["ws-left", "ws-past"]))
             with _locked(left):
                 self.assertEqual(self.said(q="docs"), (True, ["ws-past"]))
@@ -204,14 +199,15 @@ class TestUnread(Route):
             (home / "dev" / "web").mkdir()
             add_repo("acme/web", local_path=str(home / "dev" / "web"), clone=False, inspect_remote=False)
             self.client = _client()[1]
-            with _locked(self.plan(home, "ws-left")):
+            with _locked(seed_plan("ws-left", DAG)):
                 self.assertEqual([self.said(q="docs", repo=r) for r in ("acme-web", "acme-api")], [(False, []), (True, [])])
 
     def test_no_plan_and_a_plan_whose_units_cannot_be_listed_hide_nothing(self) -> None:
-        with _store() as home:
+        with _store():
             self.client = _client()[1]
             self.assertEqual(self.said(q="no such river"), (False, []))  # most have no plan
-            self.plan(home, "ws-fin", "# Goals\n## Task DAG\n1. the docs still needed\n")
+            with self.assertRaisesRegex(ValueError, "Task DAG"):
+                seed_plan("ws-fin", "# Goals\n## Task DAG\n1. the docs still needed\n")
             self.assertEqual(self.said(q="still needed"), (False, []))
 
     def test_an_unread_name_counts_as_an_unread_plan_does(self) -> None:
@@ -335,7 +331,7 @@ class TestUnread(Route):
             _add(home, {f"docs-{i}": _utc(2026, 11, 2 + i) for i in range(4)})
             _start(*(f"docs-{i}" for i in range(4)))
             self.client = _client()[1]
-            left, other = self.plan(home, "ws-left"), self.plan(home, "ws-fin", DAG.replace("docs", "maps"))
+            left, other = seed_plan("ws-left", DAG), seed_plan("ws-fin", DAG.replace("docs", "maps"))
 
             def first() -> dict[str, Any]:
                 return self.get(q="docs", limit=2)
@@ -498,9 +494,9 @@ class TestAgreement(Route):
                         self.assertEqual(len(set(said)), 1, said)
 
     def test_a_fact_that_could_not_be_read_makes_only_a_result_that_holds_or_may_hold_it_partial(self) -> None:
-        with _store() as home:
+        with _store():
             self.client = _client()[1]
-            (home / "plugin-data" / "factonio" / "runs" / "ws-fin" / "spec.md").mkdir(parents=True)
+            seed_plan("ws-fin", DAG).unlink()
             self.assertEqual([self.get(q=q)["partial"] for q in ("ws-fin", "ws-", "ws-done")], [True, True, True])  # its plan may name the last
             self.assertEqual([self.get(q=q, status="done")["partial"] for q in ("ws-fin", "ws-", "ws-done")], [False] * 3)
 

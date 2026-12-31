@@ -7,8 +7,7 @@ from unittest import mock
 
 from tests import test_plan_review as pr
 from factonio import ledger, orchestrator, trail
-from factonio.orchestrator import actions, plan_revision
-from factonio.trail import store
+from factonio.orchestrator import actions, plan_review, plan_revision, run_documents
 
 WHY = "Add a rollback step."
 
@@ -24,15 +23,15 @@ class TestReceiptStages(unittest.TestCase):
 
     @contextlib.contextmanager
     def torn(self, fx, stage):
-        """Change the Trail mid-query, on the chosen read only."""
-        read = store.workstream_rows_on_conn
+        """Fail a plan read at just one point in a real owner decision."""
+        read = plan_review.observe_plan
         hits = []
         reads = 0
 
-        def changed(conn, stream, decisions):
+        def changed(repo, stream, events):
             nonlocal reads
-            found = read(conn, stream, decisions)
-            if stream == pr.WS and "spawn_revision" in decisions and not conn.in_transaction:
+            found = read(repo, stream, events)
+            if stream == pr.WS:
                 reads += 1
                 recorded = fx.decisions()
                 if recorded:
@@ -42,10 +41,9 @@ class TestReceiptStages(unittest.TestCase):
                 if current == stage and not hits:
                     hits.append(stage)
                     trail.log_decision("note", workstream=stream, phase="define", why="Unrelated.")
-                    from factonio.foundation.shared_reads import StoreChangedError
-                    raise StoreChangedError("Trail changed during an immutable read")
+                    raise OSError("plan could not be read")
             return found
-        with mock.patch.object(store, "workstream_rows_on_conn", changed):
+        with mock.patch.object(plan_review, "observe_plan", changed), mock.patch.object(run_documents, "observe_plan", changed):
             yield hits
 
     def submit(self, fx, choice, *, text=False, **kw):

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start
 from tests._harness_fixtures import _commit_all, _git, _make_repo, approval_stub, fake_env_runner, harness_cli
 from tests.test_define_executable_tests import _task
 
@@ -489,6 +489,7 @@ class TestRefusal(ManagedHooks):
                 _git(repo, "branch", "feat")
                 _git(repo, "branch", "-f", "base")
                 add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+                record_start("acme-svc-w")
                 spec = self.data / "runs" / "acme-svc-w" / "spec.md"
                 spec.parent.mkdir(parents=True, exist_ok=True)
                 spec.write_text("# Spec\n\n## Goals and acceptance criteria\n- [ ] works\n")
@@ -644,6 +645,7 @@ class TestBuildCard(unittest.TestCase):
                     bootstrap_verify_harness(str(repo), hooks=[lint, {**hook, **(slots() if participates else {})}])
                     _commit_all(repo, "harness")
                     add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+                    record_start("acme-svc-w")
                     self.assertEqual(self._body(spawn_build_card, seed).count(self.MANAGED), int(participates))
 
     def _body(self, spawn: Any, seed: Optional[str]) -> str:

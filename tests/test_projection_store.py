@@ -222,17 +222,36 @@ class TestRestart(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home.parent / "oracle")}):
                 self.assertEqual(_projected()[1], views)
 
+    def test_one_list_does_not_read_the_ledger_per_workstream(self):
+        from factonio.ledger import store as ledger_store
+        from tests._repo_fixtures import _register, seed_plan
+        from tests.test_v2_workstreams import _seed_scale
+
+        def reads(n: int) -> int:
+            with _home() as home:
+                _seed_scale(home, n)
+                _register(home, "acme/api")
+                for i in range(n):
+                    seed_plan(f"scale-{i}", "## Task DAG\n1. `u-1`: first (depends on: none)\n", card=f"t_{i}_0")
+                with mock.patch.object(ledger_store, "_snapshot", wraps=ledger_store._snapshot) as snapshot:
+                    self.assertEqual(len(ws.load_scope(None).views), n)
+                return snapshot.call_count
+
+        small = reads(5)
+        self.assertGreater(small, 0)
+        self.assertEqual(reads(50), small)
+
     def test_a_spec_only_change_re_projects_only_its_workstream_after_a_restart(self):
         with _home() as home:
             enrichment = _seed(home)
-            spec = home / "plugin-data" / "factonio" / "runs" / enrichment.WORKSTREAM / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text("## Task DAG\n1. `ghost`: never spawned (depends on: none)\n", encoding="utf-8")
+            from tests._repo_fixtures import _register, seed_plan
+            _register(home, "acme/api")
+            seed_plan(enrichment.WORKSTREAM, "## Task DAG\n1. `ghost`: never spawned (depends on: none)\n")
             _bodies()
             _restart()
             self.assertEqual(_projected()[0], [])
-            spec.write_text("## Task DAG\n1. `ghost`: renamed (depends on: none)\n2. `next-one`: x (depends on: 1)\n",
-                            encoding="utf-8")
+            spec = seed_plan(enrichment.WORKSTREAM, "## Task DAG\n1. `ghost`: renamed (depends on: none)\n"
+                                                     "2. `next-one`: x (depends on: 1)\n")
             _restart()
             changed, views = _projected()
             self.assertEqual(changed, [enrichment.WORKSTREAM])

@@ -27,7 +27,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start, write_spec
+from tests._repo_fixtures import _get_task
 from tests._harness_fixtures import (
     HAND_VERIFY_MD,
     TemplateRepoTestCase,
@@ -1455,15 +1456,6 @@ class TestVerificationHarnessInjection(unittest.TestCase):
 class TestImplementationVerificationContract(unittest.TestCase):
     """Implementation cards get the holdout-free `## Repo Verification Contract`; Diff Check gets neither section."""
 
-    def _task(self, task_id: str):
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        with connect_closing() as conn:
-            task = kb.get_task(conn, task_id)
-        assert task is not None
-        return task
-
     @staticmethod
     def _formal_repo(home: Path) -> Path:
         from factonio.harness import bootstrap_verify_harness
@@ -1495,17 +1487,19 @@ class TestImplementationVerificationContract(unittest.TestCase):
             bare.mkdir()
             (bare / ".git").mkdir()
             add_repo("acme/bare", local_path=str(bare), clone=False, inspect_remote=False)
+            record_start("acme-bare-c1")
             plain = spawn_build_card("acme/bare", "acme-bare-c1", "Unit", "Do it.", session_id="s")
             self.assertEqual((plain["harness_present"], plain["harness_path"]), (False, None))
-            self.assertNotIn("Repo Verification Contract", self._task(plain["task_id"]).body or "")
+            self.assertNotIn("Repo Verification Contract", _get_task(plain["task_id"]).body or "")
             quick = start_workstream("acme/bare", "Fix typo", mode="quick", session_id="s")
-            self.assertNotIn("Repo Verification Contract", self._task(quick["task_id"]).body or "")
+            self.assertNotIn("Repo Verification Contract", _get_task(quick["task_id"]).body or "")
 
             repo = self._formal_repo(home)
+            write_spec("acme-svc-c1", repository="acme/svc")
             impl = spawn_build_card("acme/svc", "acme-svc-c1", "Unit", "Do it.", session_id="s")
             self.assertTrue(impl["harness_present"])
             self.assertEqual(impl["harness_path"], str(repo / ".factonio" / "verify.md"))
-            body = self._task(impl["task_id"]).body or ""
+            body = _get_task(impl["task_id"]).body or ""
             contract = body[body.index("## Repo Verification Contract"):body.index("## Information Barrier")]
             for needle in (
                 str(repo / ".factonio" / "verify.md"), str(repo / ".factonio" / "harness.json"),
@@ -1523,17 +1517,16 @@ class TestImplementationVerificationContract(unittest.TestCase):
             self.assertNotIn("Repo Verification Harness", body)
 
             direct = start_workstream("acme/svc", "Fix the CLI", skip_define=True, session_id="s")
-            direct_body = self._task(direct["task_id"]).body or ""
+            direct_body = _get_task(direct["task_id"]).body or ""
             self.assertIn("## Repo Verification Contract", direct_body)
             self.assertIsNone(direct["acceptance_path"])
             defined = start_workstream("acme/svc", "Add a feature", mode="feature", session_id="s")
-            self.assertNotIn("Repo Verification Contract", self._task(defined["task_id"]).body or "")
-            write_spec("acme-svc-c1")
+            self.assertNotIn("Repo Verification Contract", _get_task(defined["task_id"]).body or "")
             ver = spawn_verification_pair("acme/svc", "acme-svc-c1", pr_number=4, session_id="s")
-            diff_body = self._task(ver["verify_code_task_id"]).body or ""
+            diff_body = _get_task(ver["verify_code_task_id"]).body or ""
             self.assertNotIn("Repo Verification Contract", diff_body)
             self.assertNotIn("Repo Verification Harness", diff_body)
-            self.assertNotIn("Repo Verification Contract", self._task(ver["verify_behavior_task_id"]).body or "")
+            self.assertNotIn("Repo Verification Contract", _get_task(ver["verify_behavior_task_id"]).body or "")
 
     def test_contract_trail_evidence_records_harness_presence(self):
         from factonio.orchestrator import spawn_build_card
@@ -1541,6 +1534,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             self._formal_repo(home)
+            record_start("acme-svc-c2")
             impl = spawn_build_card("acme/svc", "acme-svc-c2", "Unit", "Do it.", session_id="s")
             rows = [r for r in query_decisions(workstream="acme-svc-c2") if r["decision"] == "spawn_build"]
             self.assertEqual(len(rows), 1)
@@ -1631,7 +1625,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
         path.write_text(json.dumps(manifest, ensure_ascii=True), encoding="utf-8")
 
     def _contract(self, task_id: str) -> str:
-        body = self._task(task_id).body or ""
+        body = _get_task(task_id).body or ""
         start = body.index("## Repo Verification Contract")
         end = body.index("trace replay all pass.", start)
         return body[start:end]
@@ -1665,6 +1659,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
                 {"name": "f-bidi", "kind": "formal_spec", "command": "true", "covers": ["b.py"],
                  "trace_config": ".factonio/formal/\u202etrace.json"},
             )
+            record_start("acme-svc-u1")
             impl = spawn_build_card("acme/svc", "acme-svc-u1", "Unit", "Do it.", session_id="s")
             self.assertEqual(impl["harness_path"], str(repo / ".factonio" / "verify.md"))
             quick = start_workstream("acme/svc", "Fix typo", mode="quick", session_id="s")
@@ -1690,6 +1685,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             entries, _ = _discover_formal_contract_paths(repo, [nul, sur])
             self.assertEqual([e[3] for e in entries], [None, None])
             self._add_hooks(repo, nul, sur)
+            record_start("acme-svc-u2")
             impl = spawn_build_card("acme/svc", "acme-svc-u2", "Unit", "Do it.", session_id="s")
             self.assertEqual((impl["harness_present"], impl["harness_path"]),
                              (True, str(repo / ".factonio" / "verify.md")))
@@ -1719,6 +1715,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             entries, _ = _discover_formal_contract_paths(repo, hooks)
             self.assertEqual([e[3] for e in entries], [None] * 5)
             self._add_hooks(repo, *hooks)
+            record_start("acme-svc-u3")
             contract = self._contract(
                 spawn_build_card("acme/svc", "acme-svc-u3", "Unit", "Do it.", session_id="s")["task_id"]
             )
@@ -1930,6 +1927,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
             manifest = json.loads(path.read_text(encoding="utf-8"))
             manifest["hooks"].extend(self._hooks())
             path.write_text(json.dumps(manifest), encoding="utf-8")
+            record_start("acme-svc-fn1")
             impl = spawn_build_card("acme/svc", "acme-svc-fn1", "Unit", "Do it.", session_id="s")
             quick = start_workstream("acme/svc", "Fix typo", mode="quick", session_id="s")
             direct = start_workstream("acme/svc", "Fix the CLI", skip_define=True, session_id="s")

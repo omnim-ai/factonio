@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start
 from tests._repo_fixtures import _commit, _git, _git_env, _proc, _trail_rows
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -158,12 +158,14 @@ def _register(local: Path) -> None:
     from factonio.repos import add_repo
 
     add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, publish_policy="auto")
+    record_start("acme-sample-t1")
 
 
 def _register_ask(local: Path) -> None:
     from factonio.repos import add_repo
 
     add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, publish_policy="ask")
+    record_start("acme-sample-t1")
 
 
 def _side_effects(repo: Path) -> tuple[int, str, int]:
@@ -391,6 +393,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = StackFixture(home)
             add_repo("local/sample", local_path=str(fx.local))
+            record_start("local-sample-t1")
             res = spawn_build_card("local/sample", "local-sample-t1", "Unit A retry", "Fix A", seed_branch="feat/child")
             self.assertEqual(_git(fx.local, "rev-parse", f"refs/heads/{res['branch_name']}"), fx.child_sha)
             with connect_closing() as conn:
@@ -500,6 +503,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             local = home / "dev" / "fake"
             (local / ".git").mkdir(parents=True)
             add_repo("acme/fake", local_path=str(local), clone=False, inspect_remote=False)
+            record_start("acme-fake-t")
             res = spawn_build_card("acme/fake", "acme-fake-t", "Unit", "Body", base_branch="feat/x")
             self.assertEqual((res["is_stacked"], res["branch_seeded"], res["branch_name"], res["worktrees_excluded"]),
                              (True, False, None, False))
@@ -947,6 +951,7 @@ class TestRestackCliAndTools(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = StackFixture(home)
             _register(fx.local)
+            record_start("t")
             refused = json.loads(spawn({**base_args, "seed_branch": "feat/child"}))
             self.assertFalse(refused["ok"])
             bad = json.loads(spawn({"repo": "acme/sample", "workstream": "t", "title": "x", "body": "y", "stack_parent_change_id": -1}))

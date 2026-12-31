@@ -19,7 +19,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -27,7 +27,10 @@ from tests._repo_fixtures import interrupted_listing
 from tests.test_define_use_cases import COUNT_CONTRACT, COUNT_SPEC
 
 from factonio.foundation import run_files
-from factonio.orchestrator import amendment_history as history, define_guardrails as dg, run_documents as documents
+from factonio.orchestrator import define_guardrails as dg, run_documents as documents
+from factonio import ledger
+from factonio.ledger.plans import governing_plan
+from tests._repo_fixtures import complete_define
 from factonio.verification import define_outputs as outputs
 from tests import test_retry_limit as limit
 
@@ -67,6 +70,8 @@ class Desk:
         finding = {"rule": "r", "kind": "scenario", "severity": "blocking", "input": "i", "observed": "o", "expected": "e"}
         limit._seed([review], {"t_beh": [limit.run("inconclusive", [finding], head_sha=limit.SHA2)]})
         self.write(A if generated else LEGACY)
+        pair = (COUNT_SPEC, COUNT_CONTRACT) if generated else (limit.SPEC, LEGACY.decode())
+        complete_define(WS, define["id"], seeded=pair, has_ui=False)
 
     def write(self, contract: bytes) -> None:
         if self.generated:
@@ -111,7 +116,7 @@ class Desk:
         return run
 
     def read(self, card: str, **kwargs: Any) -> outputs.AmendmentRevision:
-        return history.amendment_revision(WS, card, **kwargs)
+        return documents.amendment_revision(WS, card, **kwargs)
 
     def records(self) -> set[str]:
         folder = self.dir / "amendment-records"
@@ -219,7 +224,7 @@ class TestVersions(unittest.TestCase):
         for after, comparison in ((LEGACY_LF, "changed"), (LEGACY + b"\n", "changed"), (LEGACY, "unchanged")):
             with self.subTest(after=after), desk(generated=False, unit=None) as d:
                 card = d.issue()
-                d.finish(card, after)
+                complete_define(WS, card, seeded=(limit.SPEC, after.decode()), has_ui=False)
                 d.replace("acceptance.md", b"# Something else\n")
                 found = d.read(card)
                 self.check(found, LEGACY, after, comparison)
@@ -235,8 +240,11 @@ class TestVersions(unittest.TestCase):
             for card, pair in zip(cards, ((A, B), (B, B), (B, C)), strict=True):
                 self.check(d.read(card), *pair, "unchanged" if pair[0] == pair[1] else "changed")
             self.assertEqual(len({d.read(card).run_id for card in cards}), 3)
-            self.assertEqual({p.read_bytes() for p in (d.dir / "acceptance-versions").iterdir()}, {A, B, C})
-            self.assertEqual(len(list((d.dir / "acceptance-versions").iterdir())), 3)
+            expected = {A, B, C, *(_spec(contract).encode() for contract in (A, B, C)),
+                        limit.SPEC.encode(), limit.ACCEPTANCE.encode()}
+            paths = list((d.dir / "acceptance-versions").iterdir())
+            self.assertEqual({p.read_bytes() for p in paths}, expected)
+            self.assertEqual(len(paths), len(expected))
 
     def test_the_documented_recipe_recovers_and_compares_both_in_a_new_process(self):
         with desk() as d, _recipe() as run:
@@ -299,12 +307,12 @@ class TestVersions(unittest.TestCase):
             [card] = set(limit._cards()) - before
             self.assertEqual(made["task_id"], card)
             acceptance_file_path(WS).unlink()
-            found = history.amendment_revision(WS, card)
+            found = documents.amendment_revision(WS, card)
             self.assertEqual((_sides(found), found.reason, found.decision_id), ((LEGACY, "unfinished"), "approach", made["decision_id"]))
 
 
 class TestAttempts(unittest.TestCase):
-    def test_a_checked_draft_whose_completion_failed_is_never_the_result(self):
+    def test_a_new_handoff_after_failed_completion_replaces_the_first_submission(self):
         with desk() as d:
             card = d.issue()
             run = d.claim(card)
@@ -312,12 +320,16 @@ class TestAttempts(unittest.TestCase):
             refused = d.submit(card, run, created_cards=["t_0123456789ab"])
             self.assertIn("created_cards do not exist", refused["error"])  # Hermes refused it after Factonio's check
             found = d.read(card)
-            self.assertEqual((_sides(found), found.lifecycle, found.run_id, found.comparison), ((A, "unfinished"), "unfinished", None, None))
+            self.assertEqual((_sides(found), found.lifecycle, found.run_id, found.comparison), ((A, B), "completed", run, "changed"))
             d.write(C)
             self.assertTrue(d.submit(card, run, metadata={"planned_units": 1})["ok"])
             found = d.read(card)
             self.assertEqual((_sides(found), found.run_id, found.comparison), ((A, C), run, "changed"))
-            self.assertEqual(len(d.records()), 3, "both submissions of the one run are recorded apart")
+            events = ledger.read(WS)
+            changes = [e for e in events if e.type == "plan.submitted" and e.data["card_id"] == card]
+            self.assertEqual([e.data["documents"]["acceptance.md"] for e in changes], [hashlib.sha256(x).hexdigest() for x in (B, C)])
+            self.assertEqual(governing_plan(events).submission, changes[1])
+            self.assertEqual(d.records(), set())
 
     def test_a_completion_nobody_heard_of_is_still_recovered(self):
         def lost(**_: Any) -> None:
@@ -343,7 +355,7 @@ class TestAttempts(unittest.TestCase):
             d.write(B)
             self.assertIn("error", d.submit(card, first, created_cards=["t_0123456789ab"]))
             self.assertTrue(_host(lambda kb, conn: kb.reclaim_task(conn, card)))
-            self.assertEqual((_sides(d.read(card)), d.read(card).lifecycle), ((A, "unfinished"), "unfinished"))
+            self.assertEqual((_sides(d.read(card)), d.read(card).run_id), ((A, B), first))
             second = d.finish(card, C)
             self.assertNotEqual(first, second)
             self.assertEqual((_sides(d.read(card)), d.read(card).run_id), ((A, C), second))
@@ -356,8 +368,10 @@ class TestAttempts(unittest.TestCase):
             replay = d.amend(idempotency_key="fix-1")
             self.assertEqual((replay["task_id"], replay["replayed"], d.records()), (card, True, before))
             self.assertEqual(_sides(d.read(card)), (A, "unfinished"))
+            self.assertFalse(d.amend(idempotency_key="fix-2")["ok"], "the draft B is no original")
+            d.finish(card, B)
             other = d.issue(idempotency_key="fix-2")
-            self.assertEqual((_sides(d.read(other)), _sides(d.read(card))), ((B, "unfinished"), (A, "unfinished")))
+            self.assertEqual((_sides(d.read(other)), _sides(d.read(card))), ((B, "unfinished"), (A, B)))
 
     def test_a_worker_cannot_name_its_own_submission(self):
         with desk() as d:
@@ -365,12 +379,15 @@ class TestAttempts(unittest.TestCase):
             run = d.claim(card)
             d.write(B)
             d.submit(card, run, created_cards=["t_0123456789ab"])
-            [draft] = [name.removesuffix(".record") for name in d.records() if not name.startswith(card)]
+            draft = governing_plan(ledger.read(WS)).submission.id
+            self.assertEqual(d.records(), set())
             d.write(C)
             self.assertTrue(d.submit(card, run, metadata=json.dumps({"define_submission": draft, "note": "kept"}))["ok"])
             self.assertEqual(_sides(d.read(card)), (A, C))
             [meta] = [json.loads(r["metadata"]) for r in _runs(card)]
-            self.assertEqual((meta["note"], meta["define_submission"] == draft), ("kept", False))
+            actual = governing_plan(ledger.read(WS)).submission
+            self.assertEqual((meta["note"], actual.id == draft), ("kept", False))
+            self.assertEqual(actual.data["documents"]["acceptance.md"], hashlib.sha256(C).hexdigest())
 
     def test_a_completion_around_the_checked_handoff_has_no_result(self):
         for metadata in (None, {"define_submission": "x"}, {"define_submission": "0" * 32}, {"define_submission": [1]}):
@@ -381,20 +398,22 @@ class TestAttempts(unittest.TestCase):
                     conn, c, summary="by hand", metadata=m, expected_run_id=r)))
                 found = d.read(card)
                 self.assertEqual((_sides(found), found.lifecycle, found.run_id, found.comparison),
-                                 ((A, "unrecorded" if metadata == {"define_submission": "0" * 32} else "unlinked"), "completed", run, None))
+                                 ((A, "unfinished"), "unfinished", None, None))
+                self.assertIsNone(governing_plan(ledger.read(WS)).submission)
 
-    def test_another_cards_or_a_second_completion_is_a_conflict(self):
+    def test_another_cards_or_a_second_completion_cannot_replace_the_handoff(self):
         with desk() as d:
-            card, other = d.issue(), d.issue()
-            d.finish(card, B)
-            stolen = _runs(card)[0]["metadata"]
+            card = d.issue()
+            first = d.finish(card, B)
+            other = d.issue()
+            stolen = _runs(card)[0]["metadata"] or "{}"
             run = d.claim(other)
             _host(lambda kb, conn: kb.complete_task(conn, other, summary="x", metadata=json.loads(stolen), expected_run_id=run))
-            self.assertEqual((_sides(d.read(other)), _sides(d.read(card))), ((A, "conflicting"), (A, B)))
+            self.assertEqual((_sides(d.read(other)), _sides(d.read(card))), ((B, "unfinished"), (A, B)))
             _sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
                  "VALUES (?, 'factonio', 'done', 1, 2, 'completed', ?)", card, stolen)
             found = d.read(card)
-            self.assertEqual((_sides(found), found.lifecycle, found.run_id), ((A, "conflicting"), "completed", None))
+            self.assertEqual((_sides(found), found.lifecycle, found.run_id), ((A, B), "completed", first))
 
 
 def _runs(card: str) -> list[dict[str, Any]]:
@@ -441,87 +460,53 @@ def _counted_reads(path: Path, *, grow: bool = False) -> Iterator[list[int]]:
         yield got
 
 
-@contextlib.contextmanager
-def _saved_after_the_first_look(d: Desk, save: Union[bytes, Callable[[], Any]]) -> Iterator[list[int]]:
-    """`acceptance.md` becomes ``save``, or ``save()`` runs, right after the handoff first looked at it; one entry per save."""
-    saves: list[int] = []
-    real = dg.observe_public_document
-
-    def look(directory: Path, name: str) -> Any:
-        found = real(directory, name)
-        if not saves:
-            saves.append(1)
-            d.replace(name, save) if isinstance(save, bytes) else save()
-        return found
-    with mock.patch.object(dg, "observe_public_document", side_effect=look):
-        yield saves
-
-
 class TestBoundaries(unittest.TestCase):
-    def test_nothing_is_kept_when_storing_the_original_fails_and_the_same_request_then_works(self):
-        faults = {"version": lambda fd, name, *a: name.endswith(".md"), "record": lambda fd, name, *a: name.endswith(".record")}
-        for name, when in faults.items():
-            with self.subTest(name), desk() as d:
-                cards = set(limit._cards())
-                with _failing(documents, "publish_new_file", when):
-                    out = d.amend(idempotency_key="k")
-                self.assertFalse(out["ok"])
-                self.assertIn("no amendment Card was created. Try again", out["error"])
-                self.assertNotRegex(out["error"], r"PAYLOAD|Count is one|" + re.escape(str(d.home)))
-                self.assertEqual((set(limit._cards()), limit._rows("spawn_amendment"), d.records()), (cards, [], set()))
-                card = d.issue(idempotency_key="k")
-                self.assertEqual(_sides(d.read(card)), (A, "unfinished"))
-
     def test_a_handoff_that_cannot_be_stored_is_refused_and_can_be_repeated(self):
-        for generated, before, after in ((True, A, B), (False, LEGACY, LEGACY_LF)):
-            with self.subTest(generated=generated), desk(generated=generated) as d:
-                card = d.issue()
-                run = d.claim(card)
-                d.write(after)
-                with _failing(documents, "publish_new_file"):
-                    out = d.submit(card, run)
-                self.assertIn("could not be stored for certain, so nothing was handed off. Call kanban_complete again", out["error"])
-                self.assertNotRegex(out["error"], "PAYLOAD|" + re.escape(str(d.home)))
-                self.assertEqual((limit._cards()[card]["status"], _sides(d.read(card))), ("running", (before, "unfinished")))
-                self.assertTrue(d.submit(card, run)["ok"])
-                self.assertEqual(_sides(d.read(card)), (before, after))
-
-    def test_a_failed_read_is_no_missing_document(self):
-        with desk(generated=False) as d:
-            cards = set(limit._cards())
-            with _failing(run_files, "open_confined", lambda root, rel: rel.endswith("acceptance.md")):
-                self.assertIn("could not be read and stored", d.amend()["error"])
-            self.assertEqual(set(limit._cards()), cards)
+        with desk() as d:
             card = d.issue()
             run = d.claim(card)
-            with _failing(run_files, "open_confined", lambda root, rel: rel.endswith("acceptance.md")):
-                self.assertIn("failed closed", d.submit(card, run)["error"])
+            d.write(B)
+            with _failing(documents, "publish_new_file"):
+                out = d.submit(card, run)
+            self.assertIn("The plan could not be recorded. The plan documents could not be kept", out["error"])
+            self.assertNotRegex(out["error"], "PAYLOAD|" + re.escape(str(d.home)))
+            self.assertEqual((limit._cards()[card]["status"], _sides(d.read(card))), ("running", (A, "unfinished")))
             self.assertTrue(d.submit(card, run)["ok"])
-            self.assertEqual(_sides(d.read(card)), (LEGACY, LEGACY))
+            self.assertEqual(_sides(d.read(card)), (A, B))
 
-    def test_an_unusable_original_is_named_and_does_not_stop_the_repair(self):
-        def link(path: Path) -> None:
-            (path.parent / "elsewhere.md").write_bytes(LEGACY)
-            path.symlink_to(path.parent / "elsewhere.md")
+    def test_a_failed_read_is_no_missing_document(self):
+        from factonio.projections import plan_source
 
-        cases: dict[str, tuple[bool, Callable[[Path], Any], str]] = {
-            "missing": (False, lambda p: None, "missing"), "empty": (False, lambda p: p.touch(), "missing"),
-            "link": (False, link, "ineligible"), "directory": (False, lambda p: p.mkdir(), "ineligible"),
-            "fifo": (False, os.mkfifo, "ineligible"), "not text": (False, lambda p: p.write_bytes(b"\xff"), "ineligible"),
-            "blank": (False, lambda p: p.write_bytes(b" \n"), "ineligible"),
-            "too large": (False, lambda p: p.write_bytes(b"x" * (run_files.DOCUMENT_MAX_BYTES + 1)), "ineligible"),
-            "a draft its source does not generate": (True, lambda p: p.write_bytes(B), "inconsistent")}
-        for name, (generated, make, reason) in cases.items():
-            with self.subTest(name), desk(generated=generated) as d:
+        with desk() as d:
+            cards, events = set(limit._cards()), ledger.read(WS)
+            with _failing(plan_source, "read_private"):
+                out = d.amend(idempotency_key="k")
+            self.assertFalse(out["ok"])
+            self.assertIn("cannot be read", out["error"])
+            self.assertNotRegex(out["error"], r"PAYLOAD|Count is one|" + re.escape(str(d.home)))
+            self.assertEqual((set(limit._cards()), ledger.read(WS)), (cards, events))
+            card = d.issue(idempotency_key="k")
+            run = d.claim(card)
+            with _failing(run_files, "open_confined", lambda root, rel: rel.endswith("acceptance.md")):
+                self.assertIn("acceptance_invalid", d.submit(card, run)["error"])
+            self.assertEqual(_sides(d.read(card)), (A, "unfinished"))
+            self.assertTrue(d.submit(card, run)["ok"])
+            self.assertEqual(_sides(d.read(card)), (A, A))
+
+    def test_an_amendment_restores_the_original_instead_of_trusting_the_draft(self):
+        for draft in (None, b"", b"\xff", b" \n", b"x" * (run_files.DOCUMENT_MAX_BYTES + 1), B):
+            with self.subTest(size=len(draft) if draft is not None else None), desk() as d:
                 path = d.dir / "acceptance.md"
                 path.unlink()
-                make(path)
+                if draft is not None:
+                    path.write_bytes(draft)
+                versions = set((d.dir / "acceptance-versions").iterdir())
                 card = d.issue()
-                self.assertFalse((d.dir / "acceptance-versions").exists(), "nothing unusable is kept as a version")
-                path.rmdir() if path.is_dir() else path.unlink(missing_ok=True)
-                d.finish(card, after := B if generated else LEGACY)
+                self.assertEqual(set((d.dir / "acceptance-versions").iterdir()), versions)
+                self.assertEqual(path.read_bytes(), A)
+                d.finish(card, B)
                 found = d.read(card)
-                self.assertEqual((_sides(found), found.lifecycle, found.comparison), ((reason, after), "completed", None))
+                self.assertEqual((_sides(found), found.lifecycle, found.comparison), ((A, B), "completed", "changed"))
 
     def test_a_link_or_special_file_among_the_scenarios_does_not_stop_the_repair(self):
         cases: tuple[tuple[Optional[str], str, Callable[[Path], Any]], ...] = (
@@ -535,34 +520,28 @@ class TestBoundaries(unittest.TestCase):
                 for folder in ("u1", "u2/deeper") if unit else ("",):
                     (root / folder).mkdir(parents=True, exist_ok=True)
                     (root / folder / "s1.md").write_text("Given count one, then it shows one.\n")
-                stopped = d.issue()
-                run, bad = d.claim(stopped), root / where / "leftover.md"
-                make(bad)
-                self.assertIn("hidden scenario directory could not be read", d.submit(stopped, run)["error"])
-                _host(lambda kb, conn, c=stopped: (kb.block_task(conn, c, reason="stopped"), kb.archive_task(conn, c)))
                 card = d.issue(idempotency_key="k")
-                kept = d.records()
-                self.assertEqual((d.amend(idempotency_key="k")["task_id"], d.records()), (card, kept))
-                self.assertEqual(_sides(d.read(card)), ("inconsistent", "unfinished"))
-                self.assertNotIn("leftover", (d.dir / "amendment-records" / f"{card}.record").read_text())
+                run, bad = d.claim(card), root / where / "leftover.md"
+                make(bad)
+                kept = ledger.read(WS)
+                self.assertEqual(d.amend(idempotency_key="k")["task_id"], card)
                 d.write(B)
-                run = d.claim(card)
                 refused = d.submit(card, run)["error"]
                 self.assertIn("hidden scenario directory could not be read", refused)
                 self.assertNotIn("leftover", refused)
-                self.assertEqual(d.records(), kept)
+                self.assertEqual(ledger.read(WS), kept)
+                self.assertEqual(_sides(d.read(card)), (A, "unfinished"))
                 bad.unlink()
                 self.assertTrue(d.submit(card, run)["ok"])
                 found = d.read(card)
-                self.assertEqual((_sides(found), found.lifecycle, found.comparison), (("inconsistent", B), "completed", None))
-                self.assertEqual(_sides(d.read(stopped)), (A, "unfinished"))
+                self.assertEqual((_sides(found), found.lifecycle, found.comparison), ((A, B), "completed", "changed"))
 
     def test_a_link_among_scenarios_that_fail_or_change_while_listed_is_no_gap_yet(self):
         def fail() -> None:
             raise PermissionError(13, "secret", "/secret")
 
         with desk() as d:
-            root, real = d.dir / "holdout", documents.private_names
+            root, real = d.dir / "holdout", run_files.private_names
             for path in list(root.iterdir()):
                 path.unlink()
             nested = root / "u2" / "deeper"
@@ -571,8 +550,7 @@ class TestBoundaries(unittest.TestCase):
                 (folder / "s1.md").write_text("Given count one, then it shows one.\n")
             link, cards = nested / "s2.md", set(limit._cards())
             changes: list[tuple[Callable[[], Any], bool, Path]] = [
-                (fail, True, root), (link.unlink, True, nested), (lambda: link.symlink_to("s1.md"), False, nested),
-                (lambda: d.write(B), True, root)]  # the document itself, beside a listing that settles
+                (fail, True, root), (link.unlink, True, nested), (lambda: link.symlink_to("s1.md"), False, nested)]
             changes += [((folder / f"late-{linked}.md").touch, linked, folder)
                         for folder in (root, root / "u1", root / "u2", nested) for linked in (True, False)]
             for number, (change, linked, listed) in enumerate(changes):
@@ -585,33 +563,14 @@ class TestBoundaries(unittest.TestCase):
                     def interrupted(top: Path, change: Callable[[], Any] = change, listed: Path = listed, at: int = below + 1) -> Any:
                         with interrupted_listing(listed, change, at):  # just before ``listed`` is listed for the second time
                             return real(top)
-                    with mock.patch.object(documents, "private_names", side_effect=interrupted) as asked:
-                        self.assertIn("Try again", d.amend()["error"])
-                    self.assertEqual((asked.call_count, set(limit._cards()), d.records()), (1, cards, set()))
-            link.symlink_to("s1.md")
-            self.assertEqual(_sides(d.read(d.issue()))[0], "inconsistent")
-            link.unlink()
-            self.assertEqual(_sides(d.read(d.issue()))[0], B)
-
-    def test_a_generated_original_that_cannot_be_checked_for_certain_issues_nothing(self):
-        with desk() as d:
-            cards = set(limit._cards())
-            with mock.patch.object(documents, "private_names", side_effect=OSError("changed")):
-                self.assertIn("Try again", d.amend()["error"], "a failed listing says nothing about the pair")
-            real = documents.observe_public_document
-            drafts = iter([B])
-
-            def overtaken(directory: Path, name: str) -> Any:
-                found = real(directory, name)
-                if name == "spec.md":
-                    d.write(next(drafts, B))
-                return found
-            with mock.patch.object(documents, "observe_public_document", side_effect=overtaken):
-                self.assertIn("Try again", d.amend()["error"], "a document replaced meanwhile is no one version")
-            with mock.patch.dict(sys.modules, {"markdown_it": None}):
-                self.assertFalse(d.amend()["ok"])
-            self.assertEqual(set(limit._cards()), cards)
-            self.assertEqual(_sides(d.read(d.issue()))[0], B)
+                    events = ledger.read(WS)
+                    with mock.patch.object(run_files, "private_names", side_effect=interrupted) as asked:
+                        out = d.amend()
+                        self.assertFalse(out["ok"])
+                        self.assertNotRegex(out["error"], "secret|s2.md")
+                    self.assertEqual((asked.call_count, set(limit._cards()), ledger.read(WS)), (1, cards, events))
+            link.unlink(missing_ok=True)
+            self.assertEqual(_sides(d.read(d.issue())), (A, "unfinished"))
 
     def test_an_invalid_pair_or_a_changed_promise_hands_nothing_over(self):
         with desk() as d:
@@ -624,25 +583,12 @@ class TestBoundaries(unittest.TestCase):
             d.replace("acceptance.md", COUNT_CONTRACT.replace("is one", "is two").encode())
             self.assertIn("promise_changed", d.submit(card, run)["error"])
             self.assertIn("must be a JSON object", (d.write(B), d.submit(card, run, metadata="nonsense"))[1]["error"])
-            self.assertEqual((d.records(), _sides(d.read(card))), ({f"{card}.record"}, (A, "unfinished")))
+            plan = governing_plan(ledger.read(WS))
+            self.assertEqual((plan.card_id, plan.submission, _sides(d.read(card))), (card, None, (A, "unfinished")))
+            self.assertEqual(d.records(), set())
 
-    def test_an_older_document_that_cannot_be_a_version_hands_off_without_a_proven_result(self):
-        def link(path: Path) -> None:
-            path.replace(path.with_name("elsewhere.md"))
-            path.symlink_to(path.with_name("elsewhere.md"))
-
-        cases: dict[str, Callable[[Path], Any]] = {
-            "link": link, "not text": lambda p: p.write_bytes(LEGACY + b"\xff"), "NUL": lambda p: p.write_bytes(LEGACY + b"\0"),
-            "too large": lambda p: p.write_bytes(LEGACY + b"x" * run_files.DOCUMENT_MAX_BYTES)}
-        for name, make in cases.items():
-            with self.subTest(name), desk(generated=False) as d:
-                card = d.issue()
-                make(d.dir / "acceptance.md")
-                self.assertTrue(d.submit(card, d.claim(card))["ok"], "older Workstreams keep their document rules")
-                self.assertEqual(_sides(d.read(card)), (LEGACY, "ineligible"))
-
-    def test_an_older_document_saved_while_it_is_checked_is_refused_until_it_is_stable(self):
-        with desk(generated=False) as d:
+    def test_an_unusable_document_cannot_replace_the_original(self):
+        with desk() as d:
             card, path = d.issue(), d.dir / "acceptance.md"
             run = d.claim(card)
             (d.dir / "elsewhere.md").write_bytes(LEGACY)
@@ -655,28 +601,28 @@ class TestBoundaries(unittest.TestCase):
                 with self.subTest(name):
                     path.unlink(missing_ok=True)
                     make()
-                    with _saved_after_the_first_look(d, LEGACY_LF) as saves:
-                        self.assertIn("error", d.submit(card, run))
-                    self.assertEqual((saves, path.read_bytes()), ([1], LEGACY_LF))
-                    self.assertEqual((d.records(), limit._cards()[card]["status"]), ({f"{card}.record"}, "running"))
-                    self.assertEqual(_sides(d.read(card)), (LEGACY, "unfinished"))
+                    self.assertIn("acceptance_", d.submit(card, run)["error"])
+                    self.assertEqual(limit._cards()[card]["status"], "running")
+                    self.assertEqual(_sides(d.read(card)), (A, "unfinished"))
             path.unlink()
-            with _saved_after_the_first_look(d, lambda: path.symlink_to(d.dir / "elsewhere.md")):
-                self.assertIn("acceptance_missing", d.submit(card, run)["error"], "a link that came later was not looked at")
-            path.unlink()
-            d.write(LEGACY_LF)
+            d.write(B)
             self.assertTrue(d.submit(card, run)["ok"])
-            self.assertEqual((_sides(d.read(card)), d.read(card).comparison), ((LEGACY, LEGACY_LF), "changed"))
+            self.assertEqual((_sides(d.read(card)), d.read(card).comparison), ((A, B), "changed"))
 
-    def test_an_older_document_replaced_after_it_was_read_hands_over_what_was_checked(self):
-        for later in (LEGACY + b"\n", b"", b"\xff"):
-            with self.subTest(later=later), desk(generated=False) as d:
-                card = d.issue()
-                d.write(LEGACY_LF)
-                run = d.claim(card)
-                with _saved_after_the_first_look(d, later) as saves:
-                    self.assertTrue(d.submit(card, run)["ok"])
-                self.assertEqual((saves, _sides(d.read(card))), ([1], (LEGACY, LEGACY_LF)))
+    def test_replacing_a_draft_during_storage_hands_over_only_the_checked_bytes(self):
+        from factonio.orchestrator import plan_submission
+
+        with desk() as d:
+            card = d.issue()
+            run = d.claim(card)
+            d.write(B)
+
+            def replaced(stream: str, data: bytes) -> tuple[str, Path]:
+                d.write(C)
+                return documents.store_contract(stream, data)
+            with mock.patch.object(plan_submission, "store_contract", side_effect=replaced):
+                self.assertTrue(d.submit(card, run)["ok"])
+            self.assertEqual(((d.dir / "acceptance.md").read_bytes(), _sides(d.read(card))), (C, (A, B)))
 
     def test_one_damaged_side_is_named_and_the_other_stays(self):
         def alter(path: Path) -> None:
@@ -703,44 +649,37 @@ class TestBoundaries(unittest.TestCase):
             card = d.issue()
             d.finish(card, A)
             self.assertEqual(d.read(card).comparison, "unchanged")
-            folder = d.dir / "amendment-records"
-            [handoff] = [p for p in folder.iterdir() if p.name != f"{card}.record"]
-            for path, at in ((folder / f"{card}.record", 0), (handoff, 1)):
-                kept = path.read_bytes()
+            from factonio.projections import plan_source
+            path = d.dir / "acceptance-versions" / f"{hashlib.sha256(A).hexdigest()}.md"
+            for data in (None, A + b"changed"):
                 path.unlink()
-                want = [A, A]
-                want[at] = "unrecorded"  # type: ignore[call-overload]
-                self.assertEqual((list(_sides(d.read(card))), d.read(card).comparison), (want, None))
-                path.write_bytes(kept.replace(b"sha256", b"sha257"))
-                path.chmod(0o400)
-                want[at] = "unreadable"  # type: ignore[call-overload]
-                self.assertEqual(list(_sides(d.read(card))), want)
-                path.unlink()
-                path.write_bytes(kept)
+                if data:
+                    path.write_bytes(data)
+                    path.chmod(0o400)
+                self.assertEqual((_sides(d.read(card)), d.read(card).comparison), (("unreadable", "unreadable"), None))
+                path.unlink(missing_ok=True)
+                path.write_bytes(A)
                 path.chmod(0o400)
                 self.assertEqual(d.read(card).comparison, "unchanged", "a restored record counts again")
-            with _failing(history, "read_private"):
+            with _failing(plan_source, "read_private"):
                 self.assertEqual(_sides(d.read(card)), ("unreadable", "unreadable"))
             self.assertEqual(d.read(card).comparison, "unchanged", "a failed read is not remembered")
 
     def test_an_oversized_or_growing_file_is_never_read_whole(self):
-        limits = {"version": run_files.DOCUMENT_MAX_BYTES, "record": documents.RECORD_MAX_BYTES}
-        largest = LEGACY + b"x" * (limits["version"] - len(LEGACY))
-        for kind, bound in limits.items():
-            with self.subTest(kind), desk(generated=False) as d:
-                card = d.issue()
-                d.finish(card, largest)
-                self.assertEqual(_sides(d.read(card)), (LEGACY, largest), "the largest valid contract")
-                [handoff] = [n for n in d.records() if n != f"{card}.record"]
-                path = d.dir / "acceptance-versions" / f"{hashlib.sha256(largest).hexdigest()}.md" if kind == "version" \
-                    else d.dir / "amendment-records" / handoff
-                path.chmod(0o600)
-                with path.open("ab") as fh:
-                    fh.write(b"x" * (3 * bound))
-                self.assertEqual((_sides(d.read(card)), d.read(card).comparison), ((LEGACY, "unreadable"), None))
-                with _counted_reads(path, grow=True) as got:
-                    self.assertEqual(_sides(d.read(card)), (LEGACY, "unreadable"))
-                self.assertEqual(got, [bound + 1])
+        bound = run_files.DOCUMENT_MAX_BYTES
+        largest = LEGACY.ljust(bound, b"x")
+        with desk(generated=False) as d:
+            card = d.issue()
+            complete_define(WS, card, seeded=(limit.SPEC, largest.decode()))
+            self.assertEqual(_sides(d.read(card)), (LEGACY, largest), "the largest valid contract")
+            path = d.dir / "acceptance-versions" / f"{hashlib.sha256(largest).hexdigest()}.md"
+            path.chmod(0o600)
+            with path.open("ab") as fh:
+                fh.write(b"x" * (3 * bound))
+            self.assertEqual((_sides(d.read(card)), d.read(card).comparison), ((LEGACY, "unreadable"), None))
+            with _counted_reads(path, grow=True) as got:
+                self.assertEqual(_sides(d.read(card)), (LEGACY, "unreadable"))
+            self.assertEqual(got, [bound + 1])
 
     def test_an_assigned_version_of_any_size_is_checked_in_small_pieces(self):
         with desk(generated=False) as d:
@@ -769,31 +708,22 @@ class TestBoundaries(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     d.read(bad)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                history.amendment_revision("other-ws", card)
+                documents.amendment_revision("other-ws", card)
             _sql("UPDATE tasks SET body = ? WHERE id = ?", body.replace("- Unit: `u1`", "- Unit: `u2`"), card)
-            with self.assertRaisesRegex(ValueError, "no record shows"):
-                d.read(card)
+            self.assertEqual(d.read(card).unit, "u1", "an edit to a Card cannot reassign an amendment")
             _sql("UPDATE tasks SET body = ? WHERE id = ?", body, card)
             moved = d.home / "moved.db"
             with contextlib.closing(limit._db()) as conn, contextlib.closing(sqlite3.connect(moved)) as copy:
                 conn.backup(copy)
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(moved)}):
-                self.assertEqual(_sides(d.read(card)), ("conflicting", "unfinished"), "a record names one board")
+                with self.assertRaisesRegex(ValueError, "on this board"):
+                    d.read(card)
 
-    def test_an_older_amendment_gets_no_invented_history(self):
+    def test_an_unreadable_ledger_is_unknown_not_empty(self):
         with desk() as d:
             card = d.issue()
-            (d.dir / "amendment-records" / f"{card}.record").unlink()  # as issued before records were kept
-            limit._complete(card, {"phase": "define"})
-            found = d.read(card)
-            self.assertEqual((_sides(found), found.lifecycle, found.comparison), (("unrecorded", "unlinked"), "completed", None))
-
-    def test_an_unreadable_board_is_unknown_not_empty(self):
-        with desk() as d:
-            card = d.issue()
-            board = Path(os.environ["HERMES_KANBAN_DB"])
-            with mock.patch.object(history, "open_kanban_ro", side_effect=sqlite3.OperationalError(f"cannot stat {board}")), \
-                    self.assertRaises(history.AmendmentStoreUnreadable) as stop:
+            with mock.patch.object(ledger, "read", side_effect=ledger.LedgerUnavailable("Cannot read the ledger.")), \
+                    self.assertRaises(ledger.LedgerUnavailable) as stop:
                 d.read(card)
             self.assertNotIn(str(d.home), str(stop.exception))
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(d.home / "none.db")}), self.assertRaises(ValueError):
@@ -821,32 +751,27 @@ class TestBoundaries(unittest.TestCase):
         with desk() as d:
             card = d.issue()
             d.finish(card, B)
-            folder = d.dir / "amendment-records"
-            self.assertEqual({(p.stat().st_mode & 0o777, p.stat().st_nlink) for p in folder.iterdir()} | {(folder.stat().st_mode & 0o777, 1)},
-                             {(0o400, 1), (0o700, 1)})
-            shared = "".join([*(p.read_text() for p in folder.iterdir()), json.dumps(limit._rows("spawn_amendment")),
-                              json.dumps([r["metadata"] for r in _runs(card)])])
-            self.assertNotRegex(shared, r"(?i)count is one|--verify|holdout|s1\.md|" + re.escape(str(d.home)))
+            folder = d.dir / "acceptance-versions"
+            self.assertEqual({(p.stat().st_mode & 0o777, p.stat().st_nlink) for p in folder.iterdir()}, {(0o400, 1)})
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            submission = governing_plan(ledger.read(WS)).submission
+            self.assertEqual(submission.data["documents"]["acceptance.md"], hashlib.sha256(B).hexdigest())
+            shared = json.dumps([[e.data for e in limit._amendments()], [r["metadata"] for r in _runs(card)]])
+            self.assertNotRegex(shared, r"(?i)count is one")
+            self.assertNotRegex(shared + json.dumps(submission.data), r"(?i)--verify|holdout|s1\.md|" + re.escape(str(d.home)))
 
     def test_a_card_refused_at_its_last_look_leaves_no_history(self):
-        @contextlib.contextmanager
-        def fence() -> Iterator[Callable[[Any, str], None]]:
-            def last(_conn: Any, card: str) -> None:
-                seen.append(card)
-                raise ValueError("the reviewed delivery moved")
-            yield last
-
-        def with_last(*args: Any, **kwargs: Any) -> Any:
-            return documents.retain_original(*args, **{**kwargs, "fence": fence})
-
-        seen: list[str] = []
         with desk() as d:
-            cards = set(limit._cards())
-            with mock.patch("factonio.orchestrator.retry_limit.retain_original", with_last):
-                self.assertIn("delivery moved", d.amend()["error"])
-            self.assertEqual((set(limit._cards()), limit._rows("spawn_amendment")), (cards, []))
-            with self.assertRaises(ValueError):
-                d.read(seen[0])
+            cards, events = set(limit._cards()), ledger.read(WS)
+            for make in (Path.mkdir, os.mkfifo, lambda p: p.symlink_to("spec.md")):
+                with self.subTest(make=make):
+                    path = d.dir / "acceptance.md"
+                    path.unlink(missing_ok=True)
+                    make(path)
+                    self.assertIn("not a regular file", d.amend()["error"])
+                    self.assertEqual((set(limit._cards()), ledger.read(WS)), (cards, events))
+                    path.rmdir() if path.is_dir() else path.unlink()
+            self.assertEqual(_sides(d.read(d.issue())), (A, "unfinished"))
 
 
 

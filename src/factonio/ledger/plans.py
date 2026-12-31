@@ -1,0 +1,110 @@
+"""One Workstream's plan. Only a request can replace a request; a Card is a delivery receipt."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+from . import PREVIOUS, Event, New
+from .questions import questions
+
+
+@dataclass(frozen=True)
+class PlanRecord:
+    origin: Event | None
+    request: Event | None
+    card_id: str | None
+    submission: Event | None
+    adoption: Event | None
+    returned: Event | None  # what the owner sent back, until a Define Card has the request; never buildable
+    decisions: tuple[tuple[Event, Event], ...]
+
+    @property
+    def direct(self) -> bool:
+        return bool(self.request and self.request.data.get("skip_define"))
+
+
+def _adopts(event: Event, submission: Event, by_id: dict[str, Event]) -> bool:
+    if event.data["version"] != submission.data["version"]:
+        return False
+    cause = by_id.get(event.cause or "")
+    if event.actor == "system":
+        return cause == submission
+    if event.actor != "owner":
+        return False
+    if not cause or cause.type != "decision.made" or cause.actor != "owner" or cause.data["option"] != "approve_plan":
+        return False
+    asked = by_id.get(cause.cause or "")
+    return bool(asked and asked.type == "decision.asked" and asked.data["kind"] == "plan" and
+                asked.data["facts"]["version"] == event.data["version"] and asked.seq > submission.seq)
+
+
+def governing_plan(events: Sequence[Event]) -> PlanRecord:
+    origin = request = submission = adoption = returned = None
+    card_id = None
+    by_id = {}
+    for event in events:
+        by_id[event.id] = event
+        data = event.data
+        if event.type == "request.accepted":
+            origin = request = event
+            card_id = data.get("card_id")
+            submission = adoption = returned = None
+        elif event.type == "action.requested" and (data["kind"] in ("plan", "amendment") or data.get("requests_plan")):
+            returned = (submission or returned) if data["kind"] == "plan" else None
+            request = event
+            card_id = submission = adoption = None
+        elif request and event.cause == request.id:
+            if event.type == "action.settled" and data["outcome"] == "done":
+                card_id = data["result"]["card_id"]
+                returned = None
+            elif event.type == "observation.recorded" and data["kind"] == "arena_judge":
+                card_id = data["card_id"]
+            elif event.type == "plan.submitted" and event.actor == "worker" and card_id and data["card_id"] == card_id:
+                submission, adoption = event, None
+        elif submission and event.type == "plan.adopted" and _adopts(event, submission, by_id):
+            adoption = event
+    subject = submission or returned
+    decisions = tuple((q.asked, q.end) for q in questions(list(events)).values()
+                      if subject and q.asked.seq > subject.seq and q.asked.data["kind"] == "plan"
+                      and q.end and q.end.type == "decision.made" and q.end.actor == "owner")
+    return PlanRecord(origin, request, card_id, submission, adoption, returned, decisions)
+
+
+def adopt_waiting(submission_id: str) -> Callable[[list[Event]], list[New]]:
+    """Under today's automatic policy, release only the submission we saw, once."""
+    def build(events: list[Event]) -> list[New]:
+        plan = governing_plan(events)
+        if plan.adoption or not plan.submission or plan.submission.id != submission_id:
+            return []
+        return [New("plan.adopted", "system", {"version": plan.submission.data["version"]}, cause=submission_id)]
+    return build
+
+
+def _comes_back(events: Sequence[Event], request: Event, data: dict[str, Any]) -> bool:
+    """The drafts of the replaced plan are still there. It may stay as it is only for a fix of the hidden scenarios, for the
+    same request made again, or once the owner said to keep what was promised."""
+    before = [e for e in events if e.seq < request.seq]
+    if request.type == "request.accepted":
+        if any(e.type == "request.accepted" and e.data["request"] == request.data["request"] for e in before):
+            return False
+    elif request.data.get("reason") == "scenario_fix" or any(
+            e.seq > request.seq and e.type == "decision.made" and e.data["option"] == "keep_promise" for e in events):
+        return False
+    older = next((e.data for e in reversed(before) if e.type == "plan.submitted"), None)
+    return older is not None and all(older[key] == data[key] for key in ("documents", "has_ui"))
+
+
+def submit(events: Sequence[Event], data: dict[str, Any]) -> list[New]:
+    plan = governing_plan(events)
+    if not plan.request or plan.direct or plan.card_id != data["card_id"]:
+        raise ValueError("This Card does not answer the latest plan request.")
+    if plan.submission and plan.submission.data["version"] == data["version"]:
+        return []
+    if _comes_back(events, plan.request, data):
+        raise ValueError("This is the same plan as the one that was replaced. Write what this Card asks for into `spec.md` and "
+                         "generate `acceptance.md` again. If the plan should stay as it is, block this Card and say why.")
+    writes = [New("plan.submitted", "worker", data, cause=plan.request.id)]
+    if not data["waits"]:
+        writes.append(New("plan.adopted", "system", {"version": data["version"]}, cause=PREVIOUS))
+    return writes

@@ -33,7 +33,8 @@ def finished(stream: str) -> bool:
         if pause_owner.archived(conn, stream):
             return True
     state, cards, _ = facade()._closure_snapshot(stream, None, None)
-    if not state["ok"] or not cards:
+    from ..ledger.plans import governing_plan
+    if not state["ok"] or (not cards and not governing_plan(ledger.read(stream)).origin):
         raise StateUnknown("Cannot establish whether this Workstream is finished.", stream)
     return bool(state["closed"])
 
@@ -308,6 +309,9 @@ def _check_repair(q: Question, *, local: bool) -> dict[str, Any]:
         reason = "The question changed since it was shown."
     else:
         live, reason = refreshed_repair(q, local=local)
+        if not local and live and live["facts"].get("submission") != data["facts"].get("submission"):
+            # The next turn refreshes the question. A stale press must not queue a withdrawal notice.
+            raise Conflict("The plan changed. Review the new repair question on the next turn.")
     if live != q.asked.data:
         if live:
             reason += " Review the current request."
@@ -463,6 +467,20 @@ def _prepare_answer(stream: str, question: str, digest: str, option: str, note: 
         return snapshot, None
 
 
+def _answer_effects(data: dict[str, Any], option: str, request: dict[str, Any]) -> list[New]:
+    from ..ledger.events import Cause
+    from ..verification.retry_assessment import decision_effect
+
+    if data["kind"] == "retry_limit" and decision_effect(data["facts"]["mode"], option) == "amendment":
+        request = dict(request, requests_plan=True, unit=data["facts"]["unit"],
+                       reason="approach" if option == "different_approach" else "spec_conflict")
+    effects = _requests(New("action.requested", "system", request, cause=ledger.PREVIOUS))
+    effects.extend(review_follow_up(data, option))
+    if data["kind"] == "plan" and option == "approve_plan":
+        effects.append(New("plan.adopted", "owner", {"version": data["facts"]["version"]}, cause=Cause.DECISION))
+    return effects
+
+
 def _requests(action: New) -> list[New]:
     request = action.data
     if request["kind"] == "plan" and "facts" in request:
@@ -543,8 +561,7 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
             if effects is None:
                 return []
         else:
-            effects = _requests(New("action.requested", "system", request, cause=ledger.PREVIOUS))
-            effects.extend(review_follow_up(data, option))
+            effects = _answer_effects(data, option, request)
         return [decision, *effects]
 
     with review_lock(bool(question) and _get(ledger.read(stream), question).asked.data["kind"] == "review_rejected"):

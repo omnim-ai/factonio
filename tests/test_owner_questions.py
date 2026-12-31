@@ -246,7 +246,7 @@ class TestGoingOn(QuestionCase):
         self.assertTrue(self.j.land()["merged"])
         self.assertTrue(self.w.owner_types("done", self.j.id)["done"])
         finished = [e.id for e in ledger.read(self.j.id)]
-        self.assertEqual(finished[0], asked)
+        self.assertEqual([e.id for e in ledger.read(self.j.id) if e.type == "decision.asked"], [asked])
         self.assertEqual((self.items(), self.w.waiting(), self.j.shown()["status"]), ([], [], "done"))
         self.assertEqual(self.w.press(allow)[0], 409, "an old screen cannot answer for finished work")
         self.refused(self.ask(question="And one more?"), "finished")

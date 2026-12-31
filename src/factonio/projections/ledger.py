@@ -540,6 +540,25 @@ def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) ->
 _ORDER = " ORDER BY ts DESC, id DESC"
 
 
+def plan_histories() -> dict[str, list[events.Event]]:
+    try:
+        return events.histories("request.accepted")
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+
+
+def plan_streams(conn: sqlite3.Connection, histories: Mapping[str, list[events.Event]]) -> set[str]:
+    """Keep a submitted plan in scope without its Card. Archiving all Cards still hides the Workstream."""
+    from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN
+
+    names = {name for name, history in histories.items() if any(e.type == "plan.submitted" for e in history)}
+    if names:
+        archived = conn.execute(f"SELECT {KANBAN_WORKSTREAM_COLUMN} FROM tasks GROUP BY {KANBAN_WORKSTREAM_COLUMN} "
+                                "HAVING min(status='archived')=1")
+        names.difference_update(row[0] for row in archived)
+    return names
+
+
 def view_anchors(names: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:
     try:
         return events.view_anchors(names)

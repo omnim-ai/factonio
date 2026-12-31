@@ -51,6 +51,17 @@ def _db_fingerprint(home: Path) -> tuple[str, ...]:
 def _spawn(target: str = "define", workstream: Optional[str] = "acme-svc-arena", **kw: Any) -> dict[str, Any]:
     from factonio.arena.arena import spawn_arena
 
+    if target == "design" and workstream:
+        from tests._env import record_start
+        from tests._repo_fixtures import complete_define
+        from tests.test_define_use_cases import COUNT_SPEC, COUNT_CONTRACT
+        from factonio import ledger
+        from factonio.ledger.plans import governing_plan
+
+        record_start(workstream, "acme/svc")
+        plan = governing_plan(ledger.read(workstream))
+        if plan.card_id and not plan.direct and not plan.submission:
+            complete_define(workstream, plan.card_id, seeded=(COUNT_SPEC, COUNT_CONTRACT))
     kw.setdefault("candidate_models", TWO_VENDORS)
     kw.setdefault("judge_model", GOOGLE_JUDGE)
     return spawn_arena("acme/svc", workstream, "Design the webhook retry policy.", target=target, title="Retry policy", **kw)
@@ -953,6 +964,8 @@ class TestArenaToolsAndCli(unittest.TestCase):
             self.assertIn("vendor families", bad["error"])
             self.assertEqual(_task_count(), 0)
 
+            from tests._env import record_start
+            record_start("acme-svc-tool", "acme/svc")
             ok = json.loads(tools["factonio_spawn_arena"]["handler"]({
                 "repo": "acme/svc", "workstream": "acme-svc-tool", "request": "Pick a cache design", "target": "design",
                 "candidate_models": TWO_VENDORS, "judge_model": GOOGLE_JUDGE, "strict_cross_vendor": True,

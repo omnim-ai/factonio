@@ -278,7 +278,6 @@ class TestUseCasesThroughTheHook(unittest.TestCase):
     def test_kanban_complete_blocks_until_both_files_hold_use_cases(self):
         from factonio.entrypoints import agent_tools
         from factonio.orchestrator import start_workstream
-        from tests._repo_fixtures import unstamp_define
         from tests.test_workstream_modes import _register
 
         with contextlib.ExitStack() as stack:
@@ -291,8 +290,9 @@ class TestUseCasesThroughTheHook(unittest.TestCase):
             _register(home)
             hook = agent_tools.make_pre_tool_call_hook(None)
             res = start_workstream("acme/sample", "Request use cases", mode="feature", issue_number=101)
-            unstamp_define(res["task_id"])
-            Path(res["spec_path"]).write_text(COMPLETE + DAG)
+            from tests.test_workstream_modes import _claim as claim_workspace
+            claim_workspace(res["task_id"])
+            Path(res["spec_path"]).write_text(COUNT_SPEC)
             Path(res["acceptance_path"]).write_text(f"# A\n\n{GOALS}\n## Non-goals\n- n\n")
             Path(res["holdout_dir"]).mkdir(parents=True, exist_ok=True)
             (Path(res["holdout_dir"]) / "s1.md").write_text("Given ... When ... Then ...\n")
@@ -306,9 +306,9 @@ class TestUseCasesThroughTheHook(unittest.TestCase):
             self.assertEqual(out["action"], "block")
             lines = out["message"].splitlines()
             self.assertIn("1 check(s) failed.", lines[0])
-            self.assertTrue(lines[1].startswith("- use_cases_missing: acceptance.md "), lines[1])
+            self.assertTrue(lines[1].startswith("- acceptance_differs:"), lines[1])
             self.assertNotIn(res["acceptance_path"], out["message"])
-            Path(res["acceptance_path"]).write_text(COMPLETE)
+            Path(res["acceptance_path"]).write_text(COUNT_CONTRACT)
             self.assertIsNone(complete())
 
 
@@ -676,6 +676,14 @@ def _render_command(body: str) -> str:
     return str(command)
 
 
+def _claim(card_id: str) -> None:
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        assert kb.claim_task(conn, card_id) is not None
+
+
 def _handoff(card_id: str) -> list[str]:
     """The failed checks of the worker's `kanban_complete` on ``card_id``, through the real hook; its whole refusal when it
     lists none (a gate that failed closed), so ``[]`` always means the hook let it through."""
@@ -699,6 +707,7 @@ class TestGeneratedContractOnCards(unittest.TestCase):
         self.addCleanup(dg.clear_define_card_cache)
         with plans._owner() as fx:
             card = fx.start()
+            _claim(card)
             (fx.dir / "holdout").mkdir(exist_ok=True)
             (fx.dir / "holdout" / "s1.md").write_text("Given one, then one.\n")
             yield fx, card
@@ -732,23 +741,25 @@ class TestGeneratedContractOnCards(unittest.TestCase):
             self.assertEqual(dg.use_case_failures("acceptance.md", two), [], "each document is valid alone")
             before = {name: ((fx.dir / name).stat().st_mtime_ns, (fx.dir / name).read_text()) for name in ("spec.md", "acceptance.md")}
             self.assertEqual(_handoff(card), ["acceptance_differs"])
-            fx.complete(card)  # as if something had completed the Card around the hook
-            fx.not_ready(self, "acceptance.md is not exactly what spec.md generates")
+            fx.not_ready(self, "has not completed")
             self.assertEqual({name: ((fx.dir / name).stat().st_mtime_ns, (fx.dir / name).read_text()) for name in before}, before)
             fx.write(COUNT_SPEC, COUNT_CONTRACT)
             self.assertEqual((_handoff(card), fx.status()["state"]), ([], "auto"))
             version = fx.status()["version"]
             fx.write(COUNT_SPEC.replace("note A", "note B"), COUNT_CONTRACT)
-            self.assertNotIn(fx.status()["version"], (None, version), "a technical edit is another exact plan")
+            self.assertEqual(fx.status()["version"], version)
+            self.assertEqual(_handoff(card), [])
+            second = fx.status()["version"]
+            self.assertNotIn(second, (None, version), "a submitted technical edit is another exact plan")
             (fx.dir / "spec.md").write_text(COUNT_SPEC.replace("one", "two"))
-            fx.not_ready(self, "acceptance.md is not exactly what spec.md generates")
+            self.assertEqual(_handoff(card), ["acceptance_differs"])
+            self.assertEqual(fx.status()["version"], second)
 
     def test_a_declared_stamp_counts_in_label_position_only_and_must_be_canonical(self):
         stamp = outputs.CONTRACT_STAMP
         with self.started() as (fx, card):
             body = self.body(card)
             fx.write(COUNT_SPEC, COUNT_CONTRACT.replace("is one", "is two"))
-            fx.complete(card)
             variants = [stamp.replace("Contract format", other) for other in (
                 "Contract  format", "Contract\tformat", "contract Format", "Contract\u00a0format", "Contract_format")]
             variants += [stamp.replace("generated-v1", "generated-v2"), stamp.replace("`", ""), stamp.replace("- ", "-  "),
@@ -760,12 +771,13 @@ class TestGeneratedContractOnCards(unittest.TestCase):
                     with mock.patch.object(dg, "_read_text", side_effect=AssertionError("legacy read")), \
                             mock.patch.object(dg, "read_public_pair", side_effect=AssertionError("pair read")):
                         self.assertEqual(_handoff(card), ["contract_format_invalid"])
-                    fx.not_ready(self, "stamp is duplicated or malformed")
+                    fx.not_ready(self, "has not completed")
             legacy = body.replace(stamp, "")
+            missing = ["The plan could not be recorded. Define must generate its Acceptance Contract."]
             path = "- Repository: `acme/svc` (`/srv/Acceptance Contract format: x`)\n"
             for name, text, expected in (
-                    ("unstamped", legacy, []), ("prose", f"{legacy}\n{stamp}", []),
-                    ("value", re.sub(r"- Repository: .*\n", path, legacy), []),
+                    ("unstamped", legacy, missing), ("prose", f"{legacy}\n{stamp}", missing),
+                    ("value", re.sub(r"- Repository: .*\n", path, legacy), missing),
                     ("stamped with the label in a value", re.sub(r"- Repository: .*\n", path, body), ["acceptance_differs"]),
                     ("documents apart", body.replace("/acceptance.md`\n", "/other/acceptance.md`\n"), ["contract_format_invalid"])):
                 with self.subTest(name):
@@ -798,7 +810,6 @@ class TestGeneratedContractOnCards(unittest.TestCase):
                 fx.policy(policy)
                 fx.write(COUNT_SPEC, COUNT_CONTRACT)
                 self.assertEqual(_handoff(card), [])
-                fx.complete(card)
                 shown, private, away = fx.status(), fx.dir / "holdout", fx.dir / "away"
                 self.assertEqual((shown["state"], fx.review()[0]), (ready, 0))
                 private.rename(away)
@@ -813,31 +824,39 @@ class TestGeneratedContractOnCards(unittest.TestCase):
                     [refusal] = _handoff(card)
                     self.assertIn("define handoff gate failed closed: the hidden scenario directory could not be read", refusal)
                     self.assertNotIn(str(fx.home), refusal)
-                    fx.not_ready(self, "the names of its private scenarios cannot be listed")
+                    fx.not_ready(self, "cannot be shared safely")
                     self.assertNotRegex(fx.status()["next_step"] + fx.review()[2], r"(?i)holdout|Count is one|Private steps")
                     private.unlink()
                 private.mkdir()
                 for target in (away, fx.dir / "nowhere"):  # whatever a linked Unit directory points to
                     (private / "unit-a").symlink_to(target)
                     self.assertIn("could not be read", _handoff(card)[0])
-                    fx.not_ready(self, "the names of its private scenarios cannot be listed")
+                    fx.not_ready(self, "cannot be shared safely")
                     (private / "unit-a").unlink()
                 private.rmdir()
                 private.write_text("Private steps.\n")
                 body = self.body(card)
                 unstamp_define(card)
-                self.assertEqual((fx.status(), _handoff(card)), (shown, ["scenarios_missing"]), "older Cards keep their rule")
+                fx.not_ready(self, "cannot be shared safely")
+                self.assertEqual(_handoff(card), ["scenarios_missing"])
                 _set_body(card, body)
                 private.unlink()
                 away.rename(private)
                 self.assertEqual((fx.status(), _handoff(card)), (shown, []))
+
+    def assert_listing_unavailable(self, fx):
+        unread = fx.status()
+        code, out, err = fx.review()
+        self.assertEqual((unread["ok"], set(unread), code, out), (False, {"ok", "error"}, 1, ""))
+        self.assertIn("the plan's state is unknown", unread["error"])
+        self.assertNotRegex(unread["error"] + err, r"secret|s1\.md|Count is one")
 
     def test_an_interrupted_scenario_listing_refuses_until_it_is_whole_again(self):
         from tests._repo_fixtures import unstamp_define
 
         with self.started() as (fx, card):
             fx.write(COUNT_SPEC, COUNT_CONTRACT)
-            fx.complete(card)
+            self.assertEqual(_handoff(card), [])
             shown, private = fx.status(), fx.dir / "holdout"
             self.assertEqual((shown["state"], _handoff(card)), ("auto", []))
             for error in (FileNotFoundError(2, "gone", "/secret/s1.md"), PermissionError(13, "denied", "/secret/s1.md")):
@@ -846,48 +865,48 @@ class TestGeneratedContractOnCards(unittest.TestCase):
                             contextlib.redirect_stderr(io.StringIO()) as offline:
                         self.assertEqual(COMMAND.main(["check", str(fx.dir)]), 1)
                         [refusal] = _handoff(card)
-                        fx.not_ready(self, "the names of its private scenarios cannot be listed")
-                        self.assertNotRegex(offline.getvalue() + refusal + fx.status()["next_step"], r"secret|s1\.md")
+                        self.assert_listing_unavailable(fx)
+                        self.assertNotRegex(offline.getvalue() + refusal, r"secret|s1\.md")
                     self.assertIn("documents_unverifiable", offline.getvalue())
                     self.assertIn("define handoff gate failed closed: the hidden scenario directory could not be read", refusal)
                     self.assertEqual((fx.status(), _handoff(card)), (shown, []), "nothing but the read had failed")
             unstamp_define(card)
-            self.assertEqual((fx.status(), _handoff(card)), (shown, []))
+            self.assertEqual(fx.status(), shown)
+            self.assertIn("must generate", _handoff(card)[0])
             with interrupted_listing(private, mock.Mock(side_effect=PermissionError(13, "denied", "/secret/s1.md"))):
-                unread = fx.status()
-                code, out, err = fx.review()
+                self.assert_listing_unavailable(fx)
                 self.assertIn("define handoff gate failed closed", _handoff(card)[0])
-            self.assertEqual((unread["ok"], set(unread), code, out), (False, {"ok", "error"}, 1, ""),
-                             "an older plan is unknown then, not a result to correct")
-            self.assertIn("the plan's state is unknown", unread["error"])
-            self.assertNotRegex(unread["error"] + err, r"secret|s1\.md|Count is one")
-            self.assertEqual((fx.status(), _handoff(card)), (shown, []))
+                self.assertNotRegex(fx.review()[2], r"secret|s1\.md|Count is one")
+            self.assertEqual(fx.status(), shown)
 
     def test_a_plan_revision_keeps_the_format_of_its_workstream(self):
         from tests._repo_fixtures import unstamp_define
 
         for older in (False, True):
             with self.subTest(older=older), self.started() as (fx, card):
-                if older:
-                    unstamp_define(card)
+                from tests._repo_fixtures import _complete
                 fx.policy("ask")
                 fx.write(COUNT_SPEC, COUNT_CONTRACT)
-                fx.complete(card)
+                self.assertEqual(_handoff(card), [])
+                _complete(card, None)
+                if older:
+                    unstamp_define(card)
                 sent = fx.request()
                 self.assertTrue(sent["ok"], sent)
                 revision, body = sent["revision_card_id"], self.body(sent["revision_card_id"])
-                self.assertEqual((outputs.CONTRACT_STAMP in body, "Also write" in body), (not older, older))
-                fx.write(COUNT_SPEC, COUNT_CONTRACT.replace("is one", "is two"))
-                self.assertEqual(_handoff(revision), [] if older else ["acceptance_differs"])
-                if older:
-                    continue
-                fx.write(COUNT_SPEC, COUNT_CONTRACT)
+                self.assertEqual((outputs.CONTRACT_STAMP in body, "Also write" in body), (True, False))
+                _claim(revision)
+                revised = COUNT_SPEC.replace("Design note A.", "Design note B.")
+                fx.write(revised, COUNT_CONTRACT.replace("is one", "is two"))
+                self.assertEqual(_handoff(revision), ["acceptance_differs"])
+                fx.write(revised, COUNT_CONTRACT)
                 self.assertEqual(_handoff(revision), [])
                 os.utime(fx.dir / "acceptance.md", (1, 1))
-                fx.complete(revision)
-                fx.not_ready(self, "acceptance.md is older than")
+                _complete(revision, None)
+                shown = fx.status()
+                self.assertEqual(shown["state"], "awaiting")
                 self.assertEqual(_render(fx.dir), 0)
-                self.assertEqual(fx.status()["state"], "awaiting", "unchanged bytes still count only when delivered again")
+                self.assertEqual(fx.status(), shown, "file times cannot change the submitted version")
 
     def test_an_amendment_keeps_the_format_and_its_promise(self):
         from factonio.config.config import acceptance_file_path, holdout_dir_path, spec_file_path
@@ -899,7 +918,8 @@ class TestGeneratedContractOnCards(unittest.TestCase):
             with self.subTest(stamp=stamp), isolated_hermes_home(stores=True) as home:
                 limit._register(home, max_retries=1)
                 tools = limit._tools()
-                original = limit._define_card()
+                with mock.patch.multiple(limit, SPEC=COUNT_SPEC, ACCEPTANCE=COUNT_CONTRACT):
+                    original = limit._define_card()
                 original["body"] = original["body"].replace("- Mode:", f"{stamp}- Mode:")
                 spec, acceptance = spec_file_path(limit.WS), acceptance_file_path(limit.WS)
                 unit = holdout_dir_path(limit.WS) / "u1"
@@ -913,16 +933,14 @@ class TestGeneratedContractOnCards(unittest.TestCase):
                 self.assertTrue(made["ok"], made)
                 body = limit._cards()[made["task_id"]]["body"]
                 self.assertEqual(ra.parse_promise_digest(body), ra.promise_digest(COUNT_SPEC))
-                self.assertEqual(body.count(outputs.CONTRACT_STAMP), 1 if stamp else 0)
+                self.assertEqual(body.count(outputs.CONTRACT_STAMP), 1)
+                _claim(made["task_id"])
                 self.assertIn(f"- Hidden Holdout directory: `{unit}`\n", body)
                 (holdout_dir_path(limit.WS) / "other").mkdir()
                 (holdout_dir_path(limit.WS) / "other" / "late-count.md").write_text("Private.\n")
                 two = COUNT_SPEC.replace("- Run: count", "- Run: recount")
                 spec.write_text(two)
-                self.assertEqual(_handoff(made["task_id"]), ["acceptance_differs"] if stamp else [])
-                if not stamp:
-                    self.assertNotIn("define_outcomes.py", body)
-                    continue
+                self.assertEqual(_handoff(made["task_id"]), ["acceptance_differs"])
                 done = subprocess.run(["sh", "-c", _render_command(body)], cwd=home, capture_output=True, timeout=60, check=False)
                 self.assertEqual((done.returncode, _handoff(made["task_id"])), (0, []))
                 spec.write_text(two.replace("note A", "late-count.md"))

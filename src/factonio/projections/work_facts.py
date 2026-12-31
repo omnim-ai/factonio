@@ -13,7 +13,7 @@ from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
 from ..metrics.workstream_closure import SETTLED_CHANGE_STATES
 from ..metrics.workstream_summary import change_lifecycle
 from ..metrics.workstream_summary.core import list_or_empty, norm_phase
-from .dependencies import names_task_dag, planned_entries
+from .dependencies import planned_entries
 from .pins import cards_digest, digest
 from .workstream_units import WorkstreamFacts, epoch_ms
 
@@ -21,13 +21,13 @@ Card = Mapping[str, Any]
 
 
 def plan_state(plan: Optional[Mapping[str, Any]], planned_units: Optional[int], started: int,
-               spec_text: Optional[str], readable: bool) -> str:
+               spec_text: list[dict[str, Any]] | None, readable: bool) -> str:
     """``unreadable`` (the specification exists but could not be read), ``left`` (a planned Unit has not started),
     ``complete`` (every planned Unit started), ``absent`` (no plan was ever written) or ``unproven`` (a plan exists
     but does not match the started Units, whatever a planned count says)."""
     if not readable:
         return "unreadable"
-    if plan is None and spec_text is not None and names_task_dag(spec_text):
+    if plan is None and spec_text is not None:
         return "unproven"
     unstarted = plan is not None and any(node["unit_key"] is None for node in plan["nodes"])
     if unstarted or (planned_units is not None and planned_units > started):
@@ -91,7 +91,7 @@ def _is_started(unit: Mapping[str, Any]) -> bool:
 
 
 def work_facts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], snapshots: Any, live_checks: bool,
-               plan: Optional[Mapping[str, Any]], planned_units: Optional[int], spec_text: Optional[str],
+               plan: Optional[Mapping[str, Any]], planned_units: Optional[int], spec_text: list[dict[str, Any]] | None,
                spec_readable: bool) -> dict[str, Any]:
     """``{live, running, settled, unconfirmed, plan, planned, cards}`` of one Workstream. ``live``: a Card is not finished or a check
     runs; ``settled``: at least one Unit started, and every started Unit and every other Change is confirmed merged or
@@ -112,7 +112,8 @@ def reviewed_digest(facts: WorkstreamFacts, units: Sequence[Mapping[str, Any]], 
     and its plan as written. Nothing of another Workstream, a Repository setting or the time of a read is in it."""
     runs = [[card, [[r.get(k) for k in ("id", "outcome", "ended_at", "head_sha", "verdict")] for r in own]] for card, own in facts.runs.items()]
     changes = [[u["key"], change_lifecycle(u, facts.meta.get("change_gates")), sorted(str(c.get("id")) for c in u["cards"])] for u in units]
-    return digest([facts.version, closed, facts.meta.get("mode"), facts.meta.get("planned_units"), facts.spec_text, facts.spec_readable,
+    return digest([facts.version, closed, facts.meta.get("mode"), facts.meta.get("planned_units"),
+                   facts.meta.get("plan_version"), facts.spec_text, facts.spec_readable,
                    cards_digest(facts.cards), sorted(runs, key=lambda r: r[0]), sorted(changes, key=lambda c: c[0])])
 
 

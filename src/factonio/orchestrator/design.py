@@ -106,7 +106,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
 
     admitted = None
     if replay is None:
-        admitted = admit_design(repo, workstream)
+        admitted = admit_design(repo, workstream, board)
     else:
         admit_replay(repo, workstream, board, replay, "Design")
     if design_info["configured"] == "claude-design" and not design_info["claude_available"]:

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start, write_spec
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -40,7 +40,8 @@ def _register(home: Path, *, specs: tuple[str, ...] = (), **kw: Any) -> Path:
     local = home / "dev" / "svc"
     (local / ".git").mkdir(parents=True, exist_ok=True)
     add_repo(REPO, local_path=str(local), clone=False, inspect_remote=False, **kw)
-    write_spec(*specs)
+    record_start(WS, REPO)
+    write_spec(*specs, repository=REPO)
     return local
 
 
@@ -70,6 +71,7 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
     from factonio import trail
 
     for workstream in sorted({card[2] for card in cards}):
+        record_start(workstream, REPO)
         trail.record_transition("start_workstream", workstream=workstream, phase="build", why="seed", result="spawned")
     with connect_closing(db_path=_board()) as conn:
         for i, (card_id, title, workstream, status, meta) in enumerate(cards):
@@ -207,6 +209,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             self.assertEqual(ev["unit"], "api-guards")
             self.assertNotIn("retry_decision_id", ev)
             self.assertNotIn("closed_workstream_override", ev)
+            record_start("acme-svc-legacy", REPO)
             legacy = spawn_build_card(REPO, "acme-svc-legacy", "Unit B", "Do B")
             self.assertNotIn("unit", legacy)
             self.assertNotIn("- Unit:", _tasks()[legacy["task_id"]]["body"])
@@ -226,6 +229,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             _register(home)
             for i, (title, expected) in enumerate(cases.items()):
                 with self.subTest(title=title):
+                    record_start(f"acme-svc-t{i}", REPO)
                     res = spawn_build_card(REPO, f"acme-svc-t{i}", title, "Do")
                     self.assertEqual(_tasks()[res["task_id"]]["title"], expected)
                     self.assertEqual(_rows("spawn_build", f"acme-svc-t{i}")[0]["why"], title.strip())
@@ -240,6 +244,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
                 res = spawn_build_card(REPO, WS, "Unit A", "Do A")
             self.assertIn("- Max retries: `5`\n", _tasks()[res["task_id"]]["body"])
             with mock.patch("factonio.orchestrator.get_repo", return_value={**repo, "max_retries": None}):
+                record_start(f"{WS}-b", REPO)
                 res = spawn_build_card(REPO, f"{WS}-b", "Unit B", "Do B")  # a first Build: no Retry budget needed
             self.assertIn("- Max retries: `3`\n", _tasks()[res["task_id"]]["body"])
 
@@ -338,6 +343,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             res = spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
             self.assertIs(_rows("spawn_build")[0]["evidence"]["closed_workstream_override"], True)
             # The override is only recorded when it was actually needed.
+            record_start("acme-svc-open", REPO)
             open_ws = spawn_build_card(REPO, "acme-svc-open", "U", "Do", allow_closed_workstream=True)
             ev = {r["card_id"]: r["evidence"] for r in _rows("spawn_build")}
             self.assertNotIn("closed_workstream_override", ev[open_ws["task_id"]])
@@ -376,6 +382,7 @@ class TestSpawnDesignGuard(unittest.TestCase):
             res = spawn_design_card(REPO, WS, title="Late design", allow_closed_workstream=True)
             self.assertTrue(res["ok"])
             self.assertIs(_rows("spawn_design")[0]["evidence"]["closed_workstream_override"], True)
+            record_start("acme-svc-fresh", REPO)
             fresh = spawn_design_card(REPO, "acme-svc-fresh", title="Design")
             ev = {r["card_id"]: r["evidence"] for r in _rows("spawn_design")}
             self.assertNotIn("closed_workstream_override", ev[fresh["task_id"]])

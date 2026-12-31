@@ -239,8 +239,8 @@ class WorkstreamFacts:
     gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
     human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
-    spec_text: Optional[str] = None  # the workstream's own `spec.md` (`workstream_grains.spec_input`); None: absent
-    spec_readable: bool = True  # False: that `spec.md` exists but could not be read, so ``spec_text`` proves nothing
+    spec_text: list[dict[str, Any]] | None = None  # recorded Units; absent before submission
+    spec_readable: bool = True  # False when the ledger or one of its public documents is unreadable
     name_readable: bool = True  # False: `summaries.db`, which keeps its display name, exists but could not be read
     done_id: Optional[str] = None  # `metrics.workstream_closure.done_in_force`
     runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first

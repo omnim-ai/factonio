@@ -112,7 +112,7 @@ REASONS = {
     "commands not approved": r"no owner approval is recorded", "commands changed": r"commands changed since the owner approved",
     "pass with a finding": r"1 check\(s\) failed.\s+- pass allows no blocking finding",
     "unknown verdict": r"1 check\(s\) failed.\s+- verdict must be",
-    "terms moved": r"changed since it was shown", "needs a note": r"why is required", "already answered": r"Already answered",
+    "terms moved": r"changed since it was shown|This question was withdrawn", "needs a note": r"why is required", "already answered": r"Already answered",
 }
 
 
@@ -157,6 +157,25 @@ class Offer:
         pins = {k: "0" * len(v) if isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) else v for k, v in self.action["pins"].items()}
         assert pins != self.action["pins"], self.action
         return replace(self, action={**self.action, "pins": pins})
+
+
+@contextlib.contextmanager
+def nothing_is_asked() -> Iterator[None]:
+    """The process is gone each time it is about to ask the owner something. Everything before that is recorded."""
+    from factonio import ledger
+
+    real = ledger.append
+
+    def append(stream: str, write: Callable[[list[Any]], list[Any]]) -> Any:
+        def cut(events: list[Any]) -> list[Any]:
+            new = write(events)
+            if any(e.type == "decision.asked" for e in new):
+                raise ledger.LedgerUnavailable("The process is gone.")
+            return new
+        return real(stream, cut)
+
+    with mock.patch.object(ledger, "append", append):
+        yield
 
 
 def _host(call: Callable[[Any, Any], Any]) -> Any:
@@ -338,8 +357,9 @@ class World:
         assert code == 200, inbox
         found = [a for item in inbox["items"] if workstream in ("", item["workstream"]) for a in item["actions"]]
         if workstream:
-            shown = self.api("GET", f"/v2/workstreams/{workstream}")[1]
-            found += [*shown["actions"], *(a for unit in shown["units"] for a in unit["actions"])]
+            code, shown = self.api("GET", f"/v2/workstreams/{workstream}")
+            if code == 200:  # its page is made from its Cards; a question must reach the inbox without them
+                found += [*shown["actions"], *(a for unit in shown["units"] for a in unit["actions"])]
         return [a for i, a in enumerate(found) if a not in found[:i]]
 
     def ask(self, kind: str, workstream: str = "", **pins: Any) -> dict[str, Any]:
@@ -610,6 +630,14 @@ class Work:
         assert old in text, text
         spec.write_text(text.replace(old, new), encoding="utf-8")
         self.render()
+
+    def replan(self, value: int, goal: str) -> None:
+        """Another plan is asked for in this Workstream, and Define finishes it."""
+        title = self.cards("define")[0].title.partition("] ")[2]  # the same title is the same Workstream
+        asked = self.w.tool("factonio_start", repo=self.w.name, request=goal, mode="feature", title=title)
+        assert asked.get("ok") and asked["workstream"] == self.id, asked
+        done = self.define(value, goal=goal)
+        assert done.get("ok"), done
 
     def define(self, value: int = 2, *, goal: str = "app.VALUE is 2.", hidden: str = "Given VALUE is 1. Then it is 2.\n",
                units: tuple[str, ...] = ("value",), **report: Any) -> dict[str, Any]:

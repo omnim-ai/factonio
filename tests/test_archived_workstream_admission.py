@@ -236,6 +236,8 @@ class TestArchivedWorkstreamRefusesEverySurface(unittest.TestCase):
                 live = _create(conn, "[define] still live", skill="factonio:define")
                 kb.archive_task(conn, ctx["queued"])
                 _create(conn, "[define] other", ws=OTHER, skill="factonio:define")
+            from tests._env import record_start
+            record_start(OTHER, ctx["slug"])
             res = _tool("spawn_build", repo=ctx["slug"], workstream=WS, title="t", body="b")
             self.assertTrue(res["ok"], res)
             with _board() as conn:

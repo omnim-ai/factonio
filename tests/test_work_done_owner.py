@@ -19,7 +19,8 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests.test_v2_workstreams import API, _client
-from tests.test_work_active import DAG, REPO, _build, _insert, _merge, _start, _store
+from tests._repo_fixtures import seed_plan
+from tests.test_work_active import DAG, ONE, REPO, _build, _insert, _merge, _start, _store
 from tests.test_work_done_review import _row, rows_read
 
 from factonio import trail  # isort: skip
@@ -174,9 +175,14 @@ class TestConfirm(Owner):
 class TestChangedSince(Owner):
     """One change between the review and the write each: its own outcome and reason, and every peer still closed."""
 
-    def after(self, change: Callable[[Path], Any], outcome: str, reason: Optional[str], *, count: int = 0) -> None:
+    def after(self, change: Callable[[Path], Any], outcome: str, reason: Optional[str], *, count: int = 0,
+              planned: bool = False) -> None:
         """``count``: the Done decisions of ``fin-b`` afterwards."""
         with self.store() as home:
+            if planned:
+                with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+                    conn.execute("UPDATE tasks SET body = ? WHERE id = 't_fin-b'", ("- Unit: `core`\n",))
+                seed_plan("fin-b", ONE)
             review = self.review()
             undo = change(home)
             try:
@@ -219,20 +225,15 @@ class TestChangedSince(Owner):
 
         self.after(pause, "changed", "It is paused.")
 
-    def _plan(self, text: str) -> Callable[[Path], Any]:
-        def write(home: Path) -> None:
-            spec = home / "plugin-data" / "factonio" / "runs" / "fin-b" / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text(text, encoding="utf-8")
-        return write
-
     def test_a_plan_with_more_to_do_or_only_other_words(self) -> None:
-        self.after(self._plan(DAG), "changed", "Its plan does not match the started Units.")
-        self.after(self._plan("# Goals\nNo list of Units.\n"), "changed", f"It changed since the review. {STILL}")
+        self.after(lambda _: seed_plan("fin-b", DAG), "changed", "Its plan does not match the started Units.")
+        for revised in (ONE.replace("the core", "the revised core"), ONE.replace("# T\n", "# T\nA different promise.\n")):
+            with self.subTest(revised=revised):
+                self.after(lambda _, spec=revised: seed_plan("fin-b", spec),
+                           "changed", f"It changed since the review. {STILL}", planned=True)
 
     def test_a_plan_that_cannot_be_read(self) -> None:
-        self.after(lambda home: (home / "plugin-data" / "factonio" / "runs" / "fin-b" / "spec.md").mkdir(parents=True),
-                   "unreadable", "Its plan could not be read.")
+        self.after(lambda _: seed_plan("fin-b", ONE).unlink(), "unreadable", "Its plan could not be read.", planned=True)
 
     def test_a_change_that_reopens(self) -> None:
         with self.store() as home:
@@ -437,7 +438,7 @@ class TestRepeats(Owner):
             for name, number in (("fin-b", 978), ("fin-c", 979)):  # both reopened, and the plan of the second is unreadable
                 _insert(home, name, [_build(f"t_more_{name}", number)])
                 _merge(name, number)
-            (home / "plugin-data" / "factonio" / "runs" / "fin-c" / "spec.md").mkdir(parents=True)
+            seed_plan("fin-c", DAG).unlink()
             before = _dump(home)
             with mock.patch.object(api._projection_workstreams, "load_scope", read):
                 body = self.confirm(review)

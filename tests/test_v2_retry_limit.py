@@ -17,7 +17,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio import ledger, trail  # noqa: E402
-from factonio.config.config import spec_file_path  # noqa: E402
+from tests.test_repair_start import kept_spec, replace_plan  # noqa: E402
 from factonio.orchestrator import actions, decisions, repair_questions, retry_limit  # noqa: E402
 from factonio.projections import memo, retry_limit as rl  # noqa: E402
 from tests._promise_world import _in_terminal  # noqa: E402
@@ -844,7 +844,10 @@ class TestSidebarRetryWrite(_Case):
         for choice in ("different_approach", "spec_conflict"):
             with self.subTest(choice=choice), self.home():
                 self.ready(recommendation="ADVICE")
+                from tests.test_retry_limit import _submit_amendment
                 did = self.record(choice, note=self.ORDER)
+                self.assertIn(self.started(did), self.build()["error"])
+                _submit_amendment(self.started(did))
                 self.assertEqual(self.build()["retry_limit"]["awaiting"], "amendment")
                 body = _cards()[self.started(did)]["body"]
                 for text in (did, "ADVICE", *self.ORDER.splitlines()):
@@ -1072,7 +1075,7 @@ class TestSidebarRetryWrite(_Case):
             "recorded round": lambda: trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify",
                                                          card_id="t_b2", evidence={"unit": "u1", "head_sha": SHA2}),
             "restack": self.restack, "rebase": self.rebase, "parent landing": self.parent_landing,
-            "mode": lambda: _mode("quick"), "Specification": lambda: spec_file_path(WS).write_text("# Changed\n", encoding="utf-8"),
+            "mode": lambda: _mode("quick"), "Specification": lambda: replace_plan(WS),
             "Retry limit": lambda: update_repo(REPO, actor="human", max_retries=2),
         }
 
@@ -1082,14 +1085,60 @@ class TestSidebarRetryWrite(_Case):
                 cid = self.ready()
                 body = _pins(self.api.offers()["different_approach"])
                 self.changes(cid)[name]()
+                before = ledger.read(WS)
                 self.refused(body)
+                if name == "Specification":
+                    self.assertEqual(ledger.read(WS), before)
+                    from factonio.orchestrator.handoffs import check_questions
+                    check_questions()
+                    fresh = self.api.offers()["different_approach"]
+                    self.assertNotEqual(fresh["pins"]["question"], body["question"])
+
+    def test_a_new_plan_with_the_same_specification_still_needs_a_fresh_repair_choice(self):
+        from factonio.orchestrator.handoffs import check_questions
+        from tests._repo_fixtures import complete_define
+        from tests.test_retry_limit import ACCEPTANCE, SPEC
+
+        with self.home():
+            self.ready()
+            body = _pins(self.api.offers()["different_approach"])
+            original = kept_spec(WS)
+            complete_define(WS, "t_new_definition", seeded=(SPEC, ACCEPTANCE), has_ui=False)
+            self.assertEqual(kept_spec(WS), original)
+            before = ledger.read(WS)
+            self.refused(body, 409)
+            self.assertEqual(ledger.read(WS), before)
+            check_questions()
+            fresh = self.api.offers()["different_approach"]
+            self.assertNotEqual(fresh["pins"]["question"], body["question"])
 
     def test_conflict_when_any_reviewed_fact_is_replaced_just_before_the_append(self):
         for name in self.changes(""):
             with self.subTest(name), self.home():
                 cid = self.ready()
                 body = _pins(self.api.offers()["different_approach"])
-                self.moved_after_validation(body, self.changes(cid)[name])
+                if name == "Specification":
+                    # A submitted plan changes the ledger itself. The conditional append
+                    # must now refuse the answer, not commit it and refuse delivery later.
+                    from factonio.orchestrator.handoffs import check_questions
+                    before = kept_spec(WS)
+                    replaced: list[ledger.Event] = []
+
+                    def move(*args: Any, prepare: Any = decisions._prepare_answer, snapshot: list[ledger.Event] = replaced) -> Any:
+                        prepared = prepare(*args)
+                        replace_plan(WS)
+                        snapshot.extend(ledger.read(WS))
+                        return prepared
+
+                    with mock.patch.object(decisions, "_prepare_answer", move):
+                        self.refused(body, 409)
+                    self.assertNotEqual(kept_spec(WS), before)
+                    self.assertEqual(ledger.read(WS), replaced)
+                    # No answer was committed. The next turn, not the refused
+                    # press or an Inbox read, must replace the stale question.
+                    check_questions()
+                else:
+                    self.moved_after_validation(body, self.changes(cid)[name])
                 if name in {"assessment rerun", "option evidence", "mode", "Specification", "Retry limit"}:
                     [fresh] = self.api.inbox()
                     self.assertNotEqual(fresh["actions"][0]["pins"]["question"], body["question"])
@@ -1163,8 +1212,15 @@ class TestSidebarRetryWrite(_Case):
                 self.refused(body, 503)
             with mock.patch.object(repair_questions, "read_retry_records", return_value=mock.Mock(reruns=None)):
                 self.refused(body, 503)
-            spec_file_path(WS).write_bytes(b"\xff not text")
-            self.refused(body, 503)
+            spec = kept_spec(WS)
+            saved = spec.rename(spec.with_suffix(".saved"))
+            try:
+                spec.write_bytes(b"\xff not text")
+                before = ledger.read(WS)
+                self.refused(body, 503)
+                self.assertEqual(ledger.read(WS), before)
+            finally:
+                saved.replace(spec)
             board = os.environ["HERMES_KANBAN_DB"]
             os.rename(board, f"{board}.gone")
             try:

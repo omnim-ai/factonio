@@ -19,8 +19,8 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
    - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Design or Build starts until you approve its exact plan. This covers a Design Arena, further Units, stacked Builds and Retries. A Define Arena can still write the plan. Quick and skip-Define starts are refused.
      - Read the plan and question with `hermes factonio plan review <repo> <workstream>`. Answer in Desktop or with `hermes factonio decide <question> --option approve_plan|hold_plan|change_plan [--note <text>]`.
      - Hold keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan and tells the driving session to continue.
-     - Requesting changes requires a note. One new Define Card gets your note, the original request and the obligations of its mode. If paused, delivery waits for resume. New Design and Build work waits until you approve the replacement, even if its text is the same. No Retry is spent.
-     - Any edit to `spec.md` or `acceptance.md`, a new Define result, or turning the setting off and on needs a fresh approval.
+     - Requesting changes requires a note. One new Define Card gets your note, the original request and the obligations of its mode. If paused, delivery waits for resume. New Design and Build work waits until you approve the replacement. Your request stands even if plan approval is turned off before Define gets it. Define cannot return the same plan: it changes it, or blocks its Card and says why. No Retry is spent.
+     - A new request for a plan stops new work on the old plan immediately. Editing `spec.md` or `acceptance.md` does not replace the record. A new version or turning approval off and on needs fresh approval.
 2. **Design, optional (`factonio:design`)** runs for UI (`has_ui: true` or on request). `design_provider: hermes` (default) builds HTML/CSS previews, `claude-design` uses the `claude` CLI, `design_provider: off` skips it.
    - Answer the Design question with `approve_design` or `change_design`. The latter starts one revised Design with your required note.
    - A UI plan goes plan, then Design, then Build:
@@ -109,7 +109,7 @@ python3 -B tools/define_outcomes.py check DIR    # compare the pair, write nothi
 - **Content:** the Goals and acceptance criteria, Non-goals and Verification commands sections of `spec.md`, byte for byte and in that order.
 - **Accepted `spec.md`:** a `# Title` line, then `## Goals and acceptance criteria`, `## Non-goals`, `## Technical approach`, `## Verification commands` and `## Task DAG`, once each and with content. `## Failing Regression Test`, `## Verification Gap Analysis` and `## Arena Synthesis` may be added and stay out of the contract. No other level-2 heading is accepted: no other line may start with exactly two `#`, code blocks included. `### Use cases` and other `###` or deeper headings are fine.
 - **Refusal:** exit 1 with a reason that quotes neither the documents nor a path. The previous `acceptance.md` stays as it was.
-- **Handoff and plan review:** both refuse a pair that is not exactly this, even when each document looks valid alone, and repair nothing. Agreement approves nothing: promise and plan approvals still apply.
+- **Handoff and plan review:** Define refuses a mismatched pair and records the checked documents before the Card closes. Review reads only the retained copies and refuses a fingerprint mismatch. Promise and plan approvals still apply.
 - **Assigned rounds:** a Behavior Check keeps the version it was assigned.
 
 ### Typed definition (offline preview)

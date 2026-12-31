@@ -12,7 +12,8 @@ from typing import Any
 from unittest import mock
 
 from factonio import ledger
-from tests._promise_world import SESSION, Offer, Work, World, world
+from factonio.config.config import contract_version_path
+from tests._promise_world import SESSION, Offer, Work, World, nothing_is_asked, world
 
 NOTE = "Keep it small."
 
@@ -109,10 +110,10 @@ class TestPlans(ChoiceCase):
         w.tick()
         self.assertEqual(self.work(j), ["define", "define"])
 
-    def test_a_plan_changed_after_it_was_shown_is_asked_about_again(self) -> None:
+    def test_a_plan_replaced_after_it_was_shown_is_asked_about_again(self) -> None:
         w, j = self.planned()
         shown = w.offers(j.id, "plan")["approve"]
-        j.edit_plan("No other constant changes.", "OTHER may change.")
+        j.replan(9, "app.VALUE is 9.")
         self.assertEqual(self.pressed(w, shown), 409)
         self.assertEqual(self.made(j), [])
         w.tick()
@@ -200,7 +201,7 @@ class TestItHoldsWhenThingsGoWrong(ChoiceCase):
     def test_a_question_that_could_not_be_asked_is_asked_later(self) -> None:
         for kind, (_, choices) in self.KINDS.items():
             with self.subTest(kind=kind):
-                gone = mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("The process is gone."))
+                gone = nothing_is_asked()
                 if kind == "plan":
                     w: World = self.enterContext(world())
                     self.assertEqual(w.owner_types("plan", "policy", w.name, "--set", "ask")["exit"], 0)
@@ -217,22 +218,6 @@ class TestItHoldsWhenThingsGoWrong(ChoiceCase):
                     w.tick()
                 self.assertEqual(set(w.offers(j.id, kind)), choices)
                 self.assertEqual([about for _, about in w.waiting()].count(kind), 1)
-
-    def test_an_edit_to_what_the_owner_was_shown_is_noticed_by_the_next_turn(self) -> None:
-        """A change of the goals is asked about again. Acceptance that no longer fits what Define finished cannot be approved at all."""
-        for name, again in (("spec.md", {"approve", "hold", "send back"}), ("acceptance.md", set())):
-            with self.subTest(name=name):
-                w, j = self.planned()
-                old = w.offers(j.id, "plan")["approve"]
-                w.tick()
-                self.assertEqual(w.offers(j.id, "plan")["approve"].action["pins"], old.action["pins"], "nothing changed, nothing asked")
-                file = j.folder() / name
-                file.write_text(file.read_text(encoding="utf-8") + "\nOne more condition.\n", encoding="utf-8")
-                w.tick()
-                now = w.offers(j.id, "plan")
-                self.assertEqual(set(now), again)
-                self.assertNotIn(old.action["pins"]["question"], [o.action["pins"]["question"] for o in now.values()])
-                self.assertEqual(self.pressed(w, old), 409)
 
     def test_whoever_runs_the_work_hears_when_the_revision_ends(self) -> None:
         for kind, (role, _) in self.KINDS.items():
@@ -283,14 +268,16 @@ class TestItHoldsWhenThingsGoWrong(ChoiceCase):
         for broken, other in ((j, k), (k, j)):
             with self.subTest(broken=broken.id):
                 shown = w.offers(other.id, "plan")["approve"].action["pins"]["question"]
-                file = other.folder() / "spec.md"
-                broken.folder().chmod(0)
+                plan = [e for e in ledger.read(broken.id) if e.type == "plan.submitted"][-1]
+                kept = contract_version_path(broken.id, plan.data["documents"]["spec.md"])
+                mode = kept.stat().st_mode
+                kept.chmod(0)
                 try:
-                    file.write_text(file.read_text(encoding="utf-8") + "\nOne more condition.\n", encoding="utf-8")
+                    other.replan(9, "app.VALUE is 9.")
                     w.tick()
                     now = w.offers(other.id, "plan")
                 finally:
-                    broken.folder().chmod(0o700)
+                    kept.chmod(mode)
                 self.assertIn("approve", now, "it is asked again")
                 self.assertNotEqual(now["approve"].action["pins"]["question"], shown)
 

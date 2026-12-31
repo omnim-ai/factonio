@@ -379,7 +379,12 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertNotIn("Names the gate that should have caught it", body)
             workstream = started["workstream"]
 
+            from tests._repo_fixtures import _complete, _set_repo_field, complete_define
+            _set_repo_field("acme-sample", design_approval="auto")
+            complete_define(workstream, started["task_id"], example=True, has_ui=False)
             design = spawn_design_card("acme/sample", workstream, provider="hermes", parents=[started["task_id"]])
+            (Path(design["design_dir"]) / "DESIGN.md").write_text("# Design\n")
+            _complete(design["task_id"], None)
             impl = spawn_build_card("acme/sample", workstream, "Idempotency keys", "Dedupe by delivery id")
             ver = spawn_verification_pair("acme/sample", workstream, 21, impl_card_id=impl["task_id"], head_sha="abc1234def",
                                           pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
@@ -554,7 +559,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena",
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
             "skill_eval", "update_specialist_policy", "role_drift", "spawn_assessment",
-            "spawn_amendment", "spawn_revision", "workstream_board",
+            "workstream_board",
             "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation",
             "merge_only_request", "rerun_specialist", "specialist_result"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",

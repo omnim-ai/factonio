@@ -68,9 +68,8 @@ def handoff_candidates() -> list[Any]:
             f"SELECT {WORKSTREAM_SELECT}, id, (SELECT max(id) FROM task_runs WHERE task_id=tasks.id), "
             "CASE WHEN status != 'done' THEN (SELECT max(id) FROM task_events WHERE task_id=tasks.id "
             "AND kind IN ('blocked','block_loop_detected')) END, "
-            "CASE WHEN status='done' AND skills LIKE '%factonio:define%' THEN 'plan' "
-            "WHEN status='done' AND skills LIKE '%factonio:design%' THEN 'design' END FROM tasks WHERE "
-            "(status='done' AND (skills LIKE '%factonio:assess%' OR skills LIKE '%factonio:define%' "
+            "CASE WHEN status='done' AND skills LIKE '%factonio:design%' THEN 'design' END FROM tasks WHERE "
+            "(status='done' AND (skills LIKE '%factonio:assess%' "
             "OR skills LIKE '%factonio:design%')) OR (status IN ('blocked','triage') "
             "AND block_kind='needs_input' AND skills LIKE '%factonio:%') ORDER BY rowid"
         ).fetchall()

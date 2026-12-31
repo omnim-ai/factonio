@@ -241,8 +241,10 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
             add_repo("acme/app", local_path=str(repo), clone=False, inspect_remote=False)
             define = start_workstream("acme/app", "Reject empty bodies", session_id="s")
             quick = start_workstream("acme/app", "Quick fix", mode="quick", session_id="s")
-            design = spawn_design_card("acme/app", define["workstream"], title="UI", brief="b", session_id="s")
+            from tests._repo_fixtures import complete_define
+            complete_define(define["workstream"], define["task_id"], example=True, has_ui=False)
             build = spawn_build_card("acme/app", define["workstream"], "Unit", "Body", session_id="s")
+            design = spawn_design_card("acme/app", define["workstream"], title="UI", brief="b", session_id="s")
             with connect_closing() as conn:
                 tasks = {n: kb.get_task(conn, r["task_id"])
                          for n, r in (("define", define), ("quick", quick), ("design", design), ("build", build))}

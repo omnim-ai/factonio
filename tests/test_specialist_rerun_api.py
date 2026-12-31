@@ -126,7 +126,8 @@ def _reviewed(fx: rr.Fx) -> None:
 
 def _second_repository(fx: rr.Fx, max_retries: int) -> None:
     """A later Unit ``u2`` of the same Workstream, built in another Repository with its own Retry limit."""
-    from factonio.orchestrator import spawn_build_card
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
     from factonio.repos import add_repo
 
     (fx.home / "two").mkdir()
@@ -134,7 +135,11 @@ def _second_repository(fx: rr.Fx, max_retries: int) -> None:
     _git(repo, "branch", "-m", "feat", "feat2")
     add_repo("acme/two", local_path=str(repo), clone=False, inspect_remote=False, max_retries=max_retries)
     approve_test_repo("acme/two")
-    build = spawn_build_card("acme/two", rr.WS, "U2", "body", unit="u2")["task_id"]
+    # A foreign Card on the same board must not change the first Repository's budget.
+    # Its Workstream's recorded start does not authorize a Build in acme/two.
+    with connect_closing() as conn:
+        build = kb.create_task(conn, title="[build] U2", tenant=rr.WS, assignee="factonio", skills=["factonio:build"],
+                               body="## Factonio Build Card\n- Repository: `acme/two`\n- Unit: `u2`\n")
     _complete(build, None, repo="acme/two", branch="feat2", head_sha=head)
 
 

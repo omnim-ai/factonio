@@ -67,7 +67,9 @@ class DesktopPlanCases(unittest.TestCase):
         w, j = self.planned()
         first = w.offers(j.id, "plan")["approve"].action
         w.tick()
-        j.edit_plan("No other constant changes.", "OTHER may change.")
+        change = w.offers(j.id, "plan")["send back"].action
+        self.assertEqual(w.press(change, note="Make it nine.")[0], 201)
+        self.assertTrue(j.define(9, goal="app.VALUE is 9.")["ok"])
         w.tick()
         second = w.offers(j.id, "plan")["approve"].action
         for pin in ("question", "digest"):

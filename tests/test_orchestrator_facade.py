@@ -16,8 +16,8 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests import test_merge_only_build as mo
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
-from tests._repo_fixtures import _git, _trail_rows
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import _git, _trail_rows, complete_define
 
 SUBMODULES = (
     "command_owner", "command_questions", "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
@@ -25,7 +25,7 @@ SUBMODULES = (
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "review_questions", "run_documents", "driver",
     "plan_review", "plan_checkpoint", "plan_questions", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
     "delivery", "land_questions", "merge_only", "mechanical_stamp", "worker_questions", "actions", "decisions", "handoffs", "publish_questions",
-    "specialist_rerun", "rerun_target", "amendment_history",
+    "specialist_rerun", "rerun_target", "plan_submission",
 )
 SEAMS = {
     "review_rerun", "ReviewForgeUnproven",
@@ -339,8 +339,12 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
                     mock.patch.object(orchestrator, "_format_impl_verification_contract", return_value="") as contract:
                 started = orchestrator.start_workstream("acme/svc", "req", session_id="s")
                 workstream = started["workstream"]
-                write_spec(workstream)
-                orchestrator.spawn_design_card("acme/svc", workstream, session_id="s")
+                complete_define(workstream, started["task_id"], example=True, has_ui=False)
+                from tests._repo_fixtures import _complete, _set_repo_field
+                _set_repo_field("acme-svc", design_approval="auto")
+                design = orchestrator.spawn_design_card("acme/svc", workstream, session_id="s")
+                (Path(design["design_dir"]) / "DESIGN.md").write_text("# Design\n")
+                _complete(design["task_id"], None)
                 orchestrator.spawn_build_card("acme/svc", workstream, "U", "body", session_id="s")
                 pair = orchestrator.spawn_verification_pair("acme/svc", workstream, 5, session_id="s")
         gate.assert_called_once()

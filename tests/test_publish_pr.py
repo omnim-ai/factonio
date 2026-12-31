@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start, write_spec
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
@@ -1087,6 +1087,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            record_start("t-x")
             _set_repo_field("acme-svc", publish_policy="sometimes")
             with self.assertRaisesRegex(ValueError, "publish_policy"):
                 start_workstream("acme/svc", "Fix", mode="quick")
@@ -1098,7 +1099,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
         from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, publish_policy="ask")
+            _register(home, specs=("t-ask", "t-auto"), publish_policy="ask")
             _set_repo_field("acme-svc", has_required_checks=True)
             res = spawn_build_card("acme/svc", "t-ask", "Unit 1", "Do the thing")
             self.assertEqual((res["publish_policy"], res["completion_contract"]), ("ask", "local-only"))
@@ -1144,6 +1145,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
             for slug, command in expected.items():
                 with self.subTest(slug=slug):
                     _set_repo_field(slug, ci_contract="auto", has_required_checks=True)
+                    record_start(f"t-{slug}", slug)
                     built = spawn_build_card(slug, f"t-{slug}", "Unit 1", "Do it")
                     quick = start_workstream(slug, "Fix the widget", mode="quick", title=f"q {slug}")
                     for res in (built, quick):
@@ -1156,6 +1158,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
                 with self.subTest(slug=slug, policy="ask"):
                     if slug != "local-loc":
                         _set_repo_field(slug, publish_policy="ask")
+                    record_start(f"t-ask-{slug}", slug)
                     body = _get_task(spawn_build_card(slug, f"t-ask-{slug}", "Unit 1", "Do it")["task_id"]).body
                     self._assert_local_only(body, "main")
                     for command in ("glab mr create", "gh pr create", "Change Publication"):
@@ -1662,6 +1665,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home, publish_policy="ask")
+            record_start("t-stk")
             res = spawn_build_card("acme/svc", "t-stk", "Unit 2", "Next", base_branch="feat/u1",
                                             stack_parent_pr=12)
             self.assertIn("- Stack parent Change: `acme/svc#12`", _get_task(res["task_id"]).body)
@@ -1705,6 +1709,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home, publish_policy="ask")
+            record_start("t-hand")
             impl = spawn_build_card("acme/svc", "t-hand", "Unit", "Do it")
             _complete(impl["task_id"], None, branch="factonio/t_1", base_branch="main", head_sha=SHA,
                       pr_title="Add x", pr_body="## Why\nx", repo="acme/svc")

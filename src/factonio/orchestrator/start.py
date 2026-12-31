@@ -379,9 +379,15 @@ def start_workstream(
                 board=board,
                 completion_contract=plan["contract"],
             )
+            from .. import ledger
+            from .run_documents import board_id
+            accepted = {"repo": slug, "repository": full_repo, "mode": canon_mode, "title": short_title,
+                        "request": request.strip(), "card_id": task_id, "board": board_id(board),
+                        "skip_define": go_direct, "issue_number": issue_number, "escaped_from": escaped_from}
             trail.log_decision_once("start_workstream", existing=start_board_claim(conn, workstream),
                                     workstream=workstream, repo_slug=slug, phase=phase, card_id=task_id,
                                     why=short_title, evidence=evidence, result="spawned")
+            ledger.append(workstream, lambda _: [ledger.New("request.accepted", "orchestrator", accepted)])
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
     ctx, card_title = plan["ctx"], plan["title"]
     spec_path, holdout_dir = plan["spec_path"], plan["holdout_dir"]

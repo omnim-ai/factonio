@@ -342,7 +342,7 @@ def spawn_arena(
         # failure on any card, or on the manifest write, rolls back every card, so no partial arena is ever seen.
         with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock(), open_board(board) as conn:
             check_card_creation(conn, workstream)
-            admitted = admit_design_cards(repo, workstream) if canon_target == "design" else None
+            admitted = admit_design_cards(repo, workstream, board) if canon_target == "design" else None
             canonical = arena_canonical(workstream, canon_target, admitted.design_dir if admitted else None)
             canonical_baseline = _canonical_baseline(canonical_artifact_path(workstream, canon_target, canonical))
             arena_dir = arena_dir_path(workstream, arena_id)
@@ -371,6 +371,13 @@ def spawn_arena(
                     },
                     admitted=admitted,
                 )
+                if canon_target == "define":
+                    from ... import ledger
+                    board_key = hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
+                    accepted = dict(repo=slug, repository=full_repo, title=short_title, request=request_text,
+                                    mode="feature", board=board_key, kind="define_arena", arena_id=arena_id,
+                                    card_id=judge_info["task_id"])
+                    ledger.append(workstream, lambda _: [ledger.New("request.accepted", "orchestrator", accepted)])
             committed = True
             judge_task_id = judge_info["task_id"]
             # Notify subscriptions open their own (non-nestable) write transaction, so they run
@@ -541,9 +548,9 @@ def _evaluate_manifest_state(
     return state
 
 
-def _admit_judge(manifest: dict[str, Any], repo: dict[str, Any], workstream: str) -> Optional[AdmittedDesign]:
+def _admit_judge(manifest: dict[str, Any], repo: dict[str, Any], workstream: str, board: Optional[str]) -> Optional[AdmittedDesign]:
     """The approved plan a new Design judge is bound to (``None`` under ``auto``): the one its candidates designed."""
-    admitted = admit_design_cards(repo, workstream)
+    admitted = admit_design_cards(repo, workstream, board)
     if admitted is not None and manifest.get("plan_version") != admitted.version:
         raise ValueError("No Design judge was created: the candidates of this Arena were not made for the plan the owner "
                          "approved. Start a new Design Arena.")
@@ -556,6 +563,20 @@ def _judge_canonical(manifest: dict[str, Any], workstream: str, admitted: Option
     if canonical == manifest.get("canonical"):
         return {}
     return {"canonical": canonical, "canonical_baseline": _canonical_baseline(canonical_artifact_path(workstream, "design", canonical))}
+
+
+def _bind_judge(target: str, stream: str, aid: str, judge_id: str) -> None:
+    from ... import ledger
+    from ...ledger.plans import governing_plan
+
+    def bind(events: list[ledger.Event]) -> list[ledger.New]:
+        current = governing_plan(events).request
+        if not current or current.data.get("arena_id") != aid:
+            raise ValueError("A newer plan was requested.")
+        return [ledger.New("observation.recorded", "system", {"kind": "arena_judge", "card_id": judge_id}, cause=current.id)]
+
+    if target == "define":
+        ledger.append(stream, bind)
 
 
 def _spawn_judge_card_txn(
@@ -585,7 +606,7 @@ def _spawn_judge_card_txn(
     try:
         with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock(), open_board(board) as conn:
             if target == "design" and find_idempotent_task(resolve_kanban_db_path(board), judge_key) is None:
-                admitted = _admit_judge(manifest, repo, arena_workstream)
+                admitted = _admit_judge(manifest, repo, arena_workstream, board)
             # The manifest write happens inside the judge card's transaction so a failed write
             # rolls the card back: kanban.db and manifest.json must never diverge.
             with board_txn(conn):
@@ -619,6 +640,7 @@ def _spawn_judge_card_txn(
                         **(_judge_canonical(manifest, arena_workstream, admitted) if target == "design" else {}),
                     }
                     _write_json_atomic(manifest_path, updated_manifest)
+                    _bind_judge(target, arena_workstream, aid, judge_id)
             committed = True
             created = existing is None
             if created:

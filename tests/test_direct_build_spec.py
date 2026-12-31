@@ -212,7 +212,9 @@ class TestVerifyLinkPreflight(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, change_base_stub():
             repo, _, head = _feature_repo(home, harness=False)
             _register_repo(repo)
+            from tests._env import record_start
             ws = "acme-svc-legacy"
+            record_start(ws)
             acceptance_file_path(ws).write_text("## Goals\n- Keep rows.\n", encoding="utf-8")
             before = _task_count()
             with self.assertRaisesRegex(ValueError, "Specification linked by Code Check"):
@@ -264,7 +266,16 @@ class TestSpecificationAboveDocumentLimit(unittest.TestCase):
             spec = Path(define["spec_path"])
             goals = "## Goals and acceptance criteria\n" + self.BIG
             spec.write_text("# Defined\n\n" + goals, encoding="utf-8")
-            self._verifies(run, define["workstream"], head, spec, goals)
+            # A Define document this large cannot pass the public document reader. Never
+            # treat its draft as a direct start, even if it has a readable goals section.
+            from tests.test_define_use_cases import _handoff
+            from tests.test_workstream_modes import _claim
+            _claim(define["task_id"])
+            self.assertIn("spec_invalid", _handoff(define["task_id"]))
+            before = _task_count()
+            code, refusal = _verify(run, define["workstream"], head, "--rigor", "standard")
+            self.assertEqual((code, _task_count()), (1, before))
+            self.assertIn("newest requested plan", refusal["error"])
 
     def test_missing_empty_and_non_regular_specifications_refuse_with_their_reason(self) -> None:
         with isolated_hermes_home(stores=True) as home:

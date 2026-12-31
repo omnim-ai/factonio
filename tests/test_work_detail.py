@@ -15,6 +15,7 @@ from unittest import mock
 
 from tests.test_desktop_rail_chromium import _probe
 from tests.test_v2_workstreams import API, _client
+from tests._repo_fixtures import seed_plan
 from tests.test_work_active import DAG, OUTLINE_JS, STATE_JS, _build, _insert, _merge, _start, _store, inbox_fx
 
 from factonio.projections import memo, work  # isort: skip
@@ -123,14 +124,12 @@ class TestRoute(unittest.TestCase):
             self.assertEqual(len({e["key"] for e in twins["work_view"]["open"]} & {"pr:acme/api#21", "pr:acme/api#22"}), 2)
 
     def test_a_plan_lists_what_no_unit_started_and_an_unmatched_or_absent_plan_invents_nothing(self):
-        with _detail_store() as home:
+        with _detail_store():
             _, client = _client()
             left = self._get(client, "ws-left")["work_view"]
             self.assertEqual((left["planned"], len(left["done"]), left["open"]), ([{"number": 2, "slug": "docs", "title": "Docs"}], 1, []))
             self.assertEqual(self._get(client, "ws-two")["work_view"]["planned"], [])
-            spec = home / "plugin-data" / "factonio" / "runs" / "ws-two" / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text(DAG, encoding="utf-8")
+            seed_plan("ws-two", DAG)
             memo.clear()
             body = self._get(client, "ws-two")
             nodes = [n["number"] for n in (body["dependency_plan"] or {"nodes": []})["nodes"] if n["unit_key"] is None]
@@ -148,15 +147,14 @@ class TestRoute(unittest.TestCase):
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
 
     def test_an_unknown_pause_state_or_plan_is_named_and_never_finished(self):
-        with _store() as home:
+        with _store():
             api, client = _client()
             self.assertEqual((self._get(client, "ws-fin")["finished"], self._get(client, "ws-fin")["work_view"]["uncertain"]), (True, None))
             with mock.patch.object(api._orchestrator, "listed_paused", lambda names: dict.fromkeys(names)), \
                     mock.patch.object(api._orchestrator, "pause_state", side_effect=OSError("unreadable"), create=True):
                 row = {r["id"]: r for g in client.get(f"{API}/v2/work/active").json()["groups"] for r in g["rows"]}["ws-fin"]
             self.assertTrue(row["uncertain"])
-            spec = home / "plugin-data" / "factonio" / "runs" / "ws-fin" / "spec.md"
-            spec.mkdir(parents=True)
+            seed_plan("ws-fin", DAG).unlink()
             memo.clear()
             body = self._get(client, "ws-fin")
             self.assertEqual((body["finished"], body["work_view"]["uncertain"], len(body["work_view"]["done"])), (False, "Plan could not be read", 1))

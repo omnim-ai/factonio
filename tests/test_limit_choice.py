@@ -13,7 +13,7 @@ from typing import Any
 from unittest import mock
 
 from factonio import ledger
-from tests._promise_world import SESSION, Offer, Work, World, _host, world
+from tests._promise_world import SESSION, Offer, Work, World, _host, nothing_is_asked, world
 
 CHOICES = {"one more Build", "another approach", "change the request", "fix the check"}
 NOTE = "Compute it, and keep the name."
@@ -188,7 +188,7 @@ class TestItHoldsWhenThingsGoWrong(LimitCase):
         """Nothing else would ever ask it: the assessor hands off once."""
         real = ledger.append
         w: World = self.enterContext(world(max_retries="1"))
-        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("The process is gone.")):
+        with nothing_is_asked():
             _, j = self.at_limit(w=w)
         self.assertIs(ledger.append, real)
         for _ in range(2):

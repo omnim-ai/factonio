@@ -28,6 +28,8 @@ from .. import metrics, summaries, trail
 from ..config import config
 from ..foundation.store_kanban import read_snapshot, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
+from ..ledger import Event
+from ..ledger.plans import PlanRecord, governing_plan
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.card_scope import read_retry_records
 from ..metrics.workstream_closure import done_in_force
@@ -389,7 +391,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     attention = attention_facts(facts, unit_rows, rows)
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
-    planned = summary.get("planned_units")
+    planned = len(facts.spec_text) if facts.spec_text else None
     amends = retry_limit.amendment_ids(facts.retry)  # a stamped Define amendment is its Unit's, not a framing step
     framing_raw = [c for c in _framing_raw(facts, unit_rows) if str(c.get("id")) not in amends]
     detail_arenas = [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None]
@@ -645,7 +647,7 @@ def _card_repos(cards: Sequence[Card]) -> set[str]:
     return out
 
 
-def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
+def _facts(ws: str, record: PlanRecord, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
            runs: Mapping[str, list[dict[str, Any]]], version: str, roots: tuple[str, ...],
            reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int],
            policies: Optional[dict[str, Policy]] = None, mine: Optional[Sequence[Card]] = None,
@@ -656,9 +658,13 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
     cards = [{**c, "seq": seq[str(c.get("id"))]} if str(c.get("id")) in seq else c
              for c in (result.get("cards") if mine is None else mine) or ()
              if isinstance(c, dict) and c.get("workstream") == ws]
-    if not cards:
-        return None
     meta = (result.get("workstreams") or {}).get(ws) or {}
+    if not cards and not record.origin:
+        return None
+    if record.origin:
+        meta = {**meta, "repo": record.origin.data["repository"], "mode": record.origin.data["mode"],
+                "planned_units": len(record.submission.data["units"]) if record.submission else None,
+                "plan_version": record.submission.data["version"] if record.submission else None}
     policy, method, slug = _policy(registry, meta.get("repo"), policies)
     own = {str(c.get("id")): runs[str(c.get("id"))] for c in cards if str(c.get("id")) in runs}
     attempts = card_attempts(cards, {k: [(r["started_at"], r["ended_at"]) for r in v] for k, v in own.items()})
@@ -676,7 +682,7 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
-                   index: specialists.RosterIndex, reads: Optional[dict[str, ReadSet]] = None,
+                   index: specialists.RosterIndex, plans: Mapping[str, PlanRecord], reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
                    reviewed: Optional[dict[str, specialists.Reviewed]] = None,
                    published: PublishBases = NO_PUBLISH_BASES) -> dict[str, WorkstreamView]:
@@ -708,7 +714,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         mine = by_ws.get(ws, [])
         if reads is not None:
             reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(mine, ws, keys.get(ws)))
-        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
+        facts = _facts(ws, plans[ws], result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
@@ -810,9 +816,12 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def _scope_names(kconn: Optional[sqlite3.Connection], session_id: Optional[str], only: Optional[str]) -> list[str]:
-    names = _slugs(metrics.scope_workstream_ids(kconn, session_id)) if kconn is not None else []
-    return [n for n in names if only is None or n == only]
+def _scope_names(kconn: Optional[sqlite3.Connection], session_id: Optional[str], only: Optional[str],
+                 histories: Mapping[str, list[Event]]) -> list[str]:
+    names = set(_slugs(metrics.scope_workstream_ids(kconn, session_id))) if kconn is not None else set()
+    if kconn is not None and session_id is None:
+        names.update(ledger.plan_streams(kconn, histories))
+    return sorted(n for n in names if only is None or n == only)
 
 
 def _scope_extras(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], session_id: Optional[str],
@@ -858,16 +867,17 @@ _STATUS_SHARES = ""
 
 def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
                  session_id: Optional[str], only: Optional[str], focus_session: Optional[str]) -> tuple[Any, ...]:
-    """``(names, focused, names_all, versions, anchors)`` of one scope at ``mark`` (a pure function of the two read
-    snapshots): the workstreams, their ``k``/``t`` versions and each one's anchoring rows (see `load_scope`)."""
-    names = _scope_names(kconn, session_id, only)
-    focused = _scope_names(kconn, focus_session, only) if focus_session is not None else None
+    """Scope, versions and anchors. Use the same ledger snapshot for membership, counts and dependencies."""
+    histories = ledger.plan_histories()
+    names = _scope_names(kconn, session_id, only, histories)
+    focused = _scope_names(kconn, focus_session, only, histories) if focus_session is not None else None
     names_all = sorted({*names, *(focused or ())})
     maxima = workstream_maxima(kconn, names_all, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
     kanchors = kanban_anchors(kconn, (maxima[n][0] for n in names_all))
     tanchors = trail_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
     return (names, focused, names_all, {n: format_version(*maxima[n]) for n in names_all},
-            {n: (kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0]) for n in names_all})
+            {n: (kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0]) for n in names_all},
+            {n: governing_plan(histories.get(n, [])) for n in names_all})
 
 
 def _scope(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
@@ -916,11 +926,11 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 audited = ledger.flagged_on(tconn, registry, only) if flagged is None else flagged  # one Workstream's: never shared
                 # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
-                names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
+                names, focused, names_all, versions, anchors, plans = _scope(kconn, tconn, mark, scope_key, tokens)
                 fp, lin = mark.fingerprints(), mark.lineage()
                 shared, local = ledger.view_anchors(names_all) if fp["e"] != ABSENT else (None, {})
                 extra = (fp["c"], fp["r"], shared, lin["ki"], lin["ti"], paths, roots)
-                live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(audited), spec_inputs(names_all)
+                live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(audited), spec_inputs(plans)
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], (*extra, local.get(n)), json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
                         json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1])
@@ -937,7 +947,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 def compute(own: list[str]) -> dict[str, Any]:
                     names_own = [n for n in own if n != _STATUS_SHARES]
                     out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed, published)) \
+                        o, registry, versions, roots, kconn, tconn, live, audits, index, plans, reads, shares, specs, reviewed, published)) \
                         if kconn is not None and names_own else {}
                     fresh_views.update(out)
                     if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it

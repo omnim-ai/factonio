@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -167,7 +168,10 @@ def _schema(db: sqlite3.Connection) -> None:
 
 
 def _events(db: sqlite3.Connection, stream: str) -> list[Event]:
-    rows = db.execute("SELECT * FROM events WHERE stream=? ORDER BY seq", (stream,))
+    return _history(db.execute("SELECT * FROM events WHERE stream=? ORDER BY seq", (stream,)))
+
+
+def _history(rows: Iterable[tuple]) -> list[Event]:
     seen: set[str] = set()
     result: list[Event] = []
     try:
@@ -198,10 +202,11 @@ def histories(event_type: str, *, unanswered_by: str | None = None) -> dict[str,
             return {}
         with _snapshot(path) as db:
             withdrawn = "decision.withdrawn" if unanswered_by == "decision.made" else None
-            names = db.execute("SELECT DISTINCT stream FROM events WHERE type=? AND id NOT IN "
-                               "(SELECT cause FROM events WHERE type IN (?, ?) AND cause IS NOT NULL)",
-                               (event_type, unanswered_by, withdrawn))
-            return {name: _events(db, name) for (name,) in names}
+            rows = db.execute("SELECT * FROM events WHERE stream IN "
+                              "(SELECT stream FROM events WHERE type=? AND id NOT IN "
+                              "(SELECT cause FROM events WHERE type IN (?, ?) AND cause IS NOT NULL)) "
+                              "ORDER BY stream, seq", (event_type, unanswered_by, withdrawn))
+            return {name: _history(group) for name, group in groupby(rows, key=lambda row: row[2])}
 
 
 def handled_checks() -> set[str]:
@@ -260,12 +265,13 @@ def commands(kinds: Iterable[str], streams: Iterable[str] | None = None) -> list
 
 
 def view_anchors(streams: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:
-    """Closing a Workstream changes only that view. Other events can affect several Repositories."""
+    """Closing a Workstream or recording its plan changes only that view."""
     with _guard() as path:
         if path is None:
             return None, {}
         with _snapshot(path) as db:
-            shared = db.execute("SELECT id FROM events WHERE NOT (cause IS NULL AND type IN "
+            shared = db.execute("SELECT id FROM events WHERE type NOT IN ('plan.submitted','plan.adopted') "
+                                "AND NOT (cause IS NULL AND type IN "
                                 "('decision.made','observation.recorded') AND json_extract(data,'$.kind') IS 'done') "
                                 "ORDER BY seq DESC LIMIT 1").fetchone()
             local = db.execute("SELECT value, (SELECT id FROM events WHERE stream=value ORDER BY n DESC LIMIT 1) "

@@ -394,7 +394,7 @@ def _register(home: Path, spec: str = "acme/svc", *, git_repo: bool = False, spe
         local = home / "dev" / spec.split("/")[1]
         (local / ".git").mkdir(parents=True, exist_ok=True)
     add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, **kw)
-    write_spec(*specs)
+    write_spec(*specs, repository=spec)
     return local
 
 
@@ -466,6 +466,67 @@ def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
     metadata = dict(meta) if verdict is None else {"verdict": verdict, **meta}
     with _no_plugin_scan(), connect_closing() as conn:
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
+
+
+def complete_define(stream: str, card: str, *, example: bool = False, seeded: tuple[str, str] | None = None,
+                    **meta: Any) -> None:
+    """Use the real handoff for a live Card. SQL fixtures supply the explicit public pair for their historic run."""
+    from factonio import ledger
+    from factonio.config.config import run_data_dir
+    from factonio.ledger.plans import governing_plan
+    from factonio.orchestrator.define_guardrails import load_define_card, read_handoff_state, define_handoff_failures
+    from factonio.orchestrator.plan_submission import record_plan, synthesis
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    request = governing_plan(ledger.read(stream))
+    if seeded:
+        from factonio.config.config import live_plan_approval
+        from factonio.ledger.plans import submit
+        from factonio.orchestrator.plan_submission import plan_contents, submission_data
+        from tests._env import record_start
+
+        if request.card_id != card or request.direct:
+            record_start(stream, request.origin.data["repository"] if request.origin else None, define=card)
+            request = governing_plan(ledger.read(stream))
+        assert request.origin and request.request
+        run_data_dir(stream)
+        policy = live_plan_approval(request.origin.data["repo"]).policy
+        data = submission_data(stream, request.request.id, card, 1, *seeded, meta, policy, plan_contents(seeded[0]))
+        ledger.append(stream, lambda events: submit(events, data))
+        return
+    if request.card_id == card and not request.direct and (define := load_define_card(card)):
+        folder = run_data_dir(stream)
+        if example:
+            from tests.test_define_use_cases import COUNT_SPEC, COUNT_CONTRACT
+            (folder / "spec.md").write_text(COUNT_SPEC)
+            (folder / "acceptance.md").write_text(COUNT_CONTRACT)
+        scenarios = folder / "holdout"
+        scenarios.mkdir(exist_ok=True)
+        (scenarios / "move.md").write_text("Check the expected outcome.")
+        with connect_closing() as conn:
+            assert kb.claim_task(conn, card) is not None
+            run = kb.get_task(conn, card).current_run_id
+        pair = synthesis(define) if define.arena else (define, read_handoff_state(define))
+        if pair and not define_handoff_failures(*pair):
+            record_plan(*pair, meta, run)
+    _complete(card, None, **meta)
+
+
+def seed_plan(stream: str, spec: str, *, repository: str = "acme/api", card: str = "t_def") -> Path:
+    """Record a historic Define handoff and return the kept Specification for failed-read cases."""
+    from factonio import ledger
+    from factonio.config.config import contract_version_path
+    from factonio.ledger.plans import governing_plan
+    from tests._env import record_start
+
+    if not governing_plan(ledger.read(stream)).origin:
+        record_start(stream, repository, define=card)
+    goals = "## Goals and acceptance criteria\n- The change meets the stated goals.\n"
+    complete_define(stream, card, seeded=(goals + spec, goals), has_ui=False)
+    event = governing_plan(ledger.read(stream)).submission
+    assert event
+    return contract_version_path(stream, event.data["documents"]["spec.md"])
 
 
 def known_workstream(workstream: str) -> None:

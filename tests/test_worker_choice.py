@@ -18,7 +18,7 @@ from unittest import mock
 from factonio import ledger
 from factonio.foundation.store_kanban import resolve_kanban_db_path
 from factonio.orchestrator import guarded_resume
-from tests._promise_world import SESSION, Offer, Work, World, _host, world
+from tests._promise_world import SESSION, Offer, Work, World, _host, nothing_is_asked, world
 
 NOTE = "Because the old one is used elsewhere."
 
@@ -174,7 +174,7 @@ class TestItHoldsWhenThingsGoWrong(AskedCase):
         self.assertEqual(w.waiting(), [(j.id, "question")], "the new question still waits for the owner")
 
     def test_a_question_that_could_not_be_asked_is_asked_later(self) -> None:
-        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("The process is gone.")):
+        with nothing_is_asked():
             w, j, card = self.asking()
         for _ in range(2):
             w.tick()

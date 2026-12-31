@@ -1,31 +1,20 @@
-"""Plan review (Pure Core): which Define result of a Workstream is current, the identity of the exact public documents
-it delivered, and their inert display.
-
-Only the newest canonical Define producer counts: an ordinary Define Card, a Define amendment or a Define Arena's
-judge. Arena candidates and investigations never do. An unfinished, unproven or ambiguous newest producer makes the plan
-``not_ready``; an older result never stands in for it. ``plan_version`` binds the board, Repository, Workstream, producing
-Card and run and the SHA-256 (or explicit absence) of each document, so any other bytes or run is another version.
-
-The checkpoint: under plan approval ``ask`` a Design or Build needs the owner's newest plan answer on the
-Workstream to be ``approve`` for exactly the current version and the current enabling period. Any newer owner choice,
-version or period makes the plan wait again; ``auto`` never waits. The setting and the rows are facts the caller read.
+"""Display and admission of the plan selected by ledger.plans.governing_plan.
 
 Design stays its own decision (`due_design`): a Build of an approved plan whose Design is due also needs the newest
 Design Card, made for exactly this version, completed and, under Design approval ``ask``, approved on that Card. Its
 content is only what lies in that Card's own directory, named by a key in its header (`design_key`).
 
 A ``request-changes`` choice closes its version to approval for good. Its delivery is one Define Card stamped with the
-decision (`revision_stamp`), due while that choice stands and every recorded pin still matches (`request_due`).
+decision (`revision_stamp`), due until a newer plan is requested, whatever the approval setting says by then.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Optional, Sequence, TypeVar, Union
+from typing import Any, Mapping, Optional, Sequence, TypeVar, Union
 
 from ..foundation.vocabulary import (
     INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, barrier_text, is_utf8_text,
@@ -38,13 +27,9 @@ AWAITING, HELD, APPROVED, AUTO = "awaiting", "held", "approved", "auto"
 CHANGES_REQUESTED = "changes_requested"
 ASK = "ask"
 APPROVE, HOLD, REQUEST_CHANGES = "approve_plan", "hold_plan", "change_plan"
-CHOICE_STATES: Mapping[str, str] = {APPROVE: APPROVED, HOLD: HELD, REQUEST_CHANGES: CHANGES_REQUESTED}
 FEEDBACK_MAX_CHARS = 4000
 SPEC_NAME, ACCEPTANCE_NAME = "spec.md", "acceptance.md"
 DEFINE, SYNTHESIS, CANDIDATE, INVESTIGATION = "define", "synthesis", "candidate", "investigation"
-# Trail rows that name the Card they spawned as a canonical Define producer, by producer kind.
-ORIGIN_KINDS: Mapping[str, str] = {"start_workstream": DEFINE, "spawn_amendment": DEFINE, "spawn_revision": DEFINE,
-                                   "spawn_arena": SYNTHESIS, "spawn_arena_judge": SYNTHESIS}
 _SETTLED = ("done", "archived")
 DESIGNS_DIR = "designs"
 _DESIGN_KEY_RE = re.compile(
@@ -167,10 +152,10 @@ class Plan:
     documents: tuple[Document, ...] = ()
     places: Mapping[str, str] = field(default_factory=dict)
     checkpoint: Checkpoint = Checkpoint()
-
-    @property
-    def version(self) -> Optional[str]:
-        return None if isinstance(self.result, NotReady) else plan_version(self.target, self.result, self.documents)
+    version: Optional[str] = None
+    adopted: bool = False
+    has_ui: Optional[bool] = None
+    direct: bool = False
 
 
 def define_kind(header: str, mode: str) -> tuple[str, Optional[str]]:
@@ -182,31 +167,10 @@ def define_kind(header: str, mode: str) -> tuple[str, Optional[str]]:
     return INVESTIGATION if mode == "investigate" else DEFINE, None
 
 
-def proven_producers(rows: Iterable[Mapping[str, Any]], repo_slug: str) -> frozenset[tuple[str, str]]:
-    """``(card id, kind)`` of every Card a system Trail row records as spawned for ``repo_slug`` (`ORIGIN_KINDS`)."""
-    found = set()
-    for row in rows:
-        kind = ORIGIN_KINDS.get(str(row.get("decision")))
-        if kind is None or row.get("result") != "spawned" or row.get("repo_slug") != repo_slug:
-            continue
-        evidence = row.get("evidence")
-        card = evidence.get("judge_task_id") if row["decision"] == "spawn_arena" and isinstance(evidence, Mapping) \
-            else row.get("card_id")
-        if isinstance(card, str) and card:
-            found.add((card, kind))
-    return frozenset(found)
-
-
 def _unjudged_arena(newer: Sequence[DefineFacts]) -> bool:
     """Whether a live Define Arena among the Cards ``newer`` than every producer still waits for its judge Card: its
     synthesis will replace the canonical Specification."""
     return any(card.kind == CANDIDATE and card.status != "archived" for card in newer)
-
-
-_REDEFINE = "Finish it, or ask the Workstream's driving session for a new Define result, then check the status again."
-_NO_PRODUCER = "No Define result exists for this Workstream; only a completed Define can be reviewed."
-_REPORT_ONLY = "This Workstream is a report-only investigation; it has no Specification to review."
-_ARENA_OPEN = "A Define Arena has not been judged yet; wait for its synthesis, then check the status again."
 
 
 def _results(cards: Sequence[AnyFacts]) -> tuple[list[AnyFacts], bool]:
@@ -217,54 +181,6 @@ def _results(cards: Sequence[AnyFacts]) -> tuple[list[AnyFacts], bool]:
 
 def _completed(card: DefineFacts) -> bool:
     return card.status in _SETTLED and card.last_run[1] == "completed"
-
-
-def current_producer(cards: Sequence[DefineFacts], proven: frozenset[tuple[str, str]]) -> Union[Producer, NotReady]:
-    """The one Card and run whose documents are the Workstream's current plan, from its Define ``cards`` (oldest
-    first)."""
-    producers, unjudged = _results(cards)
-    if unjudged:
-        return NotReady(_ARENA_OPEN)
-    if not producers:
-        return NotReady(_REPORT_ONLY if cards and cards[-1].kind == INVESTIGATION else _NO_PRODUCER)
-    newest = producers[-1]
-    run_id = newest.last_run[0]
-    if not _completed(newest):
-        if newest.decision_id is not None and (newest.card_id, newest.kind) in proven:
-            return NotReady(f"Define Card {newest.card_id} revises this plan as the owner requested (decision "
-                            f"{newest.decision_id}) and has not completed. {_REDEFINE}",
-                            Revision(newest.card_id, newest.decision_id))
-        return NotReady(f"The newest Define Card {newest.card_id} has not completed. {_REDEFINE}")
-    for older in producers[:-1]:
-        if older.status not in (*_SETTLED, "blocked") or older.last_run[0] > run_id:
-            return NotReady(f"The earlier Define Card {older.card_id} is open or ran again after {newest.card_id}, so "
-                            f"which result is current is ambiguous. {_REDEFINE}")
-    if (newest.card_id, newest.kind) not in proven:
-        return NotReady(f"The Decision Trail does not record Factonio creating Define Card {newest.card_id}, so its "
-                        "origin cannot be verified. Ask the Workstream's driving session for a new Define result.")
-    return Producer(newest.card_id, run_id, newest.kind)
-
-
-def authorship_failure(name: str, written_ns: int, run_started_at: Any, kind: str) -> Optional[str]:
-    """Why the producing run is not shown to have written the document last written at ``written_ns``, or ``None``. The
-    board keeps a run's start in whole seconds, so only a write after that whole second is provably the run's: one
-    within it may be an earlier Define's."""
-    result = "the Arena's synthesis" if kind == SYNTHESIS else "the Define run that completed"
-    if not isinstance(run_started_at, int) or run_started_at <= 0:
-        return f"{name} cannot be dated against {result}, whose start is not recorded"
-    written = written_ns // 1_000_000_000
-    if written < run_started_at:
-        return f"{name} is older than {result}"
-    if written == run_started_at:
-        return f"{name} is not shown to be written by {result}: it dates from the second that run started"
-    return None
-
-
-def plan_version(target: Target, producer: Producer, documents: Sequence[Document]) -> str:
-    """The opaque version of one exact plan."""
-    raw = json.dumps(["factonio-plan", 1, target.board, target.repository, target.workstream, producer.card_id,
-                      producer.run_id, [[d.name, d.sha256] for d in documents]], separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def standing_choice(plan: Plan) -> Optional[OwnerChoice]:
@@ -283,21 +199,17 @@ def requested_changes(plan: Plan) -> Optional[OwnerChoice]:
                  if c.choice == REQUEST_CHANGES and c.version == plan.version), None)
 
 
-def standing_request(plan: Plan) -> Optional[OwnerChoice]:
-    """`requested_changes` while it is also the standing choice, so its delivery may still be due."""
-    standing = standing_choice(plan)
-    return standing if plan.checkpoint.policy == ASK and standing is not None and standing.choice == REQUEST_CHANGES else None
-
-
 def plan_state(plan: Plan) -> str:
     if isinstance(plan.result, NotReady):
         return NOT_READY
-    if plan.checkpoint.policy == AUTO:
-        return AUTO
-    if requested_changes(plan) is not None:
+    if requested_changes(plan):
         return CHANGES_REQUESTED
+    if plan.checkpoint.policy == AUTO and plan.adopted:
+        return AUTO
     standing = standing_choice(plan)
-    return AWAITING if standing is None else CHOICE_STATES.get(standing.choice, AWAITING)
+    if standing and standing.choice == HOLD:
+        return HELD
+    return APPROVED if plan.adopted and standing and standing.choice == APPROVE else AWAITING
 
 
 _REVISION_WAITS = "New Design and Build work waits until the owner approves the revised plan."
@@ -313,16 +225,14 @@ def _next_step(plan: Plan, state: str) -> str:
     if state == APPROVED:
         return ("The owner approved this exact plan. Continue the session that drives this Workstream; it can request "
                 "its Design or a Build now. Every other gate still applies, Design approval included.")
-    if plan.checkpoint.period is None:
-        return (f"New Design and Build work waits for the owner's approval, but the setting was not turned on by the owner's command. The "
-                f"owner runs `{policy_command(plan.target.repository)} --set ask`, then `{review}`.")
     if state == CHANGES_REQUESTED:
         request = requested_changes(plan)
         assert request is not None
-        delivery = ("No Define Card delivers the request yet. Factonio will try again." if standing_request(plan) else
-                    "That request no longer applies. Ask for changes again in the Inbox.")
         return (f"The owner requested changes to this exact plan (decision {request.row_id}), so it cannot be approved "
-                f"and new Design and Build work waits. {delivery}")
+                "and new Design and Build work waits. No Define Card delivers the request yet. Factonio will try again.")
+    if plan.checkpoint.period is None:
+        return (f"New Design and Build work waits for the owner's approval, but the setting was not turned on by the owner's command. The "
+                f"owner runs `{policy_command(plan.target.repository)} --set ask`, then `{review}`.")
     waits = "The owner holds this plan, so new Design and Build work waits." if state == HELD else \
         "New Design and Build work waits for the owner's approval."
     return (f"{waits} The owner reads this exact plan with `{review}` and answers in the Inbox or with "
@@ -455,18 +365,9 @@ def feedback_failure(why: Any) -> Optional[str]:
             "without a secret, a URL, an absolute host path or private verification material.")
 
 
-_REVISION_RE = re.compile(r"^- Revises plan version `([0-9a-f]{64})` for owner decision `(e_[0-9a-f]{12})`$", re.MULTILINE)
-
-
 def revision_stamp(version: str, decision_id: str) -> str:
     """The header line of the one Define Card that delivers the request ``decision_id`` on plan ``version``."""
     return f"- Revises plan version `{version}` for owner decision `{decision_id}`\n"
-
-
-def revision_decision(header: str) -> Optional[str]:
-    """The owner decision a Define Card's trusted ``header`` is stamped with (`revision_stamp`)."""
-    match = _REVISION_RE.search(header)
-    return match.group(2) if match else None
 
 
 def revision_section(plan: Plan, request: OwnerChoice) -> str:
@@ -480,8 +381,7 @@ def revision_section(plan: Plan, request: OwnerChoice) -> str:
         f"`{request.row_id}`). Their feedback, quoted:\n\n{quoted}\n\n"
         "The documents at the output paths above are that plan. Return the whole plan with this feedback satisfied: the "
         "Request and every other obligation of this Card still apply, and what the feedback does not affect stays.\n"
-        "Write both `spec.md` and `acceptance.md` in this run, even where their text stays the same: the owner can review "
-        "only documents the completed run wrote. The replacement goes back to the owner for approval.\n"
+        "An unchanged plan is not accepted. The replacement goes back to the owner for approval.\n"
     )
 
 

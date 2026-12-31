@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
-from tests._repo_fixtures import assigned_contract
+from tests._repo_fixtures import _complete, _set_repo_field, assigned_contract, complete_define
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -70,7 +70,6 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 clone=False,
                 inspect_remote=False,
             )
-            write_spec("acme-sample-i42")
             self.assertTrue(added["ok"])
             self.assertEqual(added["repo"]["merge_policy"], "ask")
 
@@ -86,6 +85,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertEqual(started["workstream"], "acme-sample-i42")
             self.assertTrue(Path(started["holdout_dir"]).is_dir())
 
+            complete_define(started["workstream"], started["task_id"], example=True, has_ui=False)
             # 2. Spawn implementation unit -> never references holdout
             impl = spawn_build_card(
                 "acme/sample",
@@ -167,9 +167,13 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 "  factonio_build:\n    reasoning_effort: none\n  factonio_define:\n    reasoning_effort: fast\n",
                 encoding="utf-8",
             )
+            _set_repo_field("acme-eff", design_approval="auto")
             define = start_workstream("acme/eff", "Define with an invalid effort", session_id="s")
+            complete_define(define["workstream"], define["task_id"], example=True, has_ui=True)
             direct = start_workstream("acme/eff", "Quick fix", mode="quick", session_id="s")
             design = spawn_design_card("acme/eff", define["workstream"], title="UI", brief="b", session_id="s")
+            (Path(design["design_dir"]) / "DESIGN.md").write_text("# Settings\n")
+            _complete(design["task_id"], None)
             build = spawn_build_card("acme/eff", define["workstream"], "Unit", "Body", session_id="s")
             repos = list_repos()
             repos["acme-eff"]["models"] = {"build": {"model": "repo-build", "reasoning_effort": "low"}}
@@ -193,7 +197,6 @@ class TestOrchestratorAndRepos(unittest.TestCase):
         from hermes_cli.kanban_db_connect import connect_closing
         from factonio.metrics import classify_phase
         from factonio.orchestrator import (
-            design_dir_path,
             spawn_design_card,
             spawn_build_card,
             spawn_verification_pair,
@@ -207,7 +210,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             (local_repo / ".git").mkdir()
 
             add_repo("acme/uiapp", local_path=str(local_repo), clone=False, inspect_remote=False)
-            write_spec("acme-uiapp-i9")
+            _set_repo_field("acme-uiapp", design_approval="auto")
             started = start_workstream(
                 "acme/uiapp",
                 "Redesign the dashboard cards and sidebar layout",
@@ -217,6 +220,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             )
             workstream = started["workstream"]
 
+            complete_define(workstream, started["task_id"], example=True, has_ui=True)
             # 1. design_provider=off skips cleanly
             skipped = spawn_design_card("acme/uiapp", workstream, provider="off", session_id="sess_ui")
             self.assertFalse(skipped["ok"])
@@ -263,8 +267,9 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertEqual(cd_res["design_provider"]["effective"], "claude-design")
 
             # 5. Once design/ has artifacts, Implement and Verification cards auto-link it without leaking holdout/
-            ddir = design_dir_path(workstream)
+            ddir = Path(cd_res["design_dir"])
             (ddir / "DESIGN.md").write_text("# Approved Design\n", encoding="utf-8")
+            _complete(cd_res["task_id"], None)
 
             impl = spawn_build_card(
                 "acme/uiapp",
@@ -296,9 +301,9 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             instructions = (des_task.body or "").split("## Instructions\n", 1)[1]
             with connect_closing() as conn:
                 hermes_body = (kb.get_task(conn, auto_res["task_id"]).body or "").split("## Instructions\n", 1)[1]
-            for body in (instructions, hermes_body):
+            for body, output in ((instructions, ddir), (hermes_body, Path(auto_res["design_dir"]))):
                 for needle in ("smallest faithful design", "without guessing a material UX decision",
-                               "scale it to visual impact and uncertainty", f"binding `{ddir}/DESIGN.md`",
+                               "scale it to visual impact and uncertainty", f"binding `{output}/DESIGN.md`",
                                "changed interactions", "meaningful states", "responsive and accessibility behavior",
                                "design system fit", "owner constraints and measurements",
                                "Acceptance Criteria -> Behavior Map", "desktop and narrow for responsive UI",
@@ -542,6 +547,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             self._repo(home)
             workstream = "acme-acc-i5"
+            write_spec(workstream)
             acceptance_file_path(workstream).write_text("## Goals\n- x\n", encoding="utf-8")
             impl = spawn_build_card("acme/acc", workstream, "Unit", "Body", session_id="s")
             with connect_closing() as conn:

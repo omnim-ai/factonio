@@ -1,5 +1,5 @@
 """`/v2` Unit dependency plans and Queued reasons (`projections/dependencies.py` pure core, the per-workstream
-`spec.md` input of `workstream_grains.spec_input` and both `GET /v2/workstreams` reads): the Task DAG contract, the
+record and kept documents of `workstream_grains.spec_input` and both `GET /v2/workstreams` reads): the Task DAG contract, the
 Build-slug-only matching, fail-closed plans, first-proven reasons, schema invariants, list/detail parity, warm
 freshness and read-only reads."""
 
@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT
+from tests._repo_fixtures import _register, seed_plan
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -381,10 +382,6 @@ def _build(cid: str, unit: Optional[str], status: str, offset: int, **meta: Any)
             "meta": meta or None}
 
 
-def _spec_path(home: Path, workstream: str) -> Path:
-    return home / "plugin-data" / "factonio" / "runs" / workstream / "spec.md"
-
-
 @contextlib.contextmanager
 def _seeded(define: bool = True) -> Iterator[tuple[Path, Any]]:
     """``ws-dag`` (a done Define planning four Units unless ``define`` is false) with `DAG`, and ``ws-other``."""
@@ -398,9 +395,8 @@ def _seeded(define: bool = True) -> Iterator[tuple[Path, Any]]:
             _build("t_docs", "docs", "done", 2, repo="acme/api", pr_number=3)],
             links=[("t_def", "t_core"), ("t_core", "t_cli"), ("t_def", "t_cli")] if define else [("t_core", "t_cli")])
         insert(home / "kanban.db", "ws-other", [_build("t_o", "core", "todo", 3)])
-        path = _spec_path(home, "ws-dag")
-        path.parent.mkdir(parents=True)
-        path.write_text(DAG, encoding="utf-8")
+        _register(home, "acme/api")
+        seed_plan("ws-dag", DAG)
         yield home, _client()[1]
 
 
@@ -445,36 +441,37 @@ class TestRoutes(unittest.TestCase):
 
     def test_a_spec_only_change_or_removal_shows_on_the_next_warm_read(self):
         with _seeded() as (home, client):
-            path = _spec_path(home, "ws-dag")
             self.assertEqual(len(_both(client)[1]["dependency_plan"]["nodes"]), 4)
             other = _both(client, "ws-other")[1]
-            path.write_text(_dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: none)",
-                                 "3. `docs`: c (depends on: cli)", "4. `later`: d (depends on: 1)"), encoding="utf-8")
+            path = seed_plan("ws-dag", _dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: none)",
+                                           "3. `docs`: c (depends on: cli)", "4. `later`: d (depends on: 1)"))
             summary, detail = _both(client)
             _agree(self, summary, detail)
             self.assertEqual([n["depends_on"] for n in detail["dependency_plan"]["nodes"]], [[], [], [2], [1]])
             self.assertEqual(_both(client, "ws-other")[1]["version"], other["version"])
-            path.write_text(_dag("1. `core`: a (depends on: none)", "   2. cli: b"), encoding="utf-8")
-            summary, detail = _both(client)  # a malformed second line
-            self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
-            path.write_text(DAG.replace("(depends on: 1)", "(depends on: 2)"), encoding="utf-8")
-            self.assertIsNone(_both(client)[0]["dependency_plan"])
-            path.unlink()
+            original = path.rename(home / "saved.md")
+            for bad in (_dag("1. `core`: a (depends on: none)", "   2. cli: b"), DAG.replace("(depends on: 1)", "(depends on: 2)")):
+                with self.assertRaisesRegex(ValueError, "Task DAG"):
+                    seed_plan("ws-dag", bad)
+                path.write_text(bad, encoding="utf-8")
+                summary, detail = _both(client)
+                self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
+                path.unlink()
             summary, detail = _both(client)
             self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
-            path.write_text(DAG, encoding="utf-8")
+            original.rename(path)
             self.assertEqual(len(_both(client)[0]["dependency_plan"]["nodes"]), 4)
 
     def test_the_strict_list_rule_through_both_reads(self):
         with _seeded() as (home, client):
-            path = _spec_path(home, "ws-dag")
             full = _both(client)[1]["dependency_plan"]
             for tail in (*MALFORMED_FIFTH, *NOT_ENTRIES, *FENCED):
                 with self.subTest(tail):
-                    path.write_text(DAG.replace("## After\n", f"{tail}\n## After\n"), encoding="utf-8")
-                    summary, detail = _both(client)  # four nodes survive, four planned: the rule alone rejects
-                    self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
-            path.write_text(MIXED_BULLETS, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "Task DAG"):
+                        seed_plan("ws-dag", DAG.replace("## After\n", f"{tail}\n## After\n"))
+                    summary, detail = _both(client)  # a refused handoff cannot replace the last valid plan
+                    self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (full, full))
+            seed_plan("ws-dag", MIXED_BULLETS)
             summary, detail = _both(client)
             _agree(self, summary, detail)
             self.assertEqual(detail["dependency_plan"], full)
@@ -484,7 +481,7 @@ class TestRoutes(unittest.TestCase):
         with _seeded(define=False) as (_home_dir, client):
             summary, detail = _both(client)
             _agree(self, summary, detail)
-            self.assertIsNone(detail["planned_units"])
+            self.assertEqual((summary["planned_units"], detail["planned_units"]), (4, 4))
             plan = detail["dependency_plan"]
             self.assertEqual([(n["number"], n["unit_key"] is None, n["depends_on"]) for n in plan["nodes"]],
                              [(1, False, []), (2, False, [1]), (3, False, [1]), (4, True, [2, 3])])
@@ -494,8 +491,8 @@ class TestRoutes(unittest.TestCase):
         with _seeded() as (home, client):
             _fixtures()[1]._insert_cards(home / "kanban.db", "ws-dag", [
                 _build("t_a", "aa", "running", 4), _build("t_b", "bb", "done", 5)])
-            _spec_path(home, "ws-dag").write_text(_dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: 1)",
-                                                       "3. `docs`: c (depends on: 1)"), encoding="utf-8")
+            seed_plan("ws-dag", _dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: 1)",
+                                    "3. `docs`: c (depends on: 1)"))
             summary, detail = _both(client)  # the running outside Unit is served before the done one
             _agree(self, summary, detail)
             outside = detail["dependency_plan"]["outside_unit_keys"]
@@ -511,8 +508,8 @@ class TestRoutes(unittest.TestCase):
                     _build("t_first", "first", "running", 0), _build("t_second", "second", "ready", 1),
                     _build("t_child", "child", "todo", 2)], links=[("t_first", "t_child"), ("t_second", "t_child")])
                 if spec is not None:
-                    _spec_path(home, "ws-o").parent.mkdir(parents=True)
-                    _spec_path(home, "ws-o").write_text(spec, encoding="utf-8")
+                    _register(home, "acme/api")
+                    seed_plan("ws-o", spec)
                 summary, detail = _both(_client()[1], "ws-o")
                 _agree(self, summary, detail)
                 self.assertEqual(detail["dependency_plan"] is not None, spec is not None)
@@ -538,10 +535,8 @@ class TestRoutes(unittest.TestCase):
 
     def test_unsafe_inputs_are_absent(self):
         with _seeded() as (home, client):
-            path = _spec_path(home, "ws-dag")
-            real = home / "elsewhere.md"
-            real.write_text(DAG, encoding="utf-8")
-            path.unlink()
+            path = seed_plan("ws-dag", DAG)
+            real = path.rename(home / "elsewhere.md")
             os.symlink(real, path)
             self.assertIsNone(_both(client)[1]["dependency_plan"])
             path.unlink()
@@ -551,11 +546,9 @@ class TestRoutes(unittest.TestCase):
             path.mkdir()
             self.assertIsNone(_both(client)[1]["dependency_plan"])
             path.rmdir()
-            folder = path.parent
-            folder.rmdir()
-            elsewhere = home / "run-elsewhere"
-            elsewhere.mkdir()
-            (elsewhere / "spec.md").write_text(DAG, encoding="utf-8")
+            real.rename(path)
+            folder = home / "plugin-data" / "factonio" / "runs" / "ws-dag"
+            elsewhere = folder.rename(home / "run-elsewhere")
             os.symlink(elsewhere, folder)
             self.assertIsNone(_both(client)[1]["dependency_plan"])
             folder.unlink()
@@ -1154,8 +1147,7 @@ class TestWarmReuse(unittest.TestCase):
     """Reads of ``ws-dag`` while an earlier one is paused inside its projection (it already took its own plan)."""
 
     def _plan(self, home: Path, units: int) -> None:
-        _spec_path(home, "ws-dag").write_text(_dag(*(f"{n}. `unit-{n}`: x (depends on: none)"
-                                                     for n in range(1, units + 1))), encoding="utf-8")
+        seed_plan("ws-dag", _dag(*(f"{n}. `unit-{n}`: x (depends on: none)" for n in range(1, units + 1))))
 
     def _read(self, client: Any) -> tuple[dict[str, Any], int]:
         """The detail and how many Workstreams its read projected."""

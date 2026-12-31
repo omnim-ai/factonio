@@ -324,8 +324,10 @@ class TestStatusAndActions(unittest.TestCase):
         self.assertEqual(ws.project_workstream(_facts([_card("t_d", "define", "done", T0)]))["status"], "waiting")
         queued = ws.project_workstream(_facts([_card("t_b1", "build", "ready", T0, pr=_pr())]))
         self.assertEqual(queued["status"], "waiting")
-        planned = ws.project_workstream(_facts(_verified_pr_unit(), meta={
-            "planned_units": 2, "merged_prs": [{"repo": "acme/api", "number": 7}]}))
+        from factonio.projections.dependencies import plan_units
+        units = plan_units("## Task DAG\n1. `core`: API (depends on: none)\n2. `docs`: Guide (depends on: 1)\n")
+        planned = ws.project_workstream(_facts(_verified_pr_unit(), spec_text=units, meta={
+            "planned_units": 99, "merged_prs": [{"repo": "acme/api", "number": 7}]}))
         self.assertEqual((planned["status"], planned["planned_units"], planned["done_units"]), ("waiting", 2, 1))
 
     def test_refresh_gate_and_recheck_panel_follow_the_open_change_and_the_served_panel(self):

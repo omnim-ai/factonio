@@ -30,6 +30,12 @@ def _register(home: Path, spec: str = "acme/sample") -> dict:
     return add_repo(spec, local_path=str(local), clone=False, inspect_remote=False)
 
 
+def _started(home: Path) -> None:
+    from tests._env import record_start
+    _register(home)
+    record_start(WORKSTREAM)
+
+
 def _task(task_id: str) -> Any:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
@@ -197,7 +203,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         from factonio.config.config import repro_dir_path
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             res = _spawn()
             self.assertEqual((res["repro_linked"], res["repro_dir"]), (False, None))
             self.assertNotIn(REPRO_HEADING, _task(res["task_id"]).body)
@@ -213,7 +219,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         from factonio.trail import query_decisions
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             repro = _seed_repro(("test_b.mjs", "test_a.py"))
             (repro / ".gitkeep").write_text("", encoding="utf-8")
             os.symlink(repro / "test_a.py", repro / "zz_link.py")
@@ -236,7 +242,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
 
     def test_explicit_repro_test_path_and_cap(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             explicit_dir = home.resolve() / "define-out"
             explicit_dir.mkdir()
             explicit = str(explicit_dir / "test_repro_crash.py")
@@ -253,7 +259,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
 
     def test_invalid_explicit_path_raises_before_any_card(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             bad = ["", "   ", 7, b"x.py", ["x.py"], "a`b.py", "a\nb.py", "a\x00b.py", "x" * 1025,
                    "/runs/t/holdout/01.py", "HOLDOUT/x.py"]
             for value in bad:
@@ -265,7 +271,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         from factonio.config.config import repro_dir_path, run_data_dir
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             real = home / "elsewhere"
             real.mkdir()
             (real / "test_x.py").write_text("x\n", encoding="utf-8")
@@ -274,7 +280,9 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             repro_dir_path(WORKSTREAM).unlink()
             repro_dir_path(WORKSTREAM).write_text("not a dir\n", encoding="utf-8")
             self.assertFalse(_spawn()["repro_linked"])
+            from tests._env import record_start
             other = "acme-sample-i10"
+            record_start(other)
             (real / "repro").mkdir()
             (real / "repro" / "test_y.py").write_text("y\n", encoding="utf-8")
             os.symlink(real, run_data_dir(WORKSTREAM).parent / other)
@@ -351,7 +359,9 @@ class TestSpawnImplementationRepro(unittest.TestCase):
                 local.mkdir(parents=True)
                 subprocess.run(["git", "init", "-q", "-b", "main", str(local)], check=True)
                 spec = "local/sample" if forge == "local" else "acme/sample"
+                from tests._env import record_start
                 add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, forge=forge)
+                record_start(WORKSTREAM, spec)
                 _seed_repro()
                 with mock.patch("factonio.repos.seed_stacked_branch", return_value={"ok": False}):
                     from factonio.orchestrator import spawn_build_card
@@ -380,7 +390,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         tool = _spawn_tool()
         args = {"repo": "acme/sample", "workstream": WORKSTREAM, "title": "x", "body": "y"}
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             for value in ("/runs/t/holdout/a.py", "", 3):
                 with self.subTest(value=value):
                     res = json.loads(tool["handler"]({**args, "repro_test_path": value}))
@@ -417,7 +427,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
 
     def test_api_refuses_unsafe_paths_without_cards(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             for case, value in self._unsafe_paths(home.resolve()).items():
                 with self.subTest(case=case), self.assertRaises(ValueError) as ctx:
                     _spawn(repro_test_path=value)
@@ -427,7 +437,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
     def test_tool_refuses_unsafe_paths_without_cards(self):
         tool = _spawn_tool()
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             for case, value in self._unsafe_paths(home.resolve()).items():
                 with self.subTest(case=case):
                     res = json.loads(tool["handler"]({**self.ARGS, "repro_test_path": value}))
@@ -439,7 +449,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
         from factonio.config.config import holdout_dir_path
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             hidden = holdout_dir_path(WORKSTREAM)
             hidden.mkdir(parents=True, exist_ok=True)
             (hidden / "01.py").write_text("x\n", encoding="utf-8")
@@ -452,7 +462,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
     def test_regular_file_accepted_by_api_and_tool(self):
         tool = _spawn_tool()
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             regular = home.resolve() / "test_bug.py"
             regular.write_text("raise SystemExit(1)\n", encoding="utf-8")
             api = _spawn(repro_test_path=str(regular))
@@ -495,7 +505,7 @@ class TestExplicitReproPathCrossCwd(unittest.TestCase):
 
     def test_api_refuses_relative_paths_from_author_cwd(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             regression = self._author(home.resolve())
             with _Chdir(regression.parent):
                 for value in self.RELATIVE:
@@ -508,7 +518,7 @@ class TestExplicitReproPathCrossCwd(unittest.TestCase):
     def test_tool_refuses_relative_paths_from_author_cwd(self):
         tool = _spawn_tool()
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             regression = self._author(home.resolve())
             with _Chdir(regression.parent):
                 for value in self.RELATIVE:
@@ -521,7 +531,7 @@ class TestExplicitReproPathCrossCwd(unittest.TestCase):
     def test_absolute_path_readable_from_other_worker_cwd(self):
         tool = _spawn_tool()
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             regression = self._author(home.resolve())
             with _Chdir(regression.parent):
                 api = _spawn(repro_test_path=str(regression))

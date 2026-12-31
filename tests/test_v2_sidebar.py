@@ -1667,6 +1667,8 @@ class TestAssessments(rl._Case):
                     self.ready(outcome="spec_conflict", inventory=None)
                     time.sleep(1.02 - time.time() % 1)  # the board dates its Cards to the second
                     amendment = self.started(self.record(choice))
+                    from tests._repo_fixtures import seed_plan
+                    seed_plan(rl.WS, "## Task DAG\n1. `u1`: fix the conflict (depends on: none)\n", repository=rl.REPO, card=amendment)
                     rl._complete(amendment, {"phase": "define", "planned_units": 1})
                     self.assertEqual({s["status"] for side in shown() for s in side["stages"]}, {"pending"})
                     time.sleep(wait)

@@ -270,11 +270,12 @@ class TestInventoryHandoff(_Boards):
     def _build(self, brief: str, workstream: str = "") -> tuple[str, str, str]:
         """``(Card, its persisted body, Workstream)`` of a Build from the normal spawn path."""
         from factonio.orchestrator import spawn_build_card
-        from tests._env import write_spec
+        from tests._repo_fixtures import complete_define
 
         if not workstream:
-            workstream = str(self._read("tasks", self._card())[0]["tenant"])
-            write_spec(workstream)
+            define = self._card()
+            workstream = str(self._read("tasks", define)[0]["tenant"])
+            complete_define(workstream, define, example=True, has_ui=False)
         card = str(spawn_build_card("acme/sample", workstream, "Rounding", brief, unit="rounding")["task_id"])
         return card, str(self._read("tasks", card)[0]["body"]), workstream
 

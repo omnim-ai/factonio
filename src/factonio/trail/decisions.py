@@ -84,7 +84,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
     *SPECIALIST_ATTEMPT_DECISIONS,
-    "spawn_assessment", "spawn_amendment", "spawn_revision",
+    "spawn_assessment",
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
     "role_drift",
     # Bound to a Card's current block by run id (`projections.interventions`): only Factonio's own request tool and

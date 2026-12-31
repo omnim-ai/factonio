@@ -47,6 +47,9 @@ def _spawned(workstream: str, **kw: Any) -> tuple[str, str]:
     from factonio.orchestrator import spawn_build_card
     from factonio.verification.panel_parts.stamps import card_header_block
 
+    from tests._env import record_start
+
+    record_start(workstream, REPO)
     card_id = spawn_build_card(REPO, workstream, "Again", "Fix it", allow_closed_workstream=True, **kw)["task_id"]
     with contextlib.closing(sqlite3.connect(_board())) as conn:
         (body,), = conn.execute("SELECT body FROM tasks WHERE id = ?", (card_id,))

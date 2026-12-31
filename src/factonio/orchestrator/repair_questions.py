@@ -154,7 +154,21 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
         repo = facade().get_repo(stamped) if stamped else None
         if not repo or repo["repo"] != stamped:
             raise Changed("The Card no longer names one registered Repository.")
-        text, token = confined_document(get_root_hermes_home_path(), spec_file_path(stream))
+        if kind == "promise_change":
+            text, token = confined_document(get_root_hermes_home_path(), spec_file_path(stream))
+        else:
+            from .. import ledger
+            from ..ledger.plans import governing_plan
+            from ..projections.plan_source import recorded_document
+            events = ledger.read(stream)
+            record = governing_plan(events)
+            if record.request and record.request.data.get("requests_plan") and not record.submission:
+                record = governing_plan(events[:record.request.n - 1])
+            if record.submission:
+                token = record.submission.data["documents"]["spec.md"]
+                text = recorded_document(stream, "spec.md", token).text
+            else:
+                text, token = None, "absent"
         if text is None and (token != "absent" or kind == "promise_change"):
             raise OSError("Cannot read the request.")
         settings = _digest([repo, load_settings(use_root=True)])
@@ -162,6 +176,8 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             data = _promise(repo, stream, tasks, runs, card_id, block, text or "")
         else:
             data = _assessment(repo, stream, unit, tasks, runs, token, local, known_head)
+            # Even an identical Specification can answer a different plan request.
+            data["submission"] = record.submission.id if record.submission else None
         return dict(data, slug=repo["slug"], repository=stamped, settings=settings, request=token, board=board)
     except Changed:
         raise

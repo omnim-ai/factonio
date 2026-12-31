@@ -2,30 +2,22 @@
 
 from __future__ import annotations
 
-import sqlite3
-from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, Mapping, Optional
+from dataclasses import dataclass
+from typing import Any, Optional
 
-from ..arena.arena import MANIFEST_NAME
-from ..arena.arena.manifests import load_manifest, runs_root
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, plan_approval_lock, resolve_publish_policy
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, board_file, board_txn, check_card_creation, create_workstream_task, open_board,
+    KANBAN_WORKSTREAM_COLUMN, board_txn, check_card_creation, create_workstream_task, open_board,
     open_board_ro, query_workstream_cards, require_board_txn, resolve_kanban_db_path,
 )
-from ..foundation.validators import safe_workstream_dirname
-from ..foundation.vocabulary import SPEC_MODES, StateUnknown
+from ..foundation.vocabulary import SPEC_MODES
 from ..ledger import Event
-from ..trail import log_decision, read_workstream_rows
-from ..verification.define_outputs import contract_carried
-from ..verification.panel_parts.stamps import ARENA_TAG_RE, card_header_block
 from ..verification.plan_review import (
-    SYNTHESIS, OwnerChoice, Plan, PlanRefused, PlanUnavailable, Producer, revision_section, revision_stamp, standing_request,
+    OwnerChoice, Plan, PlanRefused, PlanUnavailable, requested_changes, revision_section, revision_stamp,
 )
 from .common import facade, phase_model_kwargs
 from .driver import subscribe_starting_session
-from .start import define_request, start_card_plan
+from .start import start_card_plan
 
 
 @dataclass(frozen=True)
@@ -40,47 +32,15 @@ class Brief:
     generated: bool = False
 
 
-def _start_brief(row: Mapping[str, Any], cards: Mapping[str, Mapping[str, Any]]) -> Optional[Brief]:
-    evidence, card = row["evidence"], cards.get(str(row.get("card_id")))
-    request = define_request(card.get("body")) if card is not None else None
-    if request is None or evidence.get("mode") not in SPEC_MODES or evidence.get("skip_define"):
-        return None
-    return Brief(request, str(row.get("why") or ""), evidence["mode"], evidence.get("issue_number"),
-                 evidence.get("escaped_from"))
-
-
-def _arena_brief(plan: Plan, cards: Mapping[str, Mapping[str, Any]]) -> Optional[Brief]:
-    """The request of the Define Arena that produced ``plan``, for a Workstream that never started with a Define."""
-    assert isinstance(plan.result, Producer)
-    tag = ARENA_TAG_RE.search(card_header_block(cards[plan.result.card_id].get("body")))
-    if plan.result.kind != SYNTHESIS or tag is None:
-        return None
-    path = runs_root() / safe_workstream_dirname(plan.target.workstream) / "arena" / tag.group(1) / MANIFEST_NAME
-    manifest = load_manifest(path) or {}
-    request = str(manifest.get("request") or "").strip()
-    return Brief(request, str(manifest.get("title") or plan.target.workstream), "feature") if request else None
-
-
 def original_brief(plan: Plan) -> Brief:
-    """The newest Define start, else the Arena that produced the plan."""
-    try:
-        repo_slug = str(facade().get_repo(plan.target.repository)["slug"])
-        status, rows, _ = query_workstream_cards(Path(plan.target.board), workstream=plan.target.workstream)
-        if status != "ok":
-            raise sqlite3.OperationalError(f"kanban.db is {status}")
-        cards = {str(row["id"]): row for row in rows}
-        starts = [row for row in read_workstream_rows(plan.target.workstream, ("start_workstream",))
-                  if row["repo_slug"] == repo_slug]
-        briefs = (_start_brief(row, cards) for row in reversed(starts))
-        found = next((brief for brief in briefs if brief is not None), None) or _arena_brief(plan, cards)
-        found = found and replace(found, generated=contract_carried(rows))
-    except (StateUnknown, sqlite3.Error, OSError, ValueError):
-        raise PlanUnavailable("The Workstream's original request could not be read.") from None
-    except (KeyError, TypeError):
-        found = None
-    if found is None:
+    from .. import ledger
+    from ..ledger.plans import governing_plan
+
+    origin = governing_plan(ledger.read(plan.target.workstream)).origin
+    if not origin or not origin.data["request"] or origin.data["mode"] not in SPEC_MODES:
         raise PlanRefused("The Workstream's original request is missing, so the plan cannot go back to Define.")
-    return found
+    data = origin.data
+    return Brief(data["request"], data["title"], data["mode"], data.get("issue_number"), data.get("escaped_from"), True)
 
 
 def _create(conn: Any, plan: Plan, request: OwnerChoice, key: str, session: str) -> str:
@@ -101,10 +61,8 @@ def _create(conn: Any, plan: Plan, request: OwnerChoice, key: str, session: str)
             idempotency_key=key, skills=["factonio:define"], model_override=model["model_override"],
             provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"], goal_mode=True,
             session_id=session or None, board=None, completion_contract=card["contract"])
-        log_decision("spawn_revision", workstream=target.workstream, repo_slug=slug, phase="define", card_id=card_id,
-                     why="The owner requested changes to the plan", result="spawned",
-                     evidence={"plan_decision_id": request.row_id, "plan_version": plan.version, "mode": brief.mode,
-                               "board": board_file(conn)})
+        from .run_documents import restore_draft
+        restore_draft(plan)
     return card_id
 
 
@@ -156,9 +114,11 @@ class RevisionAction:
                                                provider=None, parents=[self.facts["card_id"]], session_id=self.session or None, board=None,
                                                idempotency_key=self.key, allow_closed=False)
                     return None if made.get("ok") else "wait"
-                request = standing_request(plan)
+                from .run_documents import before_request
+                plan = before_request(facade().get_repo(repo), self.stream, self.key)
+                request = requested_changes(plan)
                 if not request or request.row_id != self.decision.id:
-                    raise PlanRefused("The plan or its approval setting changed.")
+                    raise PlanRefused("The plan changed.")
                 status, cards, _ = query_workstream_cards(resolve_kanban_db_path(None), workstream=self.stream)
                 if status != "ok":
                     return "wait"

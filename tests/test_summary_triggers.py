@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start, write_spec
+from tests._repo_fixtures import _set_repo_field, complete_define
 from tests.test_verify_panel import _register
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -131,8 +132,12 @@ class TestOrchestratorTriggers(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            _set_repo_field("acme-svc", design_approval="auto")
             started = start_workstream("acme/svc", "Add rate limiting", mode="feature")
-            spawn_design_card("acme/svc", started["workstream"], title="Rate limit UI")
+            complete_define(started["workstream"], started["task_id"], example=True, has_ui=True)
+            design = spawn_design_card("acme/svc", started["workstream"], title="Rate limit UI")
+            (Path(design["design_dir"]) / "DESIGN.md").write_text("# Rate limit UI\n")
+            _complete(design["task_id"], "pass", "Rate limit UI")
             spawn_build_card("acme/svc", started["workstream"], "Token bucket", "Add a token bucket", unit="bucket")
             start_workstream("acme/svc", "Fix typo", mode="quick")
             self.assertFalse(_db(home).exists())
@@ -171,6 +176,7 @@ class TestOrchestratorTriggers(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             workstream = "acme-svc-ws"
+            write_spec(workstream)
             with _enabled():
                 design = spawn_design_card("acme/svc", workstream, title="Rate limit settings", brief="A settings panel")
                 impl = spawn_build_card("acme/svc", workstream, "Token bucket", "Add a token bucket",
@@ -192,6 +198,7 @@ class TestOrchestratorTriggers(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            record_start("acme-svc-ws")
             with _enabled():
                 first = spawn_build_card("acme/svc", "acme-svc-ws", "Token bucket", "Body", unit="bucket",
                                                   idempotency_key="k1")
@@ -214,6 +221,7 @@ class TestOrchestratorTriggers(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            record_start("acme-svc-ws")
             with _enabled():
                 card = spawn_design_card("acme/svc", "acme-svc-ws", title="Panel", brief="see holdout/s1.md")
             self.assertNotIn("holdout/", json.dumps(_input(home, "card_name", card["task_id"])))

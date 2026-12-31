@@ -526,8 +526,7 @@ class TestBehaviorBasenameBarrier(unittest.TestCase):
 
 
 def _register(home: Path, **kw: Any) -> None:
-    """Register the repository on an installed board whose Workstream ``WS`` has its start entry (Factonio creates
-    no Card for a Workstream whose Cards have no Decision Trail history)."""
+    """Register the Repository and record the start of ``WS`` on the installed board and in the ledger."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio import trail
@@ -539,7 +538,7 @@ def _register(home: Path, **kw: Any) -> None:
     with connect_closing(db_path=_board()):
         pass
     trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, phase="define", result="spawned")
-    write_spec(WS)
+    write_spec(WS, repository=REPO)
 
 
 def _board() -> Path:
@@ -581,6 +580,7 @@ class TestRetryBuildCards(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home, max_retries=3)
+            write_spec(f"{WS}-new", repository=REPO)
             first = spawn_build_card(REPO, f"{WS}-new", "Unit", "Do it", unit="u1")
             self.assertNotIn(fl.LEDGER_HEADING, _bodies()[first["task_id"]])
             _seed(*round_two())

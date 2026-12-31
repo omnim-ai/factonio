@@ -317,6 +317,28 @@ class TestOneStart(RepairCase):
         self.assertEqual((len(j.cards("define")), len(j.cards("build"))), (2, 3))
 
 
+def kept_spec(stream: str) -> Path:
+    from factonio import ledger
+    from factonio.config.config import contract_version_path
+    from factonio.ledger.plans import governing_plan
+
+    plan = governing_plan(ledger.read(stream)).submission
+    assert plan
+    return contract_version_path(stream, plan.data["documents"]["spec.md"])
+
+
+def replace_plan(stream: str) -> None:
+    from factonio import ledger
+    from factonio.ledger.plans import governing_plan
+    from tests._repo_fixtures import complete_define
+    from tests.test_define_use_cases import COUNT_SPEC, COUNT_CONTRACT
+
+    # A pending amendment already superseded the old Card. In that case the
+    # replacement answers a different request, not the one awaiting delivery.
+    card = governing_plan(ledger.read(stream)).card_id or "t_replacement"
+    complete_define(stream, card, seeded=(COUNT_SPEC, COUNT_CONTRACT))
+
+
 class TestCurrentTerms(RepairCase):
     def test_changes_at_card_creation_stop_the_build_and_undo_its_branch(self) -> None:
         from factonio.config.config import save_settings
@@ -335,7 +357,7 @@ class TestCurrentTerms(RepairCase):
                     elif change == "setting":
                         save_settings({"max_concurrent_workers": 7})
                     elif change == "plan":
-                        j.edit_plan("Edit the constant.", "Use a function instead.")
+                        replace_plan(j.id)
                     elif change == "review":
                         [code] = [c for c in j.cards("verify:code") if report(c.id)["head_sha"] == j.head]
                         correct(code.id, verdict="pass", findings=[])
@@ -355,7 +377,7 @@ class TestCurrentTerms(RepairCase):
         w, j = self.at_limit("feature")
         self.owed(j, ANOTHER)
         before = self.cards(j)
-        with just_before(retry_limit, "_create_worker_card", lambda: j.edit_plan("Edit the constant.", "Use a function.")):
+        with just_before(retry_limit, "_create_worker_card", lambda: replace_plan(j.id)):
             w.tick()
         self.assertEqual(self.cards(j), before)
         self.assertEqual(w.waiting().count((j.id, "limit")), 1)
@@ -435,7 +457,7 @@ class TestCurrentTerms(RepairCase):
         w, j = self.at_limit("feature")
         self.owed(j)
         before, tips = self.cards(j), branches(w)
-        plan = j.folder() / "spec.md"
+        plan = kept_spec(j.id)
         saved = plan.rename(plan.with_suffix(".saved"))
         plan.mkdir()
         self.assertFalse(manual(j, unit=j.unit).get("ok"))

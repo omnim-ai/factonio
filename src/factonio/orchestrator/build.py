@@ -61,7 +61,7 @@ from .gate_retry import gate_repair
 from .guards import AutomaticStart, card_session, guard_closed_workstream, guard_non_code_only, retry_findings_ledger
 from .merge_only import refuse_merge_only_key
 from .plan_checkpoint import (
-    ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task, pin_approved_spec,
+    ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task,
 )
 from .plan_design import DESIGN_LINE, admit_build, design_files
 from .retry_limit import guard_retry_limit
@@ -231,7 +231,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     elif selected.route.seed_branch is not None:
         validate_seed_branch(repo, selected.route.seed_branch, base_branch=selected.route.base_branch,
                              stack_parent_pr=selected.route.stack_parent_pr)
-    approved = admit_build(repo, workstream)
+    approved = admit_build(repo, workstream, board)
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None, start=start,
                               repair=lambda: gate_repair(workstream, board, repo, unit, tasks, runs, asked))
     decision_id = limit["decision_id"]
@@ -445,8 +445,6 @@ def spawn_build_locked(
     harness_path = str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if contract_section else None
     require_unit_stamp(body, clean_unit, "Generated Build card body")
 
-    if approved:
-        pin_approved_spec(workstream, approved)
     reviewed = selected.reviewed if selected else None
     created: list[LocalCreation] = []
     seed, branch_kwargs = (None, {}) if replay else _seed_build(

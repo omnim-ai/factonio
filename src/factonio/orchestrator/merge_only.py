@@ -44,7 +44,7 @@ from .common import (
 )
 from .guards import WorkstreamClosed, guard_closed_workstream
 from .plan_checkpoint import (
-    ApprovedPlan, PlanApprovalRequired, PlanStateUnknown, admit_replay, approved_spec_path, pin_approved_spec,
+    ApprovedPlan, PlanApprovalRequired, PlanStateUnknown, admit_replay, approved_spec_path,
 )
 from .plan_design import DESIGN_LINE, admit_build, design_files
 
@@ -137,7 +137,7 @@ def _eligible(repo: Mapping[str, Any], req: MergeOnlyRequest, board: Optional[st
     change = change_key(repo_identity(repo), req.change_id)
     prior = of_change(_admissions(rows, req.workstream), change)
     _, tasks, _ = guard_closed_workstream(req.workstream, board, None)
-    approved = admit_build(repo, req.workstream)
+    approved = admit_build(repo, req.workstream, board)
     _require_settled(prior, req, board)
     target = _live(req)
     unfinished = unfinished_verify_cards(tasks, target.source.unit)
@@ -306,8 +306,6 @@ def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], sessi
     contract, body = completion_contract_for_repo(dict(repo)), _body(found, req, board, policy)
     require_unit_stamp(body, unit, "Generated Build card body")
     floor = required_rigor(repo, req.change_id, req.workstream, unit, resolve_rigor(repo_slug=slug), found.prior)
-    if found.approved:
-        pin_approved_spec(req.workstream, found.approved)
     branch, row_id = f"{project}/merge-{uuid.uuid4().hex[:8]}", new_decision_id()
     evidence = _evidence(found, req, floor, branch, policy, contract, grant)
     session = resolve_calling_session_id(session_id)

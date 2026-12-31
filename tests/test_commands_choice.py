@@ -15,7 +15,7 @@ from typing import Any
 from unittest import mock
 
 from factonio import ledger
-from tests._promise_world import Work, World, world
+from tests._promise_world import Work, World, nothing_is_asked, world
 from tests.test_promises import _harness
 
 
@@ -230,7 +230,7 @@ class TestItHoldsWhenThingsGoWrong(CommandsCase):
         self.assertTrue(j.verify()["ok"])
 
     def test_what_the_owner_approved_meanwhile_is_not_asked(self) -> None:
-        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("The process is gone.")):
+        with nothing_is_asked():
             w, j, ran = self.stopped()
         self.assertEqual(w.owner_types("harness", "approve", w.name)["exit"], 0)
         for _ in range(2):
@@ -279,7 +279,7 @@ class TestItHoldsWhenThingsGoWrong(CommandsCase):
         self.assertFalse(later.verify().get("ok"), "and taking it back takes back both")
 
     def test_a_question_that_could_not_be_asked_is_asked_later(self) -> None:
-        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("The process is gone.")):
+        with nothing_is_asked():
             w, j, ran = self.stopped()
         for _ in range(2):
             w.tick()

@@ -12,8 +12,10 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from functools import cached_property
+
 from factonio import ledger
-from tests._promise_world import World, world
+from tests._promise_world import Work, World, world
 
 HOUR = 3600
 OPTIONS = [{"id": "a", "label": "Option a", "consequence": "Goes on."}, {"id": "b", "label": "Option b", "consequence": "Stops."}]
@@ -22,7 +24,10 @@ OPTIONS = [{"id": "a", "label": "Option a", "consequence": "Goes on."}, {"id": "
 class BackupCase(unittest.TestCase):
     def setUp(self) -> None:
         self.w: World = self.enterContext(world())
-        self.j = self.w.start()
+
+    @cached_property
+    def j(self) -> Work:
+        return self.w.start()
 
     def ask(self, question: str) -> str:
         asked = self.w.tool("factonio_ask_owner", workstream=self.j.id, question=question, why="It matters.", options=OPTIONS,
@@ -179,7 +184,10 @@ class TestPuttingOneBack(BackupCase):
 
     def test_what_was_replaced_is_kept(self) -> None:
         files, events = set(ledger.ledger_path().parent.rglob("*.db")), self.events(ledger.ledger_path())
-        self.assertEqual(len(events), 3)
+        start, *asked = ledger.read(self.j.id)
+        self.assertEqual(start.type, "request.accepted")
+        self.assertEqual([e.type for e in asked], ["decision.asked"] * 3)
+        self.assertEqual(events, [start.id, *(e.id for e in asked)])
         self.restore()
         [kept] = set(ledger.ledger_path().parent.rglob("*.db")) - files
         self.assertEqual(self.events(kept), events)

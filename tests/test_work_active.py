@@ -22,7 +22,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.projections import memo, work  # noqa: E402
-from factonio.projections.dependencies import parse_task_dag  # noqa: E402
+from factonio.projections.dependencies import parse_task_dag, plan_units  # noqa: E402
+from tests._repo_fixtures import seed_plan  # noqa: E402
 from factonio.projections.work_facts import plan_state, work_facts  # noqa: E402
 from factonio.projections.workstream_pause import with_pause  # noqa: E402
 from tests import test_v2_inbox as inbox_fx  # noqa: E402
@@ -32,6 +33,7 @@ from tests.test_v2_workstreams import API, _card, _client, _facts, _gate  # noqa
 REPO = "acme/api"
 DAY = 86_400
 DAG = "# T\n## Task DAG\n1. `core`: the core (depends on: none)\n2. `docs`: the docs (depends on: 1)\n"
+ONE = DAG.split("2.")[0]
 QUIET = {"live": False, "running": False, "settled": True, "unconfirmed": False, "plan": "absent", "undated_ms": 0}
 
 
@@ -80,22 +82,26 @@ class TestWorkFacts(unittest.TestCase):
                 ("absent", (None, None, 1, None, True)), ("absent", (None, 1, 1, "# Goals\nNo list of Units.", True)),
                 ("complete", (plan("a", "b"), 2, 2, DAG, True)), ("left", (plan("a", None), None, 1, DAG, True)),
                 ("left", (None, 2, 1, None, True)), ("left", (plan("a"), 2, 1, DAG, True)),
-                ("unproven", (None, None, 2, DAG, True)), ("unproven", (None, 2, 2, "### The task DAG\nprose", True)),
+                ("unproven", (None, None, 2, DAG, True)), ("unproven", (None, 2, 2, DAG, True)),
                 ("unproven", (None, 3, 1, DAG, True)),
                 ("unreadable", (None, None, 1, None, False))):
             with self.subTest(want=want, args=args):
-                self.assertEqual(plan_state(*args), want)
+                plan_view, count, started, spec, readable = args
+                self.assertEqual(plan_state(plan_view, count, started, plan_units(spec), readable), want)
 
     def test_a_task_dag_heading_that_is_only_an_example_is_no_plan(self):
         example = f"# Goals\n```markdown\n{DAG}```\n"
         for want, spec in (
                 ("absent", example), ("absent", example.replace("```", "~~~~")), ("absent", example.replace("\n", "\r\n")),
                 ("absent", f"````\n{example}````\n"),  # a shorter fence inside does not close the outer one
-                ("unproven", f"{example}{DAG}"), ("unproven", f"{example}### Task DAG\nprose\n"), ("unproven", f"{example}{DAG}{DAG}"),
-                ("unproven", f"{DAG}{example}"), ("unproven", "## Task DAG\n```\n1. core\n```\n"),
-                ("unproven", f"Write ```x``` inline.\n{DAG}"), ("unproven", f"```\nnever closed\n{DAG}")):
+                ("unproven", f"{example}{DAG}"), ("unproven", f"{DAG}{example}"), ("unproven", f"Write ```x``` inline.\n{DAG}")):
             with self.subTest(want=want, spec=spec):
-                self.assertEqual(plan_state(None, None, 1, spec, True), want)
+                self.assertEqual(plan_state(None, None, 1, plan_units(spec), True), want)
+        from factonio.orchestrator.plan_submission import plan_contents
+        for bad in ("### The task DAG\nprose", f"{example}### Task DAG\nprose\n", f"{example}{DAG}{DAG}",
+                    "## Task DAG\n```\n1. core\n```\n", f"```\nnever closed\n{DAG}"):
+            with self.subTest(spec=bad), self.assertRaisesRegex(ValueError, "Task DAG"):
+                plan_contents(bad)
         self.assertEqual(parse_task_dag(example + DAG), parse_task_dag(DAG))
         self.assertEqual(parse_task_dag(f"Write ```x``` inline.\n{DAG}"), parse_task_dag(DAG))
 
@@ -364,9 +370,7 @@ def _store() -> Iterator[Path]:
         _insert(home, None, [inbox_fx._blocked("t_q", title="Which legend?")])
         for name, number, age in (("ws-fin", 11, 20), ("ws-left", 12, 0), ("ws-done", 14, 0)):
             _merge(name, number, age)
-        spec = home / "plugin-data" / "factonio" / "runs" / "ws-left" / "spec.md"
-        spec.parent.mkdir(parents=True)
-        spec.write_text(DAG, encoding="utf-8")
+        seed_plan("ws-left", DAG)
         from factonio.orchestrator.decisions import record_command
         record_command("ws-done", "done", "owner", {"card_ids": ["t_d"]}, note="done")
         yield home
@@ -405,13 +409,15 @@ class TestRoute(unittest.TestCase):
     def test_an_unreadable_plan_is_not_an_absent_one(self):
         with _store() as home:
             _, client = _client()
-            spec = home / "plugin-data" / "factonio" / "runs" / "ws-fin" / "spec.md"
-            spec.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+                conn.execute("UPDATE tasks SET body = ? WHERE id = 't_f'", ("- Unit: `core`\n",))
+            spec = seed_plan("ws-fin", ONE)
+            saved = spec.rename(home / "saved.md")
             body = self._get(client).json()
             row = _rows(body)["ws-fin"]
             self.assertIn("ws-fin", _placed(body)["in_progress"])
             self.assertEqual((row["uncertain"], body["partial"]), ("Plan could not be read", True))
-            spec.rmdir()
+            saved.rename(spec)
             self.assertEqual(_placed(self._get(client).json())["finished"], ["ws-fin"])
 
     def test_a_failed_read_outside_the_filter_is_partial(self):
@@ -423,11 +429,17 @@ class TestRoute(unittest.TestCase):
 
             add_repo("acme/web", local_path=str(home / "dev" / "web"), clone=False, inspect_remote=False)
             api, client = _client()
-            runs = home / "plugin-data" / "factonio" / "runs"
             real = api._orchestrator.listed_paused
+            entry = work._workstream_entry
+
+            def unknown_repo(*args: Any, **kwargs: Any) -> Any:
+                # A recorded plan always names a repo. Simulate losing only that association at the filter.
+                row = entry(*args, **kwargs)
+                return {**row, "repo": None} if row["id"] == "ws-lost" else row
 
             def read(slug: str = "acme-api", unknown: str = "") -> tuple[Any, ...]:
-                with mock.patch.object(api._orchestrator, "listed_paused", lambda names: {**real(names), **({unknown: None} if unknown else {})}):
+                with mock.patch.object(work, "_workstream_entry", unknown_repo), \
+                        mock.patch.object(api._orchestrator, "listed_paused", lambda names: {**real(names), **({unknown: None} if unknown else {})}):
                     res = self._get(client, repo=slug)
                 self.assertEqual(res.status_code, 200, res.text)
                 body = res.json()
@@ -438,16 +450,15 @@ class TestRoute(unittest.TestCase):
             count = 3
             self.assertEqual((read()[0], set(read()[1]), read()[2]), (False, {"ws-lost", "ws-ask"}, count))
             self.assertEqual((read(unknown="ws-lost")[0], read(unknown="ws-lost")[2:]), (True, (count, api_all)))
-            spec = runs / "ws-lost" / "spec.md"
-            spec.mkdir(parents=True)
+            spec = seed_plan("ws-lost", DAG)
+            saved = spec.rename(home / "saved.md")
             self.assertEqual((read()[0], read()[2:]), (True, (count, api_all)))
             self.assertTrue(read("acme-web")[0])
-            spec.rmdir()
-            for text in (DAG, "# Goals\n## Task DAG\n1. core still needed\n"):  # readable, then merely unproven
-                spec.write_text(text, encoding="utf-8")
-                self.assertEqual((read()[0], read()[2:]), (False, (count, api_all)))
-            other = runs / "ws-fin" / "spec.md"  # of the other Repository
-            other.mkdir(parents=True)
+            saved.rename(spec)
+            self.assertEqual((read()[0], read()[2:]), (False, (count, api_all)))
+            _insert(home, "ws-lost", [_build("t_unstamped", 19)])  # readable but unconfirmed
+            self.assertEqual((read()[0], read()[2:]), (False, (count, api_all)))
+            seed_plan("ws-fin", DAG).unlink()  # of the other Repository
             self.assertEqual((read("acme-web")[0], read("acme-web")[3], read()[0]), (False, web_all, True))
 
     def test_the_detail_and_the_history_say_finished_by_their_own_read(self):
@@ -472,11 +483,9 @@ class TestRoute(unittest.TestCase):
             _insert(home, "ws-planned", [_build("t_p", 21, age_days=1, body="- Unit: `core`\n")])
             _start("ws-planned")
             _merge("ws-planned", 21, 1)
-            spec = home / "plugin-data" / "factonio" / "runs" / "ws-planned" / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text(DAG.splitlines()[0] + "\n## Task DAG\n1. `core`: the core (depends on: none)\n", encoding="utf-8")
+            seed_plan("ws-planned", ONE)
             whole = said()["ws-planned"]
-            spec.write_text(DAG, encoding="utf-8")  # one more Unit, and nothing else
+            seed_plan("ws-planned", DAG)  # one more Unit, and nothing else
             edited = said()["ws-planned"]
             self.assertEqual((whole[0], edited[0], edited[1:]), (True, False, whole[1:]))
             with mock.patch.object(api._orchestrator, "listed_paused", lambda names, *a: {**real(names, *a), **({"ws-fin": None} if "ws-fin" in names else {})}):
@@ -485,7 +494,6 @@ class TestRoute(unittest.TestCase):
             self.assertIs(with_pause({"finished": True}, paused)["finished"], finished)
 
     def test_an_unconfirmed_plan_is_named_and_folds_only_when_quiet(self):
-        malformed = "# Goals\n## Task DAG\n1. core still needed\n"
         with _store() as home:
             _insert(home, "ws-new", [_build("t_n", 15, age_days=2)])
             _insert(home, "ws-known", [_build("t_k", 16, age_days=20, body="- Unit: `core`\n")])
@@ -493,14 +501,12 @@ class TestRoute(unittest.TestCase):
             for name, number, age in (("ws-new", 15, 2), ("ws-known", 16, 20)):
                 _merge(name, number, age)
             _, client = _client()
-            runs = home / "plugin-data" / "factonio" / "runs"
-            for name in ("ws-fin", "ws-new", "ws-known"):
-                (runs / name).mkdir(parents=True)
-            (runs / "ws-known" / "spec.md").write_text(DAG, encoding="utf-8")
-            for text in (DAG, malformed):  # the Builds carry no Unit slug, so a valid plan matches none of them
+            seed_plan("ws-known", DAG)
+            self.assertEqual(set(_placed(self._get(client).json())["finished"]), {"ws-fin", "ws-new"})
+            for text in (DAG, ONE):  # the Builds carry no Unit slug, even when counts agree
                 with self.subTest(text=text):
                     for name in ("ws-fin", "ws-new"):
-                        (runs / name / "spec.md").write_text(text, encoding="utf-8")
+                        seed_plan(name, text)
                     res = self._get(client)
                     self.assertEqual(res.status_code, 200, res.text)
                     body, rows = res.json(), _rows(res.json())
@@ -512,9 +518,6 @@ class TestRoute(unittest.TestCase):
                     self.assertFalse(body["partial"])
                     self.assertIn("ws-known", _placed(body)["idle"])  # a known unfinished plan is no doubt
                     self.assertIsNone(rows["ws-known"]["uncertain"])
-            for name in ("ws-fin", "ws-new"):
-                (runs / name / "spec.md").unlink()
-            self.assertEqual(set(_placed(self._get(client).json())["finished"]), {"ws-fin", "ws-new"})
 
     def test_quiet_is_judged_by_the_newest_recorded_activity_and_the_detail_shows_the_same_time(self):
         old, minute = 20 * DAY, 60
@@ -535,9 +538,7 @@ class TestRoute(unittest.TestCase):
                                  "('t_again', 'factonio', 'reclaimed', ?, ?, 'reclaimed')", (now - start, now - end))
             _merge("ws-landed", 17)
             _merge("ws-finnow", 18)
-            spec = home / "plugin-data" / "factonio" / "runs" / "ws-landed" / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text("## Task DAG\n1. core still needed\n", encoding="utf-8")
+            seed_plan("ws-landed", ONE)
             _, client = _client()
             res = self._get(client)
             self.assertEqual(res.status_code, 200, res.text)

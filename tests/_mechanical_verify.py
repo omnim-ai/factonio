@@ -138,6 +138,6 @@ def _register_repo(repo: Path, *, specs: tuple[str, ...] = (), **kw: Any) -> Non
     from factonio.repos import add_repo
 
     add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, **kw)
-    write_spec(*specs)
+    write_spec(*specs, repository="acme/svc")
     if (repo / ".factonio").is_dir():
         approve_test_repo("acme/svc")
