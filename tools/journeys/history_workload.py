@@ -250,22 +250,37 @@ def gate_changes() -> dict[str, list[int]]:
     return {ws: sorted(numbers) for ws, numbers in changes.items()}
 
 
+class KeptOpen:
+    """One connection for a whole seed: opening and checking the store again for every row took most of the time."""
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.conn, name)
+
+    def close(self) -> None:
+        """The seeder closes it, not each writer."""
+
+
 def seed_trail(names: list[str], count: int, rng: random.Random) -> None:
+    from contextlib import closing
     from factonio.trail import log_decision
     from factonio.trail.store import connect
     connect(create=True).close()  # the store a Workstream start creates; Trail writers never create it
     previous = None
     changes = gate_changes()
-    for i in range(count):
-        phase = rng.choices(["gate", "verify", "harness", "build", "merge", "define"],
-                            [54, 22, 7, 7, 4, 6])[0]
-        numbers = changes[names[i % len(names)]]
-        change = numbers[i // len(names) % len(numbers)]
-        decision, result, evidence = trail_content(phase, i, change)
-        row = log_decision(decision, workstream=names[i % len(names)], repo_slug="synthetic-app", phase=phase,
-                           actor="factonio", why="Synthetic benchmark history", evidence=evidence, result=result,
-                           supersedes_id=previous if i and i % 143 == 0 else None)
-        previous = row["id"]
+    with closing(connect()) as conn, patch("factonio.trail._connect", new=lambda *_, **__: KeptOpen(conn)):
+        for i in range(count):
+            phase = rng.choices(["gate", "verify", "harness", "build", "merge", "define"],
+                                [54, 22, 7, 7, 4, 6])[0]
+            numbers = changes[names[i % len(names)]]
+            change = numbers[i // len(names) % len(numbers)]
+            decision, result, evidence = trail_content(phase, i, change)
+            row = log_decision(decision, workstream=names[i % len(names)], repo_slug="synthetic-app", phase=phase,
+                               actor="factonio", why="Synthetic benchmark history", evidence=evidence, result=result,
+                               supersedes_id=previous if i and i % 143 == 0 else None)
+            previous = row["id"]
 
 
 def mutate(change: str) -> dict[str, Any]:
@@ -350,7 +365,7 @@ def seed(scale: str) -> dict[str, Any]:
     # Fix identities and clocks only in this seeder process, never in the measured interpreter.
     with patch.object(kb, "_new_task_id", side_effect=lambda: f"t_{next(ids):08x}"), \
             patch("uuid.uuid4", side_effect=lambda: uuid.UUID(int=next(ids) << 80)), \
-            patch("time.time", side_effect=lambda: 1796990400 + next(clock)), \
+            patch("time.time", new=lambda: 1796990400 + next(clock)), \
             patch("factonio.trail.decisions.now_iso", return_value=STAMP):
         names = seed_cards(expected, scale, rng)
         seed_event_history(expected["cards"])
