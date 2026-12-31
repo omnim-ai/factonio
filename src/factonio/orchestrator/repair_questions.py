@@ -35,9 +35,9 @@ from ..verification.promise_wait import RetryFacts, awaits_reply, retry_terms
 from ..verification.panel import parse_unit_slug
 from ..verification.review_correction import BASE_DECISIONS, ReviewTarget, assessment_stamps, continuation_route
 from .build import spawn_build_locked
-from .common import AutomaticStart, facade
+from .common import facade
 from .finding_retry import NO_ROUTE, finding_facts
-from .guards import PRIVATE_PROMISE, public_promise, StoreUnreadable, mechanical_receipts, resolved_mode
+from .guards import AutomaticStart, PRIVATE_PROMISE, public_promise, StoreUnreadable, mechanical_receipts, resolved_mode
 from .plan_checkpoint import PlanApprovalRequired
 from .retry_limit import spawn_amendment_locked, unit_retry_entry
 

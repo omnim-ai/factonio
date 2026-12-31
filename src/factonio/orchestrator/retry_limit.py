@@ -35,9 +35,9 @@ from ..verification.retry_assessment import (
     repeat_reason, retry_allowance,
 )
 from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
-from .common import AutomaticStart, card_session, facade, generated_contract_rule, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
+from .common import facade, generated_contract_rule, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    RetryContext, awaited_repeats, current_change, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
+    AutomaticStart, RetryContext, awaited_repeats, card_session, current_change, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
     resolved_mode, restricted_scenario_names, unit_label, unit_scenario_dir,
 )
 from .run_documents import retain_original

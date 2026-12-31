@@ -10,7 +10,8 @@ from typing import Any, Mapping, NamedTuple, Optional
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, holdout_dir_path, list_repos
 from ..metrics import card_scope, define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
 from .. import ledger
-from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.host_bindings import CardFence
+from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_calling_session_id, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -31,6 +32,7 @@ from ..verification.retry_assessment import (
     promise_digest, promise_sections, AmendmentStamps, decided_assessment, decision_effect, early_wait,
     promise_approved, render_fix_inventory, render_owner_direction, repeated_blockers, stamp_repeated_blockers,
 )
+from ..verification.review_correction import ReviewTarget
 from .common import facade
 
 
@@ -272,6 +274,21 @@ def awaited_repeats(workstream: str, board: Optional[str], repo: Mapping[str, An
         return []
     return early_wait(tasks, unit, str(builds[-1]["id"]), decision, confirmed_repeats(
         workstream, board, str(repo["repo"]), unit, tasks, runs) if allowed else [])
+
+
+class AutomaticStart(NamedTuple):
+    """The ledger action that alone may start a decision's first Card."""
+
+    decision_id: str
+    session: Optional[str]
+    key: str
+    target: ReviewTarget
+    fence: CardFence
+
+
+def card_session(session_id: Optional[str], start: Optional[AutomaticStart]) -> Optional[str]:
+    """An automatic Card belongs to the question's session, never the chat that answered it."""
+    return start.session if start else resolve_calling_session_id(session_id)
 
 
 class RetryContext(NamedTuple):

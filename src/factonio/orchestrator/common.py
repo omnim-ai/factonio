@@ -8,13 +8,10 @@ import shlex
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, Optional
 
 from ..config.config import resolve_phase_model, resolve_publish_policy, run_data_dir
-from ..foundation.host_bindings import CardFence
-from ..verification.review_correction import ReviewTarget
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.store_kanban import resolve_calling_session_id
 from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..foundation.validators import validate_unit_slug
@@ -24,21 +21,6 @@ from ..verification.panel import parse_unit_slug, unit_slug_anywhere
 def facade() -> ModuleType:
     """The ``orchestrator`` package module, resolved at call time so `mock.patch` seams reach every caller."""
     return sys.modules[__name__.rpartition(".")[0]]
-
-
-class AutomaticStart(NamedTuple):
-    """The ledger action that alone may start a decision's first Card."""
-
-    decision_id: str
-    session: Optional[str]
-    key: str
-    target: ReviewTarget
-    fence: CardFence
-
-
-def card_session(session_id: Optional[str], start: Optional[AutomaticStart]) -> Optional[str]:
-    """An automatic Card belongs to the question's session, never the chat that answered it."""
-    return start.session if start else resolve_calling_session_id(session_id)
 
 
 logger = logging.getLogger("factonio.orchestrator")

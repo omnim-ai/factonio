@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from .. import ledger
-from ..config.config import get_repo
 from ..foundation.vocabulary import StateUnknown
 from ..harness import approval as ha
 from ..ledger import Event, New
@@ -19,6 +18,7 @@ from ..ledger.events import Cause, stored_text
 from ..ledger.questions import Conflict, Question, bound_terms, questions
 from ..repos.journey_acceptance import journey_evidence
 from ..verification.decision_host import Caller, terms_digest
+from .common import facade
 
 KINDS = ("commands", "journey_loosened")
 STALE = "The commands or the change under review have changed. Check the change again."
@@ -102,7 +102,7 @@ def _terms(kind: str, slug: str, facts: dict[str, Any], grants: list[dict[str, A
 
 
 def _root(slug: str, target: dict[str, Any]) -> Path:
-    repo = get_repo(slug) or {}
+    repo = facade().get_repo(slug) or {}
     if repo.get("repo") != target["repository"] or not repo.get("path"):
         raise ValueError("Cannot confirm the Repository under review.")
     return Path(repo["path"]).expanduser()
@@ -122,7 +122,7 @@ def _current(root: Path, target: dict[str, Any], local: bool) -> bool:
     from ..repos.delivery_target import live_repair_head
     from ..repos.git_ops import read_remote_branch
 
-    repo = get_repo(target["repository"])
+    repo = facade().get_repo(target["repository"])
     if not repo:
         raise OSError("Cannot read the project settings.")
     if live_repair_head(repo, target["pr_number"], target["base_branch"]) != head:

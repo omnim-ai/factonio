@@ -37,8 +37,6 @@ from ..repos.retry_branch import LocalCreation, seed_reviewed_branch, withdraw_s
 from ..summaries import enqueue_best_effort
 from ..trail import record_transition
 from .common import (
-    AutomaticStart,
-    card_session,
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
@@ -60,7 +58,7 @@ from ..verification.review_correction import (
 from .contracts import corrections_example, format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .finding_retry import NO_ROUTE, OMITTED, ReviewedStart, SelectedRetry, change_publication, replay_selection, resolve_selection
 from .gate_retry import gate_repair
-from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
+from .guards import AutomaticStart, card_session, guard_closed_workstream, guard_non_code_only, retry_findings_ledger
 from .merge_only import refuse_merge_only_key
 from .plan_checkpoint import (
     ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task, pin_approved_spec,
