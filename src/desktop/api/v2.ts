@@ -45,7 +45,7 @@ function parseJson(text: string): unknown {
 /** `{status, code, message}` from one HTTP status and its (already decoded) body. */
 function fromBody(status: number, body: unknown): V2ClientError {
   const detail = isRecord(body) ? body['detail'] : undefined
-  // A `/v2` envelope carries `message`; a v1 dict detail (e.g. the countersign 409) only `error`.
+  // A `/v2` envelope carries `message`; a v1 dict detail only `error`.
   const message = isRecord(detail) ? [detail['message'], detail['error']].find(nonBlank) : undefined
   if (isRecord(detail) && message !== undefined) {
     return { status, code: nonBlank(detail['code']) ? detail['code'] : statusCode(status), message }

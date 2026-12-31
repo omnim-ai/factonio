@@ -10,7 +10,6 @@ from typing import Any, Optional
 
 from ...foundation.validators import FULL_SHA_RE, validate_change_id, validate_default_branch
 from ...foundation.vocabulary import contains_holdout_reference
-from ...trail.countersign import COUNTERSIGN_ACTORS, COUNTERSIGN_DECISION
 from .core import EMPTY_COUNTS, SPAWN_LANE_KEYS
 
 
@@ -19,7 +18,7 @@ from .core import EMPTY_COUNTS, SPAWN_LANE_KEYS
 # Exactly the row keys and the per-decision ``evidence`` keys the panel (`compute_panels`, Desktop `panels.ts`),
 # design-approval (`design_awaiting`, `designApprovalState`) and merged-PR (`isUnitMerged`) readers use. Every value
 # must also pass a strict grammar (safe ID, path-free text, non-negative count, canonical repo / PR URL); anything
-# else (``why`` / ``actor`` outside ``countersign_rejection`` rows, supersession links, host paths anywhere inside a
+# else (``why`` / ``actor`` outside review acceptance rows, supersession links, host paths anywhere inside a
 # string) never leaves the server.
 _GOVERNING_ROW_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "card_id", "decision", "result")
 _SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
@@ -118,7 +117,7 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
                                "lane_count": _pub_count, "missing_lane_ids": _pub_ids,
                                "has_disagreement": _pub_bool, "disagreement_summary": _pub_text},
     "land_change": {"change_id": _pub_change_id, "repo": _pub_repo, "url": _pub_change_url},
-    COUNTERSIGN_DECISION: {"change_id": _pub_change_id, "repo": _pub_repo, "head_sha": _pub_full_sha,
+    "review_rejected": {"change_id": _pub_change_id, "repo": _pub_repo, "head_sha": _pub_full_sha,
                            "verify_card_ids": _pub_ids, "panel_id": _pub_id},
     # Historical read-only pre-rename rows: numbered Changes only, never a branch string.
     "merge_pr": {"pr_number": _pub_pr_number, "change_id": _pub_pr_number, "repo": _pub_repo, "url": _pub_change_url},
@@ -148,13 +147,13 @@ def _pub_row_value(value: Any) -> Any:
 def public_governing_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """The allowlisted public shape of one governing `trail.db` row: `_GOVERNING_ROW_KEYS` path-free scalars,
     (``None`` when missing or unsafe), ``is_superseded`` and the decision-specific ``evidence``; a
-    ``countersign_rejection`` row also carries its owner ``actor`` (``cli`` / ``human``) and path-free ``why``."""
+    review acceptance row also carries its owner ``actor`` (``owner``) and path-free ``why``."""
     out = {k: _pub_row_value(row.get(k)) for k in _GOVERNING_ROW_KEYS}
     out["is_superseded"] = row.get("is_superseded") is True
     out["evidence"] = _public_governing_evidence(row.get("decision"), row.get("evidence"))
-    if row.get("decision") == COUNTERSIGN_DECISION:
+    if row.get("decision") == "review_rejected":
         actor, why = row.get("actor"), _pub_text(row.get("why"))
-        out["actor"] = actor if actor in COUNTERSIGN_ACTORS else None
+        out["actor"] = actor if actor == "owner" else None
         out["why"] = why if why is not None and not contains_holdout_reference(why) else None
     return out
 

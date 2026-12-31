@@ -224,7 +224,8 @@ class TestIsolation(_Landing):
     def _specialist_round(self, unit: str, verdict: str, workstream: str = "ws-a") -> tuple[list[str], str]:
         """A round of the Unit whose built-in checks passed and whose required specialist said ``verdict``."""
         cards = _pair(workstream, unit)
-        roster = _round(POLICY, workstream=workstream, unit=unit, verify_code_task_id=cards[0], verify_behavior_task_id=cards[1])
+        roster = _round(POLICY, workstream=workstream, unit=unit, reviewed_base_branch="main",
+                        verify_code_task_id=cards[0], verify_behavior_task_id=cards[1])
         _finish(roster["sdk"], verdict, "sdk")
         return cards, str(_rows()[-1]["id"])
 
@@ -258,18 +259,15 @@ class TestIsolation(_Landing):
                 res = self._land("ws-a", ours[0])
                 self.assertEqual((res["check"], res["specialist_review"]["round"]["id"]), (during, newest if late == "one" else old), res)
 
-    def _sign_specialist(self) -> dict[str, Any]:
-        from factonio.foundation.ports import ChangeState
-        from factonio.repos import countersign
-        from tests.test_land_gate_wiring import _revision
+    def _accept(self, asked: Any) -> dict[str, Any]:
+        from tests._review import answer
 
-        live = ChangeState(forge="github", change_id=21, state="open", head_sha=SHA, head_branch="feat/a", base_branch="main")
-        with mock.patch.object(countersign, "_live_change", return_value=live):
-            return countersign.countersign_specialists(REPO, 21, expected_head_sha=SHA, specialist_reviewer_ids=["sdk"],
-                                                       policy_revision=_revision(POLICY), why="ok", actor="cli")
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=SHA):
+            return answer(asked)
 
     def test_isolation_a_specialist_countersign_covers_the_one_unit_that_failed(self):
-        from factonio.repos.countersign import CountersignConflictError
+        from factonio.ledger.reviews import review_rows
+        from tests._review import pending
         from tests._repo_fixtures import _set_repo_field
 
         for workstream, unit in (("ws-b", "one"), ("ws-a", "two")):
@@ -279,39 +277,42 @@ class TestIsolation(_Landing):
                 ours, rejected = self._specialist_round("one", "reject")
                 theirs, passed = self._specialist_round(unit, "pass", workstream)
                 self.assertTrue(self._land("ws-a", ours[0])["specialist_review"]["countersignable"])
-                row = self._sign_specialist()["countersign"]
+                [asked] = pending("ws-a", "specialist")
+                receipt = self._accept(asked)
+                [row] = review_rows(specialists=True)
+                self.assertEqual(receipt["decision_id"], row["id"])
                 self.assertEqual((row["workstream"], row["evidence"]["round_id"]), ("ws-a", rejected))
                 self._ready("ws-a", ours[0])
                 self._ready(workstream, theirs[0])
-                self.assertTrue(self._sign_specialist()["already_countersigned"])
+                self.assertTrue(self._accept(asked)["replayed"])
                 self._specialist_round("one", "pass")  # the rejection no longer governs its Unit
-                with self.assertRaisesRegex(CountersignConflictError, "there is no failing reviewer"):
-                    self._sign_specialist()
+                self.assertEqual(pending("ws-a", "specialist"), [])
 
     def test_unresolved_a_specialist_countersign_that_several_units_match(self):
-        from factonio.repos.countersign import CountersignConflictError
-        from factonio.trail import query_decisions_in_append_order
+        from factonio.ledger.reviews import review_rows
+        from tests._review import pending
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
         rounds = [self._specialist_round(unit, "reject")[1] for unit in ("one", "two")]
-        with self.assertRaisesRegex(CountersignConflictError, f"Several Units.*{rounds[1]}.*{rounds[0]}"):
-            self._sign_specialist()
-        self.assertEqual(query_decisions_in_append_order(("countersign_specialist",), workstream=None), [])
+        offered = pending("ws-a", "specialist")
+        self.assertCountEqual([q.data["facts"]["round"] for q in offered], rounds)
+        self.assertEqual(len({q.id for q in offered}), 2, "No answer can name both Units")
+        self.assertEqual(review_rows(specialists=True), [])
         self._specialist_round("two", "pass")
-        self.assertEqual(self._sign_specialist()["countersign"]["evidence"]["round_id"], rounds[0])
+        [asked] = pending("ws-a", "specialist")
+        self._accept(asked)
+        self.assertEqual([r["evidence"]["round_id"] for r in review_rows(specialists=True)], [rounds[0]])
 
     def test_isolation_a_countersign_covers_the_unit_whose_cards_it_names(self):
-        from factonio.repos import countersign
-        from factonio.foundation.ports import ChangeState
+        from tests._review import pending
 
         ours, theirs = _pair("ws-a", "one", behavior="reject"), _pair("ws-a", "two", behavior="reject")
-        _record("ws-a", "one", ours)
-        _record("ws-a", "two", theirs)
-        live = ChangeState(forge="github", change_id=21, state="open", head_sha=SHA, head_branch="feat/a", base_branch="main")
-        with mock.patch.object(countersign, "_live_change", return_value=live):
-            res = countersign.countersign_change(REPO, 21, expected_head_sha=SHA, verify_card_ids=[ours[1]], why="ok", actor="cli")
-        self.assertTrue(res["ok"], res)
+        _record("ws-a", "one", ours, reviewed_base_branch="main")
+        _record("ws-a", "two", theirs, reviewed_base_branch="main")
+        [asked] = [q for q in pending("ws-a") if q.data["facts"]["review"]["verify_card_ids"] == [ours[1]]]
+        res = self._accept(asked)
+        self.assertFalse(res["replayed"], res)
         self._ready("ws-a", ours[0])
         self._refused(f"{theirs[1]} is done with verdict reject", "ws-a", theirs[0])
 
@@ -550,47 +551,38 @@ class TestLocalAndGitLab(unittest.TestCase):
                     self.assertIn("requires an explicit human approval", land(*claims[0], merge_policy="ask")["error"])
 
     def test_unresolved_local_countersign_of_an_older_rejection_never_covers_a_newer_one(self):
-        from factonio.repos import countersign
-
-        def sign(card: str) -> dict[str, Any]:
-            head = str(_rows()[0]["evidence"]["head_sha"])
-            return countersign.countersign_change("local-app", "feat/x", expected_head_sha=head, verify_card_ids=[card],
-                                                  why="ok", actor="cli")
+        from tests._review import answer, pending
 
         for signed_first in (False, True):
             with self.subTest(signed_first=signed_first), self._local() as (review, land):
                 old = review("one", "reject")
+                [asked] = pending("ws-a")
+                self.assertEqual(asked.data["facts"]["review"]["verify_card_ids"], [old[1]])
                 if signed_first:
-                    sign(old[1])
+                    answer(asked)
                     self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
                 review("one", "reject", HEAD_B)
-                with self.assertRaisesRegex(countersign.CountersignConflictError, f"recorded for head {HEAD_B}"):
-                    sign(old[1])
+                self.assertEqual(pending("ws-a"), [])
                 self.assertIn(f"recorded for head {HEAD_B}", land("ws-a", old[0])["error"])
 
     def test_isolation_local_rejection_at_the_live_head_is_still_countersigned_and_landed(self):
-        from factonio.repos import countersign
+        from tests._review import answer, pending
 
         with self._local() as (review, land):
             review("one", "reject", HEAD_B)
             rejected = review("one", "reject")
             self.assertIn(rejected[1], land("ws-a", None)["error"])
-            countersign.countersign_change("local-app", "feat/x", expected_head_sha=str(_rows()[-1]["evidence"]["head_sha"]),
-                                           verify_card_ids=[rejected[1]], why="ok", actor="cli")
+            [asked] = pending("ws-a")
+            self.assertEqual(asked.data["facts"]["review"]["verify_card_ids"], [rejected[1]])
+            answer(asked)
             self.assertTrue(land("ws-a", None)["merged"])
         with self._local() as (review, land):  # a pass here after a rejection elsewhere
             review("one", "reject", HEAD_B)
             review("one", "pass")
             self.assertTrue(land("ws-a", None)["merged"])
 
-    def _sign(self, **failing: Any) -> dict[str, Any]:
-        from factonio.repos import countersign
-
-        head = str(_rows()[-1]["evidence"]["head_sha"])
-        return countersign.countersign_change("local-app", "feat/x", expected_head_sha=head, why="ok", actor="cli", **failing)
-
     def test_unresolved_local_append_order_decides_between_panels_whatever_the_clock_says(self):
-        from factonio.repos.countersign import CountersignConflictError
+        from tests._review import answer, pending
 
         old, new, vendors = "vp_00000000aa", "vp_00000000bb", ("openai", "anthropic")
         for step in CLOCK_STEPS:
@@ -599,16 +591,19 @@ class TestLocalAndGitLab(unittest.TestCase):
                     with self.subTest(step=step, older=older, newer=verdict), self._local() as (review, land):
                         review("one", older, vendors=vendors, panel=old)
                         if older == "reject":
-                            self._sign(panel_id=old)
+                            [asked] = pending("ws-a")
+                            self.assertEqual(asked.data["facts"]["review"]["panel_id"], old)
+                            answer(asked)
                             self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
                         with _clock(step):
                             cards = review("one", verdict, vendors=vendors, panel=new)
                         for claim in (("ws-a", None), (None, None), ("ws-a", cards[0])):
                             self.assertIn(f"Panel {new} consensus is {verdict}", land(*claim)["error"])
-                        with self.assertRaises(CountersignConflictError) as refused:
-                            self._sign(panel_id=old)
-                        self.assertEqual(refused.exception.expected, {"verify_card_ids": [], "panel_id": new})
-                        self._sign(panel_id=new)
+                        [asked] = pending("ws-a")
+                        ev = asked.data["facts"]["review"]
+                        self.assertEqual((ev["verify_card_ids"], ev["panel_id"]), ([], new))
+                        self.assertNotEqual(ev["panel_id"], old)
+                        answer(asked)
                         self.assertTrue(land("ws-a", None)["merged"])
             with self.subTest(step=step, older="reject", newer="pass"), self._local() as (review, land):
                 review("one", "reject", vendors=vendors, panel=old)
@@ -625,7 +620,7 @@ class TestLocalAndGitLab(unittest.TestCase):
             self.assertIn("Panel vp_00000000aa consensus is reject", land("ws-a", None)["error"])
 
     def test_unresolved_local_an_older_panel_never_stands_for_a_newer_standard_rejection(self):
-        from factonio.repos.countersign import CountersignConflictError
+        from tests._review import pending
 
         for step in CLOCK_STEPS:
             for older in ("pass", "reject"):
@@ -634,8 +629,7 @@ class TestLocalAndGitLab(unittest.TestCase):
                     with _clock(step):
                         rejected = review("one", "reject")
                     self.assertIn(rejected[1], land("ws-a", None)["error"])
-                    with self.assertRaises(CountersignConflictError):
-                        self._sign(panel_id="vp_0123456789")
+                    self.assertEqual([q.id for q in pending("ws-a") if q.data["facts"]["review"]["panel_id"]], [])
                     self.assertFalse(land("ws-a", None)["merged"])
 
     def test_unresolved_local_an_older_deferring_pass_never_supersedes_a_newer_inconclusive_round(self):

@@ -679,7 +679,7 @@ class TestSkillContracts(unittest.TestCase):
     def test_checks_stay_worker_reachable_and_owner_authority_defects_go_to_define(self):
         define = self._section(self._read("skills/define/SKILL.md"), "## Core Principles")
         rule = define.split("**Worker-reachable checks:**", 1)[1].split("\n", 1)[0]
-        for needle in ("every scenario and acceptance check, setup included", "needs no owner success", "`countersign`",
+        for needle in ("every scenario and acceptance check, setup included", "needs no owner success", "`decide`",
                        "landing", "owner Dashboard writes", "worker refusal without mutation",
                        "read-only state", "public worker-runnable entrypoint", "never a private helper or guard bypass",
                        "CI owner-context tests and Code Check", "or a disclosed limit"):

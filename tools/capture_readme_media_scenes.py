@@ -262,7 +262,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     // `?scene=direct-gates` serves one waiting Plan, Promise and Merge-only decision (`directGatesScene`).
     // `?scene=ci-freshness` expands Unit #7 with freshly pending CI that only due scoped refreshes advance (`ciFreshnessScene`).
     const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene')) ?? directGatesScene(qs.get('scene'))
-      ?? signScene(qs.get('scene'), qs.get('refuse') === '1')  // `?scene=sign`: two countersigns on one Unit, with slow writes and reads
+      ?? signScene(qs.get('scene'), qs.get('refuse') === '1')  // `?scene=sign`: two review questions on one Unit, with slow writes and reads
       ?? specialistRerunScene(qs.get('scene'));  // `?scene=specialist-rerun`: the dashboard scene's Unit, its Specialist reviews open
     const deps = dependenciesScene(qs.get('scene'));
     const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'sidebar');
@@ -609,7 +609,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
             <div>Behavior Check caught a race condition under simultaneous requests: two burst calls both received <code>200 OK</code> when only 1 token remained, and <code>Retry-After</code> was <code>0</code>.</div>
             <div style="color:var(--ui-text-secondary);">Dispatching bounded Retry 2 of 6 (reporting observable symptom only — never leaking <code>holdout/</code>).</div>`), status: 'attention', open: true, served: SERVED.reject,
         units: [railUnit('pr:42', UNIT, 'attention', [P, P, 'fail', W], {{ badge: 'Retry 2 of 6', tone: 'bad', active_seconds: 2367, status_line: RETRY_LINE, change: CHANGE }})],
-        items: [railItem(`review_rejection:${{REPO}}:42`, 'review_rejection', false, 'Behavior Check rejected PR #42', {{ workstream: WS, unit_key: 'pr:42', repo: REPO,
+        items: [railItem(`decision:${{REPO}}:42`, 'decision', false, 'Behavior Check rejected PR #42', {{ workstream: WS, unit_key: 'pr:42', repo: REPO,
           context: RETRY_LINE, sentence: RETRY_LINE }})] }},
       {{ badge: 'STEP 6 / 8', caption: 'Bounded Retry 2 of 6 fixes the atomic token debit on PR #42 and pushes a new HEAD', chat: bot(`
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_build · Retry 2 of 6 · PR #42</div>

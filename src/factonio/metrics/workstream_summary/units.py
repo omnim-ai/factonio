@@ -8,7 +8,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Container, Optional
 
 from ...foundation.vocabulary import canonical_or_legacy
-from ...trail.countersign import COUNTERSIGN_DECISION, countersign_covers
 from ...verification.rounds import unit_rounds as unit_rounds
 from .core import (
     ATTENTION_STATUSES,
@@ -256,7 +255,7 @@ def verify_panel_hold(verify_cards: Sequence[Card], panels: Panels) -> Optional[
 
 def unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | str]]:
     """``(repo, change_id)`` of a PR unit (its number) or a local unit (its branch, repo from a local target): the
-    Change an owner countersign of the unit pins and revokes (`POST /countersign`)."""
+    Change an owner countersign of the unit pins and revokes through its question."""
     kind = key.partition(":")[0]
     if kind == "pr":
         number, repo = _unit_pr(key, cards)
@@ -330,8 +329,10 @@ def _matching_countersign(change: tuple[str, int | str], failing: tuple[list[str
     def covers(row: Mapping[str, Any]) -> bool:
         ev = row.get("evidence")
         head = next(iter(heads)) if heads else ev.get("head_sha") if isinstance(ev, Mapping) else None
-        return countersign_covers(row, repo=change[0], change_id=change[1], head_sha=head,
-                                  failing_card_ids=card_ids, panel_id=panel)
+        return bool(row.get("decision") == "review_rejected" and row.get("actor") == "owner"
+                    and row.get("is_superseded") is False and isinstance(ev, Mapping)
+                    and ev.get("repo") == change[0] and ev.get("change_id") == change[1] and head and ev.get("head_sha") == head
+                    and ev.get("verify_card_ids") == sorted(card_ids) and ev.get("panel_id") == panel)
 
     row = newest_row(r for r in rows if covers(r))
     return (row, covered) if row is not None else None
@@ -365,8 +366,8 @@ CountersignIndex = tuple[dict[str, list[Mapping[str, Any]]], dict[str, list[Mapp
 
 
 def index_countersigns(governing_rows: Any) -> CountersignIndex:
-    """Index active built-in ``countersign_rejection`` rows once per Workstream by panel id and failing card id."""
-    rows = [r for r in governing_rows or () if isinstance(r, Mapping) and r.get("decision") == COUNTERSIGN_DECISION]
+    """Index active built-in review acceptance rows once per Workstream by panel id and failing card id."""
+    rows = [r for r in governing_rows or () if isinstance(r, Mapping) and r.get("decision") == "review_rejected"]
     return _index_countersigns(rows) if rows else ({}, {})
 
 
@@ -398,28 +399,14 @@ def countersigned_rounds(key: str, plan: Sequence[Any], governing_rows: Any, pan
     return out
 
 
-def countersign_target(key: str, cards: Sequence[Card], panels: Panels) -> Optional[dict[str, Any]]:
-    """``{repo, change_id, head_sha, verify_card_ids, panel_id}`` an owner countersign of the unit's settled failing
-    round must pin (`POST /countersign`), else ``None`` (no Change, no settled failing set, or not one full head)."""
-    change, failing = unit_change(key, cards), _failing_set(cards, panels)
-    if change is None or failing is None:
-        return None
-    card_ids, panel, covered = failing
-    heads = set().union(*(card_target_heads(c) for c in covered))
-    if len(heads) != 1:
-        return None
-    return {"repo": change[0], "change_id": change[1], "head_sha": heads.pop(), "verify_card_ids": card_ids,
-            "panel_id": panel}
-
-
 def countersigned_card_ids(cards: Sequence[Card], governing_rows: Optional[Sequence[Mapping[str, Any]]],
                            panels: Optional[Panels], merged_prs: Sequence[Any] = (),
                            retries: Optional[RetryIndex] = None) -> dict[str, Mapping[str, Any]]:
-    """``{card id: countersign row}`` of every card whose reject / inconclusive an owner ``countersign_rejection``
+    """``{card id: countersign row}`` of every card whose reject / inconclusive an owner review acceptance
     in ``governing_rows`` covers: per merge-aware delivery unit, the newest unsuperseded countersign pinned to the
     unit's repo, Change, head and exact current-round failing set (`_unit_countersign`). ``panels`` defaults to
     `compute_panels` over ``governing_rows``. The single source of the summary's Countersigned state."""
-    rows = [r for r in governing_rows or () if isinstance(r, Mapping) and r.get("decision") == COUNTERSIGN_DECISION]
+    rows = [r for r in governing_rows or () if isinstance(r, Mapping) and r.get("decision") == "review_rejected"]
     if not rows:
         return {}
     cards = [c for c in cards if isinstance(c, Mapping)]
@@ -460,7 +447,7 @@ def _settled_status(cards: Sequence[Card], f: Mapping[str, Any]) -> dict[str, An
     if f["checks_running"]:
         return status_row("running", "info", "Verifying")
     if f["countersigned"]:
-        return status_row("countersigned", "muted", "Countersigned")
+        return status_row("countersigned", "muted", "Accepted")
     if f["panel_hold"]:
         return status_row("queued", None, "Pending")
     return status_row("done", "ok", "Passed") if f["all_done"] and f["verified"] else status_row("queued", None, "Queued")
@@ -470,7 +457,7 @@ def _unit_status(scope: Scope, cards: Sequence[Card], f: Mapping[str, Any]) -> d
     if f["human"]:
         return status_row("human", "warn", "Ready to publish")  # the Signal Spine `spineUnit` view
     if f["merged"]:
-        return status_row("merged", "muted", "Countersigned") if f["countersigned"] else status_row("merged", "ok", "Merged")
+        return status_row("merged", "muted", "Accepted") if f["countersigned"] else status_row("merged", "ok", "Merged")
     if any(needs_input(c) for c in cards):
         return status_row("needs_input", "warn", "Needs reply")
     return _attention_status(scope, cards) or _settled_status(cards, f)

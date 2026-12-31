@@ -6,7 +6,7 @@ equals its needs-you items), `reply_items` also serves the workstream-less needs
 (`workstreams.loose_replies`), `harness_items` reads the `repos.load_repos` harness snapshot, and `build_inbox`
 scopes, orders and summarizes them; open audit findings (`ledger.flagged_on`) are only counted (``audit_count``),
 never items: they live in Ledger → Flagged. Each item has a `LANES` ``lane`` and only ``needs_you`` items are
-counted as needs-you (`rejection_lane`, `harness_items`, closed workstreams). The `/v2/inbox` and `/status` adapters
+counted as needs-you (`harness_items`, closed workstreams). The `/v2/inbox` and `/status` adapters
 gather those read-only inputs (`workstreams.load_scope`, `repos.load_repos`) and call `build_inbox`; nothing here does
 I/O.
 """
@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..metrics.workstream_summary.core import dissent_lead, verdict_tone
-from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy
+from . import actions, interventions, retry_limit, taxonomy
 from ..verification.merge_only import limit_context
 from .ledger import ts_ms
 from .served import TITLE_MAX_CHARS, served_text
@@ -36,11 +36,8 @@ SENTENCES: dict[str, str] = {
     "approve_design": "A design waits for your approval before Build starts.",
     "publish_change": "A verified local branch waits for you to publish it as a Change.",
     "land_change": "A verified Change with a green Merge Gate waits for you to land it.",
-    "review_rejection": "Verification did not pass this unit; countersign the round to accept it.",
     "approve_harness": "The current commands are not approved; Mechanical Verification waits for you.",
     "audit_finding": "The trail audit flagged this decision; add evidence to close it.",
-    "specialist_rejection": "A required specialist reviewer rejected this unit or was inconclusive; countersign the "
-                            "failing reviews to accept them.",
     "retry_assessment": "Retry assessment in progress",
     "decision": "Choose an option to record your answer and notify the asking session.",
     "stuck": "The action has not finished.",
@@ -120,30 +117,12 @@ def _unit_ms(unit: Mapping[str, Any]) -> Optional[int]:
     return last.get("ended_ms") or last.get("started_ms")
 
 
-def rejection_lane(change: Optional[Mapping[str, Any]], retry: Optional[str]) -> tuple[str, Optional[str]]:
-    """``(lane, lane_reason)`` of a ``review_rejection`` whose unit serves ``change`` (`ChangeV2`, ``state`` its
-    `change_lifecycle`): ``maintenance`` once the forge reports it merged or closed, ``handled`` while a Build retry
-    runs (``retry``: its reason), ``maintenance`` while its lifecycle is unconfirmed, else ``needs_you``."""
-    state = (change or {}).get("state", "unknown")
-    cid = (change or {}).get("change_id")
-    name = f"Change #{cid}" if type(cid) is int else f"Change {cid}" if cid else "The Change"
-    if state == "merged":
-        return "maintenance", f"{name} was merged on the forge without a countersign."
-    if state == "closed":
-        return "maintenance", f"{name} was closed on the forge."
-    if retry:
-        return "handled", f"{retry.rstrip('.')}."
-    if state != "open":
-        return "maintenance", f"{name} is not confirmed open on the forge yet; a refresh re-checks it."
-    return "needs_you", None
-
-
 REASON_MAX = 80
 _DISSENT_BUCKETS = {"reject": "reject", "warn": "inconclusive", "pass": "pass"}
 
 
 def rejection_reason(unit: Mapping[str, Any]) -> str:
-    """The one-line ``review_rejection`` reason of a served unit, from its served panel only (lane vendors and
+    """The one-line review reason of a served unit, from its served panel only (lane vendors and
     verdicts in `dissent_lead` shape, never worker text): ``AI review rejected: <lead>`` while its rejecting or
     inconclusive panel disagrees and the line fits `REASON_MAX`, else ``AI review rejected`` / ``inconclusive``."""
     panel = _mapping(unit.get("panel"))
@@ -158,13 +137,6 @@ def rejection_reason(unit: Mapping[str, Any]) -> str:
     lead = dissent_lead(buckets) if panel.get("consensus") in ("reject", "inconclusive") else None
     line = f"{head}: {lead}" if lead else head
     return line if len(line) <= REASON_MAX and served_text(line, REASON_MAX) == line else head
-
-
-def specialist_reason(review: Mapping[str, Any], failing: Collection[str]) -> str:
-    """The one-line ``specialist_rejection`` reason: the ``failing`` required reviewers by their served names."""
-    rows = [r for r in review.get("reviewers") or () if r["id"] in failing]
-    word = "rejected" if any(r["state"] == "reject" for r in rows) else "inconclusive"
-    return f"Specialist review {word}: {', '.join(r['name'] for r in rows)}"
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -183,37 +155,9 @@ def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], comm
     return [{**item, "sentence": reason}]
 
 
-def _rejection_item(kind: str, ident: Sequence[Any], unit: Mapping[str, Any], sign: Mapping[str, Any],
-                    held: Optional[Mapping[str, Any]], kw: Mapping[str, Any]) -> Item:
-    """One rejection item in its `rejection_lane`; while a Retry runs its disabled reason is the sentence. ``held`` is
-    its `rejection_dismissal.resolve` decision: a dismissed rejection that would need you is ``handled`` with the
-    dismissal as its reason, a current choice is served as ``rejection_choice``, and unless a Retry runs the context
-    names what failed."""
-    dismissed = held is not None and held["dismissed"]
-    retry = None if sign["enabled"] or dismissed else sign["disabled_reason"]
-    lane, why = rejection_lane(unit.get("change"), retry)
-    if held is not None and dismissed and lane == "needs_you":
-        lane, why = "handled", f"{held['notice']}."
-    context = kw["context"] if held is None or retry else held["failing"]
-    item = make_item(kind, ident, **{**kw, "context": context}, lane=lane, lane_reason=why)
-    if retry or lane == "handled":
-        item["sentence"] = f"{retry.rstrip('.')}." if retry else rejection_dismissal.NOT_ACCEPTED
-    choice = rejection_dismissal.served_choice(item["id"], held) if held is not None else None
-    if choice is None:
-        return item
-    # Countersigning is no longer the only way to act, and not the way once dismissed.
-    who = {**item["intervention"], "who_can_act": interventions.OWNER}
-    return {**item, "intervention": who, "rejection_choice": choice}
-
-
 def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
-               roots: Sequence[str] = (), retry: Optional[Mapping[str, Any]] = None,
-               rejections: Optional[Mapping[str, Mapping[str, Any]]] = None) -> list[Item]:
-    """``publish_change`` (an enabled publish action), ``land_change`` (an enabled land action: verified, Merge Gate green at
-    head, policy ``ask``), ``review_rejection`` (a countersign action, in its `rejection_lane`: while a Build retry
-    runs, its disabled reason is the retry context and sentence) and ``specialist_rejection`` (the served
-    ``countersign_specialists`` action of its ``specialist_review``, in the same lanes; pending reviews have none).
-    ``rejections``: the unit's `rejection_dismissal.resolve` decisions by rejection kind."""
+               roots: Sequence[str] = (), retry: Optional[Mapping[str, Any]] = None) -> list[Item]:
+    """Publish, land and assessment progress. Only ledger questions offer review answers."""
     ident = (detail["workstream"], unit["key"])
     common: dict[str, Any] = {**base, "unit_key": unit["key"], "created_ms": _unit_ms(unit), "title": unit["title"], "roots": roots}
     out = retry_item(unit, retry, common)
@@ -226,17 +170,6 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
         number = (unit.get("change") or {}).get("change_id")
         out.append(make_item("land_change", ident, context=detail["title"], actions_=land, **common,
                              reason=f"Merge Gate ready: land #{number}" if type(number) is int else "Merge Gate ready"))
-    sign, held = _of_kind(unit, "countersign"), rejections or {}
-    if sign:
-        out.append(_rejection_item("review_rejection", ident, unit, sign[0], held.get("review_rejection"), {
-            **common, "context": sign[0]["disabled_reason"] or unit["badge"], "reason": rejection_reason(unit),
-            "actions_": [*sign, *_of_kind(unit, "revoke_countersign")]}))
-    review = unit.get("specialist_review") or {}
-    sign = [a for a in review.get("actions", ()) if a["kind"] == "countersign_specialists"]
-    if sign:
-        out.append(_rejection_item("specialist_rejection", ident, unit, sign[0], held.get("specialist_rejection"),
-                                   {**common, "context": review["reason"], "actions_": sign,
-                                    "reason": specialist_reason(review, sign[0]["pins"]["specialist_reviewer_ids"])}))
     return out
 
 
@@ -281,21 +214,28 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
     out = reply_items(facts["reply"], roots, goal=detail["title"], **base)
     for unit in detail["units"]:
-        out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]),
-                          (facts.get("rejections") or {}).get(unit["key"]))
+        out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]))
     if facts.get("closed") is True:
         out = [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                for i in out]
     out.extend(stuck_item(d, roots, name, detail["repo"]) for d in facts.get("stuck", ()))
+    units = {u["key"]: u for u in detail["units"]}
     for data in facts.get("questions", ()):
-        question = question_item(data, name, data["repository"], roots)
+        item = question_item(data, name, data["repository"], roots)
         if data["kind"] == "worker_question":
             reply = next((i for i in out if i["kind"] == "reply_blocked" and i["card_id"] == data["card_id"]), None)
             if reply:
                 if reply["intervention"]["request_key"] == data["request_key"]:
-                    reply.update(actions=question["actions"], sentence=question["sentence"], repo=question["repo"])
+                    reply.update(actions=item["actions"], sentence=item["sentence"], repo=item["repo"])
                 continue
-        out.append(question)
+        if data.get("kind") == "review_rejected":
+            unit = units.get(data["unit_key"], {})
+            item["context"] = data.get("retrying") or data["failing"] or data["review_reason"] or unit.get("badge")
+            if facts.get("closed"):
+                item.update(needs_you=False, lane="maintenance", lane_reason=CLOSED_REASON, reason=None, actions=[])
+            elif item["needs_you"]:
+                item["reason"] = data["review_reason"] or rejection_reason(unit)
+        out.append(item)
     return out
 
 
@@ -325,6 +265,18 @@ def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence
                      reason=reason,
                      created_ms=ts_ms(data["at"]), unit_key=data.get("unit_key"), card_id=data.get("card_id"),
                      workstream=name, repo=repo, deep_link=f"/v2/workstreams/{name}")
+    if data.get("maintenance"):
+        item.update(needs_you=False, lane="maintenance", lane_reason=data["maintenance"], reason=None)
+        if data.get("settled"):
+            item["actions"] = []
+    elif data.get("retrying"):
+        reason = data["retrying"]
+        sentence = f"{reason.rstrip('.')}."
+        item.update(needs_you=False, lane="handled", lane_reason=sentence, reason=None)
+        for choice in item["actions"]:
+            choice.update(enabled=False, disabled_reason=reason)
+    elif data.get("quiet"):
+        item.update(needs_you=False, lane="handled", lane_reason=data.get("said") or "You already answered this review.", reason=None)
     if kind == "merge_only":
         item["context"] = limit_context(data)
         item["sentence"] = sentence
@@ -336,6 +288,10 @@ def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence
     item["intervention"].update(type="gate" if kind == "design" else "decision", headline=data["question"], why=why,
                                 options=[{**{k: o[k] for k in ("id", "label", "consequence")}, "recommended": o["id"] == data["recommended"]}
                                          for o in data["options"]])
+    return _question_state(item, data)
+
+
+def _question_state(item: Item, data: Mapping[str, Any]) -> Item:
     state = data.get("state", "open")
     if state == "open":
         if data.get("paused"):
@@ -371,7 +327,7 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
     items = order_items(workstream_items(view, roots))
     needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
-    for item in sorted(items, key=lambda i: (not any(a["kind"] == "decide" for a in i["actions"]), i["kind"] != "retry_assessment")):
+    for item in sorted(items, key=lambda i: (not i["needs_you"], not any(a["kind"] == "decide" for a in i["actions"]), i["kind"] != "retry_assessment")):
         if item["unit_key"] is not None:
             units.setdefault(item["unit_key"], item)
     loose = [i for i in needs if i["unit_key"] is None]
@@ -484,25 +440,10 @@ def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], root
     return body("global", read, focus_ids={i["id"] for i in body("session", read.focus)["items"]})
 
 
-def countersign_refresh_targets(views: Iterable[WorkstreamView]) -> list[Mapping[str, Any]]:
-    """The Merge Gate refresh targets (`attention_facts` ``gate_targets``) of every ``review_rejection``'s Change, in
-    any lane: `POST /v2/refresh` kicks them and `repos.kick_gate_refresh_if_due` keeps only the unknown or due ones
-    (dropping settled and fresh snapshots), so a still-open Change is re-confirmed and a merged / closed one demoted."""
+def review_refresh_targets(views: Iterable[WorkstreamView]) -> list[Mapping[str, Any]]:
+    """Refresh only the Changes that still have a review question."""
     out: list[Mapping[str, Any]] = []
-    for view in views:
-        pins = {(_lower(a["pins"]["repo"]), a["pins"]["change_id"]) for i in workstream_items(view)
-                if i["kind"] in ("review_rejection", "specialist_rejection") for a in i["actions"]
-                if a["kind"] in ("countersign", "countersign_specialists")}
-        out += [t for t in view[1]["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
+    for _, facts in views:
+        pins = {(_lower(q["slug"]), q["change_id"]) for q in facts.get("questions", ()) if q["kind"] == "review_rejected"}
+        out += [t for t in facts["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
     return out
-
-
-def rejection_of(views: Iterable[WorkstreamView], wanted: str) -> Optional[Mapping[str, Any]]:
-    """The `rejection_dismissal.resolve` decision behind the served inbox item ``wanted`` (``{}`` for an item without
-    one), else ``None`` when no Workstream serves that item now."""
-    for view in views:
-        for item in workstream_items(view):
-            if item["id"] == wanted:
-                held = (view[1].get("rejections") or {}).get(item["unit_key"]) or {}
-                return held.get(item["kind"]) or {}
-    return None

@@ -10,7 +10,7 @@ import type { ReplyPlacement } from '../../api/host'
 import { actionId, useActionExecutor } from '../../api/actions'
 import { onPage, useCarried } from '../../api/carried'
 import type { Settled } from '../../api/settlement'
-import { laneOf } from '../../api/lanes'
+import { hasFollowUp, laneOf } from '../../api/lanes'
 import { useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
@@ -22,7 +22,6 @@ import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
 import { itemSig, useDiscs, useSnapshot } from './snapshot'
 import type { CardSnapshot, DetailState } from './snapshot'
-import { RejectionChoice, isDismissed, pairOf, rejectionChoice } from './RejectionChoice'
 import { FileName, Tone, createdAgo } from './text'
 import type { Keep } from '../../components/Disclosure'
 
@@ -300,7 +299,7 @@ function Lead({ iv, detail, openComments }: { iv: InterventionV2 | null; detail:
 /** A quiet lane's reason (Maintenance: its served `lane_reason`; Being handled: its sentence). */
 function QuietReason({ item }: { item: InboxItemV2 }) {
   const lane = laneOf(item)
-  if (lane === 'needs_you' || isDismissed(item)) return null  // a dismissal's stamp sits beside its undo
+  if (lane === 'needs_you') return null
   return <p className="fc2-lane-reason">
     {lane === 'maintenance' ? <Tone key="g" tone="muted" kind="dash" label="Maintenance" /> : <Tone key="g" tone="muted" kind="ring" label="Being handled" />}
     <span key="t">{marked(item.lane_reason || item.sentence)}</span>
@@ -357,18 +356,13 @@ function Loaded({ item, detail, disc, label }: { item: InboxItemV2; detail: Read
 function emphasis(item: InboxItemV2, actions: readonly ActionV2[]) {
   const needs = laneOf(item) === 'needs_you'
   const cleared = ivOf(item)?.condition?.check === 'cleared'
-  // A rejection's choice and its Countersign are equals: neither is filled.
-  return { cleared, acts: needs && !cleared && rejectionChoice(item) === null, drafts: needs && (cleared || actions.length === 0) }
+  return { cleared, acts: needs && !cleared, drafts: needs && (cleared || actions.length === 0) }
 }
 
-/** Whether the served sentence is said here: a rejection with an open choice says that choice's effect instead. */
-const saysSentence = (item: InboxItemV2) => laneOf(item) === 'needs_you' && rejectionChoice(item) === null
+const saysSentence = (item: InboxItemV2) => laneOf(item) === 'needs_you'
 
-/** A gate's served context, a rejection's under its review and round. */
 function GateContext({ item }: { item: InboxItemV2 }) {
-  const review = rejectionChoice(item)?.review
   return <>
-    {review === undefined ? null : <p key="r" className="fc2-item-context fc2-item-review" data-part="review">{marked(review)}</p>}
     {item.context === null ? null : <p key="ctx" className="fc2-item-context">{marked(item.context)}</p>}
   </>
 }
@@ -412,18 +406,15 @@ type RespondProps = Omit<BodyProps, 'detail' | 'slot'>
 
 /** The actions and draft buttons, in order (a cleared blocker's resume draft first); the sidebar has no filled button
  * and a reveal's `focus` goes to `revealControl`'s pick. */
-function Respond({ ctx, item, actions, compact, onDone, focus, own }: RespondProps) {
+function Respond({ ctx, item, actions, compact, onDone, focus }: RespondProps) {
   const fill = emphasis(item, actions)
   const takes = revealControl(item, actions, compact)
-  const [pair, rest] = pairOf(item, laneOf(item) === 'handled' ? [] : actions)
-  const acts = <ServedActions key="acts" ctx={ctx} actions={pair} fill={fill.acts && !compact} onDone={onDone} compact={compact}
+  const acts = <ServedActions key="acts" ctx={ctx} actions={laneOf(item) === 'handled' ? [] : actions} fill={fill.acts && !compact} onDone={onDone} compact={compact}
     item={item} focus={takes === 'action' ? focus : undefined} />
   const drafts = offersDrafts(item, compact)
     ? <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} focus={takes === 'draft' ? focus : undefined} />
     : null
-  const choice = own ? <RejectionChoice key="acts" ctx={ctx} item={item} compact={compact}>{acts}</RejectionChoice> : acts
-  const others = <ServedActions key="rest" ctx={ctx} actions={rest} fill={false} onDone={onDone} compact={compact} item={item} focus={undefined} />
-  return fill.cleared ? [drafts, choice, others] : [choice, others, drafts]
+  return fill.cleared ? [drafts, acts] : [acts, drafts]
 }
 
 /** An answerable question: the goal it serves and why it is asked now, the answers, then any other served action. */
@@ -502,9 +493,20 @@ const useChecked = (ctx: PluginContext, id: string, variant: Variant) =>
  */
 export function InterventionCard(props: CardProps) {
   const { ctx, item, variant, focus } = props
-  return item.kind === 'decision' || item.kind === 'merge_only_limit'
-    ? <DecisionCard ctx={ctx} question={questionId(item)} place={variant ?? 'page'} focus={focus} />
-    : <Intervention {...props} />
+  if (item.kind !== 'decision' && item.kind !== 'merge_only_limit') return <Intervention {...props} />
+  const context = decisionContext(item, variant)
+  return <>
+    <QuietReason key="lane" item={item} />
+    {variant === 'rail' ? null : <p key="meta" className="fc2-iv-meta">{marked(['Decision', item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' · '))}</p>}
+    {context ? <p key="ctx" className="fc2-item-context fc2-iv-pre">{marked(context, true)}</p> : null}
+    {item.needs_you || hasFollowUp(item)
+      ? <DecisionCard key="question" ctx={ctx} question={questionId(item)} place={variant ?? 'page'} focus={focus} keep={props.keep} /> : null}
+  </>
+}
+
+function decisionContext(item: InboxItemV2, variant: Variant | undefined) {
+  const reason = variant === 'rail' && item.needs_you ? item.reason : null
+  return item.context === reason || item.context === item.lane_reason ? null : item.context
 }
 
 function Intervention({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere, keep }: CardProps) {

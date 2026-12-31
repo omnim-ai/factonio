@@ -37,7 +37,7 @@ stated exception that the ledger removes.
 |---|---|
 | S10 | Keep work on my machine until I approve publishing it |
 | S11 | Land a change with one action, or let Factonio land it once everything passes |
-| S12 | Accept a rejected review on my own responsibility, with a reason, and take that back before the change lands. *Until the ledger: on a hosted Repository only once the change is published.* |
+| S12 | Accept a rejected review on my own responsibility, with a reason, and take that back before the change lands. |
 | S13 | Pause a Workstream, and resume it later from where things really stand |
 | S14 | Use GitHub, GitLab or a plain local Git repository |
 | S15 | Bring my project's own checks, and add reviewers for concerns I care about |

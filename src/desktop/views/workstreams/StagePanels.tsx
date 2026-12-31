@@ -184,7 +184,7 @@ function AiPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
     <Stops key="st" unit={unit} keep={isVerify} work={c => phaseName(taxonomy, c.phase ?? '')} />
     {body}
     {unit.countersign
-      ? <p key="cs" className="fc2-note" data-countersign={unit.countersign.id}>{`Countersigned by the owner · record ${unit.countersign.id}${unit.countersign.panel_id ? ` · panel ${unit.countersign.panel_id}` : ''}`}</p>
+      ? <p key="cs" className="fc2-note" data-countersign={unit.countersign.id}>Accepted by the owner</p>
       : null}
     <StageActions key="acts" ctx={ctx} unit={unit} stage="ai_verification" />
   </>

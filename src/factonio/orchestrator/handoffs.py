@@ -14,12 +14,30 @@ from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import amendment_stamps
 from ..verification.review_correction import assessment_stamps
 from . import RepairChanged, command_questions, decisions, repair_facts, review_facts, review_stamp
+from . import missed_reviews, sync_reviews
 from .driver import handoff_candidates, starting_session
 
 # Only reuse successful local checks from the preceding turn. Question and Card ids are distinct:
 # a checked question is not evidence that no new question is due after an answer.
 _Stamps = dict[tuple[str, str], tuple[Any, ...]]
 _checked: _Stamps = {}
+
+
+def _due(stream: str, phase: str | None, card: Any, card_id: str) -> tuple[str, dict[str, Any] | None] | None:
+    """The kind of question this handoff may need, and its facts."""
+    if card["status"] == "done" and phase in ("define", "design"):
+        repository, _, unit = assessment_stamps(card["body"])
+        kind = "plan" if phase == "define" else "design"
+        return kind, review_facts(stream, kind, repository, unit) if repository else None
+    if card["status"] == "done" and phase == "assess":
+        return "retry_limit", repair_facts(stream, "retry_limit", card_id, parse_unit_slug(card["body"]), local=True)
+    if phase == "define" and card["status"] in ("blocked", "triage") and amendment_stamps(card["body"])[1]:
+        return "promise_change", repair_facts(stream, "promise_change", card_id, parse_unit_slug(card["body"]), local=True)
+    if card["status"] == "blocked":
+        from .worker_questions import worker_facts
+
+        return "worker_question", worker_facts(stream, card_id)
+    return None
 
 
 def handoff_question(**kwargs: Any) -> bool:
@@ -33,22 +51,14 @@ def handoff_question(**kwargs: Any) -> bool:
         return False
     phase = classify_phase_from_card(card)
     try:
-        if phase in ("define", "design") and card["status"] == "done":
-            repository, _, unit = assessment_stamps(card["body"])
-            kind = "plan" if phase == "define" else "design"
-            facts = review_facts(stream, kind, repository, unit) if repository else None
-        elif phase == "assess" and card["status"] == "done":
-            kind = "retry_limit"
-            facts = repair_facts(stream, kind, card_id, parse_unit_slug(card["body"]), local=True)
-        elif phase == "define" and card["status"] in ("blocked", "triage") and amendment_stamps(card["body"])[1]:
-            kind = "promise_change"
-            facts = repair_facts(stream, kind, card_id, parse_unit_slug(card["body"]), local=True)
-        elif card["status"] == "blocked":
-            from .worker_questions import worker_facts
-            kind = "worker_question"
-            facts = worker_facts(stream, card_id)
-        else:
+        if card["status"] == "done" and (phase or "").startswith(("verify", "assess")):
+            sync_reviews(stream, decisions.finished)
+            if phase != "assess":
+                return True
+        due = _due(stream, phase, card, card_id)
+        if due is None:
             return False
+        kind, facts = due
         if not facts or facts["card_id"] != card_id:
             return True
         return not decisions.ask(stream, kind, facts, starting_session(stream))["ok"]
@@ -77,8 +87,12 @@ def _missed_limits() -> None:
 
 def _missed_handoffs(current: _Stamps) -> None:
     """Recover a lost hook without rereading completed Workstreams or polling the forge."""
+    from ..foundation.store_kanban import open_board_ro
+
     command_questions.recover()
     _missed_limits()
+    with open_board_ro() as conn:
+        missed_reviews(conn, decisions.finished)
     candidates = handoff_candidates()
     if not candidates:
         return

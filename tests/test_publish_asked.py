@@ -38,8 +38,9 @@ class AskedCase(unittest.TestCase):
         self.assertEqual((w.forge.opened(), w.forge.pushes(j.branch, sent=True)), ([], 0))
 
     def publishing_items(self, w: World) -> list[dict[str, Any]]:
-        kinds = ("publish_change", "decision")
-        return [i for i in w.api("GET", "/v2/inbox")[1]["items"] if i["needs_you"] and i["kind"] in kinds]
+        """What offers to publish, whether as a question or as the owner's own button."""
+        return [i for i in w.api("GET", "/v2/inbox")[1]["items"] if i["needs_you"] and any(
+            a["kind"] == "publish_change" or a["pins"].get("option") == "publish" for a in i["actions"])]
 
 
 class TestAsking(AskedCase):

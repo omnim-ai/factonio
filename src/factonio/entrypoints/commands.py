@@ -91,7 +91,6 @@ from .commands_workstreams import (
     build_archive_parser,
     build_change_gate_parser,
     build_close_change_parser,
-    build_countersign_parser,
     build_done_parser,
     build_land_change_parser,
     build_pause_resume_parser,
@@ -101,7 +100,6 @@ from .commands_workstreams import (
     build_status_parser,
     build_verify_parser,
     build_worktrees_parser,
-    countersign_preflight,
     handle_archive,
     handle_change_gate,
     handle_close_change,
@@ -114,7 +112,6 @@ from .commands_workstreams import (
     handle_verify,
     handle_worktrees,
     print_audit,
-    print_countersign,
     print_land,
     print_pr_gate_signals,
     print_prune,
@@ -383,59 +380,6 @@ def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     else:
         print_land(res, args.repo, args.change_id)
     exit_unless(res.get("merged") or res.get("queued"))
-
-
-def _parser_countersign(sub: Any) -> Any:
-    p = sub.add_parser(
-        "countersign",
-        help="Owner-only: accept a rejected / inconclusive verification round of one Change at its exact HEAD SHA "
-             "(or --revoke a countersign), so land-change can land it.",
-    )
-    return build_countersign_parser(p)
-
-
-def _handle_countersign(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    _refuse_in_worker("countersign", as_json)
-    from ..repos import (
-        CountersignConflictError, CountersignForgeError, CountersignOwnerOnlyError, CountersignUnavailableError,
-        RepoNotFoundError, countersign_change, countersign_specialists, revoke_countersign,
-    )
-
-    error = countersign_preflight(args)
-    if error is not None:
-        emit_error_and_exit(error, as_json)
-    try:
-        if args.revoke is not None:
-            res = revoke_countersign(args.repo, args.change_id, args.revoke, why=args.why, actor="cli")
-        elif args.specialists:
-            res = countersign_specialists(
-                args.repo, args.change_id, expected_head_sha=args.expected_head_sha,
-                specialist_reviewer_ids=args.specialists, policy_revision=args.policy_revision,
-                base_branch=args.base_branch, specialist_generation=args.specialist_generation, why=args.why,
-                actor="cli",
-            )
-        else:
-            res = countersign_change(
-                args.repo, args.change_id, expected_head_sha=args.expected_head_sha, verify_card_ids=args.cards,
-                panel_id=args.panel, why=args.why, actor="cli", workstream=args.workstream,
-            )
-    except CountersignConflictError as exc:
-        expected = exc.expected
-        if "specialist_reviewer_ids" in expected:
-            attempts = f", specialist_generation {expected['specialist_generation']!r}" \
-                if "specialist_generation" in expected else ""
-            emit_error_and_exit(f"{exc} (expected specialist_reviewer_ids {expected['specialist_reviewer_ids']}, "
-                                f"policy_revision {expected.get('policy_revision')!r}, head_sha "
-                                f"{expected.get('head_sha')!r}, base_branch {expected.get('base_branch')!r}{attempts})", as_json)
-        emit_error_and_exit(f"{exc} (expected verify_card_ids {expected.get('verify_card_ids')}, panel_id "
-                             f"{expected.get('panel_id')!r})", as_json)
-    except (CountersignOwnerOnlyError, CountersignForgeError, CountersignUnavailableError, RepoNotFoundError,
-            ValueError) as exc:
-        emit_error_and_exit(exc, as_json)
-    if as_json:
-        emit_json(res)
-    else:
-        print_countersign(res)
 
 
 def _parser_close_change(sub: Any) -> Any:
@@ -908,7 +852,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("restack-change", _parser_restack, handle_restack),
     CommandSpec("publish-change", _parser_publish_change, _handle_publish_change),
     CommandSpec("land-change", _parser_land_change, _handle_land_change),
-    CommandSpec("countersign", _parser_countersign, _handle_countersign),
     CommandSpec("decision-host", _parser_decision_host, handle_decision_host),
     CommandSpec("ledger", _parser_ledger, handle_ledger),
     CommandSpec("questions", _parser_questions, handle_questions),
@@ -939,7 +882,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|decision-host|ledger|questions|decide|plan|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
+    "|land-change|decision-host|ledger|questions|decide|plan|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -973,7 +916,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, decision-host, ledger, questions, decide, plan, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, decision-host, ledger, questions, decide, plan, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

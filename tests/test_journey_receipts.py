@@ -593,7 +593,7 @@ class TestJourneyReceiptLanding(unittest.TestCase):
 
     def test_a_trail_without_its_schema_holds_no_receipt_but_a_corrupt_one_is_unreadable(self):
         from factonio.trail import trail_db_path
-        from factonio.trail.countersign import latest_mechanical_verify_receipts
+        from factonio.trail.change_receipts import latest_mechanical_verify_receipts
 
         with isolated_hermes_home():
             db = trail_db_path()
@@ -619,7 +619,7 @@ class TestJourneyReceiptLanding(unittest.TestCase):
     def test_unattributable_rows_never_count_hide_or_block_and_attributable_invalid_evidence_refuses(self):
         """Owner decision d_c01ae145c58d: the journey check stays scoped to the landing Change."""
         from factonio.repos.publish_verify import journey_receipt_refusal
-        from factonio.trail.countersign import latest_mechanical_verify_receipts
+        from factonio.trail.change_receipts import latest_mechanical_verify_receipts
 
         with isolated_hermes_home():
             fields = _fields(_hook_result(_journey("app.cold"), as_of=_today().isoformat()))

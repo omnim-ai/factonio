@@ -45,10 +45,10 @@ from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
-from ..trail import receipt_history_from_trail, rejection_dismissals
+from ..trail import receipt_history_from_trail
 from ..trail.reserved_rows import round_links_on
 from ..verification.retry_charges import NO_RECORDS
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
 from .work_facts import last_activity, reviewed_digest, work_facts
 from .intervention_reads import load_blocks
@@ -191,11 +191,6 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
         "approve_design": sum(1 for c in cards if design_awaiting(c, cards, trail_rows)),
         "publish_change": sum(1 for _, a in enabled if a["kind"] == "publish_change"),
         "land_change": sum(1 for _, a in enabled if a["kind"] == "land_change"),
-        "review_rejection": sum(1 for u, a in enabled if a["kind"] == "countersign"
-                                and change_lifecycle(u, snapshots) == "open"),
-        "specialist_rejection": sum(1 for u in units for a in (u.get("specialist_review") or {}).get("actions", ())
-                                    if a["enabled"] and a["kind"] == "countersign_specialists"
-                                    and change_lifecycle(u, snapshots) == "open"),
         "merge_only_limit": 0,
     }
 
@@ -209,7 +204,7 @@ def is_active(cards: Sequence[Card], closed: bool) -> bool:
 
 
 NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_change", "land_change",
-                                    "review_rejection", "specialist_rejection", "plan_decision",
+                                    "plan_decision",
                                     "merge_only_limit")  # live human gates only; an audit finding is never one
 
 
@@ -381,17 +376,16 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     summary, units, panels = workstream_projection(facts.workstream, facts.cards,
                                                    {**facts.meta, UNIT_EVIDENCE: facts.evidence}, rows,
                                                    arenas=facts.arenas)
-    rounds, retired = unit_round_facts(units, facts)  # one retirement decision: both countersigns, counts, items
+    rounds, retired = unit_round_facts(units, facts)
     views = retry_limit.unit_views(facts.retry, facts.workstream, facts.cards, facts.attempts, facts.host_roots)
     spent = specialist_reruns.budget(facts, views)
-    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, retired, spent)} for u in units]  # holds land
+    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, spent)} for u in units]  # holds land
     retry = [retry_limit.view_of(views, u["cards"], lifecycle_unit(u, facts)["merged"] or change_lifecycle(
         u, facts.meta.get("change_gates")) == "closed") for u in reviewed]
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": [*unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r, retired), *(v["actions"] if v else ())]}
-        for u, r, v in zip(reviewed, rounds, retry, strict=True)]
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels), *(v["actions"] if v else ())]}
+        for u, v in zip(reviewed, retry, strict=True)]
     closed = summary["closed"] is True
-    unit_rows, rejections = rejection_dismissal.resolve(unit_rows, facts, rounds, closed)  # after every retirement
     attention = attention_facts(facts, unit_rows, rows)
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
@@ -431,8 +425,17 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     # A waiting amendment may precede the Retry view. Keep the delivery group's exact Unit and Repository stamps.
     identities = [(_unit_key(key, facts.host_roots), unit, repo) for key, (unit, repo) in retired.units.items()]
     return detail, {**attention, "closed": closed, "unit_identities": identities,
-                    "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons, "rejections": {
-        _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
+                    "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons,
+                    "pending_builds": {c["id"]: retry_reason(i, facts.meta.get("max_retries"))
+                                       for row in rounds for i, group in enumerate(row, 1) for c in group
+                                       if norm_phase(c) == "build" and c.get("status") in ("todo", "ready", "running")} |
+                                      {at[2]: retry_reason(i, facts.meta.get("max_retries"))
+                                       for builds in retired.builds.values() for at, i in builds if i is not None},
+                    "review_changes": {u["key"]: u["change"] for u in detail["units"]},
+                    "review_units": {c["id"]: _unit_key(u["key"], facts.host_roots) for u in unit_rows for c in u["cards"]} |
+                                    {r["card_id"]: u["key"] for u in detail["units"]
+                                     for r in (u.get("specialist_review") or {}).get("reviewers", ()) if r.get("card_id")},
+                    "ci_freshness": ci_freshness.index(unit_rows, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),
                     "work": {"undated_ms": undated_ms, "name_readable": facts.name_readable, "done_id": facts.done_id, "reviewed": reviewed_digest(facts, unit_rows, closed), **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
                                        detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}}
@@ -695,7 +698,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         by_ws.setdefault(card.get("workstream"), []).append(card)
     receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
-    humans, remotes, dismissals = ledger.human_counts_on(tconn, names), stack_parent.registered(registry), rejection_dismissals.rows_on(tconn, names)
+    humans, remotes = ledger.human_counts_on(tconn, names), stack_parent.registered(registry)
     metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
@@ -709,7 +712,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, done_id=done_in_force(snapshots.get(ws, {})), stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, done_id=done_in_force(snapshots.get(ws, {})), stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), links=links, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})

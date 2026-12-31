@@ -71,6 +71,8 @@ OFFERS = {
     ("plan_decision", "request-changes"): ("plan", "send back"), ("approve_design", None): ("design", "approve"),
     ("request_design_revision", None): ("design", "send back"), ("countersign", None): ("rejection", "accept"),
     ("revoke_countersign", None): ("rejection", "take back"),
+    ("decide", "accept_review"): ("rejection", "accept"), ("decide", "leave_review"): ("rejection", "leave"),
+    ("decide", "take_back"): ("rejection", "take back"),
     ("record_retry_decision", "complete_fix"): ("limit", "one more Build"),
     ("record_retry_decision", "different_approach"): ("limit", "another approach"),
     ("record_retry_decision", "spec_conflict"): ("limit", "change the request"),
@@ -725,17 +727,17 @@ class Work:
         made = self.verify(**args)
         assert made.get("ok"), made
         for role, verdict in zip(REVIEWERS, (code, behavior), strict=True):
-            new = {**finding(role, issue), "rule": issue}
+            new = {**finding(role, issue), "rule": issue, **({"kind": "code"} if verdict == "reject" else {})}  # only that rejects
             done = self.report(role, verdict, [] if verdict == "pass" else [new],
                                earlier_fixed=issue != "VALUE is wrong" or None)
             assert done.get("ok"), done
         return made
 
     def accept(self) -> dict[str, Any]:
-        """The owner accepts the rejected review of the current head in a terminal."""
-        return self.w.owner("countersign", self.w.name, str(self.change or self.branch), "--expected-head-sha", self.head,
-                            "--workstream", self.id, *(x for card, verdict in self.verdicts.items() if verdict == "reject" for x in ("--card", card)),
-                            "--why", "Known and harmless.", "--confirm")
+        """The owner accepts the rejected review of the current head in their own terminal. Somebody else may type the same
+        command although Desktop does not let them press it."""
+        [pins] = [a["pins"] for a in self.w.asks(self.id) if a["pins"].get("option") == "accept_review"]
+        return self.w.owner_types("decide", pins["question"], "--option", pins["option"], "--note", "Known and harmless.")
 
     def publishing(self, head: Optional[str] = None, *flags: str) -> tuple[str, ...]:
         """The owner's command to publish the branch at ``head``."""

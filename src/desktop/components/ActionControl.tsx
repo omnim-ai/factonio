@@ -1,6 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { actionId, useActionExecutor, useFailedPosts } from '../api/actions'
-import { isCountersign, offered } from '../api/actionOffer'
 import { useCarried } from '../api/carried'
 import { useFocusWhen } from '../api/host'
 import type { Go } from '../api/host'
@@ -12,7 +11,6 @@ import type { FocusRef, Focusable, Shared } from './actionParts'
 import { marked } from './Marked'
 import { Opener } from './Opener'
 import { Receipt, Spent } from './Receipt'
-import { ReasonedHold } from './ReasonedHold'
 import { SHA_PREFIX_LEN, shaPrefix } from './sha'
 import { useActionForm } from './useActionForm'
 
@@ -130,7 +128,7 @@ function HoldAction(p: Shared) {
   </button>
   return <div ref={p.rootRef} className="fc2-act" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)}>
     <div key="row" className="fc2-act-row">{holdButton}{typed && typing === null ? <TypeInstead key="alt" what={what} onOpen={() => setTyping({})} /> : null}</div>
-    <p key="h" id={help} className="fc2-help">{marked(`${action.consequence_label} `)}<span key="s" role="status">{hold.hint === 'refreshing' ? HOLD_HINT.refreshing : 'Press and hold for 1 second.'}</span></p>
+    <p key="h" id={help} className="fc2-help">{marked(`${action.consequence_label} `)}<span key="s" role="status" data-part="hold-hint">{hold.hint === 'idle' ? 'Press and hold for 1 second.' : HOLD_HINT[hold.hint]}</span></p>
     {fieldOpen ? <ShaField key="s" p={p} what={what} onMatch={() => { void r.run({}) }} inputRef={ref} /> : null}
     <ProgressLine key="p" text={r.progress} />
     <ErrorLine key="e" error={r.error} />
@@ -142,17 +140,14 @@ function Offer(p: Shared) {
   const { action } = p
   if (!action.enabled) return <DisabledAction {...p} />
   if (action.confirmation === 'none') return <PlainAction {...p} />
-  if (action.confirmation !== 'hold_or_sha') return <ConfirmAction {...p} />
-  // Any change of what is reviewed starts over: no typed reason or SHA outlives the terms it was typed for.
-  return isCountersign(action.kind) || action.inputs.length > 0
-    ? <ReasonedHold key={`${actionId(action)} ${action.consequence_label}`} {...p} /> : <HoldAction {...p} />
+  if (action.confirmation !== 'hold_or_sha') return <ConfirmAction key={`${actionId(action)} ${action.consequence_label}`} {...p} />
+  return <HoldAction {...p} />
 }
 
 /**
  * One server-served `ActionV2`: label and consequence from the descriptor; `none` posts on click, `confirm`
  * opens an inline confirm step with its `inputs[]`, `hold_or_sha` posts after a 1 s hold or a typed SHA
- * prefix (the typed field behind a `Type SHA instead` toggle; `density="compact"`: small buttons), and with a reason to
- * give (every countersign) opens its review first (`ReasonedHold`). A disabled
+ * prefix (the typed field behind a `Type SHA instead` toggle). A disabled
  * action shows its server `disabled_reason`, and a failure of its own last post that says more; any unknown confirmation confirms.
  * Every copy shows the one progress of its decision, and once recorded its receipt in place of the offer (`Receipt`;
  * the decision's other choices say so and stay inert). `target` names what the action
@@ -161,11 +156,10 @@ function Offer(p: Shared) {
  * action's consequence under its button; `help`: a one-click action shows its consequence as visible text
  * describing the button.
  */
-export function ActionControl({ ctx, action: served, density: d = 'regular', target, topic, focus, onDone, explain, help = false }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; topic?: string | undefined; focus?: unknown
+export function ActionControl({ ctx, action, density: d = 'regular', target, topic, focus, onDone, explain, help = false }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; topic?: string | undefined; focus?: unknown
   onDone?: (result: unknown) => void; explain?: boolean; help?: boolean }) {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const handoffRef = useRef(false)
-  const action = offered(served)
   const settled = useActionExecutor(ctx).settled(action)
   const scope = useRequestScope()
   const shared: Shared = { ctx, action, topic, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help, rootRef, handoffRef }

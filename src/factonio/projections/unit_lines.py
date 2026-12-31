@@ -59,7 +59,7 @@ def status_line(unit: Mapping[str, Any], item: Optional[Mapping[str, Any]] = Non
     state = unit["state"]
     if item is not None:
         line = _need_label(unit, item) if item["needs_you"] else \
-            item.get("lane_reason") or item["context"] or _KIND_LABELS[item["kind"]]
+            item.get("lane_reason") or item["context"] or unit["badge"]
     elif state == "gate_wait":
         line = " · ".join(["Waiting on CI", *_stage_tally({**unit, "featured_stage": "merge_gate"})])
     elif state == "running":

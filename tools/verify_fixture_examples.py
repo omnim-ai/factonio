@@ -74,9 +74,8 @@ EXAMPLES: dict[str, tuple[str, dict[str, Any], tuple[str, ...]]] = {
         'running)')),
     "specialist": ("a required specialist rejecting an open Change (#642)", SPECIALIST, (
         '"$B/v2/workstreams/sdk-review"      # units[0].specialist_review: state blocked, failing_reviewer_ids '
-        '["sdk"], one enabled countersign_specialists pinned to acme-sample, change 21, its head, base main and '
-        'policy revision',
-        '"$B/v2/inbox?scope=global"          # a needs-you specialist_rejection for sdk-review with that same action',
+        '["sdk"], head and base main',
+        '"$B/v2/inbox?scope=global"          # one decision for sdk-review on Change #21, including Accept review and Leave it',
         '"$B/v2/workstreams/advisory-only"   # the advisory reject alone: specialist_review state pass, no action, '
         'no Inbox item')),
     "design": ("a completed Design awaiting a decision, with capture (#644)", DESIGN, (
@@ -87,8 +86,7 @@ EXAMPLES: dict[str, tuple[str, dict[str, Any], tuple[str, ...]]] = {
     "fresh-policy": ("the fresh-policy refusal", FRESH_POLICY, (
         '"$B/status"                         # repos_count 1, the Repository has no reviewer policy',
         '-X PATCH --json \'{"specialist_reviewers":[]}\' "$B/repos/acme-sample"   # 404: policy edits are not served',
-        '-X POST --json \'{}\' "$B/countersign"                                    # 404, like Design decisions at '
-        '"$B/v2/decide"')),
+        '-X POST --json \'{}\' "$B/v2/decide"  # 404: the fixture serves no review or Design writes')),
 }
 
 

@@ -4,7 +4,7 @@ Writes only into a disposable home it first claims for itself (`claim_home`): on
 yet. Two busy Repositories with a specialist policy share the Workstreams (one in sixteen belongs to a third,
 policy-free control Repository). Every Workstream gets `CARDS` Cards and `TRAIL_ROWS` Decision Trail rows: two Verify
 rounds each of a numbered Change and of a second target (landed, published local-first, or an unpublished branch), with
-required and advisory results, a rejection, a countersign, a running reviewer or a retargeted base by turn. Change
+required and advisory results, a rejection, an acceptance, a running reviewer or a retargeted base by turn. Change
 numbers repeat across the Repositories, and focused Workstreams also build a Change whose evidence another session
 recorded. Cards, rosters and round evidence are written by `verify_fixture_store`. Nothing is projected here."""
 
@@ -96,7 +96,9 @@ class Seeder:
         return f"{self.rng.getrandbits(160):040x}"
 
     def now_iso(self) -> str:
-        return datetime.fromtimestamp(EPOCH + next(self.ticks) * 7, timezone.utc).isoformat()
+        from factonio.foundation.vocabulary import iso
+
+        return iso(datetime.fromtimestamp(EPOCH + next(self.ticks) * 7, timezone.utc))
 
     def start(self, index: int) -> None:
         self.ws, self.session, self.cards, self.rows = f"bench-{index:04d}", session_of(index), 0, 0
@@ -176,20 +178,32 @@ def gate(seed: Seeder, repo: str, target: Target, *, base: str = "main", state: 
         raise RuntimeError("a synthetic Merge Gate snapshot was not recorded")
 
 
-def countersign(seed: Seeder, repo: str, target: Target, done: Reviewed) -> None:
-    from factonio.trail.countersign import build_specialist_countersign_evidence
+def specialist_question(seed: Seeder, repo: str, target: Target, done: Reviewed, *, accept: bool) -> None:
+    from factonio import ledger
+    from factonio.orchestrator import decisions, review_questions
+    from factonio.verification.decision_host import Caller
 
-    seed.log("countersign_specialist", repo, result="countersigned", evidence=build_specialist_countersign_evidence(
-        repo=repo, forge="github", change_id=target.pr_number, base_branch="main", head_sha=target.head_sha,
-        policy_revision=seed.revision, round_id=done.round_id,
-        reviewers=[{"id": r["id"], "card_id": r["card_id"], "verdict": "reject", "brief_sha256": r["brief_sha256"]}
-                   for r in done.roster if r["role"] == "required"]))
+    failures = [{"id": r["id"], "card_id": r["card_id"], "verdict": "reject", "brief_sha256": r["brief_sha256"]}
+                for r in done.roster if r["role"] == "required"]
+    review = dict(repo=repo, forge="github", change_id=target.pr_number, base_branch="main", head_sha=target.head_sha,
+                  policy_revision=seed.revision, round_id=done.round_id, reviewers=failures, attempts=None)
+    facts = dict(repository=repo, slug=REPOS[repo], scope="specialist", after="", review=review, reruns={}, unit=None,
+                 round=done.round_id, change_id=target.pr_number, card_id=failures[0]["card_id"], before_publication=False,
+                 findings=["Synthetic failure."])
+    # The board is still being seeded. Supply its synthetic facts, not an actual forge or a live session.
+    ask = review_questions._data(facts, "")
+    [asked] = ledger.append(seed.ws, lambda _: [ledger.New("decision.asked", "system", ask)])
+    if accept:
+        with patch.object(review_questions, "_read", return_value=[facts]), patch.object(decisions, "finished", return_value=False), \
+                patch.object(decisions, "require_known_state"):
+            decisions.decide(seed.ws, asked.id, "accept_review", "Synthetic benchmark acceptance.", ask["digest"],
+                             Caller("desktop", False, (), True))
 
 
 REJECTED: dict[str, Optional[str]] = {"sdk": "reject", "maint": "pass"}
 PASSED: dict[str, Optional[str]] = {"sdk": "pass", "maint": "reject"}
 PENDING: dict[str, Optional[str]] = {"sdk": None, "maint": "pass"}
-# The numbered Change's second round by turn: passed, rejected, running, passed but retargeted, then countersigned.
+# The numbered Change's second round by turn: passed, rejected, running, passed but retargeted, then accepted.
 TURNS = (PASSED, REJECTED, PENDING, PASSED, REJECTED)
 
 
@@ -205,8 +219,8 @@ def numbered_unit(seed: Seeder, repo: str, number: int, turn: int, focused: Opti
     from verify_fixture_seed import Target
 
     current, done = reviewed_twice(seed, repo, Target(number, None, "main", seed.head()), TURNS[turn])
-    if done.roster and turn == 4:
-        countersign(seed, repo, current, done)
+    if done.roster and turn in (1, 4):
+        specialist_question(seed, repo, current, done, accept=turn == 4)
     if focused is not None:
         own, seed.ws, seed.session = (seed.ws, seed.session, seed.cards), focused, FOCUS
         seed.card("build", repo, target=current)
@@ -270,8 +284,11 @@ def facts(count: int) -> dict[str, Any]:
     with closing(sqlite3.connect(f"file:{trail_db_path()}?mode=ro", uri=True)) as conn:
         families = {f"{slug}:{decision}": n for slug, decision, n in conn.execute(
             "SELECT repo_slug, decision, COUNT(*) FROM decisions GROUP BY 1, 2 ORDER BY 1, 2")}
+    from collections import Counter
+    from factonio.ledger.reviews import review_rows
+    accepted = Counter(f"{row['repo_slug']}:review_rejected" for row in review_rows(specialists=True))
     return {"workstreams": count, "cards": cards, "trail_rows": sum(families.values()), "focus": focus,
-            "families": families}
+            "families": {**families, **accepted}}
 
 
 def checkpoint() -> None:
@@ -300,7 +317,9 @@ def seed_home(count: int, seed: int) -> dict[str, Any]:
     with connect_closing() as conn:
         seeder = Seeder(conn, rng)
         with patch("uuid.uuid4", side_effect=lambda: uuid.UUID(int=rng.getrandbits(128))), \
-                patch("factonio.trail.decisions.now_iso", side_effect=seeder.now_iso):
+                patch("factonio.trail.decisions.now_iso", side_effect=seeder.now_iso), \
+                patch("factonio.ledger.store.now_iso", side_effect=seeder.now_iso), \
+                patch("factonio.ledger.store.secrets.token_hex", side_effect=lambda n: rng.randbytes(n).hex()):
             seed_workstreams(seeder, count)
         conn.commit()
     checkpoint()

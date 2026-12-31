@@ -145,9 +145,8 @@ class TestUpdateCli(unittest.TestCase):
                          ("add", "acme/sample", "--no-clone", "--merge-policy", "auto"),
                          ("land-change", "acme/sample", "7", "--expected-head-sha", sha),
                          ("publish-change", "acme/sample", "feat", "--expected-head-sha", sha, "--title", "t"),
-                         ("countersign", "acme/sample", "7", "--expected-head-sha", sha, "--card", "t_1", "--why", "ok",
-                          "--confirm"),
-                         ("countersign", "acme/sample", "7", "--revoke", "d_1", "--why", "ok", "--confirm")):
+                         ("decide", "e_0123456789ab", "--option", "accept_review", "--note", "ok"),
+                         ("decide", "e_0123456789ab", "--option", "take_back", "--note", "ok")):
                 with self.subTest(argv=argv), mock.patch("factonio.repos._run_gh") as gh, \
                         mock.patch("factonio.repos._run_git") as git:
                     code, out, _ = run("--json", *argv)
@@ -191,45 +190,30 @@ class TestUpdateCli(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("expected_head_sha", json.loads(out)["error"])
 
-    def test_owner_countersign_cli_requires_confirmation_rationale_and_a_failing_set(self):
-        sha = "A" * 40
-        with isolated_hermes_home() as home:
-            _register(home)
-            run = self._cli()
-            base = ("countersign", "acme/sample", "7", "--expected-head-sha", sha)
-            for argv, needle in (((*base, "--card", "t_1", "--why", "ok"), "--confirm"),
-                                 ((*base, "--card", "t_1", "--why", "   ", "--confirm"), "--why"),
-                                 ((*base, "--why", "ok", "--confirm"), "--card"),
-                                 (("countersign", "acme/sample", "7", "--card", "t_1", "--why", "ok", "--confirm"),
-                                  "--expected-head-sha"),
-                                 ((*base, "--revoke", "d_1", "--why", "ok", "--confirm"), "--revoke")):
-                with self.subTest(argv=argv), mock.patch("factonio.repos.countersign_change") as cs, \
-                        mock.patch("factonio.repos.revoke_countersign") as revoke:
-                    code, out, _ = run("--json", *argv)
-                    cs.assert_not_called()
-                    revoke.assert_not_called()
-                self.assertEqual(code, 1, out)
-                self.assertIn(needle, json.loads(out)["error"])
-            row = {"id": "d_1", "evidence": {"repo": "acme/sample", "change_id": 7, "head_sha": sha.lower()}}
-            done = {"ok": True, "countersign": row, "reconciled": None}
-            with mock.patch("factonio.repos.countersign_change", return_value=done) as cs:
-                code, out, _ = run(*base, "--card", "t_2", "--card", "t_1", "--panel", "vp_1", "--why", "risk ok",
-                                   "--confirm", "--workstream", "ws")
-            self.assertEqual((code, "Countersigned acme/sample#7" in out), (0, True), out)
-            cs.assert_called_once_with("acme/sample", "7", expected_head_sha=sha, verify_card_ids=["t_2", "t_1"],
-                                       panel_id="vp_1", why="risk ok", actor="cli", workstream="ws")
-            from factonio.repos.countersign import CountersignConflictError
+    def test_owner_review_cli_requires_confirmation_rationale_and_a_failing_set(self):
+        from tests._promise_world import world
+        from factonio import ledger
+        from factonio.ledger.reviews import accepted
 
-            conflict = CountersignConflictError("mismatch", {"verify_card_ids": ["t_9"], "panel_id": None})
-            with mock.patch("factonio.repos.countersign_change", side_effect=conflict):
-                code, out, _ = run("--json", *base, "--card", "t_1", "--why", "ok", "--confirm")
-            self.assertEqual(code, 1)
-            self.assertIn("['t_9']", json.loads(out)["error"])
-            revoked = {"ok": True, "revoked": {"id": "d_2", "supersedes_id": "d_1"}}
-            with mock.patch("factonio.repos.revoke_countersign", return_value=revoked) as revoke:
-                code, out, _ = run("countersign", "acme/sample", "7", "--revoke", "d_1", "--why", "no", "--confirm")
-            self.assertEqual((code, "Revoked countersign d_1" in out), (0, True), out)
-            revoke.assert_called_once_with("acme/sample", "7", "d_1", why="no", actor="cli")
+        with world() as w:
+            j = w.start()
+            j.build()
+            j.review(code="reject")
+            question = w.offers(j.id, "rejection")["accept"].action["pins"]["question"]
+            base = ("decide", question, "--option")
+            sign = (*base, "accept_review", "--note", "Known issue.")
+            for refused in (w.agent_types(*sign), w.owner_types(*sign, typed="wrong"),
+                            w.owner_types(*base, "accept_review"), w.owner_types(*base, "take_back", "--note", "no")):
+                self.assertNotEqual(refused["exit"], 0, refused)
+                self.assertFalse(accepted(ledger.read(j.id)))
+            self.assertEqual(w.owner_types(*sign)["exit"], 0)
+            [row] = accepted(ledger.read(j.id)).values()
+            self.assertEqual((row["actor"], row["why"], row["evidence"]["head_sha"]), ("owner", "Known issue.", j.head))
+            self.assertEqual(row["evidence"]["verify_card_ids"], [row["card_id"]])
+            undo = w.offers(j.id, "rejection")["take back"].action["pins"]["question"]
+            self.assertEqual(w.owner_types("decide", undo, "--option", "take_back", "--note", "no")["exit"], 0)
+            self.assertEqual(accepted(ledger.read(j.id)), {})
+
 
 
 class TestUpdateRepoTool(unittest.TestCase):

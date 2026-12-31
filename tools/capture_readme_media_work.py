@@ -8,7 +8,7 @@ Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
   Workstream carries its quiet group as the fixture-only `work_group`, and nothing here reads evidence.
 - `?scene=work-active`: 150 invented Workstreams in three invented Repositories. Signal Orchard is paused and waits for a
   Retry decision and a rejection on one Unit and a question to the Workstream itself; a question belongs to no
-  Workstream; the rest is moving, paused, uncertain, finished, idle or Done. A countersign, a Retry decision, a
+  Workstream; the rest is moving, paused, uncertain, finished, idle or Done. A review decision, a Retry decision, a
   Pause or a Resume sent here is simulated and served as recorded. Synthetic: no live store, Repository or person.
 - `workAll(query)` answers `GET /v2/work/all` over the same list: filters, the literal search, Monday weeks in `tz`, pages,
   and the refusal of bad input (422), of a cursor of other filters (422) and of one whose rows changed (409).
@@ -29,7 +29,7 @@ from __future__ import annotations
 WORK_SCENE_JS = r"""
 // ===== v2 fixtures: the Work index =====
 const WK_KIND_LABELS = { ...Object.fromEntries(DG_TAXONOMY.inbox_kinds.map(k => [k.code, k.label])), reply_blocked: 'Question',
-  review_rejection: 'Review rejection', specialist_rejection: 'Specialist rejection', plan_decision: 'Plan approval', merge_only_limit: 'Merge-only limit' };
+  plan_decision: 'Plan approval', merge_only_limit: 'Merge-only limit' };
 const wkLane = (i) => i.lane ?? (i.needs_you ? 'needs_you' : 'handled');
 const wkRef = (i) => ({ id: i.id, unit_key: i.unit_key, lane: wkLane(i), label: WK_KIND_LABELS[i.kind] ?? i.title });
 const wkCount = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -189,11 +189,8 @@ const WA_CASE = RL_CASES[2]();
 const WA_RETRY = rlQuestion('complete_fix', { id: 'decision-bc7aea105d59d89e', question: 'e_5a11c0de8200', digest: DG_HEX(8),
   title: 'Collect readings', unit: 'collect-readings', number: 8200, head: WA_HEAD, workstream: WA_WS, unit_key: WA_UNIT, repo: 'synthetic/orchard', ago: 60 });
 WA_CASE.step.assessment.recommendation = RL_REC.replace('#571', '#8200');
-const WA_REJECTION = { ...railItem('review_rejection-orchard-8200', 'review_rejection', true, 'Code Check rejected PR #8200', { workstream: WA_WS, unit_key: WA_UNIT, repo: 'orchard', ago: 60,
-  sentence: 'Verification did not pass this unit; countersign the round to accept it.', context: 'Code Check \u00b7 Rejected: boundary dates are lost.' }), lane: 'needs_you', reason: 'AI review rejected: Code Check',
-  actions: [v2Action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', confirmation: 'hold_or_sha', accepts_idempotency_key: true,
-    consequence_label: 'Accepts the failing verification round of change 8200 at 4b7d20e so it may land. Covers 1 failure of Code Check \u00b7 Round 10.',
-    inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }], pins: { repo: 'synthetic/orchard', change_id: 8200, expected_head_sha: WA_HEAD, verify_card_ids: ['t_8200c'], workstream: WA_WS } })] };
+const WA_REJECTION = reviewQuestion('8201', { workstream: WA_WS, unit_key: WA_UNIT, repo: 'synthetic/orchard', card_id: 't_8200c', ago: 60 },
+  'Code Check rejected PR #8200', 'AI review rejected: Code Check', 'Code Check · Round 10 · Rejected: boundary dates are lost.');
 const waPlan = (ws) => { const item = dgPlanItem(false); return { ...item, id: 'plan_decision-atlas-0001', title: waTitle(1), workstream: ws, repo: 'atlas', created_ms: V2_NOW - 2 * WA_HOUR, deep_link: `/v2/workstreams/${ws}`,
   context: 'State: awaiting your approval. Excerpt of its goals: every printed map names its projection.',
   actions: item.actions.map(a => ({ ...a, consequence_label: a.consequence_label.replace(DG_PLAN_WHERE, `synthetic/atlas, Workstream ${ws}`), pins: { ...a.pins, stream: ws } })) }; };
@@ -251,8 +248,9 @@ export function workActiveScene(scene) {
   const settled = new Set();
   const paused = new Map();  // slug -> what a Pause or Resume sent here left
   const became = new Map();  // slug -> what a confirmation sent here made of it
-  const question = questionRoutes(WA_RETRY, () => settled.add('decision'), false, () => paused.get(WA_WS) ?? true);
-  const orchard = () => [WA_RETRY, WA_REJECTION, WA_ASK].filter(i => !settled.has(i.kind));
+  const questions = new Map([WA_RETRY, WA_REJECTION].map(i => [i.actions[0].pins.question,
+    questionRoutes(i, () => settled.add(i.id), false, () => paused.get(WA_WS) ?? true)]));
+  const orchard = () => [WA_RETRY, WA_REJECTION, WA_ASK].filter(i => !settled.has(i.id));
   const items = () => [...orchard(), waPlan(waSlug(1)), WA_LEGEND, WA_HARNESS];
   const held = scene === 'work-done-worker' ? WA_WORKER : null;
   let reviewed = null;  // the entries of the review served last
@@ -267,14 +265,13 @@ export function workActiveScene(scene) {
     return now === undefined ? w : { ...w, paused: now, status_label: now ? 'Paused' : RAIL_LABEL[w.status], tone: now ? 'muted' : RAIL_TONE[w.status] }; });
   const detail = (w) => { const open = w.workstream === WA_WS ? orchard() : [];
     return railDetail({ ...waServed(w), ...(w.work_doubt ? { uncertain_note: w.work_doubt } : {}) }, w.workstream !== WA_WS ? {} : { [WA_UNIT]: { served: { rounds: WA_CASE.rounds, checks: RAIL_MECH_PASS, retry_limit: open.includes(WA_RETRY) ? WA_CASE.step : null,
-      actions: settled.has('review_rejection') ? [] : WA_REJECTION.actions } } }, { actions: w.workstream === waSlug(1) ? waPlan(w.workstream).actions : [],
+      actions: [] } } }, { actions: w.workstream === waSlug(1) ? waPlan(w.workstream).actions : [],
     ...(w.paused ? { pause: { decision_id: 'd_wa_pause', paused_at_ms: V2_NOW - WA_HOUR / 2, actor: 'owner', why: 'Waiting for the sensor audit.', running: [], held: [], pending_decisions: open.length, forge_operations: [],
       review_href: `/factonio?tab=ledger&workstream=${w.workstream}` } } : {}) }); };
   const page = (q) => { const repo = q.get('repo'); const mine = all().filter(w => repo === null || w.repo === `synthetic/${repo}`);
     const rows = mine.filter(w => !q.get('status') || w.status === q.get('status')).map(waServed);
     const from = Number(q.get('before') ?? 0); const to = from + Number(q.get('limit') ?? 50);
     return { ...railList('global', mine.map(waServed)), workstreams: rows.slice(from, to), total_count: rows.length, has_more: to < rows.length, next_cursor: to < rows.length ? String(to) : null }; };
-  const record = (kind, answer) => { settled.add(kind); return answer; };
   const answer = (route, query = '') => {
     const inbox = railInbox('global', items());
     const [, slug, verb] = /^\/workstreams\/([^/]+)\/(pause|resume)$/.exec(route) ?? [];
@@ -286,8 +283,8 @@ export function workActiveScene(scene) {
     }
     if (route === '/v2/work/done-review') { const review = workDoneReview(query, held); reviewed = review.entries; return review; }
     if (route === '/v2/work/done') return confirm();
-    if (route === '/countersign') return record('review_rejection', { ok: true, countersign: { id: 'd_synthetic' }, reconciled: null });
-    const result = question(route);
+    const id = route === '/v2/decide' ? window.__harnessRequests.at(-1)?.body?.question : route.split('/').at(-1);
+    const result = questions.get(id)?.(route);
     if (result !== undefined) return result;
     if (route === '/status') return { ...V2_STATUS, capabilities: [...V2_CAPABILITIES, 'v2_question', 'decide', 'v2_work_done', 'v2_work_done_review', 'workstream_pause', 'workstream_resume'], attention: { ...V2_ATTENTION, need_you_count: inbox.summary.need_you_count, running_count: 7, audit_count: 0, maintenance_count: 1, preview: inbox.summary.preview } };
     if (route === '/v2/repos') return { ...V2_REPOS, repos: WA_REPOS.map((slug, i) => ({ ...V2_REPOS.repos[i % V2_REPOS.repos.length], slug, repo: `synthetic/${slug}` })) };

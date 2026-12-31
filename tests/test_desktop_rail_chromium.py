@@ -145,7 +145,7 @@ MOVED_REVIEW_JS = r"""(async (item, form) => {
   };
 })"""
 PLAN = ("direct-gates", "plan_decision-5c19ab20d4e1f307", "Request changes")
-SIGN = ("sign", "review_rejection-acme-accounts-418", "Countersign")
+SIGN = ("sign", "decision-0000000000000418", "Accept review")
 PLAN_WS = "omnim-ai-factonio-export-ledger"
 
 
@@ -208,7 +208,7 @@ HELD_REVIEW_JS = r"""(() => {
   };
   const row = () => document.querySelector(`.fc2-asks > [data-id="${id}"]`);
   const name = el => [el.closest('.fc2-act.fc2-confirm')?.getAttribute('aria-label').split(':')[0] ?? el.closest('[data-option]')?.dataset.option ?? el.dataset.response, el.dataset.action ?? el.dataset.part ?? el.name ?? '',
-    el.matches('.fc2-disc-btn, .fc2-act:not(.fc2-confirm) button') ? el.textContent.trim() : ''].filter(Boolean).join(' / ') || el.tagName;
+    el.matches('a, .fc2-disc-btn, .fc2-act:not(.fc2-confirm) button') ? el.textContent.trim() : ''].filter(Boolean).join(' / ') || el.tagName;
   const controls = () => [...row().querySelectorAll('button, a, input, textarea, [tabindex]')];
   window.__names = () => controls().map(name);
   window.__at = () => (row()?.contains(document.activeElement) ? name(document.activeElement) : document.activeElement.id || document.activeElement.tagName);
@@ -270,7 +270,7 @@ class TestMovedFocusInChromium(unittest.TestCase):
             ("direct-gates", PLAN_ID): (PLAN_FORMS, {f"{form} / {do}" for form in PLAN_FORMS for do in ("confirm", "cancel")} | {f"{form} / note" for form in PLAN_FORMS}),
             ("direct-gates", LIMIT_ID): (LIMIT_FORMS, {f"{form} / {do}" for form in LIMIT_FORMS for do in ("confirm", "cancel", "note")}),
             ("cards", "land_change:omnim-ai-factonio:521"): ([], {"hold / Land #521", "type-sha / Type SHA instead"}),
-            ("sign", SIGN[1]): ([SIGN[2]], {f"Countersign / {do}" for do in ("hold", "cancel", "sha", "confirm-sha")}),
+            ("sign", SIGN[1]): ([SIGN[2], "Leave it"], {f"{form} / {do}" for form in (SIGN[2], "Leave it") for do in ("note", "confirm", "cancel")}),
             ("answer", ANSWER_ID): ([], {"Card details", "Comments", "What the worker tried", "Technical details", "Earlier on this card"}),
         }
         for (scene, item), (forms, expected) in cases.items():

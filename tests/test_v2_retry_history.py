@@ -989,7 +989,7 @@ class TestRetryGrouping(unittest.TestCase):
             "Scope": lambda cards: scope(cards, False), "Scope, merge-aware": lambda cards: scope(cards, True),
             "unresolved_count": lambda cards: units.unresolved_count(cards, (), ()),
             "countersigned_card_ids": lambda cards: units.countersigned_card_ids(
-                cards, [{"decision": units.COUNTERSIGN_DECISION}], {}),
+                cards, [{"decision": "review_rejected"}], {}),
         }
         for mode in ("findings", "seed"):
             for name, call in callers.items():

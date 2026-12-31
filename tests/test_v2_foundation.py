@@ -115,16 +115,11 @@ def _all_actions(**disabled: Any) -> list[dict[str, Any]]:
         actions.land_change_action(repo="acme", change_id=7, expected_head_sha=SHA, method="squash", workstream="ws-a",
                             **disabled),
         actions.publish_change_action(repo="acme", branch="feat", expected_head_sha=SHA, title="Feat", **disabled),
-        actions.countersign_action(repo="acme", change_id=7, expected_head_sha=SHA, verify_card_ids=["t_1"], **disabled),
-        actions.revoke_countersign_action(repo="acme", change_id=7, countersign_id="d_1", **disabled),
         actions.approve_harness_action(slug="acme", expected_digest="f" * 64, **disabled),
         actions.revoke_harness_action(slug="acme", **disabled),
         actions.add_evidence_action(supersedes_id="d_9", phase="build", **disabled),
         actions.refresh_gate_action(slug="acme", change_id=7, expected_head_sha=SHA, workstream="ws-a", **disabled),
         actions.recheck_panel_action(panel_id="vp_0123abcdef", workstream="ws-a", **disabled),
-        actions.countersign_specialists_action(repo="acme", change_id=7, expected_head_sha=SHA,
-                                               specialist_reviewer_ids=["sdk"], policy_revision="e" * 64,
-                                               base_branch="main", **disabled),
     ]
 
 
@@ -139,7 +134,7 @@ class TestActions(unittest.TestCase):
         api, _ = _client()
         routes = {(m, r.path.removeprefix(API)) for r in api.router.routes for m in getattr(r, "methods", ())}
         allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
-                   "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS,
+                   "/trail/decisions": api._HUMAN_DECISION_FIELDS,
                    "/v2/trail/decisions": api._V2_DECISION_FIELDS,
                    "/repos/acme/harness/approve": ("confirmed", "expected_digest", "revoke"),
                    "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS,
@@ -171,10 +166,10 @@ class TestActions(unittest.TestCase):
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
-                         [False, False, True, True, False, False, True, False, False, True, False, True, False])
-        self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions",
+                         [False, False, False, False, True, False, False, False, True, False])
+        self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/v2/trail/decisions",
                                                         "/specialists/rerun"})
-        for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
+        for endpoint, accepts in (("/trail/decisions", True), ("/countersign", False), ("/v2/trail/decisions", True),
                                   ("/land-change", False), ("/publish-change", False), ("/trail/decisions/x", False),
                                   ("/v2/trail", False), ("/repos/acme/harness/audit", False), ("/countersign/", False)):
             with self.subTest(endpoint=endpoint):
@@ -185,20 +180,24 @@ class TestActions(unittest.TestCase):
         self.assertEqual((land["confirmation"], land["inputs"]), ("hold_or_sha", []))
         self.assertIn("aaaaaaaaaaaa (squash)", land["consequence_label"])
         self.assertNotIn("base_branch", built[1]["pins"])
-        self.assertEqual(built[2]["inputs"], [{"name": "why", "label": "Why", "type": "multiline", "required": True,
-                                               "max_length": 4000, "initial": None}])
+        self.assertNotIn(("POST", "/countersign"), routes)
+        for option in ("accept_review", "take_back"):
+            act = actions.decide_action(pins={**built[-1]["pins"], "option": option}, label="L", consequence="C", needs_note=True)
+            self.assertEqual(act["endpoint"], "/v2/decide")
+            self.assertEqual(act["inputs"], [{"name": "note", "label": "Note", "type": "multiline", "required": True,
+                                              "max_length": 4000, "initial": None}])
         self.assertEqual(built[-1]["pins"], {"stream": "ws-a", "question": "e_0123456789ab", "option": "ok", "digest": "f" * 64})
-        self.assertEqual(built[5]["pins"], {"revoke": True})
-        self.assertEqual(built[6]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
-        self.assertEqual(built[6]["endpoint"], "/v2/trail/decisions")
-        self.assertEqual((built[7]["endpoint"], built[7]["pins"], built[7]["confirmation"], built[7]["label"]),
+        self.assertEqual(built[3]["pins"], {"revoke": True})
+        self.assertEqual(built[4]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
+        self.assertEqual(built[4]["endpoint"], "/v2/trail/decisions")
+        self.assertEqual((built[5]["endpoint"], built[5]["pins"], built[5]["confirmation"], built[5]["label"]),
                          ("/changes/acme/7/refresh-gate", {"expected_head_sha": SHA, "workstream": "ws-a"}, "none",
                           "Refresh gate"))
-        self.assertEqual((built[8]["endpoint"], built[8]["pins"], built[8]["confirmation"], built[8]["label"]),
+        self.assertEqual((built[6]["endpoint"], built[6]["pins"], built[6]["confirmation"], built[6]["label"]),
                          ("/panels/evaluate", {"panel_id": "vp_0123abcdef", "workstream": "ws-a"}, "none",
                           "Re-evaluate panel"))
         self.assertEqual(api.PANEL_ID_RE, actions.PANEL_ID_RE)
-        self.assertEqual((built[10]["pins"], built[10]["confirmation"], built[10]["label"], built[10]["inputs"]),
+        self.assertEqual((built[7]["pins"], built[7]["confirmation"], built[7]["label"], built[7]["inputs"]),
                          ({}, "none", "Check again", []))
         for bad in ("reply_blocked-" + "A" * 16, "x", "../reply_blocked-" + "a" * 16, None):
             with self.assertRaisesRegex(ValueError, "inbox item id"):
@@ -210,7 +209,7 @@ class TestActions(unittest.TestCase):
         from tests import test_v2_workstreams as fx
 
         allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
-                   "/countersign": api._COUNTERSIGN_FIELDS, "/v2/decide": tuple(_schemas().DecideRequest.model_fields),
+                   "/v2/decide": tuple(_schemas().DecideRequest.model_fields),
                    "/changes/acme-api/7/refresh-gate": api._REFRESH_GATE_FIELDS,
                    "/panels/evaluate": api._PANEL_EVALUATE_FIELDS}
         rejected = fx._verified_pr_unit()
@@ -221,7 +220,15 @@ class TestActions(unittest.TestCase):
         found = [a for d in built for a in [*d["actions"], *(a for u in d["units"] for a in u["actions"])]]
         [design] = inbox.workstream_items(fx._design_view([fx._card("t_ds", "design", "done", fx.T0)]))
         found.extend(design["actions"])
-        self.assertEqual({a["kind"] for a in found}, {"land_change", "countersign", "decide", "refresh_gate", "recheck_panel"})
+        from tests._promise_world import world
+        with world() as w:
+            job = w.start()
+            job.build()
+            job.review(code="reject")
+            accept = w.offers(job.id, "rejection")["accept"].action
+            self.assertEqual((accept["kind"], accept["pins"]["option"]), ("decide", "accept_review"))
+            found.append(accept)
+        self.assertEqual({a["kind"] for a in found}, {"land_change", "decide", "refresh_gate", "recheck_panel"})
         for act in found:
             with self.subTest(kind=act["kind"]):
                 _schemas().ActionV2.model_validate(act)

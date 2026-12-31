@@ -36,9 +36,6 @@ RERUN_OWNER_ONLY_ERROR = ("a specialist rerun is owner-only: the owner or the Or
                           "the factonio worker profile and Kanban worker runs")
 SPECIALIST_RESULT_DECISION = "specialist_result"
 SPECIALIST_ATTEMPT_DECISIONS = (RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION)
-# Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
-# Card run that decided it.
-DECIDING_RUNS = "_deciding_run_ids"
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")

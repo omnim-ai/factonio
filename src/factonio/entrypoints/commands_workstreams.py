@@ -1,5 +1,5 @@
 """Workstream and Change commands (`start`, `status`, `verify`, `change-gate`, `restack-change`,
-`publish-change`, `land-change`, `countersign`, `close-change`, `archive`, `done`, `worktrees`): argument builders,
+`publish-change`, `land-change`, `close-change`, `archive`, `done`, `worktrees`): argument builders,
 handlers and printers."""
 
 from __future__ import annotations
@@ -554,70 +554,6 @@ def _print_child_protection(report: Any) -> None:
     for child in report["children"]:
         print(f"  child {child['change_id']} {child['outcome']} on {child['base_branch'] or 'an unknown base'}: "
               f"{child['reason']}")
-
-
-def build_countersign_parser(p: Any) -> Any:
-    p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
-    p.add_argument("change_id", help="Change id: PR / MR number, or the branch on a local-forge Repository (with "
-                                     "--specialist, also an unpublished branch on any forge).")
-    p.add_argument("--expected-head-sha", default=None, help="Full commit SHA the rejected round ran on.")
-    p.add_argument("--card", dest="cards", action="append", default=[],
-                   help="A rejected / inconclusive Code Check or Behavior Check card id (repeat for each).")
-    p.add_argument("--panel", default=None, help="The rejecting / inconclusive Verification Panel id.")
-    p.add_argument("--specialist", dest="specialists", action="append", default=[],
-                   help="A failing required specialist reviewer id (repeat for each; excludes --card / --panel).")
-    p.add_argument("--policy-revision", default=None,
-                   help="With --specialist: the required_policy_revision the failing round was reviewed under.")
-    p.add_argument("--base-branch", default=None, help="With --specialist: the expected target base branch.")
-    p.add_argument("--specialist-generation", default=None,
-                   help="With --specialist, once a required reviewer was rerun: the `generation` of the attempts you "
-                        "accept, as `specialists status` shows it.")
-    p.add_argument("--revoke", default=None, metavar="DECISION_ID", help="Revoke this active countersign instead.")
-    p.add_argument("--why", default=None, help="Required owner rationale recorded in the Decision Trail.")
-    p.add_argument("--confirm", action="store_true", help="Required: confirm you accept the rejected round's risk.")
-    p.add_argument("--workstream", default=None, help="Workstream of the failing cards (needed when they span several).")
-    return p
-
-
-def countersign_preflight(args: Any) -> Optional[str]:
-    if not args.confirm:
-        return "countersign needs --confirm (an explicit owner acceptance of the rejected round)"
-    if not isinstance(args.why, str) or not args.why.strip():
-        return "countersign needs a non-empty --why rationale"
-    if args.revoke is not None:
-        if args.cards or args.panel is not None or args.expected_head_sha is not None or _specialist_args(args):
-            return ("--revoke takes only --why and --confirm (no --card, --panel, --specialist, --policy-revision, "
-                    "--base-branch, --specialist-generation or --expected-head-sha)")
-        return None
-    if args.expected_head_sha is None:
-        return "countersign needs --expected-head-sha"
-    if _specialist_args(args):
-        if args.cards or args.panel is not None:
-            return "--specialist excludes --card and --panel (a specialist countersign never covers a built-in check)"
-        if not args.specialists or args.policy_revision is None:
-            return "a specialist countersign needs the failing --specialist id(s) and --policy-revision"
-        return None
-    if not args.cards and args.panel is None:
-        return "countersign needs the failing --card id(s) and / or the failing --panel id"
-    return None
-
-
-def _specialist_args(args: Any) -> bool:
-    return bool(args.specialists) or any(
-        v is not None for v in (args.policy_revision, args.base_branch, args.specialist_generation))
-
-
-def print_countersign(res: dict[str, Any]) -> None:
-    if res.get("revoked"):
-        row = res["revoked"]
-        print(f"Revoked countersign {row.get('supersedes_id')} ({row.get('id')})")
-        return
-    row = res["countersign"]
-    ev = row.get("evidence") or {}
-    how = " (already countersigned)" if res.get("already_countersigned") else ""
-    print(f"Countersigned {ev.get('repo')}#{ev.get('change_id')} at {ev.get('head_sha')}: {row.get('id')}{how}")
-    if res.get("reconciled"):
-        print(f"  Reconciled the out-of-band merge: land_change {res['reconciled'].get('land_change_id')}")
 
 
 def build_close_change_parser(p: Any) -> Any:

@@ -908,15 +908,15 @@ class TestSeededSessions(unittest.TestCase):
             review = _unit(ready, "sdk-review")["specialist_review"]
             self.assertEqual((review["state"], review["failing_reviewer_ids"], review["countersignable"]),
                              ("blocked", ["sdk"], True))
-            [act] = review["actions"]
-            self.assertEqual((act["kind"], act["enabled"]), ("countersign_specialists", True))
-            self.assertEqual({k: v for k, v in act["pins"].items() if k != "policy_revision"},
-                             {"repo": "acme-sample", "change_id": 21, "expected_head_sha": HEAD,
-                              "specialist_reviewer_ids": ["sdk"], "base_branch": "main"})
-            self.assertEqual(act["pins"]["policy_revision"], review["policy_revision"])
             items = _call(ready, "/v2/inbox?scope=global")[1]["items"]
-            [item] = [i for i in items if i["kind"] == "specialist_rejection"]
-            self.assertEqual((item["workstream"], item["needs_you"], item["actions"]), ("sdk-review", True, [act]))
+            [item] = [i for i in items if i["kind"] == "decision" and i["workstream"] == "sdk-review"]
+            self.assertEqual((item["needs_you"], item["card_id"]), (True, review["reviewers"][0]["card_id"]))
+            [act] = [a for a in item["actions"] if a["pins"]["option"] == "accept_review"]
+            # The Verify session really is a worker, so it can read the question and not answer it.
+            self.assertEqual((act["kind"], act["enabled"], act["disabled_reason"]), ("decide", False, "Only the owner can answer this question."))
+            self.assertEqual((act["pins"]["stream"], len(act["pins"]["digest"])), ("sdk-review", 64))
+            self.assertEqual((review["head_sha"], review["base_branch"]), (HEAD, "main"))
+            self.assertIn("Change #21", item["intervention"]["why"])
             advisory = _unit(ready, "advisory-only")["specialist_review"]
             self.assertEqual((advisory["state"], advisory["actions"]), ("pass", []))
             self.assertEqual([i["workstream"] for i in items], ["sdk-review"])
@@ -1048,7 +1048,7 @@ class TestSeededSessions(unittest.TestCase):
         self.assertTrue(kanban_path_is_fenced(t["live"] / "kanban.db"))
         with self.assertRaises((PermissionError, sqlite3.DatabaseError)):  # a fenced board is never created or written
             connect(db_path=t["live"] / "kanban.db").execute("INSERT INTO tasks (id) VALUES ('t_x')")
-        for decision, extra in (("countersign_specialist", {}), ("note", {"supersedes_id": _trail(ready, "policy")[0]["id"]})):
+        for decision, extra in (("update_specialist_policy", {}), ("note", {"supersedes_id": _trail(ready, "policy")[0]["id"]})):
             with self.subTest(decision), self.assertRaisesRegex(ValueError, "reserved"):
                 trail.log_decision(decision, workstream="policy", phase="build", why="x", reject_reserved=True, **extra)
         for path in ("/repos/acme-sample", "/v2/repos/acme-sample", "/countersign", "/trail/decisions",

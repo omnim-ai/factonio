@@ -2,8 +2,7 @@
 surviving rejection in the other. Its round starts at its newest failure, so only a Build created after every failure
 in that set retires it: a retry created between them never disables or removes the fresh rejection, a later one does
 in every state, a fresh pass alone never revives the old failure, and an explicitly linked panel counts as one failure
-dated by its earliest lane. Pure `workstreams.project_view` + `inbox.workstream_items`, then the same matrix over HTTP
-(`GET /v2/inbox`, item detail, `GET /status`, `GET /v2/workstreams` list and detail agree)."""
+dated by its earliest lane. The persisted decision, Inbox, item detail, status and Workstreams must agree."""
 
 from __future__ import annotations
 
@@ -15,7 +14,7 @@ from tests import test_rejection_retry_fresh as fresh
 from tests import test_v2_rejection_retirement as rt
 from tests import test_v2_workstreams as fx
 
-T0, SHA, KEY7 = fx.T0, fx.SHA, rt.KEY7
+T0, SHA = fx.T0, fx.SHA
 PR = {"repo": "acme/api", "number": 7, "head_sha": SHA}
 STATES = ("todo", "ready", "running", "done", "blocked", "archived")
 PENDING = frozenset({"todo", "ready", "running"})
@@ -37,16 +36,43 @@ def _old_id(phase: str) -> str:
     return "t_vc" if phase == "verify-code" else "t_vb"
 
 
+def _record(code: str, behavior: str) -> None:
+    from factonio.trail import log_decision
+    log_decision("spawn_verify", workstream=fresh.WS, repo_slug=fresh.SLUG, result="spawned",
+                 evidence={**fresh.TARGET, "unit": fresh.UNIT, "reviewed_base_branch": "main",
+                           "verify_code_task_id": code, "verify_behavior_task_id": behavior})
+
+
 class TestMixedAgeFailingSet(unittest.TestCase):
+    def observe(self, cards: list[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], int]:
+        from tests._repo_fixtures import _set_repo_field
+        board = fresh._PanelBoard()
+        board.setUp()
+        try:
+            _set_repo_field(fresh.SLUG, max_retries=3)
+            lanes = {}
+            for card in sorted(cards, key=lambda c: (c["created_at"], c["seq"])):
+                phase, cid = card["phase"], card["id"]
+                if phase == "build":
+                    board.card(cid, fresh.BUILD, phase, int(card["created_at"]), fresh.TARGET if cid == "t_b" else None)
+                    board.status(cid, card["status"])
+                else:
+                    lanes[phase] = cid
+                    board.card(cid, _verify(phase), phase, int(card["created_at"]), {**fresh.TARGET, "verdict": card["verdict"]})
+            _record(lanes["verify-code"], lanes["verify-behavior"])
+            board.gate()
+            return board.read()
+        finally:
+            board.doCleanups()
+
     def expected_pins(self, phase: str, other: str) -> list[str]:
         return sorted([_fresh(phase)["id"], *([_old_id(PHASES[phase])] if other == "reject" else [])])
 
     def assert_actionable(self, cards: list[dict[str, Any]], pins: list[str]) -> None:
-        view = rt._view(cards)
-        item = rt._rejections(view)[KEY7]
-        sign = rt._sign(item)
-        self.assertEqual((item["lane"], item["needs_you"], sign["enabled"], sign["pins"]["verify_card_ids"],
-                          view[0]["needs_you_count"]), ("needs_you", True, True, pins, 1))
+        item, count = self.observe(cards)
+        assert item is not None
+        self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"], item["facts"]["review"]["verify_card_ids"],
+                          count), ("needs_you", True, True, pins, 1))
 
     def test_a_retry_older_than_the_fresh_rejection_never_retires_it(self):
         for phase in PHASES:
@@ -63,15 +89,14 @@ class TestMixedAgeFailingSet(unittest.TestCase):
                     for status in STATES:
                         with self.subTest(phase, other=other, early=early, status=status):
                             later = rt._retry(status, at=T0 + 300, cid="t_r3", seq=30)
-                            view = rt._view([*_cards(phase, other), rt._retry(early, seq=10), _fresh(phase), later])
-                            items = rt._rejections(view)
+                            item, count = self.observe([*_cards(phase, other), rt._retry(early, seq=10), _fresh(phase), later])
                             if status not in PENDING:
-                                self.assertEqual((items, view[0]["needs_you_count"]), ({}, 0))
+                                self.assertEqual((item, count), (None, 0))
                                 continue
-                            sign = rt._sign(items[KEY7])
-                            self.assertEqual((items[KEY7]["lane"], items[KEY7]["needs_you"], sign["enabled"],
-                                              sign["disabled_reason"], sign["pins"]["verify_card_ids"],
-                                              view[0]["needs_you_count"]),
+                            assert item is not None
+                            sign = item["sign"]
+                            self.assertEqual((item["lane"], item["needs_you"], sign["enabled"], sign["disabled_reason"],
+                                              item["facts"]["review"]["verify_card_ids"], count),
                                              ("handled", False, False, "Retry 3 of 4 is running",
                                               self.expected_pins(phase, other), 0))
 
@@ -83,32 +108,30 @@ class TestMixedAgeFailingSet(unittest.TestCase):
                     before = rt._retry(status, at=T0 + 200, cid="t_r3", seq=19)
                     self.assert_actionable([*base, before], self.expected_pins(phase, "reject"))
                     after = rt._retry(status, at=T0 + 200, cid="t_r3", seq=21)
-                    items = rt._rejections(rt._view([*base, after]))
-                    self.assertEqual(items[KEY7]["lane"] if items else None,
+                    item, _ = self.observe([*base, after])
+                    self.assertEqual(item["lane"] if item else None,
                                      "handled" if status in PENDING else None)
 
     def test_a_fresh_pass_alone_never_revives_the_old_failure(self):
         for phase in PHASES:
             with self.subTest(phase):
-                view = rt._view([*_cards(phase, "reject"), rt._retry("done", seq=10), _fresh(phase, "pass")])
-                self.assertEqual((rt._rejections(view), view[0]["needs_you_count"]), ({}, 0))
+                self.assertEqual(self.observe([*_cards(phase, "reject"), rt._retry("done", seq=10), _fresh(phase, "pass")]), (None, 0))
                 late = {**_cards(phase, "reject")[2], "id": "t_late", "created_at": T0 + 12, "seq": 3}
-                view = rt._view([*_cards(phase, "reject"), late, rt._retry("done", seq=10)])
-                self.assertEqual((rt._rejections(view), view[0]["needs_you_count"]), ({}, 0))  # a late old lane
+                self.assertEqual(self.observe([*_cards(phase, "reject"), late, rt._retry("done", seq=10)]), (None, 0))
 
     def test_a_panel_is_one_failure_dated_by_its_earliest_lane_and_unknown_order_never_retires(self):
-        from factonio.projections.workstream_actions import Retirements
+        from factonio.orchestrator.review_questions import failure_order
 
-        def at(t: float) -> tuple[float, float, str]:
-            return (t, 0.0, "")
-
-        index = Retirements({}, {}, {"t_a": at(10), "t_lane": at(50), "t_b": at(20)}, {"vp_1": at(5)})
-        self.assertEqual(index.failing_start(["t_a", "t_b"]), at(20))
-        self.assertEqual(index.failing_start(["t_a"], "vp_1"), at(10))  # the panel's late lane never dates it
-        self.assertEqual(index.failing_start(["t_b"], "vp_1"), at(20))
-        for ids, panel in (([], None), (["t_a", "t_gone"], None), (["t_a"], "vp_gone"), (["t_a"], 7)):
-            self.assertIsNone(index.failing_start(ids, panel), (ids, panel))
-        self.assertEqual(index.round_start(["t_a", "t_b", "t_gone"]), at(10))  # a specialist roster: its first Card
+        order = {"t_a": 10, "t_lane": 50, "t_b": 20, "t_first": 5}
+        self.assertEqual(failure_order(["t_a", "t_b"], order), 20)
+        panel = failure_order(["t_first", "t_lane"], order, panel=True)
+        self.assertEqual(panel, 5)
+        assert panel is not None
+        self.assertEqual(failure_order(["t_a", "vp_1"], {**order, "vp_1": panel}), 10)
+        self.assertEqual(failure_order(["t_b", "vp_1"], {**order, "vp_1": panel}), 20)
+        for ids in ([], ["t_a", "t_gone"], ["t_a", "vp_gone"], ["t_a", "7"]):
+            self.assertIsNone(failure_order(ids, order), ids)
+        self.assertEqual(failure_order([c for c in ["t_a", "t_b", "t_gone"] if c in order], order, panel=True), 10)
 
 
 def _verify(phase: str) -> str:
@@ -128,16 +151,18 @@ class TestMixedAgeFailingSetOverHttp(fresh._PanelBoard):
         self.card("t_654ee448", fresh.BUILD, "build", 1797710271, fresh.TARGET)
         self.verdict("t_old_code", "verify-code", 1797713173, "reject")
         self.verdict("t_old_beh", "verify-behavior", 1797713174, "reject")
+        _record("t_old_code", "t_old_beh")
         self.gate()
         item, count = self.read()
         assert item is not None
-        self.assertEqual((item["lane"], sorted(item["sign"]["pins"]["verify_card_ids"]), count),
+        self.assertEqual((item["lane"], sorted(item["facts"]["review"]["verify_card_ids"]), count),
                          ("needs_you", ["t_old_beh", "t_old_code"], 1))
         self.card("t_retry", fresh.BUILD, "build", 1797713610, None)
         self.status("t_retry", "done")
         self.assertEqual(self.read(), (None, 0))
         fresh_id = f"t_new_{phase[7:]}"
         self.verdict(fresh_id, phase, 1797714000, "reject")
+        _record(fresh_id, "t_old_beh") if phase == "verify-code" else _record("t_old_code", fresh_id)
         return fresh_id, "t_old_beh" if phase == "verify-code" else "t_old_code"
 
     def walk(self, phase: str) -> None:
@@ -149,7 +174,7 @@ class TestMixedAgeFailingSetOverHttp(fresh._PanelBoard):
                 item, count = self.read()
                 assert item is not None
                 self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"],
-                                  sorted(item["sign"]["pins"]["verify_card_ids"]), count),
+                                  sorted(item["facts"]["review"]["verify_card_ids"]), count),
                                  ("needs_you", True, True, sorted([fresh_id, old_other]), 1))
                 pins = pins or item["sign"]["pins"]
                 self.assertEqual(item["sign"]["pins"], pins)

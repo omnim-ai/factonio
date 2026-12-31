@@ -264,7 +264,12 @@ class TestClassification(unittest.TestCase):
                                                                           "decision"])
         overrides = ledger.LedgerQuery(preset="overrides")
         self.assertEqual([ledger.matches(i, overrides) for i in (note, fix, over, spoof)], [False, False, True, True])
-        for code in ("override_x", "countersign_rejection", "escaped_regression", "accept_risk"):
+        accepted = {"option": "accept_review"}
+        self.assertTrue(ledger.is_override_row("decision.made", accepted))
+        self.assertTrue(ledger.matches(self._item("decision.made", evidence=accepted), overrides))
+        for option in ("take_back", "leave_review"):
+            self.assertFalse(ledger.is_override_row("decision.made", {"option": option}))
+        for code in ("override_x", "escaped_regression", "accept_risk"):
             self.assertTrue(ledger.is_override_row(code, {}), code)
         for code in ("note", "correction", "land_change", "approve_design"):
             self.assertFalse(ledger.is_override_row(code, {}), code)

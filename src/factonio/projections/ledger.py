@@ -48,7 +48,7 @@ QUERY_PARAMS: tuple[str, ...] = ("limit", "before", "preset", "since", "until", 
                                  "unit")
 DECISION_KINDS: tuple[str, ...] = ("note", "correction", "override")
 # Legacy rows written before `evidence.decision_kind` existed that still belong to the `overrides` preset.
-LEGACY_OVERRIDE_CODES = frozenset({"accept_risk", "countersign_rejection", "escaped_regression"})
+LEGACY_OVERRIDE_CODES = frozenset({"accept_risk", "escaped_regression"})
 PATH_REDACTED = "[path]"
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
@@ -199,6 +199,8 @@ def decision_kind(code: Any, evidence: Any) -> str:
     if is_non_enacting_kind(code, evidence):
         return str(evidence["decision_kind"])
     kind = evidence.get("decision_kind") if isinstance(evidence, Mapping) else None
+    if code == "decision.made" and isinstance(evidence, Mapping) and evidence.get("option") == "accept_review":
+        return "override"
     if kind == "override" and is_override_code(str(code or "").strip().lower()):
         return "override"
     return "decision"
@@ -582,7 +584,43 @@ def _review_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, A
                 (c["title"] for c in detail["framing_cards"] if c["id"] == card), None)}
 
 
-def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
+_ENDED = {"accept_review": "Accepted by the owner · {at} UTC.",
+          "leave_review": "Left by the owner · {at} UTC. Not accepted. Landing remains blocked."}
+
+
+def _short(note: str) -> str:
+    return re.sub(r"[a-fA-F0-9]{40,64}", lambda m: m[0][:8], note)
+
+
+def _rejection_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any], answers: Mapping[str, Any]) -> dict[str, Any]:
+    data = q.asked.data
+    f = data["facts"]
+    changes = facts["review_changes"]
+    # A merged Unit no longer lists its specialists' Cards, but it is still the one with this change.
+    own = f"pr:{f['repository']}#{f['change_id']}".lower()
+    key = facts["review_units"].get(f["card_id"]) or next((k for k in changes if k.lower() == own), None)
+    change = changes.get(key) or {}
+    state = change.get("state")
+    retry = facts["pending_builds"].get(q.end.data.get("successor")) if q.end else None
+    message = None
+    if type(f["change_id"]) is int and change.get("change_id") == f["change_id"]:
+        name = f"Change #{f['change_id']}"
+        if state in ("merged", "closed"):
+            message = f"{name} was {state} on the forge."
+        elif state == "unknown" and not retry and not f["after"]:
+            message = f"{name} is not confirmed open on the forge yet; a refresh re-checks it."
+    number = next((r["index"] for u in detail["units"] if u["key"] == key for r in u["rounds"]
+                   if any(c["id"] == f["card_id"] for c in r["cards"])), 1)
+    answer = answers.get(q.asked.cause or "") if f["after"] else None
+    said = f"{_ENDED[f['after']].format(at=answer.at[:16].replace('T', ' '))} {_short(answer.data['note'])}".strip() if answer else None
+    return {"kind": data["kind"], "said": said, "failing": " · ".join([f["failing"], *([f"Round {number}"] if number > 1 else [])]) if f.get("failing") else None,
+            "card_id": f["card_id"], "unit_key": key, "quiet": bool(f["after"] or q.end or message or facts["closed"]),
+            "maintenance": message, "settled": state in ("merged", "closed") or facts["closed"], "retrying": retry,
+            "review_reason": f.get("review_reason"),
+            "slug": data["repo"], "change_id": f["change_id"]}
+
+
+def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any], answers: Mapping[str, Any]) -> dict[str, Any]:
     data = q.asked.data
     if "target" in data:
         return _check_target(q, detail, facts)
@@ -594,6 +632,8 @@ def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str,
         unit = next((u for u in detail["units"] if any(c["id"] == card for r in u["rounds"] for c in r["cards"])), None)
         return {"kind": data["kind"], "card_id": card, "unit_key": unit["key"] if unit else None,
                 "request_key": target.get("key")}
+    if data["kind"] == "review_rejected":
+        return _rejection_target(q, detail, facts, answers)
     if data["kind"] not in ("retry_limit", "promise_change"):
         return {"kind": data["kind"]}
     target = data["facts"]
@@ -656,6 +696,22 @@ def _worker_replies(questions: list[Question], facts: dict[str, Any]) -> list[di
     return replies
 
 
+def _show_acceptance(units: list[dict[str, Any]], questions: list[Question]) -> list[dict[str, Any]]:
+    # Only the matching review reader can say which answer still counts for this Unit.
+    notes = {}
+    for q in questions:
+        end = q.end
+        if end and end.type == "decision.made" and end.data.get("option") == "accept_review":
+            notes[end.id] = f"Accepted by the owner · {end.at[:16].replace('T', ' ')} UTC\n{_short(end.data['note'])}"
+    shown = []
+    for unit in units:
+        refs = (("AI review", (unit.get("countersign") or {}).get("id")),
+                ("Specialist review", (unit.get("specialist_review") or {}).get("countersign_id")))
+        text = "\n".join(f"{what} · {notes[key]}" for what, key in refs if key in notes)
+        shown.append(dict(unit, review_acceptance=text) if text else unit)
+    return shown
+
+
 def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Overlay questions on copies, never the persisted views. Return actions without a live view."""
     by_stream: dict[str, list[Question]] = {}
@@ -665,19 +721,26 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
             by_stream.setdefault(stream, []).append(q)
     for name in by_stream.keys() & cached.keys():
         detail, facts = cached[name]
-        opened = [{**q.terms(), **_question_target(q, detail, facts), "worker_context": in_worker_context(),
+        # A Retry can still be running when a new review replaces the findings it was handling.
+        latest = {(f["slug"], f["unit"], f["scope"], f["change_id"]): q.asked.id for q in by_stream[name]
+                  if q.asked.data["kind"] == "review_rejected" for f in [q.asked.data["facts"]]}
+        handled = set(latest.values())
+        answers = {q.end.id: q.end for q in by_stream[name] if q.end and q.end.type == "decision.made"}
+        opened = [{**q.terms(), **_question_target(q, detail, facts, answers), "worker_context": in_worker_context(),
                    "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at,
                    "repository": q.asked.data.get("target", {}).get("repository") or
                    q.asked.data.get("facts", {}).get("repository") or detail["repo"]}
-                  for q in by_stream[name] if not q.end and not facts["closed"]]
+                  for q in by_stream[name] if (not facts["closed"] or q.asked.id in handled) and (not q.end or (
+                      q.asked.id in handled and q.end.type == "decision.withdrawn"
+                      and q.end.data.get("successor") in facts.get("pending_builds", ())))]
         answered = sum(1 for q in by_stream[name] if q.end and q.end.type == "decision.made")
-        changes: dict[str, Any] = {}
+        changes: dict[str, Any] = {"units": _show_acceptance(detail["units"], by_stream[name])} if latest else {}
         if not facts["closed"] and facts["reply"]:
             replies = _worker_replies(by_stream[name], facts)
             changes["needs_you_count"] = detail["needs_you_count"] - len(facts["reply"]) + sum("worker" not in r for r in replies)
             facts = {**facts, "reply": replies}
-        if opened:
-            changes.update(waiting, needs_you_count=changes.get("needs_you_count", detail["needs_you_count"]) + len(opened))
+        if needed := sum(not q.get("quiet") for q in opened):
+            changes.update(waiting, needs_you_count=changes.get("needs_you_count", detail["needs_you_count"]) + needed)
             pending = {q["card_id"] for q in opened if q["kind"] in ("plan", "design")}
             if pending:
                 changes["framing"] = dict(detail["framing"])
@@ -734,6 +797,8 @@ def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]
                "card_id": question.asked.data.get("facts", {}).get("card_id"),
                "actor": "human", "decision": event.type, "result": "recorded", "why": view["question"],
                "evidence": {"question": question.asked.id, "answer": view["label"], "note": view["note"]}}
+        if event.data["option"] == "accept_review":
+            row["evidence"]["option"] = event.data["option"]
         item = build_item(row, superseded_by=[], registered=slugs, flags={})
         item["label"] = f"Owner chose: {view['label']}"
         rows.append(((event.at, event.id), public(item)))

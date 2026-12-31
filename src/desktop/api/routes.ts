@@ -119,8 +119,9 @@ export const gateHref = (itemId: string): string => pageHref({ tab: 'work', item
  * Where an inbox item leads, from its fields alone: a workstream item opens the Inspector (on its unit),
  * `approve_harness` the repo's harness drawer, `audit_finding` the flagged Ledger; anything else its gate in `Work`.
  */
-export function inboxItemHref(item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo'>): string {
-  const retry = item.kind === RETRY_KIND || (item.kind === 'decision' && item.unit_key)
+export function inboxItemHref(item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo'> & Partial<Pick<InboxItemV2, 'actions'>>): string {
+  const retry = item.kind === RETRY_KIND || (item.kind === 'decision' && item.unit_key && item.actions?.some(a =>
+    ['complete_fix', 'different_approach', 'spec_conflict', 'verification_problem'].includes(String(a.pins['option']))))
   if (item.workstream) return inspectorHref(item.workstream, item.unit_key, retry ? RETRY_STAGE : null)
   if (item.kind === 'approve_harness' && item.repo) return pageHref({ tab: 'settings', repo: item.repo, harness: '1' })
   if (item.kind === 'audit_finding') return pageHref({ tab: 'ledger', preset: 'flagged' })

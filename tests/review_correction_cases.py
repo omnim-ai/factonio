@@ -578,8 +578,6 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
                  "restack": row("restack_change", restacked, workstream="", card_id="", result="continuous"),
                  "rebase": row("rebase_change", {"repo": "acme/svc", "change_id": 7, "old_head_sha": self.HEAD,
                                                  "new_head_sha": "b" * 40, "target_base": "dev"}),
-                 "countersign": row("countersign_rejection", published, result="countersigned"),
-                 "specialist countersign": row("countersign_specialist", published, result="countersigned"),
                  "review": row("spawn_verify", reviewed, result="spawned"),
                  "merge-only question": row("merge_only_request", {"terms": {"change": {"change_id": 7}, "base_branch": "dev"}}),
                  "specialist rerun": row("rerun_specialist", {"change_id": 7, "round": {"target": {"pr_number": 7}, "base_branch": "dev"}}),
@@ -589,6 +587,7 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
                  "a rebase of another head": row("rebase_change", {"change_id": 7, "old_head_sha": head, "target_base": "dev"}),
                  "landed parent": row("land_change", landed("dev"), workstream="", card_id="", result="merged")}
         self.assertIsNone(base())
+        self.assertNotIn("review_rejected", rc.BASE_DECISIONS)  # an answer is not Trail evidence of delivery
         self.assertEqual(base(*bound.values(), stamp="- Target base branch: `dev`", handoff="dev"), "dev")
         other = row("spawn_build", {**route, "base_branch": "main"})
         for name, found in bound.items():

@@ -20,7 +20,7 @@ from ..foundation.vocabulary import StateUnknown
 from ..metrics.build_progress import card_stamps
 from ..trail import log_decision_once
 from ..ledger.publications import publications as active_publications
-from ..trail.countersign import closed_record, merged_landing
+from ..trail.change_receipts import closed_record, merged_landing
 from .absorption import (
     ChangeMerge,
     IdentityRecord,

@@ -253,7 +253,6 @@ class WorkstreamFacts:
     publish_bases: PublishBases = NO_PUBLISH_BASES  # remote base observations of the read (none: nothing publishable)
     retries: RetryRecords = NO_RECORDS  # the Decision Trail's merge-only Builds (no Retry) and specialist reruns (one each)
     charges: Mapping[str, int] = field(default_factory=dict)  # `unit_history.implicit_charges`, by Card id
-    dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
     links: TrailLinks = NO_LINKS  # `reserved_rows.round_links_on`
 
     @cached_property

@@ -33,6 +33,16 @@ function ownerQuestion(id, question, digest, title, refs, headline, why, choices
   return { ...item, lane: 'needs_you', lane_reason: null, reason: sentence, actions,
     intervention: { ...item.intervention, type: 'decision', headline, why, options, goal: null, answer: null } };
 }
+function reviewQuestion(suffix, refs, headline, reason, findings) {
+  const item = ownerQuestion(`decision-${suffix.padStart(16, '0')}`, `e_${suffix.padStart(12, '0')}`, suffix.padStart(64, '0'),
+    headline, refs, headline, `${findings}\nThe original verdict stays on the record.\nBlocked: This review has not passed.`, [
+      ['accept_review', 'Accept review', 'Accept responsibility for this round only. This does not publish, land or waive any other check.'],
+      ['leave_review', 'Leave it', 'Keep the rejection in force. You can still accept it later.'],
+    ], 'leave_review');
+  item.reason = reason;
+  Object.assign(item.actions[0].inputs[0], { required: true, label: 'Note' });
+  return item;
+}
 function questionRoutes(item, recorded, delivered = true, paused = () => false) {
   let saved;
   return route => {

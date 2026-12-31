@@ -1,9 +1,9 @@
 """Thin shell (read-only): the one evidence reader of the required specialist review of a target.
 
 `specialist_review` reads the current policy (registry), the target's Verify rounds, publication links and owner
-``countersign_specialist`` rows (`trail.db`, one read snapshot) and the rostered Cards (`kanban.db`), then calls the
+owner answers (ledger) and the rostered Cards (`kanban.db`), then calls the
 pure `verification.land_gate.specialist_gate` (again with ``countersigned`` only when an active owner countersign
-covers exactly the failing set, `trail.countersign.specialist_countersign_covers`). Each Card is bound to the one
+covers exactly the failing set, `ledger.reviews.review_acceptance_id`). Each Card is bound to the one
 round rostering it through its trusted
 header (Repository, Change or branch, base, head, Workstream); a gate also binds the review to the round its
 built-in checks judged. Publication (`publish_change`), every landing path
@@ -34,15 +34,11 @@ from ..foundation.validators import (
     FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number, validate_unit_slug,
     validate_workstream_slug,
 )
-from ..foundation.vocabulary import DECIDING_RUNS, MECHANICAL_VERIFY_DECISION, RERUN_SPECIALIST_DECISION
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, RERUN_SPECIALIST_DECISION
 from ..metrics.card_scope import load_card_parents
 from ..trail import specialist_reruns_on
 from ..trail.audit import ACTIVE_DV_SQL, evidence_rowids
-from ..trail.countersign import (
-    SPECIALIST_COUNTERSIGN_DECISION,
-    build_specialist_countersign_evidence,
-    covering_specialist_countersign_id,
-)
+from ..ledger.reviews import KIND, review_acceptance_id, review_rows
 from ..trail.gate_snapshots import read_gate_snapshot
 from ..trail.store import (
     decode_evidence, query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists,
@@ -73,7 +69,7 @@ _WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`$", re.MULTILINE)
 _PR_LINE_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$", re.MULTILINE)
 _HEAD_LINE_RE = re.compile(r"^- Expected HEAD SHA: `(" + FULL_SHA_LOWER_PATTERN + r")`$", re.MULTILINE)
 _CARD_COLUMNS = ("id", "title", "status", "skills", "body")
-_ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?, ?", where="AND d.repo_slug IN (?, ?, ?)").replace(
+_ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?", where="AND d.repo_slug IN (?, ?, ?)").replace(
     "SELECT d.*", "SELECT d.*, d.rowid AS seq", 1)
 _RECORDED_SQL = "SELECT d.rowid, d.evidence_json FROM decisions d WHERE d.decision IN (?, ?) AND d.repo_slug IN (?, ?, ?)"
 
@@ -137,12 +133,13 @@ def published_links(names: Iterable[str] | None = None) -> list[dict[str, Any]]:
 def _query_rows(conn: sqlite3.Connection, entry: Mapping[str, Any]) -> list[dict[str, Any]]:
     try:
         names = repo_spellings(entry)
-        cursor = conn.execute(_ROUND_SQL, ["spawn_verify", SPECIALIST_COUNTERSIGN_DECISION, *names])
+        cursor = conn.execute(_ROUND_SQL, ["spawn_verify", *names])
     except sqlite3.OperationalError as exc:
         if str(exc) == "no such table: decisions":
             return []
         raise
-    return [*published_links(names), *({**row_to_dict(r), "seq": r["seq"]} for r in cursor), *specialist_reruns_on(conn, names)]
+    answers = [r for r in review_rows(specialists=True) if r["repo_slug"] in names]
+    return [*answers, *published_links(names), *({**row_to_dict(r), "seq": r["seq"]} for r in cursor), *specialist_reruns_on(conn, names)]
 
 
 _INDEX_SQL = ("SELECT repo_slug, decision, result, evidence_json FROM decisions WHERE rowid > ? AND rowid <= ? AND "
@@ -189,7 +186,6 @@ class RepoRounds:
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
-        self.countersigns: list[dict[str, Any]] = []  # `_ROUND_SQL` reads only unsuperseded rows
         self._countersigns_by_round: dict[str, list[dict[str, Any]]] = {}
         self._rounds: list[int] = []
         self._by_pr: dict[Any, list[int]] = {}
@@ -214,10 +210,8 @@ class RepoRounds:
                     and isinstance(branch, str) and _hashable(ev.get("change_id")):
                 self._links.setdefault(ev.get("change_id"), {}).setdefault(branch, []).append(
                     (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")))
-            elif row["decision"] == SPECIALIST_COUNTERSIGN_DECISION:
-                cs = {**row, "is_superseded": False}
-                self.countersigns.append(cs)
-                _index_by_round(self._countersigns_by_round, cs)
+            elif row["decision"] == KIND:
+                _index_by_round(self._countersigns_by_round, row)
 
     def countersigns_for(self, rounds: Sequence[tuple[dict[str, Any], Any]]) -> list[dict[str, Any]]:
         """Active countersign rows whose ``evidence.round_id`` names one of ``rounds``, in repository order."""
@@ -636,22 +630,12 @@ def _live_review(entry: dict[str, Any], error: Optional[str], reviewers: list[di
     gathered: Gathered = _request_gathered(*lent) if error is None else (error, False, [], {}, [])
     review = _assemble(entry, req["target"], reviewers, revision, gathered, live_head=req["live_head"],
                        target_base=req["target_base"])
-    if deciding := _deciding_runs(review, gathered[3]):
-        review[DECIDING_RUNS] = deciding
     if signed := signed_rounds(entry, req["target"], gathered):
         review[SIGNED_ROUNDS] = signed
     if gathered[0] is not None or not gathered[2] or not gathered[2][0][1]["reviewers"]:
         return review, None
     row, roster = gathered[2][0]
     return review, GoverningRound(entry, reviewers, revision, req, row, roster, round_binding(row, roster, str(entry["repo"])))
-
-
-def _deciding_runs(review: Mapping[str, Any], cards: Mapping[str, Any]) -> dict[str, Any]:
-    """``{reviewer id: run id}`` of ``review``'s failing reviewers, read from the Cards that decided it (whichever
-    Workstream they belong to); a reviewer whose run is unknown is left out."""
-    failing = set(review["failing_reviewer_ids"])
-    runs = {r["id"]: (cards.get(str(r["card_id"])) or {}).get("run_id") for r in review["reviewers"] if r["id"] in failing}
-    return {rid: run for rid, run in runs.items() if run is not None}
 
 
 def _repo_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -780,7 +764,7 @@ def _recorded_decision(repo: str, indexed: tuple[dict[str, Any], dict[str, Any],
 
 def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) -> list[str]:
     """Ids of the target's recorded rounds whose own failing required set an active owner countersign covers at that
-    round's head and base (`countersign_expectation` of `_recorded_decision`; a revoked countersign is inactive)."""
+    round's head and base (`specialist_evidence` of `_recorded_decision`; a revoked countersign is inactive)."""
     error, _, rounds, cards, countersigns = gathered
     if error not in (None, _MALFORMED_ROSTER, _UNREADABLE_RERUNS) or not countersigns:
         return []
@@ -795,9 +779,9 @@ def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) 
         shown, decision = _recorded_decision(repo, (row, roster, len(rounds) - i), cards)
         recorded = {"countersignable": decision.countersignable, "round": shown, "reviewers": shown["reviewers"],
                     "failing_reviewer_ids": list(decision.failing), "policy_revision": shown["policy_revision"]}
-        expected = countersign_expectation(entry, target, recorded, live_head=shown["head_sha"],
+        expected = specialist_evidence(entry, target, recorded, live_head=shown["head_sha"],
                                            target_base=shown["base_branch"])
-        if expected is not None and covering_specialist_countersign_id(bucket, expected) is not None:
+        if expected is not None and review_acceptance_id(bucket, expected) is not None:
             out.append(rid)
     return out
 
@@ -897,32 +881,29 @@ def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str
               "generation": review_generation(newest[0]["id"], out_rows) if newest else None,
               "history": _history(repo, [(r, ro, i) for r, ro, i in indexed[0 if keep_newest else 1:]
                                          if ro is not None], cards)}
-    expected = countersign_expectation(entry, target, review, live_head=live_head, target_base=target_base)
-    covering = covering_specialist_countersign_id(countersigns, expected) if expected is not None else None
+    expected = specialist_evidence(entry, target, review, live_head=live_head, target_base=target_base)
+    covering = review_acceptance_id(countersigns, expected) if expected is not None else None
     if covering is not None and error is None:  # a countersign never clears or signs a review with an evidence error
         signed = specialist_gate(**facts, countersigned=True)
         review.update(state=signed.state, reason=signed.reason, countersign_id=covering)
     return review
 
 
-def countersign_expectation(entry: Mapping[str, Any], target: Target, review: Mapping[str, Any], *, live_head: Any,
+def specialist_evidence(entry: Mapping[str, Any], target: Target, review: Mapping[str, Any], *, live_head: Any,
                             target_base: Any) -> Optional[dict[str, Any]]:
-    """The ``countersign_specialist`` evidence that covers ``review``'s failing set for ``target`` at ``live_head``
-    against ``target_base`` (`trail.countersign.build_specialist_countersign_evidence`): ``None`` unless the review is
-    countersignable and every fact is valid. Once a required reviewer was replaced it names every required attempt, so
-    no signature outlives a later replacement. A branch target stays a branch (``str``), so its countersign never
-    covers the Change opened from it."""
+    """Unlike a built-in review, a specialist acceptance also pins the typed target and every required attempt."""
     round_ = review.get("round")
     if not review.get("countersignable") or not round_ or not review.get("failing_reviewer_ids"):
         return None
     failing = set(review["failing_reviewer_ids"])
     try:
-        return build_specialist_countersign_evidence(
+        return dict(
             repo=entry.get("repo"), forge=repo_forge_id(entry),
             change_id=target["pr_number"] if "pr_number" in target else target["branch"], base_branch=target_base,
             head_sha=live_head, policy_revision=review.get("policy_revision"), round_id=round_.get("id"),
             reviewers=[{"id": r["id"], "card_id": r["card_id"], "verdict": r["state"],
-                        "brief_sha256": r["brief_sha256"]} for r in review["reviewers"] if r["id"] in failing],
+                        "brief_sha256": r["brief_sha256"]} for r in sorted(review["reviewers"], key=lambda r: r["id"])
+                       if r["id"] in failing],
             attempts=required_attempts(review["reviewers"]))
     except (ValueError, TypeError, KeyError):
         return None

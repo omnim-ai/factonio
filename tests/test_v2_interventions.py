@@ -330,7 +330,7 @@ class TestBindAndBrief(unittest.TestCase):
         self.assertEqual(_brief(_block(1, [], replies=-1))["replies_since"], 0)
 
     def test_gate_briefs_are_projected(self):
-        for kind in ("approve_design", "publish_change", "land_change", "review_rejection", "approve_harness"):
+        for kind in ("approve_design", "publish_change", "land_change", "decision", "approve_harness"):
             brief = iv.gate_brief(kind, "Land #352", "acme/api")
             _validate(brief)
             self.assertEqual((brief["type"], brief["provenance"], brief["headline"], brief["responses"]),

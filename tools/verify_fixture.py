@@ -129,7 +129,7 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
   authority: seeding is not owner authority. The session keeps the worker identity, ancestry and delegation fence;
   every product policy, Card and Trail writer still refuses protected worker-origin writes (in a worker,
   `hermes factonio specialists set <repo> <id> ... --confirm` exits 1, owner-only, even for a Repository's first
-  policy), and policy edits, countersigns and Design decisions are not served here (404, nothing changes).
+  policy), and policy edits, review answers and Design decisions are not served here (404, nothing changes).
   capture: `python3 -B tools/capture_readme_media.py --serve-only --react real --port "$P" --seed "$S"` takes one
   read-only snapshot of a short-lived seeded session's public reads, stops it, then serves the real React sidebar
   of that snapshot at http://127.0.0.1:$P/__harness/sidebar.html?pane=480 (its first pending question open). It never

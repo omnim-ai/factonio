@@ -4,7 +4,7 @@
 // idempotency key is reused while a retried body is unchanged and rotated on any edit.
 import type { PluginContext, QueryClient, QueryKey } from '@hermes/plugin-sdk'
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
-import { INCOMPLETE_COUNTERSIGN, actionId, decisionId, offered } from './actionOffer'
+import { actionId, decisionId } from './actionOffer'
 import { forgetForm } from './carried'
 import { PendingLocks, refusalsFor, useRefusals, useSubscribed } from './locks'
 import { host } from './runtime'
@@ -264,7 +264,6 @@ export class ActionExecutor {
   private refusal(action: ActionV2, values: InputValues): ActionOutcome | null {
     const refuse = (code: string, message: string) => ({ ok: false, error: { status: null, code, message } }) as const
     if (!action.enabled) return refuse('disabled', action.disabled_reason ?? UNAVAILABLE)
-    if (!offered(action).enabled) return refuse('disabled', INCOMPLETE_COUNTERSIGN)
     if (!isSafeEndpoint(action.endpoint)) return refuse('invalid_action', UNAVAILABLE)
     // Confirmed for another connection or profile than a request made now would reach.
     if (scopeOf(this.ctx) !== this.scope) return { ok: false, skipped: true }
@@ -294,7 +293,7 @@ export class ActionExecutor {
     const error = failureOf(action, err)
     const question = action.kind === 'decide' ? action.pins['question'] : null
     if (typeof question === 'string') this.remember(question, null, error.unknownWrite ? null : error.message, error.status === 409)
-    refusalsFor(this.scope, FAILED_POST).set(actionId(action), error.message)
+    if (!error.unknownWrite) refusalsFor(this.scope, FAILED_POST).set(actionId(action), error.message)
     if (scopeOf(this.ctx) === this.scope) {
       if (refreshesOnStale(action, error) || error.unknownWrite) refreshStale(client, error.message)
       else if (question !== null) void refreshAll(client)

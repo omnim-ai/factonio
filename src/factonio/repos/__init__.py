@@ -77,16 +77,8 @@ if TYPE_CHECKING:
     )
     from .pr_gate import inspect_pr_gate, inspect_stack_gate
     from .publish_merge import inspect_change_gate, land_change, merge_pr
-    from .countersign import (
-        COUNTERSIGN_OWNER_ONLY_ERROR,
-        CountersignConflictError,
-        CountersignForgeError,
-        CountersignOwnerOnlyError,
-        CountersignUnavailableError,
-        countersign_change,
-        countersign_specialists,
-        revoke_countersign,
-    )
+    from . import rerun_evidence
+    specialist_rerun_evidence = rerun_evidence.rerun_evidence
     from .registry import (
         SPECIALIST_POLICY_OWNER_ONLY_ERROR,
         RegistryUnavailableError,
@@ -148,9 +140,7 @@ else:
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
         ".publish_merge": "inspect_change_gate land_change merge_pr",
-        ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
-        "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "
-        "revoke_countersign",
+        ".rerun_evidence": "specialist_rerun_evidence=rerun_evidence",
         ".registry": "SPECIALIST_POLICY_OWNER_ONLY_ERROR RegistryUnavailableError "
         "RepoNotFoundError SpecialistPolicyConflictError "
         "SpecialistPolicyOwnerOnlyError SpecialistPolicyUnavailableError add_repo remove_repo update_repo "
@@ -167,14 +157,6 @@ else:
     })
 
 __all__ = [
-    "COUNTERSIGN_OWNER_ONLY_ERROR",
-    "CountersignConflictError",
-    "CountersignForgeError",
-    "CountersignOwnerOnlyError",
-    "CountersignUnavailableError",
-    "countersign_change",
-    "countersign_specialists",
-    "revoke_countersign",
     "AGENT_EDITABLE_REPO_FIELDS",
     "EDITABLE_REPO_FIELDS",
     "OWNER_ONLY_REPO_FIELDS",
@@ -248,5 +230,3 @@ __all__ = [
     "validate_git_ref_name",
     "validate_pr_number",
 ]
-
-

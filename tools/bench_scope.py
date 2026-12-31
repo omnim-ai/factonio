@@ -243,13 +243,15 @@ def control(expected: dict[str, Any]) -> dict[str, Any]:
     details = {name: http.get(f"{API}/v2/workstreams/{name}").json() for name in sorted(names)[:32]}
     owned = [(name, u["specialist_review"]) for name, d in details.items() for u in d["units"] if u["specialist_review"]]
     reviews = [review for _, review in owned]
+    inbox = http.get(API + PATHS["inbox"]).json()["items"]
+    options = [a["pins"]["option"] for item in inbox for a in item["actions"] if a["kind"] == "decide"]
     statuses = [http.get(API + path).status_code for path in ("/v2/workstreams?scope=session", "/v2/workstreams/absent")]
     focused = {r["workstream"] for r in listed if r["in_session"]}
     return {
         "bodies": bodies, "listed": len(names), "unique": len(set(names)), "focused": len(focused),
         "digests": {"pages": digest(listed), "session": digest(session), "details": digest(details)},
         "review_states": dict(Counter(r["state"] for r in reviews)),
-        "review_actions": dict(Counter(a["kind"] for r in reviews for a in r["actions"])),
+        "review_actions": dict(Counter(options)),
         "history_rounds": sum(len(r["history"]) for r in reviews),
         "valid": {
             "requests": all(b["outcome"] == "ok" for b in bodies.values()),

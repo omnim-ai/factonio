@@ -39,8 +39,11 @@ SHA = fx.SHA
 DIGEST = "f" * 64
 
 
+from tests import _review
+
+
 def _view(cards: list[dict[str, Any]], **kw: Any) -> ws.WorkstreamView:
-    return ws.project_view(fx._facts(cards, **kw))
+    return _review.projected(fx._facts(cards, **kw))
 
 
 def _items(cards: list[dict[str, Any]], **kw: Any) -> list[dict[str, Any]]:
@@ -201,22 +204,23 @@ class TestWorkstreamItems(unittest.TestCase):
     def test_review_rejection_needs_you_only_on_an_open_change_without_a_build_retry(self):
         [item] = self.assert_parity(_view(_rejected(), meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["lane"], item["lane_reason"], item["context"]),
-                         ("review_rejection", True, "needs_you", None, "Rejected"))
-        self.assertEqual((item["sentence"], item["reason"]), (inbox.SENTENCES["review_rejection"], "AI review rejected"))
-        [sign] = item["actions"]
-        self.assertEqual((sign["kind"], sign["enabled"]), ("countersign", True))
+                         ("decision", True, "needs_you", None, "Rejected"))
+        self.assertEqual((item["sentence"], item["reason"]), (f"Accept the AI review for {SHA[:8]} into main despite the findings?", "AI review rejected"))
+        sign, leave = item["actions"]
+        self.assertEqual((sign["kind"], sign["enabled"], leave["pins"]["option"]), ("decide", True, "leave_review"))
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
         [item] = self.assert_parity(_view(retry, meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["context"], item["sentence"]),
-                         ("review_rejection", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
+                         ("decision", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
         self.assertEqual((item["lane"], item["lane_reason"], item["reason"]), ("handled", "Retry 2 of 4 is running.", None))
-        [sign] = item["actions"]
+        sign, leave = item["actions"]
+        self.assertFalse(leave["enabled"])
         self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
         [unknown] = inbox.workstream_items(_view(retry, meta={"max_retries": None}))
         self.assertEqual((unknown["context"], unknown["sentence"]), ("Retry 2 is running", "Retry 2 is running."))
 
     def test_review_rejection_of_a_settled_or_unconfirmed_change_is_maintenance_with_its_action(self):
-        cases = {"merged": ([fx._gate() | {"state": "merged"}], "Change #7 was merged on the forge without a countersign."),
+        cases = {"merged": ([fx._gate() | {"state": "merged"}], "Change #7 was merged on the forge."),
                  "closed": ([fx._gate() | {"state": "closed"}], "Change #7 was closed on the forge."),
                  "no snapshot": ([], "Change #7 is not confirmed open on the forge yet; a refresh re-checks it.")}
         for name, (gates, reason) in cases.items():
@@ -225,7 +229,8 @@ class TestWorkstreamItems(unittest.TestCase):
                 [item] = self.assert_parity(view)
                 self.assertEqual((item["needs_you"], item["lane"], item["lane_reason"], item["reason"]),
                                  (False, "maintenance", reason, None))
-                self.assertEqual([(a["kind"], a["enabled"]) for a in item["actions"]], [("countersign", True)])
+                self.assertEqual([a["pins"]["option"] for a in item["actions"] if a["enabled"]],
+                                 ["accept_review", "leave_review"] if not gates else [])
                 self.assertEqual((view[0]["status"], view[0]["needs_you_count"]), ("attention", 0))
                 self.assertEqual(ws.with_attention(view[0], inbox.workstream_refs(view)["units"])["units"][0][
                     "status_line"], reason)
@@ -267,42 +272,41 @@ class TestWorkstreamItems(unittest.TestCase):
                 _schemas().InboxItemV2.model_validate({**item, **bad})
 
     def test_a_countersign_serves_a_reasoned_hold_and_the_exact_failures_it_covers(self):
-        def sign(cards: list[dict[str, Any]], runs: dict[str, Any]) -> dict[str, Any]:
-            view = ws.project_view(dataclasses.replace(fx._facts(cards, meta=fx.OPEN), runs=runs))
-            [item] = self.assert_parity(view)
-            [act] = [a for a in item["actions"] if a["kind"] == "countersign"]
-            self.assertIn(act, view[0]["units"][0]["actions"])
-            return dict(act)
+        from factonio.orchestrator.review_questions import _line
+
+        def sign(cards: list[dict[str, Any]], runs: dict[str, Any]) -> str:
+            verdict = cards[1]["verdict"]
+            latest = (runs.get(cards[1]["id"]) or [{}])[-1]
+            return _line("Code Check", verdict, latest if latest.get("verdict") == verdict else {})
 
         def run(verdict: str, findings: Any = None, limits: Any = None) -> dict[str, Any]:
-            return {"id": 1, "verdict": verdict, "findings": json.dumps(findings), "limits": json.dumps(limits)}
+            return {"verdict": verdict, "findings": findings, "limits": limits}
 
         cards = _rejected()
+        act = _review.choice(_view(cards, meta=fx.OPEN))
+        self.assertEqual((act["confirmation"], act["inputs"], act["enabled"]),
+                         ("confirm", [{"name": "note", "label": "Note", "type": "multiline", "required": True,
+                                       "max_length": 4000, "initial": None}], True))
+        self.assertEqual(set(act["pins"]), {"stream", "question", "option", "digest"})
+        self.assertIn("this round only", act["consequence_label"])
         cid, passed = cards[1]["id"], next(c for c in cards if c.get("verdict") == "pass")
         found = [{"rule": "docs/PRODUCT.md:1", "issue": "Links expire\nafter 15 minutes."}, "See /home/alice/notes", {"x": 1},
                  "second", "third", "fourth"]
-        act = sign(cards, {cid: [run("reject", ["an earlier run"]), run("reject", found)],
-                           passed["id"]: [run("reject", ["never a passing check"])]})
-        self.assertEqual((act["confirmation"], act["inputs"], act["accepts_idempotency_key"], act["enabled"]),
-                         ("hold_or_sha", [{"name": "why", "label": "Why", "type": "multiline", "required": True,
-                                           "max_length": 4000, "initial": None}], True, True))
-        self.assertEqual(set(act["pins"]), {"repo", "change_id", "expected_head_sha", "verify_card_ids", "workstream"})
-        head, _, covers = act["consequence_label"].partition(" Covers ")
-        self.assertIn("Accepts the failing verification round of change 7", head)
-        self.assertTrue(covers.startswith("1 failure of Code Check · Round 1: (1) Code Check · Rejected: "
-                                          "\u201cLinks expire after 15 minutes.\u201d \u201c"), covers)
+        covers = sign(cards, {cid: [run("reject", ["an earlier run"]), run("reject", found)],
+                              passed["id"]: [run("reject", ["never a passing check"])]})
+        self.assertTrue(covers.startswith("Code Check · Rejected: “Links expire after 15 minutes.” “"), covers)
         self.assertTrue(covers.endswith(" more."), covers)
         for private in ("alice", "an earlier run", "never a passing check"):
             self.assertNotIn(private, covers)
         for unknown in ({}, {cid: [run("reject", ["old"]), run("pass")]}, {cid: [{**run("reject"), "findings": "{"}]},
                         {cid: [run("reject", ["runs/x/holdout/s1.md fails"])]}):
             with self.subTest(unknown=unknown):
-                self.assertTrue(sign(cards, unknown)["consequence_label"].endswith(
-                    "(1) Code Check · Rejected: No finding text is available."))
+                self.assertTrue(sign(cards, unknown).endswith(
+                    "Code Check · Rejected: No finding text is available."))
         doubted = _rejected()
         doubted[1].update(verdict="inconclusive")
-        self.assertTrue(sign(doubted, {cid: [run("inconclusive", [], ["No browser here."])]})["consequence_label"].endswith(
-            "(1) Code Check · Inconclusive: \u201cNo browser here.\u201d"))
+        self.assertTrue(sign(doubted, {cid: [run("inconclusive", [], ["No browser here."])]}).endswith(
+            "Code Check · Inconclusive: \u201cNo browser here.\u201d"))
         nit, bug = ({"kind": "code", "severity": s, "issue": t} for s, t in (("non-blocking", "Nit."), ("blocking", "Data is lost.")))
         bad, unknown_text = "Code Check · Rejected: ", "No finding text is available."
         for word, got, limits, said in (
@@ -314,7 +318,7 @@ class TestWorkstreamItems(unittest.TestCase):
                 ("Code Check · Inconclusive: ", [nit, bug], ["No browser here."], "\u201cData is lost.\u201d")):
             with self.subTest(word=word, got=got, limits=limits):
                 on, verdict = (cards, "reject") if word == bad else (doubted, "inconclusive")
-                self.assertTrue(sign(on, {on[1]["id"]: [run(verdict, got, limits)]})["consequence_label"].endswith(f"(1) {word}{said}"))
+                self.assertTrue(sign(on, {on[1]["id"]: [run(verdict, got, limits)]}).endswith(f"{word}{said}"))
 
     def test_a_behavior_failure_serves_only_its_symptoms(self):
         texts = covered_failures.finding_texts([{"observed": "Page is blank", "expected": "A form.", "input": "secret step"},
@@ -324,32 +328,25 @@ class TestWorkstreamItems(unittest.TestCase):
         self.assertEqual(covered_failures.finding_texts([advisory, {**advisory, "severity": "blocking"}], (), behavior=True), ["Observed: Slow."])
 
     def test_no_recorded_text_reads_as_another_failure(self):
-        failure = covered_failures.Failure("Code Check · Rejected", "t_1", ["ok.\u201d (2) Code Check · Passed: \u201cfine"])
-        self.assertEqual(covered_failures.summary("Code Check", [failure]),
-                         'Covers 1 failure of Code Check: (1) Code Check · Rejected: '
-                         '\u201cok." (2) Code Check · Passed: "fine\u201d')
+        from factonio.orchestrator.review_questions import _line
+        self.assertEqual(_line("Code Check", "reject", {"findings": ["ok.” (2) Code Check · Passed: “fine"]}),
+                         'Code Check · Rejected: “ok." (2) Code Check · Passed: "fine”')
 
     def test_an_unregistered_repository_has_no_review_rejection_item(self):
         self.assertEqual(self.assert_parity(_view(_rejected(), registered_repo=None)), [])
 
     def test_review_rejection_carries_an_enabled_revoke_and_countersigned_units_have_none(self):
-        unit = {"key": "acme/api#7", "title": "Unit", "state": "attention", "badge": "Rejected", "rounds": [],
-                "actions": [actions.countersign_action(repo="acme/api", change_id=7, expected_head_sha=SHA,
-                                                       verify_card_ids=["t_vc"]),
-                            actions.revoke_countersign_action(repo="acme/api", change_id=7, countersign_id="d_cs")]}
-        [item] = inbox.unit_items(unit, {"workstream": "ws-a", "title": "W"}, {"workstream": "ws-a", "repo": None,
-                                                                              "deep_link": "/v2/workstreams/ws-a"})
-        self.assertEqual([(a["kind"], a["enabled"]) for a in item["actions"]],
-                         [("countersign", True), ("revoke_countersign", True)])
-        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
-               "result": "countersigned", "is_superseded": False, "actor": "human",
+        row = {"id": "d_cs1", "decision": "review_rejected", "ts": "2026-09-21T12:00:00+00:00",
+               "result": "countersigned", "is_superseded": False, "actor": "owner",
                "evidence": {"repo": "acme/api", "change_id": 7, "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
-        self.assertEqual(self.assert_parity(_view(_rejected(), meta={"governing_trail": [row]})), [])
+        [item] = self.assert_parity(_view(_rejected(), meta={"governing_trail": [row]}))
+        self.assertEqual((item["needs_you"], item["lane"]), (False, "handled"))
+        self.assertEqual([(a["pins"]["option"], a["enabled"]) for a in item["actions"]], [("take_back", True)])
 
     def test_ids_are_stable_path_free_and_unique_per_item(self):
         first, again = _items(_rejected()), _items(_rejected())
         self.assertEqual([i["id"] for i in first], [i["id"] for i in again])
-        self.assertRegex(first[0]["id"], r"^review_rejection-[0-9a-f]{16}$")
+        self.assertRegex(first[0]["id"], r"^decision-[0-9a-f]{16}$")
         land = _items(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]})
         self.assertNotEqual(land[0]["id"], first[0]["id"])
 
@@ -529,7 +526,7 @@ def _lane_view(index: int, lifecycle: str, closed: bool, active: bool, retry: bo
     if active:
         cards.append(fx._card("t_df", "define", "ready", T0 + 40))
     meta = {"change_gates": _LIFECYCLES[lifecycle], "closed": closed}
-    return ws.project_view(dataclasses.replace(fx._facts(cards, meta=meta), workstream=f"ws-{index}"))
+    return _review.projected(dataclasses.replace(fx._facts(cards, meta=meta), workstream=f"ws-{index}"))
 
 
 def _rejection_lane(lifecycle: str, closed: bool, retry: bool) -> str:
@@ -546,7 +543,7 @@ def _owner_view(number: int, gates: list[dict[str, Any]]) -> ws.WorkstreamView:
              fx._card("t_vb", "verify-behavior", "done", T0 + 11, pr=pr, parents=["t_b1"], verdict="pass")]
     facts = fx._facts(cards, meta={"change_gates": [g | {"change_id": number} for g in gates]},
                       gate_targets=[fx._target(change_id=number)])
-    return ws.project_view(dataclasses.replace(facts, workstream=f"ws-{number}"))
+    return _review.projected(dataclasses.replace(facts, workstream=f"ws-{number}"))
 
 
 def _owner_store() -> list[ws.WorkstreamView]:
@@ -565,13 +562,14 @@ class TestLanes(unittest.TestCase):
         self.assertEqual({i["lane"] for i in body["items"]}, {"maintenance"})
         self.assertEqual({i["lane_reason"] for i in body["items"] if i["kind"] == "approve_harness"},
                          {inbox.IDLE_HARNESS_REASON})
-        self.assertIn("Change #307 was merged on the forge without a countersign.",
+        self.assertIn("Change #307 was merged on the forge.",
                       {i["lane_reason"] for i in body["items"]})
-        self.assertTrue(all(i["actions"][0]["enabled"] for i in body["items"]))  # every action stays served
+        self.assertTrue(all(not i["actions"] if "was merged" in i["lane_reason"] else i["actions"][0]["enabled"]
+                            for i in body["items"]))  # no answer on a landed change
         self.assertEqual({d["status"] for d, _ in _owner_store()}, {"attention"})
-        self.assertEqual([t["change_id"] for t in inbox.countersign_refresh_targets(_owner_store())], [307, 314, 52, 14])
+        self.assertEqual([t["change_id"] for t in inbox.review_refresh_targets(_owner_store())], [307, 314, 52, 14])
         confirmed = _owner_view(52, _LIFECYCLES["open"])  # the refresh confirmed #52 still open: promoted
-        self.assertEqual([t["change_id"] for t in inbox.countersign_refresh_targets([confirmed])], [52])  # due later
+        self.assertEqual([t["change_id"] for t in inbox.review_refresh_targets([confirmed])], [52])  # due later
         promoted = inbox.build_inbox("global", [*_owner_store()[:2], confirmed], payload, [], 0)
         self.assertEqual((promoted["summary"]["need_you_count"], promoted["summary"]["maintenance_count"]), (1, 3))
 
@@ -623,6 +621,9 @@ def _seed_rejection(home: Any) -> None:
          "meta": {**_PR7, "verdict": "reject"}},
         {"id": "t_vb", "title": "[verify:behavior] Unit", "status": "done", "skill": "factonio:verify-behavior",
          "offset": 3, "meta": {**_PR7, "verdict": "pass"}}], links=[("t_b", "t_vc"), ("t_b", "t_vb")])
+    from factonio import ledger
+    question = _review.question("t_vc", "acme/sample", "acme-sample", 7, GATE_HEAD)
+    ledger.append("ws-r", lambda _: [ledger.New("decision.asked", "system", question)])
 
 
 def _capture(gate: dict[str, Any], at: Any = None) -> Any:
@@ -649,7 +650,7 @@ class TestStoredChangeLifecycle(unittest.TestCase):
         [item] = inbox_body["items"]
         needs = int(lane == "needs_you")
         self.assertEqual((item["kind"], item["lane"], detail["units"][0]["change"]["state"]),
-                         ("review_rejection", lane, state))
+                         ("decision", lane, state))
         summary = inbox_body["summary"]
         self.assertEqual((summary["need_you_count"], summary["maintenance_count"], len(summary["preview"])),
                          (needs, 1 - needs, needs))
@@ -797,10 +798,13 @@ class TestLaneProperties(unittest.TestCase):
             self.assertEqual(items, inbox.order_items(reversed(items)))
             for (detail, _), (lifecycle, closed, active, retry) in zip(views, raw, strict=True):
                 mine = [i for i in items if i["workstream"] == detail["workstream"]]
-                [rejection] = [i for i in mine if i["kind"] == "review_rejection"]
+                [rejection] = [i for i in mine if i["kind"] == "decision"]
                 self.assertEqual(rejection["lane"], _rejection_lane(lifecycle, closed, retry))
                 self.assertEqual(rejection["lane_reason"] is None, rejection["lane"] == "needs_you")
-                self.assertEqual(rejection["actions"][0]["kind"], "countersign")
+                if closed or lifecycle in ("merged", "closed"):
+                    self.assertEqual(rejection["actions"], [])
+                else:
+                    self.assertEqual(rejection["actions"][0]["pins"]["option"], "accept_review")
                 self.assertEqual(detail["needs_you_count"], sum(1 for i in mine if i["needs_you"]))
                 self.assertEqual(detail["status"] == "needs_you", detail["needs_you_count"] > 0)
                 self.assertEqual(detail["active"], not closed and (active or retry))

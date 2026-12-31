@@ -56,7 +56,6 @@ from .units import (
     block_display as block_display,
     build_unit,
     card_needs_attention,
-    countersign_target as countersign_target,
     countersigned_card_ids,
     is_superseded_block,
     is_superseded_verdict,

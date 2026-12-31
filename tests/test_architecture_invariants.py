@@ -455,14 +455,13 @@ class TestSingleSources(unittest.TestCase):
 
         self.assertEqual(callers("specialist_gate"), ["repos.specialist_gate"])
         self.assertEqual(callers("specialist_reviewer_state"), ["repos.specialist_gate"])
-        self.assertEqual(callers("specialist_review"), ["repos.countersign", "repos.publish_change",
+        self.assertEqual(callers("specialist_review"), ["orchestrator.review_questions", "repos.publish_change",
                                                          "repos.publish_merge", "repos.specialist_gate"])
         self.assertEqual(callers("specialist_status"), ["entrypoints.commands_specialists"])
         # The `/v2` projection serves the same decision through the same reader (lent read snapshots).
         self.assertEqual(callers("specialist_reviews"), ["projections.specialists"])
-        self.assertEqual(callers("countersign_expectation"), ["repos.countersign", "repos.specialist_gate"])
-        self.assertEqual(callers("covering_specialist_countersign_id"), ["repos.countersign",
-                                                                          "repos.specialist_gate"])
+        self.assertEqual(callers("specialist_evidence"), ["orchestrator.review_questions", "repos.specialist_gate"])
+        self.assertEqual(callers("review_acceptance_id"), ["repos.publish_verify", "repos.specialist_gate"])
         merge = _source("repos.publish_merge")
         for shell in ("_merge_pr", "_authorization_refusal"):
             body = next(n for n in _walk(_parse(merge)) if isinstance(n, ast.FunctionDef) and n.name == shell)
@@ -1378,8 +1377,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause", "v2_live_reads", "recheck_snapshot",
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies", "ci_snapshot_freshness", "v2_ci_freshness",
               "rejection_retry", "rejection_retry_fresh", "rejection_retry_mixed", "rejection_retry_repos",
-              "rejection_retry_stamps", "v2_rejection_retirement", "v2_stack_run_evidence", "rejection_dismissal",
-               "rejection_dismissal_owner", "v2_sidebar", "v2_resources", "v2_owner_gates", "worker_answers", "worker_choice", "work_active", "work_detail", "work_all", "work_visits", "work_done_review", "work_done_owner", "work_done_page"),
+              "rejection_retry_stamps", "v2_rejection_retirement", "v2_stack_run_evidence", "leave_review",
+               "v2_sidebar", "v2_resources", "v2_owner_gates", "worker_answers", "worker_choice", "work_active", "work_detail", "work_all", "work_visits", "work_done_review", "work_done_owner", "work_done_page"),
     **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium", "desktop_rerun_chromium",
               "desktop_resources_chromium", "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium",
               "desktop_countersign_chromium", "desktop_countersign_dispatch", "desktop_worker_answer_chromium"),
@@ -1422,7 +1421,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("plugin", "plugin_registration", "plugin_first_use", "bench_discovery", "handoff_rediscovery", "plugin_load_deadline"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "direct_unittest", "timing_fallback", "journey_dogfood", "owner_release_policy", "suite_isolation", "git_maintenance_isolation",
               "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory", "sdk_inspection", "sdk_host_evidence", "sdk_host_reads", "sdk_host_observers"),
-    **_domain("repos", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
+    **_domain("repos", "accept_choice", "specialist_choice", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
               "target_consent", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_asked", "publish_once", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
               "rebase_only", "merge_only_build", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",

@@ -7,7 +7,7 @@ import { deferred, env, makeClient, patchHost, tick } from './harness'
 import type { ActionV2 } from '../types/api.generated'
 
 const { ActionExecutor, actionExecutorFor, receiptOf } = await import('../api/actions')
-const { actionId, decisionId, isCompleteCountersign, offered } = await import('../api/actionOffer')
+const { actionId, decisionId } = await import('../api/actionOffer')
 const { ReadLog, readLogFor } = await import('../api/reads')
 const { boundedSet } = await import('../api/registry')
 const { STATUS_KEY, v2Key } = await import('../api/v2')
@@ -407,23 +407,6 @@ describe('action identity', () => {
     const harness = (kind: string, slug: string) => decisionId(action({ kind, endpoint: `/repos/${slug}/harness/approve`, pins: {} }))
     expect(harness('approve_harness', 'a')).toBe(harness('revoke_harness', 'a'))
     expect(harness('approve_harness', 'a')).not.toBe(harness('approve_harness', 'b'))
-  })
-
-  test('a countersign is offered only with its held confirmation, reason, exact target and its own scope', () => {
-    const pins = { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD, verify_card_ids: ['t_1'] }
-    const sign = action({ kind: 'countersign', endpoint: '/countersign', confirmation: 'hold_or_sha', inputs: WHY, accepts_idempotency_key: true, pins })
-    const special = { ...sign, kind: 'countersign_specialists', pins: { repo: 'acme/api', change_id: 'feat/x', expected_head_sha: HEAD, specialist_reviewer_ids: ['sec'], policy_revision: 'r' } }
-    expect([sign, special, { ...sign, pins: { ...pins, verify_card_ids: [], panel_id: 'vp_1' } }].map(isCompleteCountersign)).toEqual([true, true, true])
-    const broken: ActionV2[] = [
-      { ...sign, confirmation: 'confirm' }, { ...sign, confirmation: 'none' }, { ...sign, inputs: [] }, { ...sign, inputs: WHY.map(i => ({ ...i, required: false })) },
-      { ...sign, accepts_idempotency_key: false }, { ...sign, pins: { ...pins, expected_head_sha: 'a1b2c3d' } }, { ...sign, pins: { ...pins, repo: ' ' } },
-      { ...sign, pins: { ...pins, verify_card_ids: [] } }, { ...sign, pins: { ...pins, policy_revision: 'r' } }, { ...special, pins: { ...special.pins, panel_id: 'vp_1' } },
-      { ...special, pins: { ...special.pins, specialist_reviewer_ids: [] } },
-    ]
-    expect(broken.map(a => offered(a).enabled)).toEqual(broken.map(() => false))
-    expect(offered({ ...sign, confirmation: 'confirm' }).disabled_reason).toContain('Countersign unavailable')
-    const land = action({ confirmation: 'confirm' })
-    expect(offered(land)).toBe(land)
   })
 })
 

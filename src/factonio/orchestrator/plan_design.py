@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
 from ..arena.arena.manifests import runs_root
-from ..config.config import design_dir_path, live_plan_approval, resolve_design_provider
+from ..config.config import design_dir_path, live_plan_approval, resolve_design_provider, run_data_dir
 from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.store_kanban import RunsByTask, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
@@ -19,7 +19,6 @@ from ..verification.plan_review import (
     AUTO, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, define_kind, design_key, due_design,
     linked_design, newest_completed, stamped_version, ui_signal,
 )
-from .common import has_design_artifacts
 from .plan_checkpoint import ApprovedPlan, PlanApprovalRequired, admission_refusal, approved_plan
 from .run_documents import DOCUMENT_MAX_BYTES
 
@@ -162,6 +161,18 @@ def admit_build(repo: Mapping[str, Any], workstream: str) -> Optional[ApprovedPl
         raise admission_refusal(exc)(f"No Build was created: the plan is approved, but its Design comes first. {exc}") from None
 
 
+def _shared_design(workstream: str) -> Optional[Path]:
+    """Return the run's design/ directory if Design produced files there, else None."""
+    d = run_data_dir(workstream) / "design"
+    if d.is_dir():
+        try:
+            if any(p.name != ".gitkeep" for p in d.iterdir()):
+                return d
+        except OSError:
+            pass
+    return None
+
+
 def design_files(workstream: str, board: Optional[str]) -> Optional[Path]:
     """The design files at hand, whatever was decided on them (plan approval ``auto``): the own directory of the newest
     completed Design when it was given one, else the shared ``design/``."""
@@ -171,7 +182,7 @@ def design_files(workstream: str, board: Optional[str]) -> Optional[Path]:
             return _design_dir(workstream, newest)
     except PlanRefused:
         return None
-    return has_design_artifacts(workstream)
+    return _shared_design(workstream)
 
 
 def replayed_design_dir(workstream: str, board: Optional[str], card_id: str) -> Path:

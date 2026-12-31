@@ -40,7 +40,7 @@ __all__ = [
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2",
     "UnitSidebarV2", "SidebarStageV2", "SidebarBoxV2", "SidebarRoundsV2", "SidebarReviewerV2", "SidebarReviewersV2", "SidebarDiffV2",
-    "RejectionChoiceV2", "RejectionDecisionResponse", "InterventionAnswerV2",
+    "InterventionAnswerV2",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
@@ -90,8 +90,8 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
         _non_blank(reason, "disabled_reason")
 
 
-InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
-                      "publish_change", "audit_finding", "specialist_rejection", "retry_assessment", "plan_decision", "merge_only_limit", "decision", "stuck"]
+InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked",
+                      "publish_change", "audit_finding", "retry_assessment", "plan_decision", "merge_only_limit", "decision", "stuck"]
 InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
@@ -464,8 +464,8 @@ _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_ga
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
-    from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, InterventionAnswerV2, MechanicalRoundV2, MechanicalRunV2, RejectionChoiceV2,
-                                           RejectionDecisionResponse, RetryAssessmentV2, RunCountsV2,
+    from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, InterventionAnswerV2, MechanicalRoundV2, MechanicalRunV2,
+                                           RetryAssessmentV2, RunCountsV2,
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
@@ -791,6 +791,7 @@ class UnitDetailV2(_UnitFieldsV2):
     active_seconds: Optional[int]; wall_seconds: int = Field(ge=0); anchor_epoch_ms: Optional[int]; live_anchors_ms: list[int]
     status_line: str  # the served phase sentence (non-blank, <= 80 chars), the unit summary's own
     need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
+    review_acceptance: Optional[str] = None
     specialist_review: Optional[SpecialistReviewV2] = None  # null when nothing applies; absent from an older backend
     retry_limit: Optional[RetryLimitDetailV2] = None  # the Retry-limit step; absent from an older backend
 
@@ -928,7 +929,6 @@ class InboxItemV2(_Wire):
     in_session: Optional[bool]  # with `focus_session` only: the item is in that chat session's inbox
     intervention: Optional[InterventionV2] = None  # absent from an older backend
     reason: Optional[str] = None  # needs-you lane only: one line (<= 80 chars) from structured facts, never worker text
-    rejection_choice: Optional[RejectionChoiceV2] = None  # a current rejection's open owner choice, confirmed on the Dashboard
 
     _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
     _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))

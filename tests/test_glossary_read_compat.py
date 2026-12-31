@@ -1009,8 +1009,8 @@ class TestCliAlias(unittest.TestCase):
         expected = {"add", "update", "edit", "remove", "list", "models", "trail", "eval", "metrics", "status", "verify"}
         self.assertTrue(expected <= set(_Cli().subcommands()))
         source = (PLUGIN_ROOT / "src/factonio/entrypoints/commands.py").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 37)
-        self.assertNotIn("merge-only-limit", _Cli().subcommands())
+        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 36)
+        self.assertFalse({"merge-only-limit", "countersign"} & set(_Cli().subcommands()))
         self.assertTrue({"questions", "decide"} <= set(_Cli().subcommands()))
 
     def test_help_text_uses_glossary_terms(self):
@@ -1314,7 +1314,7 @@ class TestHistoricalMergeRows(unittest.TestCase):
 
 
 class TestCountersignGoverningProjection(unittest.TestCase):
-    """`public_governing_row` for `countersign_rejection`: strict evidence grammar plus owner `actor` and path-free `why`."""
+    """`public_governing_row` for `review_rejected`: strict evidence grammar plus owner `actor` and path-free `why`."""
 
     EV = {"schema_version": 1, "repo": "omnim-ai/factonio", "forge": "github", "change_id": 252, "head_sha": "A" * 40,
           "base_branch": "main", "verify_card_ids": ["t_va", "t_vb"], "panel_id": "vp_abc",
@@ -1323,7 +1323,7 @@ class TestCountersignGoverningProjection(unittest.TestCase):
     def _row(self, **row: Any) -> dict[str, Any]:
         from factonio.metrics.workstream_summary import public_governing_row
 
-        return public_governing_row({"decision": "countersign_rejection", "result": "countersigned", "actor": "cli",
+        return public_governing_row({"decision": "review_rejected", "result": "accepted", "actor": "owner",
                                      "why": "owner accepts the flaky e2e risk", "evidence": self.EV, **row})
 
     def test_projects_only_the_allowlisted_identity_fields(self):
@@ -1331,7 +1331,7 @@ class TestCountersignGoverningProjection(unittest.TestCase):
         self.assertEqual(out["evidence"], {"change_id": 252, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
                                            "verify_card_ids": ["t_va", "t_vb"], "panel_id": "vp_abc"})
         self.assertEqual((out["actor"], out["why"], out["is_superseded"], out["result"]),
-                         ("cli", "owner accepts the flaky e2e risk", True, "countersigned"))
+                         ("owner", "owner accepts the flaky e2e risk", True, "accepted"))
         self.assertEqual(self._row(actor="human", evidence={**self.EV, "change_id": "feat/x"})["evidence"]["change_id"],
                          "feat/x")
 
@@ -1341,7 +1341,7 @@ class TestCountersignGoverningProjection(unittest.TestCase):
         self.assertEqual(self._row(evidence=bad_ev)["evidence"], {"verify_card_ids": ["t_ok"]})
         for sha in (" " + "a" * 40, "g" * 40, None, 40):
             self.assertNotIn("head_sha", self._row(evidence={**self.EV, "head_sha": sha})["evidence"], sha)
-        for actor in ("worker", "orchestrator", "CLI", "", None, ["cli"]):
+        for actor in ("worker", "orchestrator", "CLI", "cli", "human", "", None, ["cli"]):
             self.assertIsNone(self._row(actor=actor)["actor"], actor)
         for why in ("see /srv/private/notes.md", "~/x", r"C:\x", "a\x00b", "   ", "x" * 501, "see holdout/s1.md", None, 5):
             self.assertIsNone(self._row(why=why)["why"], why)

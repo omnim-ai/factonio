@@ -81,7 +81,6 @@ _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host"
 _resume = importlib.import_module(f"{_PKG_NAME}.orchestrator.guarded_resume")
 _work = importlib.import_module(f"{_DASHBOARD}.dashboard.work")
 _work_done = importlib.import_module(f"{_DASHBOARD}.dashboard.work_done")
-_rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
 # The Hermes core modules every sidebar read resolves lazily (`resolve_kanban_db_path`, the worker-profile check),
@@ -101,7 +100,7 @@ _safe_overlap_rebase_policy = _repo_views.safe_overlap_rebase_policy
 _kick_summary_drainer, _kick_gate_refresh = _v1_reads.kick_summary_drainer, _v1_reads.kick_gate_refresh
 _HUMAN_DECISION_FIELDS = _change_actions.HUMAN_DECISION_FIELDS
 _PUBLISH_FIELDS, _LAND_FIELDS = _change_actions.PUBLISH_FIELDS, _change_actions.LAND_FIELDS
-_REFRESH_GATE_FIELDS, _COUNTERSIGN_FIELDS = _change_actions.REFRESH_GATE_FIELDS, _change_actions.COUNTERSIGN_FIELDS
+_REFRESH_GATE_FIELDS = _change_actions.REFRESH_GATE_FIELDS
 _PANEL_EVALUATE_FIELDS = _control_actions.PANEL_EVALUATE_FIELDS
 PANEL_ID_RE = _control_actions.PANEL_ID_RE
 _V2_DECISION_FIELDS = _v2_writes.V2_DECISION_FIELDS
@@ -404,19 +403,6 @@ def land_change_route(payload: Any = Body(None), profile: Optional[str] = Query(
     return _change_actions.land_change(payload)
 
 
-@router.post("/countersign", status_code=201)
-def countersign_route(
-    request: Request, response: Response, payload: Any = Body(None), profile: Optional[str] = Query(None)
-):
-    """Owner countersign of a rejected / inconclusive verification round (``actor`` is always ``human``), or a
-    ``revoke`` of one. ``201`` ``{ok, countersign, reconciled}`` / ``{ok, revoked}``; ``200`` with ``replayed`` or
-    ``already_countersigned``; ``403`` from a worker origin (checked first); ``422`` invalid input; ``404``
-    unregistered repo; ``409`` ``{ok: false, error, code: "conflict", message, expected: {verify_card_ids, panel_id}}``
-    state conflict; ``502``
-    forge read failure; ``503`` `trail.db` / `repos.json` unavailable. Nothing is written on any error."""
-    return _change_actions.countersign(request, response, payload)
-
-
 @router.post("/panels/evaluate")
 def evaluate_panel(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Re-aggregate a verification panel from read-only `kanban.db`; logs a terminal consensus once."""
@@ -656,8 +642,8 @@ def v2_trail_evidence_draft(request: Request, payload: Any = Depends(_v2_json_bo
 @router.post("/v2/refresh", status_code=202)
 def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
     """Kick the summary drainer and the TTL-throttled Merge Gate refresher: with ``workstream``, for its open,
-    unmerged remote Changes (v1 `GET /cards?workstream=` semantics); without, for the countersign Changes whose
-    lifecycle is unknown or due (`inbox.countersign_refresh_targets`; skipped while a store is unreadable); the due
+    unmerged remote Changes (v1 `GET /cards?workstream=` semantics); without, for the rejected Changes whose
+    lifecycle is unknown or due (`inbox.review_refresh_targets`; skipped while a store is unreadable); the due
     remote bases of the publishable Units in scope too. Never waits on the forge and never writes a store itself;
     ``404``: no live card, ``503``: unreadable store. ``202 {summaries_kicked, gate_refresh_kicked}``."""
     _v2_query(request, ())
@@ -672,7 +658,7 @@ def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
             views = _projection_workstreams.load_views()
         except _projection_watermark.StoreUnavailableError:
             views = []
-    targets = _projection_inbox.countersign_refresh_targets(views) if workstream is None else views[0][1]["gate_targets"]
+    targets = _projection_inbox.review_refresh_targets(views) if workstream is None else views[0][1]["gate_targets"]
     gate_kicked = (workstream is not None or bool(targets)) and _repos.kick_gate_refresh_if_due(targets) is not None
     _repos.kick_base_refresh([t for view in views for t in view[1]["publish_targets"]])
     return _v2_public(_schemas.V2RefreshResponse,
@@ -905,29 +891,14 @@ _reviewed = _work.mount(router, _work.Reads(lambda: _v2_store(lambda: _inbox_rea
 _work_done.mount(router, _reviewed, _control_actions.mark_reviewed_done, _v2_unique_json_body, _v2_writes.documents_body)
 
 
-def _refuse_rejection_caller(request: Request) -> None:
-    _rejection_choice.refuse_caller(request, _v2_error)
-
-
-_DECISION_ERRORS = (403, 404, 409, 422, 503)
-
-
-@router.post("/v2/inbox/{item_id}/rejection", status_code=201, dependencies=[Depends(_refuse_rejection_caller)],  # 403 first
-             responses=_v2_openapi(_schemas.RejectionDecisionResponse, 201, _DECISION_ERRORS))
-def v2_inbox_rejection(item_id: str, request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
-    """The owner's Dashboard-only dismissal of one rejected round, or its undo (`rejection_choice`): ``201``, ``200`` replay."""
-    _v2_query(request, ())
-    with _as_v2_error():
-        response.status_code, body = _rejection_choice.choose(
-            item_id, payload, lambda: _projection_workstreams.load_scope(None).views, _projection_watermark.StoreUnavailableError, _v2_error)
-    return _v2_public(_schemas.RejectionDecisionResponse, body)
-
-
 @router.get("/v2/decision-host/probes/{probe_id}", responses=_v2_openapi(_schemas.DecisionHostProbeResponse))
 def v2_decision_host_probe(probe_id: str, request: Request):
     """One disposable probe ``{request}`` for ``?surface=`` (default ``dashboard``), each open choice with its ``intent``."""
     return _v2_public(_schemas.DecisionHostProbeResponse, _decision_host.view(
         probe_id, request, _v2_query(request, ("surface",)), _v2_error), omit_unset=True)
+
+
+_DECISION_ERRORS = (403, 404, 409, 422, 503)
 
 
 def _refuse_decision_caller(request: Request) -> None:  # 403 before the body or the probe is read

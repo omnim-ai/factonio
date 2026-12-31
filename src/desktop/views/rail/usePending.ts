@@ -18,7 +18,7 @@ import type { Place } from '../../pure/cards'
 import { groupBy } from '../../pure/formatters'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ShowUnit } from '../inbox/InboxItem'
-import { headId } from '../inbox/RejectionChoice'
+import { headId } from '../inbox/InboxItem'
 import { doneId, framingStepsOf } from './railData'
 
 /** The open review (with the slot it was opened in; `early`: before its unit was done), what `Next` visited, where it

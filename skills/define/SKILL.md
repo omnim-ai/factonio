@@ -30,7 +30,7 @@ An `[amend]` Card delivers `spec.md`, `acceptance.md` and the Unit's scenarios a
 - **Build the Lever:** a recurring manual check may earn a test or Harness hook.
 - **Idempotency:** every Unit is safe to re-run.
 - **Minimize Reader Load:** `spec.md` for a zero-context reader: concrete paths, each rule as its target behaviour.
-- **Worker-reachable checks:** every scenario and acceptance check, setup included, needs no owner success (`harness approve`, `countersign`, landing, owner Dashboard writes, policy): target the worker refusal without mutation, read-only state or a public worker-runnable entrypoint, never a private helper or guard bypass; owner-side runs go to CI owner-context tests and Code Check, or a disclosed limit.
+- **Worker-reachable checks:** every scenario and acceptance check, setup included, needs no owner success (`harness approve`, `decide`, landing, owner Dashboard writes, policy): target the worker refusal without mutation, read-only state or a public worker-runnable entrypoint, never a private helper or guard bypass; owner-side runs go to CI owner-context tests and Code Check, or a disclosed limit.
 - **"No is an acceptable answer":** for an unsafe, solved, contradicted or not-worth-its-cost request, say so with evidence and an alternative (`needs_input`).
 
 ## Procedure

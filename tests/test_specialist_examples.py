@@ -2,7 +2,7 @@
 
 The two briefs in ``docs/examples/specialist-reviewers/`` are configured with the owner CLI on disposable local Git
 Repositories built from ``walkthrough-fixture.json``. Every step after that is a real Factonio decision path: ``verify``
-(Mechanical Verification plus Card spawn), ``specialists status``, ``land-change`` and ``countersign --specialist``.
+(Mechanical Verification plus Card spawn), ``specialists status``, ``land-change`` and an owner decision.
 Only the specialist workers' judgment is replaced, by `_stand_in_review`, a deterministic script that applies each
 brief's rule with nothing but the Card body, the base branch and checked-in files. No forge, network or SDK download is
 used, and the isolated Hermes home is deleted afterwards.
@@ -283,20 +283,20 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
         self.assertEqual(self._states(review)["sdk-compat"], ("required", "reject"))
         code, refused = self._land(run)
         self.assertEqual((code, refused["merged"], refused["check"]), (1, False, "specialist_review"), refused)
-        sign = ("countersign", run["slug"], run["branch"], "--expected-head-sha", run["head"],
-                "--policy-revision", review["policy_revision"], "--why", "Intentional break: 2.0 drops close()",
-                "--confirm", "--json")
-        code, wrong = _cli(*sign, "--specialist", "maintainability")  # an advisory reviewer is never failing
-        self.assertEqual((code, wrong["ok"]), (1, False), wrong)
-        self.assertIn("exactly the failing required reviewers ['sdk-compat']", wrong["error"])
-        code, signed = _cli(*sign, "--specialist", "sdk-compat")
-        self.assertEqual((code, signed["countersign"]["decision"]), (0, "countersign_specialist"), signed)
+        from tests._review import pending, answer
+        [asked] = pending(WORKSTREAM, "specialist")
+        evidence = asked.data["facts"]["review"]
+        self.assertEqual((evidence["head_sha"], evidence["policy_revision"]), (run["head"], review["policy_revision"]))
+        self.assertEqual([r["id"] for r in evidence["reviewers"]], ["sdk-compat"])
+        self.assertNotIn("retry_maintainability", [o["id"] for o in asked.data["options"]])
+        signed = answer(asked, note="Intentional break: 2.0 drops close()")
+        self.assertFalse(signed["replayed"], signed)
         self.assertEqual(self._status(run)["state"], "countersigned")
         code, landed = self._land(run)
         self.assertEqual((code, landed["merged"]), (0, True), landed)
         row = _trail_rows("land_change")[0]["evidence"]
         self.assertEqual((row["specialist_review"]["state"], row["specialist_countersign_decision_id"]),
-                         ("countersigned", signed["countersign"]["id"]))
+                         ("countersigned", signed["decision_id"]))
 
     def _docs_only_is_reviewed_by_both(self) -> None:
         run = self._case("docs-only")

@@ -6,7 +6,6 @@ from __future__ import annotations
 # identifiers (an open enum) instead of probing routes; append new ones, never rename one a client may use.
 CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "arena_evaluate": ("POST", "/arenas/evaluate"),
-    "countersign": ("POST", "/countersign"),
     "decision_host_probe": ("POST", "/v2/decision-host/probes/{probe_id}/choices"),
     "harness_approve": ("POST", "/repos/{slug}/harness/approve"),
     "harness_audit": ("POST", "/repos/{slug}/harness/audit"),
@@ -17,7 +16,6 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "publish_change": ("POST", "/publish-change"),
     "record_decision": ("POST", "/trail/decisions"),
     "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),
-    "rejection_dismissal": ("POST", "/v2/inbox/{item_id}/rejection"),
     "repo_settings": ("PATCH", "/repos/{slug}"),
     "rerun_specialist": ("POST", "/specialists/rerun"),
     "trail_audit": ("GET", "/trail/audit"),

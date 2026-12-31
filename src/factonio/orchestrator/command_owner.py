@@ -8,7 +8,7 @@ from .. import ledger
 from ..harness import approval as ha
 from ..ledger.questions import all_questions, questions
 from ..repos.journey_acceptance import journey_acceptances, journey_evidence
-from ..trail.countersign import validate_countersign_why
+from ..foundation.validators import require_clean_str
 from ..verification.decision_host import Caller, terms_digest
 from . import command_questions, decisions
 
@@ -48,7 +48,10 @@ def approve_harness(repo_spec: str, *, caller: Caller, ref: str | None = None, r
 def accept_journey_loosening_change(repo: str, *, caller: Caller, ref: str, base_ref: str, why: str,
                                     allowed_paths: Any = None) -> dict[str, Any]:
     _owner(caller)
-    note = validate_countersign_why(why)
+    require_clean_str(why, "why", non_empty=True)
+    if len(why) > 4000:
+        raise ValueError("why must be at most 4000 characters")
+    note = why
     evidence = journey_evidence(repo, ref=ref, base_ref=base_ref, allowed_paths=allowed_paths)
     full, head = evidence["repo"], evidence["head_sha"]
     accepted = next((c for c in journey_acceptances(full, head) if c["base_sha"] == evidence["base_sha"]

@@ -468,10 +468,13 @@ class TestEndpoint(_Case):
             unit = self.unit()
             self.assertEqual((unit["specialist_review"]["state"], unit["retry_summary"]["used"]), ("blocked", 1))
             [listed] = [w for w in self.get("/v2/workstreams")["workstreams"] if w["workstream"] == rr.WS]
-            self.assertEqual(listed["needs_you"]["specialist_rejection"] if "needs_you" in listed else 0, 0)
+            self.assertEqual(listed["needs_you_count"], 0)
             self.assertIn(row["id"], json.dumps(self.get("/v2/trail")))
             fx.settle("sdk", "reject", res.json()["card_id"])
-            self.assertEqual([i["workstream"] for i in self.get("/v2/inbox")["items"] if i["kind"] == "specialist_rejection"], [rr.WS])
+            from factonio.orchestrator.handoffs import check_questions
+            check_questions()
+            self.assertEqual([i["workstream"] for i in self.get("/v2/inbox")["items"] if i["kind"] == "decision"
+                              and "retry_sdk" in {a["pins"].get("option") for a in i["actions"]}], [rr.WS])
             with self.costs_nothing():
                 again = self.post({k: v for k, v in body.items() if k != "idempotency_key"}, headers={"Idempotency-Key": "k-1"})
                 self.assertEqual((again.status_code, again.json()), (200, {**res.json(), "replayed": True}))

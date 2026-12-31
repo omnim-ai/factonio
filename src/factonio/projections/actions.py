@@ -12,17 +12,16 @@ from typing import Any, Optional
 
 CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
-    "land_change", "publish_change", "countersign", "revoke_countersign",
-    "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
+    "land_change", "publish_change",
+    "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel",
     "recheck_blocker",
     "rerun_specialist", "decide",
 )
 WHY_MAX_LENGTH = 4000
-COVERS_UNAVAILABLE = "What failed is not available here; read the review before countersigning."
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
 RESERVED_TARGET_REASON = "A reserved system decision cannot be corrected; record a note instead."
 # The only action endpoints whose body accepts ``idempotency_key`` (every other route rejects unknown keys).
-IDEMPOTENT_ENDPOINTS: frozenset[str] = frozenset({"/trail/decisions", "/countersign", "/v2/trail/decisions",
+IDEMPOTENT_ENDPOINTS: frozenset[str] = frozenset({"/trail/decisions", "/v2/trail/decisions",
                                                   "/specialists/rerun"})
 _PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")  # what `POST /panels/evaluate` accepts as ``panel_id``
@@ -54,7 +53,7 @@ def decide_action(*, pins: dict[str, Pin], label: str, consequence: str, needs_n
 def rerun_specialist_action(*, pins: dict[str, Pin], name: str, required: bool) -> dict[str, Any]:
     """One fresh attempt of one specialist reviewer (`POST /specialists/rerun`), pinned to the round, attempt and target it
     was offered on. An implicit Unit and an absent required policy revision are served, and posted, as ``null``."""
-    effect = "Any prior pass for this reviewer and the current countersign immediately stop counting toward clearance." \
+    effect = "Any prior pass for this reviewer and the current acceptance immediately stop counting toward clearance." \
         if required else "This advisory review does not block clearance."
     return _owner_action("rerun_specialist", "/specialists/rerun", pins, "Rerun",
                          f"Rerun {name}? This uses 1 Unit Retry. {effect}", [_why()])
@@ -120,51 +119,6 @@ def publish_change_action(*, repo: str, branch: str, expected_head_sha: str, tit
     )
 
 
-def countersign_action(*, repo: str, change_id: Any, expected_head_sha: str, verify_card_ids: list[str],
-                panel_id: Optional[str] = None, workstream: Optional[str] = None, covers: Optional[str] = None,
-                disabled_reason: Optional[str] = None) -> dict[str, Any]:
-    """The owner countersign of exactly the failing built-in round it pins; ``covers``: that round's plain-text
-    failures (`covered_failures.summary`), shown before either confirmation."""
-    return action(
-        "countersign", "Countersign",
-        f"Accepts the failing verification round of change {change_id} at {_short(expected_head_sha)} so it may "
-        f"land. {covers or COVERS_UNAVAILABLE}", "/countersign",
-        pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha,
-              "verify_card_ids": list(verify_card_ids), "panel_id": panel_id, "workstream": workstream},
-        inputs=[_why()], confirmation="hold_or_sha", disabled_reason=disabled_reason,
-    )
-
-
-def countersign_specialists_action(*, repo: str, change_id: Any, expected_head_sha: str,
-                                   specialist_reviewer_ids: list[str], policy_revision: str,
-                                   base_branch: Optional[str] = None, specialist_generation: Optional[str] = None,
-                                   covers: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
-    """The owner countersign of exactly the failing required specialist reviewers of ``change_id`` (a Change number
-    or a branch) at ``expected_head_sha`` under ``policy_revision`` (`POST /countersign` specialist fields), pinned to
-    the attempts it was offered on once a required reviewer was rerun (``specialist_generation``); ``covers`` as in
-    `countersign_action`."""
-    ids = list(specialist_reviewer_ids)
-    target = f"branch {change_id}" if isinstance(change_id, str) else f"change {change_id}"
-    return action(
-        "countersign_specialists", f"Countersign {len(ids)} specialist review{'s' if len(ids) != 1 else ''}",
-        f"Accepts the failing required specialist reviews ({', '.join(ids)}) of {target} at "
-        f"{_short(expected_head_sha)} under required revision {policy_revision[:12]}. It covers only this {target}; "
-        f"it is not publish approval and never covers a built-in check. {covers or COVERS_UNAVAILABLE}", "/countersign",
-        pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha,
-              "specialist_reviewer_ids": ids, "policy_revision": policy_revision, "base_branch": base_branch,
-              **({} if specialist_generation is None else {"specialist_generation": specialist_generation})},
-        inputs=[_why()], confirmation="hold_or_sha", disabled_reason=disabled_reason,
-    )
-
-
-def revoke_countersign_action(*, repo: str, change_id: Any, countersign_id: str,
-                       disabled_reason: Optional[str] = None) -> dict[str, Any]:
-    return action(
-        "revoke_countersign", "Revoke countersign",
-        f"Withdraws the countersign of change {change_id}; it can no longer land on it.", "/countersign",
-        pins={"repo": repo, "change_id": change_id, "revoke": countersign_id}, inputs=[_why()],
-        disabled_reason=disabled_reason,
-    )
 
 
 def approve_harness_action(*, slug: str, expected_digest: str, disabled_reason: Optional[str] = None) -> dict[str, Any]:

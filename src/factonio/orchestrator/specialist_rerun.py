@@ -63,7 +63,13 @@ def rerun_specialist(args: Mapping[str, Any], *, actor: str, plugin_ctx: Any = N
     if actor not in RERUN_ACTORS:
         raise ValueError("unknown rerun origin")
     request = parse_request(args)
-    with state_unknown_boundary(request.workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
+    with kanban_spawn_lock(resolve_kanban_db_path(board)):
+        return rerun_locked(request, actor, session_id, board, offered)
+
+
+def rerun_locked(request: RerunRequest, actor: str, session_id: Optional[str], board: Optional[str],
+                 offered: Optional[Row]) -> dict[str, Any]:
+    with state_unknown_boundary(request.workstream):
         try:
             repo = _registered(request.repo)  # read under the lock: an edit saved while this request waited counts
             with open_board(board) as conn:

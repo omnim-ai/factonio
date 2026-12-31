@@ -17,5 +17,8 @@ export function laneOf(item: LaneItem): Lane {
   return item.needs_you === true ? 'needs_you' : 'handled'
 }
 
+/** A handled question can still offer a follow-up, such as taking back acceptance. */
+export const hasFollowUp = (item: InboxItemV2): boolean => item.lane === 'handled' && item.kind === 'decision' && item.actions.some(a => a.enabled)
+
 /** The items of one lane, in served order. */
 export const inLane = <T extends LaneItem>(items: readonly T[], lane: Lane): T[] => items.filter(i => laneOf(i) === lane)

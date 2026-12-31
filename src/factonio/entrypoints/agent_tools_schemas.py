@@ -475,7 +475,7 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
 LOG_DECISION_DESCRIPTION = (
     "Log a decision: needs decision (short label) and why (the reason). "
     "Appends to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
-    "verification fixes, gate countersigns, and corrections. Rows are immutable; to correct one, "
+    "verification fixes and corrections. Rows are immutable; to correct one, "
     "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (land_change, "
     "spawn_verify, mechanical_verify, ...) are reserved, and the actor comes from "
     "the runtime context."
@@ -485,7 +485,7 @@ LOG_DECISION_DESCRIPTION = (
 LOG_DECISION_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "decision": {"type": "string", "description": "Short decision label, e.g. 'pivot_to_wal' or 'countersign_merge'."},
+        "decision": {"type": "string", "description": "Short decision label, e.g. 'pivot_to_wal'."},
         "why": {"type": "string", "description": "Plain-language reason a reviewer can audit; evidence or a "
                 "result does not replace it."},
         "phase": {

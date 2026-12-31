@@ -83,8 +83,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_build", "spawn_design",
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
-    # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
-    "countersign_rejection", "countersign_specialist", "dismiss_rejection", "undo_rejection_dismissal", *SPECIALIST_ATTEMPT_DECISIONS,
+    *SPECIALIST_ATTEMPT_DECISIONS,
     "spawn_assessment", "spawn_amendment", "spawn_revision",
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
     "role_drift",
@@ -857,7 +856,7 @@ def _newest_repo_slugs(rows: Optional[Iterable[Any]], fail_closed: bool) -> dict
 
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
-    "AND (decision IN ('spawn_verify', 'verify_panel_consensus', 'countersign_rejection') "
+    "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
     "OR (decision IN ('land_change', 'merge_pr') AND result = 'merged')) ORDER BY ts DESC, rowid DESC"
 )
 _GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
@@ -873,13 +872,15 @@ def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[di
             sql = _GOVERNING_SQL.format(ws=col, workstreams=",".join("?" for _ in chunk))
             rows += conn.execute(sql, chunk).fetchall()
         receipts = [r for r in facade()._publications(complete=True) if r["workstream"] in workstreams]
-        return sorted([*enrich(conn, rows), *receipts], key=lambda r: r["ts"], reverse=True)
+        from ..ledger.reviews import review_rows
+        accepted = review_rows(specialists=False, streams=workstreams, receipts=receipts)
+        return sorted([*enrich(conn, rows), *receipts, *accepted], key=lambda r: r["ts"], reverse=True)
 
 
 def governing_decisions_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
 ) -> dict[str, Optional[list[dict[str, Any]]]]:
-    """``{workstream: rows}``: every panel, design, ``countersign_rejection`` and merged ``land_change`` decision of
+    """``{workstream: rows}``: every panel, design, owner review acceptance and merged ``land_change`` decision of
     each workstream, newest first, never windowed.
 
     Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.

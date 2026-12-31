@@ -1,3 +1,4 @@
+import { openReview, reviewItem } from './reviewFixture'
 // The sidebar's pending questions: each in its own place whatever is folded, filtered or unread, one open review at a
 // time, the header's count with Next, and nothing but a deliberate press that opens, focuses or scrolls.
 // No JSX: views load after ./harness mocks the jsx-runtime.
@@ -33,11 +34,12 @@ let answers: Record<string, QueryResult> = {}
 function serve(list: Rec[] | QueryResult, items: Rec[] | QueryResult, o: Record<string, QueryResult> = {}) {
   const spines = servedSpines({ [WS_KEY]: Array.isArray(list) ? LIST(list) : null }) as Rec
   answers = { status: ok(STATUS), 'meta/taxonomy': ok(TAXONOMY), [WS_KEY]: Array.isArray(list) ? ok(spines[WS_KEY]) : list, [BOX_KEY]: Array.isArray(items) ? ok(BOX(items)) : items, ...o }
+  if (Array.isArray(items)) answers['questions'] = ok(items)
 }
 beforeEach(() => {
   env.scrolls.length = 0
   env.navigations.length = 0
-  env.queryData = { v2: (o: UseQueryOptions<unknown>) => answers[o.queryKey[3] === 'question' ? 'question' : (o.queryKey as QueryKey).slice(2).join('/')] ?? LOADING }
+  env.queryData = { v2: (o: UseQueryOptions<unknown>) => o.queryKey[3] === 'question' ? answers['question'] ?? ok(openReview(answers['questions']?.data as unknown[], o.queryKey[5])) : answers[(o.queryKey as QueryKey).slice(2).join('/')] ?? LOADING }
 })
 afterEach(() => {
   env.queryData = {}
@@ -425,30 +427,30 @@ describe('a refresh that would move an open review', () => {
     expect([askIds(get(m.render(), byAttr('data-section', 'done'))), m.focusLog]).toEqual([['a'], ['fc2-q-a']])
   })
 
-  test('a typed SHA goes along; closing the review forgets it but keeps the reason; other terms forget both', () => {
-    const SIGN = (summary: string) => ({ ...LAND('a'), kind: 'countersign', label: 'Countersign', consequence_label: summary, confirmation: 'hold_or_sha', accepts_idempotency_key: true, endpoint: '/countersign',
-      pins: { repo: 'acme', change_id: 7, expected_head_sha: 'abcdef0'.padEnd(40, '1'), verify_card_ids: ['t_1'], workstream: 'alpha' } })
-    const sign = (summary = 'One failed.') => ask('a', { actions: [SIGN(summary)] })
-    const SHA: [string, string] = ['data-action', 'sha']
-    const m = typing([ws('alpha', [unit('u1')])], sign())
-    press(m, 'a', 'type-sha')
-    type(m, 'a', 'abcd', SHA)
+  test('a note moves with the open review, survives closing it, but not a change of terms', () => {
+    const sign = (summary = 'One failed.') => {
+      const item = reviewItem('alpha')
+      return { ...item, id: 'a', unit_key: 'u1', actions: item.actions.map(a => ({ ...a, consequence_label: summary })) }
+    }
+    serve(HERE, [sign()])
+    const m = mount()
+    openForm(m)
+    type(m, 'a', 'Split it', NOTE)
     serve([], [sign()])
-    expect([kept(m, 'a'), typedIn(m, 'a', SHA)]).toEqual([[['a'], 'Split it', [], []], 'abcd'])
+    expect([opened(m), typedIn(m, 'a', NOTE)]).toEqual([['a'], 'Split it'])
     toggleAsk(m, 'a')
     m.render()
     toggleAsk(m, 'a')
-    expect(typedIn(m, 'a')).toBeNull()
+    expect(typedIn(m, 'a', NOTE)).toBeNull()
     press(m, 'a', 'open-confirm')
-    press(m, 'a', 'type-sha')
-    expect([typedIn(m, 'a'), typedIn(m, 'a', SHA)]).toEqual(['Split it', ''])
+    expect(typedIn(m, 'a', NOTE)).toBe('Split it')
     for (const summary of ['Two failed.', 'One failed.']) {
       serve([], [sign(summary)])
       m.render()
-      expect([summary, typedIn(m, 'a')]).toEqual([summary, null])
+      expect([summary, typedIn(m, 'a', NOTE)]).toEqual([summary, null])
     }
     press(m, 'a', 'open-confirm')
-    expect(typedIn(m, 'a')).toBe('')
+    expect(typedIn(m, 'a', NOTE)).toBe('')
   })
 })
 
@@ -506,10 +508,8 @@ test('Next goes on from where a decided question stood, once a fresh list no lon
   expect([1, 2, 3].map(() => { next(m); return opened(m)[0] })).toEqual(['d', 'a', 'b'])
 })
 
-const SHA_FIELD: [string, string] = ['data-action', 'sha']
-const SIGN_PINS = { countersign: { verify_card_ids: ['t_1'] }, countersign_specialists: { specialist_reviewer_ids: ['security'], policy_revision: 'v1' } } as const
-const signing = (kind: keyof typeof SIGN_PINS) => ask('a', { actions: [{ ...LAND('a'), kind, label: 'Countersign', confirmation: 'hold_or_sha', accepts_idempotency_key: true, endpoint: '/countersign',
-  pins: { repo: 'acme', change_id: 7, expected_head_sha: 'abcdef0'.padEnd(40, '1'), workstream: 'alpha', ...SIGN_PINS[kind] } }] })
+const NOTE: [string, string] = ['name', 'note']
+const signing = (scope: 'checks' | 'specialists') => ({ ...reviewItem('alpha', scope), id: 'a', unit_key: 'u1' })
 const REFUSALS: Readonly<Record<string, unknown>> = { ...Object.fromEntries([403, 409, 422, 503].map(status => [String(status), { status, body: { detail: { code: 'refused', message: 'Not now.' } } }])), network: new TypeError('offline') }
 const settle = async (m: Mounted) => { for (let i = 0; i < 5; i++) await tick(); m.render() }
 const HERE = [ws('alpha', [unit('u1')])]
@@ -519,36 +519,34 @@ const openForm = (m: Mounted) => {
   press(m, 'a', 'open-confirm')
 }
 
-describe('a typed SHA is spent as it is sent', () => {
-  for (const kind of ['countersign', 'countersign_specialists'] as const) for (const refusal of ['503', 'network']) for (const moved of [false, true]) {
-    test(`${kind}, then ${refusal}${moved ? ', its Workstream gone from the page meanwhile' : ''}: the reason stays, the SHA is asked for again`, async () => {
+describe('a refused or unconfirmed review answer', () => {
+  for (const kind of ['checks', 'specialists'] as const) for (const refusal of ['503', 'network']) for (const moved of [false, true]) {
+    test(`${kind}, then ${refusal}${moved ? ', its Workstream gone from the page meanwhile' : ''}: the reason stays and only another confirmation retries`, async () => {
       const answer = deferred<unknown>()
       serve(HERE, [signing(kind)])
       const m = mount(makeStorage(), () => answer.promise)
       openForm(m)
-      type(m, 'a', 'Checked by hand')
-      press(m, 'a', 'type-sha')
-      type(m, 'a', 'abcdef0', SHA_FIELD)
+      type(m, 'a', 'Checked by hand', NOTE)
       // Not sent yet, a move keeps it.
       serve([], [signing(kind)])
       m.render()
       serve(HERE, [signing(kind)])
       m.render()
-      expect(typedIn(m, 'a', SHA_FIELD)).toBe('abcdef0')
-      press(m, 'a', 'confirm-sha')
+      expect(typedIn(m, 'a', NOTE)).toBe('Checked by hand')
+      press(m, 'a', 'confirm')
       if (moved) serve([], [signing(kind)])  // before the press is even drawn
       await settle(m)
       answer.reject(REFUSALS[refusal])
       await settle(m)
-      expect([outside(m.render()).length, typedIn(m, 'a'), typedIn(m, 'a', SHA_FIELD), m.posts().length]).toEqual([moved ? 1 : 0, 'Checked by hand', '', 1])
-      press(m, 'a', 'confirm-sha')
+      expect([outside(m.render()).length, typedIn(m, 'a', NOTE), m.posts().length]).toEqual([moved ? 1 : 0, 'Checked by hand', 1])
+      press(m, 'a', 'cancel')
+      openForm(m)
       await settle(m)
       expect(m.posts().length).toBe(1)
-      type(m, 'a', 'abcdef0', SHA_FIELD)
-      press(m, 'a', 'confirm-sha')
+      press(m, 'a', 'confirm')
       await settle(m)
-      const keys = m.posts().map(p => (p.opts?.body as Rec | undefined)?.['idempotency_key'])
-      expect([keys.length, new Set(keys).size]).toEqual([2, 1])
+      const body = { ...signing(kind).actions[0]!.pins, note: 'Checked by hand', confirmed: true }
+      expect(m.posts().map(p => p.opts?.body)).toEqual([body, body])
     })
   }
 })
@@ -563,19 +561,14 @@ describe('typed text stays with its exact terms', () => {
     serve(HERE, [item, b])
     const m = mount(makeStorage(), () => answer)
     openForm(m)
-    type(m, 'a', 'My long reason', ['name', item === PLAN ? 'note' : 'why'])
+    type(m, 'a', 'My long reason', ['name', item === PLAN || item['kind'] === 'decision' ? 'note' : 'why'])
     if (answer === undefined) return m
-    if (find(askItem(m.render(), 'a'), byAttr('data-action', 'type-sha')) === null) press(m, 'a', 'confirm')
-    else {
-      press(m, 'a', 'type-sha')
-      type(m, 'a', 'abcdef0', SHA_FIELD)
-      press(m, 'a', 'confirm-sha')
-    }
+    press(m, 'a', 'confirm')
     await tick()
     return m
   }
 
-  for (const [name, item] of [['Land', ask('a')], ['Plan', PLAN], ['Countersign', signing('countersign')]] as const) for (const [how, leave] of Object.entries(LEAVE)) {
+  for (const [name, item] of [['Land', ask('a')], ['Plan', PLAN], ['Accept review', signing('checks')]] as const) for (const [how, leave] of Object.entries(LEAVE)) {
     test(`${name}: sent, then ${how}; every refusal leaves the reason to retry`, async () => {
       for (const [refusal, error] of Object.entries(REFUSALS)) {
         const answer = deferred<unknown>()
@@ -585,7 +578,7 @@ describe('typed text stays with its exact terms', () => {
         answer.reject(error)
         await settle(m)
         openForm(m)
-        expect([refusal, typedIn(m, 'a', ['name', item === PLAN ? 'note' : 'why']), m.posts().length]).toEqual([refusal, 'My long reason', 1])
+        expect([refusal, typedIn(m, 'a', ['name', item === PLAN || item['kind'] === 'decision' ? 'note' : 'why']), m.posts().length]).toEqual([refusal, 'My long reason', 1])
         m.unmount()
       }
     })

@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 from ..foundation.shared_reads import lock_store
 from ..foundation.store_kanban import get_root_hermes_home_path, sqlite_problem
 from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, now_iso
-from .events import EVENT_VERSION, PREVIOUS, TYPES as TYPES, Event, New, check_stream, decode, encode
+from .events import Cause, EVENT_VERSION, PREVIOUS, TYPES as TYPES, Event, New, check_stream, decode, encode
 
 _WAIT = 5.0
 _SCHEMA_VERSION = 1
@@ -273,6 +273,15 @@ def view_anchors(streams: Iterable[str]) -> tuple[str | None, dict[str, str | No
             return shared[0] if shared else None, dict(local)
 
 
+def review_versions() -> dict[str, int]:
+    """New publications and restored histories can change a review without a Card transition."""
+    with _guard() as path:
+        if path is None:
+            return {}
+        with _snapshot(path) as db:
+            return dict(db.execute("SELECT stream, max(seq) FROM events WHERE type IN ('decision.asked','action.settled') GROUP BY stream"))
+
+
 def latest_id(*, attention: bool = False) -> str | None:
     """Change-feed anchor, including when a backup replaces the current history."""
     with _guard() as path:
@@ -327,7 +336,6 @@ def _write(db: sqlite3.Connection, stream: str, known: set[str], pending: list[N
     written: list[Event] = []
     for new in pending:
         cause = new.cause
-        from .events import Cause
         if cause is Cause.DECISION:
             cause = next(e.id for e in reversed(written) if e.type in ("decision.made", "decision.withdrawn"))
         elif cause is PREVIOUS and written:

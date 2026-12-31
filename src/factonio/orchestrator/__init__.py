@@ -80,7 +80,6 @@ if TYPE_CHECKING:
         resolve_holdout_scope,
         run_mechanical_verify_local,
     )
-    from ..metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
     from ..projections.workstreams import needs_you_total as needs_you_total  # seam: the pause owner actions' count
     from ..foundation.store_kanban import (
         auto_subscribe_task,
@@ -158,7 +157,17 @@ if TYPE_CHECKING:
     RevisionAction = plan_revision.RevisionAction
     from .mechanical_verify import run_mechanical_verify
     from .specialist_rerun import ForgeUnproven, RerunTargetUnknown, RetryLimitReached, rerun_specialist
-    from . import repair_questions
+    from . import repair_questions, review_questions, specialist_rerun
+    review_rerun = specialist_rerun.rerun_locked
+    ReviewForgeUnproven = specialist_rerun.ForgeUnproven
+    SpecialistAttempt = review_questions.SpecialistAttempt
+    review_terms = review_questions.terms
+    review_answer = review_questions.authorize
+    review_follow_up = review_questions.follow_up
+    review_lock = review_questions.lock
+    missed_reviews = review_questions.missed
+    sync_reviews = review_questions.sync
+    check_review = review_questions.check_local
     Repair = repair_questions.Repair
     RepairChanged = repair_questions.Changed
     repair_facts = repair_questions.read_facts
@@ -203,7 +212,6 @@ else:
         "..foundation.git_cli": "run_git",
         "..harness": "DEFAULT_HOOK_TIMEOUT HARNESS_DIR_NAME HOOK_KINDS REQUIRED_SECTIONS VERIFY_MD_NAME "
         "discover_harness normalize_setup_receipt resolve_holdout_scope run_mechanical_verify_local",
-        "..metrics": "capture_metrics_snapshot merged_prs_from_trail thread_cards workstream_modes_from_trail",
         "..projections.workstreams": "needs_you_total",
         "..foundation.store_kanban": "auto_subscribe_task find_idempotent_task query_workstream_cards "
         "resolve_calling_session_id resolve_kanban_db_path",
@@ -216,6 +224,8 @@ else:
         "..verification.panel": "BEHAVIOR_CHECK_MODE_FULL BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY aggregate_panel_verdicts "
         "card_targets check_unit_retry_budget evaluate_workstream_closure expected_panel_lane_ids load_panel_lanes "
         "parse_unit_slug parse_workstream_mode summarize_panel summarize_unit_retries valid_mechanical_checks_receipt",
+        ".review_questions": "SpecialistAttempt review_terms=terms review_answer=authorize review_follow_up=follow_up review_lock=lock "
+                             "missed_reviews=missed sync_reviews=sync check_review=check_local",
         "..foundation.vocabulary": "MECHANICAL_VERIFY_DECISION canonical_glossary_phase",
         ".repair_questions": "RepairChanged=Changed Repair limit_terms promise_terms repair_facts=read_facts refreshed_repair=refreshed",
         ".build": "spawn_build_card",
@@ -239,7 +249,7 @@ else:
         ".plan_questions": "check_note design_terms plan_terms review_facts review_stamp",
         ".plan_revision": "RevisionAction",
         ".mechanical_verify": "run_mechanical_verify run_mechanical_verification=run_mechanical_verify _mv_log=mv_log",
-        ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist",
+        ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist review_rerun=rerun_locked ReviewForgeUnproven=ForgeUnproven",
         ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",
         ".verify": "spawn_verification_pair",
         ".verify_cards": "_format_harness_section=format_harness_section _FAST_PATH_KEYS=FAST_PATH_KEYS "
@@ -296,7 +306,6 @@ __all__ = [
     "auto_subscribe_task",
     "build_mechanical_verify_evidence",
     "canonical_glossary_phase",
-    "capture_metrics_snapshot",
     "card_targets",
     "check_unit_retry_budget",
     "ci_pre_gate_required",
@@ -322,7 +331,6 @@ __all__ = [
     "load_settings",
     "log_decision",
     "make_workstream",
-    "merged_prs_from_trail",
     "normalize_setup_receipt",
     "parse_unit_slug",
     "parse_workstream_mode",
@@ -357,7 +365,6 @@ __all__ = [
     "stamp_token",
     "summarize_panel",
     "summarize_unit_retries",
-    "thread_cards",
     "unit_entity_key",
     "valid_mechanical_checks_receipt",
     "validate_branch_field",
@@ -367,7 +374,6 @@ __all__ = [
     "validate_git_ref_name",
     "validate_pr_number",
     "validate_unit_slug",
-    "workstream_modes_from_trail",
     # Stdlib/typing names the former ``orchestrator.py`` (no ``__all__``) leaked into ``import *``.
     "Any",
     "Callable",
@@ -386,5 +392,3 @@ __all__ = [
     "unicodedata",
     "uuid",
 ]
-
-

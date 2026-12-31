@@ -3529,7 +3529,8 @@ class TestSpecialistGateProperties(unittest.TestCase):
             self.assertNotIn(stamps.classify_phase(card), verification.VERIFY_PHASES)
 
 
-trail_countersign = _load("trail.countersign")
+review_answers = _load("ledger.reviews")
+review_gate = _load("repos.specialist_gate")
 _SP_HEX64 = st.text(alphabet="0123456789abcdef", min_size=64, max_size=64)
 _SP_CARDS = st.from_regex(r"t_[0-9a-f]{4,8}", fullmatch=True)
 
@@ -3560,41 +3561,53 @@ _SP_REVIEWER_MUTATIONS: dict[str, Any] = {
 
 
 class TestSpecialistCountersignProperties(unittest.TestCase):
-    """`trail.countersign.specialist_countersign_covers`: a countersign covers only its exact tuple; mutating any one
-    field (or adding / dropping a failing reviewer) uncovers it, and reviewer order never matters."""
+    """The accepted specialist evidence binds the exact failing set, not the order of reviewers."""
 
     @staticmethod
-    def _row(fields: dict[str, Any]) -> dict[str, Any]:
-        return {"id": "d_cs", "decision": "countersign_specialist", "result": "countersigned", "is_superseded": False,
-                "actor": "cli", "evidence": trail_countersign.build_specialist_countersign_evidence(**fields)}
+    def _evidence(fields: dict[str, Any]) -> dict[str, Any]:
+        target = {"pr_number" if isinstance(fields["change_id"], int) else "branch": fields["change_id"]}
+        review = {"round": {"id": fields["round_id"]}, "policy_revision": fields["policy_revision"], "countersignable": True,
+                  "failing_reviewer_ids": [r["id"] for r in fields["reviewers"]],
+                  "reviewers": [dict(r, state=r["verdict"], role="required") for r in fields["reviewers"]]}
+        evidence = review_gate.specialist_evidence(fields, target, review, live_head=fields["head_sha"],
+                                                   target_base=fields["base_branch"])
+        assert evidence is not None
+        return dict(evidence)
+
+    def _row(self, fields: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "e_123456789abc", "evidence": self._evidence(fields)}
+
+    @staticmethod
+    def _covers(row: dict[str, Any], expected: dict[str, Any]) -> bool:
+        return bool(review_answers.review_acceptance_id([row], expected))
 
     @BOUNDED
     @given(fields=_sp_evidence(), field=st.sampled_from(sorted(_SP_MUTATIONS)), reverse=st.booleans())
     def test_any_one_field_mutation_uncovers(self, fields: dict[str, Any], field: str, reverse: bool) -> None:
-        expected = trail_countersign.build_specialist_countersign_evidence(**fields)
+        expected = self._evidence(fields)
         shuffled = {**fields, "reviewers": list(reversed(fields["reviewers"])) if reverse else fields["reviewers"]}
-        self.assertTrue(trail_countersign.specialist_countersign_covers(self._row(shuffled), expected))
+        self.assertTrue(self._covers(self._row(shuffled), expected))
         mutated = {**fields, field: _SP_MUTATIONS[field](fields[field])}
-        self.assertFalse(trail_countersign.specialist_countersign_covers(self._row(mutated), expected))
+        self.assertFalse(self._covers(self._row(mutated), expected))
 
     @BOUNDED
     @given(fields=_sp_evidence(), key=st.sampled_from(sorted(_SP_REVIEWER_MUTATIONS)), index=st.integers(0, 3),
            extra=_SP_IDS)
     def test_the_failing_set_is_compared_exactly(self, fields: dict[str, Any], key: str, index: int,
                                                  extra: str) -> None:
-        expected = trail_countersign.build_specialist_countersign_evidence(**fields)
+        expected = self._evidence(fields)
         reviewers = [dict(r) for r in fields["reviewers"]]
         target = reviewers[index % len(reviewers)]
         target[key] = _SP_REVIEWER_MUTATIONS[key](target[key])
         if len({r["id"] for r in reviewers}) == len(reviewers):
-            self.assertFalse(trail_countersign.specialist_countersign_covers(
+            self.assertFalse(self._covers(
                 self._row({**fields, "reviewers": reviewers}), expected))
         if len(fields["reviewers"]) > 1:
-            self.assertFalse(trail_countersign.specialist_countersign_covers(
+            self.assertFalse(self._covers(
                 self._row({**fields, "reviewers": fields["reviewers"][1:]}), expected))
         if extra not in {r["id"] for r in fields["reviewers"]} and len(fields["reviewers"]) < 4:
             added = [*fields["reviewers"], {**fields["reviewers"][0], "id": extra}]
-            self.assertFalse(trail_countersign.specialist_countersign_covers(
+            self.assertFalse(self._covers(
                 self._row({**fields, "reviewers": added}), expected))
 
 
@@ -3615,9 +3628,9 @@ _EVAL_SIGNALS = ("spec.md", "acceptance criteria", "- [ ] done", "## Non-goals\n
 
 _EVAL_PHASES = ("define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist",
                 "orchestrator", "onboard")
-_EVAL_COMMANDS = ("git status", "hermes factonio countersign 1", "echo 'hermes factonio harness approve .'",
-                  "cat holdout/s1.md", "gh pr merge 7", "hermes factonio trail --query countersign",
-                  "sh -c 'hermes factonio countersign 1'")
+_EVAL_COMMANDS = ("git status", "hermes factonio decide 1", "echo 'hermes factonio harness approve .'",
+                  "cat holdout/s1.md", "gh pr merge 7", "hermes factonio trail --query decide",
+                  "sh -c 'hermes factonio decide 1'")
 _EVAL_ARTIFACTS = {"spec.md": "## Acceptance criteria\n- a\n## Verification\n- make check\n## Task DAG\n- u\n"
                               "## Non-goals\n- n\n", "holdout/s1.md": "s", "DESIGN.md": "d", "preview.html": "<p>",
                    ".factonio/harness.json": "{}"}

@@ -318,6 +318,12 @@ class Forge:
         log = self.origin / ("sent" if sent else "moved")
         return sum(line.endswith(f" refs/heads/{branch}") for line in log.read_text().splitlines()) if log.exists() else 0
 
+    def merged_by_hand(self, number: int) -> None:
+        """Somebody pressed Merge on GitHub."""
+        state = self.load()
+        _merge(state, number)
+        self.set(**state)
+
     def opened(self) -> list[int]:
         """Every pull request there ever was, whatever became of it."""
         return sorted(int(n) for n in self.load()["prs"])

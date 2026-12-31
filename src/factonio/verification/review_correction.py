@@ -513,7 +513,7 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
 
 # Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
 BASE_DECISIONS = ("spawn_build", "spawn_verify", "mechanical_verify", "publish_change", "restack_change", "rebase_change",
-                  "land_change", "countersign_rejection", "countersign_specialist", "rerun_specialist",
+                  "land_change", "rerun_specialist",
                   "merge_only_request")
 _BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch", REVIEWED_BASE)
 _UNREAD: Any = object()  # the Change may be on a base the row does not name

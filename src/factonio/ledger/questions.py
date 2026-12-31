@@ -12,7 +12,7 @@ FIELDS = ("question", "why", "options", "recommended", "blocks")
 
 def bound_terms(data: dict[str, Any]) -> dict[str, Any]:
     """The approval pins include the exact check and revision even when the display hides details."""
-    more = ("check", "target", "live") if "check" in data else ("facts",) if data["kind"] in ("plan", "design", "worker_question", "merge_only") else ()
+    more = ("check", "target", "live") if "check" in data else ("facts",) if data["kind"] in ("plan", "design", "worker_question", "merge_only", "review_rejected") else ()
     return {k: data[k] for k in (*FIELDS, *more)}
 
 
@@ -39,7 +39,7 @@ class Question:
     def checked_option(self, identity: str, note: str) -> dict[str, str]:
         chosen = self.option(identity)
         if chosen.get("needs_note") and not note.strip():
-            raise NoteNeeded(f"\"{chosen['label']}\" needs a note that says why. Nothing was recorded.")
+            raise NoteNeeded(f"\"{chosen['label']}\" needs a note. A reason why is required. Nothing was recorded.")
         return chosen
 
     def terms(self) -> dict[str, Any]:

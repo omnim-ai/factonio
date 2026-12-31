@@ -58,13 +58,13 @@ def _run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
     choose()
     page.evaluate("document.activeElement.click(); (window.__other = document.querySelector('.fc2-wrow:not([aria-current])')).focus()")
     out['moved'] = [_until(page, "s.title.includes('You chose:')")['posts'], page.evaluate('document.activeElement === window.__other')]
-    # The sidebar drops the answered question with its card.
+    # The sidebar drops the answered question from the list and keeps its result.
     page.goto(f"{base}/__harness/sidebar.html?scene=answer&pane=320")
     page.settle(300)
     for action in ('open-confirm', 'confirm'):
         page.evaluate(f"document.querySelector('.fc2-asks [data-action={action}]').focus()")
         page.press('Enter', 700)
-    out["sidebar"] = page.evaluate("[document.querySelectorAll('.fc2-asks .fc2-item').length, document.activeElement.id]")
+    out["sidebar"] = page.evaluate("[document.querySelectorAll('.fc2-asks .fc2-item').length, document.activeElement.dataset.part, document.activeElement.textContent]")
     return out
 
 
@@ -89,8 +89,8 @@ class TestAnswerFocusInChromium(unittest.TestCase):
     def test_focus_the_owner_moved_before_the_answer_was_sent_stays_there(self):
         self.assertEqual(self.rows["moved"], [1, True])
 
-    def test_in_the_sidebar_focus_moves_to_the_pending_count_once_the_answered_question_is_gone(self):
-        self.assertEqual(self.rows["sidebar"], [1, "fc2-needs-h"])
+    def test_in_the_sidebar_focus_stays_on_the_result_once_the_answered_question_is_gone(self):
+        self.assertEqual(self.rows["sidebar"], [1, "question-result", "You chose: Restart at 1x only. The Card resumed."])
 
 
 if __name__ == "__main__":

@@ -136,7 +136,7 @@ Factonio delivers Changes into registered Repositories through Phases: Define, o
 - For an Escaped Regression in verified work, start the fix with `escaped_from=<verify_card_id>`.
 - Onboard a Repository's `.factonio/` Harness with `factonio:onboard`, or `factonio_bootstrap_verify` (`hermes factonio harness init|check|show|audit <repo>`); Verify feeds it to Behavior Check Cards.
 - Triage forge issues via `factonio_triage_issues`.
-- Factory transitions land in the append-only Decision Trail (`trail.db`); log forks, pivots, and merge countersigns with `factonio_log_decision`, and correct a decision by logging a new row with `supersedes_id`.
+- Factory transitions land in the append-only Decision Trail (`trail.db`); log forks and pivots with `factonio_log_decision`, and correct a decision by logging a new row with `supersedes_id`.
 """
 
 RETRO_BLUEPRINT_PROMPT = """Run a Factonio `/correct` retrospective. Do not change Repository code; produce a proposal.

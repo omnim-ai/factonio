@@ -251,7 +251,6 @@
   "tests.test_recall_and_principles": 12.1,
   "tests.test_recheck_snapshot": 12.2,
   "tests.test_registry_rulesets_and_clone_paths": 3.0,
-  "tests.test_rejection_dismissal": 45.1,
   "tests.test_rejection_retry": 4.5,
   "tests.test_rejection_retry_fresh": 19.3,
   "tests.test_rejection_retry_mixed": 18.9,

@@ -553,14 +553,13 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "close_workstream", "archive_workstream", "start_workstream", "resume_workstream", "escaped_regression", "spawn_implement",
             "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena",
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
-            "skill_eval", "countersign_rejection", "countersign_specialist", "update_specialist_policy", "role_drift", "spawn_assessment",
+            "skill_eval", "update_specialist_policy", "role_drift", "spawn_assessment",
             "spawn_amendment", "spawn_revision", "workstream_board",
             "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation",
-            "merge_only_request", "rerun_specialist", "specialist_result",
-            "dismiss_rejection", "undo_rejection_dismissal"}))
+            "merge_only_request", "rerun_specialist", "specialist_result"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
-                     "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "countersign_rejection", " Countersign_Specialist ",
-                     " Countersign_Rejection\n", "COUNTERSIGN_REJECTION", " Intervention_Request ", "BLOCKER_RECHECK"):
+                     "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "decision.asked", " Decision.Withdrawn ",
+                     " Decision.Made\n", "DECISION.MADE", " Intervention_Request ", "BLOCKER_RECHECK"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
                 trail.validate_user_decision(name)
         for name in ("pivot", "fork", "merge_countersign", "override", "note", "arena_synthesis", "harness_drift",
@@ -586,7 +585,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             handler = _tools()["factonio_log_decision"]["handler"]
             self.assertNotIn("actor", _tools()["factonio_log_decision"]["schema"]["parameters"]["properties"])
             for args in ({"decision": "Land_Change", "why": "x"}, {"decision": "deterministic_verify", "why": "x"},
-                         {"decision": " Countersign_Rejection ", "why": "x"},
+                         {"decision": " Decision.Made ", "why": "x"},
                          {"decision": "note", "why": "x", "actor": "human"},
                          {"decision": "note", "why": "x", "actor": "orchestrator"}):
                 with self.subTest(args=args):
@@ -1648,7 +1647,7 @@ class TestHumanDecisionsApi(unittest.TestCase):
                 {**self.OK, "evidence": {"blob": "x" * (17 * 1024)}},
                 {**self.OK, "spawn": True},
                 *({**self.OK, "decision": d} for d in ("land_change", "Spawn_Verify", "DETERMINISTIC_VERIFY", "skill_eval",
-                                                       " Countersign_Rejection ", "approve_design", "request_design_revision", "plan_decision")),
+                                                       " Decision.Made ", "approve_design", "request_design_revision", "plan_decision")),
             ]
             for payload in bad:
                 with self.subTest(payload=payload):

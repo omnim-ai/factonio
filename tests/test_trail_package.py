@@ -18,7 +18,7 @@ from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-SUBMODULES = ("store", "change_diff", "live_progress", "decisions", "audit", "snapshots", "recall", "render", "countersign",
+SUBMODULES = ("store", "change_diff", "live_progress", "decisions", "audit", "snapshots", "recall", "render", "change_receipts",
               "pause")
 
 # Every public name the monolithic `trail.py` exposed (incl. config/validators imports), plus private names callers use.
@@ -266,11 +266,13 @@ class TestPackageLayering(unittest.TestCase):
         # The store sits below config: it takes the SQLite helpers from their own modules and never reads the registry.
         store_only = {"foundation.shared_reads", "foundation.store_kanban", "foundation.vocabulary", "foundation.validators"}
         order = ["trail.store", "trail.change_diff", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
-                 "trail.countersign", "trail.pause"]
+                 "trail.change_receipts", "trail.pause"]
         for name in SUBMODULES:
             deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}
             allowed_external = store_only if name == "store" else above_config
+            if name == "decisions":
+                allowed_external = allowed_external | {"ledger.reviews"}
             self.assertEqual(deps - internal - allowed_external, set(), name)
             self.assertNotIn("trail", deps, f"{name} must not import the facade package")
             mine = order.index(f"trail.{name}")

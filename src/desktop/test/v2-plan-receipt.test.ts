@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { failureOf, receiptOf } from '../api/actions'
+import './harness'
+
+const { failureOf, receiptOf } = await import('../api/actions')
 
 const ID = 'e_a41bc51e80d2'
 

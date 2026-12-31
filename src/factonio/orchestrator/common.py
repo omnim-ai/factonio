@@ -10,7 +10,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional
 
-from ..config.config import resolve_phase_model, resolve_publish_policy, run_data_dir
+from ..config.config import resolve_phase_model, resolve_publish_policy
 from ..foundation.registries import resolve_repo_forge_id
 from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
@@ -46,18 +46,6 @@ BENCHMARK_MEASUREMENT_MANTRAS: tuple[str, ...] = (
     "A faster wrong answer is a regression: correctness tests pass before and after.",
     "Record the exact benchmark command, environment, and raw numbers so anyone can reproduce them.",
 )
-
-
-def has_design_artifacts(workstream: str) -> Optional[Path]:
-    """Return the run's design/ directory if Design produced files there, else None."""
-    d = run_data_dir(workstream) / "design"
-    if d.is_dir():
-        try:
-            if any(p.name != ".gitkeep" for p in d.iterdir()):
-                return d
-        except OSError:
-            pass
-    return None
 
 
 def effective_ui(receipt: Mapping[str, Any], has_ui: Any) -> Optional[bool]:

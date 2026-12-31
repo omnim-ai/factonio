@@ -22,12 +22,13 @@ from tests._repo_fixtures import _git, _trail_rows
 SUBMODULES = (
     "command_owner", "command_questions", "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_history", "pause_owner", "pause_resume", "workstream_done",
-    "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "run_documents", "driver",
+    "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "review_questions", "run_documents", "driver",
     "plan_review", "plan_checkpoint", "plan_questions", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
     "merge_only", "mechanical_stamp", "worker_questions", "actions", "decisions", "handoffs", "publish_questions",
     "specialist_rerun", "rerun_target", "amendment_history",
 )
 SEAMS = {
+    "review_rerun", "ReviewForgeUnproven",
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "current_plan", "_format_impl_verification_contract",
     "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown", "load_panel_lanes",
     "summarize_panel", "expected_panel_lane_ids", "discover_harness", "auto_subscribe_task", "logger",
@@ -87,7 +88,6 @@ LEGACY_REEXPORTS = {
         "DEFAULT_HOOK_TIMEOUT", "HARNESS_DIR_NAME", "HOOK_KINDS", "REQUIRED_SECTIONS", "VERIFY_MD_NAME",
         "discover_harness", "normalize_setup_receipt", "resolve_holdout_scope", "run_mechanical_verify_local",
     ),
-    "metrics": ("capture_metrics_snapshot", "merged_prs_from_trail", "thread_cards", "workstream_modes_from_trail"),
     "foundation.store_kanban": (
         "auto_subscribe_task", "find_idempotent_task", "query_workstream_cards", "resolve_calling_session_id",
         "resolve_kanban_db_path",
@@ -140,11 +140,11 @@ class TestFacadeSurface(unittest.TestCase):
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
         self.assertEqual(len(PUBLIC), 30)
-        self.assertEqual(len(reexports), 89)
+        self.assertEqual(len(reexports), 85)
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 135)
+        self.assertEqual(len(orchestrator.__all__), 131)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name

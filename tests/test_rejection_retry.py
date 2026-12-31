@@ -62,17 +62,19 @@ class TestRejectionRetry(unittest.TestCase):
                             f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`demo/model`)\n")
                     card(cid, f"[verify:{lane}] {repo}#634 [panel:{vendor}]", body, f"verify-{lane}",
                          1797713173, {**target, "verdict": verdict})
-            record("spawn_verify", {**target, "unit": unit, "target_mode": "pr", "rigor": "high", "panel_id": panel,
+            record("spawn_verify", {**target, "reviewed_base_branch": "main", "unit": unit, "target_mode": "pr", "rigor": "high", "panel_id": panel,
                                     "panel_lanes": lanes, "vendors": ["openai", "anthropic"]})
             capture_gate_snapshot({"ok": True, "repo": repo, "head_sha": head, "state": "OPEN", "base_branch": "main"},
                                   repo_slug=slug, forge="github", change_id=634)
 
             def rejection() -> tuple[dict[str, Any], dict[str, Any]]:
-                response = client.get(f"{api}/v2/inbox")
-                self.assertEqual(response.status_code, 200, response.text)
-                [item] = [i for i in response.json()["items"] if i["workstream"] == ws and i["kind"] == "review_rejection"]
-                [sign] = [a for a in item["actions"] if a["kind"] == "countersign"]
-                self.assertEqual(sign["pins"]["panel_id"], panel)
+                from tests.test_rejection_retry_repos import _needs
+                from factonio import ledger
+                item, _ = _needs(client, ws, "decision", "accept_review")
+                assert item
+                sign = item["sign"]
+                asked = next(e for e in ledger.read(ws) if e.id == sign["pins"]["question"])
+                self.assertEqual(asked.data["facts"]["review"]["panel_id"], panel)
                 return item, sign
 
             item, sign = rejection()

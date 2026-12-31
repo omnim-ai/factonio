@@ -236,6 +236,27 @@ describe('Work detail: one Unit', () => {
     expect(badge('pr:1')).toBe('Verified')
   })
 
+  test('a handled acceptance stays on its Unit with its author, time, reason and a single take-back choice until landing', () => {
+    const pins = { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'take_back' }
+    const takeBack = { ...action('decide', 'Take back acceptance', pins), endpoint: '/v2/decide', confirmation: 'confirm', still_waits: true,
+      inputs: [{ name: 'note', label: 'Note', type: 'multiline', required: true, max_length: 4000, initial: null }] }
+    const follow = item('decision-1', 'pr:3', { kind: 'decision', actions: [takeBack], intervention: { headline: 'Take back this acceptance?', options: [{ id: 'take_back' }] } })
+    const summary = 'Specialist review · Accepted by the owner · 2026-12-30 20:15 UTC\nI checked this.\nIntentional change.'
+    const units = UNITS.map(u => u.key === 'pr:3' ? { ...u, review_acceptance: summary } : u)
+    const read = (landed: boolean) => serve({
+      status: ok({ ok: true, capabilities: [...CAPS, 'v2_question'] }), workstream: ok(detailOf({ units })),
+      inbox: o => o.queryKey[3] === 'question' ? ok(follow) : ok(inboxOf(landed ? [] : [{ ...follow, needs_you: false, lane: 'handled' }])),
+    })
+    read(false)
+    const tree = show(inUnit('pr:3'))
+    expect(normText(tree)).toContain(summary.replaceAll('\n', ' '))
+    expect(cards(tree)).toEqual([])
+    expect(findAll(tree, n => n.type === 'button' && normText(n).startsWith('Take back acceptance'))).toHaveLength(1)
+    expect(normText(show(inUnit('pr:2')))).not.toContain('Take back acceptance')
+    read(true)
+    expect(normText(show(inUnit('pr:3')))).not.toContain('Take back acceptance')
+  })
+
   test('another quiet item opened from a Unit keeps the Repository and All', () => {
     const quiet = ['x', 'y'].map(id => item(id, 'pr:3', { needs_you: false, lane: 'handled', actions: [] }))
     serve({ inbox: ok(inboxOf(quiet)) })

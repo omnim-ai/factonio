@@ -6,7 +6,7 @@ import { Disclosure } from '../../components/Disclosure'
 import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
 import { InboxItem } from '../inbox/InboxItem'
 import type { ShowUnit } from '../inbox/InboxItem'
-import { HANDLED_ID } from '../inbox/RejectionChoice'
+const HANDLED_ID = 'fc2-handled-list'
 
 /** True when the server marked chat membership on this list (global scope with a focused chat). */
 export const isMarked = (rows: readonly { in_session: boolean | null }[]): boolean => rows.some(r => typeof r.in_session === 'boolean')

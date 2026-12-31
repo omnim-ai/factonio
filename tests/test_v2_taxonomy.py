@@ -54,7 +54,7 @@ class TestTaxonomy(unittest.TestCase):
                 self.assertEqual(t.code, t.code.strip().lower())
         seeded = {"change_gate", "spawn_verify", "spawn_build", "mechanical_verify", "verify_panel_consensus",
                   "bootstrap_verify", "land_change", "harness_audit", "start_workstream", "workstream_completed",
-                  "spawn_design", "countersign_rejection", "decision.made",
+                  "spawn_design", "decision.made",
                   "escaped_regression", "archive_workstream", "publish_change", "restack_change", "close_change",
                   "note", "correction", "accept_risk"}
         self.assertEqual(seeded - set(codes), set())
@@ -170,11 +170,12 @@ class TestTaxonomy(unittest.TestCase):
                                                         ("in_progress", "In progress"), ("waiting", "Waiting"),
                                                         ("done", "Done")])
         self.assertEqual([c for c, _ in pairs("inbox_kinds")], [
-            "land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection", "publish_change",
-            "audit_finding", "specialist_rejection", "retry_assessment",
+            "land_change", "approve_design", "approve_harness", "reply_blocked", "publish_change",
+            "audit_finding", "retry_assessment",
             "plan_decision", "merge_only_limit", "decision", "stuck"])
         self.assertEqual(dict(pairs("inbox_kinds"))["stuck"], "Action delayed")
-        self.assertEqual(dict(pairs("inbox_kinds"))["review_rejection"], "Rejected")
+        self.assertEqual(dict(pairs("inbox_kinds"))["decision"], "Owner question")
+        self.assertNotIn("countersign_rejection", {t.code for t in taxonomy.DECISION_TYPES})
         self.assertEqual(pairs("merge_states"), [("not_started", "Not started"), ("checking", "Checking"),
                                                  ("held", "Held"), ("ready", "Ready to merge"), ("merged", "Merged")])
         self.assertEqual(pairs("categories"), list(taxonomy.CATEGORIES))

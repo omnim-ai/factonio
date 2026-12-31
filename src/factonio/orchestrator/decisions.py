@@ -16,7 +16,7 @@ from ..ledger.questions import FIELDS, Conflict, NoteNeeded as NoteNeeded, Quest
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
-from . import command_questions
+from . import command_questions, check_review, review_answer, review_follow_up, review_lock, review_terms
 from .common import facade
 from .publish_questions import publish_terms, same_publish
 
@@ -315,6 +315,8 @@ def check_question(q: Question) -> None:
         _check_publication(q)
     elif q.asked.data["kind"] in command_questions.KINDS:
         command_questions.check(q, local=True)
+    elif q.asked.data["kind"] == "review_rejected":
+        check_review(q)
     elif "facts" in q.asked.data:
         _check_repair(q, local=True)
 
@@ -354,6 +356,7 @@ def _resolve_publication(q: Question, choice: dict[str, str], events: list[Event
 _KINDS = {"question": (_terms, _tell_session), "publication": (_terms, _resolve_publication),
           "worker_question": (worker_terms, _authorize_repair), "merge_only": (merge_terms, _authorize_limit),
           "plan": (plan_terms, _authorize_review), "design": (design_terms, _authorize_review),
+          "review_rejected": (review_terms, review_answer),
           "retry_limit": (limit_terms, _authorize_repair),
           "promise_change": (promise_terms, _authorize_repair),
           "publish": (publish_terms, _authorize_publish),
@@ -558,7 +561,6 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
         raise ValueError("A note can have at most 4000 characters and no NUL.")
     result: dict[str, Any] = {}
     previous: list[Event] = []
-    snapshot, prepared = _prepare_answer(stream, question, digest, option, note) if question else ([], None)
 
     def answer(events: list[Event]) -> list[New]:
         q = _get(events, question) if question else None
@@ -585,7 +587,10 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
                 return []
         else:
             effects = _requests(New("action.requested", "system", request, cause=ledger.PREVIOUS))
+            effects.extend(review_follow_up(data, option))
         return [decision, *effects]
 
-    return _receipt(ledger.append(stream, answer), previous, stream, command, result,
-                    desktop=isinstance(caller, Caller) and caller.surface == "desktop")
+    with review_lock(bool(question) and _get(ledger.read(stream), question).asked.data["kind"] == "review_rejected"):
+        snapshot, prepared = _prepare_answer(stream, question, digest, option, note) if question else ([], None)
+        written = ledger.append(stream, answer)
+    return _receipt(written, previous, stream, command, result, desktop=isinstance(caller, Caller) and caller.surface == "desktop")

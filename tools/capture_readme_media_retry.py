@@ -56,7 +56,7 @@ const rtReview = (state, index, reviewers, history, o = {}) => ({ state, label: 
   policy_revision: null, head_sha: V2_HEAD, base_branch: 'main', round: rtSrRound(index), countersignable: false, failing_reviewer_ids: [], countersign_id: null,
   reviewers, history: history.map(([i, rs]) => ({ ...rtSrRound(i), reviewers: rs })), actions: [], ...o });
 const MAINT = 'Maintainability', SEC = 'Security', EVI = 'Evidence Integrity', SDK = 'SDK compatibility';
-const SR_ID = `specialist_rejection:${V2_REPO}:572`;
+const SR_ID = 'decision-0000000000000572';
 const LAND_ID = `land_change:${V2_REPO}:521`;
 
 /** The seven approved cases: each its unit summary fields and its served detail fields. */
@@ -135,7 +135,7 @@ const RETRY_CASES = {
   7: () => {
     const m = rtMech(9, 9, rtSecs(1, 17), 'pass');
     return { key: 'pr:572', title: 'Public SDK export check', state: 'needs_input', spine: ['pass', 'pass', 'pass', 'fail'],
-      unit: { badge: 'Blocked', tone: 'bad', merge_state: 'held', activity: 'needs_you', change: rtChange(572), need: { item_id: SR_ID, kind: 'specialist_rejection' },
+      unit: { badge: 'Blocked', tone: 'bad', merge_state: 'held', activity: 'needs_you', change: rtChange(572), need: { item_id: SR_ID, kind: 'decision' },
         retry_summary: { used: 1, limit: 3, rounds: ['fail', 'fail'], reruns: 0 } },
       rounds: [rtRound(1, [rtBuild('done', rtSecs(16, 48)), rtCode('done', 'reject', rtSecs(3, 20)), rtBeh('done', 'pass', rtSecs(5, 44))], rtMech(9, 9, rtSecs(1, 15), 'pass')),
         rtRound(2, [rtBuild('done', rtSecs(7, 36)), rtCode('done', 'pass', rtSecs(2, 12)), rtBeh('done', 'pass', rtSecs(5, 3))], m)], mech: m,
@@ -154,8 +154,8 @@ const rtLegacy = (c) => {
 const rtUnit = (c) => railUnit(c.key, c.title, c.state, c.spine, { change: null, active_seconds: 0, ...c.unit });
 const rtServed = (c) => ({ fast_path: false, retry: c.retry ?? null, checks: [...rtChecks(c.mech), ...(c.gate ? railCi('pass') : [])], ...(c.gate ? { merge_gate: c.gate } : {}),
   rounds: c.rounds, panel: c.panel ?? null, countersign: null, actions: [], specialist_review: c.review ?? null });
-const RT_SR_ITEM = { ...railItem(SR_ID, 'specialist_rejection', true, 'Public SDK export check', { workstream: RT_LIMITS, unit_key: 'pr:572', context: 'Retry limit decisions',
-  sentence: 'A required specialist rejected #572; countersign or send it back.' }), lane: 'needs_you', reason: 'Specialist rejection \u00b7 SDK compatibility' };
+const RT_SR_ITEM = reviewQuestion('0572', { workstream: RT_LIMITS, unit_key: 'pr:572', card_id: 't_572s' },
+  'Public SDK export check', 'Specialist rejection · SDK compatibility', 'A required specialist rejected #572; accept the review or send it back.');
 const RT_LAND_ITEM = { ...railItem(LAND_ID, 'land_change', true, 'Retry allowance projection', { workstream: RT_LIMITS, unit_key: 'pr:521', context: 'Retry limit decisions',
   sentence: 'A verified Change with a green Merge Gate waits for you to land it.' }), lane: 'needs_you', reason: 'Merge Gate ready: land #521' };
 
@@ -177,7 +177,7 @@ function retryState(name) {
   const wss = RETRY_LAYOUT[name].map(([ws, title, status, ns]) => {
     const units = ns.map(n => rtUnit(cases[n]));
     for (const n of ns) if (n === 7) items.push(RT_SR_ITEM); else if (n === 5) items.push(RT_LAND_ITEM);
-    const needs = ns.filter(n => n === 5 || n === 7).map(n => ({ item_id: n === 7 ? SR_ID : LAND_ID, kind: n === 7 ? 'specialist_rejection' : 'land_change', title: cases[n].title, unit_key: cases[n].key }));
+    const needs = ns.filter(n => n === 5 || n === 7).map(n => ({ item_id: n === 7 ? SR_ID : LAND_ID, kind: n === 7 ? 'decision' : 'land_change', title: cases[n].title, unit_key: cases[n].key }));
     return railWs(ws, title, status, units, { needs_you_count: needs.length, needs, done_units: units.filter(u => u.state === 'merged').length });
   });
   const details = Object.fromEntries(wss.map(w => [`/v2/workstreams/${w.workstream}`,
@@ -190,7 +190,9 @@ export function retryScene(scene) {
   const name = String(scene ?? '').replace(/^retry-/u, '');
   if (!String(scene ?? '').startsWith('retry-') || !Object.hasOwn(RETRY_LAYOUT, name)) return undefined;
   const { list, details, inbox } = retryState(name);
-  const answer = (route, query = '') => sceneRoute(route, query, { list: () => list, details, inbox: rescoped(inbox), taxonomy: VERIFY_TAXONOMY });
+  const question = inbox.items.some(i => i.id === SR_ID) ? questionRoutes(RT_SR_ITEM, () => {}) : null;
+  const answer = (route, query = '') => question && route === '/status' ? { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'v2_question', 'decide'] }
+    : question?.(route) ?? sceneRoute(route, query, { list: () => list, details, inbox: rescoped(inbox), taxonomy: VERIFY_TAXONOMY });
   return { answer, stored: { 'rail.disclosure': [], 'rail.filter': 'all' } };
 }
 /** `[retry-<name> <path>, [model, payload]]` for every scene path (validated like `V2_SCHEMAS`). */

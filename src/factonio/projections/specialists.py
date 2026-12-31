@@ -1,5 +1,4 @@
-"""`/v2` specialist reviews: a Unit's ``specialist_review`` (`GET /v2/workstreams/{workstream}`, the
-``specialist_rejection`` inbox item) and a Repository's policy view (`GET /v2/repos`, `GET /v2/repos/{slug}`).
+"""`/v2` specialist reviews and the Repository policy view.
 
 Pure core (zero I/O): `unit_request` names the target, live head and base a Unit's review is decided at,
 `review_view` serves one review decided by `repos.specialist_gate` (never re-decided here) as text with the
@@ -31,16 +30,15 @@ from ..metrics.workstream_summary import (
 )
 from ..metrics.workstream_summary.core import local_round_current
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
-from ..repos.rerun_evidence import rerun_evidence
+from ..repos import specialist_rerun_evidence
 from ..repos.roster_index import RERUN_EVIDENCE, GoverningRound, RosterIndex, repo_spellings
 from ..repos.specialist_gate import review_applies, roster_index, specialist_reviews
 from ..verification.rounds import MAX_RERUN_WHY_CHARS
-from . import actions, specialist_reruns
-from .covered_failures import SPECIALIST_REVIEW, review_line, reviewer_failures, reviewer_rows, summary
+from . import specialist_reruns
 from .memo import MAX_ENTRIES, remember_bounded
 from .served import served_reason, served_text
 from .specialist_reruns import Budget, Offer
-from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
+from .workstream_actions import WorkstreamFacts, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
 
 TEXT_MAX = 2000
@@ -49,7 +47,7 @@ NO_OFFERS: Mapping[str, Offer] = {}
 NO_BUDGET = Budget()
 # Served ``(label, tone)`` of each review / reviewer state; an unknown state reads as blocking (fail closed).
 REVIEW_LABELS: dict[str, tuple[str, str]] = {
-    "blocked": ("Blocked", "bad"), "pass": ("Passed", "ok"), "countersigned": ("Countersigned", "info"),
+    "blocked": ("Blocked", "bad"), "pass": ("Passed", "ok"), "countersigned": ("Accepted", "info"),
     "not_applicable": ("Not required", "muted"), "not_recorded": ("Not recorded", "warn"),
 }
 REVIEWER_LABELS: dict[str, tuple[str, str]] = {
@@ -171,30 +169,6 @@ def _round(round_: Optional[Mapping[str, Any]], roots: Sequence[str]) -> Optiona
             **{k: served_text(round_.get(k), 200, roots) for k in _ROUND_TEXT}}
 
 
-def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slug: Optional[str], roots: Sequence[str] = (),
-                   retry_reason: Optional[str] = None) -> list[dict[str, Any]]:
-    """``countersign_specialists`` of a review the server judged countersignable (every required reviewer completed,
-    at least one ``reject`` / ``inconclusive``), pinned to its exact failing set, required revision, live head and
-    base (disabled while a Build retry runs); ``revoke_countersign`` of the countersign that decided it. None without
-    a registered slug or a full live head."""
-    head, cid = _full_sha(request.get("live_head")), request.get("change_id")
-    if slug is None or head is None:
-        return []
-    if review["state"] == "countersigned" and isinstance(review.get("countersign_id"), str):
-        return [actions.revoke_countersign_action(repo=slug, change_id=cid, countersign_id=review["countersign_id"])]
-    failing = list(review.get("failing_reviewer_ids") or ())
-    if review["state"] != "blocked" or not review.get("countersignable") or not failing \
-            or not isinstance(review.get("policy_revision"), str):
-        return []
-    review_name = review_line(SPECIALIST_REVIEW, (review.get("round") or {}).get("index"))
-    return [actions.countersign_specialists_action(
-        repo=slug, change_id=cid, expected_head_sha=head, specialist_reviewer_ids=failing,
-        policy_revision=review["policy_revision"], base_branch=request.get("target_base"),
-        specialist_generation=review.get("generation"),
-        covers=summary(review_name, reviewer_failures(reviewer_rows(review, failing), roots)),
-        disabled_reason=retry_reason)]
-
-
 def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], roots: Sequence[str] = (),
                 retry_reason: Optional[str] = None, offers: Mapping[str, Offer] = NO_OFFERS) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one decided review (``decided``: `unit_request` plus ``review``), or
@@ -207,7 +181,6 @@ def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], ro
     if decided is None or review is None or not (review_applies(review) or landed and review["history"]):
         return None
     label, tone = REVIEW_LABELS.get(str(review["state"]), REVIEW_LABELS["blocked"])
-    read_only = landed or decided.get("lifecycle") == "closed"
     pin = review.get("round") or {} if landed else {"head_sha": decided.get("live_head"),
                                                     "base_branch": decided.get("target_base")}
     return {"state": str(review["state"]), "label": label, "tone": tone,
@@ -220,36 +193,17 @@ def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], ro
             "reviewers": [_reviewer(r, roots, offers.get(str(r.get("id")), NO_OFFER)) for r in review.get("reviewers") or ()],
             "history": [{**(_round(h, roots) or {}), "reviewers": [_reviewer(r, roots) for r in h.get("reviewers") or ()]}
                         for h in review.get("history") or ()],
-            "actions": [] if read_only else review_actions(review, decided, slug=slug, roots=roots, retry_reason=retry_reason)}
+            "actions": []}
 
 
-def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retirements = NO_RETIREMENTS,
-                spent: Budget = NO_BUDGET) -> Optional[dict[str, Any]]:
-    """The served ``specialist_review`` of one Unit row of `workstreams.project_view` (``None`` when nothing applies),
-    its countersign pinned to the registered slug of the Change's Repository, disabled while a Build retry runs
-    (also a newer one of the same Unit in any group: ``retired``, `workstream_actions.Retirements`) and withdrawn
-    once a Build newer than its roster round superseded it, and each reviewer's rerun offer."""
+def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, spent: Budget = NO_BUDGET) -> Optional[dict[str, Any]]:
+    """The Unit's specialist review, including the attempt history."""
     decided = facts.specialist_reviews.get(str(unit["key"]))
     if decided is None:
         return None
-    retry, key = retry_round(unit["cards"]), str(unit["key"])
     slug = unit_policy({"repo": decided["repo"]}, facts)[2] if str(decided["repo"]).strip() else None
-    done, reason = (True, retry_reason(retry, facts.meta.get("max_retries"))) if retry is not None else \
-        retired.retirement(key, retired.round_start(_roster_cards(decided.get("review"))),
-                           facts.meta.get("max_retries"))
-    view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=reason,
+    return review_view(decided, slug=slug, roots=facts.host_roots,
                        offers=specialist_reruns.offers(decided, facts, slug=slug, spent=spent))
-    if view is not None and reason is None and done:
-        view["actions"] = [a for a in view["actions"] if a["kind"] != "countersign_specialists"]
-    return view
-
-
-def _roster_cards(review: Any) -> set[str]:
-    """Ids of the specialist Cards of the review's governing roster round, every attempt's included: a rerun continues
-    its round, so it never moves the round's start."""
-    rows = review.get("reviewers") if isinstance(review, Mapping) else None
-    return {str(a["card_id"]) for r in rows or () if isinstance(r, Mapping) for a in (r, *(r.get("attempts") or ()))
-            if a.get("card_id")}
 
 
 # --- Unit reviews (thin shell) -------------------------------------------------------------------------------------
@@ -346,7 +300,7 @@ def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: M
     decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, governing=governing, scopes={
         f"{n}\0{k}": n for n, reqs in requests.items() for k in reqs}) if flat else {}
     from ..repos.specialist_gate import published_links
-    for key, evidence in rerun_evidence(governing, trail_conn=trail_conn, kanban_conn=kanban_conn,
+    for key, evidence in specialist_rerun_evidence(governing, trail_conn=trail_conn, kanban_conn=kanban_conn,
                                         publications=published_links, code_model=_code_model).items():
         decided[key][RERUN_EVIDENCE] = evidence
     return {n: {k: decided[f"{n}\0{k}"] for k in reqs} for n, reqs in requests.items()}

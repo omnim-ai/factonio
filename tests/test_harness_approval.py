@@ -588,20 +588,20 @@ class TestApprovalStore(unittest.TestCase):
         from factonio.config import config
         from factonio.entrypoints import agent_tools, commands
         from factonio.harness.approval import HarnessOwnerOnlyError
-        from factonio.repos import CountersignOwnerOnlyError, countersign_change
+        from factonio.entrypoints.commands_plan import _require_owner
 
         def gates() -> list[Any]:
             return [
                 lambda: approve_harness(str(repo)), lambda: approve_harness(str(repo), revoke=True),
                 lambda: approve_harness(str(repo), actor="human"),
-                lambda: countersign_change("acme/svc", 1, expected_head_sha="a" * 40, why="w", actor="human"),
-                lambda: commands._refuse_in_worker("countersign", True),
+                lambda: _require_owner("Answering a question", True),
+                lambda: commands._refuse_in_worker("decide", True),
                 lambda: commands._require_policy_owner(["merge_policy"], True),
                 lambda: agent_tools.require_policy_clearance("factonio_land_change", {"repo": "acme/svc"}),
                 lambda: agent_tools._harness_migrate(str(repo), {"dry_run": False}),
             ]
 
-        errors = (HarnessOwnerOnlyError, CountersignOwnerOnlyError, SystemExit, PermissionError)
+        errors = (HarnessOwnerOnlyError, SystemExit, PermissionError)
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             _register(repo)

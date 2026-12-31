@@ -740,10 +740,10 @@ def _cs_pr(head: str = CS_HEAD) -> dict[str, Any]:
 
 
 def _countersign(**over: Any) -> dict[str, Any]:
-    """One public `governing_trail` ``countersign_rejection`` row covering PR acme/api#7 card ``v1`` at `CS_HEAD`."""
+    """One public `governing_trail` ``review_rejected`` row covering PR acme/api#7 card ``v1`` at `CS_HEAD`."""
     ev = {"change_id": 7, "repo": "acme/api", "head_sha": CS_HEAD, "verify_card_ids": ["v1"], **over.pop("ev", {})}
-    return {"id": "d_cs1", "ts": "2026-01-02T00:00:00Z", "workstream": "ws", "decision": "countersign_rejection",
-            "phase": "merge", "result": "countersigned", "actor": "cli", "why": "flaky e2e accepted",
+    return {"id": "d_cs1", "ts": "2026-01-02T00:00:00Z", "workstream": "ws", "decision": "review_rejected",
+            "phase": "verify", "result": "accepted", "actor": "owner", "why": "flaky e2e accepted",
             "is_superseded": False, "evidence": ev, **over}
 
 
@@ -765,10 +765,10 @@ _CS_GATE = {"target_mode": "pr", "pr_number": 7, "repo_slug": "acme-api", "ts": 
 # name -> (cards, meta, governing rows, (unit state, badge, tone, countersigned, merged, is_complete), ws state)
 COUNTERSIGN_PARITY: dict[str, tuple[Any, ...]] = {
     "pre_land_covered": (_cs_cards(), {}, [_countersign()],
-                         ("countersigned", "Countersigned", "muted", True, False, False), "active"),
+                         ("countersigned", "Accepted", "muted", True, False, False), "active"),
     "no_countersign": (_cs_cards(), {}, [], ("attention", "Rejected", "bad", False, False, False), "attention"),
     "merged_and_covered": (_cs_cards(), {"merged_prs": [{"number": 7, "repo": "acme/api"}]}, [_countersign()],
-                           ("merged", "Countersigned", "muted", True, True, True), "completed"),
+                           ("merged", "Accepted", "muted", True, True, True), "completed"),
     "merged_uncovered": (_cs_cards(), {"merged_prs": [{"number": 7, "repo": "acme/api"}]}, [],
                          ("merged", "Merged", "ok", False, True, True), "completed"),
     "revoked": (_cs_cards(), {}, [_countersign(is_superseded=True)],
@@ -776,11 +776,11 @@ COUNTERSIGN_PARITY: dict[str, tuple[Any, ...]] = {
     "head_moved": (_cs_cards(head=CS_OTHER), {}, [_countersign()],
                    ("attention", "Rejected", "bad", False, False, False), "attention"),
     "headless_cards": (_cs_cards(head=None), {}, [_countersign()],
-                       ("countersigned", "Countersigned", "muted", True, False, False), "active"),
+                       ("countersigned", "Accepted", "muted", True, False, False), "active"),
     "partial_failing_set": (_cs_cards(v2={"verdict": "inconclusive"}), {}, [_countersign()],
                             ("attention", "Rejected", "bad", False, False, False), "attention"),
     "inconclusive_covered": (_cs_cards(v1={"verdict": "inconclusive"}), {}, [_countersign()],
-                             ("countersigned", "Countersigned", "muted", True, False, False), "active"),
+                             ("countersigned", "Accepted", "muted", True, False, False), "active"),
     "other_change": (_cs_cards(), {}, [_countersign(ev={"change_id": 8})],
                      ("attention", "Rejected", "bad", False, False, False), "attention"),
     "agent_actor": (_cs_cards(), {}, [_countersign(actor=None)],
@@ -799,7 +799,7 @@ COUNTERSIGN_PARITY: dict[str, tuple[Any, ...]] = {
                      [_countersign()], ("gate_wait", "Waiting on CI", "warn", True, False, False), "active"),
     "panel_covered": (_cs_cards(v1={"verdict": "pass"}, extra=_CS_PANEL), {},
                       [_countersign(ev={"verify_card_ids": [], "panel_id": "vp_1"})],
-                      ("countersigned", "Countersigned", "muted", True, False, False), "active"),
+                      ("countersigned", "Accepted", "muted", True, False, False), "active"),
     "panel_uncovered": (_cs_cards(v1={"verdict": "pass"}, extra=_CS_PANEL), {}, [_countersign()],
                         ("attention", "Rejected", "bad", False, False, False), "attention"),
     "covered_panel_mechanical_fail": (
@@ -823,7 +823,7 @@ def _cs_live(*checks: str, **over: Any) -> dict[str, Any]:
 
 _CS_HELD_FAIL = ("attention", "Blocked", "bad", True, False, False)
 _CS_HELD_WAIT = ("gate_wait", "Waiting on CI", "warn", True, False, False)
-_CS_COVERED = ("countersigned", "Countersigned", "muted", True, False, False)
+_CS_COVERED = ("countersigned", "Accepted", "muted", True, False, False)
 COUNTERSIGN_PARITY.update({
     "live_ci_running": (_cs_cards(), _cs_live("pass", "running"), [_countersign()], _CS_HELD_WAIT, "active"),
     "live_ci_queued": (_cs_cards(), _cs_live("queued"), [_countersign()], _CS_HELD_WAIT, "active"),
@@ -863,7 +863,7 @@ COUNTERSIGN_PARITY.update({
     "live_bad_checked_at_ignored": (_cs_cards(), _cs_live("fail", checked_at="yesterday"), [_countersign()],
                                     _CS_COVERED, "active"),
     "live_fail_after_merge_ignored": (_cs_cards(), {**_cs_live("fail"), "merged_prs": [{"number": 7, "repo": "acme/api"}]}, [_countersign()],
-                                      ("merged", "Countersigned", "muted", True, True, True), "completed"),
+                                      ("merged", "Accepted", "muted", True, True, True), "completed"),
     "live_ci_fail_holds_uncovered_rejection": (_cs_cards(), _cs_live("fail"), [],
                                                ("attention", "Rejected", "bad", False, False, False), "attention"),
     "live_ci_fail_holds_passed_unit": (_cs_cards(v1={"verdict": "pass"}), _cs_live("fail"), [],
@@ -936,7 +936,8 @@ class TestCountersignedUnitState(unittest.TestCase):
         self.assertEqual(_unresolved_attention_count(cards, governing_by_workstream={"ws": None}), 1)
 
     def test_paginated_cards_decide_countersign_coverage_over_the_complete_workstream(self):
-        from factonio import trail
+        from unittest import mock
+        from tests._review import pending, answer
         from factonio.metrics.cards import thread_cards
 
         for behavior, expected in ((("ready", None), 1), (("done", "pass"), 0)):
@@ -955,10 +956,16 @@ class TestCountersignedUnitState(unittest.TestCase):
                                                "head_sha": CS_HEAD,
                                                "published_pr": "https://github.com/acme/api/pull/7"})
                     conn.commit()
-                trail.log_decision("countersign_rejection", workstream="ws", repo_slug="acme-api", actor="cli",
-                                   phase="merge", why="Owner accepted the rejection", result="countersigned",
-                                   evidence={"repo": "acme/api", "change_id": 7, "head_sha": CS_HEAD,
-                                             "verify_card_ids": ["v1"], "panel_id": None})
+                # The review was accepted when both lanes had finished. A reopened lane still blocks.
+                facts = dict(repository="acme/api", slug="acme-api", change_id=7, card_id="v1", round="d_round",
+                             after="", before_publication=False, findings=["Code Check rejected"], reruns={}, unit=None, scope="built_in",
+                             review=dict(repo="acme/api", round_id="d_round", head_sha=CS_HEAD, base_branch="main",
+                                         verify_card_ids=["v1"], panel_id=None, verdicts={"v1": "reject"}, consensus=None))
+                with (mock.patch("factonio.orchestrator.review_questions._read", side_effect=lambda *a, f=facts, **k: [f]),
+                      mock.patch("factonio.orchestrator.decisions.finished", return_value=False),
+                      mock.patch("factonio.orchestrator.decisions.require_known_state")):
+                    [asked] = pending("ws")
+                    answer(asked)
                 for limit in (None, 1):
                     out = thread_cards(db, workstream="ws", limit=limit)
                     self.assertEqual(out["cards"][0]["id"], "v1")
@@ -1564,7 +1571,7 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
         self.assertEqual(body.status_code, 200, body.text)
         rows: dict[str, list[dict[str, Any]]] = {}
         for row in body.json()["workstreams"][self.T]["governing_trail"]:
-            owner = ("actor", "why") if row["decision"] == "countersign_rejection" else ()
+            owner = ("actor", "why") if row["decision"] == "review_rejected" else ()
             self.assertEqual(set(row), {*_PUBLIC_GOVERNING_KEYS, *owner})
             rows.setdefault(row["decision"], []).append(row)
         return body.text, rows
@@ -1620,26 +1627,27 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
         ev = {"schema_version": 1, "repo": "omnim-ai/factonio", "forge": "github", "change_id": 7, "head_sha": "a" * 40,
               "base_branch": "main", "verify_card_ids": ["t_v0"], "panel_id": None, "verdicts": {"t_v0": "reject"},
               "panel_consensus": None, "live_state": "open", "worktree": "/srv/private/wt"}
-        text, rows = self._governing(
-            ("countersign_rejection", {"phase": "merge", "result": "countersigned", "actor": "cli", "card_id": "t_v0",
-                                       "why": "flaky e2e accepted", "evidence": ev}),
-            ("countersign_rejection", {"phase": "merge", "result": "revoked", "actor": "human", "card_id": "t_v0",
-                                       "why": "see /srv/private/notes", "supersedes_id": "<prev>",
-                                       "evidence": {**ev, "head_sha": "b" * 40}}),
-            ("countersign_rejection", {"phase": "merge", "result": "countersigned", "actor": "worker",
-                                       "card_id": "t_v1", "why": "forged", "evidence": {**ev, "panel_id": "vp_abc"}}),
-            ("countersign", {"phase": "merge", "why": "free-form note", "evidence": ev}),
-        )
+        from factonio.metrics.workstream_summary.governing import public_governing_row
+        # Free-form Trail rows cannot supply owner answers. Exercise projection of the ledger facts separately.
+        text, rows = self._governing(("countersign", {"phase": "merge", "why": "free-form note", "evidence": ev}),
+                                      ("review_rejected", {"actor": "owner", "why": "not a decision", "evidence": ev}))
+        self.assertNotIn("review_rejected", rows)
+        first = _countersign(card_id="t_v0", is_superseded=True, evidence=ev)
+        revoked = dict(first, result="take_back", why="see /srv/private/notes", is_superseded=False,
+                       evidence={**ev, "head_sha": "b" * 40})
+        forged = dict(first, card_id="t_v1", actor="worker", why="forged", evidence={**ev, "panel_id": "vp_abc"})
+        rows["review_rejected"] = [public_governing_row(r) for r in (first, revoked, forged)]
+        text += json.dumps(rows)
         self.assertNotIn("/srv/private", text)
         self.assertNotIn("countersign", rows, "free-form countersign notes are not governing rows")
-        by_card = {(r["card_id"], r["result"]): r for r in rows["countersign_rejection"]}
-        self.assertEqual(set(by_card), {("t_v0", "countersigned"), ("t_v0", "revoked"), ("t_v1", "countersigned")})
-        first, revoked, forged = by_card[("t_v0", "countersigned")], by_card[("t_v0", "revoked")], by_card[("t_v1", "countersigned")]
-        self.assertEqual((first["is_superseded"], first["actor"], first["why"]), (True, "cli", "flaky e2e accepted"))
+        by_card = {(r["card_id"], r["result"]): r for r in rows["review_rejected"]}
+        self.assertEqual(set(by_card), {("t_v0", "accepted"), ("t_v0", "take_back"), ("t_v1", "accepted")})
+        first, revoked, forged = by_card[("t_v0", "accepted")], by_card[("t_v0", "take_back")], by_card[("t_v1", "accepted")]
+        self.assertEqual((first["is_superseded"], first["actor"], first["why"]), (True, "owner", "flaky e2e accepted"))
         self.assertEqual(first["evidence"], {"change_id": 7, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
                                              "verify_card_ids": ["t_v0"]})
         self.assertEqual((revoked["is_superseded"], revoked["actor"], revoked["why"], revoked["evidence"]["head_sha"]),
-                         (False, "human", None, "b" * 40))
+                         (False, "owner", None, "b" * 40))
         self.assertEqual((forged["actor"], forged["evidence"]["panel_id"]), (None, "vp_abc"))
 
 

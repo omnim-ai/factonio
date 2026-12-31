@@ -1,3 +1,4 @@
+import { openReview, reviewItem } from './reviewFixture'
 // The Retry assessment step (served `retry_limit`): the rail's stage row before the Merge Gate (closed by default,
 // served label and sentence, opened detail), the closed Unit's one head line, the Retry-limit Needs-you entry (no
 // rail control, its links to the Unit and its Inspector step); the Inspector's step, panel, fix inventory, History
@@ -77,6 +78,7 @@ function serve(retry: unknown, items: unknown[] = retry === undefined ? [] : [IT
     const k = q.queryKey.slice(2).join('/')
     if (Object.hasOwn(byKey, k)) return ok(byKey[k])
     if (q.queryKey[3] === 'question' && q.queryKey[5] === 'e_0123456789ab') return ok(ITEM_ROW)
+    if (q.queryKey[3] === 'question') return ok(openReview(items, q.queryKey[5]))
     const f = String(q.queryKey[2])
     return q.queryKey[3] !== 'item' && Object.hasOwn(byFamily, f) ? ok(byFamily[f]) : LOADING
   } }
@@ -319,9 +321,8 @@ describe('a decision recorded here leaves the pending navigation while the reads
   const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
   const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
   const LAND = { ...choice('x'), kind: 'land_change', label: 'Land', endpoint: '/land-change', confirmation: 'none', pins: { repo: 'acme/api', change_id: 571, expected_head_sha: HEAD } }
-  const SIGN = { ...LAND, kind: 'countersign', label: 'Countersign', endpoint: '/countersign', confirmation: 'hold_or_sha', accepts_idempotency_key: true, pins: { ...LAND.pins, verify_card_ids: ['t_1'] },
-    inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
-  const SPECIAL = { ...SIGN, kind: 'countersign_specialists', pins: { ...LAND.pins, specialist_reviewer_ids: ['sec'], policy_revision: 'r' } }
+  const SIGN = reviewItem(WS).actions[0]!
+  const SPECIAL = reviewItem(WS, 'specialists').actions[0]!
   const gate = (id: string, kind: string, action: Rec, o: Rec = {}) => ({ ...ITEM_ROW, id, kind, title: id, sentence: id, reason: id, card_id: null, actions: [action], intervention: null, ...o })
   const http = (code: number) => () => Promise.reject({ status: code, body: { detail: { code: 'conflict', message: 'Refused.' } } })
   const recorded = () => ({ ok: true })
@@ -347,7 +348,7 @@ describe('a decision recorded here leaves the pending navigation while the reads
     expect(listed(atLocation(WORK, () => again(work)))).toEqual(['land:1'])
   })
 
-  /** Open the sidebar's one pending question and submit it: a click, or a countersign's reason and typed SHA. */
+  /** Open the pending question and submit the served action. */
   async function submit(pane: Mounted, action: Rec) {
     const id = String(askIds(again(pane))[0])
     const press = (act: string) => fire(find(askItem(again(pane), id), byAttr('data-action', act)))
@@ -356,26 +357,24 @@ describe('a decision recorded here leaves the pending navigation while the reads
     if (action['confirmation'] === 'none') press('run')
     else {
       press('open-confirm')
-      type('why', 'Accepted.')
-      press('type-sha')
-      type('sha', HEAD)
-      press('confirm-sha')
+      type('note', 'Accepted.')
+      press('confirm')
     }
     await settle()
   }
   const pointers = (m: Mounted) => findAll(again(m), n => hasCls('fc2-u-pointer')(n) || hasCls('fc2-rws-need')(n)).length
 
-  for (const [name, action] of [['Land', LAND], ['a countersign', SIGN], ['a specialist countersign', SPECIAL]] as const) {
+  for (const [name, action] of [['Land', LAND], ['accepting checks', SIGN], ['accepting specialists', SPECIAL]] as const) {
     test(`${name}: the inbox answering first gives the open Unit no pointer to it; an unrecorded or refused one, or a fresh read that still asks, does`, async () => {
-      const need = { item_id: 'ask:1', kind: action.kind === 'land_change' ? 'land_change' : 'review_rejection' }
-      const asked = gate(need.item_id, need.kind, action)
+      const need = { item_id: 'ask:1', kind: action.kind === 'land_change' ? 'land_change' : 'decision' }
+      const asked = gate(need.item_id, need.kind, { ...action }, { intervention: need.kind === 'decision' ? reviewItem(WS).intervention : null })
       for (const [post, sends, shows] of [[recorded, true, 0], [http(409), true, 1], [http(422), true, 1], [recorded, false, 1]] as const) {
         serve(null, [asked], { need, actions: [] })
         const { pane } = open(post, path => (path.startsWith(`/v2/workstreams/${WS}`) ? detail(null, { need, actions: [] }) : {}))
         again(pane)
         toggleUnit(pane)
         expect(pointers(pane)).toBe(0)
-        if (sends) await submit(pane, action)
+        if (sends) await submit(pane, { ...action })
         expect([pointers(pane), pane.posts().length]).toEqual([0, sends ? 1 : 0])
         serve(null, [], { need, actions: [] })
         expect(pointers(pane)).toBe(shows)

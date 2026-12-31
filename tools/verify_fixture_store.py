@@ -287,7 +287,7 @@ def spawn_evidence(ws: Workstream, rnd: Round) -> dict[str, Any]:
     t = rnd.target
     ev: dict[str, Any] = {
         "pr_number": t.pr_number, "target_mode": "local" if t.branch else "pr", "branch": t.branch,
-        "base_branch": t.base_branch if t.branch else None, "head_sha": t.head_sha,
+        "base_branch": t.base_branch if t.branch else None, "reviewed_base_branch": t.base_branch, "head_sha": t.head_sha,
         "verify_code_task_id": rnd.code[0], "verify_behavior_task_id": rnd.behavior[0], "code_model": None,
         "behavior_model": None, "blackbox_card_id": rnd.behavior[0], "blackbox_mode": "full",
         "rigor": "high" if rnd.panel_id else "standard", "harness_present": False}
@@ -396,4 +396,9 @@ def materialize(plan: Plan, owned: Owned) -> None:
         if ws.design_review:
             _review_design(ws, *ws.design_review)
     capture_gates(plan)
+    from factonio.orchestrator.decisions import finished
+    from factonio.orchestrator.review_questions import sync
+    for ws in plan.workstreams:
+        if ws.rounds:
+            sync(ws.name, finished)
     prove_seeded(owned, plan)

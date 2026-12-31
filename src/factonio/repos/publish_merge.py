@@ -29,7 +29,7 @@ from ..foundation.store_kanban import (
     task_workstream,
 )
 from ..trail import log_decision_once, trail_writable
-from ..trail.countersign import merged_landing
+from ..trail.change_receipts import merged_landing
 from ..foundation.validators import (
     is_full_sha,
     normalize_repo,
@@ -87,7 +87,6 @@ from .publish_verify import (
     HeadBinding as HeadBinding,
     TaskRuns as TaskRuns,
     card_header,
-    countersign_acceptance as countersign_acceptance,
     exact_head_proof,
     infer_merge_trail_context as infer_merge_trail_context,
     local_gate_refusal,

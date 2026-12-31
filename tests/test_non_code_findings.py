@@ -156,7 +156,7 @@ class TestOrchestratorRouting(unittest.TestCase):
         text = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
         verify = text.split("### 4. Isolated Parallel Verify", 1)[1].split("### 5. Merge Gate", 1)[0]
         for phrase in ("Non-code findings (any Verdict)", "scenario fix (Define amendment)", "verification fix",
-                       "then re-Verify", "never a Build Retry or countersign"):
+                       "then re-Verify", "never a Build Retry or acceptance"):
             self.assertIn(phrase, verify)
 
 

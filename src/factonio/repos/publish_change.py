@@ -32,7 +32,7 @@ from .git_ops import (
 from .pause_gate import delivery_held, forge_pause_refusal
 from .publish_body import read_confined_body_file
 from .publish_remote import check_base, git_read, push_commit, push_destination
-from .publish_verify import local_round_id, local_verification_refusal
+from .publish_verify import local_round_id, local_verification_refusal, local_verify_gate
 from .specialist_clearance import SpecialistClearance
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 
@@ -66,6 +66,17 @@ def _checkout(spec: str) -> tuple[Row, Path]:
     return entry, cwd
 
 
+def _review_refusal(d: Row, r: Row) -> tuple[str | None, Row]:
+    repo, branch, sha, base, ws = d["repo"], d["branch"], d["head"], d["base"], d["workstream"] or None
+    refusal, status = local_verification_refusal(repo, branch, sha, base, ws)
+    if refusal:
+        acceptance, outcome = local_verify_gate(repo, branch, sha, base, ws)
+        if acceptance and outcome.round_id == local_round_id(status, branch=branch, workstream=ws):
+            r["countersign_decision_id"] = acceptance
+            return None, status
+    return refusal, status
+
+
 def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance, *, proposing: bool = False) -> None:
     branch, sha, base, repo = d["branch"], d["head"], d["base"], d["repo"]
     ws = d["workstream"] or None
@@ -81,7 +92,7 @@ def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance, *, propos
     r["check"] = "unknown_remote"
     if d["remote"] not in git_read(cwd, "remote").splitlines():
         raise ValueError(f"remote {d['remote']!r} is not a configured git remote in {cwd}; refusing to push")
-    refusal, status = local_verification_refusal(repo, branch, sha, base, ws)
+    refusal, status = _review_refusal(d, r)
     r["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
     if not ws and not refusal and "initial" not in d and (d["agent"] or d["surface"] == "cli"):
         from .publish_verify import verified_workstream

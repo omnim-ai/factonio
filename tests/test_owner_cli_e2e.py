@@ -234,13 +234,11 @@ class TestWorkerContextRefusal(unittest.TestCase):
                                   capture_output=True, text=True, timeout=CLI_TIMEOUT, check=True)
             self.assertEqual(proc.stdout.strip(), "True")
 
-    def test_a_worker_marker_refuses_a_specialist_countersign_and_its_revoke_with_zero_mutations(self) -> None:
+    def test_a_worker_marker_refuses_accepting_and_taking_back_a_review_with_zero_mutations(self) -> None:
         with _hermes() as h:
             before = (_tree(h.data), _tree(h.repo))
-            sign = ("countersign", h.slug, "feat/x", "--expected-head-sha", "a" * 40, "--specialist", "sdk",
-                    "--policy-revision", "b" * 64, "--why", "accept", "--confirm")
-            for argv in (sign, ("countersign", h.slug, "feat/x", "--revoke", "d_0123456789ab", "--why", "no",
-                                "--confirm")):
+            for option in ("accept_review", "take_back"):
+                argv = ("decide", "e_0123456789ab", "--option", option, "--note", "Review.")
                 code, res = h.run(*argv, HERMES_KANBAN_TASK="t_probe")
                 self.assertEqual((code, res["ok"]), (1, False), (argv, res))
                 self.assertIn("owner-only", res["error"], argv)

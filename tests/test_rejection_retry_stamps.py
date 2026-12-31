@@ -142,7 +142,7 @@ class _Rule(_Base):
 
 
 class TestReviewRejectionStampRule(_Rule, fresh._PanelBoard):
-    KIND, SIGN, WS, REPO, UNIT, HEAD = ("review_rejection", "countersign", fresh.WS, fresh.REPO, fresh.UNIT,
+    KIND, SIGN, WS, REPO, UNIT, HEAD = ("decision", "accept_review", fresh.WS, fresh.REPO, fresh.UNIT,
                                         fresh.HEAD)
 
     def setUp(self) -> None:
@@ -168,7 +168,7 @@ class TestReviewRejectionStampRule(_Rule, fresh._PanelBoard):
 
 
 class TestSpecialistRejectionStampRule(_Rule, fresh._SpecialistBoard):
-    KIND, SIGN, WS, REPO, UNIT, HEAD = ("specialist_rejection", "countersign_specialists", v2s.WS, v2s.lg.REPO,
+    KIND, SIGN, WS, REPO, UNIT, HEAD = ("decision", "accept_review", v2s.WS, v2s.lg.REPO,
                                         fresh.SPECIALIST_UNIT, v2s.SHA)
 
     def setUp(self) -> None:
@@ -180,7 +180,7 @@ class TestSpecialistRejectionStampRule(_Rule, fresh._SpecialistBoard):
         return self._client()
 
     def start(self) -> None:
-        v2s.lg._finish(v2s.lg._round(v2s.POLICY)["sdk"], "reject", "sdk")
+        v2s.lg._finish(v2s.lg._round(v2s.POLICY, unit=self.UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
 
     def build(self, body: str, meta: Optional[dict[str, Any]] = None) -> str:
         from hermes_cli import kanban_db as kb

@@ -20,6 +20,7 @@ _ACTIONS = {
     "retry_limit": ("Starting the repair", "the next Card has not been confirmed"),
     "promise_change": ("Continuing the amendment", "the Card has not been released"),
     "worker_question": ("Letting the worker continue with your answer", "the Card has not been released"),
+    "retry_specialist": ("Starting the new specialist attempt", "it could not be started"),
 }
 
 

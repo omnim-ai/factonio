@@ -138,11 +138,29 @@ def extras(conn: Any, card: str, index: int, n: int, ws_index: int, change: int,
         snapshot(change, "merged" if ws_index < 5 else "open")
 
 
+def seed_review(ws: str, change: int, card: str, retry: str | None) -> None:
+    """The synthetic completions bypass hooks. Seed their questions outside the measured process too."""
+    from factonio import ledger
+    from factonio.orchestrator.review_questions import _data
+
+    review = {"repo": "synthetic/app", "head_sha": f"{change:040x}", "base_branch": "main", "round_id": f"d_{change:012x}",
+              "verify_card_ids": [card], "verdicts": {card: "reject"}, "panel_id": None, "consensus": None}
+    facts = {"repository": review["repo"], "slug": "synthetic-app", "unit": "example", "round": review["round_id"],
+             "change_id": change, "scope": "built_in", "after": "", "before_publication": False, "reruns": {},
+             "review": review, "card_id": card, "findings": ["Code Check · Rejected: Synthetic finding."]}
+    events = [ledger.New("decision.asked", "system", _data(facts, ""))]
+    if retry:
+        events.append(ledger.New("decision.withdrawn", "system", {"reason": "A repair started.", "successor": retry},
+                                 cause=ledger.PREVIOUS))
+    ledger.append(ws, lambda _: events)
+
+
 def seed_workstream(conn: Any, ws: str, count: int, ws_index: int, index: int,
                     expected: dict[str, int], smoke: bool, phases: list[str]) -> int:
     from hermes_cli import kanban_db as kb
     parent: str | None = None
     change = index + 1
+    failed = ""
     for n in range(count):
         phase = phases[index]
         retry = not smoke and ws_index == 6 and n == 3
@@ -153,12 +171,19 @@ def seed_workstream(conn: Any, ws: str, count: int, ws_index: int, index: int,
         parents = [parent] if parent and phase.startswith("verify") else []
         if ws_index >= expected["listed"]:
             parents = []
+        body = text(size_at(index, expected["cards"], 512, 4582, 7814, 10000, 1.5))
+        if retry or (not smoke and ws_index < 7 and n == 0):
+            stamp = f"## Factonio Build Card\n- Repository: `synthetic/app`\n- Workstream: `{ws}`\n- Unit: `example`\n\n"
+            body = stamp + body[len(stamp):]
         card = kb.create_task(conn, title=f"[{phase}] Synthetic unit {n}", tenant=ws,
-                              assignee="factonio", workspace_kind="scratch", parents=parents,
-                              body=text(size_at(index, expected["cards"], 512, 4582, 7814, 10000, 1.5)))
+                              assignee="factonio", workspace_kind="scratch", parents=parents, body=body)
         rejected = not smoke and ws_index < 7 and n == 1
         metadata = metadata_for(phase, change, index, expected["cards"], rejected)
         finish_card(conn, card, metadata, running, index < round(expected["cards"] * 366 / 4310) - round(expected["cards"] * 5 / 4310))
+        if rejected:
+            failed = card
+        if retry or (rejected and ws_index != 6):
+            seed_review(ws, change, failed, card if retry else None)
         if build and not running:
             parent = card
         extras(conn, card, index, n, ws_index, change, expected, smoke)

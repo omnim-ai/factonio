@@ -60,14 +60,14 @@ class TestChild(unittest.TestCase):
         self.assertEqual(self.facts["trail_rows"], SIZE * workload.TRAIL_ROWS)
         self.assertGreaterEqual(self.facts["cards"], SIZE * workload.CARDS)
         for slug in ("acme-alpha", "acme-beta"):
-            for decision in ("spawn_verify", "publish_change", "land_change", "countersign_specialist"):
+            for decision in ("spawn_verify", "publish_change", "land_change", "review_rejected"):
                 self.assertGreater(self.facts["families"][f"{slug}:{decision}"], 0, (slug, decision))
 
     def test_the_control_reads_every_scenario_completely(self) -> None:
         found = self._child("_control", "--expected", json.dumps(self.facts))
         self.assertEqual({k for k, ok in found["valid"].items() if not ok}, set())
         self.assertEqual(set(found["review_states"]), {"blocked", "pass", "countersigned"})
-        self.assertEqual(set(found["review_actions"]), {"countersign_specialists", "revoke_countersign"})
+        self.assertEqual(set(found["review_actions"]), {"accept_review", "leave_review", "take_back"})
         self.assertGreater(found["history_rounds"], 0)
 
     def test_work_counts_one_history_pass_per_repository_and_family(self) -> None:

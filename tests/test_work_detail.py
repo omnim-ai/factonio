@@ -339,7 +339,7 @@ class TestReturnInChromium(unittest.TestCase):
                 break
             out["outlines"].append(ring)
         out["state"] = [page.evaluate(STATE_JS)]
-        page.evaluate("[...document.querySelectorAll('.fc2-work-detail [data-id=\"review_rejection-orchard-8200\"] [data-action=open-confirm]')].at(-1).click()")
+        page.evaluate("[...document.querySelectorAll('.fc2-work-detail [data-id=\"decision-0000000000008201\"] [data-action=open-confirm]')].at(0).click()")
         _wait(page, "document.querySelector('.fc2-work-detail textarea')")
         page.evaluate("document.querySelector('.fc2-work-detail textarea').focus()")
         page.send("Input.insertText", {"text": "half a reason"})

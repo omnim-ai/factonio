@@ -259,8 +259,8 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                                   _card(cid, "verify-code", "done", T0 + 100 * i + 10, pr=_pr(), parents=[bid],
                                         verdict=verdict)])
                     if with_cs and i < n - 1:
-                        rows.append({"id": f"d_cs{i}", "decision": "countersign_rejection", "actor": "cli",
-                                     "result": "countersigned", "is_superseded": False,
+                        rows.append({"id": f"d_cs{i}", "decision": "review_rejected", "actor": "owner",
+                                     "result": "accepted", "is_superseded": False,
                                      "ts": datetime.fromtimestamp(T0 + 100 * i + 20, timezone.utc).isoformat(),
                                      "evidence": {"schema_version": 1, "repo": "acme/api", "change_id": 7,
                                                   "head_sha": SHA, "verify_card_ids": [cid], "panel_id": None}})
@@ -326,8 +326,8 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
             cards.extend([_card(bid, "build", "done", T0, pr=pr),
                           _card(cid, "verify-code", "done", T0 + 10, pr=pr, parents=[bid], verdict="reject"),
                           _card(nxt, "build", "running", T0 + 1000, pr=pr)])
-            rows.append({"id": f"d_cs{i}", "decision": "countersign_rejection", "actor": "cli",
-                         "result": "countersigned", "is_superseded": False,
+            rows.append({"id": f"d_cs{i}", "decision": "review_rejected", "actor": "owner",
+                         "result": "accepted", "is_superseded": False,
                          "ts": datetime.fromtimestamp(T0 + 20, timezone.utc).isoformat(),
                          "evidence": {"schema_version": 1, "repo": "acme/api", "change_id": 7 + i,
                                       "head_sha": SHA, "verify_card_ids": [cid], "panel_id": None}})
@@ -393,8 +393,8 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                                        verdict=verdict))
                 cards.extend([_card("t_pass", phase, "done", T0 + n + 20, pr=_pr(), parents=["t_b"], verdict="pass"),
                               _card("t_next", "build", "ready", T0 + n + 30, pr=_pr())])
-                rows = [{"id": "d_cs0", "decision": "countersign_rejection", "actor": "cli",
-                         "result": "countersigned", "is_superseded": False,
+                rows = [{"id": "d_cs0", "decision": "review_rejected", "actor": "owner",
+                         "result": "accepted", "is_superseded": False,
                          "ts": datetime.fromtimestamp(T0 + 15, timezone.utc).isoformat(),
                          "evidence": {"schema_version": 1, "repo": "acme/api", "change_id": 7,
                                       "head_sha": SHA, "verify_card_ids": ["t_c0"], "panel_id": None}}]

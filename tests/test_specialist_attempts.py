@@ -335,13 +335,27 @@ class _Home(cst._SpecialistFixture):
         _set_repo_field("acme-sample", specialist_reviewers=TWO)
 
     def round(self, sdk: str = "pass", api: str = "pass", **kw: Any) -> dict[str, str]:
-        cards = lg._round(TWO, **kw)
+        cards = lg._round(TWO, reviewed_base_branch="main", **kw)
         for rid, verdict in (("sdk", sdk), ("api", api)):
             lg._finish(cards[rid], verdict, rid, findings=[] if verdict == "pass" else [f"{rid} finding"])
         return cards
 
-    def sign(self, *ids: str, **kw: Any) -> dict[str, Any]:
-        return self._sign(specialist_reviewer_ids=list(ids), policy_revision=lg._revision(TWO), **kw)
+    def offered(self) -> Any:
+        from tests._review import pending
+        [asked] = pending("t-sp", "specialist")
+        return asked
+
+    def sign(self, *ids: str) -> dict[str, Any]:
+        from tests._review import answer
+        from factonio.ledger.reviews import review_rows
+        asked = self.offered()
+        ev = asked.data["facts"]["review"]
+        self.assertEqual(ev["policy_revision"], lg._revision(TWO))
+        self.assertCountEqual([r["id"] for r in ev["reviewers"]], ids)
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=SHA):
+            receipt = answer(asked)
+        self.assertFalse(receipt["replayed"])
+        return next(r for r in review_rows(specialists=True) if r["id"] == receipt["decision_id"])
 
     def state(self) -> str:
         return str(lg._review(CHANGE)["state"])
@@ -387,7 +401,7 @@ class TestControllingAttemptGates(_Home):
 
     def test_an_advisory_replacement_shows_and_never_blocks_or_unsigns(self):
         self.round(sdk="reject")
-        signed = self.sign("sdk")["countersign"]["id"]
+        signed = self.sign("sdk")["id"]
         for verdict in (None, "reject"):
             card = rerun("maint")
             if verdict:
@@ -707,9 +721,9 @@ class TestCountersignGeneration(_Home):
         lg._finish(card, "pass", "api")  # pass -> pass: the failing set, Cards and Verdicts are those the owner signed
         review = lg._review(CHANGE)
         self.assertEqual((review["state"], review["countersign_id"], review["failing_reviewer_ids"]), ("blocked", None, ["sdk"]))
-        again = self.sign("sdk", specialist_generation=review["generation"])["countersign"]
+        again = self.sign("sdk")
         self.assertEqual([(a["id"], a["attempt"]) for a in again["evidence"]["attempts"]], [("api", 2), ("sdk", 1)])
-        self.assertEqual((again["evidence"]["schema_version"], self.state()), (2, "countersigned"))
+        self.assertEqual((again["decision"], self.state()), ("review_rejected", "countersigned"))
         lg._finish(rerun("api"), "pass", "api")
         self.assertEqual(self.state(), "blocked")  # and the new signature covers only the attempts it names
 
@@ -720,87 +734,84 @@ class TestCountersignGeneration(_Home):
         self.assertEqual(self.state(), "blocked")
 
     def test_a_confirmation_never_carries_over_to_replacement_evidence(self):
-        from factonio.repos.countersign import CountersignConflictError
+        from tests._review import answer
+        from factonio.ledger.questions import Conflict
+        from factonio.ledger.reviews import review_rows
+        from factonio.orchestrator.decisions import decide
+        from factonio.verification.decision_host import Caller
 
         self.round(sdk="reject")
-        with self.assertRaises(CountersignConflictError):
-            self.sign("sdk", specialist_generation="sg1_" + "0" * 32)  # nothing was rerun
-        lg._finish(rerun("sdk"), "reject", "sdk")
-        current = lg._review(CHANGE)["generation"]
-        for seen in (None, "sg1_" + "0" * 32):
-            with self.subTest(seen=seen), self.assertRaisesRegex(CountersignConflictError, "was rerun") as ctx:
-                self.sign("sdk", specialist_generation=seen)
-            self.assertEqual(ctx.exception.expected["specialist_generation"], current)
-        for bad in ("sg1_x", "", 5, True):
+        old = self.offered()
+        caller = Caller("desktop", False, (), True)
+        for bad in ("sg1_" + "0" * 32, "sg1_x", "", 5, True):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                self.sign("sdk", specialist_generation=bad)
-        self.assertEqual(cst.TestCountersignLandFlow._rows("countersign_specialist"), [])
-        self.assertTrue(self.sign("sdk", specialist_generation=current)["ok"])
+                decide(old.stream, old.id, "accept_review", "ok", bad, caller)
+        lg._finish(rerun("sdk"), "reject", "sdk")
+        current = self.offered()
+        self.assertNotEqual(current.id, old.id)
+        with self.assertRaises(Conflict):
+            answer(old)
+        self.assertEqual(review_rows(specialists=True), [])
+        self.assertEqual(self.sign("sdk")["evidence"], current.data["facts"]["review"])
 
     def test_a_rerun_accepted_while_the_countersign_is_checked_refuses_it(self):
-        from factonio.repos import countersign
+        from tests._review import answer
+        from factonio.ledger.questions import Conflict
+        from factonio.ledger.reviews import review_rows
+        from factonio.orchestrator import review_questions
 
-        real = countersign.countersign_expectation
+        real = review_questions.specialist_review
         for reviewer, refused in (("maint", False), ("api", True)):
             with self.subTest(reviewer=reviewer):
                 self.setUp()
                 self.round(sdk="reject")
+                asked = self.offered()
 
                 def raced(*args: Any, rid: str = reviewer, **kw: Any) -> Any:
                     rerun(rid)
                     return real(*args, **kw)
 
-                with mock.patch.object(countersign, "countersign_expectation", raced), \
-                        self.assertRaisesRegex(countersign.CountersignConflictError, "while this countersign was checked") \
-                        if refused else contextlib.nullcontext():
-                    self.assertTrue(self.sign("sdk")["ok"])
-                self.assertEqual(len(cst.TestCountersignLandFlow._rows("countersign_specialist")), 0 if refused else 1)
+                with (mock.patch.object(review_questions, "specialist_review", raced),
+                      mock.patch.object(review_questions, "live_repair_head", return_value=SHA),
+                      self.assertRaises(Conflict) if refused else contextlib.nullcontext()):
+                    self.assertFalse(answer(asked)["replayed"])
+                self.assertEqual(len(review_rows(specialists=True)), 0 if refused else 1)
 
     def test_every_owner_surface_carries_the_generation_it_showed(self):
-        from factonio.projections import specialists
+        from factonio.ledger.questions import Conflict
+        from tests._review import answer
 
         self.round(sdk="reject")
-
-        def pins() -> dict[str, Any]:
-            request = {"live_head": SHA, "change_id": 21, "target_base": "main"}
-            [action] = specialists.review_actions(lg._review(CHANGE), request, slug="acme-sample")
-            return dict(action["pins"])
-
-        self.assertNotIn("specialist_generation", pins())  # an earlier client keeps the pins it knows
-        old = lg._review(CHANGE)
+        prior, old = self.offered(), lg._review(CHANGE)
+        self.assertIsNone(old["generation"])
         new = rerun("sdk")
         lg._finish(new, "reject", "sdk")
-        now = lg._review(CHANGE)
-        self.assertEqual(pins()["specialist_generation"], now["generation"])
-        self.assertLessEqual({row_of(old, "sdk")["card_id"], new}, specialists._roster_cards(now))
-        cli = functools.partial(cst.TestSpecialistCountersignCli._cli, self)  # type: ignore[arg-type]
-        argv = (REPO, "21", "--expected-head-sha", SHA, "--specialist", "sdk", "--policy-revision", lg._revision(TWO),
-                "--why", "ok", "--confirm")
-        code, res = cli(*argv)
-        self.assertEqual(code, 1)
-        self.assertIn(f"specialist_generation '{now['generation']}'", res["error"])
-        code, res = cli(*argv, "--specialist-generation", now["generation"])
-        self.assertEqual((code, self.state()), (0, "countersigned"), res)
-        code, res = cli(REPO, "21", "--revoke", res["countersign"]["id"], "--specialist-generation", now["generation"],
-                        "--why", "x", "--confirm")
-        self.assertIn("--revoke takes only", res["error"])
+        now, current = lg._review(CHANGE), self.offered()
+        self.assertNotEqual(now["generation"], old["generation"])
+        self.assertLessEqual({row_of(old, "sdk")["card_id"], new}, {a["card_id"] for a in row_of(now, "sdk")["attempts"]})
+        self.assertEqual(current.data["facts"]["review"]["reviewers"][0]["card_id"], new)
+        with self.assertRaises(Conflict):
+            answer(prior)
+        self.sign("sdk")
+        self.assertEqual(self.state(), "countersigned")
+        self.assertEqual([o["id"] for o in self.offered().data["options"]], ["take_back"])
 
     def test_evidence_with_attempts_is_strict(self):
-        from factonio.trail import countersign as cs
+        from factonio.ledger.reviews import review_acceptance_id
 
-        reviewers = cst._SP_EVIDENCE["reviewers"]
-        first = reviewers[0]
-        named = [{"id": first["id"], "attempt": 2, "card_id": first["card_id"]}, {"id": "zz", "attempt": 1, "card_id": "t_zz"}]
-        good = cs.build_specialist_countersign_evidence(**{**cst._SP_EVIDENCE, "reviewers": [first], "attempts": named})
-        self.assertTrue(cs.specialist_countersign_covers(cst._sp_row(evidence=good), good))
-        old = cs.build_specialist_countersign_evidence(**{**cst._SP_EVIDENCE, "reviewers": [first]})
-        self.assertFalse(cs.specialist_countersign_covers(cst._sp_row(evidence=old), good))
-        self.assertFalse(cs.specialist_countersign_covers(cst._sp_row(evidence={**good, "schema_version": 1}), good))
-        self.assertFalse(cs.specialist_countersign_covers(cst._sp_row(evidence={**good, "attempts": None}), good))
-        for bad in ([], named[1:], [named[0], named[0]], [{**named[0], "card_id": "t_other"}], [{**named[0], "attempt": True}],
-                    [{**named[0], "attempt": 0}], [{**named[0], "extra": 1}], "x"):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                cs.build_specialist_countersign_evidence(**{**cst._SP_EVIDENCE, "reviewers": [first], "attempts": bad})
+        self.round(sdk="reject")
+        lg._finish(rerun("sdk"), "reject", "sdk")
+        row = self.sign("sdk")
+        good = row["evidence"]
+        self.assertEqual(review_acceptance_id([row], good), row["id"])
+        named = good["attempts"]
+        self.assertIsNone(review_acceptance_id([row], {k: v for k, v in good.items() if k != "attempts"}))
+        self.assertIsNone(review_acceptance_id([row], dict(good, schema_version=1)))
+        for bad in (None, [], named[1:], [named[0], named[0]], [{**named[0], "card_id": "t_other"}, named[1]],
+                    [{**named[0], "attempt": True}, named[1]], [{**named[0], "attempt": 0}, named[1]],
+                    [{**named[0], "extra": 1}, named[1]], "x"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(review_acceptance_id([row], dict(good, attempts=bad)))
 
 
 class TestReservedRecords(_Home):

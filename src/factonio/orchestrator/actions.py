@@ -15,7 +15,7 @@ from ..foundation.store_kanban import gate_state, open_board_ro, resolve_kanban_
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
 from ..repos import Publication
-from . import Repair, WorkerRelease, guarded_resume
+from . import Repair, SpecialistAttempt, WorkerRelease, guarded_resume
 from ..runtime.decision_host import keyed_route
 
 
@@ -29,6 +29,10 @@ class Action(Protocol):
     def told(self) -> str: ...  # how it ended, for the session that asked; empty when there is nothing to add
 
 
+# A successful host call can outlive a failed receipt write. Retry only the write while this process lives.
+_delivered: set[str] = set()
+
+
 class Notice:
     question: dict[str, Any] | None = None
 
@@ -39,10 +43,10 @@ class Notice:
         self.kind = next((e.data["kind"] for e in events if e.id == self.decision.cause and e.type == "decision.asked"), None)
 
     def look(self) -> str:
-        return "send"
+        return "done" if self.request.id in _delivered else "send"
 
     def confirmed(self) -> None:
-        pass
+        _delivered.add(self.request.id)
 
     def told(self) -> str:
         return ""
@@ -79,6 +83,7 @@ def _revision(request: Event, events: list[Event]) -> Action:
 
 _HANDLERS: dict[str, Callable[[Event, list[Event]], Action]] = {
     "plan": _revision, "design": _revision, "worker_question": WorkerRelease,
+    "retry_specialist": SpecialistAttempt,
     "tell_session": Notice, "publish": Publication, "retry_limit": Repair, "promise_change": Repair,
 }
 
@@ -142,6 +147,7 @@ def claimed(request: Event) -> dict[str, Any]:
         writes.append(notice(asked, told, str(request.cause)))
     if not ledger.append(request.stream, lambda history: writes if request in ledger.outstanding(history) else []):
         raise ledger.LedgerUnavailable("Cannot confirm the action's receipt.")
+    _delivered.discard(request.id)
     return action.result
 
 

@@ -805,7 +805,7 @@ class TestRepoRoundsIndex(unittest.TestCase):
         for change, result, base in product((21, 1, 22, [21], None), ("published", "refused"), ("main", "release")):
             rows.append({"id": f"d_{len(rows)}", "decision": "publish_change", "result": result, "evidence": {
                 "change_id": change, "branch": "feat/a", "head_sha": SHA, "base_branch": base}})
-        rows.insert(9, {"id": "d_cs", "decision": "countersign_specialist", "evidence": {}})
+        rows.insert(9, {"id": "e_cs", "decision": "review_rejected", "evidence": {"round_id": rows[0]["id"]}})
         index = sg.RepoRounds(rows)
         targets: list[dict[str, Any]] = [{"pr_number": 21}, {"pr_number": 1}, {"pr_number": 22}, {"pr_number": 23},
                                          {"branch": "feat/a"}, {"branch": "feat/b"}, {"branch": "feat/a", "pr_number": 21}]
@@ -818,7 +818,8 @@ class TestRepoRoundsIndex(unittest.TestCase):
             found[json.dumps(target)] = [by_id[i]["evidence"]["pr_number"] for i in expected]
         self.assertEqual(sorted(set(map(str, found['{"pr_number": 21}']))), ["21", "21.0", "None"])  # linked too
         self.assertEqual(set(map(str, found['{"branch": "feat/a"}'])), {"None"})
-        self.assertEqual([r["id"] for r in index.countersigns], ["d_cs"])
+        self.assertEqual([r["id"] for r in index.countersigns_for([(rows[0], None)])], ["e_cs"])
+        self.assertEqual(index.countersigns_for([(rows[1], None)]), [])
 
 
 class TestGatesObeyTheSpecialistReview(unittest.TestCase):

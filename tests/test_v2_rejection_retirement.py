@@ -1,6 +1,6 @@
 """Issue #639 Unit 1: a newer round of the same stamped Unit retires an older rejection even when the two rounds were
 grouped apart (an untargeted retry, a new Change). While the newer Build is queued or running the old
-``review_rejection`` / ``specialist_rejection`` is ``handled`` with its Countersign disabled by the retry; once that
+``built_in`` / ``specialist`` is ``handled`` with its Countersign disabled by the retry; once that
 Build stops, the old one asks for nothing. Pure `workstreams.project_view` + `inbox.workstream_items`: the detail's
 ``needs_you_count`` and the inbox items agree for every case."""
 
@@ -11,6 +11,7 @@ import unittest
 from datetime import datetime, timezone
 from typing import Any
 
+from tests import _review
 from tests import test_v2_workstreams as fx
 from factonio.projections import inbox
 from factonio.projections import workstreams as ws
@@ -48,22 +49,23 @@ def _view(cards: list[dict[str, Any]], gates: list[dict[str, Any]] | None = None
     Build Card among ``cards`` (whatever its status) as the Workstream's ``builds`` (`card_memo.build_stamps`)."""
     meta = {"change_gates": gates if gates is not None else [_gate(7)], **(meta or {})}
     builds = [c for c in cards if c["phase"] == "build"]
-    return ws.project_view(fx._facts(cards, meta=meta, **{"repo_policies": POLICIES, "builds": builds, **kw}))
+    return _review.projected(fx._facts(cards, meta=meta, **{"repo_policies": POLICIES, "builds": builds, **kw}))
 
 
-def _rejections(view: ws.WorkstreamView, kind: str = "review_rejection") -> dict[Any, dict[str, Any]]:
+def _rejections(view: ws.WorkstreamView, kind: str = "built_in") -> dict[Any, dict[str, Any]]:
     items = inbox.workstream_items(view)
     assert view[0]["needs_you_count"] == sum(1 for i in items if i["needs_you"])  # list / detail / inbox agree
-    return {i["unit_key"]: i for i in items if i["kind"] == kind}
+    return {i["unit_key"]: i for i in items if i["kind"] == "decision"
+            and ("specialist" in i["title"]) == (kind == "specialist")}
 
 
-def _sign(item: dict[str, Any], kind: str = "countersign") -> dict[str, Any]:
-    [sign] = [a for a in item["actions"] if a["kind"] == kind]
+def _sign(item: dict[str, Any], kind: str = "accept_review") -> dict[str, Any]:
+    [sign] = [a for a in item["actions"] if a["kind"] == "decide" and a["pins"]["option"] == kind]
     return sign
 
 
 class TestReviewRejectionRetirement(unittest.TestCase):
-    def assert_handled(self, item: dict[str, Any], reason: str, kind: str = "countersign") -> None:
+    def assert_handled(self, item: dict[str, Any], reason: str, kind: str = "accept_review") -> None:
         sign = _sign(item, kind)
         self.assertEqual((item["lane"], item["needs_you"], sign["enabled"], sign["disabled_reason"]),
                          ("handled", False, False, reason))
@@ -91,7 +93,7 @@ class TestReviewRejectionRetirement(unittest.TestCase):
                 self.assertEqual(_rejections(view), {})
                 self.assertEqual(view[0]["needs_you_count"], 0)
                 [unit] = [u for u in view[0]["units"] if u["key"] == KEY7]
-                self.assertEqual([a["kind"] for a in unit["actions"] if a["kind"] == "countersign"], [])
+                self.assertEqual([a["kind"] for a in unit["actions"] if a["pins"].get("option") == "accept_review"], [])
                 self.assertEqual(len(unit["rounds"]), 1)  # history stays
 
     def test_a_new_change_retires_the_old_one_and_its_own_rejection_prompts_only_for_its_round(self):
@@ -99,8 +101,9 @@ class TestReviewRejectionRetirement(unittest.TestCase):
         new = _rejected(number=8, at=T0 + 100, prefix="t_n", head=HEAD8)
         items = _rejections(_view([*_rejected(), *new], gates))
         self.assertEqual(list(items), ["pr:acme/api#8"])
-        self.assertEqual((items["pr:acme/api#8"]["lane"], _sign(items["pr:acme/api#8"])["pins"]["change_id"]),
-                         ("needs_you", 8))
+        self.assertEqual((items["pr:acme/api#8"]["lane"], items["pr:acme/api#8"]["card_id"]),
+                         ("needs_you", "t_n_vc"))
+        self.assertIn(HEAD8[:8], items["pr:acme/api#8"]["title"])
         passed = [*new[:2], {**new[1], "id": "t_n_vc2", "created_at": T0 + 120, "verdict": "pass"}, new[2]]
         view = _view([*_rejected(), *passed], gates)
         self.assertEqual(_rejections(view), {})  # the new review passed: the old rejection stays retired
@@ -170,11 +173,11 @@ class TestReviewRejectionRetirement(unittest.TestCase):
         for status, lane in (("done", "needs_you"), ("running", "needs_you")):
             with self.subTest(status):  # the retry predates the fresh rejection: it never retires it
                 item = _rejections(_view([*_rejected(), _retry(status), *fresh]))[KEY7]
-                self.assertEqual((item["lane"], _sign(item)["enabled"], _sign(item)["pins"]["verify_card_ids"]),
+                self.assertEqual((item["lane"], _sign(item)["enabled"], [item["card_id"]]),
                                  (lane, True, ["t_f_vc"]))
         item = _rejections(_view([*_rejected(), _retry("done"), *fresh, _retry(at=T0 + 300, cid="t_r3")]))[KEY7]
         self.assert_handled(item, "Retry 3 of 4 is running")
-        self.assertEqual(_sign(item)["pins"]["verify_card_ids"], ["t_f_vc"])
+        self.assertEqual([item["card_id"]], ["t_f_vc"])
         late = {**_rejected()[2], "id": "t_vb_late", "created_at": T0 + 12, "verdict": "reject"}
         self.assertEqual(_rejections(_view([*_rejected(), late, _retry("done")])), {})  # late result: still retired
 
@@ -208,14 +211,14 @@ class TestSpecialistRejectionRetirement(unittest.TestCase):
     def test_a_required_specialist_rejection_follows_the_same_retirement(self):
         passed = [*({**c, "verdict": "pass"} for c in _rejected()), _roster()]
         reviews = _review_facts()
-        [item] = _rejections(_view(passed, specialist_reviews=reviews), "specialist_rejection").values()
-        self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["enabled"]), ("needs_you", True))
-        item = _rejections(_view([*passed, _retry("ready")], specialist_reviews=reviews), "specialist_rejection")[KEY7]
-        sign = _sign(item, "countersign_specialists")
+        [item] = _rejections(_view(passed, specialist_reviews=reviews), "specialist").values()
+        self.assertEqual((item["lane"], _sign(item, "accept_review")["enabled"]), ("needs_you", True))
+        item = _rejections(_view([*passed, _retry("ready")], specialist_reviews=reviews), "specialist")[KEY7]
+        sign = _sign(item, "accept_review")
         self.assertEqual((item["lane"], item["needs_you"], sign["enabled"], sign["disabled_reason"]),
                          ("handled", False, False, "Retry 2 of 4 is running"))
         view = _view([*passed, _retry("done")], specialist_reviews=reviews)
-        self.assertEqual((_rejections(view, "specialist_rejection"), view[0]["needs_you_count"]), ({}, 0))
+        self.assertEqual((_rejections(view, "specialist"), view[0]["needs_you_count"]), ({}, 0))
         [unit] = [u for u in view[0]["units"] if u["key"] == KEY7]
         self.assertEqual((unit["specialist_review"]["state"], unit["specialist_review"]["actions"]), ("blocked", []))
 
@@ -228,13 +231,13 @@ class TestSpecialistRejectionRetirement(unittest.TestCase):
             for status in ("done", "running"):
                 with self.subTest(name, status=status):
                     view = _view([*passed, *extra, _retry(status)], specialist_reviews=reviews)
-                    item = _rejections(view, "specialist_rejection")[KEY7]
-                    self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["enabled"]),
+                    item = _rejections(view, "specialist")[KEY7]
+                    self.assertEqual((item["lane"], _sign(item, "accept_review")["enabled"]),
                                      ("needs_you", True))
         view = _view([*passed, _roster(T0 + 200, "t_sp2"), _retry("done"), _retry(at=T0 + 300, cid="t_r3")],
                      specialist_reviews=_review_facts(T0 + 200, "d_r2", "t_sp2"))
-        item = _rejections(view, "specialist_rejection")[KEY7]
-        self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["disabled_reason"]),
+        item = _rejections(view, "specialist")[KEY7]
+        self.assertEqual((item["lane"], _sign(item, "accept_review")["disabled_reason"]),
                          ("handled", "Retry 3 of 4 is running"))
 
 
@@ -247,8 +250,8 @@ class TestSameSecondBoardOrder(unittest.TestCase):
     def _cases(self) -> dict[str, tuple[list[dict[str, Any]], dict[str, Any], str, str]]:
         reviewed = [{**c, "seq": i} for i, c in enumerate(_rejected())]  # the round's first card: t_vc, seq 1
         passed = [*({**c, "verdict": "pass"} for c in reviewed), _roster(seq=3)]
-        return {"review_rejection": (reviewed, {}, "countersign", "t_vc"),
-                "specialist_rejection": (passed, {"specialist_reviews": _review_facts()}, "countersign_specialists",
+        return {"built_in": (reviewed, {}, "accept_review", "t_vc"),
+                "specialist": (passed, {"specialist_reviews": _review_facts()}, "accept_review",
                                          "t_sp1")}
 
     def test_a_retry_inserted_after_the_round_in_the_same_second_retires_it(self):
@@ -290,16 +293,16 @@ def _reviews(*numbers: int) -> dict[str, Any]:
 
 
 def _unit_cards(unit: str, number: int, kind: str) -> list[dict[str, Any]]:
-    """Unit ``unit``'s rejected round on Change ``number``: a ``review_rejection`` panel, or a passing panel plus the
-    roster Card of its ``specialist_rejection`` (`_reviews`)."""
+    """Unit ``unit``'s rejected round on Change ``number``: a ``built_in`` panel, or a passing panel plus the
+    roster Card of its ``specialist`` (`_reviews`)."""
     cards = _rejected(unit=unit, number=number, prefix=f"t_{number}")
-    if kind == "review_rejection":
+    if kind == "built_in":
         return cards
     pr = {"repo": "acme/api", "number": number, "head_sha": SHA}
     return [*({**c, "verdict": "pass"} for c in cards), {**_roster(cid=f"t_sp{number}"), "pr": pr}]
 
 
-KINDS = {"review_rejection": "countersign", "specialist_rejection": "countersign_specialists"}
+KINDS = {"built_in": "accept_review", "specialist": "accept_review"}
 
 
 class TestRetirementFollowsTheUnitsOwnBuilds(unittest.TestCase):
@@ -307,7 +310,7 @@ class TestRetirementFollowsTheUnitsOwnBuilds(unittest.TestCase):
     groups them (t_77acb4bf#1, t_5910ec8e#1)."""
 
     def _view(self, kind: str, cards: list[dict[str, Any]], numbers: tuple[int, ...]) -> dict[Any, tuple[Any, ...]]:
-        kw = {"specialist_reviews": _reviews(*numbers)} if kind == "specialist_rejection" else {}
+        kw = {"specialist_reviews": _reviews(*numbers)} if kind == "specialist" else {}
         view = _view(cards, [_gate(n) for n in numbers], **kw)
         return {k: (i["lane"], i["needs_you"], _sign(i, KINDS[kind])["enabled"], view[0]["needs_you_count"])
                 for k, i in _rejections(view, kind).items()}
@@ -381,7 +384,7 @@ class TestRetirementWorkIsLinear(unittest.TestCase):
     (t_77acb4bf#2): doubling independent Units at most doubles the Workstream card visits made by the projection's
     action modules."""
 
-    WATCHED = frozenset({"factonio.projections.workstream_actions", "factonio.projections.specialists"})
+    WATCHED = frozenset({"factonio.projections.workstream_actions", "factonio.projections.specialists", "factonio.projections.workstreams"})
 
     def _visits(self, n: int) -> int:
         import sys
@@ -397,8 +400,8 @@ class TestRetirementWorkIsLinear(unittest.TestCase):
 
         numbers = tuple(range(1, 2 * n, 2))
         cards = [c for i, k in enumerate(numbers) for c in
-                 _unit_cards(f"u{k}", k, ("review_rejection", "specialist_rejection")[i % 2])]
-        view = ws.project_view(fx._facts(Counted(cards), meta={"change_gates": [_gate(k) for k in numbers]},
+                 _unit_cards(f"u{k}", k, ("built_in", "specialist")[i % 2])]
+        view = _review.projected(fx._facts(Counted(cards), meta={"change_gates": [_gate(k) for k in numbers]},
                                          repo_policies=POLICIES, specialist_reviews=_reviews(*numbers[1::2])))
         self.assertEqual(view[0]["needs_you_count"], n)  # every independent rejection stays actionable
         return visits[0]

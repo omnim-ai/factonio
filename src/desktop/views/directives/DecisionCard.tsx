@@ -8,11 +8,13 @@ import { getQuestion, parseV2Error, v2Key } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
 import { focusIsFree, holdsFocus } from '../../components/actionParts'
 import { marked } from '../../components/Marked'
+import { Disclosure } from '../../components/Disclosure'
+import type { Keep } from '../../components/Disclosure'
 import type { InboxItemV2 } from '../../types/api.generated'
 
 type Place = 'rail' | 'page' | 'insp' | 'chat'
-interface Props { ctx: PluginContext; question: unknown; place?: Place; focus?: unknown }
-interface Target { ctx: PluginContext; id: string; place: Place; focus: unknown }
+interface Props { ctx: PluginContext; question: unknown; place?: Place; focus?: unknown; keep?: Keep | undefined }
+interface Target { ctx: PluginContext; id: string; place: Place; focus: unknown; keep: Keep | undefined }
 const MISSING = 'This question is not available here.'
 const valid = (id: unknown): id is string => typeof id === 'string' && /^e_[0-9a-f]{12}$/.test(id)
 const questionKind = (item: InboxItemV2) => ['decision', 'reply_blocked', 'merge_only_limit'].includes(item.kind)
@@ -42,8 +44,8 @@ export function DepartedQuestions({ ctx, items, place, children, submitted }: { 
 }
 
 /** Validate before mounting even the status query. Ignore all other transcript attributes. */
-export function DecisionCard({ ctx, question, place = 'chat', focus }: Props) {
-  return valid(question) ? <Question key={question} ctx={ctx} id={question} place={place} focus={focus} /> : <span>{MISSING}</span>
+export function DecisionCard({ ctx, question, place = 'chat', focus, keep }: Props) {
+  return valid(question) ? <Question key={question} ctx={ctx} id={question} place={place} focus={focus} keep={keep} /> : <span>{MISSING}</span>
 }
 
 function useQuestionRead(ctx: PluginContext, id: string) {
@@ -65,13 +67,21 @@ function Question(props: Target) {
   const { executor, busy, press, query } = read
   const cardRef = useRef<HTMLElement | null>(null)
   const resultRef = useRef<HTMLDivElement | null>(null)
-  const ready = !!press && !busy && (query.isError || query.data !== undefined)
+  // Next can hit the end of a short rail while only the loading line is mounted.
+  // Finish aligning the focused heading once the question has its real height.
+  const loaded = query.data !== undefined
+  useEffect(() => {
+    if (place !== 'rail' || !loaded || press) return
+    const heading = cardRef.current?.ownerDocument?.activeElement
+    if (heading?.matches('[data-action="toggle-item"]') && heading.closest('.fc2-item')?.contains(cardRef.current)) heading.scrollIntoView({ block: 'start' })
+  }, [loaded, place, press])
+  const ready = !!press && !busy && (query.isError || loaded || !!press.recorded)
   useEffect(() => {
     const from = pressed.get(executor)
     if (!ready || !from || from.id !== id || from.place !== place) return
     if (place === 'chat' && from.source !== cardRef) return
     focusResult(cardRef.current, resultRef.current)
-  }, [executor, id, place, ready, press])
+  }, [executor, id, place, ready, press, loaded]) // the read that follows a recorded answer draws the result anew
   return <section ref={cardRef} className="fc2-root fc2-yt fc2-question" aria-label="Owner question" onClickCapture={e => {
     if ((e.target as HTMLElement).closest('[data-action="confirm"]')) pressed.set(executor, { id, place, source: cardRef })
   }}>
@@ -157,15 +167,20 @@ function Content(props: Target & ResultProps) {
 
 const withheld = (item: InboxItemV2, read: Read) => read.press && !item.actions.some(a => a.enabled)
 
-function Details({ ctx, place, focus, item, read, resultRef }: Target & ResultProps & { item: InboxItemV2 }) {
+function Explanation({ id, keep, why }: Pick<Target, 'id' | 'keep'> & { why: string }) {
+  const text = <div className="fc2-iv-pre">{marked(why, true)}</div>
+  return keep ? <Disclosure id={`fc2-why-${id}`} summary="Why this needs a decision" defaultOpen keep={keep}>{text}</Disclosure> : text
+}
+
+function Details({ ctx, place, focus, item, read, resultRef, id, keep }: Target & ResultProps & { item: InboxItemV2 }) {
   const iv = item.intervention
   if (!iv?.headline) return <span>{MISSING}</span>
   const open = item.needs_you && !iv.answer && !read.press?.recorded
   return <>
     <span key="ws" className="fc2-help">{marked([item.repo, item.workstream].filter(Boolean).join(' · '))}</span>
     <h3 key="h" className="fc2-yt-h">{marked(iv.headline)}</h3>
-    {open && iv.why ? <div key="why" style={{ whiteSpace: 'pre-line' }}>{marked(iv.why)}</div> : null}
-    <div key="result" ref={resultRef} tabIndex={-1} role="status" data-part="question-result" style={{ whiteSpace: 'pre-line' }}>{marked(result(item, read))}</div>
+    {open && iv.why ? <Explanation key="why" id={id} keep={keep} why={iv.why} /> : null}
+    <div key="result" ref={resultRef} tabIndex={-1} className="fc2-iv-pre" role="status" data-part="question-result">{marked(result(item, read), true)}</div>
     {open ? <>
       <Choices ctx={ctx} item={item} place={place} focus={focus} />
       {withheld(item, read) ? <CheckAgain read={read} failed /> : null}
@@ -173,7 +188,7 @@ function Details({ ctx, place, focus, item, read, resultRef }: Target & ResultPr
   </>
 }
 
-function Choices({ ctx, item, place, focus }: Omit<Target, 'id'> & { item: InboxItemV2 }) {
+function Choices({ ctx, item, place, focus }: Omit<Target, 'id' | 'keep'> & { item: InboxItemV2 }) {
   const reasons = item.actions.flatMap(a => !a.enabled && a.disabled_reason ? [a.disabled_reason] : [])
   return <>
     {[...new Set(reasons)].map(reason => <p key={reason}>{marked(reason)}</p>)}

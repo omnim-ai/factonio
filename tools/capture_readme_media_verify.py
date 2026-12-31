@@ -66,9 +66,9 @@ const vPanel = (lanes, consensus, expected, o = {}) => ({ id: VPANEL, consensus,
 const codeLane = (model, status, verdict, from, secs) => vLane(`t_41c5${model === 'gpt' ? 'a' : 'b'}`, 'verify-code', status, model, verdict, from, secs);
 const behaviorLane = (model, status, verdict, from, secs) => vLane(`t_41d5${model === 'gpt' ? 'a' : 'b'}`, 'verify-behavior', status, model, verdict, from, secs);
 const PASSED = [codeLane('gpt', 'done', 'pass', 1090, 134), behaviorLane('gpt', 'done', 'pass', 1088, 186)];
-const NEED_ID = `review_rejection:${V2_REPO}:41`;
-const NEED_ITEM = { ...railItem(NEED_ID, 'review_rejection', true, 'Panel rejected PR #41', { workstream: VW, unit_key: VU, context: 'Restore the search filter',
-  sentence: 'All four lanes rejected PR #41 and its retries are spent; decide how it continues.' }), lane: 'needs_you' };
+const NEED_ITEM = reviewQuestion('0041', { workstream: VW, unit_key: VU, card_id: 't_c41' },
+  'Panel rejected PR #41', 'AI review rejected', 'All four lanes rejected PR #41 and its retries are spent; decide how it continues.');
+const NEED_ID = NEED_ITEM.id;
 /** Each scene: its unit summary fields and its served detail fields. */
 const VERIFY = {
   pending: () => ({ unit: { state: 'gate_wait', badge: 'Pending', tone: 'muted', status_line: 'AI Verification · 2 of 4 lanes decided' },
@@ -80,7 +80,7 @@ const VERIFY = {
   disagreement: () => ({ unit: { state: 'attention', badge: 'Rejected', tone: 'bad', status_line: 'Rejected · a lane disagrees' },
     lanes: [...PASSED, codeLane('grok', 'done', 'reject', 1085, 108), behaviorLane('grok', 'done', 'pass', 1084, 167)], consensus: 'reject', ai: 'fail', aiTo: 902, gate: true,
     panel: { has_disagreement: true, dissent_lead: 'grok: clearing the query drops the saved filter instead of restoring it.' } }),
-  failure: () => ({ unit: { state: 'needs_input', badge: 'Needs you', tone: 'warn', status_line: 'Rejected', need: { item_id: NEED_ID, kind: 'review_rejection' } },
+  failure: () => ({ unit: { state: 'needs_input', badge: 'Needs you', tone: 'warn', status_line: 'Rejected', need: { item_id: NEED_ID, kind: 'decision' } },
     lanes: [codeLane('gpt', 'done', 'reject', 1090, 134), behaviorLane('gpt', 'done', 'reject', 1088, 186), codeLane('grok', 'done', 'reject', 1085, 108),
       behaviorLane('grok', 'done', 'reject', 1084, 167)], consensus: 'reject', ai: 'fail', aiTo: 902, gate: true, need: true }),
   missing: () => ({ unit: { state: 'attention', badge: 'Inconclusive', tone: 'warn', status_line: 'Inconclusive · 1 lane missing' },
@@ -119,7 +119,7 @@ function verifyState(name) {
     rounds: [...EARLIER, vRound(5, [NEWEST_BUILD, ...s.lanes], 1500, null)], panel, actions: [...(panel ? [RECHECK] : []), ...(s.gate ? [REFRESH] : [])] };
   const status = s.need ? 'needs_you' : s.unit.state === 'done' ? 'waiting' : s.ai === 'fail' || s.ai === 'warn' ? 'attention' : s.unit.state === 'running' ? 'in_progress' : 'waiting';
   const ws = railWs(VW, 'Search filters', status, [unit], { needs_you_count: s.need ? 1 : 0, framing: { define: 'done', design: 'done' },
-    needs: s.need ? [{ item_id: NEED_ID, kind: 'review_rejection', title: NEED_ITEM.title, unit_key: VU }] : [] });
+    needs: s.need ? [{ item_id: NEED_ID, kind: 'decision', title: NEED_ITEM.title, unit_key: VU }] : [] });
   return { list: { ...railList('session', [ws]), ...(s.more ? { has_more: true, next_cursor: 'c1', total_count: 51 } : {}) }, detail: railDetail(ws, { [key]: { served, wall: 9000 } }), inbox: railInbox('session', s.need ? [NEED_ITEM] : []) };
 }
 
@@ -130,7 +130,9 @@ export function verifyScene(scene) {
   if (!String(scene ?? '').startsWith('verify-') || !Object.hasOwn(VERIFY, name)) return undefined;
   const { list, detail, inbox } = verifyState(name);
   const details = { [`/v2/workstreams/${VW}`]: detail };
-  const answer = (route, query = '') => sceneRoute(route, query, { list: () => list, details, inbox: rescoped(inbox), taxonomy: VERIFY_TAXONOMY });
+  const question = name === 'failure' ? questionRoutes(NEED_ITEM, () => {}) : null;
+  const answer = (route, query = '') => question && route === '/status' ? { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'v2_question', 'decide'] }
+    : question?.(route) ?? sceneRoute(route, query, { list: () => list, details, inbox: rescoped(inbox), taxonomy: VERIFY_TAXONOMY });
   return { answer, stored: { 'rail.disclosure': railOpened([[VW, list.workstreams[0].units[0]]]), 'rail.filter': 'all' } };
 }
 /** `[verify-<name> <path>, [model, payload]]` for every verify scene path (validated like `V2_SCHEMAS`); `legacy` is

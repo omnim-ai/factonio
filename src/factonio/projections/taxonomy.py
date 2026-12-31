@@ -62,9 +62,6 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("spawn_arena", "Arena spawned", "lifecycle", "routine"),
     DecisionType("spawn_arena_judge", "Arena judge spawned", "lifecycle", "routine"),
     DecisionType("issue_intake_triage", "Issue triaged", "lifecycle", "routine"),
-    DecisionType("countersign_rejection", "Rejection countersigned", "human", "attention"),
-    DecisionType("dismiss_rejection", "Dismissed rejection", "human", "key"),
-    DecisionType("undo_rejection_dismissal", "Undid dismissal", "human", "key"),
     DecisionType("decision.made", "Owner answered", "human", "key"),
     DecisionType("merge_only_request", "Merge-only Build limit reached", "lifecycle", "attention"),
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
@@ -112,9 +109,9 @@ _CARD_PHASE_WORDS = {"define": "Define", "design": "Design", "build": "Build", "
 CARD_PHASES_LABELS: tuple[tuple[str, str], ...] = tuple((code, _CARD_PHASE_WORDS[code]) for code in CARD_PHASES)
 INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve commands"),
-    ("reply_blocked", "Blocked card"), ("review_rejection", "Rejected"),
+    ("reply_blocked", "Blocked card"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
-    ("specialist_rejection", "Specialist rejection"), ("retry_assessment", "Retry assessment"),
+    ("retry_assessment", "Retry assessment"),
     ("plan_decision", "Plan approval"), ("merge_only_limit", "Merge-only limit"), ("decision", "Owner question"),
     ("stuck", "Action delayed"),
 )

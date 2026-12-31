@@ -683,15 +683,17 @@ class TestServedReads(sp._Home):
         self.assertEqual(_statuses(alone)[:3], ["pass", "skipped", "fail"])
 
     def test_no_acceptance_or_withdrawal_shows_in_a_past_round_and_the_current_one_shows_what_is_in_force(self):
-        from factonio.repos import countersign
-        from tests.test_countersign import _FakeForge, _SpecialistFixture
+        from tests._review import answer, pending
 
         def sign() -> None:
-            self.signed = _SpecialistFixture._sign(expected_head_sha=lg.SHA)["countersign"]["id"]
+            with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=lg.SHA):
+                [asked] = pending("t-sp", "specialist")
+                self.signed = answer(asked)["decision_id"]
 
         def withdraw() -> None:
-            with mock.patch.object(countersign, "repo_forge", _FakeForge()):
-                countersign.revoke_countersign(lg.REPO, 21, self.signed, why="no longer accepted", actor="cli")
+            with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=lg.SHA):
+                [asked] = pending("t-sp", "specialist")
+                answer(asked, "take_back", "no longer accepted")
 
         def shown() -> tuple[list[Any], bool]:
             side = self._sidebar()
@@ -704,7 +706,7 @@ class TestServedReads(sp._Home):
                                            ("accepted and withdrawn after", (), (sign, withdraw), False), ("never", (), (), False)):
             with self.subTest(name):
                 self.setUp()
-                cards = lg._round(lg.POLICY)
+                cards = lg._round(lg.POLICY, reviewed_base_branch="main")
                 lg._finish(cards["sdk"], "reject", "sdk", findings=["removed Client.close"])
                 lg._finish(cards["maint"], "pass", "maint")
                 accepted = False
@@ -726,7 +728,7 @@ class TestServedReads(sp._Home):
 class TestAcceptedVerdict(unittest.TestCase):
     def test_an_accepted_ai_rejection_shows_in_the_current_round_and_never_in_a_past_one(self):
         def row(at: float) -> dict[str, Any]:
-            return {"id": "d_cs", "decision": "countersign_rejection", "actor": "cli", "result": "countersigned", "is_superseded": False,
+            return {"id": "d_cs", "decision": "review_rejected", "actor": "owner", "result": "accepted", "is_superseded": False,
                     "ts": _iso(at), "evidence": {"schema_version": 1, "repo": "acme/api", "change_id": 7, "head_sha": SHA,
                                                  "verify_card_ids": ["t_vc"], "panel_id": None}}
 

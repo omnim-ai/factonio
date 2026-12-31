@@ -22,6 +22,7 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
+from tests import _review
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
 from tests._repo_fixtures import published_bases
 from tests.test_v2_foundation import _design_question
@@ -191,19 +192,21 @@ class TestStatusAndActions(unittest.TestCase):
     def test_rejection_countersign_and_retry_reason(self):
         cards = _verified_pr_unit()
         cards[1].update(verdict="reject")
-        unconfirmed = ws.project_workstream(_facts(cards))  # no stored Change state: never needs you
+        unconfirmed = _review.projected(_facts(cards))[0]
         self.assertEqual((unconfirmed["status"], unconfirmed["needs_you_count"]), ("attention", 0))
-        detail = ws.project_workstream(_facts(cards, meta=OPEN))
+        view = _review.projected(_facts(cards, meta=OPEN))
+        detail = view[0]
         unit = detail["units"][0]
         self.assertEqual((unit["state"], unit["badge"], detail["status"], detail["needs_you_count"]),
                          ("attention", "Rejected", "needs_you", 1))
-        sign = _kinds(unit)["countersign"]
+        sign = _review.choice(view)
         self.assertTrue(sign["enabled"])
-        self.assertEqual(sign["pins"], {"repo": "acme-api", "change_id": 7, "expected_head_sha": SHA,
-                                        "verify_card_ids": ["t_vc"], "workstream": "ws-a"})
+        [q] = view[1]["questions"]
+        self.assertEqual((q["slug"], q["change_id"], q["card_id"], sign["pins"]["stream"]), ("acme-api", 7, "t_vc", "ws-a"))
+        self.assertEqual(sign["pins"]["digest"], _review.question("t_vc", "acme/api", "acme-api", 7, SHA)["digest"])
         retry = [*cards, _card("t_b2", "build", "running", T0 + 30, pr=_pr(), completed_at=None)]
-        detail = ws.project_workstream(_facts(retry))
-        sign = _kinds(detail["units"][0])["countersign"]
+        view = _review.projected(_facts(retry))
+        detail, sign = view[0], _review.choice(view)
         self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
         self.assertEqual((detail["status"], detail["needs_you_count"]), ("in_progress", 0))
         self.assertEqual(ws.retry_reason(3, None), "Retry 3 is running")
@@ -211,32 +214,29 @@ class TestStatusAndActions(unittest.TestCase):
     def test_countersigned_unit_offers_revoke(self):
         cards = _verified_pr_unit()
         cards[1].update(verdict="reject")
-        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
-               "result": "countersigned", "is_superseded": False, "actor": "human",
-               "evidence": {"repo": "acme/api", "change_id": 7, "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
-        detail = ws.project_workstream(_facts(cards, meta={"governing_trail": [row]}))
+        row = _review.acceptance(7, SHA, ["t_vc"])
+        view = _review.projected(_facts(cards, meta={**OPEN, "governing_trail": [row]}))
+        detail = view[0]
         unit = detail["units"][0]
         self.assertEqual((unit["state"], unit["countersign"]), ("countersigned", {"id": "d_cs1", "panel_id": None}))
-        revoke = _kinds(unit)["revoke_countersign"]
-        self.assertEqual(revoke["pins"], {"repo": "acme-api", "change_id": 7, "revoke": "d_cs1"})
+        revoke = _review.choice(view, "take_back")
+        self.assertEqual(revoke["pins"]["digest"], _review.question("t_vc", "acme/api", "acme-api", 7, SHA, after="accept_review")["digest"])
 
     def test_countersign_and_revoke_need_a_registered_repository(self):
         cards = _verified_pr_unit()
         cards[1].update(verdict="reject")
-        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
-               "result": "countersigned", "is_superseded": False, "actor": "human",
-               "evidence": {"repo": "acme/api", "change_id": 7, "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
+        row = _review.acceptance(7, SHA, ["t_vc"])
         for name, extra in {"unregistered": {"registered_repo": None},
                             "other repo": {"meta": {"repo": "zeta/web"}}}.items():
             with self.subTest(name):
-                detail = ws.project_workstream(_facts(cards, **extra))
-                self.assertNotIn("countersign", _kinds(detail["units"][0]))
+                detail, attention = _review.projected(_facts(cards, **extra))
+                self.assertFalse(attention.get("questions"))
                 self.assertEqual((detail["status"], detail["needs_you_count"]), ("attention", 0))
                 signed = _facts(cards, **{**extra, "meta": {**extra.get("meta", {}), "governing_trail": [row]}})
-                self.assertNotIn("revoke_countersign", _kinds(ws.project_workstream(signed)["units"][0]))
-        other = ws.project_workstream(_facts(cards, meta={"repo": "zeta/web"}, repo_policies={"acme/api": (
+                self.assertFalse(_review.projected(signed)[1].get("questions"))
+        _, other = _review.projected(_facts(cards, meta={"repo": "zeta/web"}, repo_policies={"acme/api": (
             "ask", "squash", "acme-registered")}))
-        self.assertEqual(_kinds(other["units"][0])["countersign"]["pins"]["repo"], "acme-registered")
+        self.assertEqual(other["questions"][0]["slug"], "acme-registered")
 
     def test_an_open_audit_finding_never_needs_you_and_is_served_as_audit_count(self):
         audit = [{"id": "d_1", "workstream": "ws-a"}, {"id": "d_2", "workstream": "ws-a"}]
@@ -330,7 +330,7 @@ class TestStatusAndActions(unittest.TestCase):
 
     def test_refresh_gate_and_recheck_panel_follow_the_open_change_and_the_served_panel(self):
         cards = _verified_pr_unit(panel_id=PANEL)
-        detail = ws.project_workstream(_facts(cards, meta={"change_gates": [_gate()]}, gate_targets=[_target()]))
+        detail, _ = _review.projected(_facts(cards, meta=OPEN, gate_targets=[_target()]))
         unit = detail["units"][0]
         refresh, recheck = _kinds(unit)["refresh_gate"], _kinds(unit)["recheck_panel"]
         self.assertEqual((refresh["endpoint"], refresh["pins"], refresh["confirmation"], refresh["enabled"]),
@@ -557,33 +557,28 @@ class TestRepoScopedUnits(unittest.TestCase):
                  _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="reject"),
                  _card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
                        verdict="pass")]
-        sign = _kinds(ws.project_workstream(_facts(cards))["units"][0])["countersign"]
-        self.assertEqual((sign["enabled"], sign["pins"]["change_id"]), (True, "feat-x"))
-        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
-               "result": "countersigned", "is_superseded": False, "actor": "human",
-               "evidence": {"repo": "acme/api", "change_id": "feat-x", "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
-        unit = ws.project_workstream(_facts(cards, meta={"governing_trail": [row]}))["units"][0]
-        self.assertEqual(unit["state"], "countersigned")
-        self.assertEqual(list(_kinds(unit)), ["revoke_countersign"])
-        self.assertEqual(_kinds(unit)["revoke_countersign"]["pins"],
-                         {"repo": "acme-api", "change_id": "feat-x", "revoke": "d_cs1"})
+        view = _review.projected(_facts(cards))
+        self.assertEqual((_review.choice(view)["enabled"], view[1]["questions"][0]["change_id"]), (True, "feat-x"))
+        row = _review.acceptance("feat-x", SHA, ["t_vc"])
+        view = _review.projected(_facts(cards, meta={"governing_trail": [row]}))
+        self.assertEqual(view[0]["units"][0]["state"], "countersigned")
+        self.assertEqual(_review.choice(view, "take_back")["pins"]["digest"],
+                         _review.question("t_vc", "acme/api", "acme-api", "feat-x", SHA, after="accept_review")["digest"])
 
     def test_local_unit_pins_its_targets_slug_not_the_workstream_repository(self):
         local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
         cards = [_card("t_b1", "build", "done", T0, local_target=local),
                  _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="reject")]
-        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
-               "result": "countersigned", "is_superseded": False, "actor": "human",
-               "evidence": {"repo": "acme/api", "change_id": "feat-x", "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
+        row = _review.acceptance("feat-x", SHA, ["t_vc"])
         home = {"meta": {"repo": "zeta/web"}, "registered_repo": "zeta-web"}
         for policies, slug in (({"acme/api": ("ask", "squash", "acme-registered")}, "acme-registered"),
                                ({"acme/api": ("ask", "squash", None)}, None), ({}, None)):
             with self.subTest(policies=policies):
-                fresh = ws.project_workstream(_facts(cards, repo_policies=policies, **home))["units"][0]
-                signed = ws.project_workstream(_facts(cards, repo_policies=policies, registered_repo="zeta-web",
-                                                      meta={"repo": "zeta/web", "governing_trail": [row]}))
-                pins = [_kinds(u).get(k, {}).get("pins", {}).get("repo")
-                        for u, k in ((fresh, "countersign"), (signed["units"][0], "revoke_countersign"))]
+                pins = []
+                for rows in ([], [row]):
+                    _, facts = _review.projected(_facts(cards, repo_policies=policies, registered_repo=home["registered_repo"],
+                                                        meta={"repo": "zeta/web", "governing_trail": rows}))
+                    pins.append(next((q["slug"] for q in facts.get("questions", ())), None))
                 self.assertEqual(pins, [slug, slug])
 
 
@@ -629,16 +624,17 @@ class TestFailClosedVerdictsAndCountersign(unittest.TestCase):
     def test_countersign_follows_the_settled_failing_set_not_the_badge(self):
         blocked = [_card("t_b1", "build", "blocked", T0, pr=_pr(), block_kind="transient"),
                    _card("t_vc", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="inconclusive")]
-        detail = ws.project_workstream(_facts(blocked, meta=OPEN))
+        view = _review.projected(_facts(blocked, meta=OPEN))
+        detail = view[0]
         unit = detail["units"][0]
         self.assertEqual(unit["badge"], "Blocked")
-        self.assertEqual((_kinds(unit)["countersign"]["enabled"], detail["needs_you_count"]), (True, 1))
+        self.assertEqual((_review.choice(view)["enabled"], detail["needs_you_count"]), (True, 1))
         open_lane = _verified_pr_unit()
         open_lane[1].update(verdict="reject")
         open_lane[2].update(status="running", verdict=None, completed_at=None)
-        detail = ws.project_workstream(_facts(open_lane))
+        detail, attention = _review.projected(_facts(open_lane))
         self.assertEqual((detail["units"][0]["badge"], detail["needs_you_count"]), ("Rejected", 0))
-        self.assertNotIn("countersign", _kinds(detail["units"][0]))
+        self.assertFalse(attention.get("questions"))
 
 
 class TestUnitTimersAndHostRoots(unittest.TestCase):
@@ -695,29 +691,29 @@ class TestRejectedRoundsNeverLand(unittest.TestCase):
     def test_mixed_verdict_round_needs_you_to_countersign_and_never_lands(self):
         for (name, order), gates in ((o, g) for o in self.ORDERS.items() for g in ([], [_gate()])):
             with self.subTest(order=name, gate=bool(gates)):
-                detail = ws.project_workstream(_facts(self._round(order), meta={"change_gates": gates}))
+                view = _review.projected(_facts(self._round(order), meta={"change_gates": gates}))
+                detail = view[0]
                 unit = detail["units"][0]
                 self.assertEqual((unit["state"], unit["badge"], unit["spine"][2], unit["countersign"]),
                                  ("attention", "Rejected", "fail", None))
                 self.assertEqual((detail["status"], detail["needs_you_count"]),  # an open Change only
                                  ("needs_you", 1) if gates else ("attention", 0))
-                self.assertTrue(_kinds(unit)["countersign"]["enabled"])
+                self.assertTrue(_review.choice(view)["enabled"])
                 self.assertFalse(_kinds(unit).get("land_change", {"enabled": False})["enabled"])
 
     def test_countersigned_round_with_or_without_a_gate_and_landing_when_green(self):
         for name, order in self.ORDERS.items():
             cards = self._round(order, behavior="reject")
             ids = sorted(c["id"] for c in cards[1:])
-            row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
-                   "result": "countersigned", "is_superseded": False, "actor": "human",
-                   "evidence": {"repo": "acme/api", "change_id": 7, "head_sha": SHA, "verify_card_ids": ids}}
+            row = _review.acceptance(7, SHA, ids)
             for gates in ([], [_gate()]):
                 with self.subTest(order=name, gate=bool(gates)):
-                    detail = ws.project_workstream(_facts(cards, meta={"governing_trail": [row], "change_gates": gates}))
+                    view = _review.projected(_facts(cards, meta={"governing_trail": [row], "change_gates": gates}))
+                    detail = view[0]
                     unit = detail["units"][0]
                     self.assertEqual((unit["state"], unit["countersign"]), ("countersigned",
                                                                             {"id": "d_cs1", "panel_id": None}))
-                    self.assertTrue(_kinds(unit)["revoke_countersign"]["enabled"])
+                    self.assertTrue(_review.choice(view, "take_back")["enabled"])
                     land = _kinds(unit)["land_change"]
                     self.assertEqual(land["enabled"], bool(gates), land["disabled_reason"])
                     self.assertEqual(unit["merge_state"], "ready" if gates else "not_started")
@@ -772,9 +768,9 @@ class TestServedUnitTruth(unittest.TestCase):
 
     def test_the_closed_badge_vocabulary_keeps_ok_for_merged_only(self):
         word = wu.unit_word
-        self.assertEqual(word("Countersigned", "muted", "merged", "merged"), ("Merged", "ok"))
+        self.assertEqual(word("Accepted", "muted", "merged", "merged"), ("Merged", "ok"))
         self.assertEqual(word("Passed", "ok", "ready", "open"), ("Ready to merge", "info"))
-        self.assertEqual(word("Countersigned", "muted", "held", "open"), ("Held", "warn"))
+        self.assertEqual(word("Accepted", "muted", "held", "open"), ("Held", "warn"))
         self.assertEqual(word("Waiting on CI", "warn", "checking", "open"), ("Checking", "info"))
         self.assertEqual(word("Pending", None, "held", "open"), ("Verifying", "info"))
         self.assertEqual(word("Passed", "ok", "not_started", None), ("Verifying", "info"))
@@ -1004,8 +1000,8 @@ class TestUnitEnrichments(unittest.TestCase):
             (unit("done", change={**pr, "change_id": "feat-x"}), item("land_change"), "Land change"),
             (unit("needs_input"), item("reply_blocked", context="Which queue?"), "Blocked card"),
             (unit("gate_wait", checks=ci), item("publish_change"), "Publish change"),
-            (unit("attention"), item("review_rejection", False, "Retry 2 of 3 is running"), "Retry 2 of 3 is running"),
-            (unit("attention"), item("review_rejection", False), "Rejected"),
+            (unit("attention"), item("decision", False, "Retry 2 of 3 is running"), "Retry 2 of 3 is running"),
+            (unit("attention"), item("decision", False), "Rejected"),
             (unit("gate_wait", checks=ci), None, "Waiting on CI · CI 5/7"),
             (unit("gate_wait"), None, "Waiting on CI"),
             (unit("running", rounds=cards(("build", "running"))), None, "Build · opus"),
@@ -1022,14 +1018,14 @@ class TestUnitEnrichments(unittest.TestCase):
             (unit("queued"), None, "Queued"),
             (unit("merged"), None, "Merged"),
             (unit("attention"), None, "Rejected"),
-            (unit("attention"), item("review_rejection", False, "  "), "Rejected"),
+            (unit("attention"), item("decision", False, "  "), "Rejected"),
         ]
         for case, hit, want in cases:
             with self.subTest(want=want):
                 self.assertEqual(ws.status_line(case, hit), want)
-        long = ws.status_line(unit("attention"), item("review_rejection", False, "x" * 300))
+        long = ws.status_line(unit("attention"), item("decision", False, "x" * 300))
         self.assertTrue(0 < len(long) <= ws.STATUS_LINE_MAX and long.startswith("x"), long)
-        self.assertEqual(ws.status_line(unit("attention", badge=" "), item("review_rejection", False, " ")), "attention")
+        self.assertEqual(ws.status_line(unit("attention", badge=" "), item("decision", False, " ")), "attention")
 
     def test_framing_cards_are_the_unit_less_define_and_design_cards_oldest_first(self):
         cards = [_card("t_ds", "design", "running", T0 + 1), _card("t_df", "define", "done", T0),
@@ -1058,8 +1054,8 @@ class TestUnitEnrichments(unittest.TestCase):
     def test_summary_needs_must_be_the_first_needs_you_items(self):
         cards = _verified_pr_unit()
         cards[1].update(verdict="reject")
-        detail = ws.project_workstream(_facts(cards, meta=OPEN))
-        need = {"item_id": "review_rejection-0", "kind": "review_rejection", "title": "x", "unit_key": None}
+        detail, _ = _review.projected(_facts(cards, meta=OPEN))
+        need = {"item_id": "decision-0", "kind": "decision", "title": "x", "unit_key": None}
         _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(detail, [need]))
         for needs in ([], [need, need]):
             with self.subTest(n=len(needs)), self.assertRaises(ValueError):

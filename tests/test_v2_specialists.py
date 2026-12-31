@@ -1,5 +1,5 @@
 """`/v2` specialist reviews (#471 Unit 6, `projections/specialists.py`): a Unit's ``specialist_review`` on
-`GET /v2/workstreams/{workstream}`, the ``specialist_rejection`` inbox item, the policy on `GET /v2/repos` /
+`GET /v2/workstreams/{workstream}`, the ``decision`` inbox item, the policy on `GET /v2/repos` /
 `GET /v2/repos/{slug}` and the `GET /status` capability.
 
 Reviews are decided by `repos.specialist_gate` (the one evidence reader the gates use) over the request's read
@@ -24,13 +24,26 @@ from tests._env import PLUGIN_ROOT
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.projections import actions, memo  # noqa: E402
+from factonio.projections import memo  # noqa: E402
 from factonio.projections import specialists as sp  # noqa: E402
 
 API = fx.API
 SHA, OTHER = lg.SHA, lg.OTHER
 POLICY = lg.POLICY
 WS = "t-sp"
+
+from tests import _review
+
+
+def _asked(stream: str = WS) -> Any:
+    [asked] = _review.pending(stream, "specialist")
+    return asked
+
+
+def _answer(stream: str = WS, option: str = "accept_review") -> str:
+    with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=SHA):
+        return str(_review.answer(_asked(stream), option)["decision_id"])
+
 
 
 def _build(pr: int = 21, head: str = SHA) -> dict[str, Any]:
@@ -65,13 +78,16 @@ class _Home(unittest.TestCase):
         [unit] = res.json()["units"]
         return unit
 
-    def _inbox(self) -> list[dict[str, Any]]:
-        return [i for i in self._client().get(f"{API}/v2/inbox").json()["items"] if i["kind"] == "specialist_rejection"]
+    def _inbox(self, *, turn: bool = True) -> list[dict[str, Any]]:
+        """What the owner can answer; ``turn``: after the dispatcher looked again."""
+        if turn:
+            _review.pending(WS, "specialist")
+        return [i for i in self._client().get(f"{API}/v2/inbox").json()["items"] if i["kind"] == "decision" and i["actions"]]
 
 
 class TestUnitReview(_Home):
     def test_served_review_is_the_gate_decision_with_labels_tones_and_pins(self):
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk", findings=["removed <b>Client.close</b>"])
         review = self._unit()["specialist_review"]
         gate = lg._review({"pr_number": 21})
@@ -87,15 +103,17 @@ class TestUnitReview(_Home):
                          ("Rejected", "bad", "reject", ["removed <b>Client.close</b>"]))  # markup served as text
         self.assertEqual((rows["maint"]["label"], rows["maint"]["action"]), ("Running", None))
         self.assertEqual(rows["sdk"]["action"], "Address its findings and re-verify")
-        [act] = review["actions"]
-        self.assertEqual((act["kind"], act["endpoint"], act["enabled"]), ("countersign_specialists", "/countersign", True))
-        self.assertEqual(act["pins"], {"repo": "acme-sample", "change_id": 21, "expected_head_sha": SHA,
-                                       "specialist_reviewer_ids": ["sdk"], "policy_revision": lg._revision(POLICY),
-                                       "base_branch": "main"})
-        self.assertEqual([i["name"] for i in act["inputs"]], ["why"])
+        asked = _asked()
+        act = self._inbox()[0]["actions"][0]
+        self.assertEqual((act["kind"], act["endpoint"], act["enabled"]), ("decide", "/v2/decide", True))
+        self.assertEqual(act["pins"], {"stream": WS, "question": asked.id, "digest": asked.data["digest"], "option": "accept_review"})
+        f = asked.data["facts"]
+        self.assertEqual((f["slug"], f["change_id"], f["review"]["head_sha"], f["review"]["base_branch"],
+                          f["review"]["policy_revision"], f["card_id"]), ("acme-sample", 21, SHA, "main", lg._revision(POLICY), cards["sdk"]))
+        self.assertEqual([i["name"] for i in act["inputs"] if i["required"]], ["note"])
 
     def test_pending_and_unfinished_reviews_serve_no_countersign_and_no_inbox_item(self):
-        lg._round(POLICY)  # both reviewers still running
+        lg._round(POLICY, reviewed_base_branch="main")  # both reviewers still running
         review = self._unit()["specialist_review"]
         self.assertEqual((review["state"], review["countersignable"], review["actions"]), ("blocked", False, []))
         self.assertEqual({r["state"] for r in review["reviewers"]}, {"pending"})
@@ -114,7 +132,7 @@ class TestUnitReview(_Home):
         self.assertEqual(self._inbox(), [])
 
     def test_advisory_reject_alone_is_shown_and_never_gates(self):
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "pass", "sdk")
         lg._finish(cards["maint"], "reject", "maint", findings=["duplicated parser"])
         review = self._unit()["specialist_review"]
@@ -135,7 +153,7 @@ class TestUnitReview(_Home):
     def test_a_roster_without_a_current_policy_stays_visible_and_blocks_as_stale(self):
         from tests._repo_fixtures import _set_repo_field
 
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "pass", "sdk")
         _set_repo_field("acme-sample", specialist_reviewers=[])  # the last required reviewer removed
         review = self._unit()["specialist_review"]
@@ -148,7 +166,7 @@ class TestUnitReview(_Home):
 
         home = os.environ["HERMES_HOME"]
         leak, safe = f"see {home}/plugin-data/factonio/repos.json for details", "removed Client.close"
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk", findings=[leak, safe], reason=f"read {home}/notes")
         lg._finish(cards["maint"], "pass", "maint", findings=[safe])
         argv = ("specialists", "status", lg.REPO, "--change", "21", "--base-branch", "main")
@@ -165,7 +183,7 @@ class TestUnitReview(_Home):
                          ("[redacted]", lg._revision(POLICY)))
 
     def test_late_advisory_result_stays_under_the_round_and_head_it_reviewed(self):
-        older = lg._round(POLICY)
+        older = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(older["sdk"], "pass", "sdk")
         _snapshot(head=OTHER)
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b2",
@@ -183,7 +201,7 @@ class TestUnitReview(_Home):
     def test_reviews_read_the_lent_snapshots_once_per_repository(self):
         from factonio.repos import specialist_gate as sg
 
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk")
         _snapshot(pr=22)
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build(pr=22)])
@@ -206,7 +224,7 @@ class TestUnitReview(_Home):
             _snapshot(pr=pr)
             for _ in range(rounds - 1):
                 lg._round(POLICY, pr=pr, ids={})
-            lg._finish(lg._round(POLICY, pr=pr)["sdk"], "reject", "sdk")
+            lg._finish(lg._round(POLICY, pr=pr, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         memo.clear()
         client = fx._client()[1]
         served = []
@@ -225,7 +243,7 @@ class TestUnitReview(_Home):
         from factonio.repos import specialist_gate
         from tests._repo_fixtures import _set_repo_field
 
-        lg._round(POLICY)
+        lg._round(POLICY, reviewed_base_branch="main")
         with mock.patch.object(specialist_gate, "load_runs_by_task", side_effect=OSError("disk")):
             review = self._unit()["specialist_review"]
         self.assertEqual((review["state"], review["actions"]), ("blocked", []))
@@ -241,37 +259,27 @@ class TestUnitReview(_Home):
         self.assertIn("policy is invalid", review["reason"])
 
     def test_countersigned_review_serves_only_the_revoke_pinned_to_its_record(self):
-        from factonio.repos import countersign as cs
-        from tests.test_countersign import _FakeForge
-
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
-        act = self._unit()["specialist_review"]["actions"][0]
-        with mock.patch.object(cs, "repo_forge", _FakeForge()):
-            row = cs.countersign_specialists(lg.REPO, act["pins"]["change_id"], expected_head_sha=SHA,
-                                             specialist_reviewer_ids=act["pins"]["specialist_reviewer_ids"],
-                                             policy_revision=act["pins"]["policy_revision"], why="accepted",
-                                             actor="cli")["countersign"]
+        signed = _answer()
         review = self._unit()["specialist_review"]
         self.assertEqual((review["state"], review["label"], review["countersign_id"]),
-                         ("countersigned", "Countersigned", row["id"]))
-        self.assertEqual([(a["kind"], a["pins"]) for a in review["actions"]],
-                         [("revoke_countersign", {"repo": "acme-sample", "change_id": 21, "revoke": row["id"]})])
-        self.assertEqual(self._inbox(), [])
+                         ("countersigned", "Accepted", signed))
+        [item] = self._inbox()
+        self.assertFalse(item["needs_you"])
+        self.assertEqual([a["pins"]["option"] for a in item["actions"]], ["take_back"])
+        self.assertEqual(_asked().cause, signed)
 
     def test_only_an_open_change_serves_the_countersign_its_post_accepts(self):
-        from factonio.repos import countersign as cs
-        from tests.test_countersign import _FakeForge
-
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk")
-        [act] = self._unit()["specialist_review"]["actions"]
-        self.assertEqual((act["kind"], act["enabled"]), ("countersign_specialists", True))
-        body = {**act["pins"], "why": "accepted", "confirmed": True}
-        with mock.patch.object(cs, "repo_forge", _FakeForge(state="open", head=SHA)):
-            posted = self._client().post(f"{API}/countersign", json=body)
+        act = self._inbox()[0]["actions"][0]
+        self.assertEqual((act["pins"]["option"], act["enabled"]), ("accept_review", True))
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=SHA):
+            posted = self._client().post(f"{API}/v2/decide", json={**act["pins"], "note": "Mine.", "confirmed": True})
         self.assertEqual(posted.status_code, 201, posted.text)
-        cs.revoke_countersign(lg.REPO, 21, posted.json()["countersign"]["id"], why="reconsidered", actor="cli")
+        _answer(option="take_back")
+        body = {**self._inbox()[0]["actions"][0]["pins"], "note": "Mine.", "confirmed": True}
         _snapshot(state="CLOSED")  # the same head and base, now closed on the forge
         unit = self._unit()
         review = unit["specialist_review"]
@@ -280,8 +288,8 @@ class TestUnitReview(_Home):
         self.assertEqual((review["head_sha"], review["base_branch"], review["failing_reviewer_ids"]),
                          (SHA, "main", ["sdk"]))
         self.assertEqual(self._inbox(), [])
-        with mock.patch.object(cs, "repo_forge", _FakeForge(state="closed", head=SHA)):
-            refused = self._client().post(f"{API}/countersign", json=body)
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=None):
+            refused = self._client().post(f"{API}/v2/decide", json=body)
         self.assertEqual(refused.status_code, 409, refused.text)  # the guard the served view now mirrors
 
 
@@ -307,28 +315,23 @@ class TestWarmCache(_Home):
         return warm
 
     def test_another_workstreams_round_card_and_countersign_of_the_change_re_key_the_view(self):
-        from factonio.repos import countersign as cs
-        from tests.test_countersign import _FakeForge
-
-        lg._finish(lg._round(POLICY)["sdk"], "pass", "sdk")
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "pass", "sdk")
         memo.clear()
         self.assertEqual(fx._grain_read()[1][WS]["units"][0]["specialist_review"]["state"], "pass")  # warm it
-        cards = lg._round(POLICY, workstream=self.OTHER_WS)  # newer round of #21, rostered elsewhere
+        cards = lg._round(POLICY, workstream=self.OTHER_WS, reviewed_base_branch="main")  # newer round of #21, rostered elsewhere
         self._agree("blocked")
         lg._finish(cards["sdk"], "inconclusive", "sdk")  # a rostered Card of another Workstream completes
-        act = self._agree("blocked")["actions"][0]
-        with mock.patch.object(cs, "repo_forge", _FakeForge()):
-            signed = cs.countersign_specialists(lg.REPO, 21, expected_head_sha=SHA, why="accepted", actor="cli",
-                                                specialist_reviewer_ids=act["pins"]["specialist_reviewer_ids"],
-                                                policy_revision=act["pins"]["policy_revision"])["countersign"]
-        self.assertEqual(self._agree("countersigned")["countersign_id"], signed["id"])
-        cs.revoke_countersign(lg.REPO, 21, signed["id"], why="reconsidered", actor="cli")
+        self.assertTrue(self._agree("blocked")["countersignable"])
+        signed = _answer(self.OTHER_WS)
+        self.assertEqual(self._agree("countersigned")["countersign_id"], signed)
+        _answer(self.OTHER_WS, "take_back")
         [item] = [i for i in fx._client()[1].get(f"{API}/v2/inbox").json()["items"]  # warm: no memo.clear()
-                  if i["kind"] == "specialist_rejection"]
-        self.assertEqual(item["actions"], self._agree("blocked")["actions"])
+                  if i["kind"] == "decision"]
+        self.assertEqual(item["actions"][0]["pins"]["question"], _asked(self.OTHER_WS).id)
+        self.assertTrue(self._agree("blocked")["countersignable"])
 
     def test_an_unrelated_target_or_repository_keeps_the_view_cached(self):
-        lg._finish(lg._round(POLICY)["sdk"], "pass", "sdk")
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "pass", "sdk")
         memo.clear()
         projected, views = fx._grain_read()
         self.assertIn(WS, projected)
@@ -377,7 +380,7 @@ class TestTargetIdentity(_Home):
         return warm
 
     def test_a_base_only_retarget_re_decides_at_the_new_base(self):
-        lg._finish(lg._round(POLICY)["sdk"], "pass", "sdk")
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "pass", "sdk")
         memo.clear()
         self._agree("pass", SHA, "main")  # healthy control
         _snapshot(base="release")  # same head, retargeted
@@ -423,7 +426,7 @@ class TestCrossWorkstreamRoster(_Home):
     def test_removing_the_last_required_reviewer_keeps_the_stale_review_and_history_cold(self):
         _snapshot(pr=22)
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build(pr=22)])  # unrelated control
-        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS)["sdk"], "pass", "sdk")
+        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS, reviewed_base_branch="main")["sdk"], "pass", "sdk")
         self._parity(self._unit_of(21), "pass")
         self._remove_policy()
         review = self._unit_of(21)
@@ -453,7 +456,7 @@ class TestCrossWorkstreamRoster(_Home):
         lg._round(POLICY, pr=22, workstream=self.OTHER_WS)  # another Change: the view stays cached
         projected, _ = fx._grain_read()
         self.assertNotIn(WS, projected)
-        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS)["sdk"], "pass", "sdk")
+        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS, reviewed_base_branch="main")["sdk"], "pass", "sdk")
         with mock.patch.object(specialists, "roster_index", wraps=sg.roster_index) as index:
             projected, views = fx._grain_read()
             fx._grain_read()  # same trail.db state: the kept index reads nothing
@@ -468,7 +471,7 @@ class TestCrossWorkstreamRoster(_Home):
         self._remove_policy()
         memo.clear()
         self.assertIsNone(fx._grain_read()[1][WS]["units"][0]["specialist_review"])  # inert: persisted
-        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS)["sdk"], "pass", "sdk")
+        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS, reviewed_base_branch="main")["sdk"], "pass", "sdk")
         ps._restart()
         projected, views = fx._grain_read()
         self.assertIn(WS, projected)
@@ -639,7 +642,7 @@ class TestColdBatch(_Home):
 
         self._register_second()
         self._seed(range(6))
-        lg._finish(lg._round(POLICY, workstream="t-elsewhere")["sdk"], "reject", "sdk",
+        lg._finish(lg._round(POLICY, workstream="t-elsewhere", reviewed_base_branch="main")["sdk"], "reject", "sdk",
                    findings=[f"see {self.home}/notes", "removed Client.close"])  # recorded outside every listed Unit
         self._cards("t-same", [{**_build(), "id": "t_same"}])  # the same Unit key at the same pins
         self._cards("t-moved", [{**_build(head=OTHER), "id": "t_moved"}])  # the same Unit key at another head
@@ -658,7 +661,7 @@ class TestColdBatch(_Home):
                          (gate["round"]["id"], gate["state"], gate["reason"]))
         self.assertEqual(reviews[WS], reviews["t-same"])
         self.assertEqual(reviews[WS]["reviewers"][0]["findings"], ["[redacted]", "removed Client.close"])
-        self.assertEqual([a["pins"]["expected_head_sha"] for a in reviews[WS]["actions"]], [SHA])
+        self.assertEqual(_asked("t-elsewhere").data["facts"]["review"]["head_sha"], SHA)
         self.assertEqual((reviews["t-moved"]["head_sha"], reviews["t-moved"]["base_branch"],
                           reviews["t-moved"]["actions"]), (OTHER, None, []))
         landed = batch["t-many-0"]["units"][0]["specialist_review"]
@@ -688,7 +691,7 @@ class TestColdBatch(_Home):
                 conn.executemany(f"UPDATE {table} SET {column} = ? WHERE {key} = ?", saved)
 
     def test_an_unreadable_card_blocks_only_the_workstreams_whose_rounds_roster_it(self):
-        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=[f"see {self.home}/notes", "removed Client.close"])
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk", findings=[f"see {self.home}/notes", "removed Client.close"])
         for name, pr in (("t-other", 22), ("t-landed", 23), ("t-landed-other", 24)):
             self._cards(name, [{**_build(pr=pr), "id": f"t_own{pr}"}])
         _snapshot(pr=22)
@@ -711,7 +714,7 @@ class TestColdBatch(_Home):
                          {WS: "blocked", "t-other": "blocked", "t-landed": "pass", "t-landed-other": "pass"})
         self.assertIn("sdk is crashed", healthy["t-other"]["reason"])  # an archived Card is readable, without a result
         self.assertEqual(len(work["cards"]), 1)
-        self.assertEqual([a["kind"] for a in healthy[WS]["actions"]], ["countersign_specialists"])
+        self.assertEqual(_asked().data["options"][0]["id"], "accept_review")
         self.assertEqual(healthy[WS]["reviewers"][0]["findings"], ["[redacted]", "removed Client.close"])
         for cards, hit in (([live], {"t-other"}), ([landed], {"t-landed-other"}),
                            ([live, landed], {"t-other", "t-landed-other"})):
@@ -725,7 +728,7 @@ class TestColdBatch(_Home):
                     self.assertEqual((len(work["rounds"]), len(work["landings"]), len(work["builds"])), (1, 1, 1))
                     self.assertEqual(len(work["cards"]), 1 + len(healthy))  # the batch, then each workstream's own
                     self.assertEqual(read(clear=False)[0], served)
-                    self.assertEqual([i["workstream"] for i in self._inbox()], [WS])
+                    self.assertEqual([i["workstream"] for i in self._inbox(turn=False)], [WS])
                     for name in healthy:
                         [detail] = self._client().get(f"{API}/v2/workstreams/{name}").json()["units"]
                         self.assertEqual(detail["specialist_review"], served[name], name)
@@ -806,7 +809,7 @@ class TestLandedReview(_Home):
         code, behavior = _verify_card("code", WS), _verify_card("behavior", WS)
         _complete(code, "pass")
         _complete(behavior, "pass")
-        return lg._round(POLICY, verify_code_task_id=code, verify_behavior_task_id=behavior)
+        return lg._round(POLICY, reviewed_base_branch="main", verify_code_task_id=code, verify_behavior_task_id=behavior)
 
     def _land(self) -> dict[str, Any]:
         from factonio.repos import merge_pr
@@ -874,30 +877,23 @@ class TestLandedReview(_Home):
                            result="spawned", evidence={"pr_number": 21, "head_sha": SHA,
                                                        "specialists": {"schema_version": 1}})
         self.assertEqual(self._review(), landed)
-        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=["post-landing finding"])
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk", findings=["post-landing finding"])
         self.assertEqual(self._review(), landed)
 
     def test_a_countersigned_landing_serves_no_revoke(self):
-        from factonio.repos import countersign as cs
-        from tests.test_countersign import _FakeForge
-
         lg._finish(self._verified_round()["sdk"], "reject", "sdk", findings=["removed Client.close"])
-        act = self._unit()["specialist_review"]["actions"][0]
-        with mock.patch.object(cs, "repo_forge", _FakeForge()):
-            signed = cs.countersign_specialists(lg.REPO, 21, expected_head_sha=SHA, why="intentional", actor="cli",
-                                                specialist_reviewer_ids=act["pins"]["specialist_reviewer_ids"],
-                                                policy_revision=act["pins"]["policy_revision"])["countersign"]
-        self.assertEqual([a["kind"] for a in self._unit()["specialist_review"]["actions"]], ["revoke_countersign"])
+        signed_id = _answer()
+        self.assertEqual([a["pins"]["option"] for i in self._inbox() for a in i["actions"]], ["take_back"])
         round_id = self._land()["specialist_review"]["round"]["id"]
         review = self._review()
-        self.assertEqual((review["countersign_id"], review["failing_reviewer_ids"]), (signed["id"], ["sdk"]))
+        self.assertEqual((review["countersign_id"], review["failing_reviewer_ids"]), (signed_id, ["sdk"]))
         rows = self._read_only(review, "countersigned", round_id)
         self.assertEqual(rows["sdk"]["findings"], ["removed Client.close"])
 
     def test_an_unrecorded_landing_is_not_recorded_and_a_same_head_re_verify_infers_nothing(self):
         from factonio import trail
 
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "pass", "sdk")
         trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
                            result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA,
@@ -908,7 +904,7 @@ class TestLandedReview(_Home):
         before = self._review()
         self.assertEqual({k: before[k] for k in expected}, expected)
         lg._finish(cards["maint"], "reject", "maint", findings=["late duplication finding"])
-        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=["post-landing finding"])  # re-verify at SHA
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk", findings=["post-landing finding"])  # re-verify at SHA
         self.assertEqual(self._review(), before)
 
     def test_an_unreadable_landing_record_fails_closed_without_actions(self):
@@ -959,7 +955,7 @@ class TestLandedReview(_Home):
 
         trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
                            result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA})
-        lg._round(POLICY)  # a round after landing names Cards
+        lg._round(POLICY, reviewed_base_branch="main")  # a round after landing names Cards
         memo.clear()
         with mock.patch.object(specialist_gate, "_card_rows", side_effect=sqlite3.DatabaseError("malformed")):
             review = fx._grain_read()[1][WS]["units"][0]["specialist_review"]
@@ -969,10 +965,10 @@ class TestLandedReview(_Home):
         from tests.test_mechanical_verify_dashboard import _gate_result
         from factonio.repos.pr_gate import capture_change_gate_snapshot
 
-        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=["removed Client.close"])
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk", findings=["removed Client.close"])
         open_ = self._unit()
         self.assertEqual((open_["change"]["state"], open_["specialist_review"]["state"]), ("open", "blocked"))
-        self.assertEqual([a["kind"] for a in open_["specialist_review"]["actions"]], ["countersign_specialists"])
+        self.assertEqual(self._inbox()[0]["actions"][0]["pins"]["option"], "accept_review")
         capture_change_gate_snapshot(lg.REPO, 21, _gate_result(head_sha=SHA, state="MERGED", repo=lg.REPO),
                                      source="change_gate")  # merged outside Factonio: no land_change recorded
         unit = self._unit()
@@ -997,22 +993,24 @@ class TestLandedReview(_Home):
 
 class TestInbox(_Home):
     def test_required_reject_on_an_open_change_is_a_needs_you_item_with_the_same_action(self):
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk")
         client = self._client()
-        [item] = [i for i in client.get(f"{API}/v2/inbox").json()["items"] if i["kind"] == "specialist_rejection"]
+        [item] = self._inbox()
         unit = client.get(f"{API}/v2/workstreams/{WS}").json()
         self.assertEqual((item["lane"], item["needs_you"], item["unit_key"]), ("needs_you", True, "pr:acme/sample#21"))
-        self.assertEqual(item["actions"], unit["units"][0]["specialist_review"]["actions"])
-        self.assertEqual(unit["units"][0]["need"], {"item_id": item["id"], "kind": "specialist_rejection"})
+        self.assertEqual(item["card_id"], cards["sdk"])
+        self.assertEqual(item["actions"][0]["pins"]["question"], _asked().id)
+        self.assertEqual(unit["units"][0]["need"], {"item_id": item["id"], "kind": "decision"})
         self.assertEqual(unit["needs_you_count"], 1)
         self.assertEqual(client.get(f"{API}/status").json()["attention"]["need_you_count"], 1)
-        self.assertIn("countersign", item["sentence"])
+        self.assertIn("Accept the required specialist reviews", item["sentence"])
 
     def test_a_running_build_retry_keeps_the_item_handled_and_disables_the_countersign(self):
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk")
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(), "id": "t_retry",
+                                                                         "body": f"## Factonio Build Card\n- Repository: `{lg.REPO}`\n- Workstream: `{WS}`\n",
                                                                          "status": "running", "offset": 9}])
         [item] = self._inbox()
         self.assertEqual((item["lane"], item["actions"][0]["enabled"]), ("handled", False))
@@ -1034,19 +1032,16 @@ class TestPureViews(unittest.TestCase):
         view = sp.review_view({"review": review, "live_head": SHA, "change_id": 7, "target_base": "main"}, slug="s",
                               roots=("/srv/hermes-home",))
         assert view is not None
-        [act] = view["actions"]
-        self.assertEqual((act["confirmation"], [(i["name"], i["type"], i["required"], i["max_length"])
-                                                for i in act["inputs"]], act["accepts_idempotency_key"]),
-                         ("hold_or_sha", [("why", "multiline", True, 4000)], True))
-        self.assertEqual(set(act["pins"]), {"repo", "change_id", "expected_head_sha", "specialist_reviewer_ids",
-                                            "policy_revision", "base_branch", "specialist_generation"})
-        covers = act["consequence_label"].partition(" Covers ")[2]
-        self.assertTrue(covers.startswith("3 failures of Required specialist reviews · Round 2: (1) SDK · Rejected: "
-                                          "\u201cClient.close was removed.\u201d"), covers)
-        self.assertIn(" (2) SEC · Inconclusive: \u201cNo lockfile to read.\u201d (3) UX · Rejected: ", covers)
-        self.assertNotIn("(4)", covers)
+        from factonio.orchestrator.review_questions import _line
+        lines = [_line(r["name"], r["state"], r) for r in view["reviewers"] if r["id"] in view["failing_reviewer_ids"]]
+        question = _review.question("t_a", "a/b", "s", 7, SHA, scope="specialist", findings=lines)
+        covers = question["why"]
+        self.assertEqual(len(lines), 3)
+        self.assertIn("SDK · Rejected: “Client.close was removed.”", covers)
+        self.assertIn("SEC · Inconclusive: “No lockfile to read.”\nUX · Rejected: ", covers)
+        self.assertTrue(question["options"][0]["needs_note"])
         for private in ("alice", "hermes-home", "passing text", "advisory text"):
-            self.assertNotIn(private, act["consequence_label"])
+            self.assertNotIn(private, covers)
 
     def test_unknown_states_fail_closed_and_action_needs_a_full_head_and_slug(self):
         review = {"state": "mystery", "reason": "x", "reviewers": [{"id": "a", "state": "weird", "role": "required"}],
@@ -1057,7 +1052,7 @@ class TestPureViews(unittest.TestCase):
                          ("Blocked", "bad", "Unreadable", []))
         blocked = {**review, "state": "blocked"}
         for head, slug in ((None, "s"), ("abc", "s"), (SHA, None)):
-            self.assertEqual(sp.review_actions(blocked, {"live_head": head, "change_id": 7}, slug=slug), [])
+            self.assertEqual(sp.review_view({"review": blocked, "live_head": head, "change_id": 7}, slug=slug)["actions"], [])
         self.assertIsNone(sp.review_view(None, slug="s"))
 
     def test_served_text_withholds_host_paths_as_the_redaction_marker(self):
@@ -1141,12 +1136,11 @@ class TestPureViews(unittest.TestCase):
         self.assertEqual((req["live_head"], req["target_base"]), (OTHER, "dev"))  # other Repository, short SHA skipped
 
     def test_countersign_action_label_names_the_set_and_the_target(self):
-        one = actions.countersign_specialists_action(repo="r", change_id="feat/x", expected_head_sha=SHA,
-                                                     specialist_reviewer_ids=["a", "b"], policy_revision="e" * 64)
-        self.assertEqual(one["label"], "Countersign 2 specialist reviews")
-        self.assertIn("branch feat/x", one["consequence_label"])
-        self.assertIn("not publish approval", one["consequence_label"])
-        self.assertNotIn("base_branch", one["pins"])
+        q = _review.question("t_a", "a/b", "r", "feat/x", SHA, scope="specialist", findings=["A rejected", "B rejected"])
+        self.assertIn("required specialist reviews", q["question"])
+        self.assertIn("A rejected\nB rejected", q["why"])
+        self.assertIn("branch feat/x", q["why"])
+        self.assertIn("does not publish", q["options"][0]["consequence"])
 
 
 @contextlib.contextmanager
@@ -1195,7 +1189,7 @@ class TestReposAndStatus(_Home):
         self.assertEqual(plugin_api._CAPABILITY_ROUTES["specialist_reviewers"], ("PATCH", "/repos/{slug}"))
 
     def test_gets_write_nothing(self):
-        cards = lg._round(POLICY)
+        cards = lg._round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk")
         before = fx.enrichment_snapshot(self.home)
         client = self._client()
@@ -1210,14 +1204,7 @@ class TestRetryHistorySpecialist(_Home):
     recorded round only with that round's own active countersign (`specialist_gate.signed_rounds`), never the next."""
 
     def _sign(self) -> str:
-        from factonio.repos import countersign as cs
-        from tests.test_countersign import _FakeForge
-
-        act = self._unit()["specialist_review"]["actions"][0]
-        with mock.patch.object(cs, "repo_forge", _FakeForge()):
-            return str(cs.countersign_specialists(
-                lg.REPO, 21, expected_head_sha=SHA, specialist_reviewer_ids=act["pins"]["specialist_reviewer_ids"],
-                policy_revision=act["pins"]["policy_revision"], why="accepted", actor="cli")["countersign"]["id"])
+        return _answer()
 
     def _retry(self) -> list[str]:
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
@@ -1229,14 +1216,12 @@ class TestRetryHistorySpecialist(_Home):
         return unit["retry_summary"]["rounds"]
 
     def test_a_countersigned_rejection_stays_warn_after_the_retry_and_reads_fail_once_revoked(self):
-        from factonio.repos import countersign as cs
-
-        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         signed = self._sign()
         self.assertEqual(self._unit()["specialist_review"]["state"], "countersigned")
-        self.assertEqual(self._retry()[0], "warn")
-        cs.revoke_countersign(lg.REPO, 21, signed, why="reconsidered", actor="cli")
-        self.assertEqual(self._unit()["retry_summary"]["rounds"][0], "fail")
+        self.assertEqual(_asked().cause, signed)
+        _answer(option="take_back")
+        self.assertEqual(self._retry()[0], "fail")
 
     def test_a_malformed_newest_roster_keeps_earlier_signed_rounds_warn_and_the_live_review_blocked(self):
         from contextlib import closing
@@ -1247,7 +1232,7 @@ class TestRetryHistorySpecialist(_Home):
         from factonio.repos import specialist_gate as sg
         from factonio.trail.store import query_trail_ro, resolve_db_path
 
-        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         self._sign()
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
                                                                        "offset": 2}])
@@ -1268,8 +1253,8 @@ class TestRetryHistorySpecialist(_Home):
         self.assertEqual(len(review[sg.SIGNED_ROUNDS]), 1)
         self.assertNotIn(bad["id"], review[sg.SIGNED_ROUNDS])
         self.assertEqual((review["state"], review["countersign_id"]), ("blocked", None))
-        with mock.patch.object(sg, "countersign_expectation", return_value={}), \
-                mock.patch.object(sg, "covering_specialist_countersign_id", return_value="d_forged"):
+        with mock.patch.object(sg, "specialist_evidence", return_value={}), \
+                mock.patch.object(sg, "review_acceptance_id", return_value="d_forged"):
             forged = lg._review({"pr_number": 21}, head=OTHER)  # a covering countersign never clears an error
         self.assertEqual((forged["state"], forged["countersign_id"]), ("blocked", None))
         self.assertIn("malformed", forged["reason"])
@@ -1277,7 +1262,7 @@ class TestRetryHistorySpecialist(_Home):
     def test_an_unsigned_rejection_stays_fail_and_a_policy_change_never_repaints_it(self):
         from tests._repo_fixtures import _set_repo_field
 
-        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
+        lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         self.assertEqual(self._retry()[0], "fail")
         _set_repo_field("acme-sample", specialist_reviewers=[{**POLICY[0], "brief": "Flag renamed methods."},
                                                              POLICY[1]])
@@ -1305,7 +1290,6 @@ class TestRetryHistorySpecialist(_Home):
 
     def test_a_malformed_landed_roster_keeps_the_earlier_signed_rounds_warn_and_the_landed_review_blocked(self):
         import time
-        from factonio.repos import countersign as cs
         from factonio.repos import merge_pr
         from factonio.trail.store import query_trail_ro, resolve_db_path
         from hermes_cli.kanban_db_connect import connect_closing
@@ -1332,42 +1316,39 @@ class TestRetryHistorySpecialist(_Home):
                               review["history"], review["actions"]), ("blocked", None, False, None, [], []), roster)
             self.assertIn("recorded specialist round", review["reason"])
             self.assertEqual(unit["retry_summary"]["rounds"], ["warn", "warn"], roster)  # the landed round is uncleared
-        cs.revoke_countersign(lg.REPO, 21, signed, why="reconsidered", actor="cli")
-        self.assertEqual(self._unit()["retry_summary"]["rounds"], ["fail", "warn"])  # only its own countersign signs it
+        self.assertEqual(_review.pending(WS, "specialist"), [])  # no revocation after landing
+        self.assertTrue(signed)
 
     def test_signed_rounds_scales_linearly_for_open_and_landed_countersigned_histories(self):
         from factonio.projections import memo
-        from factonio.trail import countersign as tc
+        from factonio.repos import specialist_gate as tc
 
         for _ in range(16):
-            lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
+            lg._finish(lg._round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk")
             self._sign()
         memo.clear()
-        with mock.patch.object(tc, "specialist_countersign_covers", wraps=tc.specialist_countersign_covers) as covers:
+        with mock.patch.object(tc, "review_acceptance_id", wraps=tc.review_acceptance_id) as covers:
             unit = self._unit()
         self.assertEqual(unit["specialist_review"]["state"], "countersigned")
         self.assertLessEqual(covers.call_count, 20, f"quadratic detail scan: {covers.call_count}")
         lg._finish(TestLandedReview._verified_round(self)["sdk"], "pass", "sdk")
         TestLandedReview._land(self)
-        with mock.patch.object(tc, "specialist_countersign_covers", wraps=tc.specialist_countersign_covers) as covers:
+        with mock.patch.object(tc, "review_acceptance_id", wraps=tc.review_acceptance_id) as covers:
             landed = self._unit()
         self.assertEqual(landed["specialist_review"]["state"], "pass")
         self.assertLessEqual(covers.call_count, 20, f"quadratic landed scan: {covers.call_count}")
 
     def test_multi_unit_countersigns_are_scoped_per_target_without_rebuilding_repo_index(self):
         from factonio.projections import memo
-        from factonio.repos import countersign as cs, specialist_gate as sg
-        from tests.test_countersign import _FakeForge
+        from factonio.repos import specialist_gate as sg
 
         n = 16
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build(pr=pr) for pr in range(22, 21 + n)])
         for i in range(n):
             pr = 21 + i
             _snapshot(pr=pr)
-            lg._finish(lg._round(POLICY, pr=pr)["sdk"], "reject", "sdk")
-            with mock.patch.object(cs, "repo_forge", _FakeForge()):
-                cs.countersign_specialists(lg.REPO, pr, expected_head_sha=SHA, specialist_reviewer_ids=["sdk"],
-                                           policy_revision=lg._revision(POLICY), why="accepted", actor="cli")
+            lg._finish(lg._round(POLICY, pr=pr, reviewed_base_branch="main")["sdk"], "reject", "sdk")
+            _answer()
         visits = 0
         orig = sg.signed_rounds
 

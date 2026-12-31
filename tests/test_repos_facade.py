@@ -15,7 +15,7 @@ from tests._env import isolated_hermes_home
 ROOT = Path(__file__).resolve().parent.parent
 SUBMODULES = (
     "registry", "git_ops", "pr_gate", "publish_merge", "close_archive", "restack", "rebase_only", "worktrees", "generated",
-    "gate_refresh", "countersign", "publish_change", "publish_body", "publish_verify",
+    "gate_refresh", "publish_change", "publish_body", "publish_verify",
     "publish_remote", "publish_rules", "base_refresh",
     "retry_branch", "repo_fields", "delivery_target",
 )
@@ -35,8 +35,6 @@ PUBLIC = {
     "inspect_change_gate", "land_change",
     "seed_stacked_branch", "ensure_worktrees_excluded", "inspect_pr_patch_id", "restack_pr", "restack_stack", "rebase_change", "audit_worktrees",
     "prune_safe_worktrees", "strip_regenerable_worktrees", "close_pr", "archive_workstream", "refresh_change_gate", "kick_gate_refresh_if_due", "kick_base_refresh",
-    "COUNTERSIGN_OWNER_ONLY_ERROR", "CountersignConflictError", "CountersignForgeError", "CountersignOwnerOnlyError",
-    "CountersignUnavailableError", "countersign_change", "countersign_specialists", "revoke_countersign",
     "SPECIALIST_POLICY_OWNER_ONLY_ERROR", "SpecialistPolicyConflictError", "SpecialistPolicyOwnerOnlyError",
     "SpecialistPolicyUnavailableError", "write_specialist_policy", "RegistryUnavailableError",
     "resolve_delivery_route",
