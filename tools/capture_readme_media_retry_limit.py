@@ -1,29 +1,18 @@
-"""README capture harness: the QA-only `?scene=retry-limit-<name>` sidebar and dashboard scenes of the Retry
-assessment step (served `retry_limit`, its inbox item and the owner's `POST /retry-decision`).
+"""QA sidebar and dashboard scenes for the Retry assessment and the owner's question.
 
-Appended to `/__harness/mock-data.js` after the `retry-<n>` scenes (it reuses their fixture helpers). `retry-limit-all`
-serves the Design's eight sidebar Cases (8 not started, 1 assessment running, 2 owner must decide, 3 one more Build
-chosen, 4 a different approach with its amendment running, 5 a verification fix chosen, 6 the newest round verifying,
-7 the control under its limit) in two Workstreams; `retry-limit-owner` Case 2 alone (the dashboard opens its Unit),
-whose `POST /retry-decision` succeeds and then serves the decision as recorded. `retry-limit-today` serves the eight
-Cases as an older backend does (no step, item or decision action), `retry-limit-running` Case 1,
-`retry-limit-not-started` Case 8, `retry-limit-disabled` Case 2 recommending a different approach without an inventory
-(one more Build served disabled), `retry-limit-unknown` Case 2 with a newer server's unknown state and badge,
-`retry-limit-decide` Case 2 recommending a Specification change (one more Build served disabled) whose
-`POST /retry-decision` records but wakes no session (`notified: false`), and `retry-limit-older` Case 2 as an older
-server serves it (each choice still requires a typed Why). Not a production route and not a README capture.
+`retry-limit-all` shows eight cases: not started, running, awaiting the owner, one more Build,
+an amendment, a verification fix, a round still verifying and a control under its limit.
+`owner` opens the question alone. `disabled` and `decide` explain why one more Build is missing;
+`decide` shows an answer whose delivery is unconfirmed. `unknown` exercises a future state.
 """
-
-from __future__ import annotations
-
-RETRY_LIMIT_SCENES = ("all", "owner", "today", "running", "not-started", "disabled", "unknown", "decide", "older")
 
 RETRY_LIMIT_SCENES_JS = r"""
 // ===== v2 fixtures: `?scene=retry-limit-<name>` (the Retry assessment step) =====
 const RL_INSIGHTS = 'omnim-ai-factonio-insights-performance-plo';
 const RL_LIMITS = 'omnim-ai-factonio-retry-limit-decisions';
 const RL_TITLE = 'Insights 3: performance detail API (stacked on #568)';
-const RL_TAXONOMY = { ...VERIFY_TAXONOMY, inbox_kinds: [...VERIFY_TAXONOMY.inbox_kinds, { code: 'retry_limit_decision', label: 'Retry-limit decision' }],
+const QUESTION_KIND = { code: 'decision', label: 'Owner question' };
+const RL_TAXONOMY = { ...VERIFY_TAXONOMY, inbox_kinds: [...VERIFY_TAXONOMY.inbox_kinds, { code: 'retry_assessment', label: 'Retry assessment' }, QUESTION_KIND],
   card_phases: [...VERIFY_TAXONOMY.card_phases, { code: 'assess', label: 'Retry assessment' }] };
 const RL_REC = 'Authorize one narrow Build on #571. Bind the canonical selection and cut separately from the data digest inside the existing opaque snapshot, answer 409 stale_snapshot, and add the stale-by-selection and stale-by-cut tests.';
 const RL_WHY = 'The four open findings share one cause: the snapshot is derived from the data digest alone. A changed selection or cut is therefore accepted as current, and the stale case is answered with 422 where the Specification requires 409 stale_snapshot. Rounds 7 and 10 each fixed one symptom of it.';
@@ -34,21 +23,63 @@ const RL_INV = [
   ['t_cab3#1', 'Performance detail tests', 'No test covers a snapshot that is stale by selection but current by data.', 'Add the stale-by-selection and stale-by-cut cases.'],
 ].map(([id, location, violation, fix]) => ({ finding_ids: [id], location, violation, fix }));
 const RL_NAMES = { complete_fix: 'One more Build', different_approach: 'A different approach', spec_conflict: 'A Specification change', verification_problem: 'A verification fix' };
-const RL_CONSEQUENCE = {
-  complete_fix: 'Exactly one Build starts. It must fix the 4 violations the Retry assessment lists below. If verification rejects it, the Retry limit applies again.',
-  different_approach: 'No Build starts yet. An amendment first changes the approach inside the Specification. When it is done, Builds start again with a fresh limit of 5 Retries.',
-  spec_conflict: 'No Build starts yet. An amendment first changes what the Specification promises. When it is done, Builds start again with a fresh limit of 5 Retries.',
-  verification_problem: 'No Build follows this decision. Choose it when a scenario, the environment, the Harness or a measurement is wrong and the Change is not.',
-};
-const RL_CHOOSE = { complete_fix: 'Choose one more Build', different_approach: 'Choose a different approach', spec_conflict: 'Choose a Specification change', verification_problem: 'Choose a verification fix' };
-const RL_ITEM_ID = `retry_limit_decision:${RL_INSIGHTS}:571`;
-const RL_RUNNING_ID = `retry_limit_decision:${RL_INSIGHTS}:571r`;
+/** The Inbox offers the choices. Desktop reads the same question by id even after it leaves the Inbox. */
+function ownerQuestion(id, question, digest, title, refs, headline, why, choices, recommended, sentence = headline) {
+  const item = railItem(id, 'decision', true, title, { ...refs, sentence });
+  const options = choices.map(([code, label, consequence]) => ({ id: code, label, consequence, recommended: code === recommended }));
+  const actions = options.map(o => v2Action({ kind: 'decide', label: o.label, consequence_label: o.consequence, endpoint: '/v2/decide',
+    pins: { stream: item.workstream, question, option: o.id, digest },
+    inputs: [{ name: 'note', label: 'Note (optional)', type: 'multiline', required: false, max_length: 4000, initial: null }] }));
+  return { ...item, lane: 'needs_you', lane_reason: null, reason: sentence, actions,
+    intervention: { ...item.intervention, type: 'decision', headline, why, options, goal: null, answer: null } };
+}
+function questionRoutes(item, recorded, delivered = true, paused = () => false) {
+  let saved;
+  return route => {
+    if (item && route === `/v2/questions/${item.actions[0].pins.question}`) {
+      const view = { ...item, title: item.intervention.headline, card_id: null, unit_key: null };
+      if (!saved) return paused() ? { ...view, sentence: 'This Workstream is paused. You can answer now. Notification waits until it resumes.' } : view;
+      return { ...view, needs_you: false, lane: 'handled', reason: null, actions: [],
+        sentence: paused() ? 'This Workstream is paused. Notification waits until it resumes.' : delivered ? 'The asking session was notified.' : 'Delivery to the asking session is not confirmed yet.',
+        intervention: { ...item.intervention, answer: { option_id: saved.option, label: saved.label } } };
+    }
+    if (route !== '/v2/decide') return undefined;
+    const body = globalThis.__harnessRequests?.at(-1)?.body;
+    const chosen = item?.actions.find(a => Object.entries(a.pins).every(([k, v]) => body?.[k] === v));
+    const note = body?.note ?? '';
+    if (!chosen || body.confirmed !== true || (saved && (saved.option !== body.option || saved.note !== note))) {
+      return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'What you reviewed changed or was already decided; nothing was recorded. Review it again.' } } });
+    }
+    const replayed = !!saved;
+    if (!saved) {
+      saved = { id: 'e_41ce7edd0123', option: body.option, label: chosen.label, note };
+      recorded(saved);
+    }
+    return { ok: true, decision_id: saved.id, workstream: item.workstream, replayed,
+      message: replayed ? 'This decision was already recorded; nothing new was written.' : 'Decision recorded.' };
+  };
+}
+const RL_RUNNING_ID = 'retry_assessment-95f20ebbfc5ea9bb';
 const RL_ASSESS = 't_417e5c9f';
-/** The four served choices of one assessment Card (`disabled`: choice codes served disabled, with the plain reason). */
-const rlActions = (ws, unit, card, disabled = []) => Object.keys(RL_CHOOSE).map(choice => v2Action({ kind: 'record_retry_decision', label: RL_CHOOSE[choice],
-  consequence_label: RL_CONSEQUENCE[choice], enabled: !disabled.includes(choice), endpoint: '/retry-decision',
-  disabled_reason: disabled.includes(choice) ? `${RL_NAMES[choice]} cannot be chosen: the assessment lists no complete fix inventory.` : null,
-  pins: { repo: V2_REPO, workstream: ws, unit, assessment_card_id: card, expected_run_id: 7, choice }, inputs: [] }));
+const RL_RUNNING = 'The Retry assessment is running. You decide what happens next when it finishes.';
+const RL_RECOMMEND = { complete_fix: RL_REC, different_approach: 'Separate snapshot validation from the detail route.',
+  spec_conflict: 'Clarify when a changed selection makes a snapshot stale.', verification_problem: 'Correct the verification scenario.' };
+const RL_TARGET = { title: RL_TITLE, unit: 'performance-detail', number: 571, head: V2_HEAD, workstream: RL_INSIGHTS, unit_key: 'pr:571', repo: 'omnim-ai/factonio', ago: 46 };
+const RL_TERMS = { complete_fix: ['decision-8a33fdc74974479f', 'e_417e5c9f0571', 'a'.repeat(64)],
+  different_approach: ['decision-f07019e06fd94ab1', 'e_417e5c9f0572', 'b'.repeat(64)], spec_conflict: ['decision-89de528fdde4623a', 'e_417e5c9f0573', 'c'.repeat(64)] };
+function rlQuestion(outcome, target = RL_TARGET) {
+  const [id, question, digest] = target === RL_TARGET ? RL_TERMS[outcome] : [target.id, target.question, target.digest];
+  const choices = [['different_approach', 'Try another approach', 'Start one amendment. Build waits until the amendment is done.'],
+    ['spec_conflict', 'Change the request', 'Start one amendment. Build waits until the amendment is done.'],
+    ['verification_problem', 'Fix the check', 'Start no Card. Verification needs attention instead of another Build.']];
+  let why = 'Round 10 was rejected after 9 Retries; the Retry limit is 5 Retries.';
+  if (outcome === 'complete_fix') choices.unshift(['complete_fix', 'One more Build', 'Start one Build with the complete fix inventory.']);
+  else why += ' One more Build is not offered: the assessment lists no complete fix inventory.';
+  const recommendation = RL_RECOMMEND[outcome].replace('#571', `#${target.number}`);
+  return ownerQuestion(id, question, digest, target.title, { ...target, card_id: RL_ASSESS }, `Repairs stopped for ${target.unit}. What should happen next?`,
+    `${why}\n${RL_WHY}\nRecommendation: ${recommendation}\nchange #${target.number} at ${target.head}. Blocked: No further repair starts until you decide.`,
+    choices, outcome, 'Retry limit: choose what happens next');
+}
 const rlCard = (id, phase, status, secs, title) => rtCard(phase, status, null, secs, { id, title, model_short: 'claude-opus-5-5' });
 const rlAssessed = (status = 'done', outcome = 'complete_fix', o = {}) => {
   const done = status === 'done';
@@ -76,25 +107,19 @@ const RL_CASES = {
   1: () => ({ ws: RL_INSIGHTS, key: 'pr:571', title: RL_TITLE, n: 571, spine: [P, P, 'fail', 'pending'], rounds: rlRounds(RL_571), live: 80,
     unit: { state: 'running', badge: 'Assessing', tone: null, activity: 'running', retry_summary: rlSummary(RL_571, 9, 5) },
     step: rlStep('assessment', 'running', 'Running', 'It reviews why 9 Retries did not pass. No Build starts until it finishes and you decide.', { assessment: rlAssessed('running') }),
-    item: { ...railItem(RL_RUNNING_ID, 'retry_limit_decision', false, RL_TITLE, { workstream: RL_INSIGHTS, unit_key: 'pr:571', card_id: RL_ASSESS, ago: 1,
-      sentence: 'The Retry assessment is running. You decide what happens next when it finishes.' }), intervention: null, lane: 'handled', reason: null,
-      lane_reason: 'The Retry assessment is running. You decide what happens next when it finishes.' } }),
+    item: { ...railItem(RL_RUNNING_ID, 'retry_assessment', false, RL_TITLE, { workstream: RL_INSIGHTS, unit_key: 'pr:571', card_id: RL_ASSESS, ago: 1,
+      sentence: RL_RUNNING, context: RL_RUNNING }), lane: 'handled', reason: null, lane_reason: RL_RUNNING } }),
   2: (outcome = 'complete_fix') => {
-    const disabled = outcome === 'complete_fix' ? [] : ['complete_fix'];
+    const item = rlQuestion(outcome);
     const label = `Recommends ${RL_NAMES[outcome][0].toLowerCase()}${RL_NAMES[outcome].slice(1)}`;
     const sentence = outcome === 'complete_fix' ? 'It lists 4 violations for that Build to fix. No Build starts until you decide.' : 'No Build starts until you decide.';
     const land = v2Action({ kind: 'land_change', label: 'Land #571', consequence_label: 'Merges change 571 of omnim-ai/factonio (squash).', endpoint: '/land-change', enabled: false,
       disabled_reason: 'The unit is not ready to land (Rejected).', confirmation: 'hold_or_sha', pins: { repo: 'omnim-ai/factonio', change_id: 571, expected_head_sha: V2_HEAD, method: 'squash', workstream: RL_INSIGHTS } });
-    const choices = rlActions(RL_INSIGHTS, 'performance-detail', RL_ASSESS, disabled);
-    const actions = [land, ...choices];
-    return { ws: RL_INSIGHTS, key: 'pr:571', title: RL_TITLE, n: 571, spine: [P, P, 'fail', 'pending'], rounds: rlRounds(RL_571), actions,
-      unit: { state: 'attention', badge: 'Rejected', tone: 'bad', activity: 'needs_you', need: { item_id: RL_ITEM_ID, kind: 'retry_limit_decision' }, retry_summary: rlSummary(RL_571, 9, 5) },
-      step: rlStep('owner_decision', 'warn', label, sentence, { assessment: rlAssessed('done', outcome) }),
-      item: { ...railItem(RL_ITEM_ID, 'retry_limit_decision', true, RL_TITLE, { workstream: RL_INSIGHTS, unit_key: 'pr:571', card_id: RL_ASSESS, ago: 46,
-        context: RL_TITLE, sentence: 'Retry limit: choose what happens next' }), actions: choices, lane: 'needs_you', lane_reason: null, reason: 'Retry limit: choose what happens next',
-        intervention: { ...gateBrief(RL_ITEM_ID, 'land_change', 'Retry limit reached: decide what happens to this Unit', V2_REPO), type: 'decision',
-          why: 'Round 10 was rejected after 9 Retries; the Retry limit is 5 Retries.', who_can_act: 'The owner, in the dashboard, with `hermes factonio retry-decision` or the approval-gated `factonio_record_retry_decision` tool.',
-          recommendation: { option_id: outcome, why: RL_REC } } } };
+    const rounds = rlRounds(RL_571);
+    const assessment = { ...rlAssessed('done', outcome), recommendation: RL_RECOMMEND[outcome] };
+    return { ws: RL_INSIGHTS, key: 'pr:571', title: RL_TITLE, n: 571, spine: [P, P, 'fail', 'pending'], rounds, actions: [land], item,
+      unit: { state: 'attention', badge: 'Rejected', tone: 'bad', activity: 'needs_you', need: { item_id: item.id, kind: item.kind }, retry_summary: rlSummary(RL_571, 9, 5) },
+      step: rlStep('owner_decision', 'warn', label, sentence, { assessment }) };
   },
   3: () => {
     const marks = [...RL_571, 'running'];
@@ -139,86 +164,71 @@ const RL_CASES = {
 /** A newer server's Case 2: a state and a badge this client does not know, served words only. */
 const rlUnknown = (c) => ({ ...c, actions: [], item: undefined, unit: { ...c.unit, badge: 'Reconciling', activity: 'attention', need: null },
   step: rlStep('reconciling', 'pending', 'Reconciling with the Ledger', 'A newer step this Desktop does not know. It shows the served words only.') });
-/** An older backend's Case: no step, no Retry item or decision action, no `Assessing` / `Amending` badge. */
-const rlToday = (c) => ({ ...c, step: undefined, item: undefined, actions: [],
-  unit: { ...c.unit, badge: ['Assessing', 'Amending'].includes(c.unit.badge) ? 'Rejected' : c.unit.badge, tone: c.unit.tone ?? 'bad', need: null,
-    activity: c.unit.activity === 'needs_you' ? 'attention' : c.unit.activity, ...(c.unit.badge === 'Assessing' || c.unit.badge === 'Amending' ? { state: 'attention', activity: 'attention' } : {}) } });
 
-/** `[[workstream, title, status, [case, variant]...]]` per scene. */
 const RL_LAYOUT = {
-  all: [[RL_INSIGHTS, 'Insights performance', 'needs_you', [8, 1, 2, 3]], [RL_LIMITS, 'Retry limit decisions', 'in_progress', [4, 5, 6, 7]]],
-  owner: [[RL_INSIGHTS, 'Insights performance', 'needs_you', [2]]],
-  today: [[RL_INSIGHTS, 'Insights performance', 'attention', [8, 1, 2, 3]], [RL_LIMITS, 'Retry limit decisions', 'in_progress', [4, 5, 6, 7]]],
+  all: [[RL_INSIGHTS, 'Insights performance', 'in_progress', [8, 1, 2, 3]], [RL_LIMITS, 'Retry limit decisions', 'in_progress', [4, 5, 6, 7]]],
+  owner: [[RL_INSIGHTS, 'Insights performance', 'in_progress', [2]]],
   running: [[RL_INSIGHTS, 'Insights performance', 'in_progress', [1]]],
   'not-started': [[RL_INSIGHTS, 'Insights performance', 'attention', [8]]],
-  disabled: [[RL_INSIGHTS, 'Insights performance', 'needs_you', [2]]],
+  disabled: [[RL_INSIGHTS, 'Insights performance', 'in_progress', [2]]],
   unknown: [[RL_INSIGHTS, 'Insights performance', 'attention', [2]]],
-  decide: [[RL_INSIGHTS, 'Insights performance', 'needs_you', [2]]],
-  older: [[RL_INSIGHTS, 'Insights performance', 'needs_you', [2]]],
-};
-const RL_WHY_INPUT = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }];
-/** An older server's Case 2: each choice pins no assessed run and still requires a typed Why. */
-const rlOlder = (c) => {
-  const old = (a) => (a.kind === 'record_retry_decision'
-    ? { ...a, pins: Object.fromEntries(Object.entries(a.pins).filter(([k]) => k !== 'expected_run_id')), inputs: RL_WHY_INPUT } : a);
-  return { ...c, actions: c.actions.map(old), item: { ...c.item, actions: c.item.actions.map(old) } };
+  decide: [[RL_INSIGHTS, 'Insights performance', 'in_progress', [2]]],
 };
 
-/** One Case of `name`, with its unique key in `retry-limit-all` (Cases 8, 1, 2 and 3 are one Unit at four moments). */
-function rlCase(name, n, decided) {
-  const made = n === 2 && name === 'disabled' ? RL_CASES[2]('different_approach') : n === 2 && name === 'decide' ? RL_CASES[2]('spec_conflict')
-    : n === 2 && decided && name === 'owner' ? RL_CASES[3]() : RL_CASES[n]();
-  const c = name === 'today' ? rlToday(made) : name === 'unknown' ? rlUnknown(made) : name === 'older' ? rlOlder(made) : made;
-  if (RL_LAYOUT[name][0][3].length === 1 || c.ws !== RL_INSIGHTS || n === 2) return c;
+/** Cases 8, 1, 2 and 3 are one Unit at four moments. Only Case 2 has a question. */
+function rlCase(name, n, saved) {
+  if (n === 2) {
+    const c = RL_CASES[2]({ disabled: 'different_approach', decide: 'spec_conflict' }[name]);
+    if (name === 'unknown') return rlUnknown(c);
+    if (!saved) return c;
+    const next = RL_CASES[{ complete_fix: 3, different_approach: 4, spec_conflict: 4, verification_problem: 5 }[saved.option]]();
+    const decision = { ...rlDecision(saved.option, saved.note, 0), id: saved.id };
+    const step = { ...next.step, assessment: c.step.assessment, decision, label: `You chose: ${decision.choice_label[0].toLowerCase()}${decision.choice_label.slice(1)}` };
+    if (step.amendment) step.amendment = { ...step.amendment, title: '[define] Amend performance detail' };
+    if (saved.option === 'complete_fix') return { ...next, step };
+    return { ...c, step, item: undefined, live: next.live, unit: { ...next.unit, retry_summary: c.unit.retry_summary } };
+  }
+  const c = RL_CASES[n]();
+  if (name !== 'all' || c.ws !== RL_INSIGHTS) return c;
   const key = `${c.key}-case${n}`;
   return { ...c, key, ...(c.item ? { item: { ...c.item, unit_key: key } } : {}) };
 }
 const rlSummaryOf = (step) => step == null ? step : { state: step.state, status: step.status, label: step.label, sentence: step.sentence, featured: step.featured };
 
-function rlState(name, decided) {
+function rlState(name, saved) {
   rtId = 0;
   const items = [];
   const cases = {};
   const wss = RL_LAYOUT[name].map(([ws, title, status, ns]) => {
     const units = ns.map(n => {
-      const c = rlCase(name, n, decided);
+      const c = rlCase(name, n, saved);
       cases[c.key] = c;
       if (c.item) items.push(c.item);
-      const extra = c.step === undefined ? {} : { retry_limit: rlSummaryOf(c.step) };
-      return { ...railUnit(c.key, c.title, c.unit.state, c.spine, { live: c.live }), ...rlUnit(c.key, c.title, c), ...extra };
+      return { ...railUnit(c.key, c.title, c.unit.state, c.spine, { live: c.live }), ...rlUnit(c.key, c.title, c), retry_limit: rlSummaryOf(c.step) };
     });
     const needs = units.filter(u => u.need).map(u => ({ item_id: u.need.item_id, kind: u.need.kind, title: u.title, unit_key: u.key }));
-    return railWs(ws, title, needs.length > 0 ? 'needs_you' : status, units, { needs_you_count: needs.length, needs });
+    return railWs(ws, title, needs.length > 0 ? 'needs_you' : status, units, { needs_you_count: needs.length, needs, human_decision_count: saved && ws === RL_INSIGHTS ? 1 : 0 });
   });
   const details = Object.fromEntries(wss.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w, Object.fromEntries(w.units.map(u => {
     const c = cases[u.key];
-    const served = { checks: rtChecks(rtMech(9, 9, rtSecs(1, 31), 'pass')), rounds: c.rounds, actions: c.actions ?? [], specialist_review: null,
-      ...(c.step === undefined ? {} : { retry_limit: c.step }) };
+    const served = { checks: rtChecks(rtMech(9, 9, rtSecs(1, 31), 'pass')), rounds: c.rounds, actions: c.actions ?? [], specialist_review: null, retry_limit: c.step };
     return [u.key, { served }];
   })))]));
-  if (name !== 'today') for (const d of Object.values(details)) d.units = d.units.map(u => (u.retry_limit === undefined ? { ...u, retry_limit: null } : u));
   return { list: railList('session', wss), details, inbox: railInbox('session', items) };
 }
 
-/** `?scene=retry-limit-<name>` (`page`: `sidebar` or `dashboard`): its `__fcV2Scene` answer, the stored rail choices,
- * the dashboard's Inspector route and the `POST /retry-decision` answer (owner scene: the decision then reads as
- * recorded); else undefined. */
 export function retryLimitScene(scene, page = 'sidebar') {
   const name = String(scene ?? '').replace(/^retry-limit-/u, '');
   if (!String(scene ?? '').startsWith('retry-limit-') || !Object.hasOwn(RL_LAYOUT, name)) return undefined;
-  let decided = false;
-  let state = rlState(name, decided);
+  let state = rlState(name);
+  const item = state.inbox.items.find(i => i.kind === 'decision');
+  const question = questionRoutes(item, saved => { state = rlState(name, saved); }, name !== 'decide');
   const answer = (route, query = '') => {
-    if (route === '/retry-decision') {
-      if (!['owner', 'decide', 'older'].includes(name) || decided) return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'A decision is already recorded on this Retry assessment.' } } });
-      decided = true;
-      state = rlState(name, decided);
-      const base = { ok: true, decision_id: 'd_complete12', choice: 'complete_fix', assessment_card_id: RL_ASSESS, workstream: RL_INSIGHTS, unit: 'performance-detail' };
-      if (name === 'older') return base;
-      return name === 'decide'
-        ? { ...base, choice: 'spec_conflict', notified: false, message: "Decision recorded, but Factonio could not wake the Workstream's session: tell the Workstream's session to continue." }
-        : { ...base, notified: true, message: "Decision recorded. The Workstream's session was asked to continue with it." };
-    }
+    const result = question(route);
+    if (result !== undefined) return result;
+    if (item && route === '/status') return { ...RAIL_STATUS, capabilities: [...V2_CAPABILITIES, 'v2_question', 'decide'], attention: railInbox('global', state.inbox.items).summary };
+    const listed = state.inbox.items.find(i => route === `/v2/inbox/${i.id}`);
+    if (listed) return ivDetail(listed);
     return sceneRoute(route, query, { list: () => state.list, details: state.details, inbox: rescoped(state.inbox), taxonomy: RL_TAXONOMY });
   };
   return { answer, page, href: `?tab=work&ws=${RL_INSIGHTS}&unit=${encodeURIComponent('pr:571')}`, stored: { 'rail.disclosure': [], 'rail.filter': 'all' } };

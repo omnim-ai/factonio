@@ -66,8 +66,8 @@ DASHBOARD_HTML = f"""<!doctype html>
     // `?tab=insights&scene=insights-legacy|loading|empty|calls-unavailable|error|refresh-error`: Insights from an older backend,
     // a pending, empty, call-less or failing (retryable) performance answer, or a live refresh that fails over loaded plots
     // (`insightsScene`). Requests: `window.__harnessRequests`.
-    // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|decide|older|all` opens the Retry assessment Unit in the
-    // Inspector (`retryLimitScene`); the owner scene's `POST /retry-decision` succeeds once, then serves the decision.
+    // `?scene=retry-limit-owner|running|not-started|disabled|unknown|decide|all` opens the Retry assessment Unit in the
+    // Inspector (`retryLimitScene`); the owner's answer goes through `POST /v2/decide`.
     const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard') ?? ciFreshnessScene(qs.get('scene'), 'dashboard') ?? directGatesScene(qs.get('scene'), 'dashboard')
       ?? specialistRerunScene(qs.get('scene'), 'dashboard');  // `?scene=specialist-rerun`: one reviewer's attempts and Rerun, its Unit selected
     const deps = workDepsScene(qs.get('scene'));
@@ -245,7 +245,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     // `?scene=cards` serves the Workstream and Unit card states the default sidebar never shows together (`cardsScene`);
     // `?scene=retry-1`…`retry-7` serve the approved retry / rerun / Specialist reviews cases, `retry-all` all seven and
     // `retry-fallback` Cases 1, 3 and 6 as an older backend serves them, `retry-reruns` Case 1 with Behavior Check run
-    // three times (`retryScene`); `?scene=retry-limit-all|owner|today|running|not-started|disabled|unknown|decide|older` serve the Retry
+    // three times (`retryScene`); `?scene=retry-limit-all|owner|running|not-started|disabled|unknown|decide` serve the Retry
     // assessment step's Cases (`retryLimitScene`);
     // `?scene=dependencies|dependencies-open|dependencies-no-plan|dependencies-stress|dependencies-legacy|dependencies-ids` serves Unit
     // dependencies and Queued reasons (`dependenciesScene`; `&deps=open|closed` overrides where the row starts);

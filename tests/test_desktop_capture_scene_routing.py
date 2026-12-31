@@ -42,8 +42,7 @@ SCENES: dict[str, tuple[str, ...]] = {
     "verify": tuple(f"verify-{n}" for n in ("pending", "running", "pass", "disagreement", "failure", "missing", "plain", "blocked",
                                              "stale", "fastpath", "legacy", "local")),
     "retry": tuple(f"retry-{n}" for n in ("1", "2", "3", "4", "5", "6", "7", "all", "fallback", "reruns")),
-    "retry-limit": tuple(f"retry-limit-{n}" for n in ("all", "owner", "today", "running", "not-started", "disabled", "unknown",
-                                                       "decide", "older")),
+    "retry-limit": tuple(f"retry-limit-{n}" for n in ("all", "owner", "running", "not-started", "disabled", "unknown", "decide")),
     "interventions": ("decision", "recovery", "recovery-cleared", "long", "missing", "answer"),
 }
 # The page each family's scenes boot on (`retry-limit` and `interventions` serve both).
@@ -123,12 +122,21 @@ ROUTING_JS = r"""window.__routing = async (mode, args) => {
     for (const w of ids) await rec(prefix, ask, `/v2/workstreams/${w}`, '');
     for (const i of items) await rec(prefix, ask, `/v2/inbox/${encodeURIComponent(i)}`, '');
   };
-  /** Act twice (`/retry-decision`, or an item's re-check), reading before, between and after. */
+  /** Answer the recommendation, then try a different answer. The overview tests stale terms. */
   const transition = async (prefix, ask, family, seen) => {
     const ids = new Set(seen.ids), items = new Set(seen.items);
-    const act = family === 'retry-limit' ? ['/retry-decision'] : [...items].map(i => `/v2/inbox/${i}/recheck`);
+    const retry = family === 'retry-limit';
+    const item = retry && ask('/v2/inbox', 'scope=session').items.find(i => i.kind === 'decision');
+    const act = retry ? ['/v2/decide'] : [...items].map(i => `/v2/inbox/${i}/recheck`);
+    const recommended = item && item.intervention.options.find(o => o.recommended).id;
     await reads(`${prefix} before`, ask, ids, items);
     for (const step of ['after', 'again']) {
+      if (retry) {
+        const pins = item && item.actions.find(a => (a.pins.option === recommended) === (step === 'after')).pins;
+        const body = { ...pins, confirmed: true, note: 'Follow the assessment.' };
+        if (prefix.includes('retry-limit-all/')) body.digest = '0'.repeat(64);
+        (window.__harnessRequests ??= []).push({ method: 'POST', path: act[0], body });
+      }
       for (const p of act) await rec(`${prefix} act`, ask, p, '');
       await reads(`${prefix} ${step}`, ask, ids, items);
     }
@@ -297,9 +305,9 @@ class TestCaptureSceneRouting(unittest.TestCase):
 
     def test_fixture_entries_are_pinned_without_collisions(self):
         first = self.runs["direct"][0]
-        self.assertEqual((first["fixtures"], first["distinct"]), (217, 217))
+        self.assertEqual((first["fixtures"], first["distinct"]), (208, 208))
         fixtures = {k: v for k, v in self.cases.items() if k.startswith("fixtures ")}
-        self.assertEqual(len(fixtures), 217)
+        self.assertEqual(len(fixtures), 208)
         self.assertEqual([k for k, v in fixtures.items() if v.startswith(("undefined", "rejected", "pending"))], [])
 
     def test_a_status_query_answers_the_empty_global_list_in_every_family(self):
@@ -322,17 +330,18 @@ class TestCaptureSceneRouting(unittest.TestCase):
         self.assertEqual(len(refresh), 1, refresh)
         self.assertTrue(next(iter(refresh)).startswith("value "))
 
-    def test_a_retry_decision_is_accepted_once_then_refused_with_409_and_a_fresh_scene_starts_over(self):
+    def test_answer_changes_the_list_and_inbox_once_and_a_different_answer_is_refused(self):
         for name in SCENES["retry-limit"]:
             prefix = f"direct retry-limit:{name}/sidebar"
             with self.subTest(scene=name):
-                accepted = name.removeprefix("retry-limit-") in ("owner", "decide", "older")
-                self.assertEqual(self.cases[f"{prefix} act /retry-decision"].split()[:-1], ["value"] if accepted else ["rejected", "409"])
-                self.assertEqual(self.cases[f"{prefix} act /retry-decision #2"].split()[:-1], ["rejected", "409"])
+                accepted = name in ("retry-limit-owner", "retry-limit-decide", "retry-limit-disabled")
+                self.assertEqual(self.cases[f"{prefix} act /v2/decide"].split()[:-1], ["value"] if accepted else ["rejected", "409"])
+                self.assertEqual(self.cases[f"{prefix} act /v2/decide #2"].split()[:-1], ["rejected", "409"])
                 self.assertEqual(self.cases[f"{prefix} fresh /v2/workstreams?scope=session"], self.cases[f"{prefix} before /v2/workstreams?scope=session"])
-                # Only the owner scene's accepted decision replaces what its list serves.
-                changed = self.cases[f"{prefix} after /v2/workstreams?scope=session"] != self.cases[f"{prefix} before /v2/workstreams?scope=session"]
-                self.assertEqual(changed, name == "retry-limit-owner")
+                for path in ("workstreams", "inbox"):
+                    before, after, again = (self.cases[f"{prefix} {step} /v2/{path}?scope=session"] for step in ("before", "after", "again"))
+                    self.assertEqual(after != before, accepted)
+                    self.assertEqual(again, after)
 
 
 DRAFT_JS = r"""(async () => {
@@ -349,20 +358,23 @@ DRAFT_JS = r"""(async () => {
   await press('[data-action="draft-response"]');
   const drafted = box.value;
   box.value += ' Edited by hand.';
-  await press('[data-kind="promise_approval"] [data-action="open-confirm"]');
-  const asked = one('[data-kind="promise_approval"] textarea') !== null;
-  await press('[data-kind="promise_approval"] [data-action="cancel"]');
+  if (!one('[data-kind="decide"]')) {
+    [...document.querySelectorAll('[data-action="toggle-item"]')].find(b => b.textContent.includes('Greet people by name')).click();
+    await settle();
+  }
+  await press('[data-kind="decide"] [data-action="open-confirm"]');
+  const asked = one('[data-kind="decide"] textarea') !== null;
+  await press('[data-kind="decide"] [data-action="cancel"]');
   return { before, drafted, asked, kept: box.isConnected && box.value === `${drafted} Edited by hand.`,
-    closed: one('[data-kind="promise_approval"] textarea') === null, posts: (window.__harnessRequests ?? []).filter(r => r.path.startsWith('/v2/promise')).length };
+    closed: one('[data-kind="decide"] textarea') === null, posts: (window.__harnessRequests ?? []).filter(r => r.path === '/v2/decide').length };
 })()"""
-ASK_ITEM = "reply_blocked-90b7e3c1a5d2f846"
 
 
 class TestDirectGatesComposer(unittest.TestCase):
-    def test_a_typed_reply_draft_survives_a_cancelled_promise_approval_and_only_that_scene_has_a_composer(self):
+    def test_a_typed_reply_draft_survives_cancelling_the_promise_change_and_only_that_scene_has_a_composer(self):
         def run(mod: Any, page: Any, base: str) -> dict[str, Any]:
             out = {}
-            for name, query in (("dashboard", f"&tab=work&item={ASK_ITEM}"), ("sidebar", "&pane=320")):
+            for name, query in (("dashboard", "&tab=work&ws=omnim-ai-factonio-greeting-rework"), ("sidebar", "&pane=320")):
                 page.goto(f"{base}/__harness/{name}.html?scene=direct-gates{query}")
                 out[name] = page.evaluate(DRAFT_JS)
                 page.goto(f"{base}/__harness/{name}.html?scene=decision")
