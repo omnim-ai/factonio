@@ -14,5 +14,5 @@ def publication(*, workstream: str = "", repo_slug: str = "", evidence: Any, res
         if result == "refused" and isinstance(evidence, dict):
             evidence = {**evidence, "refused": True}
         writes.append(ledger.New("action.settled", "system", {"outcome": outcome, "result": evidence}, cause=ledger.PREVIOUS))
-    event = ledger.append(workstream or "factory", lambda _: writes)[-1]
+    event = ledger.append((workstream or "").strip() or "factory", lambda _: writes)[-1]
     return {"workstream": workstream, "id": event.id, "ts": event.at}

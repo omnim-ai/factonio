@@ -66,7 +66,9 @@ def cards() -> list[str]:
 
 
 def finish(card_id: str, head: str, **meta: Any) -> None:
+    from tests._repo_fixtures import seed_build
     done = handoff(head, **meta)
+    seed_build(WS, card_id, "u1", repository=REPO, created=1, seq=1, handoff=json.loads(done["metadata"]))
     sql("UPDATE tasks SET status = 'done' WHERE id = ?", card_id)
     sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
         "VALUES (?, 'factonio', 'completed', 1, 2, 'completed', ?)", card_id, done["metadata"])
@@ -213,6 +215,8 @@ class TestMergeOnlyAdmission(_Case):
                   "branch": dict(re.findall(r"`(\w+)` \(`([^`]+)`", asked)).get("branch", local)}
         names = [n for n in re.findall(r"`([a-z_]+)`", asked) if n in values]
         self.assertEqual(sorted(names), sorted(values), asked)
+        from tests._repo_fixtures import seed_build
+        seed_build(WS, card_id, "u1", repository=REPO, created=1, seq=1, handoff={**values, **over})
         sql("UPDATE tasks SET status = 'done' WHERE id = ?", card_id)
         sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
             "VALUES (?, 'factonio', 'completed', 1, 2, 'completed', ?)", card_id,
@@ -246,6 +250,9 @@ class TestMergeOnlyAdmission(_Case):
 
     def test_admission_of_an_ordinary_build_never_borrows_a_change_branch(self):
         with fixture(CONFLICT) as fx:
+            from tests._repo_fixtures import seed_build
+            seed_build(WS, "t_b1", "u1", repository=REPO, created=1, seq=1,
+                       handoff=dict(pr_number=PR, branch="sample/own", head_sha=fx.head))
             sql("UPDATE tasks SET branch_name = 'sample/own' WHERE id = 't_b1'")
             sql("UPDATE task_runs SET metadata = ? WHERE task_id = 't_b1'",
                 json.dumps({**json.loads(handoff(fx.head)["metadata"]), "branch": "sample/own"}))
@@ -732,7 +739,7 @@ class TestMergeOnlyLimitGrant(_Case):
             with self.subTest(given=given), self.asked() as (fx, source, request_id):
                 if given:
                     answer(request_id, given, fx=fx)
-                _seed([card("t_same", "build", int(time.time()) + 1000)], {})
+                _seed([dict(card("t_same", "build", int(time.time()) + 1000), repository=REPO)], {})
                 finish("t_same", fx.ref(BRANCH))  # e.g. a review-thread triage that changed no code
                 asked = ask(fx, "mo-4", card_id="t_same")
                 self.assertEqual((asked["blocked_by"], asked["count_used"]), ("merge_only_limit", 2), asked)
@@ -935,7 +942,7 @@ class TestMergeOnlyFreshness(_Case):
         with self.merged() as (fx, _, merged_head):
             review("t_v", merged_head, verdict="reject", findings=[FINDING])
             later = int(time.time()) + 1000
-            _seed([card("t_fix", "build", later)], {})
+            _seed([dict(card("t_fix", "build", later), repository=REPO)], {})
             head = fx.push_edit({"b.txt": "fixed\n"})
             finish("t_fix", head)
             self.assertIsNotNone(self.outcome(fx).refusal)

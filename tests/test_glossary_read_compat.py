@@ -649,6 +649,11 @@ def _pr(repo: Optional[str], number: Any) -> dict[str, Any]:
     return {"repo": repo, "number": number}
 
 
+def _evaluate(mode: str | None, cards: Any, merged: Any, *, report_exists: bool = False) -> dict[str, Any]:
+    from tests._repo_fixtures import delivery_history
+    return verification.evaluate_workstream_closure(mode, cards, delivery_history(cards, merged).units, report_exists=report_exists)
+
+
 class TestWorkstreamClosure(unittest.TestCase):
     def test_delivery_all_units_merged(self):
         cards = [
@@ -658,56 +663,56 @@ class TestWorkstreamClosure(unittest.TestCase):
             {**_card("d", phase="verify-diff", status="done"), "pr": _pr("acme/svc", 7)},
         ]
         merged = [_pr("acme/svc", 1), _pr(None, 2)]
-        res = verification.evaluate_workstream_closure("feature", cards, merged)
+        res = _evaluate("feature", cards, merged)
         self.assertEqual(res, {"closed": True, "reason": "all_units_merged", "units_total": 2, "merged_units": 2,
                                "active_cards": 0})
-        res = verification.evaluate_workstream_closure(None, cards, merged[:1])
+        res = _evaluate(None, cards, merged[:1])
         self.assertEqual((res["closed"], res["reason"], res["merged_units"]), (False, None, 1))
-        res = verification.evaluate_workstream_closure("feature", [*cards, _card("e", status="blocked")], merged)
+        res = _evaluate("feature", [*cards, _card("e", unit="u3", status="blocked")], merged)
         self.assertEqual((res["closed"], res["active_cards"], res["units_total"]), (False, 1, 3))
 
     def test_delivery_unit_merges_through_any_card_and_repo_mismatch(self):
         cards = [{**_card("a", unit="u1"), "pr": _pr("acme/svc", 3)}, _card("b", unit="u1")]
-        self.assertTrue(verification.evaluate_workstream_closure("bug", cards, [_pr("ACME/svc", 3)])["closed"])
-        self.assertFalse(verification.evaluate_workstream_closure("bug", cards, [_pr("other/svc", 3)])["closed"])
-        self.assertFalse(verification.evaluate_workstream_closure("bug", [_card("x")], [_pr(None, 3)])["closed"])
+        self.assertTrue(_evaluate("bug", cards, [_pr("ACME/svc", 3)])["closed"])
+        self.assertFalse(_evaluate("bug", cards, [_pr("other/svc", 3)])["closed"])
+        self.assertFalse(_evaluate("bug", [_card("x")], [_pr(None, 3)])["closed"])
         thread = [{"id": "t", "phase": "build", "status": "done", "unit": "u", "pr": _pr("a/b", 4)}]
-        self.assertTrue(verification.evaluate_workstream_closure("quick", thread, [_pr("a/b", 4)])["closed"])
+        self.assertTrue(_evaluate("quick", thread, [_pr("a/b", 4)])["closed"])
 
     def test_delivery_fail_closed_inputs(self):
-        self.assertFalse(verification.evaluate_workstream_closure("feature", [], [])["closed"])
-        self.assertFalse(verification.evaluate_workstream_closure("feature", None, None)["closed"])
+        self.assertFalse(_evaluate("feature", [], [])["closed"])
+        self.assertFalse(_evaluate("feature", None, None)["closed"])
         card = {**_card("a"), "pr": _pr("a/b", 1)}
         for bad in ([_pr("a/b", True)], [_pr("a/b", "1")], [_pr("a/b", 0)], ["a/b#1"], [_pr("a/b", 1.0)]):
-            self.assertFalse(verification.evaluate_workstream_closure("feature", [card], bad)["closed"], bad)
+            self.assertFalse(_evaluate("feature", [card], bad)["closed"], bad)
         no_status = {**card, "status": None}
-        self.assertEqual(verification.evaluate_workstream_closure("feature", [no_status], [_pr("a/b", 1)])
+        self.assertEqual(_evaluate("feature", [no_status], [_pr("a/b", 1)])
                          ["active_cards"], 1)
 
     def test_merged_pr_repo_number_only_fallback_requires_none(self):
         card = {**_card("a"), "pr": _pr("acme/service", 7)}
-        self.assertTrue(verification.evaluate_workstream_closure("feature", [card], [_pr(None, 7)])["closed"])
-        self.assertTrue(verification.evaluate_workstream_closure("feature", [card], [{"number": 7}])["closed"])
+        self.assertTrue(_evaluate("feature", [card], [_pr(None, 7)])["closed"])
+        self.assertTrue(_evaluate("feature", [card], [{"number": 7}])["closed"])
         for bad in (False, True, 0, 123, {}, [], "", "   ", "\t\n"):
             with self.subTest(repo=bad):
-                res = verification.evaluate_workstream_closure("feature", [card], [{"repo": bad, "number": 7}])
+                res = _evaluate("feature", [card], [{"repo": bad, "number": 7}])
                 self.assertEqual((res["closed"], res["reason"], res["merged_units"]), (False, None, 0))
 
     def test_investigation(self):
         done = _card("a", phase="define")
-        res = verification.evaluate_workstream_closure("investigate", [done], [], report_exists=True)
+        res = _evaluate("investigate", [done], [], report_exists=True)
         self.assertEqual(res, {"closed": True, "reason": "investigation_complete", "units_total": 0,
                                "merged_units": 0, "active_cards": 0})
-        self.assertFalse(verification.evaluate_workstream_closure("investigate", [done], [])["closed"])
-        self.assertFalse(verification.evaluate_workstream_closure("investigate", [done], [], report_exists=1)["closed"])  # type: ignore[arg-type]
-        self.assertFalse(verification.evaluate_workstream_closure("investigate", [], [], report_exists=True)["closed"])
+        self.assertFalse(_evaluate("investigate", [done], [])["closed"])
+        self.assertFalse(_evaluate("investigate", [done], [], report_exists=1)["closed"])  # type: ignore[arg-type]
+        self.assertFalse(_evaluate("investigate", [], [], report_exists=True)["closed"])
         running = _card("b", phase="define", status="running")
-        res = verification.evaluate_workstream_closure("investigate", [done, running], [], report_exists=True)
+        res = _evaluate("investigate", [done, running], [], report_exists=True)
         self.assertEqual((res["closed"], res["active_cards"]), (False, 1))
         archived = _card("c", phase="define", status="archived")
-        self.assertFalse(verification.evaluate_workstream_closure("investigate", [archived], [],
+        self.assertFalse(_evaluate("investigate", [archived], [],
                                                                   report_exists=True)["closed"])
-        self.assertTrue(verification.evaluate_workstream_closure("investigate", [done, archived], [],
+        self.assertTrue(_evaluate("investigate", [done, archived], [],
                                                                  report_exists=True)["closed"])
 
 

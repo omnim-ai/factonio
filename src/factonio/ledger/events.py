@@ -18,7 +18,7 @@ from ..foundation.vocabulary import (
 EVENT_VERSION = 1
 _REQUIRED = {
     "request.accepted": "repo mode request title",
-    "plan.submitted": "version units criteria",
+    "plan.submitted": "version units criteria non_goals",
     "plan.adopted": "version",
     "attempt.started": "unit number charge",
     "attempt.reported": "unit head branch",

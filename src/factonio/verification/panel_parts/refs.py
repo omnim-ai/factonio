@@ -207,30 +207,6 @@ def card_status(card: Mapping[str, Any]) -> str:
     return str(card.get("status") or "").strip().lower()
 
 
-def card_pr_key(card: Mapping[str, Any]) -> Optional[tuple[str, int]]:
-    pr = card.get("pr")
-    number = positive_int(pr.get("number")) if isinstance(pr, Mapping) else None
-    if number is None:
-        return None
-    repo = pr.get("repo") if isinstance(pr, Mapping) else None
-    return (repo.strip().lower() if isinstance(repo, str) else "", number)
-
-
-def merged_keys(merged_prs: Any) -> tuple[set[tuple[str, int]], set[int]]:
-    keyed: set[tuple[str, int]] = set()
-    repo_less: set[int] = set()
-    for m in merged_prs if isinstance(merged_prs, (list, tuple)) else []:
-        number = positive_int(m.get("number")) if isinstance(m, Mapping) else None
-        if number is None:
-            continue
-        repo = m.get("repo")
-        if repo is None:
-            repo_less.add(number)
-        elif isinstance(repo, str) and repo.strip():
-            keyed.add((repo.strip().lower(), number))
-    return keyed, repo_less
-
-
 def closure(closed: bool, reason: str, *, units_total: int, merged_units: int, active: int) -> dict[str, Any]:
     return {"closed": closed, "reason": reason if closed else None, "units_total": units_total,
             "merged_units": merged_units, "active_cards": active}

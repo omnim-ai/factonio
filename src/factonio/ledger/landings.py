@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 from . import Event, New, PREVIOUS, attempts, histories
 
 Row = dict[str, Any]
 PriorLand = tuple[Event, Row | None]
+
+
+@dataclass(frozen=True)
+class Delivery:
+    units: dict[str | None, Row | None]
+    required: tuple[str, ...]
+    waiting: bool
 
 
 def cleanup_request(request: Event, result: Row) -> New | None:
@@ -65,8 +73,12 @@ def _row(d: Row, event: Event, evidence: Row, status: str) -> Row:
 
 
 def landings(repos: Iterable[str] | None = None, *, complete: bool = False) -> list[Row]:
+    return landing_rows(histories("action.requested").values(), repos, complete=complete)
+
+
+def landing_rows(streams: Iterable[list[Event]], repos: Iterable[str] | None = None, *, complete: bool = False) -> list[Row]:
     rows = []
-    for events in histories("action.requested").values():
+    for events in streams:
         progress = {e.cause: e for e in events if e.type == "observation.recorded" and e.cause and e.data["kind"] == "waiting"}
         cleanup = _cleanup(events, progress)
         for request, end in attempts(events, "land"):

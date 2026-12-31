@@ -331,7 +331,7 @@ def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], sessi
                 return card_id
 
             facts = dict(repo=repo["repo"], slug=slug, forge=repo.get("forge"), host=repo.get("host"),
-                         kind="merge_only", decision_id=grant[1], charge=0,
+                         kind="merge_only", decision_id=grant[1], charge=0, worktree_branch=branch, head_branch=found.target.branch,
                          reason="merge_only", base=found.target.base_branch, mandatory=[], change_id=req.change_id)
             card_id = deliver(conn, req.workstream, unit, board, facts, create)
             subscribed = facade().auto_subscribe_task(conn, card_id, session_id=session)

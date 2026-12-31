@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -26,6 +27,17 @@ class PlanRecord:
     @property
     def direct(self) -> bool:
         return bool(self.request and self.request.data.get("skip_define"))
+
+
+def unit_promise(submission: Event | None, unit: str | None) -> str | None:
+    """What a plan promises for one Unit, to compare with another plan. Neither the names, the order and the approach nor the way
+    a promise is checked is part of it."""
+    if not submission:
+        return None
+    data = submission.data
+    terms = sorted((c["kind"], c["outcome"], sorted((case["start"], case["action"], case["expected"]) for case in c["cases"]))
+                   for c in data["criteria"] if unit in c["scope"].get("units", (unit,)))
+    return json.dumps([terms, sorted(data["non_goals"])])
 
 
 def _adopts(event: Event, submission: Event, by_id: dict[str, Event]) -> bool:

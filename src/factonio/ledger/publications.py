@@ -34,8 +34,13 @@ def _project(request: Event, event: Event) -> dict[str, Any]:
 
 def publications(repos: Iterable[str] | None = None, *, complete: bool = False) -> list[dict[str, Any]]:
     """Newest first. Never expose the description or internal destination pins."""
+    return publication_rows(histories("action.requested").values(), repos, complete=complete)
+
+
+def publication_rows(streams: Iterable[list[Event]], repos: Iterable[str] | None = None, *,
+                     complete: bool = False) -> list[dict[str, Any]]:
     rows = []
-    for events in histories("action.requested").values():
+    for events in streams:
         progress = {e.cause: e for e in events if e.type == "observation.recorded"}
         resolved = {e.data.get("resolution_of") for e in events if e.type == "action.requested"}
         for request, end in attempts(events, "publish"):

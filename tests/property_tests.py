@@ -1470,14 +1470,15 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
     def test_workstream_closure_is_fail_closed(self, cards: list[dict[str, Any]], merged: list[int], kind: Any,
                                                 report: bool) -> None:
         tasks, _ = _retry_inputs(cards)
-        res = verification.evaluate_workstream_closure(kind, tasks, [{"repo": "A/B", "number": n} for n in merged],
-                                                       report_exists=report)
+        from tests._repo_fixtures import delivery_history
+        delivery = delivery_history(tasks, [{"repo": "A/B", "number": n} for n in merged])
+        res = verification.evaluate_workstream_closure(kind, tasks, delivery.units, report_exists=report)
         self.assertEqual(res["closed"], res["reason"] is not None)
         if res["closed"]:
             self.assertEqual(res["active_cards"], 0)
             self.assertEqual(res["merged_units"], res["units_total"])
         self.assertLessEqual(res["merged_units"], res["units_total"])
-        self.assertEqual(verification.evaluate_workstream_closure(kind, tasks, [], report_exists=report)["closed"],
+        self.assertEqual(verification.evaluate_workstream_closure(kind, tasks, delivery_history(tasks, []).units, report_exists=report)["closed"],
                          res["closed"] and kind == "investigate")
 
     @BOUNDED
@@ -1492,10 +1493,11 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         tasks = [{**t, "created_at": created[i]} for i, t in enumerate(_retry_inputs(cards)[0])]
         prs = [{"repo": "A/B", "number": n} for n in merged]
         marks = {"quick": quick, "marked_done_at": done_at}
-        res = closure.workstream_closure(kind, tasks, prs, planned_units=planned, marks=marks, report_exists=report)
-        base = verification.evaluate_workstream_closure(kind, tasks, prs, report_exists=report)
-        self.assertEqual(res, closure.workstream_closure(kind, tasks, prs, planned_units=planned, marks=marks,
-                                                         report_exists=report))
+        from tests._repo_fixtures import delivery_history
+        delivery = delivery_history(tasks, prs, planned)
+        res = closure.workstream_closure(kind, tasks, delivery, marks=marks, report_exists=report)
+        base = verification.evaluate_workstream_closure(kind, tasks, delivery.units, report_exists=report)
+        self.assertEqual(res, closure.workstream_closure(kind, tasks, delivery, marks=marks, report_exists=report))
         self.assertEqual(res["closed"], res["reason"] is not None)
         if res["closed"]:
             self.assertEqual(res["active_cards"], 0)  # never done with a live card
@@ -1517,8 +1519,9 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
             units: list[str]) -> None:
         tasks = [{**t, "created_at": 100.0} for t in _retry_inputs(cards)[0]]
         marks = {"marked_done_at": 200.0, "marked_done_id": "d_1", "card_ids": ["c0", "c1"]} if held else None
-        inputs = {"mode": kind, "cards": tasks, "merged_prs": [{"repo": "a/b", "number": n} for n in merged],
-                  "planned_units": planned, "marks": marks, "report_exists": report}
+        from tests._repo_fixtures import delivery_history
+        delivery = delivery_history(tasks, [{"repo": "a/b", "number": n} for n in merged], planned)
+        inputs = {"mode": kind, "cards": tasks, "delivery": delivery, "marks": marks, "report_exists": report}
         started = [{"key": f"u{i}", "state": state} for i, state in enumerate(units)]
         res = closure.manual_done_decision(inputs, started, 300.0)
         self.assertIn(res["action"], ("refuse", "already_done", "write"))

@@ -91,7 +91,9 @@ def _delivered(meta: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
     if names_other_change(meta, ReviewTarget(number, branch, base, head)):
         raise ValueError("The `change_id` is malformed or is not the Change or branch delivered.")
     result = dict(head=head, branch=branch, base=base, change_id=number)
-    if number is None:
+    if number is not None:
+        result.update({k: meta[k] for k in ("published_pr", "pr_url") if meta.get(k)})
+    else:
         from ..trail import contains_holdout_reference
         for key in ("pr_title", "pr_body"):
             value = meta.get(key)

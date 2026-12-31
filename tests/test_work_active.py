@@ -22,7 +22,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.projections import memo, work  # noqa: E402
-from tests._repo_fixtures import definition, seed_plan  # noqa: E402
+from tests._repo_fixtures import definition, record_board, seed_plan  # noqa: E402
 from factonio.projections.work_facts import plan_state, work_facts  # noqa: E402
 from factonio.projections.workstream_pause import with_pause  # noqa: E402
 from tests import test_v2_inbox as inbox_fx  # noqa: E402
@@ -491,6 +491,8 @@ class TestRoute(unittest.TestCase):
             _insert(home, "ws-new", [_build("t_n", 15, age_days=2)])
             _insert(home, "ws-known", [_build("t_k", 16, age_days=20, body="- Unit: `core`\n")])
             _start("ws-new", "ws-known")
+            for name in ("ws-fin", "ws-new"):
+                record_board(home / "kanban.db", name, REPO)
             for name, number, age in (("ws-new", 15, 2), ("ws-known", 16, 20)):
                 _merge(name, number, age)
             _, client = _client()

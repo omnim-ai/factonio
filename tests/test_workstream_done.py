@@ -24,7 +24,7 @@ from factonio.metrics.workstream_closure import (  # noqa: E402
     planned_unit_count,
     workstream_closure,
 )
-from tests._repo_fixtures import definition, seed_plan  # noqa: E402
+from tests._repo_fixtures import definition, delivery_history, seed_plan  # noqa: E402
 from tests.test_orchestrator_unit_guards import REPO, WS, _board, _merged, _register, _rows, _seed  # noqa: E402
 from factonio import ledger  # noqa: E402
 
@@ -47,19 +47,70 @@ def _prs(*numbers: int) -> list[dict[str, Any]]:
 
 class TestClosureRule(unittest.TestCase):
     def _close(self, cards: list[dict[str, Any]], merged: list[int], **kw: Any) -> tuple[Any, Any, Any]:
-        res = workstream_closure(kw.pop("mode", "feature"), cards, _prs(*merged), **kw)
+        delivery = delivery_history(cards, _prs(*merged), kw.pop("planned_units", None))
+        res = workstream_closure(kw.pop("mode", "feature"), cards, delivery, **kw)
         return res["closed"], res["reason"], res["waiting_reason"]
 
     def test_planned_count_decides_done_and_between_units_waits(self):
-        one_of_four = [_card("a", pr=1)]
+        one_of_four = [dict(_card("a", pr=1), unit="u1")]
         self.assertEqual(self._close(one_of_four, [1], planned_units=4), (False, None, "between_units"))
-        both = [_card("a", pr=1), _card("b", pr=2)]
+        both = [*one_of_four, dict(_card("b", pr=2), unit="u2")]
         self.assertEqual(self._close(both, [1, 2]), (False, None, "between_units"))  # unknown planned count
         self.assertEqual(self._close(both, [1, 2], planned_units=2), (True, "planned_units_merged", None))
         self.assertEqual(self._close(both, [1], planned_units=2), (False, None, None))  # a unit still unmerged
         live = [*both, _card("v", "running", phase="verify-code")]
         self.assertEqual(self._close(live, [1, 2], planned_units=2), (False, None, None))
         self.assertEqual(self._close([], [], planned_units=1), (False, None, None))
+
+    def test_a_branch_leads_to_its_card_whatever_the_project_is_called(self):
+        """Hermes names a worktree's branch after its project, and that need not be the Repository's slug."""
+        from factonio.ledger.changes import claimants, landed_units
+        from tests._repo_fixtures import seed_build
+
+        events: list[ledger.Event] = []
+        seed_build(WS, "t_a", None, repository=REPO, created=1, seq=1, events=events)
+        for branch, own in (("another-project/t_a-build-it", True), ("another-project/t_b-build-it", False), ("t_a", False)):
+            with self.subTest(branch=branch):
+                self.assertEqual(claimants({WS: events}, {REPO.lower()}, branch), {WS} if own else set())
+                self.assertEqual(claimants({WS: events}, {"acme/else"}, branch), set(), "the same name in another Repository")
+                row = dict(repo_slug=REPO, workstream=WS, card_id="", seq=5, evidence=dict(
+                    change_id=7, repo=REPO, is_cross_repository=False, head_repository=REPO, head_branch=branch))
+                self.assertEqual(landed_units(events, [row], []).units[None] is row, own)
+
+    def test_everybody_who_claims_a_change_has_a_say(self):
+        from factonio.ledger.changes import claimants
+        from tests._repo_fixtures import seed_build
+
+        histories: dict[str, list[ledger.Event]] = {"ws-a": [], "ws-b": [], "ws-c": []}
+        for (stream, events), number in zip(histories.items(), (7, 7, 8), strict=True):
+            seed_build(stream, f"t_{stream}", None, repository=REPO, created=1, seq=1, events=events, handoff=dict(pr_number=number))
+        self.assertEqual(claimants(histories, {REPO.lower()}, 7), {"ws-a", "ws-b"})
+
+    def test_receipt_identity_and_a_question_that_is_left_open(self):
+        from factonio.ledger.changes import landed_units
+        from tests._repo_fixtures import seed_build
+
+        events: list[ledger.Event] = []
+        seed_build(WS, "t_a", None, repository=REPO, created=1, seq=1, events=events)
+        hosted = dict(repo_slug=REPO, workstream=WS, card_id="t_a", seq=5, evidence=dict(change_id=7))
+        self.assertIs(landed_units(events, [hosted], []).units[None], hosted)
+        self.assertIsNone(landed_units(events, [dict(hosted, card_id="t_b")], []).units[None])
+        self.assertIsNone(landed_units(events, [dict(hosted, evidence=dict(change_id=7, repo="acme/else"))], []).units[None],
+                          "the same number in another Repository")
+        local = dict(hosted, evidence=dict(change_id="topic", head_sha="a" * 40))
+        seed_build(WS, "t_a", None, repository=REPO, created=1, seq=1, events=events,
+                   handoff=dict(branch="topic", head_sha="a" * 40))
+        self.assertIsNone(landed_units(events, [hosted], []).units[None])
+        self.assertIsNone(landed_units(events, [dict(local, evidence=dict(change_id="topic", head_sha="b" * 40))], []).units[None])
+        publication = dict(hosted, evidence=dict(repo=REPO, branch="topic", head_sha="a" * 40, change_id=7))
+        self.assertIs(landed_units(events, [hosted], [publication]).units[None], hosted)
+        self.assertTrue(workstream_closure("quick", [], landed_units(events, [local], []))["closed"])
+        events.append(ledger.Event(5, "e_000000000005", WS, 5, "decision.asked", 1, "2026-01-01T00:00:00Z",
+                                   "system", None, None, dict(kind="land", repo=REPO, session=None, digest="test",
+                                   question="Land?", why="Reviewed", options=[], recommended=None, blocks=[])))
+        self.assertTrue(workstream_closure("quick", [], landed_units(events, [local], []))["closed"], "finished work asks nothing")
+        seed_build(WS, "t_b", None, repository=REPO, created=2, seq=2, events=events, handoff=dict(pr_number=8))
+        self.assertFalse(workstream_closure("quick", [], landed_units(events, [local], []))["closed"])
 
     def test_quick_counts_one_planned_unit(self):
         for quick in ({"marks": {"quick": True}}, {"mode": "quick"}):
@@ -115,13 +166,14 @@ class TestClosureRule(unittest.TestCase):
 
     def test_manual_done_decision_applies_the_closure_rule_as_is_and_with_the_candidate_row(self):
         def decide(cards: list[dict[str, Any]], merged: list[int], **kw: Any) -> tuple[Any, Any, Any]:
-            inputs = {"mode": kw.pop("mode", "feature"), "cards": cards, "merged_prs": _prs(*merged),
-                      "planned_units": kw.pop("planned_units", None), "marks": kw.pop("marks", None),
+            delivery = delivery_history(cards, _prs(*merged), kw.pop("planned_units", None))
+            inputs = {"mode": kw.pop("mode", "feature"), "cards": cards, "delivery": delivery,
+                      "marks": kw.pop("marks", None),
                       "report_exists": kw.pop("report_exists", False)}
             res = manual_done_decision(inputs, kw.pop("units", []), 500.0)
             return res["action"], res["decision_id"], res["card_ids"] if res["action"] == "write" else res["error"]
 
-        merged = [_card("a", pr=1), _card("x", "archived")]
+        merged = [dict(_card("a", pr=1), unit="u1"), _card("x", "archived")]
         self.assertEqual(decide(merged, [1]), ("write", None, ["a", "x"]))
         self.assertEqual(decide(merged, [1], planned_units=1), ("already_done", None, None))
         held = {"marked_done_at": 400.0, "marked_done_id": "d_1", "card_ids": ["a", "x"]}
@@ -186,8 +238,8 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
 
         with _home():
             _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 1})])
-            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})], body="- Unit: `a`\n")
             seed_plan(WS, definition("a", "b"), repository=REPO, card="t_plan")
+            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})], body="- Unit: `a`\n")
             _merged(5)
             client = _client()
             self.assertEqual(_status(client), ("waiting", "Between units"))
@@ -384,9 +436,9 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
         }
         for name, (cards, merged, investigation) in states.items():
             with self.subTest(state=name), _home() as home:
-                _seed(cards, body="- Unit: `a`\n" if name == "planned_reached" else "")
                 if name == "planned_reached":
                     seed_plan(WS, definition("a"), repository=REPO, card="t_plan")
+                _seed(cards, body="- Unit: `a`\n" if name == "planned_reached" else "")
                 if merged:
                     _merged(5)
                 if investigation:

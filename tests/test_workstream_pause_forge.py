@@ -46,8 +46,16 @@ def _built(conn: Any, title: str, *, ws: str = WS, **handoff: Any) -> str:
     from hermes_cli import kanban_db as kb
 
     card = _create(conn, title, ws=ws)
+    _record(conn, card, ws, handoff)
     kb.complete_task(conn, card, result="ok", summary="built", force=True, metadata={"repo": REPO, **handoff})
     return card
+
+
+def _record(conn: Any, card: str, ws: str, handoff: dict[str, Any]) -> None:
+    from tests._repo_fixtures import seed_build
+
+    seq, created = conn.execute("SELECT rowid, created_at FROM tasks WHERE id=?", (card,)).fetchone()
+    seed_build(ws, card, None, repository=REPO, created=created, seq=seq, handoff=handoff)
 
 
 def _forbidden(args: list[str], **_: Any) -> subprocess.CompletedProcess:
@@ -165,6 +173,23 @@ class TestPausedForgeGates(unittest.TestCase):
             self.assertEqual(refused, {("publish_change", "refused"), ("land_change", "refused"),
                                        ("restack_change", "refused")})
 
+    def test_deleted_build_and_a_second_claim_do_not_release_the_pause(self):
+        from factonio import ledger
+        from factonio.repos.pause_gate import forge_pause_refusal
+
+        with _paused() as (fx, decision_id):
+            with _board() as conn:
+                conn.execute("DELETE FROM tasks WHERE tenant=? AND status='done'", (WS,))
+                conn.commit()
+                _built(conn, "[build] rival", ws=OTHER, branch="feat/z", head_sha=fx.sha, pr_number=PR)
+            for change in (PR, "feat/z", "feat/x"):
+                for name in (None, OTHER):
+                    blocked = forge_pause_refusal(name, REPO, change, "landing")
+                    self.assertIn(decision_id, (blocked or {})["error"])
+            with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("unreadable")):
+                blocked = forge_pause_refusal(OTHER, REPO, "feat/x", "landing")
+                self.assertEqual((blocked or {}).get("blocked_by"), "state_unknown")
+
     def test_another_workstream_keeps_publishing_while_this_one_is_paused(self):
         from factonio import repos
 
@@ -191,6 +216,7 @@ class TestPausedForgeGates(unittest.TestCase):
             with _board() as conn:  # a Build Card of a Workstream the Trail has never seen
                 card = kb.create_task(conn, title="[build] x", assignee="factonio", tenant="acme-lost",
                                       skills=["factonio:build"])
+                _record(conn, card, "acme-lost", dict(branch="feat/x", head_sha=fx.sha))
                 kb.complete_task(conn, card, result="ok", summary="x", force=True,
                                  metadata={"repo": REPO, "branch": "feat/x", "head_sha": fx.sha})
             with mock.patch("factonio.repos._run_gh", _forbidden):
@@ -336,6 +362,7 @@ class TestPausedForgeGates(unittest.TestCase):
             self.assertIsNone(forge_pause_refusal(None, REPO, PR, "landing"))
             card = kb.create_task(conn, title="[build] source", assignee="factonio", tenant=WS,
                                   skills=["factonio:build"])
+            _record(conn, card, WS, dict(pr_number=PR, head_sha="a" * 40))
             kb.complete_task(conn, card, result="ok", summary="built", force=True,
                              metadata={"repo": REPO, "pr_number": PR, "head_sha": "a" * 40})
             blocked = forge_pause_refusal(None, REPO, PR, "landing")
@@ -393,6 +420,7 @@ class TestPausedForgeGates(unittest.TestCase):
             with _board() as conn:  # Build Cards of a Workstream the (healthy) Trail has never seen
                 for title, handoff in (("[build] x", {"branch": "feat/x"}), ("[build] z", {"pr_number": PR})):
                     card = kb.create_task(conn, title=title, assignee="factonio", tenant=lost, skills=["factonio:build"])
+                    _record(conn, card, lost, dict(head_sha=fx.sha, **handoff))
                     kb.complete_task(conn, card, result="ok", summary="x", force=True,
                                      metadata={"repo": REPO, "head_sha": fx.sha, **handoff})
             for attempt in (1, 2):

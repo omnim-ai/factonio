@@ -38,7 +38,7 @@ from ..verification.retry_charges import RetryRecords, admission_charge, build_b
 from ..foundation.worker_execution import definition_command
 from .common import facade, meant_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    AutomaticStart, RetryContext, awaited_repeats, card_session, current_change, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
+    AutomaticStart, RetryContext, awaited_repeats, card_session, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
     resolved_mode, restricted_scenario_names, unit_label, unit_scenario_dir,
 )
 from .plan_checkpoint import approved_plan, approved_spec_path
@@ -284,13 +284,23 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
     if mode not in SPEC_MODES:
         raise ValueError(f"Workstream mode {mode!r} has no Specification to amend (only {', '.join(SPEC_MODES)})")
     digest = _spec_promise(plan, reason)
-    limit, entry = unit_retry_entry(repo, unit, tasks, runs, read_retry_records())
+    records = read_retry_records()
+    limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
+    group = records.units(workstream).get(unit)
+    change = "none recorded for this Unit"
+    if group:
+        for a in reversed(group.attempts):
+            if a.report and a.report.data["head"]:
+                d = a.report.data
+                change = (f"`{a.start.data['repo']}#{d['change_id']}`" if d.get("change_id") else
+                          f"`{d['branch']}@{d['head'][:12]}`")
+                break
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "mode": mode,
         "unit_line": unit_line(unit), "definition_path": spec_file_path(workstream).with_name("definition.json"),
         "scenario_dir": unit_scenario_dir(workstream, unit),
         "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest),
-        "change": current_change(unit_builds(tasks, unit), runs),
+        "change": change,
     }
     body = render_amendment_card(
         header={**header, "contract_rule": definition_command(spec_file_path(workstream).parent)},

@@ -126,7 +126,15 @@ def fixture(*change: dict[str, Optional[str]], tasks: Optional[list[dict[str, An
         add_repo(REPO, local_path=str(fx.local), clone=False, inspect_remote=False, publish_policy="auto", **repo)
         trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, phase="define", result="spawned")
         write_spec(WS, repository=REPO)
-        _seed(tasks or [card("t_b1", "build", 0)], runs(fx.head) if runs else {"t_b1": [handoff(fx.head)]})
+        reports = runs(fx.head) if runs else {"t_b1": [handoff(fx.head)]}
+        admissions = []
+        for task in tasks or [card("t_b1", "build", 0)]:
+            last = (reports.get(task["id"]) or [{}])[-1]
+            meta = json.loads(last.get("metadata") or "{}")
+            admissions.append(dict(task, repository=meta.get("repo", REPO)))
+            if meta.get("pr_number") and not meta.get("head_sha"):
+                last["metadata"] = json.dumps(dict(meta, head_sha=None))
+        _seed(admissions, reports)
         yield fx
 
 
@@ -528,6 +536,18 @@ class TestRebaseOnlyRefusal(_Case):
                               "rebase_only": {"expected_head_sha": fx.head}})
                 self.assert_refused(fx, res, "not a Build Card")
 
+    def test_a_deleted_newer_report_still_rules_out_the_older_head(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with fixture(tasks=[card("t_b1", "build", 1), card("t_b2", "build", 0)],
+                     runs=lambda h: {"t_b1": [handoff(h)], "t_b2": [handoff("f" * 40)]}) as fx:
+            with connect_closing() as conn:
+                conn.execute("DELETE FROM tasks WHERE id='t_b2'")
+                conn.commit()
+            fx.move_base({"t.txt": "t\n"})
+            with self.unpublished(fx):
+                self.assert_refused(fx, fx.call(), "newest completed Build.*t_b2")
+
     def test_rebase_only_refusal_of_a_target_that_is_not_one_open_unstacked_change(self):
         for name, node, pattern in (
             ("closed", {"state": "CLOSED"}, "not open"), ("stacked", {"base_branch": "feat/parent"}, "default branch"),
@@ -561,7 +581,6 @@ class TestRebaseOnlyRefusal(_Case):
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.repos import rebase_only
         from factonio.repos.rebase_replay import Replayer
-        from hermes_cli.kanban_db_connect import connect_closing
 
         original, push, owner, paused = Replayer.replay, rebase_only._push, "acme-owner", list[str]()
 
@@ -575,10 +594,9 @@ class TestRebaseOnlyRefusal(_Case):
         with fixture() as fx, mock.patch("factonio.repos.pause_gate.forge_gate_refusal", gate):
             fx.move_base({"t.txt": "t\n"})
             trail.log_decision("start_workstream", workstream=owner, repo_slug=REPO, phase="define", result="spawned")
-            _seed([card("t_o1", "build", 1)], {"t_o1": [run(repo=REPO, branch=BRANCH, head_sha=fx.head)]})
-            with connect_closing() as conn:
-                conn.execute("UPDATE tasks SET tenant = ? WHERE id = 't_o1'", (owner,))
-                conn.commit()
+            with mock.patch("tests._finding_builds.WS", owner):
+                _seed([dict(card("t_o1", "build", 1), repository=REPO)],
+                      {"t_o1": [run(repo=REPO, branch=BRANCH, head_sha=fx.head)]})
             with self.unpublished(fx), mock.patch.object(Replayer, "replay", pausing):
                 self.assert_refused(fx, fx.call(), f"{owner} is paused")
             with self.unpublished(fx), mock.patch.object(Replayer, "replay", side_effect=AssertionError("replayed")):
@@ -609,7 +627,7 @@ class TestRebaseOnlyRefusal(_Case):
             _git(fx.seed, "merge", "-q", "--no-edit", "main")
             _git(fx.seed, "push", "-q", "origin", BRANCH)
             fx.head = fx.ref(BRANCH)
-            _seed([card("t_b2", "build", 5)], {"t_b2": [handoff(fx.head)]})
+            _seed([dict(card("t_b2", "build", 5), repository=REPO)], {"t_b2": [handoff(fx.head)]})
             fx.move_base({"t.txt": "t2\n"})
             res = fx.raw({"repo": REPO, "change_id": PR, "workstream": WS, "card_id": "t_b2",
                           "rebase_only": {"expected_head_sha": fx.head}})

@@ -1407,7 +1407,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
     **_domain("orchestrator", "promises", "limit_choice", "repair_questions", "repair_start", "owner_questions", "question_card", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
-              "build_record", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",
+              "build_record", "landed_record", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",
               "workstream_modes", "workstream_done", "done_duplicate_side_card", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",

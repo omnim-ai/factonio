@@ -694,7 +694,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     gates: dict[str, list[dict[str, Any]]] = {}
     keys, unread, snapshots = dict[str, Any](), set[str](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
     records = read_retry_records(conn=tconn, events=histories)
-    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live, plans=plans, records=records,
+    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live, histories=histories, records=records,
                                   gate_targets=gates, summary_keys=keys, summary_unread=unread, status_shares=shares, closure_inputs=snapshots)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]

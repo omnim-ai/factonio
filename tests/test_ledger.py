@@ -121,7 +121,7 @@ class TestAppend(LedgerCase):
 class TestTheClosedList(LedgerCase):
     GOOD: dict[str, dict[str, Any]] = {
         "request.accepted": {"repo": "acme", "mode": "bug", "request": "Fix it", "title": "Fix"},
-        "plan.submitted": {"version": "v", "units": [], "criteria": []},
+        "plan.submitted": {"version": "v", "units": [], "criteria": [], "non_goals": []},
         "plan.adopted": {"version": "v"},
         "attempt.started": {"unit": None, "number": 1, "charge": 0},
         "attempt.reported": {"unit": None, "head": "a" * 40, "branch": "b"},

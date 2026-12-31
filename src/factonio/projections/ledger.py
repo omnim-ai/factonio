@@ -542,7 +542,8 @@ _ORDER = " ORDER BY ts DESC, id DESC"
 
 def plan_histories() -> dict[str, list[events.Event]]:
     try:
-        return events.histories(("request.accepted", "attempt.started", "decision.made"))
+        from ..ledger.changes import CHANGE_EVENTS
+        return events.histories(CHANGE_EVENTS)
     except events.LedgerUnavailable as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 

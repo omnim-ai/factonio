@@ -153,21 +153,31 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
-            for card, unit, number in (("t_a", "unit-a", 5), ("t_b", "unit-b", 6)):
-                _seed([(card, "[implement] A", WS, "done", {"pr_number": number, "repo": REPO})], body=f"- Unit: `{unit}`\n")
+            record_start(WS, REPO, define="t_plan")
+
+            def deliver(workstream: str, prefix: str, first: int) -> None:
+                for card, unit, number in (("a", "unit-a", first), ("b", "unit-b", first + 1)):
+                    _seed([(prefix + card, "[implement] A", workstream, "done", {"pr_number": number, "repo": REPO})], body=f"- Unit: `{unit}`\n")
+
+            deliver(WS, "t_", 5)
             _merged(5)
             st = workstream_closure_status(WS)
             self.assertEqual((st["ok"], st["closed"], st["units_total"], st["merged_units"]), (True, False, 2, 1))
             _merged(6)
             st = workstream_closure_status(WS)  # no planned count: between units, never closed by inference
             self.assertEqual((st["closed"], st["reason"], st["waiting_reason"]), (False, None, "between_units"))
-            _seed([("t_plan", "[define] Plan", WS, "done", {})])
-            seed_plan(WS, definition("unit-a", "unit-b"), repository=REPO, card="t_plan")
-            st = workstream_closure_status(WS)
+            planned = "acme-svc-planned"
+            _seed([("t_plan", "[define] Plan", planned, "done", {})])
+            seed_plan(planned, definition("unit-a", "unit-b"), repository=REPO, card="t_plan")
+            deliver(planned, "t_p", 7)
+            _merged(7, planned)
+            self.assertFalse(workstream_closure_status(planned)["closed"])
+            _merged(8, planned)
+            st = workstream_closure_status(planned)
             self.assertEqual((st["closed"], st["reason"], st["closed_reason"]), (True, "planned_units_merged",
                                                                                  "planned_units_merged"))
-            _seed([("t_c", "[implement] C", WS, "running", None)])
-            st = workstream_closure_status(WS)
+            _seed([("t_c", "[implement] C", planned, "running", None)])
+            st = workstream_closure_status(planned)
             self.assertEqual((st["closed"], st["active_cards"]), (False, 1))
             self.assertEqual(workstream_closure_status("acme-svc-other")["closed"], False)
 

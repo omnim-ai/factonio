@@ -183,13 +183,16 @@ def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any
     for unit, number, sha, base in [("parent", 5, parent, "main"), *children]:
         repo = REPO if unit == "parent" else child_repo
         ids[unit] = card(f"[build] {unit}", f"- Unit: `{unit}`\n- Target base branch: `{base}`\n", "build", repo)
-        _complete(ids[unit], None, **{"repo": repo, "unit": unit, "branch": f"feat/{unit}", "base_branch": base,
-                                      "head_sha": sha, "pr_number": number, "published_pr": url(repo, number),
-                                      **({"published_pr": child_url} if unit != "parent" and child_url else {}),
-                                      **((unit != "parent" and handoff) or {})})
-    from tests._repo_fixtures import record_board
-    from factonio.foundation.store_kanban import resolve_kanban_db_path
-    record_board(resolve_kanban_db_path(), WS, REPO)
+        from tests._repo_fixtures import seed_build
+        meta = {"repo": repo, "unit": unit, "branch": f"feat/{unit}", "base_branch": base,
+                "head_sha": sha, "pr_number": number, "published_pr": url(repo, number),
+                **({"published_pr": child_url} if unit != "parent" and child_url else {}),
+                **((unit != "parent" and handoff) or {})}
+        with connect_closing() as conn:
+            seq, created = conn.execute("SELECT rowid, created_at FROM tasks WHERE id=?", (ids[unit],)).fetchone()
+        seed_build(WS, ids[unit], unit, repository=meta["repo"], seq=seq, created=created,
+                   handoff=meta if meta["branch"] or meta["pr_number"] else None)
+        _complete(ids[unit], None, **meta)
     if verify:
         pin = verify in (True, "legacy pinned")
         checks = {}
@@ -288,6 +291,24 @@ _UNREADABLE = {"truncated JSON": '{"repo": "acme/sample", "pr_number": 7', "an a
 _BLANK = {"none": None, "empty": "", "whitespace": "  ", "empty object": "{}"}
 
 
+def _damaged_report(raw: Optional[str], older: bool) -> Any:
+    """Damage one claim at the record boundary, after the parent has landed."""
+    from dataclasses import replace
+    from factonio.repos import absorbed_stack
+    from factonio.ledger.changes import reported_changes
+
+    def damaged(streams: Any) -> Any:
+        history = {es[0].stream: list(es) for es in streams}
+        if raw in _UNREADABLE.values():
+            events = history[WS]
+            good = next(e for e in events if e.type == "attempt.reported" and e.data["unit"] == "child")
+            bad = replace(good, data={**good.data, "change_id": raw})
+            events.insert(events.index(good) + int(not older), bad)
+        return reported_changes(history.values())
+
+    return mock.patch.object(absorbed_stack, "reported_changes", damaged)
+
+
 def _add_run(task_id: str, metadata: Optional[str], *, older: bool) -> None:
     """Record one more run of ``task_id`` with raw ``metadata``, before (``older``) or after every existing run."""
     from hermes_cli.kanban_db_connect import connect_closing
@@ -321,10 +342,11 @@ def _rival(kind: str, base: str, workstream: Optional[str], url: str = CANONICAL
 
     if workstream and workstream.strip():
         known_workstream(workstream)
-    if kind == "publication":
-        publication(workstream=workstream, repo_slug="acme-sample", phase="publish",
+    # An attempt cannot have a blank stream. Only a publication can leave its owner unknown.
+    if kind == "publication" or not (workstream and workstream.strip()):
+        publication(workstream=workstream or "", repo_slug="acme-sample", phase="publish",
                            why="published", result="published",
-                           evidence={"repo": REPO, "change_id": 7, "head_sha": SHA_C, "branch": "feat/child",
+                           evidence={"repo": REPO, "change_id": change, "head_sha": SHA_C, "branch": "feat/child",
                                      "base_branch": base, "url": url})
         return
     with connect_closing() as conn:
@@ -333,8 +355,11 @@ def _rival(kind: str, base: str, workstream: Optional[str], url: str = CANONICAL
                               skills=["factonio:build"])
         conn.execute("UPDATE tasks SET tenant = ? WHERE id = ?", (workstream, task))
         conn.commit()
-    _complete(task, None, repo=REPO, unit="child", branch="feat/child", base_branch=base, head_sha=SHA_C,
-              pr_number=change, published_pr=url)
+    from tests._repo_fixtures import seed_build
+    meta = dict(repo=REPO, unit="child", branch="feat/child", base_branch=base, head_sha=SHA_C,
+                pr_number=change, published_pr=url)
+    seed_build(workstream, task, "child", repository=REPO, created=1, seq=1, handoff=meta)
+    _complete(task, None, **meta)
 
 
 def _unrelated_unscoped_build(ids: dict[str, str], url: str = f"https://github.com/{REPO}/pull/8") -> None:
@@ -604,9 +629,7 @@ class TestAttribution(_Case):
                 self.assertEqual((len(_merged_rows(7)), "absorbed_changes" in res), (int(settled), settled))
 
     def test_the_build_record_locators_keep_each_callers_failure_policy(self) -> None:
-        """The pause gate and absorption share `build_records`: an unparseable Build target is a pause-gate match
-        (fail closed) but no absorption locator; an unreadable board is state_unknown to the pause gate and an error
-        the absorption lookup logs."""
+        """Both lookups stop on unreadable ownership. No fallback to the still readable board."""
         import sqlite3
 
         from factonio.config.config import get_repo
@@ -619,10 +642,10 @@ class TestAttribution(_Case):
             entry = get_repo(REPO)
             self.assertEqual(tracked_children(entry, 5, "feat/parent"), {7: (WS, self.ids["child"])})
             self.assertEqual(recording_workstreams(REPO, 99), [])
-            with mock.patch("factonio.repos.build_records.card_targets", side_effect=ValueError("unparseable")):
-                self.assertEqual(tracked_children(entry, 5, "feat/parent"), {})
-                self.assertEqual(recording_workstreams(REPO, 99), [WS])
-            with mock.patch("factonio.repos.build_records.open_board_ro", side_effect=sqlite3.OperationalError("x")):
+            with mock.patch("factonio.ledger.histories", side_effect=ValueError("unparseable")):
+                self.assertRaises(ValueError, tracked_children, entry, 5, "feat/parent")
+                self.assertEqual((forge_pause_refusal(None, REPO, 99, "landing") or {}).get("blocked_by"), "state_unknown")
+            with mock.patch("factonio.ledger.histories", side_effect=sqlite3.OperationalError("x")):
                 self.assertRaises(sqlite3.Error, tracked_children, entry, 5, "feat/parent")
                 self.assertEqual((forge_pause_refusal(None, REPO, 7, "landing") or {}).get("blocked_by"),
                                  "state_unknown")
@@ -719,16 +742,10 @@ class TestAttribution(_Case):
             self.assertEqual(_merged_rows(7), [])
 
     def test_an_unreadable_build_handoff_refuses_the_child_whatever_its_age(self) -> None:
-        """A child Build run whose recorded metadata is not a readable handoff object is an unknown identity claim,
-        older or newer than its canonical handoff: the parent lands alone. Blank metadata records nothing and settles;
-        the pause gate's `run_handoffs` still reads either as ``{}``."""
-        from factonio.repos.build_records import readable_handoffs, run_handoffs
-
+        """An unreadable report before or after a valid one blocks absorption. Empty runs don't."""
         for name, raw in {**_UNREADABLE, **_BLANK}.items():
-            runs = [{"metadata": raw}]
-            self.assertEqual((run_handoffs(runs), readable_handoffs(runs)), ([{}], [None if name in _UNREADABLE else {}]))
             for older in (True, False):
-                with self.subTest(name, older=older), _world() as home:
+                with self.subTest(name, older=older), _world() as home, _damaged_report(raw, older):
                     stack, rc, res = self.run_stack(
                         home, seeded=lambda ids, raw=raw, older=older: _add_run(ids["child"], raw, older=older))
                     self.assertEqual(rc, 0, res)
@@ -903,7 +920,7 @@ class TestMixedStack(_Case):
                 self.assertEqual((len(_merged_rows(5)), _merged_rows(7)), (1, []))
         for raw in _UNREADABLE.values():
             for older in (True, False):
-                with self.subTest(raw, older=older), _world() as home:
+                with self.subTest(raw, older=older), _world() as home, _damaged_report(raw, older):
                     stack, res = self.land_gitlab(
                         home, {}, seeded=lambda ids, raw=raw, older=older: _add_run(ids["child"], raw, older=older))
                     self.assertEqual((res["merged"], len(_merged_rows(5)), _merged_rows(7)), (True, 1, []))

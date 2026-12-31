@@ -10,7 +10,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, holdout_dir_path, list_repos
 from ..metrics import card_scope, merged_prs_from_trail, workstream_modes_from_trail
 from .. import ledger
-from ..ledger.plans import governing_plan
+from ..ledger.changes import CHANGE_EVENTS, deliveries
 from ..foundation.host_bindings import CardFence
 from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_calling_session_id, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
@@ -19,12 +19,8 @@ from ..trail import (
 )
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
-from ..metrics.card_repos import promote_published_groups
 from ..metrics.workstream_closure import workstream_closure
-from ..verification.panel import (
-    card_targets,
-    parse_workstream_mode,
-)
+from ..verification.panel import parse_workstream_mode
 from ..verification.findings_ledger import (
     GROUP_OPEN_CODE, build_findings_ledger, has_build_card, ledger_groups, open_non_code_only,
     render_findings_ledger, review_reports, unfinished_verify_cards, unit_builds,
@@ -45,23 +41,6 @@ class StoreUnreadable(ValueError):
 # ---------------------------------------------------------------------------
 # Read-only Workstream closure and Unit Retry guards (no new state: kanban.db + trail.db projections)
 # ---------------------------------------------------------------------------
-
-
-def closure_cards(tasks: list[dict[str, Any]], runs_by_task: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Raw workstream cards plus the ``pr`` target `workstream_closure` matches against merged PRs, or the ``local_target`` that
-    `promote_published_groups` turns into one."""
-    targets = [(task, *card_targets(task, list(runs_by_task.get(task["id"]) or []))[:2]) for task in tasks]
-    return [{**task, "pr": pr, "local_target": local} for task, pr, local in targets]
-
-
-def card_pr_keys(cards: list[dict[str, Any]]) -> set[tuple[str, int]]:
-    keys: set[tuple[str, int]] = set()
-    for card in cards:
-        pr = card.get("pr") or {}
-        repo, number = pr.get("repo"), pr.get("number")
-        if isinstance(repo, str) and repo.strip() and type(number) is int and number > 0:
-            keys.add((repo.strip().lower(), number))
-    return keys
 
 
 def registry_repo_aliases() -> dict[str, str]:
@@ -112,18 +91,16 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
         return {"ok": False, "workstream": workstream, "closed": False, "closed_reason": None,
                 "error": f"kanban.db at {db_path} is unreadable; workstream closure cannot be determined"}, [], {}
     from ..ledger.builds import builds, review_inputs
-    events = ledger.read(workstream)
-    tasks = review_inputs(builds(events), tasks)
-    cards = closure_cards(tasks, runs)
-    promote_published_groups([workstream], trail_db, cards)
-    mode, report_path = workstream_mode(workstream, cards, runs, trail_db)
-    merged = merged_prs_from_trail(
-        [workstream], card_prs_by_workstream={workstream: card_pr_keys(cards)}, repo_aliases=registry_repo_aliases(),
-        db_path=trail_db,
-    ).get(workstream, [])
+    histories = ledger.histories(CHANGE_EVENTS)
+    tasks = review_inputs(builds(histories.get(workstream, [])), tasks)
+    delivery = deliveries(histories, [workstream])[workstream]
+    mode, report_path = workstream_mode(workstream, tasks, runs, trail_db)
+    keys = {(r["evidence"].get("repo") or r["repo_slug"], r["evidence"]["change_id"]) for r in delivery.units.values()
+            if r and type(r["evidence"].get("change_id")) is int}
+    merged = merged_prs_from_trail([workstream], card_prs_by_workstream={workstream: keys},
+                                   repo_aliases=registry_repo_aliases(), db_path=trail_db).get(workstream, [])
     report_exists = mode == "investigate" and report_file_exists(workstream, report_path)
-    required = governing_plan(events).unit_ids
-    closure = workstream_closure(mode, cards, merged, planned_units=len(required) or None, required_units=required,
+    closure = workstream_closure(mode, tasks, delivery,
                                  marks=workstream_closure_marks_from_trail([workstream], db_path=trail_db).get(workstream),
                                  report_exists=report_exists)
     return {"ok": True, "workstream": workstream, "mode": mode, **closure, "closed_reason": closure["reason"],
@@ -139,8 +116,8 @@ def workstream_closure_status(
     """Read-only `Workstream` closure: ``{ok, workstream, mode, closed, reason, closed_reason, units_total,
     merged_units, active_cards, merged_prs, report_exists}``.
 
-    Projects `query_workstream_cards` + `workstream_modes_from_trail` + `merged_prs_from_trail` through
-    `workstream_closure` (the rule `/v2` status uses); never creates `kanban.db`, `trail.db` or run directories. An unreadable
+    Projects recorded delivery, scheduling state and owner marks through `workstream_closure`
+    (the rule `/v2` status uses); never creates `kanban.db`, `trail.db` or run directories. An unreadable
     `kanban.db` fails closed (``ok: False``, ``closed: False``, ``error``).
     """
     return facade()._closure_snapshot(workstream, board, trail_db)[0]
@@ -330,7 +307,7 @@ def decision_section(decision: Mapping[str, Any], runs: Mapping[str, Any], mode:
 
 def resolved_mode(workstream: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> Optional[str]:
     """The Workstream's resolved mode, as its closure reads it (`workstream_mode`: start evidence first)."""
-    return workstream_mode(workstream, closure_cards(tasks, runs), runs, None)[0]
+    return workstream_mode(workstream, tasks, runs, None)[0]
 
 
 def keep_wait(board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:
@@ -362,17 +339,6 @@ def promise_change_allowed(card_id: str, workstream: str, unit: Optional[str],
     proposed = promise_digest(spec)
     return promise_approved(ledger.read(workstream), card_id=card_id, workstream=workstream, unit=unit,
                             digest=stamps.digest, proposed=proposed)
-
-
-def current_change(builds: list[dict[str, Any]], runs: Mapping[str, Any]) -> str:
-    """The Change the Unit's newest Build that recorded one is on: ``owner/repo#N`` or ``branch@head_sha``."""
-    for build in reversed(builds):
-        pr, local = card_targets(build, list(runs.get(build["id"]) or []))
-        if pr is not None:
-            return f"`{pr['repo']}#{int(pr['number'])}`"
-        if local is not None:
-            return f"`{local['branch']}@{local['head_sha']}`"
-    return "none recorded on the Unit's Build Cards"
 
 
 def unit_scenario_dir(workstream: str, unit: Optional[str]) -> Path:

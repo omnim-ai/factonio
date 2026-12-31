@@ -58,11 +58,11 @@ from .panel_parts.consensus import (
     text_or_none as text_or_none,
 )
 from .panel_parts.refs import (
-    card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
+    card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
     agreed_change as _agreed_change, closure as _closure,
     extract_pr_ref as extract_pr_ref, identity_claims as _identity_claims, of_repository as _of_repository,
     recorded_change as recorded_change,
-    merged_keys as _merged_keys, parse_json_dict, parse_json_object_or_none as parse_json_object_or_none,
+    parse_json_dict, parse_json_object_or_none as parse_json_object_or_none,
     pr_ref_from_text as pr_ref_from_text,
 )
 
@@ -771,20 +771,6 @@ def classify_phase_from_card(card: Mapping[str, Any]) -> str:
     return classify_phase(dict(card))
 
 
-def _card_unit(card: Mapping[str, Any]) -> Optional[str]:
-    if "unit" in card:
-        return _unit_or_none(card["unit"]) if isinstance(card["unit"], str) else None
-    return parse_unit_slug(card.get("body"))
-
-
-def _build_unit_key(card: Mapping[str, Any]) -> tuple[Any, ...]:
-    unit = _card_unit(card)
-    if unit is not None:
-        return ("unit", unit)
-    pr = _card_pr_key(card)
-    return ("pr", *pr) if pr is not None else ("card", str(card.get("id")))
-
-
 def _investigation_closed(cards: list[Mapping[str, Any]], report_exists: Any) -> bool:
     defines = [c for c in cards if classify_phase_from_card(c) == "define" and _card_status(c) not in ("archived", "cancelled")]
     return bool(defines) and all(_card_status(c) == "done" for c in defines) and report_exists is True
@@ -793,32 +779,16 @@ def _investigation_closed(cards: list[Mapping[str, Any]], report_exists: Any) ->
 def evaluate_workstream_closure(
     mode: Optional[str],
     cards: Any,
-    merged_prs: Any,
+    units: Mapping[str | None, Any],
     *,
     report_exists: bool = False,
 ) -> dict[str, Any]:
-    """Read-only `Workstream` closure: ``{closed, reason, units_total, merged_units, active_cards}``.
-
-    Every card must be inactive (`INACTIVE_CARD_STATUSES`). ``investigate``: >= 1 non-archived Define card,
-    all ``done``, and ``report_exists is True`` -> ``investigation_complete``. Delivery: Build cards group
-    into Units (stamped ``unit``, else the card's PR, else the card) and every Unit needs a PR in
-    ``merged_prs`` (``(repo, number)``, or ``number`` for a repo-less merge) -> ``all_units_merged``.
-    Anything else (including malformed input) stays open.
-    """
+    """Cards supply scheduling state and investigation completion, never delivery evidence."""
     rows = [c for c in (cards if isinstance(cards, (list, tuple)) else []) if isinstance(c, Mapping)]
     active = sum(1 for c in rows if _card_status(c) not in INACTIVE_CARD_STATUSES)
     if mode == "investigate":
         closed = active == 0 and _investigation_closed(rows, report_exists)
         return _closure(closed, "investigation_complete", units_total=0, merged_units=0, active=active)
-    keyed, repo_less = _merged_keys(merged_prs)
-    units: dict[tuple[Any, ...], bool] = {}
-    for card in rows:
-        if classify_phase_from_card(card) != "build" or _card_status(card) in ("archived", "cancelled"):
-            continue
-        pr = _card_pr_key(card)
-        merged = card.get("landed") is True or pr is not None and (pr in keyed or pr[1] in repo_less)
-        key = _build_unit_key(card)
-        units[key] = units.get(key, False) or merged
-    merged_units = sum(1 for merged in units.values() if merged)
+    merged_units = sum(receipt is not None for receipt in units.values())
     closed = bool(units) and merged_units == len(units) and active == 0
     return _closure(closed, "all_units_merged", units_total=len(units), merged_units=merged_units, active=active)

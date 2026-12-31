@@ -7,6 +7,7 @@ import re
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
+from ..ledger.landings import Delivery
 from ..verification.panel import evaluate_workstream_closure, extract_pr_ref
 
 BETWEEN_UNITS = "between_units"
@@ -64,45 +65,22 @@ def _rows(cards: Any) -> list[Mapping[str, Any]]:
 def workstream_closure(
     mode: Optional[str],
     cards: Any,
-    merged_prs: Any,
+    delivery: Delivery,
     *,
-    planned_units: Any = None,
-    required_units: tuple[str, ...] = (),
     marks: Optional[Mapping[str, Any]] = None,
     report_exists: bool = False,
 ) -> dict[str, Any]:
-    """``{closed, reason, waiting_reason, units_total, merged_units, active_cards}``: the single closure decision.
-
-    ``marks`` are the trail facts of `trail.workstream_closure_marks_from_trail` (``quick``: the start row skipped
-    Define; ``marked_done_at``: the newest Done event, epoch seconds; ``card_ids``: the card ids it
-    observed, ``None`` on a legacy row). ``investigate`` is unchanged
-    (`evaluate_workstream_closure`). Delivery closes with ``planned_units_merged`` when the planned count is known (a
-    quick workstream, mode ``quick`` or ``marks.quick``, counts 1), all required Units exist, every unit is
-    merged and no card is active; else with ``marked_done`` when a Done row exists, no card is active and none is new
-    since (`_reopened`). Not closed with every unit merged and no active card: ``waiting_reason`` ``between_units``.
-    Malformed input stays open."""
-    from .workstream_summary.core import local_target_landed
-    if isinstance(cards, (list, tuple)) and isinstance(merged_prs, (list, tuple)):
-        cards = [dict(c, landed=bool(c.get("handoff")) and local_target_landed(c, merged_prs)) for c in _rows(cards)]
-    base = evaluate_workstream_closure(mode, cards, merged_prs, report_exists=report_exists)
+    """Only a complete plan (or the one direct Unit) closes automatically. Manual Done is independent."""
+    base = evaluate_workstream_closure(mode, cards, delivery.units, report_exists=report_exists)
     out = {**base, "waiting_reason": None}
     if mode == "investigate":
         return out
     marks = marks if isinstance(marks, Mapping) else {}
     all_merged = base["closed"] is True
-    planned = planned_unit_count(planned_units, mode == "quick" or marks.get("quick") is True)
-    rows = [c for c in (cards if isinstance(cards, (list, tuple)) else []) if isinstance(c, Mapping)]
-    if all_merged and planned is not None and base["units_total"] >= planned:
-        # Every started Unit landed. Extra Changes cannot stand in for an unstarted Unit.
-        missing = set(required_units)
-        for card in rows:
-            if not missing:
-                break
-            if card.get("handoff"):
-                missing.discard(card["handoff"]["unit"])
-        if not missing:
-            return {**out, "closed": True, "reason": "planned_units_merged"}
-    if base["active_cards"] == 0 and done_row_current(rows, marks):
+    planned = delivery.required or ((None,) if mode == "quick" or marks.get("quick") is True else ())
+    if planned and not delivery.waiting and not base["active_cards"] and all(delivery.units.get(u) for u in planned):
+        return {**out, "closed": True, "reason": "planned_units_merged"}
+    if base["active_cards"] == 0 and done_row_current(_rows(cards), marks):
         return {**out, "closed": True, "reason": "marked_done"}
     return {**out, "closed": False, "reason": None, "waiting_reason": BETWEEN_UNITS if all_merged else None}
 

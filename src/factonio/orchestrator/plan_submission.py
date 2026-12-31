@@ -33,7 +33,7 @@ def submission_data(stream: str, request: str, card: str, run: int, text: str, d
     criteria = [dict(id=c.id, kind=c.kind, outcome=c.outcome,
                      scope={"units": sorted(c.scope.units)} if isinstance(c.scope, UnitScope) else {"workstream": True},
                      cases=[vars(case) for case in c.cases], checks=list(c.checks)) for c in definition.criteria]
-    return dict(content, units=units, criteria=criteria, version=terms_digest(dict(content, request=request)),
+    return dict(content, units=units, criteria=criteria, non_goals=list(definition.non_goals), version=terms_digest(dict(content, request=request)),
                 run_id=run, waits=policy == ASK)
 
 

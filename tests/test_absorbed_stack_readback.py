@@ -339,10 +339,10 @@ class TestSettlementSafety(_Case):
 
         faults: dict[str, tuple[str, Callable[..., Any]]] = {
             "registry": ("factonio.repos.publish_merge.get_repo", after_parent(ValueError("registry"), get_repo)),
-            "board": ("factonio.repos.absorbed_stack.worker_builds",
-                      after_parent(sqlite3.OperationalError("board"), absorbed_stack.worker_builds)),
-            "board ValueError": ("factonio.repos.absorbed_stack.worker_builds",
-                                 after_parent(ValueError("board"), absorbed_stack.worker_builds)),
+            "board": ("factonio.repos.absorbed_stack.reported_changes",
+                      after_parent(sqlite3.OperationalError("board"), absorbed_stack.reported_changes)),
+            "board ValueError": ("factonio.repos.absorbed_stack.reported_changes",
+                                 after_parent(ValueError("board"), absorbed_stack.reported_changes)),
             "Trail": ("factonio.repos.absorbed_stack.active_publications", lambda: None),
         }
         for land in (_run, _gitlab):
@@ -360,16 +360,14 @@ class TestSettlementSafety(_Case):
 
 
 class TestRecordedObjectDecoding(unittest.TestCase):
-    """`parse_json_dict` (ordinary metadata reads) and `readable_handoffs` (absorption identity) on every value shape:
-    an object is kept by identity; only `parse_json_dict` reads an unreadable value as ``{}``."""
+    """Ordinary metadata reads and the strict object decoder on every value shape."""
 
     def test_objects_absences_and_unreadable_values(self) -> None:
-        from factonio.repos.build_records import readable_handoffs
-        from factonio.verification.panel import parse_json_dict
+        from factonio.verification.panel import parse_json_dict, parse_json_object_or_none
 
         for obj in ({}, {"a": 1}):
             self.assertIs(parse_json_dict(obj), obj)
-            self.assertIs(readable_handoffs([{"metadata": obj}])[0], obj)
+            self.assertIs(parse_json_object_or_none(obj), obj)
         cases: dict[str, tuple[Any, dict[str, Any], Optional[dict[str, Any]]]] = {
             "object text": ('{"a": 2}', {"a": 2}, {"a": 2}),
             "empty object text": ("{}", {}, {}),
@@ -392,8 +390,8 @@ class TestRecordedObjectDecoding(unittest.TestCase):
         for name, (raw, ordinary, readable) in cases.items():
             with self.subTest(name):
                 self.assertEqual(parse_json_dict(raw), ordinary)
-                self.assertEqual(readable_handoffs([{"metadata": raw}]), [readable])
-        self.assertEqual(readable_handoffs([{}, {"metadata": "[]"}, {"metadata": '{"b": 1}'}]), [{}, None, {"b": 1}])
+                self.assertEqual(parse_json_object_or_none(raw), None if raw in (None, "", " \t\n") else readable)
+        self.assertEqual(list(map(parse_json_object_or_none, [{}, "[]", '{"b": 1}'])), [{}, None, {"b": 1}])
 
     def test_the_shared_decoder_keeps_objects_and_decodes_only_json_strings(self) -> None:
         from factonio.verification.panel import parse_json_object_or_none

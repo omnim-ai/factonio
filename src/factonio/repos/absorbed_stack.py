@@ -2,7 +2,7 @@
 parent's head branch is delivered by the parent's verified landing on the default branch. Record one observation
 against that receipt (``absorbed: true``).
 
-Thin shell over the pure `repos.absorption` decision: it reads the board and the Decision Trail (the tracked Changes,
+Thin shell over the pure `repos.absorption` decision: it reads the ledger (the tracked Changes,
 a locator only, and every recorded identity claim about them), the forge (each candidate's merge record) and Git (commit ancestry), then appends in one serialized
 ledger transaction. Runs only after the parent's receipt is durable; any lookup or write failure leaves that child
 unsettled and never touches the parent's landing. No read path settles anything.
@@ -15,9 +15,8 @@ import sqlite3
 import sys
 from typing import Any, Callable, Mapping, Optional, Union
 
-from ..foundation.store_kanban import task_workstream
 from ..foundation.vocabulary import StateUnknown
-from ..metrics.build_progress import card_stamps
+from ..ledger.changes import CHANGE_EVENTS, reported_changes
 from contextlib import closing
 from .. import ledger
 from ..trail import landings
@@ -35,7 +34,6 @@ from .absorption import (
     names_change,
     parent_refusal,
 )
-from .build_records import readable_handoffs, recorded_target, worker_builds
 from .forge import FORGE_ERRORS, change_url, entry_checkout, fetch_change_head, repo_forge, repo_forge_id, repo_identity
 from .git_ops import verify_commit
 
@@ -59,31 +57,6 @@ _DISCOVERY_ERRORS: tuple[type[BaseException], ...] = (*FORGE_ERRORS, sqlite3.Err
 
 def _number(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
-
-
-def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[tuple[str, int, str]]:
-    """``(repo, Change number, base branch)`` a Build Card recorded in structured fields only (handoff first, then its
-    trusted header, which supplies the repository and base but never a number): a Change reference in its title, body
-    or result is no record."""
-    try:
-        handoff, _pr, target = recorded_target(task, runs, free_text=False)
-    except (TypeError, ValueError):
-        return None
-    stamped_repo, stamped_base = card_stamps(task.get("body"))
-    repo = target["repo"] or handoff.get("repo") or stamped_repo
-    number = _number(target["pr_number"]) or _number(handoff.get("pr_number"))
-    base = handoff.get("base_branch") or stamped_base
-    if not isinstance(repo, str) or number is None or not isinstance(base, str):
-        return None
-    return repo, number, base
-
-
-def _run_records(runs: list[dict[str, Any]]) -> list[IdentityRecord]:
-    """Every run's recorded handoff identity, oldest first: none is preferred over another, and one that cannot be
-    read is an unknown claim (never an absent one)."""
-    return [IdentityRecord(None, (), (), unreadable=True) if m is None
-            else IdentityRecord(m.get("repo"), (m.get("pr_number"),), (m.get("published_pr"), m.get("pr_url")))
-            for m in readable_handoffs(runs)]
 
 
 def _publications(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -115,21 +88,21 @@ def _published_locator(row: Mapping[str, Any], full_repo: str, head_branch: str)
 
 
 def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
-    """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of the registered
-    ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a published row of a Workstream
-    with a worker Card of any phase (a locator only: the forge proves the merge; the Card proves only that the
-    Workstream exists and claims nothing). A Change is dropped unless every ownership record of it (every Build Card,
-    with a Workstream or none, and every active publication row naming or locating it, `absorption.names_change`,
-    whatever base it recorded) is scoped to one known Workstream, and unless all their identity evidence agrees
-    (`absorption.identity_refusal`): read raw, never deduplicated."""
+    """Only a unanimous claim can locate a child; the forge still has to prove its merge."""
     full_repo = str(entry["repo"])
-    builds, runs, workstreams = worker_builds()
-    cards = [(b, r, _build_change(b, r)) for b in builds for r in [list(runs.get(b["id"]) or [])]]
+    streams = ledger.histories(CHANGE_EVENTS)
+    workstreams = {name for name, events in streams.items() if any(e.type == "request.accepted" for e in events)}
     publications = _publications(entry)
     found: dict[int, dict[str, str]] = {}
-    for build, _runs, change in cards:
-        if change is not None and change[0].lower() == full_repo.lower() and change[2] == head_branch:
-            found.setdefault(change[1], {})[task_workstream(build)] = str(build["id"])
+    claims: list[tuple[str, IdentityRecord]] = []
+    for attempt in reported_changes(streams.values()):
+        assert attempt.report
+        d = attempt.report.data
+        repo, owner = attempt.start.data["repo"], attempt.start.stream
+        workstreams.add(owner)
+        claims.append((owner, IdentityRecord(repo, (d.get("change_id"),), (d.get("published_pr"), d.get("pr_url")))))
+        if repo.lower() == full_repo.lower() and d.get("base") == head_branch and (n := _number(d.get("change_id"))):
+            found.setdefault(n, {})[owner] = attempt.card_id
     for row in publications:
         number, row_ws = _published_locator(row, full_repo, head_branch), str(row["workstream"] or "").strip()
         if number is not None and row_ws in workstreams:
@@ -142,12 +115,10 @@ def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: 
             if names_change(record := _publication_record(row), full_repo, number):
                 evidence.append(record)
                 owners.add(str(row["workstream"] or "").strip())
-        for build, build_runs, change in cards:
-            records, card_repo = _run_records(build_runs), card_stamps(build.get("body"))[0]
-            if (change is not None and change[0].lower() == full_repo.lower() and change[1] == number) \
-                    or any(names_change(rec, full_repo, number, card_repo) for rec in records):
-                evidence.extend(records)
-                owners.add(task_workstream(build))
+        for owner, claim in claims:
+            if names_change(claim, full_repo, number):
+                evidence.append(claim)
+                owners.add(owner)
         return len(owners) == 1 and "" not in owners \
             and identity_refusal(change_url(entry, number), full_repo, number, evidence) is None
 

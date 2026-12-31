@@ -1682,7 +1682,12 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         self.assertEqual(cls({"title": "x"}), "other")
 
     def test_workstream_closure_boundaries(self):
-        from factonio.verification.panel import evaluate_workstream_closure as close
+        from factonio.verification.panel import evaluate_workstream_closure
+        from tests._repo_fixtures import delivery_history
+
+        def close(mode: str, cards: Any, merged: Any, *, report_exists: bool = False) -> dict[str, Any]:
+            units = delivery_history(cards, merged).units
+            return evaluate_workstream_closure(mode, cards, units, report_exists=report_exists)
 
         pr = {"repo": "A/B", "number": 1}
         done = self._card("a", pr=pr)
@@ -1703,7 +1708,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         two = [self._card("x", unit="u", pr=pr), self._card("y", unit="u"), self._card("z", pr={"repo": "a/b", "number": 1})]
         res = close("feature", two, [pr])
         self.assertEqual((res["units_total"], res["merged_units"], res["closed"]), (2, 2, True))
-        nopr = close("feature", [done, self._card("n"), self._card("m")], [pr])
+        nopr = close("feature", [done, self._card("n", unit="n"), self._card("m", unit="m")], [pr])
         self.assertEqual((nopr["units_total"], nopr["merged_units"], nopr["closed"]), (3, 1, False))
         self.assertEqual(close("feature", [{**done, "pr": {"repo": "a/b", "number": 0}}], [pr])["merged_units"], 0)
         self.assertEqual(close("feature", [{**done, "pr": {"number": 1}}], [{"repo": None, "number": 1}])["merged_units"], 1)

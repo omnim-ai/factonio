@@ -26,6 +26,7 @@ from tests.test_merge_method_and_ask_defaults import REPO, SHA, FakeGh
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio import trail  # noqa: E402
 from factonio.verification import land_gate  # noqa: E402
 from factonio.verification.land_gate import GateDecision, VerifyOutcome  # noqa: E402
 
@@ -1054,6 +1055,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
 
     def setUp(self) -> None:
         ask_suite.TestMergePrMethod.setUp(self)
+        trail.record_transition("start_workstream", workstream="t-def", phase="verify", why="seed", result="spawned")
         for kind in ("code", "behavior"):  # a passing PR-target round without any deferral
             _deferring_card(self.PR_CARD, kind=kind)
 

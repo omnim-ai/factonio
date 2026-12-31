@@ -19,26 +19,11 @@ from ..trail.store import (
 )
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.rounds import RoundSubject, SubjectClaim
-from .build_records import board_builds, board_checks, recorded_target
+from ..ledger.changes import CHANGE_EVENTS, claimants
+from .board_checks import board_checks
 from .round_scope import read_landing_round
 
 _READ_ERRORS = (StateUnknown, sqlite3.Error, OSError, ValueError, subprocess.SubprocessError)
-
-
-def records_change(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: Optional[str], change: Any) -> bool:
-    """Whether a Build Card recorded ``change`` (a branch name, or a Change number) of ``repo``: in its trusted stamp
-    or handoff, or as its worktree branch. A Build that recorded no repository matches any, and one whose recorded
-    target cannot be parsed matches too (its Workstream is then checked: fail closed)."""
-    try:
-        handoff, pr, target = recorded_target(task, runs)
-    except (TypeError, ValueError):
-        return True
-    recorded = {str(r).lower() for r in (target["repo"], handoff.get("repo"), (pr or {}).get("repo")) if r}
-    if repo is not None and recorded and repo.lower() not in recorded:
-        return False
-    if isinstance(change, str):
-        return change in {target["branch"], handoff.get("branch"), task.get("branch_name")}
-    return change in {target["pr_number"], (pr or {}).get("number"), handoff.get("pr_number")}
 
 
 def _active_rows(repo: str, decision: str) -> list[dict[str, Any]]:
@@ -73,17 +58,10 @@ def _published(repo: Optional[str], change: Any) -> tuple[set[str], set[str]]:
 
 
 def recording_workstreams(repo: Optional[str], change: Any) -> list[str]:
-    """Every Workstream whose Build Card (any status) recorded ``change`` of ``repo``, or, for a Change number, that
-    a ``publish_change`` row creating it names or whose Build recorded that row's branch (`_published`), sorted;
-    `CardStateUnknown` when the board or the Trail is missing, unreadable or corrupt (a record there may name it)."""
-    named, branches = _published(repo, change)
-    try:
-        builds, runs = board_builds()
-    except (sqlite3.Error, OSError) as exc:
-        raise CardStateUnknown(f"the board kanban.db is unreadable ({exc})") from None
-    targets = [change, *sorted(branches)]
-    return sorted(named | {task_workstream(b) for b in builds
-                           if any(records_change(b, list(runs.get(b["id"]) or []), repo, t) for t in targets)})
+    """All claimants, including branch-only Builds linked by an unnamed publication."""
+    entry = (get_repo(repo) or {}) if repo else {}
+    scope = {str(r).lower() for r in (repo, entry.get("slug"), entry.get("repo")) if r}
+    return sorted(claimants(ledger.histories(CHANGE_EVENTS), scope, change))
 
 
 def _check_target(card: Mapping[str, Any], runs: list[dict[str, Any]]) -> tuple[str, Any]:

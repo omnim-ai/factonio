@@ -50,6 +50,9 @@ def _card(workstream: str, title: str, phase: str, body: str = "", assignee: str
 def _define(workstream: str = CHILD_WS, body: str = "", **card: Any) -> str:
     """A completed Define Card of ``workstream``: it establishes the Workstream and records no Change."""
     task = _card(workstream, "[define] Stacked child", "define", body, **card)
+    if card.get("assignee", "factonio") == "factonio":
+        from tests._env import record_start
+        record_start(workstream, REPO, define=task)
     _complete(task, None, planned_units=1)
     return task
 
@@ -57,8 +60,11 @@ def _define(workstream: str = CHILD_WS, body: str = "", **card: Any) -> str:
 def _unrelated_build(forge: str, workstream: str = CHILD_WS) -> str:
     """``workstream``'s done Build of Change #8 against ``main``: no record of child #7."""
     task = _card(workstream, "[build] other", "build", "- Unit: `other`\n- Target base branch: `main`\n")
-    _complete(task, None, repo=REPO, unit="other", branch="feat/other", base_branch="main", head_sha=SHA_C,
-              pr_number=8, published_pr=_url(forge, 8))
+    from tests._repo_fixtures import seed_build
+    meta = dict(repo=REPO, unit="other", branch="feat/other", base_branch="main", head_sha=SHA_C,
+                pr_number=8, published_pr=_url(forge, 8))
+    seed_build(workstream, task, "other", repository=REPO, seq=1, created=1, handoff=meta)
+    _complete(task, None, **meta)
     return task
 
 

@@ -573,6 +573,7 @@ def seed_build(stream: str, card: str, unit: str | None, *, repository: str, cre
         data = dict(head=handoff.get("head_sha", HEAD_SHA), branch=handoff.get("branch", branch),
                     base=handoff.get("base_branch", "main"), change_id=handoff.get("pr_number"),
                     corrections=handoff.get("corrections") or [])
+        data.update({k: handoff[k] for k in ("published_pr", "pr_url") if k in handoff})
         append(lambda rows: report(rows, card, data, closed=False))
 
 
@@ -627,7 +628,7 @@ def build_records(tasks: list[dict[str, Any]], runs: dict[str, Any], *, charges:
             last = (runs.get(card["id"]) or [{}])[-1]
             meta = parse_json_dict(last.get("metadata")) if isinstance(last, dict) else {}
             handoff = meta if meta.get("head_sha") or meta.get("pr_number") else None
-            seed_build(stream, card["id"], unit, repository=repository, created=row["created_at"], seq=row["seq"],
+            seed_build(stream, card["id"], unit, repository=card.get("repository", repository), created=row["created_at"], seq=row["seq"],
                        review=cost, events=None if persist else histories[stream], handoff=handoff,
                        seed_branch=card.get("seed_branch"), mandatory=card.get("mandatory", ()), sources=card.get("sources"),
                        kind="merge_only" if merge else "build", decision=card.get("decision_id"))
@@ -654,6 +655,28 @@ def record_board(db: Path, stream: str, repository: str = "acme/api") -> None:
     status, tasks, runs = query_workstream_cards(db, workstream=stream)
     assert status == "ok"
     build_history(tasks, runs, repository=repository, persist=True)
+
+
+def delivery_history(cards: Any, merged: Any, planned: Any = None) -> Any:
+    """In-memory admissions, handoffs and scoped landing receipts for pure closure tests."""
+    from factonio.ledger.changes import landed_units
+    from factonio.ledger.landings import Delivery
+    from factonio.verification.panel import classify_phase_from_card, parse_unit_slug
+
+    events: list[Any] = []
+    for i, card in enumerate(cards or [], 1):
+        if classify_phase_from_card(card) != "build" or card.get("status") in ("cancelled", "archived"):
+            continue
+        pr = card.get("pr") or {}
+        unit = card.get("unit") or parse_unit_slug(card.get("body"))
+        seed_build("test", str(card.get("id") or i), unit, repository=pr.get("repo") or "a/b", created=i, seq=i,
+                   events=events, handoff={"pr_number": pr["number"]} if pr else None)
+    receipts = [dict(repo_slug=r.get("repo"), seq=len(events) + 1,
+                     evidence=dict(change_id=r.get("number")), card_id="", workstream="test")
+                for r in merged or [] if isinstance(r, dict)]
+    result = landed_units(events, receipts, [])
+    required = tuple(f"u{i+1}" for i in range(planned)) if type(planned) is int and planned > 0 else ()
+    return Delivery(result.units, required, result.waiting)
 
 
 def known_workstream(workstream: str) -> None:

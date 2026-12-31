@@ -7,12 +7,12 @@ import sqlite3
 from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
-from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+from .. import ledger
+from ..foundation.validators import full_sha_or_none
+from ..ledger.builds import UnitBuilds, builds
 from ..trail import decision_seq, merge_only_rows, query_decisions_in_append_order
-from ..verification.findings_ledger import unit_builds
 from ..verification.merge_only import Admission, FreshVerify, admissions, change_key, of_change, rigor_floor
 from ..verification.rounds import RoundSubject, RoundTarget, governing_round, subject_rounds
-from .build_records import recorded_target
 from .forge import repo_identity
 from .rebase_core import RebaseRequest, follow_updates
 from .rebase_provenance import recorded_updates
@@ -35,30 +35,23 @@ def required_rigor(entry: Mapping[str, Any], change_id: int, workstream: str, un
 def _merged_heads(owed: Admission, entry: Mapping[str, Any]) -> set[str]:
     """Every head recorded for the Change since ``owed``: what its merge-only Build or a later Build of the Unit
     completed with, and the recorded base updates that continue one of them."""
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=owed.workstream)
-    if status != "ok":
-        raise ValueError("the board cannot be read")
-    builds = unit_builds(tasks, owed.unit)
-    ids = [str(b["id"]) for b in builds]
+    history = builds(ledger.read(owed.workstream)).get(owed.unit, UnitBuilds()).attempts
+    ids = [a.card_id for a in history]
     change_id = int(owed.change["change_id"])
-    start = ids.index(owed.source_card_id) if owed.source_card_id in ids else len(ids)
+    start = ids.index(owed.source_card_id)
     heads: set[str] = set()
-    for build in builds[start:]:
-        card_id = str(build["id"])
-        head = owed.old_head_sha if card_id == owed.source_card_id else _completed_head(build, runs, change_id)
+    for attempt in history[start:]:
+        card_id = attempt.card_id
+        report = attempt.report.data if attempt.report else {}
+        if report.get("change_id") not in (None, change_id) or attempt.start.data["repo"].lower() != owed.change["repo"]:
+            continue
+        head = owed.old_head_sha if card_id == owed.source_card_id else full_sha_or_none(report.get("head"))
         if head is None:
             continue
         req = RebaseRequest(str(entry["repo"]), change_id, owed.workstream, card_id, head)
         chain = follow_updates(head, recorded_updates(req, entry))[1]  # newest first
         heads.update(chain[:chain.index(owed.old_head_sha)] if owed.old_head_sha in chain else chain)
     return heads
-
-
-def _completed_head(build: Mapping[str, Any], runs: Mapping[str, Any], change_id: int) -> Optional[str]:
-    if build.get("status") != "done" and not (build.get("status") == "archived" and build.get("completed_at")):
-        return None
-    _, _, target = recorded_target(build, list(runs.get(build["id"]) or []), free_text=False)
-    return target["head_sha"] if target["pr_number"] in (None, change_id) else None
 
 
 def _owed(full_repo: str, change_id: int) -> tuple[Optional[Admission], Mapping[str, Any]]:
@@ -93,5 +86,5 @@ def fresh_verify_facts(full_repo: str, change_id: int, found: LandingRound) -> O
             owed, subject=None if found.subject is None else (found.subject.workstream, found.subject.unit),
             round_seq=None if row is None else decision_seq(str(row["id"])),
             round_evidence={} if row is None else row["evidence"], merged_heads=frozenset(_merged_heads(owed, entry)))
-    except (sqlite3.Error, OSError) as exc:
+    except (ledger.LedgerUnavailable, sqlite3.Error, OSError) as exc:
         raise ValueError(f"the merge-only Build records cannot be read ({type(exc).__name__})") from None
