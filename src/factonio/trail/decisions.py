@@ -87,8 +87,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
     "countersign_rejection", "countersign_specialist", "dismiss_rejection", "undo_rejection_dismissal", *SPECIALIST_ATTEMPT_DECISIONS,
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
-    # `retry-decision` CLI (also `--approve-promise`) / approval-gated `factonio_record_retry_decision`; Card spawns.
-    "update_specialist_policy", "retry_limit_decision", "promise_approval", "spawn_assessment", "spawn_amendment", "spawn_revision",
+    "update_specialist_policy", "spawn_assessment", "spawn_amendment", "spawn_revision",
     # Owner-only: written by `hermes factonio harness approve --accept-journey-loosening`, never by an agent tool.
     JOURNEY_ACCEPTANCE_DECISION,
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
@@ -97,7 +96,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # the read-only blocker re-check write them, so no note can forge or supersede an owner-facing intervention.
     "intervention_request", "blocker_recheck",
     # Owner pause and resume decisions, and the outcome of continuing after a Retry limit.
-    *WORKSTREAM_PAUSE_DECISIONS, "retry_continuation",
+    *WORKSTREAM_PAUSE_DECISIONS,
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
     # Owner probes, plan decisions, merge-only limits and answers to workers.

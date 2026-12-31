@@ -14,7 +14,7 @@ CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
-    "recheck_blocker", "record_retry_decision", "plan_decision", "promise_approval", "merge_only_limit",
+    "recheck_blocker", "plan_decision", "merge_only_limit",
     "rerun_specialist", "decide",
 )
 WHY_MAX_LENGTH = 4000
@@ -57,11 +57,6 @@ def plan_decision_action(*, pins: dict[str, Pin], label: str, consequence: str, 
 def decide_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
     note = text_input("note", "Note (optional)", multiline=True, required=False, max_length=WHY_MAX_LENGTH)
     return _owner_action("decide", "/v2/decide", pins, label, consequence, [note])
-
-
-def promise_approval_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
-    """The owner's one approval of an amendment Card's promise change (`POST /v2/promise-approval`)."""
-    return _owner_action("promise_approval", "/v2/promise-approval", pins, label, consequence, [_why()])
 
 
 def merge_only_limit_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
@@ -277,18 +272,3 @@ def recheck_blocker_action(*, item_id: str) -> dict[str, Any]:
         "recheck_blocker", "Check again", "Reads git status in the reported checkout. Changes nothing.",
         f"/v2/inbox/{item_id}/recheck", pins={}, confirmation="none",
     )
-
-
-def record_retry_decision_action(*, repo: str, workstream: str, unit: Optional[str], assessment_card_id: str,
-                                 expected_run_id: int, choice: str, label: str, consequence: str,
-                                 disabled_reason: Optional[str] = None, owner_why: bool = False) -> dict[str, Any]:
-    """The owner's Retry-limit ``choice`` on run ``expected_run_id`` of assessment Card ``assessment_card_id`` (`POST
-    /retry-decision`). ``owner_why`` (the choice directs the next Build: `retry_assessment.owner_reason_required`)
-    serves the required ``why`` input; otherwise there is no typed reason and the server records that run's
-    recommendation as the why. The ``unit`` pin is served even when ``None`` (the implicit Unit), so the client posts
-    it as ``null``."""
-    pins = {"repo": repo, "workstream": workstream, "unit": unit, "assessment_card_id": assessment_card_id,
-            "expected_run_id": expected_run_id, "choice": choice}
-    out = action("record_retry_decision", label, consequence, "/retry-decision", pins=pins,
-                 inputs=[_why()] if owner_why else None, disabled_reason=disabled_reason)
-    return {**out, "pins": pins}

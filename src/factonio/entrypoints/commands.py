@@ -85,7 +85,6 @@ from .commands_plan import (
     build_merge_only_limit_parser, build_plan_parser, handle_decide, handle_ledger, handle_merge_only_limit, handle_plan,
     handle_questions,
 )
-from .commands_retry import build_retry_decision_parser, handle_retry_decision
 from .commands_specialists import build_specialists_parser, handle_specialists
 from .commands_workstreams import (
     build_archive_parser,
@@ -386,14 +385,6 @@ def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     exit_unless(res.get("merged") or res.get("queued"))
 
 
-def _parser_retry_decision(sub: Any) -> Any:
-    p = sub.add_parser(
-        "retry-decision",
-        help="Owner-only: record the one Retry-limit decision on a Unit's done assessment Card (--confirm).",
-    )
-    return build_retry_decision_parser(p)
-
-
 def _parser_countersign(sub: Any) -> Any:
     p = sub.add_parser(
         "countersign",
@@ -566,7 +557,6 @@ def _handle_trail_export(args: Any, as_json: bool) -> None:
 def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..projections.assignments import with_assignments
     from ..trail import render_trail_markdown, trail_payload
-    from ..trail.retry_continuations import with_current_checks
 
     action = getattr(args, "action", None)
     if action is not None and action not in TRAIL_ACTIONS:
@@ -589,7 +579,7 @@ def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
         card_id=args.card_id,
         limit=args.limit if args.limit is not None else 50,
     )
-    payload["decisions"] = with_assignments(with_current_checks(payload["decisions"]))
+    payload["decisions"] = with_assignments(payload["decisions"])
     emit_rendered(
         payload, as_json, args.markdown, lambda p: render_trail_markdown(p["decisions"]), render_trail_summary_text
     )
@@ -914,7 +904,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("publish-change", _parser_publish_change, _handle_publish_change),
     CommandSpec("land-change", _parser_land_change, _handle_land_change),
     CommandSpec("countersign", _parser_countersign, _handle_countersign),
-    CommandSpec("retry-decision", _parser_retry_decision, handle_retry_decision),
     CommandSpec("decision-host", _parser_decision_host, handle_decision_host),
     CommandSpec("ledger", _parser_ledger, handle_ledger),
     CommandSpec("questions", _parser_questions, handle_questions),
@@ -946,7 +935,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|retry-decision|decision-host|ledger|questions|decide|plan|merge-only-limit|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
+    "|land-change|countersign|decision-host|ledger|questions|decide|plan|merge-only-limit|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -980,7 +969,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, ledger, questions, decide, plan, merge-only-limit, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, decision-host, ledger, questions, decide, plan, merge-only-limit, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

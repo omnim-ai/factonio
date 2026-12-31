@@ -1,5 +1,5 @@
 # The additive /v2 retry-history and Retry-limit wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like
-# it): a Unit's served `retry_limit` step (Design §8.1), the `POST /retry-decision` result and the owner's
+# it): a Unit's served `retry_limit` step (Design §8.1), and the owner's
 # `rejection_choice` on one rejected review round are at the end.
 #
 # Never imported: `dashboard/schemas.py` is loaded by file path, so it runs this file in its own namespace after its
@@ -122,7 +122,7 @@ class RetryAssessmentV2(_Wire):  # outcome, why, recommendation and inventory on
                        "outcome, its label, why, recommendation and inventory are served together, from a valid result")
 
 
-class RetryDecisionV2(_Wire):  # the governing owner decision (Decision Trail row)
+class RetryDecisionV2(_Wire):  # the governing owner decision (ledger event)
     id: str; choice: RetryOutcomeV2; choice_label: str; why: str = Field(max_length=4000); decided_ms: Optional[int]
 
 
@@ -135,13 +135,6 @@ class RetryLimitDetailV2(RetryLimitV2):  # the detail adds the assessment, the d
         return _ensure(self, (self.decision is not None) == decided and (self.assessment is not None or not carded
                        and self.assessment is None) and (self.amendment is None or decided),
                        "decision iff a decided state; no assessment before its Card; an amendment only after a decision")
-
-
-class RetryDecisionResponseV2(_Wire):  # `POST /retry-decision` 201: the one recorded human decision
-    ok: Literal[True]; decision_id: str; choice: RetryOutcomeV2; assessment_card_id: str; workstream: str
-    unit: Optional[str] = None  # the explicit Unit; absent for the implicit one
-    notified: bool  # the host accepted the wake of the Workstream's driving session (never proof of a Build)
-    message: str  # what the owner reads: recorded, and whether to tell the Workstream's session to continue
 
 
 class RejectionChoiceV2(_Wire):

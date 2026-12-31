@@ -4,7 +4,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { useActionExecutor } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
-import { RETRY_KIND, navigatePage } from '../../api/routes'
+import { navigatePage } from '../../api/routes'
 import { useEffect, useRef } from '../../api/runtime'
 import { useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import type { AnswerEnd } from '../../api/workerAnswer'
@@ -18,7 +18,6 @@ import { InterventionCard, typeLabel } from '../inbox/InterventionCard'
 import { AnswerReceipt } from '../inbox/WorkerAnswer'
 import { useTaxonomy } from '../workstreams/data'
 import { OwnerGates, isGateItem } from '../workstreams/OwnerGates'
-import { DECISION_KIND, RetryDecisionBlock } from '../workstreams/RetryDecision'
 import type { Go, WsRoute } from '../workstreams/route'
 import { byUnitKey } from '../workstreams/UnitRow'
 
@@ -35,8 +34,7 @@ export function useWorkstreamAsks(ctx: PluginContext, ws: string, unit: string |
   return { listed: executor.listed(own), pending: executor.pending(own).length, ends, quiet: own.filter(i => laneOf(i) !== 'needs_you') }
 }
 
-function Ask({ ctx, item, unit, keep }: { keep: Keep; ctx: PluginContext; item: InboxItemV2; unit: UnitDetailV2 | undefined }) {
-  if (item.kind === RETRY_KIND && unit !== undefined) return <RetryDecisionBlock keep={keep} ctx={ctx} item={item} unit={unit} actions={unit.actions.filter(a => a.kind === DECISION_KIND)} />
+function Ask({ ctx, item, keep }: { keep: Keep; ctx: PluginContext; item: InboxItemV2 }) {
   if (isGateItem(item)) return <OwnerGates keep={keep} ctx={ctx} items={[item]} actions={[]} />
   return <article className="fc2-work-item" data-needs="true" data-lane="needs_you" data-id={item.id} data-kind={item.kind}><InterventionCard ctx={ctx} item={item} keep={keep} /></article>
 }
@@ -108,7 +106,7 @@ export function PendingDecisions({ ctx, detail, asks, go, keep, within = false, 
     {asks.ends.map(e => <Receipt key={e.item.id} ctx={ctx} id={e.item.id} />)}
     {groups.map(([key, items]) => <section key={key ?? ''} className="fc2-asked-unit" data-unit={key ?? undefined}>
       {within ? null : <GroupHead key="h" id={key} unit={unitOf(key)} go={go} />}
-      {items.map(i => <div key={i.id} id={askDomId(i.id)} className="fc2-ask" tabIndex={-1} role="group" aria-label={i.title}>{instead(i) ?? <Ask keep={keep} ctx={ctx} item={i} unit={unitOf(i.unit_key ?? null)} />}</div>)}
+      {items.map(i => <div key={i.id} id={askDomId(i.id)} className="fc2-ask" tabIndex={-1} role="group" aria-label={i.title}>{instead(i) ?? <Ask keep={keep} ctx={ctx} item={i} />}</div>)}
     </section>)}
   </section>
 }

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import threading
 from contextlib import closing, contextmanager
 from typing import Any, Iterator, Optional
@@ -215,6 +216,14 @@ def handoff_directive(tool_name: str, args: Any) -> Optional[dict[str, Any]]:
         return None
     run_id = _env_run()
     kind = args.get("kind") if isinstance(args, dict) else None
+    if kind == "needs_input" and run_id is not None and card_id not in _DRIFT_REFUSED:
+        from ..orchestrator.define_guardrails import private_promise_refusal
+
+        try:
+            if refusal := private_promise_refusal(card_id):
+                return {"action": "block", "message": "BLOCKED: " + refusal}
+        except (OSError, RuntimeError, sqlite3.Error):
+            logger.warning("Cannot check the amendment on %s", card_id, exc_info=True)
     if run_id is None or _handoff_due(card_id, run_id, kind) is None:
         return None
     with _HANDOFF_LOCK:  # one due check at a time: the count read, the store reads and the increment are one step

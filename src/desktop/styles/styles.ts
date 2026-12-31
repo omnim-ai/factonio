@@ -1483,17 +1483,6 @@ ${IDLE}::after {
 .fc2-rl-inv b { font-weight: 600; }
 .fc2-step[data-stage="retry_limit"] :is(.fc2-step-sub, .fc2-timer) { color: var(--fc2-fg-1); }
 .fc2-ra-lead, .fc2-ra-text { margin: 0; max-width: 72ch; text-wrap: pretty; overflow-wrap: anywhere; }
-.fc2-iv > .fc2-ra-decide-sec { max-width: none; gap: 8px; }
-.fc2-ra-decide { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.fc2-ra-decide > .fc2-ra-act { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 0 16px; align-items: start; }
-.fc2-ra-act > .fc2-btn { width: 100%; }
-.fc2-ra-cons { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-top: 4px; max-width: 66ch; }
-.fc2-ra-cons > p { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
-.fc2-ra-cons .fc2-iv-rec { color: var(--fc2-fg-0); font-size: inherit; font-weight: 600; line-height: inherit; }
-.fc2-ra-decide > .fc2-confirm { width: min(72ch, 100%); }
-.fc2-ra-decide > .fc2-confirm > .fc2-field { align-self: stretch; }
-.fc2-ra-decide > :is(.fc2-help, .fc2-err) { margin: 0; }
-.fc2-iv > .fc2-ra-other { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; width: 100%; max-width: none; padding-top: 12px; border-top: 1px solid var(--fc2-line); }
 .fc2-ra-inv { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); line-height: 20px; }
 .fc2-ra-inv th { padding: 2px 20px 4px 0; border-bottom: 1px solid var(--fc2-line); color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 500; text-align: left; white-space: nowrap; }
 .fc2-ra-inv td { padding: 6px 20px 6px 0; border-bottom: 1px solid var(--fc2-line); vertical-align: top; overflow-wrap: anywhere; }
@@ -1507,8 +1496,7 @@ ${IDLE}::after {
 .fc2-ra-outs span { color: var(--fc2-fg-1); text-wrap: pretty; }
 .fc2-ra-entry .fc2-round-name { font-weight: 600; }
 :is(.fc2-stage-panel[data-stage="retry_limit"], .fc2-ra-entry) .fc2-timer[data-live="true"] { color: var(--fc2-fg-0); }
-@container (max-width: 640px) { .fc2-ra-decide > .fc2-ra-act { grid-template-columns: minmax(0, 1fr); } }
-@media (forced-colors: active) { .fc2-iv > .fc2-ra-other, .fc2-ra-inv th, .fc2-ra-inv td { border-color: CanvasText; } }
+@media (forced-colors: active) { .fc2-ra-inv th, .fc2-ra-inv td { border-color: CanvasText; } }
 
 /* == fc2:a11y == */
 @media (forced-colors: active) {

@@ -4,7 +4,7 @@ declared outputs before `kanban_complete`.
 
 Core: `verification.define_outputs`, `define_handoff_failures`, `handoff_message`, `role_drift_decision` and the `role_drift_*`
 formatters are pure. Shell: `load_define_card` reads the Card row once per process (read-only),
-`read_handoff_state` reads the declared outputs and `promise_approval` rows, `role_drift_findings` reads the Card's
+`read_handoff_state` reads the declared outputs and promise decisions, `role_drift_findings` reads the Card's
 worktree, clock and primary output.
 """
 
@@ -30,9 +30,9 @@ from ..verification.define_outputs import (
     ACCEPTANCE_MISSING, CONTRACT_STAMP_INVALID, INVESTIGATE_MODE, DefineCard, HandoffState, contract_failures,
     define_card_from_row, spec_failures, use_case_failures,
 )
-from ..verification.retry_assessment import promise_changed_failures
+from ..verification.retry_assessment import promise_changed_failures, promise_digest
 from ..verification.use_cases import LINE_BREAK_RE
-from .guards import promise_approval_recorded
+from .guards import PRIVATE_PROMISE, promise_change_allowed, public_promise
 
 _SAFE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -78,6 +78,16 @@ def _cached_define_card(db_path: str, card_id: str) -> Optional[DefineCard]:
 clear_define_card_cache = _cached_define_card.cache_clear
 
 
+def private_promise_refusal(card_id: str) -> Optional[str]:
+    """Do not let an amendment stop on a question the owner cannot read."""
+    card = load_define_card(card_id)
+    if card and card.amendment and card.amendment.digest and card.spec_path:
+        text = _read_text(card.spec_path)
+        if text and promise_digest(text) != card.amendment.digest and public_promise(text) is None:
+            return PRIVATE_PROMISE
+    return None
+
+
 # --- pure handoff checks ----------------------------------------------------------------------------------------
 
 
@@ -114,6 +124,8 @@ def _not_prose_line(bad: list[tuple[str, str]]) -> str:
 def _document_failures(card: DefineCard, scenario_dir: Path, state: HandoffState) -> list[str]:
     """What is wrong with `spec.md` and `acceptance.md`: as one generated pair on a stamped Card, else each by itself."""
     promise = promise_changed_failures(card.amendment_stamped, card.amendment, state.spec_text, approved=state.promise_approved)
+    if promise and state.spec_text and public_promise(state.spec_text) is None:
+        promise = ["promise_changed: " + PRIVATE_PROMISE]
     if card.generated:
         assert card.spec_path is not None and state.contract is not None  # `read_handoff_state` reads it for this Card
         spec, acceptance, entries = state.contract
@@ -222,7 +234,7 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
         acceptance_text=acceptance_text,
         report_ok=_nonempty_readable(card.report_path),
         scenario_entries=entries,
-        promise_approved=promise_approval_recorded(card.card_id, card.workstream, card.unit, card.amendment),
+        promise_approved=promise_change_allowed(card.card_id, card.workstream, card.unit, card.amendment, spec_text),
         contract=contract,
         handed_over=None if card.amendment is None else handed_over,
     )

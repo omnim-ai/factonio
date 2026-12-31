@@ -291,18 +291,16 @@ class TestVersions(unittest.TestCase):
 
     def test_an_amendment_started_without_a_chat_keeps_its_original_too(self):
         from factonio.config.config import acceptance_file_path
-        from factonio.orchestrator import retry_continuation
-        from tests._retry_world import retry_world
-
-        with retry_world(choice="different_approach") as w:
-            acceptance_file_path(WS).write_bytes(LEGACY)
-            before = w.cards()
-            w.commit()
-            self.assertEqual([o.disposition for o in retry_continuation.drain(None)], ["queued"])
-            [card] = w.cards() - before
+        with desk(generated=False) as d:
+            asked = limit._spawn(d.tools)["retry_limit"]["assessment_task_id"]
+            limit._complete(asked, {"outcome": "different_approach", "why": "w", "recommendation": "r"})
+            before = set(limit._cards())
+            made = limit._answer(asked, "different_approach")
+            [card] = set(limit._cards()) - before
+            self.assertEqual(made["task_id"], card)
             acceptance_file_path(WS).unlink()
             found = history.amendment_revision(WS, card)
-            self.assertEqual((_sides(found), found.reason, found.decision_id), ((LEGACY, "unfinished"), "approach", w.decision_id))
+            self.assertEqual((_sides(found), found.reason, found.decision_id), ((LEGACY, "unfinished"), "approach", made["decision_id"]))
 
 
 class TestAttempts(unittest.TestCase):
@@ -804,24 +802,19 @@ class TestBoundaries(unittest.TestCase):
             self.assertEqual(_sides(d.read(card)), (A, "unfinished"))
 
     def test_a_decided_amendment_carries_its_decision_and_other_requests_keep_their_refusals(self):
-        from factonio import trail
-
         with desk() as d:
             self.assertIn("not none", d.amend("spec_conflict")["error"])
             self.assertEqual(d.records(), set())
             asked = limit._spawn(d.tools)["retry_limit"]["assessment_task_id"]
             limit._complete(asked, {"outcome": "spec_conflict", "why": "w", "recommendation": "r"})
-            decision = trail.log_decision("retry_limit_decision", workstream=WS, repo_slug="acme-svc", phase="build", card_id=asked,
-                                          actor="human", why="owner why", result="recorded",
-                                          evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": asked,
-                                                    "choice": "spec_conflict", "retries_used": 1, "max_retries": 1})
+            decision = limit._answer(asked, "spec_conflict", "owner why")
             card = d.issue("spec_conflict")
             two = COUNT_CONTRACT.replace("is one", "is two").encode()
             (d.dir / "spec.md").write_text(COUNT_SPEC.replace("is one", "is two"))
             d.replace("acceptance.md", two)
             self.assertTrue(d.submit(card, d.claim(card))["ok"])
             found = d.read(card)
-            self.assertEqual((found.reason, found.decision_id, _sides(found)), ("spec_conflict", str(decision["id"]), (A, two)))
+            self.assertEqual((found.reason, found.decision_id, _sides(found)), ("spec_conflict", str(decision["decision_id"]), (A, two)))
             self.assertEqual(d.amend("spec_conflict")["task_id"], card)
 
     def test_only_digests_and_identities_leave_the_versions(self):
@@ -843,13 +836,13 @@ class TestBoundaries(unittest.TestCase):
                 raise ValueError("the reviewed delivery moved")
             yield last
 
-        from factonio.foundation.host_bindings import AdmittedAmendment
+        def with_last(*args: Any, **kwargs: Any) -> Any:
+            return documents.retain_original(*args, **{**kwargs, "fence": fence})
 
         seen: list[str] = []
         with desk() as d:
             cards = set(limit._cards())
-            with mock.patch("factonio.orchestrator.retry_limit.retry_follow_up") as follow:
-                follow.return_value.admit_amendment.return_value = AdmittedAmendment(fence=fence)
+            with mock.patch("factonio.orchestrator.retry_limit.retain_original", with_last):
                 self.assertIn("delivery moved", d.amend()["error"])
             self.assertEqual((set(limit._cards()), limit._rows("spawn_amendment")), (cards, []))
             with self.assertRaises(ValueError):

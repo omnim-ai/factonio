@@ -75,6 +75,13 @@ OFFERS = {
     ("record_retry_decision", "different_approach"): ("limit", "another approach"),
     ("record_retry_decision", "spec_conflict"): ("limit", "change the request"),
     ("record_retry_decision", "verification_problem"): ("limit", "fix the check"),
+    ("decide", "complete_fix"): ("limit", "one more Build"), ("decide", "different_approach"): ("limit", "another approach"),
+    ("decide", "spec_conflict"): ("limit", "change the request"), ("decide", "verification_problem"): ("limit", "fix the check"),
+    ("decide", "approve_plan"): ("plan", "approve"), ("decide", "hold_plan"): ("plan", "hold"),
+    ("decide", "change_plan"): ("plan", "send back"), ("decide", "approve_design"): ("design", "approve"),
+    ("decide", "change_design"): ("design", "send back"),
+    ("promise_approval", None): ("promise", "approve"),
+    ("decide", "approve_promise"): ("promise", "approve"), ("decide", "keep_promise"): ("promise", "keep"),
 }
 
 
@@ -140,7 +147,7 @@ class Offer:
 
     def press(self, note: str = "") -> Answer:
         """The owner confirms it."""
-        code, body = self.w.press(self.action, **({"why": note} if note else {}))
+        code, body = self.w.press(self.action, **({"note" if self.action["kind"] == "decide" else "why": note} if note else {}))
         return Answer(True) if code < 300 else Answer(False, reason(json.dumps(body)))
 
     def with_other_terms(self) -> "Offer":
@@ -324,10 +331,10 @@ class World:
         repair limit; empty when nothing is open."""
         found: dict[str, Offer] = {}
         for action in self.asks(workstream):
-            kind, choice = action["kind"], action["pins"].get("choice")
+            kind, choice = action["kind"], action["pins"].get("choice") or action["pins"].get("option")
             topic, word = OFFERS.get((kind, choice), ("", ""))
-            if kind == "answer_worker":
-                topic, word = "question", action["pins"].get("option_id")
+            if kind == "answer_worker" or kind == "decide" and not topic:
+                topic, word = "question", action["pins"].get("option_id") or choice
             if topic == about and action["enabled"] and action["pins"].get("op", "answer") == "answer":
                 assert word not in found, action
                 found[str(word)] = Offer(self, about, str(word), action)
@@ -339,7 +346,10 @@ class World:
         assert code == 200, inbox
         about = {"reply_blocked": "question", "plan_decision": "plan", "approve_design": "design",
                  "retry_limit_decision": "limit", "review_rejection": "rejection"}
-        return [(item["workstream"], about.get(item["kind"], item["kind"])) for item in inbox["items"] if item["needs_you"]]
+        def topic(item: dict[str, Any]) -> str:
+            offered = {OFFERS[key][0] for a in item["actions"] if (key := (a["kind"], a["pins"].get("option"))) in OFFERS and a["kind"] == "decide"}
+            return offered.pop() if len(offered) == 1 else about.get(item["kind"], item["kind"])
+        return [(item["workstream"], topic(item)) for item in inbox["items"] if item["needs_you"]]
 
     def screens(self, workstream: str) -> str:
         """Everything the owner's screens and history show, as one text."""
@@ -437,6 +447,12 @@ class World:
         with self.as_worker(card_id) as call:
             return call(tool, **({"summary": "done", **args} if tool == "kanban_complete" else args))
 
+    def hears(self, card_id: str) -> list[str]:
+        """The sessions the host wakes when this Card ends."""
+        from hermes_cli.kanban_db_notify import list_notify_subs
+
+        return sorted(str(s["chat_id"]) for s in _host(lambda kb, conn: list_notify_subs(conn, card_id)))
+
     def said(self, card_id: str) -> str:
         """The comments on a Card, which its next worker reads."""
         return str(_host(lambda kb, conn: [c.body for c in kb.list_comments(conn, card_id)]))
@@ -467,6 +483,7 @@ class Work:
     def __init__(self, w: World, workstream: str, started: dict[str, Any]) -> None:
         self.w, self.id, self.started = w, workstream, started
         self.branch, self.head = "", ""
+        self.unit = ""  # the planned Unit its Builds are for, once one was asked for
         self.change: Optional[int] = None  # its pull request, once there is one
         self.verdicts: dict[str, str] = {}  # what each reviewer's Card last reported
 
@@ -490,10 +507,37 @@ class Work:
     def reviewers(self) -> list[str]:
         return [role for role in self.roles() if role.startswith("verify")]
 
-    def assess(self) -> dict[str, Any]:
-        """The assessor of a Unit at its repair limit hands off."""
-        return self.w.work(self.ready("assess").id, metadata={
-            "outcome": "different_approach", "why": "It is computed.", "recommendation": "Compute it."})
+    def assess(self, outcome: str = "different_approach", *, listed: bool = True) -> dict[str, Any]:
+        """The assessor of a Unit at its repair limit hands off, with everything that is still wrong ``listed`` or not."""
+        card = self.ready("assess")
+        left = [{"finding_ids": [i], "location": "app.py:1", "violation": "VALUE is wrong", "fix": "Set it to 2."}
+                for i in dict.fromkeys(re.findall(r"\bt_[0-9a-f]+#\d+", card.body))]
+        return self.w.work(card.id, metadata={"outcome": outcome, "why": "It is computed.", "recommendation": "Compute it.",
+                                              **({"inventory": left} if listed else {})})
+
+    def amend(self, goal: str) -> str:
+        """The Define worker of an amendment promises ``goal`` instead, is refused, and stops to ask the owner; its Card."""
+        card = self.ready("define")
+        self.w.claim(card.id)
+        self.edit_plan("app.VALUE is 2.", goal)
+        refused = self.hand_off(card.id)
+        assert not refused.get("ok"), refused
+        headline = f"May the promise become: {goal}"
+        asked = self.w.work(card.id, "factonio_request_intervention", kind="blocker", headline=headline, why="It is computed.")
+        assert asked.get("ok"), asked
+        stopped = self.w.work(card.id, "kanban_block", reason=headline, kind="needs_input")
+        assert stopped.get("ok"), stopped
+        return str(card.id)
+
+    def archive(self) -> None:
+        """The owner archives the whole Workstream on the board."""
+        for card in self.cards():
+            assert _host(lambda kb, conn, i=card.id: kb.archive_task(conn, i)), card.id
+
+    def hand_off(self, card_id: str) -> dict[str, Any]:
+        """The Define worker of an amendment hands off what it wrote."""
+        self.render()
+        return self.w.work(card_id, metadata={"phase": "define", "has_ui": False, "holdout_count": 1})
 
     def reads(self, role: str) -> str:
         """What the newest worker of ``role`` is given now: its instructions and every file they name, less the hidden
@@ -545,20 +589,29 @@ class Work:
 
     def spawn_build(self, title: str = "Set VALUE", body: str = "Set VALUE as the plan says.", **args: Any) -> dict[str, Any]:
         """The orchestrator asks for a Build of this Workstream."""
+        self.unit = args.get("unit", self.unit)
         return self.w.tool("factonio_spawn_build", repo=self.w.name, workstream=self.id, title=title, body=body, **args)
 
     def build(self, value: int = 2, *, files: Optional[dict[str, str]] = None, opens_pr: bool = False, same_as: str = "",
               **report: Any) -> dict[str, Any]:
-        """The Build worker commits in its own worktree, or takes the commit ``same_as``, ``opens_pr`` where the owner lets it,
-        and hands off; the hand-off's answer."""
+        """The Build worker commits in its own worktree, or takes the commit ``same_as``, ``opens_pr`` where the owner lets it or
+        adds the commit to the one there is, and hands off; the hand-off's answer."""
         card, files = self.ready("build"), files or {"app.py": f"VALUE = {value}\n"}
         self.w.claim(card.id)
         tree = Path(self.w.card(card.id).workspace_path)
         if same_as:
             _git(tree, "reset", "-q", "--hard", same_as)
+        if self.change is not None:
+            _git(tree, "fetch", "-q", "origin", self.branch)
+            _git(tree, "reset", "-q", "--hard", "FETCH_HEAD")
         self.head = same_as or _commit(tree, files, f"feat: value {value}")
-        self.branch = _git(tree, "branch", "--show-current").strip()
-        if opens_pr:
+        if self.change is not None:
+            _git(tree, "push", "-q", "origin", f"HEAD:refs/heads/{self.branch}")
+            url = f"https://github.com/{self.w.name}/pull/{self.change}"
+            report = {"pr_opened": True, "pr_number": self.change, "pr_url": url, **report}
+        else:
+            self.branch = _git(tree, "branch", "--show-current").strip()
+        if opens_pr and self.change is None:
             _git(tree, "push", "-q", "origin", self.branch)
             made = subprocess.run(["gh", "pr", "create", "--head", self.branch, "--base", "main", "--title", "feat: value",
                                    "--body", "Sets VALUE."], capture_output=True, text=True, check=True).stdout
@@ -574,15 +627,11 @@ class Work:
         with _git_env():
             return commit_on(str(self.w.repo / ".git"), self.branch, "app.py", f"VALUE = {value}\n")
 
-    def archive(self) -> None:
-        """The owner archives every Card of it on the Hermes board."""
-        for card in self.cards():
-            _host(lambda kb, conn, card=card: kb.archive_task(conn, card.id))
-
     def repair(self, value: int = 2, *, answers: Optional[int] = None) -> dict[str, Any]:
         """The next Build of the rejected branch: asked for, then built with a correction for each finding it was given, or for
         the first ``answers`` of them; the hand-off's answer, or the refusal to start it."""
-        made = self.spawn_build("Set VALUE again", "Fix what the review found.", seed_branch=self.branch, base_branch="main")
+        onto = {"seed_branch": self.branch, "base_branch": "main"} if self.change is None else {"change_id": self.change}
+        made = self.spawn_build("Set VALUE again", "Fix what the review found.", **onto, **({"unit": self.unit} if self.unit else {}))
         if not made.get("ok"):
             return made
         given = re.search(r"^- Mandatory findings:(.*)$", self.w.card(made["task_id"]).body, re.MULTILINE)
@@ -609,7 +658,7 @@ class Work:
         """Ask for a review of the current head."""
         target = {"branch": self.branch, "base_branch": "main"} if self.change is None else {"change_id": self.change}
         return self.w.tool("factonio_spawn_verify", **{"repo": self.w.name, "workstream": self.id, "head_sha": self.head,
-                                                       **target, **args})
+                                                       **({"unit": self.unit} if self.unit else {}), **target, **args})
 
     def report(self, role: str, verdict: str = "pass", findings: Any = (), *, earlier_fixed: Optional[bool] = None,
                **extra: Any) -> dict[str, Any]:

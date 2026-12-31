@@ -1,7 +1,7 @@
-"""The owner's Plan, Promise and Merge-only decisions: `POST /v2/plan-decision`, `/v2/promise-approval` and
+"""The owner's Plan and Merge-only decisions: `POST /v2/plan-decision` and
 `/v2/merge-only-limit` (Thin Shell, mounted by `dashboard/plugin_api.py`).
 
-The boundary is `POST /retry-decision`'s and Land's: the host authenticated the caller, a worker is refused (``403``)
+The boundary is `POST /v2/decide`'s and Land's: the host authenticated the caller, a worker is refused (``403``)
 before the body is read, and the body is exactly the served pins, the declared inputs and ``confirmed: true``. The host's
 decision-host report is a separate protocol and grants nothing here. Each write is its gate's one domain operation, which
 checks the pins again under the locks and transaction the CLI uses; a refusal records nothing.
@@ -21,15 +21,12 @@ from .v2_writes import DocumentedBodyRoute, documents_body, json_body
 
 _PKG = bootstrap.PKG_NAME
 _schemas = bootstrap.schemas
-_config = importlib.import_module(f"{_PKG}.config.config")
-_host = importlib.import_module(f"{_PKG}.verification.decision_host")
 _decisions = importlib.import_module(f"{_PKG}.orchestrator.decisions")
 _validators = importlib.import_module(f"{_PKG}.foundation.validators")
 _orchestrator = importlib.import_module(f"{_PKG}.orchestrator")
 _plan_choice = importlib.import_module(f"{_PKG}.orchestrator.plan_choice")
 _plan_feedback = importlib.import_module(f"{_PKG}.orchestrator.plan_feedback")
 _gates = importlib.import_module(f"{_PKG}.orchestrator.desktop_gates")
-_retry_limit = importlib.import_module(f"{_PKG}.orchestrator.retry_limit")
 _plan_rules = importlib.import_module(f"{_PKG}.verification.plan_review")
 _merge_rules = importlib.import_module(f"{_PKG}.verification.merge_only")
 
@@ -44,10 +41,10 @@ UNKNOWN = "There is no such Repository, Workstream or request."
 
 def refuse_worker() -> Any:
     """The host authenticates direct Desktop actions. Refuse a worker before reading any body."""
-    caller = _host.Caller(surface="desktop", worker=_config.in_worker_context(), automation=(), interactive=True)
-    if not _host.confirmed_desktop(caller):
-        raise v2_error(403, "forbidden", OWNER_ONLY)
-    return caller
+    try:
+        return _gates.desktop_owner()
+    except PermissionError:
+        raise v2_error(403, "forbidden", OWNER_ONLY) from None
 
 
 async def _body(request: Request) -> Any:
@@ -170,22 +167,6 @@ def plan_decision(request: Request, response: Response, payload: Any = _BODY) ->
         message = f"{message} Define Card {card_id} delivers your request." if card_id is not None else (
             f"No Define Card delivers your request yet. {reason} Confirm the same request again to deliver it.")
     return _answer(_schemas.PlanDecisionResponse, response, {**result, "message": message})
-
-
-@router.post("/v2/promise-approval", status_code=201, responses=_responses(_schemas.PromiseApprovalResponse, 201),
-             dependencies=[_OWNER])
-@documents_body(_schemas.PromiseApprovalRequest)
-def promise_approval(request: Request, response: Response, payload: Any = _BODY) -> dict[str, Any]:
-    """The owner's one approval of an amendment Card's promise change in the wait they reviewed: ``201``; ``409`` once
-    approved."""
-    v2_query(request, ())
-    pins, why = _decision(_schemas.PromiseApprovalRequest, payload)
-    repo = _repo(pins["repo"])
-    decision_id = _attempt(lambda: _gates.record_desktop_promise(repo, pins, why), (_gates.PromiseCardUnknown,),
-                           (_retry_limit.RetryStoreUnavailable,), (_retry_limit.RetryDecisionConflict,))
-    return _answer(_schemas.PromiseApprovalResponse, response, {
-        "decision_id": decision_id, "workstream": pins["workstream"], "replayed": False,
-        "message": f"{_RECORDED[False]} The Card's question is still open: answer it so the worker can continue."})
 
 
 @router.post("/v2/merge-only-limit", status_code=201, responses=_responses(_schemas.MergeOnlyLimitResponse, 200, 201),

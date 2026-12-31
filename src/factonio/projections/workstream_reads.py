@@ -15,17 +15,14 @@ from .. import trail
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
 )
-from ..foundation.retry_decision import governing_rows
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.card_scope import read_retry_records, without_replaced_attempts
 from ..metrics.cards import load_card_parents
-from ..trail.retry_continuations import recorded_pins
 from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card
-from ..verification.retry_assessment import RETRY_LIMIT_DECISION, newest_run_id
+from .. import ledger
 from ..verification.retry_charges import NO_RECORDS
-from ..verification.retry_wake_notice import pin_gaps
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
@@ -97,11 +94,11 @@ def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict
 
 
 
-_RETRY_ROWS = (RETRY_LIMIT_DECISION, *MECHANICAL_VERIFY_DECISIONS)
+_RETRY_ROWS = MECHANICAL_VERIFY_DECISIONS
 
 
 def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Optional[dict[str, list[dict[str, Any]]]]:
-    """Each workstream's `retry_limit_decision` and Mechanical Verification rows in Decision Trail append order (what
+    """Each workstream's Mechanical Verification rows in Decision Trail append order (what
     `guard_retry_limit` reads); ``None`` when a `trail.db` exists but could not be opened (unknown, never empty)."""
     if conn is None or not has_table(conn, "decisions"):
         return None if conn is not None or trail_db_exists(trail.trail_db_path()) else {n: [] for n in names}
@@ -153,7 +150,8 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         limit = repos.get(name, _NO_REPO)[1]
         return limit is None or bound.get(name, 0) > limit
 
-    wanted = [n for n in names if rows is not None and (bool(rows[n]) or n in reviewed or over(n))]
+    histories = ledger.histories("decision.made")
+    wanted = [n for n in names if rows is not None and (n in histories or bool(rows[n]) or n in reviewed or over(n))]
     if not wanted:
         return {}
     status, tasks, runs = query_workstreams_cards(Path(), workstreams=wanted, conn=kconn, include_card_fields=True)
@@ -165,17 +163,13 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
-    pins = recorded_pins([str(r["id"]) for n in wanted for r in rows[n] if r["decision"] == RETRY_LIMIT_DECISION], conn=tconn)
     for name in wanted:
-        decided, ended = governing_rows([r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION], pins,
-                                           lambda card_id: newest_run_id(runs.get(card_id)), pin_gaps)
         mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), records.merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
             linked=mine if tconn is None else without_replaced_attempts(mine, conn=tconn),
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
-            decisions=decided, ended=ended,
-            receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION],
+            decisions=histories.get(name, []), receipts=rows[name],
             mode=repos.get(name, _NO_REPO)[2], records=records)
     return out

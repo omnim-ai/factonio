@@ -19,7 +19,6 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _git, _register_repo
-from tests._repeat_fixtures import unpinned_decisions
 from tests._repo_fixtures import _complete, _get_task, _set_repo_field, _task_count, _trail_rows, known_workstream
 from tests.test_verify_panel import _cli, _tools
 
@@ -36,7 +35,6 @@ from factonio.verification import rounds as rn
 from factonio.verification import specialist_rerun as sr
 from factonio.verification.panel_parts import stamps as ps
 
-setUpModule = unpinned_decisions
 WS = "t-rerun"
 UNIT = "u1"
 SPECIALISTS = [
@@ -219,7 +217,7 @@ class TestRerunCore(unittest.TestCase):
         self.assertIs(rc.build_budget(entry, 3)[0], False)
 
     def test_an_owner_decision_grants_nothing_while_its_reruns_are_unreadable(self):
-        did = "d_0123456789ab"
+        did = "e_0123456789ab"
         decision = {"id": did, "choice": "different_approach", "why": "owner direction", "assessment_card_id": "t_as"}
         plain, build = _task("t_b0", 1), _task("t_b1", 2, body=ra.retry_decision_stamp_line(did) + "\n## Work\n")
         known_empty, spent = rc.RetryRecords(reruns=[_row()]), rc.RetryRecords(reruns=[_row(epoch=did)])  # one of another epoch
@@ -526,7 +524,7 @@ class Fx:
         known_workstream(WS)
         self.unit = unit
         self.build = spawn_build_card("acme/svc", WS, "U", "body", unit=unit)["task_id"]
-        _complete(self.build, None, repo="acme/svc", branch="feat", head_sha=self.head)
+        _complete(self.build, None, repo="acme/svc", branch="feat", base_branch="main", head_sha=self.head)
         out = spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=self.head, unit=unit,
                                       impl_card_id=self.build, gate_verify_on_ci="never")
         assert out["ok"], out
@@ -1483,14 +1481,14 @@ class TestSharedRetries(_Case):
             res = fx.tool(expected_attempt=2)
             self.assertEqual((res["retries"], res["retries_remaining"], res["max_retries"]), (2, 1, 3))
         with self.subTest("an owner decision's fresh limit"), fixture(max_retries=2) as fx:
-            trail.record_transition("start_workstream", workstream=WS, phase="define", why="r", evidence={"mode": "quick"})
+            trail.record_transition("start_workstream", workstream=WS, repo_slug="acme-svc", phase="define", why="r", evidence={"mode": "quick"})
             self._reviewed(fx, "reject", "reject", "reject")
             assessment = fx.tool(expected_attempt=3)["assessment_task_id"]
             _complete(assessment, None, outcome="different_approach", why="w", recommendation="r")
-            code, out, err = _cli()("retry-decision", "acme/svc", "--workstream", WS, "--unit", UNIT, "--assessment", assessment,
-                                    "--choice", "different_approach", "--why", "Another way.", "--confirm", "--json")
-            self.assertEqual(code, 0, err)
-            build = _build()["task_id"]
+            from tests._repair import answer
+            result = answer(WS, assessment, "different_approach", "Another way.")
+            self.assertFalse(result["replayed"])
+            build = result["task_id"]
             _complete(build, None, repo="acme/svc", branch="feat", head_sha=fx.head)
             pair = spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=fx.head, unit=UNIT,
                                            impl_card_id=build, gate_verify_on_ci="never")
@@ -1503,7 +1501,7 @@ class TestSharedRetries(_Case):
             self.assertEqual((first["retries"], first["retries_remaining"], first["max_retries"]), (1, 1, 2), first)
             [row] = [r for r in _rows() if r["id"] == first["decision_id"]]
             self.assertEqual((row["evidence"]["budget_epoch"], row["evidence"]["budget"]),
-                             (json.loads(out)["decision_id"], {"retries": 1, "max_retries": 2}))
+                             (result["decision_id"], {"retries": 1, "max_retries": 2}))
             fx.settle(card=first["card_id"])
             last = fx.tool(expected_attempt=2)
             self.assertEqual((last["retries"], last["retries_remaining"]), (2, 0), last)

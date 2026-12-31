@@ -199,8 +199,6 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
         "specialist_rejection": sum(1 for u in units for a in (u.get("specialist_review") or {}).get("actions", ())
                                     if a["enabled"] and a["kind"] == "countersign_specialists"
                                     and change_lifecycle(u, snapshots) == "open"),
-        "retry_limit_decision": sum(1 for u in units if any(a["enabled"] for a in u["actions"]
-                                                            if a["kind"] == "record_retry_decision")),
         "plan_decision": int(bool(gates and gates["plan"])),
         "merge_only_limit": len(gates["limits"]) if gates else 0,
     }
@@ -215,7 +213,7 @@ def is_active(cards: Sequence[Card], closed: bool) -> bool:
 
 
 NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_change", "land_change",
-                                    "review_rejection", "specialist_rejection", "retry_limit_decision", "plan_decision",
+                                    "review_rejection", "specialist_rejection", "plan_decision",
                                     "merge_only_limit")  # live human gates only; an audit finding is never one
 
 
@@ -433,7 +431,10 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
     reasons = {_unit_key(u["key"], facts.host_roots): v["blocked_reason"] for u, v in zip(unit_rows, retry, strict=True) if v is not None}
-    return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons, "rejections": {
+    # A waiting amendment may precede the Retry view. Keep the delivery group's exact Unit and Repository stamps.
+    identities = [(_unit_key(key, facts.host_roots), unit, repo) for key, (unit, repo) in retired.units.items()]
+    return detail, {**attention, "gates": gates, "closed": closed, "unit_identities": identities,
+                    "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),
                     "work": {"undated_ms": undated_ms, "name_readable": facts.name_readable, "done_id": facts.done_id, "reviewed": reviewed_digest(facts, unit_rows, closed), **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],

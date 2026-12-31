@@ -477,7 +477,7 @@ LOG_DECISION_DESCRIPTION = (
     "Appends to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
     "verification fixes, gate countersigns, and corrections. Rows are immutable; to correct one, "
     "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (land_change, "
-    "spawn_verify, mechanical_verify, the owner's retry_limit_decision, ...) are reserved, and the actor comes from "
+    "spawn_verify, mechanical_verify, ...) are reserved, and the actor comes from "
     "the runtime context."
 )
 

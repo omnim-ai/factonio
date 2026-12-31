@@ -9,11 +9,9 @@ import unittest
 from typing import Any, Optional
 
 from tests._env import isolated_hermes_home
-from tests._repeat_fixtures import unpinned_decisions
-from tests.test_orchestrator_unit_guards import _board, _run_cli
+from tests.test_orchestrator_unit_guards import _board
 from tests.test_workstream_done import API, REPO, WS, _client, _home, _merged, _rows, _seed, _status
 
-setUpModule = unpinned_decisions
 RECORD: dict[str, Any] = {
     "duplicate_of": "https://github.com/acme/svc/pull/560", "fix_commit": "32859f64",
     "verified_at": "origin/main 78afce81", "changed_files": [], "pr_opened": False,
@@ -213,10 +211,11 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             assessed = limit._call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=limit.WS, title="Again",
                                         body="Fix")["retry_limit"]["assessment_task_id"]
             limit._complete(assessed, limit._full_fix(assessed))
-            code, out = _run_cli("retry-decision", REPO, "--workstream", limit.WS, "--assessment", assessed,
-                                 "--choice", "complete_fix", "--why", "owner says", "--confirm", "--json")
-            self.assertEqual(code, 0, out)
-            retry, header = _spawned(limit.WS)
+            from factonio.verification.panel_parts.stamps import card_header_block
+            started = limit._answer(assessed, "complete_fix")
+            self.assertFalse(started["replayed"])
+            retry = started["task_id"]
+            header = card_header_block(limit._cards()[retry]["body"])
             _record_done(retry)
             _merged(7, limit.WS)
             self._refused(_client(), [f"card:{retry}"], workstream=limit.WS)

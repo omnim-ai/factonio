@@ -202,6 +202,18 @@ def histories(event_type: str, *, unanswered_by: str | None = None) -> dict[str,
                                (event_type, unanswered_by))
             return {name: _events(db, name) for (name,) in names}
 
+def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
+    """Handoffs already asked about, open or answered. Do not decode historic streams on idle turns."""
+    with _guard() as path:
+        if path is None:
+            return set()
+        with _snapshot(path) as db:
+            return set(db.execute("SELECT stream, json_extract(data, '$.facts.card_id'), json_extract(data, '$.facts.run_id'), "
+                                  "json_extract(data, '$.facts.block') FROM events WHERE type='decision.asked' AND "
+                                  "json_extract(data, '$.kind') IN ('retry_limit','promise_change') AND id NOT IN "
+                                  "(SELECT cause FROM events WHERE type='decision.withdrawn' AND cause IS NOT NULL)"))
+
+
 
 def latest_id() -> str | None:
     """Change-feed anchor, including when a backup replaces the current history."""

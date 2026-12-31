@@ -20,31 +20,9 @@ from ..foundation.vocabulary import (
     SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
-from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
+from .store import enrich, query_trail_ro, resolve_db_path, trail_db_exists, workstream_column
 
 _T = TypeVar("_T")
-
-
-def retry_decided_id(conn: sqlite3.Connection, card_id: str, decision: str = "retry_limit_decision") -> Optional[str]:
-    """The id of the ``decision`` row on Card ``card_id`` (by default the Retry-limit decision on that assessment Card),
-    its once-only key, read on ``conn``, else ``None``."""
-    row = conn.execute("SELECT id FROM decisions WHERE decision = ? AND card_id = ? LIMIT 1",
-                       (decision, card_id)).fetchone()
-    return None if row is None else str(row[0])
-
-
-def retry_decided_locked(card_id: str, *, db_path: Optional[Path] = None) -> Optional[str]:
-    """`retry_decided_id` read under the `trail.db` write lock: ``BEGIN IMMEDIATE`` waits out (busy timeout,
-    `with_retry`) an append in flight, so a concurrent decision is seen once committed. Writes nothing; a missing,
-    unreadable or corrupt store raises (`TrailUnavailable`, ``OSError``, ``sqlite3.Error``)."""
-    def read() -> Optional[str]:
-        with closing(facade()._connect(db_path, retry=False)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                return retry_decided_id(conn, card_id)
-            finally:
-                conn.rollback()
-    return with_retry(read)
 
 
 _DESIGN_NAMES = tuple(DESIGN_DECISION_CHOICES)

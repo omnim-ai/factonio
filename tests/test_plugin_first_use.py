@@ -223,10 +223,8 @@ m = load(); fail_import({broken!r}); out["gate"] = gate(m, {tool!r}, {args!r})
 m = load()
 tools = sys.modules[NS + ".entrypoints.agent_tools"]
 fail_import("orchestrator.retry_limit"); fail_import("orchestrator.define_guardrails")
-out["owner"] = gate(m, "factonio_record_retry_decision", {})
 out["complete"] = tools.completion_directive(None, "kanban_complete", {"summary": "done"})
 ''', HERMES_KANBAN_TASK="t_w")
-        self.assertIn("policy gate failed closed: broken install", out["owner"][0])
         self.assertEqual(out["complete"]["action"], "block")
         self.assertIn("gate failed closed: broken install", out["complete"]["message"])
 
@@ -356,7 +354,7 @@ class TestWorkerAndOwnerInventory(_FreshHome):
 
         self.assertEqual(tools(worker["inv"]), {"factonio_change_gate", "factonio_log_decision",
                                                 "factonio_request_intervention"})
-        self.assertEqual(len(tools(owner["inv"])), 24)
+        self.assertEqual(len(tools(owner["inv"])), 23)
         self.assertEqual([i for i in owner["inv"] if not i.startswith("tool:")],
                          [i for i in worker["inv"] if not i.startswith("tool:")])
         self.assertIn("refused in the factonio worker profile", worker["land"][0])

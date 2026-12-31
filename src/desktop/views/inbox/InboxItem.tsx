@@ -140,7 +140,7 @@ function headCtx(item: InboxItemV2, open: boolean, rail: boolean): ReactNode {
 
 /** A rail row's title: the served decision question or blocker in full (an intervention's `headline`), else the
  * item's title; a Retry-limit decision names its Unit in full (its question is decided in the dashboard). */
-const railTitle = (item: InboxItemV2) => (item.kind === RETRY_KIND ? item.title : presentedIntervention(item)?.headline ?? item.title)
+const railTitle = (item: InboxItemV2) => (item.kind === RETRY_KIND || (item.kind === 'decision' && item.unit_key) ? item.title : presentedIntervention(item)?.headline ?? item.title)
 
 const HeadSub = ({ text, rail }: { text: string | null; rail: boolean }) => (text ? <span className="fc2-item-sub">{rail ? marked(text) : text}</span> : null)
 
@@ -176,7 +176,7 @@ const railActions = (item: InboxItemV2): readonly ActionV2[] => (laneOf(item) ==
 
 /** The rail item's expanded body: its intervention card (the rail variant: its actions after the brief, no draft
  * outside Needs you; opening it reads its detail; a reveal's `focus` goes to its first draft, else its first action),
- * then `Show unit` and the one way out (`↗`). A maintenance item shows its gate in `Work`, where its actions live. */
+ * then `Show unit` and its dashboard links. A maintenance item shows its gate in `Work`, where its actions live. */
 function RailDetail({ ctx, item, onShowUnit, focus }: { ctx: PluginContext; item: InboxItemV2; onShowUnit: ShowUnit | undefined; focus: unknown }) {
   return <>
     <InterventionCard key="card" ctx={ctx} item={item} variant="rail" actions={railActions} focus={focus} />
@@ -184,7 +184,7 @@ function RailDetail({ ctx, item, onShowUnit, focus }: { ctx: PluginContext; item
   </>
 }
 
-/** `Show unit` (an item naming a unit, outside Maintenance) and the one way out (`↗`). */
+/** `Show unit` (an item naming a unit, outside Maintenance) and its dashboard links. */
 function RailLinks({ item, onShowUnit }: { item: InboxItemV2; onShowUnit: ShowUnit | undefined }) {
   const { workstream, unit_key: unitKey } = item
   const lane = laneOf(item)
@@ -192,6 +192,8 @@ function RailLinks({ item, onShowUnit }: { item: InboxItemV2; onShowUnit: ShowUn
     {onShowUnit && workstream && unitKey && lane !== 'maintenance'
       ? <button key="unit" type="button" className="fc2-link" data-action="show-unit" onClick={() => onShowUnit(workstream, unitKey)}>{'Show unit'}</button>
       : null}
+    {item.kind === 'decision' && workstream && unitKey && lane === 'needs_you'
+      ? <NavLink key="inspect" href={inboxItemHref(item)}>Open in Inspector</NavLink> : null}
     <NavLink key="open" href={itemHref(item)}>{lane === 'handled' ? 'Open in Inspector' : 'Action in dashboard'}</NavLink>
   </div>
 }

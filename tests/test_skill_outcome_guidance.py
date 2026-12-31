@@ -79,7 +79,7 @@ def _ctx(repo_path: str = "/r/app") -> dict[str, Any]:
 def rendered_cards() -> dict[str, str]:
     """Every generated Card body family, rendered through its real builder."""
     from factonio.arena.arena.cards import _judge_body
-    from factonio.orchestrator.build import retry_continuation_section
+    from factonio.orchestrator.build import retry_seed_section
     from factonio.orchestrator.common import local_only_delivery_section, mode_contract_section
     from factonio.orchestrator.contracts import render_impl_verification_contract
     from factonio.orchestrator.start import build_define_card
@@ -100,7 +100,7 @@ def rendered_cards() -> dict[str, str]:
     return {
         "define": build_define_card(_ctx(), mode="feature", spec_path=spec, holdout_dir=holdout, report_path=None,
                                     acceptance_path=Path("/runs/w1/acceptance.md"))[1],
-        "retry": retry_continuation_section("feat/child", "main", "origin/main"),
+        "retry": retry_seed_section("feat/child", "main", "origin/main"),
         "local_only": local_only_delivery_section("main"),
         "refactor": mode_contract_section("refactor"),
         "verify_contract": render_impl_verification_contract({"present": True, "verify_md": "/r/.factonio/verify.md"},

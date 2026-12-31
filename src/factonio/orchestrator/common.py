@@ -8,11 +8,13 @@ import shlex
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import resolve_phase_model, resolve_publish_policy, run_data_dir
+from ..foundation.host_bindings import CardFence
+from ..verification.review_correction import ReviewTarget
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.store_kanban import completion_route, resolve_calling_session_id, subscribe_route
+from ..foundation.store_kanban import resolve_calling_session_id
 from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..foundation.validators import validate_unit_slug
@@ -25,26 +27,18 @@ def facade() -> ModuleType:
 
 
 class AutomaticStart(NamedTuple):
-    """The recorded decision that starts a Card without a calling session, the assessment Card it was made on and the
-    schedule row as the check ``claimed`` it. ``held``: the reason of a hold that is known; every other check then runs and
-    nothing is created."""
+    """The ledger action that alone may start a decision's first Card."""
 
     decision_id: str
-    source_card: str
-    claimed: Any
-    held: Optional[str] = None
+    session: Optional[str]
+    key: str
+    target: ReviewTarget
+    fence: CardFence
 
 
-def card_reporter(conn: Any, session_id: Optional[str], start: Optional[AutomaticStart], source_card: Optional[str] = None
-                  ) -> tuple[Optional[str], Callable[[str], bool]]:
-    """``(the session a new Card belongs to, what subscribes that Card)``: the calling session, or, for an automatic
-    ``start`` and a decision's first action that no session asked for, the proven driver of its assessment Card
-    (``source_card``) and else nobody."""
-    session = resolve_calling_session_id(session_id) if start is None else None
-    if start is None and (session is not None or source_card is None):
-        return session, lambda task_id: facade().auto_subscribe_task(conn, task_id, session_id=session)
-    route = completion_route(conn, start.source_card if start else str(source_card))
-    return (route or {}).get("chat_id"), lambda task_id: subscribe_route(conn, task_id, route)
+def card_session(session_id: Optional[str], start: Optional[AutomaticStart]) -> Optional[str]:
+    """An automatic Card belongs to the question's session, never the chat that answered it."""
+    return start.session if start else resolve_calling_session_id(session_id)
 
 
 logger = logging.getLogger("factonio.orchestrator")

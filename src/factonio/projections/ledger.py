@@ -547,6 +547,27 @@ def read_questions() -> list[Question]:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
+def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
+    data = q.asked.data
+    if data["kind"] not in ("retry_limit", "promise_change"):
+        return {"kind": data["kind"]}
+    target = data["facts"]
+    ref = {"kind": data["kind"], "card_id": target["card_id"]}
+    # The Card binding wins even when several deliveries share a Unit stamp.
+    matches = []
+    for unit in detail["units"]:
+        step = unit["retry_limit"] or {}
+        assessment = (step.get("assessment") or {}).get("card") or {}
+        if target["card_id"] in (assessment.get("id"), (step.get("amendment") or {}).get("id")):
+            matches.append(unit)
+    if not matches and data["kind"] == "promise_change":
+        keys = {key for key, stamp, repo in facts["unit_identities"] if (stamp, repo) == (target["unit"], data["repo"])}
+        matches = [u for u in detail["units"] if u["key"] in keys]
+    if len(matches) == 1:
+        ref.update(unit_key=matches[0]["key"], unit_title=matches[0]["title"])
+    return ref
+
+
 def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> None:
     """Overlay one ledger snapshot on copies, never the persisted board views. ``waiting``: the status fields of a
     Workstream that waits for its owner."""
@@ -555,12 +576,21 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
         by_stream.setdefault(q.asked.stream, []).append(q)
     for name in by_stream.keys() & cached.keys():
         detail, facts = cached[name]
-        opened = [{**q.terms(), "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at}
+        opened = [{**q.terms(), **_question_target(q, detail, facts),
+                   "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at,
+                   "repository": q.asked.data.get("facts", {}).get("repository") or detail["repo"]}
                   for q in by_stream[name] if not q.end and not facts["closed"]]
         answered = sum(1 for q in by_stream[name] if q.end and q.end.type == "decision.made")
         changes: dict[str, Any] = {}
+        # A stopped amendment has one owner question, not another generic worker reply as well.
+        amendments = {q.asked.data["facts"]["card_id"] for q in by_stream[name]
+                      if q.asked.data["kind"] == "promise_change" and q.end is None}
+        if amendments:
+            replies = [r for r in facts["reply"] if r["card_id"] not in amendments]
+            changes["needs_you_count"] = detail["needs_you_count"] - len(facts["reply"]) + len(replies)
+            facts = {**facts, "reply": replies}
         if opened:
-            changes.update(waiting, needs_you_count=detail["needs_you_count"] + len(opened))
+            changes.update(waiting, needs_you_count=changes.get("needs_you_count", detail["needs_you_count"]) + len(opened))
         if answered and detail["human_decision_count"] is not None:
             changes["human_decision_count"] = detail["human_decision_count"] + answered
         cached[name] = ({**detail, **changes}, {**facts, "questions": opened})

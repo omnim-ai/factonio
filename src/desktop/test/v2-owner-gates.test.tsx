@@ -1,4 +1,4 @@
-// The owner's direct Plan, Promise and Merge-only decisions from the Inbox, the Sidebar and the Inspector: each posts
+// The owner's direct Plan and Merge-only decisions from the Inbox, the Sidebar and the Inspector: each posts
 // exactly its served pins, inputs and `confirmed: true` after an explicit Confirm, whatever the host's decision-host
 // report says, and shows its served outcome.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -10,7 +10,7 @@ type Rec = Record<string, unknown>
 const WS = 'acme-svc-ledger'
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
-const CAPS = ['v2_question', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams', 'plan_decision', 'promise_approval', 'merge_only_limit']
+const CAPS = ['v2_question', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams', 'plan_decision', 'merge_only_limit']
 const NO_OWNER = { state: 'experimental', reason: 'x', owner_input: false, review: false, edit_in_place: false, driver: false }
 const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: null, decision_support: { desktop: NO_OWNER } }
 const TAXONOMY = { version: '1', decision_types: [], results: [], categories: [], inbox_kinds: [{ code: 'plan_decision', label: 'Plan approval' }], phases: [], stages: [], workstream_statuses: [] }
@@ -23,17 +23,13 @@ const act = (kind: string, endpoint: string, label: string, pins: Rec, inputs: u
 const plan = (choice: string, o: Rec = {}, inputs: unknown[] = []) => act('plan_decision', '/v2/plan-decision', `Plan ${choice}`, {
   repo: 'acme-svc', workstream: WS, producer_card_id: 't_def', run_id: 4, version: 'a'.repeat(64), period: 'b'.repeat(32), generation: 0, terms_digest: 'c'.repeat(64), choice, ...o }, inputs)
 const PLANS = [plan('approve'), plan('hold'), plan('request-changes', {}, [WHY])]
-const PROMISE = act('promise_approval', '/v2/promise-approval', 'Approve promise change', { repo: 'acme-svc', workstream: WS, unit: null, amendment_card_id: 't_am', reason: 'approach', promise_digest: 'd'.repeat(64), wait_digest: 'e'.repeat(64) }, [WHY])
 const LIMIT = act('merge_only_limit', '/v2/merge-only-limit', 'Grant one more', { repo: 'acme-svc', workstream: WS, unit: null, request_id: 'd_1', change_id: 7, source_card_id: 't_b', head_sha: '1'.repeat(40), base_sha: '2'.repeat(40), count_used: 2, cap: 2, terms_digest: 'f'.repeat(64), choice: 'grant' }, [WHY])
 const DESIGN = act('approve_design', '/trail/decisions', 'Approve design', { decision: 'design_approved', phase: 'design', workstream: WS, card_id: 't_des' }, [WHY])
 const item = (kind: string, actions: unknown[], o: Rec = {}) => ({
   id: `${kind}-1`, kind, needs_you: true, lane: 'needs_you', lane_reason: null, title: `The ${kind}`, sentence: 'It waits for you.', context: `Whole target of ${kind}`,
   workstream: WS, unit_key: null, repo: 'acme-svc', card_id: 't_x', created_ms: null, deep_link: '', in_session: null, actions, ...o,
 })
-const ASK = item('reply_blocked', [PROMISE], { intervention: { type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'May it change?', why: null, who_can_act: 'The owner.',
-  options: [], recommendation: null, condition: null, parked: null, replies_since: 0, message_clipped: false, request_key: 'k1',
-  responses: [{ id: 'reply', label: 'Draft a reply', effect: 'Nothing is sent.', draft: 'My reply', generic: true }] } })
-const ITEMS = [item('plan_decision', PLANS), ASK, item('merge_only_limit', [LIMIT])]
+const ITEMS = [item('plan_decision', PLANS), item('merge_only_limit', [LIMIT])]
 const detailOf = (actions: unknown[], design = 'skipped') => ({
   workstream: WS, title: 'Ledger', repo: 'acme/svc', mode: 'feature', status: 'needs_you', status_label: 'Needs you', tone: 'warn', framing: { define: 'done', design },
   planned_units: null, done_units: 0, running_count: 0, needs_you_count: 1, latest_activity_ms: null, created_ms: null, version: 'v1', arenas: [], actions, units: [],
@@ -55,7 +51,7 @@ beforeEach(() => {
     return data === undefined ? LOADING : ok(data)
   } }
 })
-afterEach(() => { env.queryData = {} })
+afterEach(() => { env.queryData = {}; env.navigations.length = 0 })
 
 /** What a `GET` of `path` answers: the served fixture of its query. */
 const read = (path: string): unknown => {
@@ -89,7 +85,7 @@ function surface(name: keyof typeof SURFACES, rest: (path: string) => unknown = 
   const m: Mounted = mountArea(area, { focused: null, rest: (p, o) => (o?.method === 'POST' ? rest(p) : answer(p)) })
   refetches(m)
   // The Work tab shows one selected item, the sidebar one open review: the one that offers `kind`.
-  const offers = (kind: string) => `${kind === 'promise_approval' ? 'reply_blocked' : kind === 'decide' ? 'decision' : kind}-1`
+  const offers = (kind: string) => `${kind === 'decide' ? 'decision' : kind}-1`
   const at = (kind: string) => (name === 'the Inbox' ? `${hash}&item=${offers(kind)}` : hash)
   const draw = (kind = 'plan_decision'): unknown => atLocation(at(kind), () => {
     const row = askRows(m.render()).find(r => r.props['data-id'] === offers(kind))
@@ -269,6 +265,42 @@ describe('::decision', () => {
 
 for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
   describe(`owner gates in ${name}`, () => {
+    for (const [headline, why, terms] of [
+      ['Repairs stopped for u1. What should happen next?', 'The parser still drops rows. Recommendation: replace the reader.', [
+        ['complete_fix', 'One more Build', 'Start one Build with the complete fix inventory.'],
+        ['different_approach', 'Try another approach', 'Start one amendment. Build waits until the amendment is done.'],
+        ['spec_conflict', 'Change the request', 'Start one amendment. Build waits until the amendment is done.'],
+        ['verification_problem', 'Fix the check', 'Start no Card. Verification needs attention instead of another Build.'],
+      ]],
+      ['Approve this change to the promised behaviour?', 'Proposed promise: keep every row.', [
+        ['approve_promise', 'Approve the change', 'Resume this amendment and allow exactly the promise shown.'],
+        ['keep_promise', 'Keep the original promise', 'Send this amendment back to restore the original Goals and Non-goals.'],
+      ]],
+    ] as const) {
+      test(`${headline} shows the served choices and posts the chosen direction once`, async () => {
+        const offered = terms.map(([id, label, consequence], index) => ({ id, label, consequence, recommended: index === 1 }))
+        const actions = offered.map(o => ({ ...choices[0], pins: { ...pins, option: o.id }, label: o.label, consequence_label: o.consequence }))
+        const row = { ...question, title: headline, actions, intervention: { ...brief, headline, why, options: offered } }
+        questionRead = ok(row)
+        serve([row])
+        const s = surface(name, () => ({ ok: true, decision_id: 'e_123456789abc', message: 'Decision recorded.' }))
+        const screen = normText(s.scope('decide'))
+        for (const text of [headline, why, 'Recommended']) expect(screen).toContain(text)
+        for (const [nth, option] of offered.entries()) {
+          expect(normText(s.control('decide', nth))).toContain(option.label)
+          s.press('decide', 'open-confirm', nth)
+          expect(normText(s.control('decide', nth))).toContain(option.consequence)
+          s.press('decide', 'cancel', nth)
+        }
+        expect(s.posts()).toEqual([])
+        s.press('decide', 'open-confirm', 1)
+        s.type('decide', 'Preserve every row.', 1)
+        s.press('decide', 'confirm', 1)
+        await tick()
+        expect(s.posts()).toEqual([['/v2/decide', { ...pins, option: terms[1][0], note: 'Preserve every row.', confirmed: true }]])
+      })
+    }
+
     test('a question shows literal text and the recommendation, but lets the owner choose another option', async () => {
       questionRead = ok(question)
       serve([question])
@@ -287,9 +319,9 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
     })
 
     test('opening, typing and Cancel send nothing; Confirm posts exactly the served pins, the input and true', async () => {
-      serve(ITEMS, detailOf([...PLANS, PROMISE, LIMIT]))
+      serve(ITEMS, detailOf([...PLANS, LIMIT]))
       const s = surface(name, () => ({ ok: true, decision_id: 'd_9', message: 'Decision recorded.' }))
-      for (const [kind, nth, served, why] of [['plan_decision', 1, PLANS[1], null], ['promise_approval', 0, PROMISE, 'It is right.'], ['merge_only_limit', 0, LIMIT, 'One more.']] as const) {
+      for (const [kind, nth, served, why] of [['plan_decision', 1, PLANS[1], null], ['merge_only_limit', 0, LIMIT, 'One more.']] as const) {
         const before = s.posts().length
         s.press(kind, 'open-confirm', nth)
         expect(normText(s.control(kind, nth))).toContain(String(served?.consequence_label))
@@ -307,7 +339,7 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
         await tick()
         expect(s.posts().slice(before)).toEqual([[served?.endpoint, { ...served?.pins, ...(why === null ? {} : { why }), confirmed: true }]])
       }
-      expect(said()).toEqual([['success', 'Hold recorded (decision d_9).'], ['success', 'Decision recorded.'], ['success', 'Decision recorded.']])
+      expect(said()).toEqual([['success', 'Hold recorded (decision d_9).'], ['success', 'Decision recorded.']])
     })
 
     test('a request recorded but not delivered is reopened, without a remount, with its recorded feedback; an edited draft stays', async () => {
@@ -343,11 +375,11 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
     })
 
     test('each gate is offered once, and none when the server serves none', () => {
-      serve(ITEMS, detailOf([...PLANS, PROMISE, LIMIT]))
+      serve(ITEMS, detailOf([...PLANS, LIMIT]))
       const count = (kind: string) => findAll(surface(name).scope(kind), n => n.props['data-kind'] === kind && String(n.props['className'] ?? '').startsWith('fc2-act')).length
-      expect(['plan_decision', 'promise_approval', 'merge_only_limit'].map(count)).toEqual([3, 1, 1])
-      serve([{ ...ASK, actions: [] }])
-      expect(['plan_decision', 'promise_approval', 'merge_only_limit'].map(count)).toEqual([0, 0, 0])
+      expect(['plan_decision', 'merge_only_limit'].map(count)).toEqual([3, 1])
+      serve([])
+      expect(['plan_decision', 'merge_only_limit'].map(count)).toEqual([0, 0])
     })
   })
 }
@@ -464,7 +496,7 @@ describe('a plan receipt with its decision', () => {
   /** The Inspector after a confirmed `kind` whose post fails: its alert, its notices, its Refresh and how often it posted. */
   const failed = async (kind: string, failure: unknown, why?: string) => {
     env.notifications.length = 0
-    serve(ITEMS, detailOf([...PLANS, PROMISE]))
+    serve(ITEMS, detailOf([...PLANS]))
     const s = surface('the Inspector', () => Promise.reject(failure))
     s.press(kind, 'open-confirm')
     if (why !== undefined) s.type(kind, why)
@@ -497,7 +529,7 @@ describe('a plan receipt with its decision', () => {
   })
 
   test('another decision without a Factonio refusal still names its HTTP status', async () => {
-    expect(await failed('promise_approval', new Error('503: '), 'It is right.')).toEqual(['Factonio answered HTTP 503.', [], null, 1])
+    expect(await failed('merge_only_limit', new Error('503: '), 'It is right.')).toEqual(['Factonio answered HTTP 503.', [], null, 1])
   })
 })
 
@@ -530,14 +562,19 @@ describe('owner gate outcomes', () => {
   })
 
   test('a draft survives a refresh of the same target and never reaches a changed one', () => {
-    serve([ASK])
+    questionRead = ok(question)
+    serve([question])
     const s = surface('the Inbox')
-    s.press('promise_approval', 'open-confirm')
-    s.type('promise_approval', 'My reason')
-    serve([{ ...ASK }])
-    expect(get(s.control('promise_approval'), n => n.type === 'textarea').props['value']).toBe('My reason')
-    serve([{ ...ASK, actions: [{ ...PROMISE, pins: { ...PROMISE.pins, wait_digest: '9'.repeat(64) } }] }])
-    expect([find(s.control('promise_approval'), n => n.type === 'textarea'), s.posts()]).toEqual([null, []])
+    s.press('decide', 'open-confirm')
+    s.type('decide', 'My reason')
+    serve([{ ...question }])
+    expect(get(s.control('decide'), n => n.type === 'textarea').props['value']).toBe('My reason')
+    const fresh = { ...question, id: 'decision-2', actions: choices.map(a => ({ ...a, pins: { ...a.pins, question: 'e_0123456789ac' } })) }
+    questionRead = ok(fresh)
+    serve([fresh])
+    const changed = atLocation(`${INBOX}&item=decision-2`, () => { s.m.render(); return s.m.render() })
+    expect(findAll(changed, byAttr('data-kind', 'decide'))).toHaveLength(2)
+    expect([find(changed, n => n.type === 'textarea'), s.posts()]).toEqual([null, []])
   })
 
   test('an undelivered request warns, and its recorded feedback is posted again exactly as served', async () => {
@@ -565,12 +602,15 @@ describe('owner gates beside other needs', () => {
     expect([s.control('plan_decision', 2) !== undefined, normText(s.scope()).includes('Nothing needed from you')]).toEqual([true, false])
   })
 
-  test('Sidebar: approving or cancelling a promise leaves the question and its reply draft usable', () => {
-    serve([ASK])
+  test('Sidebar: cancelling a promise leaves both options usable', () => {
+    const options = ['approve_promise', 'keep_promise'].map((id, i) => ({ id, label: i ? 'Keep the promise' : 'Approve the change', recommended: i === 1, consequence: 'Resume this amendment.' }))
+    const actions = options.map(o => ({ ...choices[0], label: o.label, pins: { ...pins, option: o.id }, consequence_label: o.consequence }))
+    const amendment = { ...question, actions, intervention: { ...brief, headline: 'May it change?', options } }
+    questionRead = ok(amendment)
+    serve([amendment])
     const s = surface('the Sidebar')
-    fire(find(s.scope(), byAttr('data-action', 'toggle-item')))
-    s.press('promise_approval', 'open-confirm')
-    s.press('promise_approval', 'cancel')
-    expect([find(s.scope(), byAttr('data-action', 'draft-response')) !== null, normText(s.scope()).includes('May it change?'), s.posts()]).toEqual([true, true, []])
+    s.press('decide', 'open-confirm')
+    s.press('decide', 'cancel')
+    expect([s.control('decide', 1) !== undefined, normText(s.scope('decide')).includes('May it change?'), s.posts()]).toEqual([true, true, []])
   })
 })

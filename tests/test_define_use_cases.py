@@ -907,9 +907,7 @@ class TestGeneratedContractOnCards(unittest.TestCase):
                 (unit / "s2.md").write_text("Given one, then one.\n")
                 spec.write_text(COUNT_SPEC)
                 acceptance.write_text(COUNT_CONTRACT)
-                # A hand-seeded board: its decision keeps the manual rules (`tests._repeat_fixtures.unpinned_decisions`).
-                with mock.patch.object(limit, "_define_card", return_value=original), \
-                        mock.patch("factonio.orchestrator.retry_continuation.enroll_on"):
+                with mock.patch.object(limit, "_define_card", return_value=original):
                     limit._decided(tools, "different_approach")
                 made = limit._amend(tools, "approach")
                 self.assertTrue(made["ok"], made)

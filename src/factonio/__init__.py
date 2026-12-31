@@ -26,13 +26,10 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .foundation.host_bindings import (
         ARENA_EVALUATE_LISTENERS,
         ARENA_SPAWN_LISTENERS,
-        AdmittedAmendment,
         AdmittedDesign,
-        RetryFollowUp,
         add_listener,
         register_archive_gate,
         register_design_gate,
-        register_retry_follow_up,
         set_plugin_host,
         set_plugin_llm,
     )
@@ -89,16 +86,6 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return plan_checkpoint.admit_design(*args)
 
-    def _pin_retry_decision(*args: Any, **kwargs: Any) -> Any:
-        from .orchestrator import retry_continuation
-
-        return retry_continuation.pin_decision(*args, **kwargs)
-
-    def _admit_retry_amendment(*args: Any, **kwargs: Any) -> AdmittedAmendment:
-        from .orchestrator import retry_pins
-
-        return retry_pins.admit_amendment(*args, **kwargs)
-
     from .foundation import host_bindings
 
     def _submit_publication(*args: Any) -> dict[str, Any]:
@@ -111,7 +98,6 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     register_card_gate(_card_refusal, _record_board)
     register_forge_gate(_forge_refusal)
     register_design_gate(_admit_design)
-    register_retry_follow_up(RetryFollowUp(_pin_retry_decision, _admit_retry_amendment))
     register_archive_gate(_require_archive_board)
 
     PLUGIN_DIR = Path(__file__).resolve().parents[2]
@@ -151,7 +137,7 @@ RETRO_BLUEPRINT_PROMPT = """Run a Factonio `/correct` retrospective. Do not chan
 
 1. Gather evidence from BOTH sources:
    - Kanban Phase metrics: `factonio_status` (all=true) and the Desktop `/metrics` data (Phase medians/P90, Code Check vs Behavior Check pass rates, rework, Escaped Regression rate).
-   - The append-only Decision Trail `trail.db` (e.g. `hermes factonio trail --json --limit 500` or `--markdown`): gate outcomes, Retries, superseded decisions, Retry-limit assessments and owner decisions (`spawn_assessment`, `retry_limit_decision`; historical `attack_the_premise` rows too), and `escape` rows.
+   - The append-only Decision Trail `trail.db` (e.g. `hermes factonio trail --json --limit 500` or `--markdown`): gate outcomes, Retries, superseded decisions, Retry-limit assessments (`spawn_assessment`), and `escape` rows.
    - Long-term KPI trends from `trail.db` `metric_snapshots` (captured automatically on merges, panel consensus, and retros; they survive `kanban.db` resets; e.g. `hermes factonio metrics --history --json`): compare pass rates, first-pass rate, Escaped Regression rate, and rework across snapshots.
    - Evidence gaps (e.g. read-only `hermes factonio trail --audit --json`): treat `missing_evidence`, `weak_evidence`, `unclosed_escalation`, and `gate_loosening` findings as candidate mistake classes too.
    - The Rule-to-Enforcer ledger, only when present: read the `## Rule-to-Enforcer Ledger` table in an affected Repository's `AGENTS.md` (columns: Rule | Enforcer | Rung | Occurrences | Last seen). It lists prose-only watch items strictly; never restate already-enforced CI/test rules in `AGENTS.md`. A missing table is not a finding; never propose creating one.
@@ -324,18 +310,21 @@ def _register_watchdog(ctx: Any) -> None:
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 
 
-def _register_retry_continuation(ctx: Any) -> None:
-    """Drain recorded Retry-limit decisions and outstanding ledger actions on a real dispatcher tick."""
-
+def _register_actions(ctx: Any) -> None:
     def _on_tick(**kwargs: Any) -> None:
         from .orchestrator.actions import retry_actions
-        from .orchestrator.decisions import withdraw_stale_publications
-        from .orchestrator.retry_continuation import on_dispatch_tick
+        from .orchestrator.decisions import check_questions
 
-        on_dispatch_tick(**kwargs)
         if not kwargs.get("dry_run"):
-            retry_actions(kwargs.get("board"), withdraw_stale_publications)
+            retry_actions(kwargs.get("board"), check_questions)
 
+    def _on_handoff(**kwargs: Any) -> None:
+        from .orchestrator.decisions import handoff_question
+
+        handoff_question(**kwargs)
+
+    ctx.register_hook("kanban_task_blocked", _on_handoff)
+    ctx.register_hook("kanban_task_completed", _on_handoff)
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 
 
@@ -449,4 +438,4 @@ def register(ctx: Any) -> None:
     _register_specialist_result_hooks(ctx)
     _register_worker_observation(ctx)
     _register_blueprints(ctx)
-    _register_retry_continuation(ctx)
+    _register_actions(ctx)

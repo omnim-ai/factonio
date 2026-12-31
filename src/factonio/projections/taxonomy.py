@@ -123,7 +123,7 @@ INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve harness"),
     ("reply_blocked", "Blocked card"), ("review_rejection", "Rejected"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
-    ("specialist_rejection", "Specialist rejection"), ("retry_limit_decision", "Retry-limit decision"),
+    ("specialist_rejection", "Specialist rejection"), ("retry_assessment", "Retry assessment"),
     ("plan_decision", "Plan approval"), ("merge_only_limit", "Merge-only limit"), ("decision", "Owner question"),
 )
 MERGE_STATES: tuple[tuple[str, str], ...] = (  # a unit's served ``merge_state`` (`workstream_units.merge_state`)

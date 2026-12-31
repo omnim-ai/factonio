@@ -30,11 +30,10 @@ from factonio.projections import workstreams as ws  # noqa: E402
 from factonio.projections.retry_limit import RetryInputs  # noqa: E402
 from factonio.trail.reserved_rows import NO_LINKS, TrailLinks  # noqa: E402
 from factonio.verification.retry_charges import RetryRecords  # noqa: E402
-from tests._repeat_fixtures import unpinned_decisions  # noqa: E402
+from tests.test_retry_limit import decision, events  # noqa: E402
 from tests.test_v2_retry_history import _decided, _done_runs, _iso, _receipt, _reviewer  # noqa: E402
 from tests.test_v2_workstreams import OTHER_SHA, SHA, T0, _card, _gate, _pr, _schemas, _verified_pr_unit  # noqa: E402
 
-setUpModule = unpinned_decisions
 KEY = "pr:acme/api#7"
 STAGES = ["build", "mechanical_verification", "ai_verification", "merge_gate"]
 DIFF = {"added": 120, "removed": 4, "files": 3, "generated": 20, "head_sha": SHA}
@@ -1362,9 +1361,9 @@ class _Walk:
         if self.amended or not self.assessments or self.assessments[-1]["build"] != self.asked() or self.build["status"] != "done" or self.open_cards():
             return False
         reason, choice = self.random.choice((("approach", "different_approach"), ("spec_conflict", "spec_conflict")))
-        did, status = f"d_{next(self.ids):012x}", self.random.choice(("ready", "done", "done"))
-        self.decisions.append({"id": did, "decision": "retry_limit_decision", "ts": _iso(self.now), "repo_slug": "acme-api", "why": "w", "evidence": {
-            "schema": 1, "workstream": "ws-a", "unit": "u1", "choice": choice, "assessment_card_id": self.assessments[-1]["id"]}})
+        did, status = f"e_{next(self.ids):012x}", self.random.choice(("ready", "done", "done"))
+        self.decisions.append(decision(did, choice, workstream="ws-a", repo_slug="acme-api", why="w", at=_iso(self.now),
+                                       card_id=self.assessments[-1]["id"]))
         self.amendments.append({**_card(f"t_d{next(self.ids)}", "define", status, int(self.now), seq=next(self.ids)), "body": (
             f"- Workstream: `ws-a`\n- Unit: `u1`\n- Amendment: `{reason}`\n- Amendment for decision: `{did}`\n"
             + (f"- Promise digest: `{'0' * 64}`\n" if reason == "approach" else ""))})
@@ -1456,12 +1455,20 @@ class _Walk:
         return {**decided, "landed": self.landed}
 
     def read(self, *live: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        from dataclasses import replace
+
+        # Put the shared fixture's events on this walk's clock, including events in the same second as the Build.
+        history = []
+        for event in events(*self.decisions):
+            if event.type == "decision.asked":
+                at = event.data["facts"]["at"]
+            history.append(replace(event, at=at))
         records = RetryRecords(merge_only=frozenset(self.merge_only), reruns=self.reruns)
         outcome = [{"id": 1, "metadata": json.dumps({"outcome": "spec_conflict", "why": "w", "recommendation": "r"})}]
         inputs = RetryInputs({"slug": "acme-api", "repo": "acme/api"}, 3, [
             c for c in (*self.cards, *self.assessments, *self.amendments) if c["id"] not in self.merge_only], self.cards,
             {a["id"]: outcome for a in self.assessments}, {a["id"]: f"retry-assessment:u1:{a['build']}" for a in self.assessments},
-            self.decisions, [], records=records)
+            history, [], records=records)
         receipts = [*self.receipts, *live]
         self.opened = _opened(self.cards, retries=records, retry=inputs, receipts=receipts, links=self.links,
                       specialist_reviews={KEY: self._review()} if self.roster else {},
@@ -1581,7 +1588,7 @@ class TestEveryOrder(unittest.TestCase):
         self.assertLess(quick.now, T0 + 1)
 
 
-class TestAssessments(unittest.TestCase):
+class TestAssessments(rl._Case):
     def test_a_reviewer_rerun_after_an_assessment_is_the_next_round_and_the_assessment_stays_where_it_was(self):
         from factonio.projections import memo
         from factonio.repos.registry import update_repo
@@ -1620,9 +1627,9 @@ class TestAssessments(unittest.TestCase):
             self.assertEqual(got["label"], "Round 4 of 4")
 
     def test_an_assessment_follows_its_round_and_a_chosen_amendment_clears_every_stage(self):
-        api, tools = rl._Api(), rl._tools()
-        with rl._home():
-            card_id = rl._assessed(tools)
+        api = self.api
+        with self.home():
+            card_id = self.assess()
             rounds = api.unit()["sidebar"]["rounds"]
             self.assertEqual([(b["kind"], b["index"]) for b in rounds["boxes"]],
                              [("round", 1), ("round", 2), ("assessment", 2)])
@@ -1633,14 +1640,13 @@ class TestAssessments(unittest.TestCase):
             unit = api.unit()
             self.assertEqual(unit["sidebar"]["rounds"]["boxes"][-1]["result"], "pass")
             self.assertEqual(unit["sidebar"]["stages"][0]["status"], "pass")  # a recommendation alone clears nothing
-            act = next(a for a in unit["actions"] if a.get("pins", {}).get("choice") == "spec_conflict")
-            posted = api.post(rl._pins(act))
-            self.assertEqual(posted.status_code, 201, posted.text)
+            rl.question(rl.WS, card_id)
+            self.started(self.record("spec_conflict"))
             self.assertEqual({s["status"] for s in api.unit()["sidebar"]["stages"]}, {"pending"})
 
     def test_a_build_that_follows_the_chosen_amendment_counts_at_once_on_every_entry_of_its_unit(self):
         from factonio.projections import memo
-        from tests import test_retry_limit as limit
+        api = self.api
 
         def shown() -> list[dict[str, Any]]:
             """Each entry's ``sidebar``: list and detail, warm and cold."""
@@ -1654,21 +1660,16 @@ class TestAssessments(unittest.TestCase):
             self.assertEqual(read, [read[0]] * 4)
             return read[0]
 
-        for choice, reason in (("different_approach", "approach"), ("spec_conflict", "spec_conflict")):
+        for choice in ("different_approach", "spec_conflict"):
             for wait in (0.0, 1.1):
-                with self.subTest(choice=choice, wait=wait), rl._home():
-                    api, tools = rl._Api(), rl._tools()
-                    assessment = rl._assessed(tools)
-                    rl._seed([limit._define_card()], {})
-                    rl._complete(assessment, {"outcome": "spec_conflict", "why": "w", "recommendation": "r"})
-                    act = next(a for a in api.unit()["actions"] if a.get("pins", {}).get("choice") == choice)
+                with self.subTest(choice=choice, wait=wait), self.home():
+                    self.ready(outcome="spec_conflict", inventory=None)
                     time.sleep(1.02 - time.time() % 1)  # the board dates its Cards to the second
-                    self.assertEqual(api.post(rl._pins(act)).status_code, 201)
-                    amendment = limit._amend(tools, reason)
-                    rl._complete(amendment["task_id"], {"phase": "define", "planned_units": 1})
+                    amendment = self.started(self.record(choice))
+                    rl._complete(amendment, {"phase": "define", "planned_units": 1})
                     self.assertEqual({s["status"] for side in shown() for s in side["stages"]}, {"pending"})
                     time.sleep(wait)
-                    build = rl._call_tool(tools, "factonio_spawn_build", repo=rl.REPO, workstream=rl.WS, title="Amended", body="Build it", unit="u1")
+                    build = self.build()
                     rl._set(build["task_id"], "running", started=T0)
                     sides = shown()
                     self.assertEqual(len(sides), 2)

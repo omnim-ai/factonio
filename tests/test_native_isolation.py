@@ -760,23 +760,32 @@ class TestRoutingWake(unittest.TestCase):
                 with fault():
                     self.assertEqual(self.approve(design), woken)
 
-    def test_routing_retry_decision_wakes_only_its_assessments_driver(self) -> None:
-        from tests import test_v2_retry_limit as retry_suite
+    def test_routing_retry_decision_wakes_only_the_workstreams_driver(self) -> None:
+        from factonio import ledger
+        from factonio.orchestrator import actions
+        from tests import test_retry_limit as limit
 
-        api, tools = retry_suite._Api(), retry_suite._tools()
-        for profile, thread, woken in (("default", None, [self.DRIVER]), ("other", None, []), ("default", "7", [])):
-            with self.subTest(profile=profile, thread=thread), retry_suite._home():
+        for profile, thread in (("default", None), ("other", None), ("default", "7")):
+            with self.subTest(profile=profile, thread=thread), isolated_hermes_home(stores=True) as home:
                 self.host.inject_message.reset_mock()
-                with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": self.DRIVER, "HERMES_SESSION_PROFILE": profile,
+                limit._register(home, max_retries=1)
+                limit.at_limit()
+                limit._seed([limit._define_card()], {})
+                with contextlib.closing(limit._db()) as conn, conn:
+                    conn.execute("UPDATE tasks SET session_id=? WHERE id='t_def'", (self.DRIVER,))
+                with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "another-session", "HERMES_SESSION_PROFILE": profile,
                                                   "HERMES_SESSION_THREAD_ID": thread or ""}):
-                    card = retry_suite._assessed(tools)
-                self.assertEqual([s["chat_id"] for s in _subs(card)], [self.DRIVER], "a subscription alone wakes nobody")
-                retry_suite._complete(card, {"outcome": "different_approach", "why": "w", "recommendation": "Rethink."})
-                action = next(a for a in api.unit()["actions"] if a["pins"].get("choice") == "different_approach")
-                res = api.post(retry_suite._pins(action))
-                self.assertEqual((res.status_code, res.json()["notified"]), (201, bool(woken)), res.text)
-                self.assertEqual([c.kwargs["session_key"] for c in self.host.inject_message.call_args_list], woken)
-                self.assertEqual(_trail("retry_limit_decision"), ["retry_limit_decision"])
+                    card = limit._spawn(limit._tools())["retry_limit"]["assessment_task_id"]
+                self.assertEqual([s["chat_id"] for s in _subs(card)], ["another-session"])
+                limit._complete(card, {"outcome": "different_approach", "why": "w", "recommendation": "Rethink."})
+                with mock.patch("factonio.orchestrator.design_decision._starter", return_value=("t_def", None)):
+                    receipt = limit._answer(card, "different_approach")
+                self.assertFalse(receipt["replayed"])
+                for _ in range(2):
+                    for request in actions._owed(ledger.read(limit.WS)):
+                        actions.run(request)
+                self.assertEqual([c.kwargs["session_key"] for c in self.host.inject_message.call_args_list], [self.DRIVER])
+                self.assertEqual([r["id"] for r in limit._answers()], [receipt["decision_id"]])
 
 
 # --- one Card's release, archive and comment --------------------------------------------------------------------------
@@ -1255,7 +1264,7 @@ HOOK_ORDER = ["pre_tool_call", "post_approval_response", "on_kanban_dispatch_tic
               "kanban_task_completed", "on_kanban_worker_exited", "on_kanban_dispatch_tick", "kanban_task_completed",
               "kanban_task_blocked", "on_kanban_worker_exited", "kanban_task_completed", "on_kanban_worker_exited",
               "kanban_task_completed", "on_kanban_worker_exited", "pre_llm_call", "post_compaction", "post_api_request",
-              "on_kanban_dispatch_tick"]
+              "kanban_task_blocked", "kanban_task_completed", "on_kanban_dispatch_tick"]
 WORKER_TOOLS = ["factonio_change_gate", "factonio_log_decision", "factonio_request_intervention"]
 
 
@@ -1287,7 +1296,8 @@ class TestAuthorityDiscovery(unittest.TestCase):
         self.assertEqual(seen[False], seen[True])
         linked = seen[False]
         self.assertEqual([k[5:] for k in linked["inventory"] if k.startswith("hook:")], HOOK_ORDER)
-        self.assertEqual((len(linked["schemas"]), len(linked["skills"]), linked["cli"]), (24, 10, ["factonio"]))
+        self.assertEqual((len(linked["schemas"]), len(linked["skills"]), linked["cli"]), (23, 10, ["factonio"]))
+        self.assertNotIn("factonio_record_retry_decision", linked["schemas"])
         self.assertGreater(linked["prompt"], 100)
         self.assertEqual(linked["offline_trial"], [], "the SDK trial stays out of a live load")
 
@@ -1314,7 +1324,8 @@ out["gate"] = gate(m, "factonio_land_change", {"repo": "acme/svc", "change_id": 
                     self.assertIn("refused in the factonio worker profile", out["gate"][0])
                     self.assertEqual(_trail(), [])
                 else:
-                    self.assertEqual((len(out["tools"]), out["start"]["ok"], len(_cards())), (24, True, 1), out)
+                    self.assertNotIn("factonio_record_retry_decision", out["tools"])
+                    self.assertEqual((len(out["tools"]), out["start"]["ok"], len(_cards())), (23, True, 1), out)
                     self.assertEqual(out["gate"], [], "an auto policy is not vetoed for the owner")
 
     def test_authority_completion_vetoes_apply_in_order(self) -> None:

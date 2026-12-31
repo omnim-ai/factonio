@@ -113,7 +113,7 @@ describe('a recorded decision', () => {
     await r.read(index, {})
     expect(left()).toBeNull()
     // What decides nothing, or leaves the question open, takes nothing out.
-    for (const over of [{ kind: 'recheck_panel' }, { kind: 'promise_approval' }]) {
+    for (const over of [{ kind: 'recheck_panel' }, { kind: 'plan_decision', pins: { choice: 'hold' } }]) {
       const other = rig()
       await other.read(INBOX, box(item('i', [action(over)])))
       await other.ex.run(action(over), {}, other.client)
@@ -197,15 +197,15 @@ describe('the needs-you count', () => {
   })
 })
 
-describe('a decision its own surface settles', () => {
-  test('leaves the pending counts once recorded, until a fresh read still asks; it takes no lock here', async () => {
+describe('a repair decision on the common path', () => {
+  test('leaves the pending counts once recorded, until a fresh read still asks', async () => {
     const r = rig()
-    const retry = action({ kind: 'record_retry_decision', endpoint: '/retry-decision', pins: { assessment_card_id: 't_1', choice: 'complete_fix' } })
-    const asked = item('i', [retry, { ...retry, pins: { ...retry.pins, choice: 'spec_conflict' } }])
+    const retry = action({ kind: 'decide', endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_123456789012', digest: 'f'.repeat(64), option: 'complete_fix' } })
+    const asked = item('i', [retry, { ...retry, pins: { ...retry.pins, option: 'spec_conflict' } }])
     await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
     await r.read(INBOX, box(asked))
     await r.ex.run(retry, {}, r.client)
-    expect([r.ex.pending([asked] as never), r.ex.countedInStatus(), r.ex.settled(retry), r.ex.busy(retry)]).toEqual([[], 1, null, false])
+    expect([r.ex.pending([asked] as never), r.ex.countedInStatus(), r.phase(retry)]).toEqual([[], 1, ['refreshing', null]])
     await r.read(INBOX, box(asked))
     expect([r.ex.pending([asked] as never).length, r.ex.countedInStatus()]).toEqual([1, 0])
   })
@@ -340,10 +340,10 @@ describe('an owner gate', () => {
     expect([r.ex.settled(deliver), r.ex.settled(ask)?.mine]).toEqual([null, true])
   })
 
-  test('a held plan offering all three choices stays counted everywhere; an approved one leaves once, a promise approval never', async () => {
+  test('a held plan offering all three choices stays counted everywhere; an approved one and a promise approval leave once', async () => {
     const chat = v2Key('inbox', 'session', 's')
-    const promise = action({ kind: 'promise_approval', endpoint: '/v2/promise-approval', pins: { amendment_card_id: 't_1' } })
-    for (const [a, offers, waits] of [[PLAN[1], PLAN, 1], [PLAN[0], PLAN, 0], [promise, [promise], 1]] as const) {
+    const promise = action({ kind: 'decide', endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_123456789012', digest: 'd'.repeat(64), option: 'approve_promise' } })
+    for (const [a, offers, waits] of [[PLAN[1], PLAN, 1], [PLAN[0], PLAN, 0], [promise, [promise], 0]] as const) {
       const r = rig()
       const asked = item('p', [...offers])
       await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
@@ -364,9 +364,9 @@ describe('an owner gate', () => {
     }
   })
 
-  test('a promise approval and a held plan leave their item waiting; an approved plan does not', async () => {
-    const promise = action({ kind: 'promise_approval', endpoint: '/v2/promise-approval', pins: { amendment_card_id: 't_1' } })
-    for (const [a, waits] of [[promise, 1], [plan('hold'), 1], [plan('approve'), 0], [limit('decline'), 0]] as const) {
+  test('a held plan waits; an approved plan or promise does not', async () => {
+    const promise = action({ kind: 'decide', endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_123456789012', digest: 'd'.repeat(64), option: 'approve_promise' } })
+    for (const [a, waits] of [[promise, 0], [plan('hold'), 1], [plan('approve'), 0], [limit('decline'), 0]] as const) {
       const r = rig()
       const asked = item('g', [a])
       await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })

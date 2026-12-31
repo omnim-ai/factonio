@@ -15,6 +15,7 @@ from ..foundation.store_kanban import gate_state, open_board_ro, resolve_kanban_
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
 from ..repos import Publication
+from . import Repair
 from ..runtime.decision_host import keyed_route
 
 
@@ -62,7 +63,9 @@ class Notice:
         return "done" if summaries.inject_session_notice(lambda: keyed_route(session), lambda: text) else "wait"
 
 
-_HANDLERS: dict[str, Callable[[Event, list[Event]], Action]] = {"tell_session": Notice, "publish": Publication}
+_HANDLERS: dict[str, Callable[[Event, list[Event]], Action]] = {
+    "tell_session": Notice, "publish": Publication, "retry_limit": Repair, "promise_change": Repair,
+}
 
 
 def _owed(events: list[Event]) -> list[Event]:

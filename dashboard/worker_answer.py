@@ -1,7 +1,7 @@
 """`POST /v2/inbox/{item_id}/answer`: the owner's answer to a worker's question, or the resume it still owes (Thin Shell).
 
-The caller is refused (``403``) before the body or the item is read, by the worker rule of the Retry decision
-(`dashboard.v2_writes`). `projections.worker_answers` decides what may be sent and words every refusal;
+A worker is refused (``403``) before the body or the item is read.
+`projections.worker_answers` decides what may be sent and words every refusal;
 `orchestrator.worker_answer` writes. The route is mounted here, on the plugin router.
 """
 
@@ -12,12 +12,13 @@ from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Depends, Request
 
-from . import bootstrap, v2_writes, validation
+from . import bootstrap, validation
+from .v2_envelope import as_v2_error, v2_error, v2_query
 
+_validators = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.validators")
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _core = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.worker_answers")
 _shell = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.worker_answer")
-_validators = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.validators")
 _schemas = bootstrap.schemas
 
 Error = Callable[[int, str, str], Exception]
@@ -53,28 +54,27 @@ def answer(item_id: str, payload: Any, load_item: Callable[[str], Optional[dict[
     return {"ok": True}
 
 
-def mount(router: APIRouter, load_item: Callable[[str], Optional[dict[str, Any]]], boundary: Any, query: Any,
-          error: Error) -> None:
-    """Declare the route on ``router`` with the plugin's `/v2` helpers: its item read, its error ``boundary`` and its
-    strict ``query`` reader."""
+def mount(router: APIRouter, load_item: Callable[[str], Optional[dict[str, Any]]],
+          json_body: Callable[..., Any], documents_body: Callable[..., Any]) -> None:
+    """Use the shared V2 envelope and reject workers before reading the body."""
 
-    def refuse_worker() -> None:  # 403 before the body is read
+    def refuse_worker() -> None:
         if _config.in_worker_context():
-            raise error(403, "forbidden", _core.OWNER_ONLY)
+            raise v2_error(403, "forbidden", _core.OWNER_ONLY)
 
     async def read_body(request: Request) -> Any:
-        return await v2_writes.json_body(request, error, _validators.no_duplicate_keys)
+        return await json_body(request, v2_error, _validators.no_duplicate_keys)
 
     body = Depends(read_body)
 
     @router.post("/v2/inbox/{item_id}/answer", dependencies=[Depends(refuse_worker)], responses={
         200: {"model": _schemas.WorkerAnswerResponse},
         **{code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}})
-    @v2_writes.documents_body(_schemas.WorkerAnswerRequest)
+    @documents_body(_schemas.WorkerAnswerRequest)
     def v2_inbox_answer(item_id: str, request: Request, payload: Any = body) -> Any:
         """The owner's one answer to a worker's question (one comment on the asking Card, then its resume), or only the
         resume a saved answer still owes. ``200`` only once the Card is resumed (queued, not yet running)."""
-        query(request, ())
-        with boundary():
-            result = answer(item_id, payload, load_item, error)
+        v2_query(request, ())
+        with as_v2_error():
+            result = answer(item_id, payload, load_item, v2_error)
         return _schemas.WorkerAnswerResponse.model_validate(result).model_dump(mode="json")

@@ -35,8 +35,6 @@ OWNER_SURFACE = {
 UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-# The hashable identity of one gated call: `DeliveryDecision.consent_key` here, `agent_tools_retry.decision_key` for a
-# Retry decision. It is only ever compared whole.
 EscalationKey = tuple[Any, ...]
 MERGE_FLAGS: tuple[tuple[str, bool], ...] = (
     ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False),

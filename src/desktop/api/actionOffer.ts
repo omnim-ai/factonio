@@ -28,9 +28,9 @@ export function decisionId(action: Identity): string {
 /** Kinds that decide nothing (a read again, one more note on a decision): usable once more as soon as their refresh ends. */
 export const REPEATABLE_ACTIONS: ReadonlySet<string> = new Set(['refresh_gate', 'recheck_panel', 'recheck_blocker', 'add_evidence'])
 
-/** Whether a recorded action leaves its item waiting for the owner: a promise approval answers no question, a held plan still waits. */
+/** Whether a recorded action leaves its item waiting for the owner: a held plan still waits. */
 export const keepsAsking = (action: Identity): boolean =>
-  action.kind === 'promise_approval' || (action.kind === 'plan_decision' && action.pins['choice'] === 'hold')
+  (action.kind === 'plan_decision' && action.pins['choice'] === 'hold')
 
 /** Whether `action` delivers a plan request already recorded: it is served with that request's feedback filled in, under the
  * very pins the request was offered with. */

@@ -64,7 +64,6 @@ _projection_specialist_reruns = importlib.import_module(f"{_PKG_NAME}.projection
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
 _validators = importlib.import_module(f"{_PKG_NAME}.foundation.validators")
-_retry_review = importlib.import_module(f"{_PKG_NAME}.orchestrator.retry_review")
 _validation = importlib.import_module(f"{_DASHBOARD}.dashboard.validation")
 _repo_views = importlib.import_module(f"{_DASHBOARD}.dashboard.repo_views")
 _v1_reads = importlib.import_module(f"{_DASHBOARD}.dashboard.v1_reads")
@@ -894,7 +893,8 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     return _v2_public(_schemas.InterventionRecheckResponse, body)
 
 
-_worker_answer.mount(router, lambda wanted: _v2_store(lambda: _load_item(wanted)), _as_v2_error, _v2_query, _v2_error)
+_worker_answer.mount(router, lambda wanted: _v2_store(lambda: _load_item(wanted)), _v2_writes.json_body,
+                     _v2_writes.documents_body)
 _reviewed = _work.mount(router, _work.Reads(lambda: _v2_store(lambda: _inbox_read(None)), _v2_registry, _projection_workstreams.registered_full_name,
                                             _projection_workstreams.host_roots, _v2_attention_view, lambda name: _projection_workstreams.load_scope(only=name).views))
 _work_done.mount(router, _reviewed, _control_actions.mark_reviewed_done, _v2_unique_json_body, _v2_writes.documents_body)
@@ -943,19 +943,6 @@ def v2_decision_host_choice(probe_id: str, request: Request, response: Response,
     """The owner's one choice (`_decision_host.choose`): ``201`` new, ``200`` same receipt; refusals write nothing."""
     response.status_code, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
     return _v2_public(_schemas.DecisionHostChoiceResponse, body, omit_unset=True)
-
-
-@router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{
-    code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}},
-    dependencies=[Depends(lambda: _v2_writes.refuse_retry_worker(_v2_error))])  # 403 before the body is read
-def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)):
-    """The owner's one Retry-limit decision (`v2_writes.retry_decision`, actor ``human``): ``201``; ``403`` worker
-    (checked first), ``409`` decided, ``422`` malformed / unconfirmed / refused, ``503``; refusals write nothing."""
-    _v2_query(request, ())
-    with _as_v2_error():
-        body = _v2_writes.retry_decision(payload, _v2_error, record_reviewed=_retry_review.record_reviewed_decision)
-    model = _schemas.RetryDecisionResponseV2.model_validate(_validation.scrub_public(body))
-    return model.model_dump(mode="json", exclude_unset=True)
 
 
 @router.post("/specialists/rerun", status_code=201, dependencies=[Depends(_specialist_actions.refuse_worker)], responses={

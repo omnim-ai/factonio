@@ -17,7 +17,7 @@ from ..verification.delivery_target import (
     delivery_route,
     push_target,
 )
-from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, repo_forge_id, repo_identity
+from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, inspect_forge_change_identity, repo_forge_id, repo_identity
 from .gate_query import GateQueryError, gate_graphql
 from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .pr_gate import head_repository
@@ -25,6 +25,15 @@ from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_
 
 _LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)
 _DEFAULT_HOSTS = {"github": DEFAULT_GITHUB_HOST, "gitlab": DEFAULT_GITLAB_HOST}
+
+
+def live_repair_head(entry: Mapping[str, Any], number: int, base: str | None) -> str | None:
+    """Read the head of the same open change. A failed read is not a closed or redirected change."""
+    try:
+        live = inspect_forge_change_identity(entry, number, timeout=10.0)
+    except FORGE_ERRORS as exc:
+        raise OSError("Cannot read the reviewed change.") from exc
+    return live.head_sha if live.state.lower() == "open" and live.base_branch == base else None
 
 
 def _push(entry: Mapping[str, Any], remote: Any) -> Optional[tuple[str, str]]:

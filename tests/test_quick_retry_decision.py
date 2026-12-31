@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from tests._env import isolated_hermes_home
+from tests._repair import answer
 from tests._mechanical_verify import _feature_repo, _register_repo
 from tests._repo_fixtures import _cli, _commit, _complete, _get_task, _git, _git_env, _task_count, _tools
 
@@ -57,10 +58,8 @@ class TestQuickRetryDecision(unittest.TestCase):
         self.assertEqual(json.loads(spawn(request))["retry_limit"]["awaiting"], "owner_decision")
         reason = "Stream each row independently, including the last one."
         before = _task_count()
-        decision = cli("retry-decision", *target, "--assessment", assessment, "--choice", choice,
-                       "--why", reason, "--confirm")
-        resumed = json.loads(spawn(request))
-        self.assertTrue(resumed["ok"], resumed.get("error"))
+        decision = resumed = answer(ws, assessment, choice, reason)
+        self.assertFalse(resumed["replayed"])
         body = _get_task(resumed["task_id"]).body
         self.assertIn(f"- Retry decision: `{decision['decision_id']}`", body.split("\n## ", 1)[0])
         self.assertIn(reason, body)
@@ -75,8 +74,6 @@ class TestQuickFinalCheck(unittest.TestCase):
                 self.check_final_round(home, choice)
 
     def check_final_round(self, home: Path, choice: str) -> None:
-        from factonio import trail
-
         repo, _, head = _feature_repo(home, harness=False)
         _register_repo(repo, max_retries=1)
         run = _cli()
@@ -114,12 +111,7 @@ class TestQuickFinalCheck(unittest.TestCase):
         verify(build(), 2, "reject")
         previous = json.loads(spawn(request))["retry_limit"]["assessment_task_id"]
         _complete(previous, None, outcome=choice, why="The last row is lost", recommendation="Use a buffer")
-        # Prior owner choice in the disposable history; no live owner action or approval.
-        trail.log_decision("retry_limit_decision", workstream=ws, repo_slug="acme-svc", phase="build",
-                           card_id=previous, why="Stream each row independently.", result="recorded",
-                           evidence={"schema": 1, "workstream": ws, "unit": "rows", "assessment_card_id": previous,
-                                     "choice": choice})
-        verify(build(), 3, "reject")
+        verify(answer(ws, previous, choice, "Stream each row independently.")["task_id"], 3, "reject")
         verify(build(), 4, "inconclusive")
         before = _task_count()
         first, replay = (json.loads(spawn(request)) for _ in range(2))
@@ -187,9 +179,7 @@ class TestQuickFinalCheck(unittest.TestCase):
         rejected(build(), 2)
         previous = refused("assessment", created=1)
         _complete(previous, None, outcome=choice, why="The last row is lost", recommendation="Use a buffer")
-        cli("retry-decision", *target, "--assessment", previous, "--choice", choice, "--why", "Stream each row.",
-            "--confirm")
-        rejected(build(), 3)
+        rejected(answer(start["workstream"], previous, choice, "Stream each row.")["task_id"], 3)
         final = build()
         self.assertIsNone(refused("verify"))  # still running
         sha = built(final, 4)

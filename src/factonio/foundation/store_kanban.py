@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task, resolve_calling_session_id as resolve_calling_session_id  # re-exports
-from .kanban_subscribe import completion_route as completion_route, ensure_route as ensure_route, subscribe_route as subscribe_route  # re-exports
+from .kanban_subscribe import subscribe_driver as subscribe_driver  # re-export
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import (
     PAUSE_HOLD_KEY_PREFIX,
@@ -224,35 +224,34 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
 
 
 def _host_operation(name: str) -> Callable[[], Callable[..., Any]]:
-    """Import Hermes's Kanban module now; the returned lookup reads its public function ``name`` when it is called. One
-    import serves every caller, so the package reaches Hermes no more often than was reviewed
-    (`tests/test_native_boundaries.py`)."""
+    """Import the host once; resolve its public function when called."""
     from hermes_cli import kanban_db as kb
 
     lookups: dict[str, Callable[[], Callable[..., Any]]] = {
         "create_task": lambda: kb.create_task, "add_comment": lambda: kb.add_comment,
-        "archive_task": lambda: kb.archive_task, "unblock_task": lambda: kb.unblock_task}
+        "specify_triage_task": lambda: kb.specify_triage_task, "archive_task": lambda: kb.archive_task, "unblock_task": lambda: kb.unblock_task}
     return lookups[name]
 
 
+def resume_amendment(conn: sqlite3.Connection, card: str, *, triage: bool) -> bool:
+    """Hermes sends triaged Cards back to the parent-gated queue."""
+    return bool(_host_operation("specify_triage_task" if triage else "unblock_task")()(conn, card))
+
+
 def host_add_comment() -> Callable[..., Any]:
-    """Hermes's ``add_comment``, looked up now: a host without it fails before the caller reads or writes anything."""
     return _host_operation("add_comment")()
 
 
 def archive_task_lookup() -> Callable[[], Callable[..., Any]]:
-    """Hermes's module imported now, its ``archive_task`` looked up when the result is called."""
     return _host_operation("archive_task")
 
 
 def unblock_task_lookup() -> Callable[[], Callable[..., Any]]:
-    """Hermes's module imported now, its ``unblock_task`` looked up when the result is called."""
     return _host_operation("unblock_task")
 
 
 def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
-    """Raise ``ValueError`` (before any Card exists) when an effort is set but Hermes's ``create_task`` cannot take it.
-    Multi-Card spawns call this up front so an old Hermes never leaves a partial set of Cards behind."""
+    """Reject unsupported reasoning effort before the first Card is created."""
     if all(normalize_reasoning_effort(effort) is None for effort in efforts):
         return
     if not _accepts_kwarg(_host_operation("create_task")(), "reasoning_effort"):

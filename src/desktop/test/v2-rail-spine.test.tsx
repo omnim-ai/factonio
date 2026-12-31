@@ -108,7 +108,10 @@ const sessionAnswers = (o: Answers = {}): Answers => ({
 })
 
 let clock: ReturnType<typeof spyOn<DateConstructor, 'now'>> | null = null
-beforeEach(() => { clock = spyOn(Date, 'now').mockReturnValue(NOW) })
+beforeEach(() => {
+  env.navigations.length = 0
+  clock = spyOn(Date, 'now').mockReturnValue(NOW)
+})
 afterEach(() => {
   clock?.mockRestore()
   clock = null
@@ -315,13 +318,13 @@ describe('unit Signal Spine', () => {
     expect([findAll(lanes, byAttr('data-glyph', 'running')).map(h => h.node.props['aria-hidden']), findAll(lanes, byAttr('data-glyph', 'run')).length]).toEqual([['true'], 0])
   })
 
-  test('a served record_retry_decision never renders on the rail: not on its pending row, its opened item or the unit strip, also when the inbox does not hold it', () => {
-    const RETRY = { ...LAND, kind: 'record_retry_decision', label: 'Choose one more Build', confirmation: 'confirm', endpoint: '/retry-decision', accepts_idempotency_key: false,
+  test('a served rerun_specialist never renders on the rail: not on its pending row, its opened item or the unit strip, also when the inbox does not hold it', () => {
+    const RETRY = { ...LAND, kind: 'rerun_specialist', label: 'Try this specialist again', confirmation: 'confirm', endpoint: '/specialists/rerun', accepts_idempotency_key: false,
       pins: { repo: 'acme', workstream: 'alpha', unit: 'u1', assessment_card_id: 't_as', choice: 'complete_fix' }, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
-    const decide = item('retry:1', 'retry_limit_decision', true, { unit_key: 'pr:1', sentence: 'Retry limit: choose what happens next', actions: [RETRY, { ...RETRY, label: 'Choose a verification fix' }] })
+    const decide = item('retry:1', 'specialist_rejection', true, { unit_key: 'pr:1', sentence: 'Retry limit: choose what happens next', actions: [RETRY, { ...RETRY, label: 'Choose a verification fix' }] })
     const base = DETAIL(NOW - 30_000)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [RETRY, LAND] } : u)) }
-    const retryKinds = (t: unknown) => findAll(t, n => n.props['data-kind'] === 'record_retry_decision' || normText(n) === 'Choose one more Build').length
+    const retryKinds = (t: unknown) => findAll(t, n => n.props['data-kind'] === 'rerun_specialist' || normText(n) === 'Try this specialist again').length
     // With the item pending, and with an inbox that does not hold it (the unit's own actions are then stray).
     for (const held of [true, false]) {
       const items = held ? [decide, ...SESSION_INBOX.items] : SESSION_INBOX.items

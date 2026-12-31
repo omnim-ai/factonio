@@ -152,6 +152,13 @@ if TYPE_CHECKING:
     from .plan_review import current_plan
     from .mechanical_verify import run_mechanical_verify
     from .specialist_rerun import ForgeUnproven, RerunTargetUnknown, RetryLimitReached, rerun_specialist
+    from . import repair_questions
+    Repair = repair_questions.Repair
+    RepairChanged = repair_questions.Changed
+    repair_facts = repair_questions.read_facts
+    refreshed_repair = repair_questions.refreshed
+    limit_terms = repair_questions.limit_terms
+    promise_terms = repair_questions.promise_terms
     from .start import RECALL_SECTION_MAX_CHARS, start_workstream
     from .verify import spawn_verification_pair
 
@@ -204,6 +211,7 @@ else:
         "card_targets check_unit_retry_budget evaluate_workstream_closure expected_panel_lane_ids load_panel_lanes "
         "parse_unit_slug parse_workstream_mode summarize_panel summarize_unit_retries valid_mechanical_checks_receipt",
         "..foundation.vocabulary": "MECHANICAL_VERIFY_DECISION canonical_glossary_phase",
+        ".repair_questions": "RepairChanged=Changed Repair limit_terms promise_terms repair_facts=read_facts refreshed_repair=refreshed",
         ".build": "spawn_build_card",
         ".common": "BENCHMARK_MEASUREMENT_MANTRAS BENCHMARK_PRE_OPT_QUESTIONS local_only_delivery_section logger "
         "mode_contract_section verification_gap_section _completion_contract_for_repo=completion_contract_for_repo",

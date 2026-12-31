@@ -513,9 +513,9 @@ describe('a failed Publish in the Unit Inspector', () => {
 })
 
 describe('rowActions', () => {
-  test('drops only the Inspector-only record_retry_decision and the answer kinds, keeping order and every other action', () => {
+  test('drops only the Inspector-only rerun_specialist and the answer kinds, keeping order and every other action', () => {
     const land = action()
-    const retry = action({ kind: 'record_retry_decision', endpoint: '/retry-decision' })
+    const retry = action({ kind: 'rerun_specialist', endpoint: '/specialists/rerun' })
     const sign = action({ kind: 'countersign' })
     expect(rowActions([retry, land, action({ kind: 'answer_worker' }), action({ kind: 'resume_worker' }), sign])).toEqual([land, sign])
     expect(rowActions([])).toEqual([])

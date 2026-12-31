@@ -67,9 +67,10 @@ def last_activity(facts: WorkstreamFacts, summarized: Any) -> tuple[Optional[int
     meta, retry = facts.meta, facts.retry
     merged = [epoch_ms(m.get("ts")) for m in list_or_empty(meta.get("merged_prs"))]
     rows = [*list_or_empty(meta.get("governing_trail")), *facts.receipts, *list_or_empty(meta.get("mechanical_verifications")),
-            *facts.dismissals, *((retry.decisions or ()) if retry is not None else ())]
+            *facts.dismissals]
+    decisions = (retry.decisions or ()) if retry is not None else ()
     blocks = [facts.block_reasons.get(str(c.get("id"))) or {} for c in facts.cards]
-    times = [epoch_ms(summarized), *merged, *(epoch_ms(row.get("ts")) for row in rows),
+    times = [epoch_ms(summarized), *merged, *(epoch_ms(event.at) for event in decisions), *(epoch_ms(row.get("ts")) for row in rows),
              *(epoch_ms(run.get(key)) for runs in facts.runs.values() for run in runs for key in ("started_at", "ended_at")),
              *((b.get("event") or {}).get("created_ms") for b in blocks), *(r.get("ts_ms") for b in blocks for r in b.get("rows") or ())]
     return max((t for t in times if t is not None), default=None), _undated_ms(facts, merged)

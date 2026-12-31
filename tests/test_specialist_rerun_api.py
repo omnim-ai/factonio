@@ -16,7 +16,6 @@ from unittest import mock
 from tests import test_specialist_rerun as rr
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, worker_origin
 from tests._mechanical_verify import _feature_repo, _git, approve_test_repo
-from tests._repeat_fixtures import unpinned_decisions
 from tests._repo_fixtures import _complete, _set_repo_field, _task_count, _trail_rows
 from tests.test_v2_workstreams import API, _client
 from tests.test_verify_panel import _cli
@@ -27,7 +26,6 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.foundation.ports import ChangeBase  # noqa: E402
 from factonio.projections import memo, specialist_reruns  # noqa: E402
 
-setUpModule = unpinned_decisions
 RERUN = "/specialists/rerun"
 PINS = {"repo", "workstream", "unit", "change_id", "round_id", "expected_attempt", "reviewer_id", "expected_head_sha",
         "base_branch", "policy_revision"}
@@ -140,7 +138,7 @@ def _verify_again(fx: rr.Fx, build: str, branch: str = "feat", unit: Optional[st
     """The round of ``build`` at the same head becomes the one ``fx`` settles."""
     from factonio.orchestrator import spawn_verification_pair
 
-    _complete(build, None, repo="acme/svc", branch=branch, head_sha=fx.head)
+    _complete(build, None, repo="acme/svc", branch=branch, base_branch="main", head_sha=fx.head)
     out = spawn_verification_pair("acme/svc", rr.WS, branch=branch, base_branch="main", head_sha=fx.head, unit=unit,
                                   impl_card_id=build, gate_verify_on_ci="never")
     assert out["ok"], out
@@ -361,18 +359,17 @@ class TestOffer(_Case):
 
     def test_an_owner_decision_binds_to_the_reviewed_changes_own_repository(self):
         from factonio import trail
-        from factonio.orchestrator.retry_limit import record_retry_decision
+        from tests._repair import answer
 
         with rr.fixture(max_retries=1) as fx:
-            trail.record_transition("start_workstream", workstream=rr.WS, phase="define", why="r", evidence={"mode": "quick"})
+            trail.record_transition("start_workstream", workstream=rr.WS, repo_slug="acme-svc", phase="define", why="r", evidence={"mode": "quick"})
             _reviewed(fx)
             act = self.offer()
             fx.settle("sdk", "reject", self.post(_body(act)).json()["card_id"])
             limit = self.refused(self.post(_body(act, expected_attempt=2, idempotency_key="k-2")), 409, "conflict")
             _complete(limit["assessment_task_id"], None, outcome="different_approach", why="w", recommendation="r")
-            record_retry_decision("acme/svc", rr.WS, rr.UNIT, limit["assessment_task_id"], "different_approach", "Another way.",
-                                  actor="cli")
-            _verify_again(fx, rr._build()["task_id"])
+            result = answer(rr.WS, limit["assessment_task_id"], "different_approach", "Another way.")
+            _verify_again(fx, result["task_id"])
             _reviewed(fx)
             _second_repository(fx, 1)
             self.change = "feat"

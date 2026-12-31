@@ -32,8 +32,7 @@ from .agent_tools_delivery import (
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
-    assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
-    RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate, SPAWN_AMENDMENT_TOOL,
+    assessment_handoff_directive, SPAWN_AMENDMENT_TOOL,
 )
 from .agent_tools_verify_handoff import amendment_submission, verify_handoff_gate
 from .agent_tools_policy import (
@@ -499,10 +498,6 @@ def role_drift_gate(tool_name: str) -> Optional[dict[str, Any]]:
 def _owner_gate(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
     """The approval gate of an owner-consent tool; any exception blocks."""
     try:
-        if tool_name == RECORD_RETRY_DECISION:
-            return retry_decision_gate(ctx, args, approvals_off=_approvals_off(), yolo=_yolo_active(),
-                                       interactive_human=_interactive_human(),
-                                       register=_register_pending_escalation)
         return policy_gate_directive(ctx, tool_name, args)
     except Exception as exc:
         return {"action": "block", "message": f"BLOCKED: {tool_name} policy gate failed closed: {exc}"}
@@ -575,7 +570,7 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
             push = paused_push_directive(args)
             if push is not None:
                 return push
-        if tool_name in POLICY_GATED_TOOLS or tool_name == RECORD_RETRY_DECISION:
+        if tool_name in POLICY_GATED_TOOLS:
             return _owner_gate(ctx, tool_name, args)
         drift = role_drift_gate(tool_name)
         if drift is not None:
@@ -850,18 +845,6 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return out
 
 
-def _tool_record_retry_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    return record_approved_decision(args, consume_authorized_escalation)
-
-
-_RECORD_RETRY_DECISION_TOOL = ToolSpec(
-    name=RECORD_RETRY_DECISION,
-    description=RECORD_RETRY_DECISION_DESCRIPTION,
-    parameters=RECORD_RETRY_DECISION_PARAMETERS,
-    handler=_tool_record_retry_decision,
-)
-
-
 _LOG_DECISION_TOOL = ToolSpec(
     name="factonio_log_decision",
     description=LOG_DECISION_DESCRIPTION,
@@ -943,7 +926,6 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     _RESTACK_CHANGE_TOOL,
     ASK_OWNER_TOOL,
     _LOG_DECISION_TOOL,
-    _RECORD_RETRY_DECISION_TOOL,
     SPAWN_AMENDMENT_TOOL,
     _TRIAGE_ISSUES_TOOL,
     REQUEST_INTERVENTION_TOOL,

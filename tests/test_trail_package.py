@@ -19,7 +19,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 SUBMODULES = ("store", "change_diff", "live_progress", "decisions", "audit", "snapshots", "recall", "render", "countersign", "loosening_acceptance",
-              "pause", "retry_continuations")
+              "pause")
 
 # Every public name the monolithic `trail.py` exposed (incl. config/validators imports), plus private names callers use.
 LEGACY_PUBLIC = (
@@ -45,7 +45,7 @@ ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechani
                 "public_gate_snapshot", "read_gate_snapshot", "read_gate_snapshots_for_targets", "write_gate_snapshot",
                 "published_changes_from_trail", "log_decision_once", "gate_snapshots_dir",
                 "read_trail_snapshot", "gate_snapshot_tokens", "journey_acceptances", "workstream_closure_marks_from_trail",
-                "new_decision_id", "receipt_history_from_trail", "retry_decided_id", "retry_decided_locked",
+                "new_decision_id", "receipt_history_from_trail",
                 "design_decided", "decision_seq", "keyed_decision", "rerun_rounds", "specialist_reruns", "specialist_reruns_on", "merge_only_card_ids", "merge_only_rows", "merge_only_rows_on")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
@@ -266,8 +266,7 @@ class TestPackageLayering(unittest.TestCase):
         # The store sits below config: it takes the SQLite helpers from their own modules and never reads the registry.
         store_only = {"foundation.shared_reads", "foundation.store_kanban", "foundation.vocabulary", "foundation.validators"}
         order = ["trail.store", "trail.change_diff", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
-                 "trail.countersign", "trail.loosening_acceptance", "trail.pause",
-                 "trail.retry_continuations"]
+                 "trail.countersign", "trail.loosening_acceptance", "trail.pause"]
         for name in SUBMODULES:
             deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}

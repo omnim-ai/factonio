@@ -26,7 +26,7 @@ from tests.test_v2_workstreams import API, _client, _home
 
 from factonio import metrics, trail
 from factonio.foundation.store_kanban import read_snapshot
-from factonio.orchestrator import desktop_gates, pause, pause_owner, plan_review
+from factonio.orchestrator import pause, pause_owner, plan_review, repair_questions
 from factonio.projections import memo, watermark
 from factonio.projections.workstream_grains import VIEW
 from factonio.trail import store as trail_store
@@ -197,16 +197,23 @@ class TestCommitsDuringReads(unittest.TestCase):
 _READER = """
 import sys
 from unittest import mock
-from factonio.orchestrator import desktop_gates, plan_review
+from factonio.orchestrator import plan_review, repair_questions
 from factonio.projections import events, intervention_reads, ledger, watermark
 from factonio.trail import store
+
+def promise():
+    try:
+        repair_questions.read_facts("acme-api-other", "promise_change", "t_other", None)
+    except repair_questions.Changed:
+        return  # the board was read; this Define Card is not a waiting amendment
+    raise AssertionError("the ordinary Define Card cannot offer a changed promise")
 
 module, seam, read = {
     "events": (watermark, "watermark_on", lambda: events.changes_since(None)),
     "trail": (ledger, "_audit_flags", lambda: ledger.load_ledger(ledger.parse_query({}), {})),
     "card": (intervention_reads, "watermark_on", lambda: intervention_reads._card_facts("t_other", {})),
     "plan": (plan_review, "query_workstream_cards", lambda: plan_review._read_stores("acme-api-other")),
-    "promise": (desktop_gates, "query_workstreams_cards", lambda: desktop_gates._live_pins({}, "acme-api-other", "t_other")),
+    "promise": (repair_questions, "query_workstreams_cards", promise),
     "rows": (store, "workstream_rows_on_conn", lambda: store.read_workstream_rows("acme-api-other", ("approve",))),
 }[sys.argv[1]]
 query = getattr(module, seam)
@@ -468,13 +475,14 @@ class TestCheckpointsDuringGuardedReads(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         with case.waiting():
-            sent = gates.body(case.offers()[""], "Approved as shown.")
-            with mock.patch.object(desktop_gates, "query_workstreams_cards", side_effect=sqlite3.OperationalError("disk I/O")):
+            sent = dict(gates.body(case.offers()["approve_promise"]), note="Approved as shown.")
+            with mock.patch.object(repair_questions, "query_workstreams_cards", side_effect=sqlite3.OperationalError("disk I/O")):
                 case.refused(case.api.post(gates.PROMISE, sent), 503, "store_unavailable")
-            with self._checkpoint_after(desktop_gates, "query_workstreams_cards", Path(os.environ["HERMES_KANBAN_DB"]),
-                                        lambda: self._heartbeat("t_am")):
+            self.assertEqual(case.made(), [])
+            with self._checkpoint_after(repair_questions, "query_workstreams_cards", Path(os.environ["HERMES_KANBAN_DB"]),
+                                        lambda: self._heartbeat("t_am"), due=lambda: not case.made()):
                 done = case.recorded(case.api.post(gates.PROMISE, sent))
-            self.assertEqual([row["id"] for row in gates._rows("promise_approval")], [done["decision_id"]])
+            self.assertEqual([row.id for row in case.made()], [done["decision_id"]])
 
 
 class TestPinnedStore(unittest.TestCase):

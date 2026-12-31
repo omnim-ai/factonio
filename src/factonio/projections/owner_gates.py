@@ -1,6 +1,6 @@
 """The owner's Plan, Promise and Merge-only controls of one Workstream (pure, zero I/O): already-read facts
 (`owner_gate_reads`) in, one `ActionV2` per choice out, with the target and consequence each confirmation shows. The
-rules are `verification.plan_pins`', `verification.promise_wait`'s and `verification.merge_only`'s; every POST decides
+rules are `verification.plan_pins`', and `verification.merge_only`'s; every POST decides
 again on the live stores, so nothing here is a permission.
 """
 
@@ -33,7 +33,6 @@ _LAPSED = "changes requested, but that request no longer applies; request them a
 class GateInputs(NamedTuple):
     plan: Optional[Plan]
     plan_slug: Optional[str]  # the registry slug of the plan's own Repository
-    promises: Mapping[str, tuple[str, Mapping[str, Any]]]  # amendment Card id -> its Repository and `promise_pins`
     questions: Sequence[Mapping[str, Any]]  # `merge_only.open_questions`
 
 
@@ -81,16 +80,6 @@ def plan_gate(plan: Optional[Plan], repo_slug: Optional[str], roots: Sequence[st
             "context": context if excerpt is None else f"{context} Excerpt of its goals: {excerpt}"}
 
 
-def promise_action(pins: Mapping[str, Any]) -> dict[str, Any]:
-    """The one approval of an amendment Card's promise change, in the wait ``pins`` name."""
-    return actions.promise_approval_action(
-        pins=dict(pins), label="Approve promise change",
-        consequence=(f"Lets only amendment Card {pins['amendment_card_id']} ({_unit_words(pins['unit'])} of Workstream "
-                     f"{pins['workstream']}, {pins['repo']}, reason {pins['reason']}) hand off changed Goals or "
-                     f"Non-goals. Original promise digest: {pins['promise_digest']}. It does not answer the question or "
-                     "resume the worker, and every other gate still applies."))
-
-
 def limit_gate(question: Mapping[str, Any], unit_key: Optional[str]) -> dict[str, Any]:
     """``{request_id, repo, card_id, created_ms, unit_key, title, context, actions}`` of one open merge-only
     question."""
@@ -113,24 +102,21 @@ def limit_gate(question: Mapping[str, Any], unit_key: Optional[str]) -> dict[str
 def project(inputs: Optional[GateInputs], unit_of: Mapping[str, Optional[str]], replies: Collection[str],
             settled: Collection[str], created_ms: Mapping[str, Optional[int]],
             roots: Sequence[str] = ()) -> dict[str, Any]:
-    """``{plan, promises, limits}`` of one open Workstream, each naming its own Repository as ``repo``.
+    """``{plan, limits}`` of one open Workstream, each naming its own Repository as ``repo``.
     ``unit_of``: Card id -> the served key of its Unit; ``replies``: the Cards whose reply item is served; ``settled``: the
     Cards of merged or closed Units, whose Change can take no further Build; ``created_ms``: each live Card's creation time."""
     if inputs is None:
-        return {"plan": None, "promises": {}, "limits": []}
+        return {"plan": None, "limits": []}
     plan = plan_gate(inputs.plan, inputs.plan_slug, roots)
     return {"plan": None if plan is None else {**plan, "created_ms": created_ms.get(plan["card_id"])},
-            "promises": {card_id: {"repo": repo, "action": promise_action(pins)}
-                         for card_id, (repo, pins) in inputs.promises.items() if card_id in replies},
             "limits": [limit_gate(q, unit_of.get(str(q["evidence"]["terms"]["source_card_id"]))) for q in inputs.questions
                        if q["evidence"]["terms"]["source_card_id"] not in settled]}
 
 
 def actions_of(gates: Mapping[str, Any], unit_of: Mapping[str, Optional[str]], unit_key: Optional[str]
                ) -> list[dict[str, Any]]:
-    """The gate actions served on Unit ``unit_key``, or at Workstream level (``None``): the plan's always, a promise's or
+    """The gate actions served on Unit ``unit_key``, or at Workstream level (``None``): the plan's always, or
     question's when its item is outside every Unit."""
     plan = gates["plan"]
     return [*(plan["actions"] if plan is not None and unit_key is None else ()),
-            *(p["action"] for card_id, p in gates["promises"].items() if unit_of.get(card_id) == unit_key),
             *(a for limit in gates["limits"] if limit["unit_key"] == unit_key for a in limit["actions"])]

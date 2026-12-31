@@ -8,7 +8,7 @@ import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId, isOwnerGate, useActionExecutor } from '../../api/actions'
 import { useCiClock } from '../../api/ciRefresh'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { RETRY_KIND, RETRY_STAGE } from '../../api/routes'
+import { RETRY_STAGE } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
 import type { CiClock } from '../../api/ciRefresh'
 import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
@@ -44,7 +44,6 @@ import { OwnerGates, isGateItem } from './OwnerGates'
 import { PauseBlock, PauseButton, PauseDetails, PausedNote, usePausePanel } from './PauseSummary'
 import type { PausePanel } from './PauseSummary'
 import type { Go, WsRoute } from './route'
-import { DECISION_KIND, RetryDecisionBlock, useRecordedResult } from './RetryDecision'
 import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
 import { SpecialistReviews } from './SpecialistReviews'
@@ -273,22 +272,15 @@ function ReviewsPointer({ ctx, item, acts, check, onReviews }: { ctx: PluginCont
 }
 
 interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined
-  retry: InboxItemV2 | undefined; check: InboxItemV2 | undefined; onReviews: () => void; keep: Keep
+  check: InboxItemV2 | undefined; onReviews: () => void; keep: Keep
   /** An owner gate above already needs you, or what does is not read: the block never says that nothing is needed. */
   gated: boolean }
 
 /** A unit's served actions without its owner gates (`OwnerGates` shows those). */
 const ungated = (unit: UnitDetailV2 | null): ActionV2[] => (unit === null ? [] : unit.actions.filter(a => !isOwnerGate(a)))
 
-/** The action block of a unit (its served actions; a Retry-limit decision, served on the unit or needing you in the
- * inbox (`retry`): its own block, whatever the inbox read's state) or of a workstream (whose served actions live in
- * the Design step). */
-function UnitAction({ ctx, detail, unit, item, retry, check, onReviews, gated, keep }: UnitActionProps) {
-  const recorded = useRecordedResult(ctx, unit) !== null  // a decision recorded here keeps its result
+function UnitAction({ ctx, detail, unit, item, check, onReviews, gated, keep }: UnitActionProps) {
   const acts = ungated(unit)
-  if (unit !== null && (recorded || retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
-    return <RetryDecisionBlock keep={keep} ctx={ctx} item={retry} unit={unit} actions={acts.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
-  }
   return <ActionBlock keep={keep} ctx={ctx} actions={acts} item={item} tone={gated ? 'warn' : (unit ?? detail).tone} check={check} onReviews={onReviews} />
 }
 
@@ -502,7 +494,7 @@ function LimitedContent({ ctx, detail, route, go, clock, place, panel }: Content
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
     <Header key="h" ctx={ctx} detail={detail} repo={route.repo} unit={unit} panel={panel} ci={ci} view={null} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} place={place} go={go} />
-    <AskArea key="act" keep={place} ctx={ctx} detail={detail} unit={unit} asks={asks} gates={gates} item={item} retry={unitItem(RETRY_KIND)} check={unitItem('review_rejection')}
+    <AskArea key="act" keep={place} ctx={ctx} detail={detail} unit={unit} asks={asks} gates={gates} item={item} check={unitItem('review_rejection')}
       onReviews={() => setJump(n => n + 1)} awaiting={awaiting} designItem={designItem} stage={stage} go={go} />
     {unit === null ? <PauseDetails key="held" ctx={ctx} detail={detail} taxonomy={taxonomy} /> : null}
     <Stages key="stages" keep={place} ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
@@ -512,7 +504,6 @@ function LimitedContent({ ctx, detail, route, go, clock, place, panel }: Content
   </>
 }
 
-const STAGE_SET: ReadonlySet<string> = new Set([...STAGE_ACTION_KINDS, DECISION_KIND])
 const idsOf = (actions: readonly ActionV2[]): ReadonlySet<string> => new Set(actions.map(actionId))
 /** `actions` without what the cards of `items` already offer. */
 function unoffered(actions: readonly ActionV2[], items: readonly InboxItemV2[]): readonly ActionV2[] {
@@ -573,23 +564,18 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
 /** What a Unit asks of the owner: its own pending items only, then its served actions no item offers. */
 function UnitAsks({ ctx, detail, unit, route, go, onReviews, unlisted, keep }: { keep: Keep; ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; route: WsRoute; go: Go; onReviews: () => void; unlisted: boolean }) {
   const asks = useWorkstreamAsks(ctx, detail.workstream, unit.key)
-  const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const { unread, unsure } = useAskState(ctx, unit, unlisted)
-  const recorded = useRecordedResult(ctx, unit) !== null
-  const listsRetry = asks.listed.some(i => i.kind === RETRY_KIND)
-  const decides = !listsRetry && (recorded || unit.actions.some(a => a.kind === DECISION_KIND))
   const rest = unoffered(unit.actions, asks.listed)
   const [quiet, ...others] = asks.quiet
-  const acts = rest.filter(a => !isOwnerGate(a) && !STAGE_SET.has(a.kind))
+  const acts = rest.filter(a => !isOwnerGate(a) && !IN_STAGE_PANEL.has(a.kind))
   const asked = asks.listed.length + asks.ends.length > 0
   const pointer = (item: InboxItemV2) => (item.kind === SPECIALIST_KIND && unit.specialist_review != null
     ? <ReviewsPointer ctx={ctx} item={item} acts={[]} check={undefined} onReviews={onReviews} /> : null)
   return <>
     {unread}
     {asked ? <PendingDecisions key="asks" keep={keep} ctx={ctx} detail={detail} asks={asks} go={go} within instead={pointer} /> : null}
-    {decides ? <RetryDecisionBlock key="retry" keep={keep} ctx={ctx} item={items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)} unit={unit} actions={[]} /> : null}
     <OwnerGates key="gates" ctx={ctx} items={[]} actions={rest} />
-    <ActionBlock key="act" keep={keep} ctx={ctx} actions={acts} item={quiet} tone={asked || decides || unsure ? 'warn' : unit.tone} check={asks.quiet.find(i => i.kind === 'review_rejection')} onReviews={onReviews} />
+    <ActionBlock key="act" keep={keep} ctx={ctx} actions={acts} item={quiet} tone={asked || unsure ? 'warn' : unit.tone} check={asks.quiet.find(i => i.kind === 'review_rejection')} onReviews={onReviews} />
     <QuietItems key="quiet" items={others} route={route} />
   </>
 }

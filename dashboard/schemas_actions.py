@@ -1,5 +1,5 @@
 # The served `/v2` actions and the owner decisions posted from them, of `dashboard/schemas.py` (stdlib + Pydantic only,
-# like it): `ActionV2`, then the exact bodies and results of `POST /v2/plan-decision`, `/v2/promise-approval`,
+# like it): `ActionV2`, then the exact bodies and results of `POST /v2/plan-decision`,
 # `/v2/merge-only-limit` and `/specialists/rerun`.
 #
 # Never imported: `dashboard/schemas.py` runs this file in its own namespace after its shared base ``_Wire`` and checks,
@@ -81,14 +81,6 @@ class PlanDecisionRequest(_Wire):
         return self
 
 
-class PromiseApprovalRequest(_Wire):
-    """`POST /v2/promise-approval`: the owner's approval of one amendment Card's promise change, in its current wait."""
-
-    repo: _Ident; workstream: _Ident; unit: Optional[str] = Field(min_length=1, max_length=200, pattern=_IDENT); amendment_card_id: _Ident
-    reason: Literal["approach", "scenario_fix"]; promise_digest: _Digest; wait_digest: _Digest; why: _Why
-    confirmed: Literal[True]
-
-
 class MergeOnlyLimitRequest(_Wire):
     """`POST /v2/merge-only-limit`: the owner's one answer to a merge-only question past the cap."""
 
@@ -142,19 +134,19 @@ class SpecialistRerunErrorDetail(_Wire):
 class SpecialistRerunError(_Wire): detail: SpecialistRerunErrorDetail
 
 
-class PromiseApprovalResponse(_Wire):  # 201: recorded once per amendment Card, so never a replay
+class DecisionResponse(_Wire):
     ok: Literal[True]; decision_id: str; workstream: str; replayed: bool; message: str
 
 
-class DecideResponse(PromiseApprovalResponse):
+class DecideResponse(DecisionResponse):
     """The receipt for the owner's recorded answer."""
 
 
-class MergeOnlyLimitResponse(PromiseApprovalResponse):
+class MergeOnlyLimitResponse(DecisionResponse):
     """201 for a new answer, 200 for the same one again (the original decision; its first reason stands)."""
 
 
-class PlanDecisionResponse(PromiseApprovalResponse):
+class PlanDecisionResponse(DecisionResponse):
     """201 for a new choice, 200 for the same one again. A request for changes also says whether a Define Card delivers
     it: ``pending`` with no Card means recorded, and the same confirmation again finishes the delivery."""
 

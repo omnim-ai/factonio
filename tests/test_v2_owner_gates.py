@@ -19,7 +19,10 @@ from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import trail  # noqa: E402
+from factonio import ledger, trail  # noqa: E402
+from tests._repair import question as repair_question  # noqa: E402
+from factonio.orchestrator.decisions import check_questions  # noqa: E402
+from tests._promise_world import _in_terminal  # noqa: E402
 from factonio.foundation import run_files  # noqa: E402
 from factonio.foundation.shared_reads import StoreChangedError  # noqa: E402
 from factonio.orchestrator import current_plan, desktop_gates  # noqa: E402
@@ -35,11 +38,11 @@ from tests._repo_fixtures import interrupted_listing  # noqa: E402
 from tests.test_findings_ledger import REPO, WS, _register, _seed  # noqa: E402
 from tests.test_projection_store import _restart  # noqa: E402
 from tests.test_rejection_retry_repos import _register as _register_other  # noqa: E402
-from tests.test_retry_limit import D1, _approve, _db, _rows, amendment_card, at_limit  # noqa: E402
+from tests.test_retry_limit import D1, SPEC, _db, _define_card, amendment_card, at_limit  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
-PLAN, PROMISE, LIMIT = "/v2/plan-decision", "/v2/promise-approval", "/v2/merge-only-limit"
-KINDS = {PLAN: "plan_decision", PROMISE: "promise_approval", LIMIT: "merge_only_limit"}
+PLAN, PROMISE, LIMIT = "/v2/plan-decision", "/v2/decide", "/v2/merge-only-limit"
+KINDS = {PLAN: "plan_decision", PROMISE: "decide", LIMIT: "merge_only_limit"}
 QUESTION = "May the greeting change?"
 OTHER = "other/project"
 
@@ -59,7 +62,7 @@ class _Api:
         return [i for i in self.get("/v2/inbox", **kw)["items"] if i["kind"] == kind]
 
     def offered(self, path: str, workstream: str, **kw: Any) -> dict[str, dict[str, Any]]:
-        """``choice`` (``""`` for a promise) -> its action, asserted the same in the inbox, its item and the detail."""
+        """Plan or merge-only choice -> its action, the same in the inbox, its item and the detail."""
         kind = KINDS[path]
         found = [(i, a) for i in self.get("/v2/inbox", **kw)["items"] for a in i["actions"] if a["kind"] == kind]
         detail = self.get(f"/v2/workstreams/{workstream}", **kw)
@@ -119,12 +122,12 @@ class TestWorkerRefusal(_Case):
 
     def test_the_recorders_refuse_a_worker_themselves(self) -> None:
         from factonio.orchestrator.merge_only import record_desktop_limit_choice
-        from factonio.orchestrator.desktop_gates import record_desktop_choice, record_desktop_promise
+        from factonio.orchestrator.desktop_gates import record_desktop_choice
         from factonio.orchestrator.plan_revision import deliver_recorded
 
         with isolated_hermes_home(stores=True), worker_origin("ancestor"):
             for call in (lambda: record_desktop_choice("acme", "w", {"choice": "approve"}, None),
-                         lambda: record_desktop_promise({}, {}, "w"), lambda: record_desktop_limit_choice({}, "w"),
+                         lambda: record_desktop_limit_choice({}, "w"),
                          lambda: deliver_recorded(pr.TestPlanCore.TARGET, "0" * 64, "d")):
                 self.assertRaises(PermissionError, call)
 
@@ -653,6 +656,7 @@ class TestPromiseGate(_Case):
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
             at_limit()
+            _seed([_define_card()], {})
             card = amendment_card(D1, reason, status="blocked", **kw)
             card["body"] = card["body"].replace("Card\n", f"Card\n- Repository: `{REPO}`\n", 1)
             _seed([card], {})
@@ -665,68 +669,101 @@ class TestPromiseGate(_Case):
             conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'blocked', ?, 99)",
                          (card_id, json.dumps({"reason": question, "kind": "needs_input"})))
 
+        repair_question(WS, card_id)
+
     def offers(self, **kw: Any) -> dict[str, dict[str, Any]]:
-        return self.api.offered(PROMISE, WS, **kw)
+        items = self.api.items("decision", **kw)
+        for item in items:
+            self.assertEqual(self.api.get(f"/v2/inbox/{item['id']}", **kw)["item"]["actions"], item["actions"])
+        return {a["pins"]["option"]: a for i in items for a in i["actions"]}
+
+    def made(self) -> list[ledger.Event]:
+        return [e for e in ledger.read(WS) if e.type == "decision.made"]
 
     def test_the_approval_joins_the_reply_item_and_unlocks_only_that_card(self) -> None:
         for status in ("blocked", "triage"):
             with self.subTest(status=status), self.waiting():
                 self.block(QUESTION, status)
-                [item] = self.api.items("reply_blocked")
-                self.assertEqual(self.api.get(f"/v2/workstreams/{WS}")["needs_you_count"],
-                                 self.api.get("/v2/inbox")["summary"]["need_you_count"])
-                offer = self.offers()[""]
+                [item] = self.api.items("decision")
+                self.assertEqual(self.api.items("reply_blocked"), [])
+                self.assertEqual((self.api.get(f"/v2/workstreams/{WS}")["needs_you_count"],
+                                  self.api.get("/v2/inbox")["summary"]["need_you_count"]), (1, 1))
+                offers = self.offers()
+                self.assertEqual(set(offers), {"approve_promise", "keep_promise"})
+                offer = offers["approve_promise"]
                 self.assertIn(offer, item["actions"])
-                self.assertIn("e" * 64, offer["consequence_label"])
-                self.assertEqual((offer["pins"]["unit"], offer["pins"]["promise_digest"]), ("u1", "e" * 64))
-                done = self.recorded(self.api.post(PROMISE, body(offer, "The new wording is right.")))
-                [row] = _rows("promise_approval")
-                self.assertEqual((row["id"], row["actor"], row["why"]), (done["decision_id"], "human", "The new wording is right."))
-                self.assertTrue(ra.promise_approved([row], card_id="t_am", workstream=WS, unit="u1", digest="e" * 64))
-                self.assertEqual(self.offers(warm=True), {})
-                self.assertEqual(len(self.api.items("reply_blocked")), 1)  # the question still waits
-                self.refused(self.api.post(PROMISE, body(offer, "again")), 409, "conflict")
-                self.assertIn("decided once", _approve("t_am")[1])
-                self.assertEqual(len(_rows("promise_approval")), 1)
+                self.assertIn("exactly the promise shown", offer["consequence_label"])
+                shown = SPEC[SPEC.index("## Goals"):SPEC.index("## Technical approach")].strip()
+                self.assertIn(f"Proposed promise:\n{shown}", item["intervention"]["why"])
+                self.assertNotIn("e" * 64, offer["consequence_label"])
+                self.assertEqual(item["sentence"], "Approve this change to the promised behaviour?")
+                [unit] = self.api.get(f"/v2/workstreams/{WS}")["units"]
+                self.assertEqual((item["card_id"], item["unit_key"]), ("t_am", unit["key"]))
+                self.assertEqual((unit["activity"], unit["need"]), ("needs_you", {"item_id": item["id"], "kind": "decision"}))
+                q = repair_question(WS, "t_am").asked
+                self.assertEqual((q.data["facts"]["promise"], q.data["facts"]["proposed"]), (shown, ra.promise_digest(SPEC)))
+                self.assertEqual((offer["pins"]["question"], q.data["facts"]["unit"], q.data["facts"]["original"]),
+                                 (q.id, "u1", "e" * 64))
+                note = "The new wording is right."
+                done = self.recorded(self.api.post(PROMISE, dict(body(offer), note=note)))
+                [row] = self.made()
+                self.assertEqual((row.id, row.actor, row.data["note"], row.cause), (done["decision_id"], "owner", note, q.id))
+                self.assertTrue(ra.promise_approved(ledger.read(WS), card_id="t_am", workstream=WS, unit="u1",
+                                                    digest="e" * 64, proposed=ra.promise_digest(SPEC)))
+                self.assertEqual((self.offers(warm=True), self.api.items("reply_blocked")), ({}, []))
+                self.refused(self.api.post(PROMISE, dict(body(offer), note="again")), 409, "conflict")
+                self.refused(self.api.post(PROMISE, body(offers["keep_promise"])), 409, "conflict")
+                self.assertEqual(self.made(), [row])
+
+    def test_a_changed_promise_cannot_be_approved_on_the_previous_terms(self) -> None:
+        from factonio.config.config import spec_file_path
+
+        with self.waiting():
+            offer = self.offers()["approve_promise"]
+            changed = SPEC.replace("greets", "says goodbye")
+            self.assertNotEqual(ra.promise_digest(SPEC), ra.promise_digest(changed))
+            spec_file_path(WS).write_text(changed, encoding="utf-8")
+            self.refused(self.api.post(PROMISE, body(offer)), 409, "conflict")
+            self.assertEqual(self.made(), [])
 
     def test_a_cli_approval_settles_the_desktop_control(self) -> None:
         with self.waiting():
-            offer = self.offers()[""]
-            self.assertEqual(_approve("t_am")[0], 0)
+            offer = self.offers()["approve_promise"]
+            code, out, screen = _in_terminal(("decide", offer["pins"]["question"], "--option", "approve_promise"))
+            self.assertEqual(code, 0, out + screen)
             self.assertEqual(self.offers(warm=True), {})
-            self.refused(self.api.post(PROMISE, body(offer, "ok")), 409, "conflict")
-            self.assertEqual(len(_rows("promise_approval")), 1)
+            self.refused(self.api.post(PROMISE, dict(body(offer), note="ok")), 409, "conflict")
+            self.assertEqual(len(self.made()), 1)
 
     def test_another_wait_or_target_needs_a_fresh_confirmation(self) -> None:
         with self.waiting():
-            offer = self.offers()[""]
-            for name, value in (("promise_digest", "f" * 64), ("reason", "scenario_fix"), ("unit", "u2"), ("unit", None)):
+            offer = self.offers()["approve_promise"]
+            for name, value in (("digest", "f" * 64), ("question", "e_987654321abc"), ("stream", "another")):
                 with self.subTest(pin=name, value=value):
-                    self.refused(self.api.post(PROMISE, {**body(offer, "ok"), name: value}), 409, "conflict")
-            self.refused(self.api.post(PROMISE, {**body(offer, "ok"), "amendment_card_id": "t_none"}), 404, "not_found")
+                    self.refused(self.api.post(PROMISE, {**body(offer), name: value}), 409, "conflict")
             self.block(QUESTION)  # the same words, asked again
-            self.refused(self.api.post(PROMISE, body(offer, "ok")), 409, "conflict")
-            fresh = self.offers(warm=True)[""]
-            self.assertNotEqual(fresh["pins"]["wait_digest"], offer["pins"]["wait_digest"])
+            self.refused(self.api.post(PROMISE, body(offer)), 409, "conflict")
+            fresh = self.offers(warm=True)["approve_promise"]
+            self.assertNotEqual(fresh["pins"]["question"], offer["pins"]["question"])
             with contextlib.closing(_db()) as conn, conn:
                 conn.execute("UPDATE tasks SET status = 'running', block_kind = NULL WHERE id = 't_am'")
                 conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_am', 'claimed', 100)")
+            check_questions()
             self.assertEqual(self.offers(warm=True), {})
-            self.refused(self.api.post(PROMISE, body(fresh, "ok")), 409, "conflict")
-            self.assertEqual(_rows("promise_approval"), [])
+            self.refused(self.api.post(PROMISE, body(fresh)), 409, "conflict")
+            self.assertEqual(self.made(), [])
 
     def test_a_wait_that_moves_before_the_append_records_nothing(self) -> None:
-        from factonio.orchestrator import desktop_gates
-
         with self.waiting():
-            sent, real = body(self.offers()[""], "ok"), desktop_gates.record_promise_approval
+            sent, real = body(self.offers()["approve_promise"]), ledger.append
 
             def moved(*args: Any, **kw: Any) -> Any:
-                self.block("Another question?")
+                with mock.patch.object(ledger, "append", real):
+                    self.block("Another question?")
                 return real(*args, **kw)
-            with mock.patch.object(desktop_gates, "record_promise_approval", side_effect=moved):
+            with mock.patch.object(ledger, "append", side_effect=moved):
                 self.refused(self.api.post(PROMISE, sent), 409, "conflict")
-            self.assertEqual(_rows("promise_approval"), [])
+            self.assertEqual(self.made(), [])
 
     def test_only_a_valid_amendment_is_offered(self) -> None:
         with self.waiting("spec_conflict"):
@@ -734,39 +771,39 @@ class TestPromiseGate(_Case):
         with self.waiting():
             with contextlib.closing(_db()) as conn, conn:
                 conn.execute("UPDATE tasks SET body = replace(body, ?, 'short') WHERE id = 't_am'", ("e" * 64,))
+            check_questions()
             self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
 
     def test_amendments_of_two_repositories_each_keep_their_own_approval(self) -> None:
-        def served() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-            """Amendment Card -> its approval, in the inbox (on its one reply item) and in the Workstream detail."""
-            items = self.api.items("reply_blocked", warm=True)
+        def served() -> dict[str, dict[str, Any]]:
+            items = self.api.items("decision", warm=True)
+            asks = {e.id: e.data for e in ledger.read(WS) if e.type == "decision.asked"}
+            inbox = {}
             for item in items:
-                if item["actions"]:
-                    self.assertEqual(item["repo"], repos[item["card_id"]])
-            self.assertEqual(sorted(i["card_id"] for i in items), ["t_am", "t_other"])
+                [offer] = [a for a in item["actions"] if a["pins"]["option"] == "approve_promise"]
+                asked = asks[offer["pins"]["question"]]
+                cid = asked["facts"]["card_id"]
+                self.assertEqual((item["repo"], asked["repo"]), (repos[cid], repos[cid].replace("/", "-")))
+                inbox[cid] = offer
             detail = self.api.get(f"/v2/workstreams/{WS}", warm=True)
-            acts = [*detail["actions"], *(a for u in detail["units"] for a in u["actions"])]
-            return ({i["card_id"]: a for i in items for a in i["actions"] if a["kind"] == "promise_approval"},
-                    {a["pins"]["amendment_card_id"]: a for a in acts if a["kind"] == "promise_approval"})
+            self.assertEqual(detail["needs_you_count"], len(items))
+            return inbox
 
         repos = {"t_am": REPO, "t_other": OTHER}
         with self.waiting() as home:
-            first = self.offers()[""]
+            first = self.offers()["approve_promise"]
             _register_other(home, OTHER)
             card = amendment_card(D1, "approach", status="blocked", cid="t_other", unit="u2")
             card["body"] = card["body"].replace("Card\n", f"Card\n- Repository: `{OTHER}`\n", 1)
             _seed([card], {})
             self.block("May the other promise change?", card_id="t_other")
-            inbox, detail = served()
-            self.assertEqual(inbox, detail)
-            self.assertEqual({c: a["pins"]["repo"] for c, a in inbox.items()}, {"t_am": "acme-svc", "t_other": "other-project"})
+            inbox = served()
+            self.assertEqual(set(inbox), set(repos))
             self.assertEqual(inbox["t_am"], first)
             for card_id, left in (("t_other", {"t_am"}), ("t_am", set())):
-                self.recorded(self.api.post(PROMISE, body(inbox[card_id], "The new wording is right.")))
-                now = served()  # both questions still wait
-                self.assertEqual((set(now[0]), now[0]), (left, now[1]))
-            self.assertEqual(sorted((r["card_id"], r["repo_slug"]) for r in _rows("promise_approval")),
-                             [("t_am", "acme-svc"), ("t_other", "other-project")])
+                self.recorded(self.api.post(PROMISE, dict(body(inbox[card_id]), note="The new wording is right.")))
+                self.assertEqual(set(served()), left)
+            self.assertEqual([r.cause for r in self.made()], [inbox[c]["pins"]["question"] for c in ("t_other", "t_am")])
 
     def test_a_later_build_of_any_repository_changes_no_approval(self) -> None:
         for repo in (REPO, OTHER):
@@ -776,7 +813,7 @@ class TestPromiseGate(_Case):
                     _register_other(home, OTHER)
                 build_of(repo, WS)
                 self.assertEqual((self.offers(warm=True), self.offers()), (before, before))
-                self.assertEqual([i["repo"] for i in self.api.items("reply_blocked")], [REPO])
+                self.assertEqual([i["repo"] for i in self.api.items("decision")], [REPO])
                 stamp = f"- Repository: `{REPO}`\n"
                 for bad in ("", "- Repository: `acme/none`\n", f"- Repository: `{OTHER.upper()}`\n", stamp * 2,
                             f"{stamp}- Repository: `{OTHER}`\n"):
@@ -784,23 +821,30 @@ class TestPromiseGate(_Case):
                         [(text,)] = conn.execute("SELECT body FROM tasks WHERE id = 't_am'").fetchall()
                         with conn:
                             conn.execute("UPDATE tasks SET body = ? WHERE id = 't_am'", (text.replace(stamp, bad),))
+                        check_questions()
                         self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
                         with conn:
                             conn.execute("UPDATE tasks SET body = ? WHERE id = 't_am'", (text,))
-                self.recorded(self.api.post(PROMISE, body(before[""], "ok")))
-                self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
+                        repair_question(WS, "t_am")
+                self.recorded(self.api.post(PROMISE, body(self.offers()["approve_promise"])))
+                self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (0, {}))
             with self.subTest(repo=repo, reason="spec_conflict"), self.waiting("spec_conflict") as home:
                 if repo == OTHER:
                     _register_other(home, OTHER)
                 build_of(repo, WS)
                 self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
 
-    def test_a_reason_is_required(self) -> None:
+    def test_a_note_is_optional_but_the_question_and_terms_are_required(self) -> None:
         with self.waiting():
-            offer = self.offers()[""]
-            for sent in (body(offer), body(offer, " "), {**body(offer, "ok"), "wait_digest": "ab"}, {**body(offer, "ok"), "actor": "cli"},
-                         {k: v for k, v in body(offer, "ok").items() if k != "unit"}):
-                self.refused(self.api.post(PROMISE, sent), 422, "invalid_request")
+            offers = self.offers()
+            for offer in offers.values():
+                self.assertEqual([(i["name"], i["required"]) for i in offer["inputs"]], [("note", False)])
+                for sent in (body(offer, " "), dict(body(offer), digest="ab"), dict(body(offer), actor="cli"),
+                             {k: v for k, v in body(offer).items() if k != "question"}):
+                    self.refused(self.api.post(PROMISE, sent), 422, "invalid_request")
+            self.recorded(self.api.post(PROMISE, body(offers["keep_promise"])))
+            self.assertEqual(self.made()[0].data["note"], "")
+            self.assertEqual(self.offers(warm=True), {})
 
 
 class TestMergeOnlyGate(_Case):

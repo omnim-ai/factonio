@@ -26,17 +26,13 @@ export type InputValues = Readonly<Record<string, string>>
 
 /** Kinds only the dashboard Inspector renders (the owner's Retry-limit decision, a specialist rerun): never on the rail or an inbox row,
  * whatever generic list serves them. Placement is never authorization: the server revalidates every POST. */
-export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision', 'rerun_specialist'])
-/** Kinds whose own surface settles a definite refusal (the Retry-limit decision closes its Card on a 409 and reads no
- * state): the executor shows nothing and refetches nothing for their 404 / 409. Recorded, they only leave the pending
- * counts and lists; that surface keeps its own locks and receipt. */
-export const SELF_SETTLED_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
+export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['rerun_specialist'])
 /** The confirmation of a review of finished Workstreams (`workDone.ts`): made here, never served in a list. */
 export const MARK_WORK_DONE = 'mark_work_done'
 /** Kinds whose own surface says what became of them, and refreshes after a stale refusal (`specialistRerun.ts`, `workDone.ts`). */
 const SELF_ANNOUNCED_ACTIONS: ReadonlySet<string> = new Set(['rerun_specialist', MARK_WORK_DONE])
 const refreshesOnStale = (action: Pick<ActionV2, 'kind'>, error: Pick<V2ClientError, 'status'>): boolean =>
-  isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind) && !SELF_ANNOUNCED_ACTIONS.has(action.kind)
+  isStaleState(error) && !SELF_ANNOUNCED_ACTIONS.has(action.kind)
 /** The owner's answer to a worker's question and its resume: drawn only beside the question (`WorkerAnswer`). */
 export const ANSWER_ACTIONS: ReadonlySet<string> = new Set(['answer_worker', 'resume_worker'])
 /** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS`, `ANSWER_ACTIONS` dropped). */
@@ -44,7 +40,7 @@ export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.
 
 /** The owner decisions shown with their own inbox item, whose served context names the whole target: never repeated beside
  * another need or in the Design step. */
-const OWNER_GATES: ReadonlySet<string> = new Set(['plan_decision', 'promise_approval', 'merge_only_limit', 'decide'])
+const OWNER_GATES: ReadonlySet<string> = new Set(['plan_decision', 'merge_only_limit', 'decide'])
 export const isOwnerGate = (action: Pick<ActionV2, 'kind'>): boolean => OWNER_GATES.has(action.kind)
 
 export type ActionOutcome =
@@ -206,7 +202,7 @@ export class ActionExecutor {
 
   /** What became of the recorded decision `action` belongs to; null while it may be sent. */
   settled(action: ActionV2): Settled | null {
-    return this.repeating(action) || SELF_SETTLED_ACTIONS.has(action.kind) ? null : this.settlements.of(action)
+    return this.repeating(action) ? null : this.settlements.of(action)
   }
 
   /** Whether an inbox item's ask is recorded here and no fresh read offers it still. */

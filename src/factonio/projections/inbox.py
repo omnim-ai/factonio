@@ -40,7 +40,7 @@ SENTENCES: dict[str, str] = {
     "audit_finding": "The trail audit flagged this decision; add evidence to close it.",
     "specialist_rejection": "A required specialist reviewer rejected this unit or was inconclusive; countersign the "
                             "failing reviews to accept them.",
-    "retry_limit_decision": "Retry limit: choose what happens next",
+    "retry_assessment": "Retry assessment in progress",
     "decision": "Choose an option to record your answer and notify the asking session.",
     "plan_decision": "A finished plan waits for your approval before new Design or Build work starts.",
     "merge_only_limit": "A Change reached its merge-only Build cap; decide whether it may have one more.",
@@ -171,27 +171,14 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], common: Mapping[str, Any]
                ) -> list[Item]:
-    """The Unit's ``retry_limit_decision`` item (Design §8.5) from its `retry_limit.unit_views` item ``facts``: while
-    the assessment runs, is queued or blocked a ``handled`` item without actions; once it is done, a needs-you
-    decision with the four ``record_retry_decision`` actions when one is enabled; else none."""
-    acts = [a for a in unit["actions"] if a["kind"] == "record_retry_decision"]
-    state = (facts or {}).get("state")
-    if facts is None or (state == "owner_decision" and not any(a["enabled"] for a in acts)):
+    """The assessment in progress. Only the ledger supplies the owner's question."""
+    if facts is None or facts["state"] != "assessment":
         return []
     ident = (common["workstream"], unit["key"], facts["card_id"])
     kw = {**common, "card_id": facts["card_id"], "created_ms": facts["created_ms"] or common["created_ms"]}
-    if state != "owner_decision":
-        reason = retry_limit.LANE_REASONS[facts["status"]]
-        item = make_item("retry_limit_decision", ident, lane="handled", lane_reason=reason, context=reason, **kw)
-        return [{**item, "sentence": reason}]
-    item = make_item("retry_limit_decision", ident, context=common["title"], actions_=acts,
-                     reason=SENTENCES["retry_limit_decision"], **kw)
-    why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
-    brief = {**item["intervention"], "type": "decision", "headline": retry_limit.HEADLINE,
-             "who_can_act": retry_limit.WHO_CAN_ACT, "options": [],
-             "why": f"{why} after {facts['used']} Retries; the Retry limit is {facts['limit']} Retries.",
-             "recommendation": {"option_id": facts["outcome"], "why": facts["recommendation"]}}
-    return [{**item, "intervention": brief}]
+    reason = retry_limit.LANE_REASONS[facts["status"]]
+    item = make_item("retry_assessment", ident, lane="handled", lane_reason=reason, context=reason, **kw)
+    return [{**item, "sentence": reason}]
 
 
 def _rejection_item(kind: str, ident: Sequence[Any], unit: Mapping[str, Any], sign: Mapping[str, Any],
@@ -306,18 +293,13 @@ def gate_items(gates: Mapping[str, Any], detail: Mapping[str, Any], base: Mappin
 
 def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[Item]:
     """Every inbox item of one workstream: replies to needs-input cards (the block reason as context), designs
-    awaiting approval (with their approve / revision actions), the owner gates (`gate_items`; a promise approval joins
-    its Card's reply) and the unit items; all of them
+    awaiting approval, owner gates and Unit items; all of them
     ``maintenance`` once the workstream is closed."""
     detail, facts = view
     name = detail["workstream"]
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
-    gates = facts.get("gates") or {"plan": None, "promises": {}, "limits": []}
-    promises = gates["promises"]
-    out = [{**i, "repo": served_text(promises[i["card_id"]]["repo"], roots=roots),
-            "actions": [*i["actions"], promises[i["card_id"]]["action"]]} if i["card_id"] in promises else i
-           for i in reply_items(facts["reply"], roots, goal=detail["title"],
-                                 answerable=facts.get("closed") is not True, **base)]
+    gates = facts.get("gates") or {"plan": None, "limits": []}
+    out = reply_items(facts["reply"], roots, goal=detail["title"], answerable=facts.get("closed") is not True, **base)
     out += gate_items(gates, detail, base, roots)
     for card in facts["designs"]:
         acts = [a for a in detail["actions"] if a["pins"].get("card_id") == card["card_id"]]
@@ -331,7 +313,7 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     if facts.get("closed") is True:
         out = [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                for i in out]
-    out.extend(question_item(data, name, detail["repo"], roots) for data in facts.get("questions", ()))
+    out.extend(question_item(data, name, data["repository"], roots) for data in facts.get("questions", ()))
     return out
 
 
@@ -339,9 +321,14 @@ def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence
     pins = {"stream": name, "question": data["id"], "digest": data["digest"]}
     choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"])
                for o in data["options"]]
-    item = make_item("decision", (data["id"],), title=data["question"], actions_=choices, roots=roots,
-                     reason="The orchestrator needs your answer", created_ms=ts_ms(data["at"]),
+    kind = data.get("kind", "question")
+    sentence = "Retry limit: choose what happens next" if kind == "retry_limit" else data["question"]
+    item = make_item("decision", (data["id"],), title=data.get("unit_title") or data["question"], actions_=choices, roots=roots,
+                     reason="The orchestrator needs your answer" if kind == "question" else sentence,
+                     created_ms=ts_ms(data["at"]), unit_key=data.get("unit_key"), card_id=data.get("card_id"),
                      workstream=name, repo=repo, deep_link=f"/v2/workstreams/{name}")
+    if kind != "question":
+        item["sentence"] = sentence
     why = data["why"] + (f" Blocked: {data['blocks']}" if data["blocks"] else "")
     item["intervention"].update(type="decision", headline=data["question"], why=why,
                                 options=[{**o, "recommended": o["id"] == data["recommended"]} for o in data["options"]])
@@ -380,7 +367,7 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
     items = order_items(workstream_items(view, roots))
     needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
-    for item in sorted(items, key=lambda i: i["kind"] != "retry_limit_decision"):  # stable: the Retry item leads
+    for item in sorted(items, key=lambda i: (i["kind"] != "decision", i["kind"] != "retry_assessment")):
         if item["unit_key"] is not None:
             units.setdefault(item["unit_key"], item)
     loose = [i for i in needs if i["unit_key"] is None]

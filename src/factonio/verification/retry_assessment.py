@@ -2,7 +2,7 @@
 outcome contract, its trusted header stamps and the Markdown of the assessment Card and the `## Fix Inventory`.
 
 - **Allowance** (`retry_allowance`): with no governing decision the existing budget (`check_unit_retry_budget`)
-  decides. The governing decision is the Unit's newest valid ``retry_limit_decision`` row (`governing_decision`):
+  decides. The governing decision is the Unit's newest valid ledger answer (`governing_decision`):
   ``complete_fix`` allows exactly one Build stamped with it, ``verification_problem`` none, ``different_approach`` /
   ``spec_conflict`` none until a Card stamped ``- Amendment for decision:`` with it is ``done``, then the existing
   budget (`summarize_unit_retries` / `check_unit_retry_budget`) over only the Builds stamped with it: a fresh
@@ -23,14 +23,14 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
   ``complete_fix`` needs that inventory whatever the outcome
   (`retry_choice_failures`).
-- **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
+- **Binding** (`bound_decision`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice that Card's outcome backs; checked before it is recorded and
-  again whenever the Build guard reads it (`bound_decision`), so a mismatched Trail row authorizes nothing.
+  again whenever the Build guard reads it (`bound_decision`), so a mismatched decision authorizes nothing.
 - **Amendments** (`amendment_refusal`): an ``approach`` / ``spec_conflict`` Define amendment needs the Unit's
   governing ``different_approach`` / ``spec_conflict`` decision, a ``scenario_fix`` an open non-code ledger finding.
   ``approach`` and ``scenario_fix`` Cards carry the `promise_digest` of the Specification's promise (Goals and
   Non-goals), which the Define handoff gate compares with the amended ``spec.md``.
-- **Promise approval** (`promise_approved`): the owner's ``promise_approval`` row authorizes exactly one amendment
+- **Promise approval** (`promise_approved`): the owner's approval authorizes exactly one amendment
   Card (id, Workstream, Unit, stamped digest) to hand off a changed promise, and nothing else.
 - **Selected findings** (`select_findings`): the Orchestrator may name current open findings as the reason for a Retry;
   each must come from the newest recorded round of the Unit's newest done Build. A selection is only a reason: the
@@ -47,9 +47,6 @@ import re
 import shlex
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.retry_decision import (
-    INSTRUCTED_CHOICES as AMENDMENT_CHOICES, is_reviewed, owner_direction, quoted, reviewed_fields, sound_schema,
-)
 from ..foundation.vocabulary import (
     AMENDMENT_REASONS as AMENDMENT_REASONS, ASSESS_PHASE, REJECT_VERDICTS, RETRY_OUTCOMES as OUTCOMES,
     SPECIALIST_PHASE, VERIFY_PHASES, contains_holdout_reference,
@@ -74,7 +71,7 @@ from .rounds import PRIOR_SOURCES_LABEL, board_order, prior_sources_stamp, round
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
-RETRY_LIMIT_DECISION = "retry_limit_decision"
+AMENDMENT_CHOICES = ("different_approach", "spec_conflict")
 # Workstream modes without an amendable Define contract: there the owner's reason directs the next Build instead.
 OWNER_DIRECTED_MODES: tuple[str, ...] = ("quick",)
 EFFECTS: tuple[str, ...] = ("one_build", "directed_build", "amendment", "none")
@@ -82,7 +79,7 @@ AWAITING: tuple[str, ...] = ("verify", "assessment", "owner_decision", "amendmen
 INVENTORY_FIELDS: tuple[str, ...] = ("location", "violation", "fix")
 FIX_INVENTORY_HEADING = "## Fix Inventory"
 OWNER_DIRECTION_HEADING = "## Owner Direction"
-_DECISION_ID = r"d_[0-9a-f]{12}"
+_DECISION_ID = r"e_[0-9a-f]{12}"
 RETRY_DECISION_LABEL = "- Retry decision:"
 _RETRY_DECISION_RE = re.compile(rf"^{RETRY_DECISION_LABEL} `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _RETRY_LABELS = (MANDATORY_LABEL, PRIOR_SOURCES_LABEL, SELECTED_FINDINGS_LABEL, RETRY_DECISION_LABEL)
@@ -100,9 +97,6 @@ _PROMISE_DIGEST_RE = re.compile(r"^- Promise digest: `([0-9a-f]{64})`[ \t]*$", r
 # Any amendment stamp line, well formed or not: a header carrying one is an amendment Card's, whatever it parses to.
 _AMENDMENT_LABEL_RE = re.compile(r"^- (?:Amendment|Amendment for decision|Promise digest):", re.MULTILINE)
 NON_GOALS_TITLE = "Non-goals"
-PROMISE_APPROVAL_DECISION = "promise_approval"
-PROMISE_APPROVAL_SURFACE = ("`hermes factonio retry-decision <repo> --workstream W [--unit U] --approve-promise "
-                            "<amendment card_id> --why <text> --confirm`")
 
 
 # --- Trusted header stamps ---------------------------------------------------------------------------------------
@@ -122,7 +116,7 @@ def retry_decision_stamp_line(decision_id: str) -> str:
     """The ``- Retry decision:`` header line; ``ValueError`` unless it parses back to ``decision_id``."""
     line = f"{RETRY_DECISION_LABEL} `{decision_id}`\n"
     if parse_retry_decision_stamp(line) != decision_id:
-        raise ValueError(f"retry decision id {decision_id!r} is not a Decision Trail id")
+        raise ValueError(f"retry decision id {decision_id!r} is not a ledger event id")
     return line
 
 
@@ -181,24 +175,33 @@ def _blank(value: Any) -> bool:
     return not isinstance(value, str) or not value.strip()
 
 
-def valid_retry_decision(row: Any, unit: Optional[str]) -> bool:
-    """A ``retry_limit_decision`` row of ``unit`` (``None``: the implicit Unit), whole in its own schema (`sound_schema`)."""
-    if not isinstance(row, Mapping) or row.get("decision") != RETRY_LIMIT_DECISION or _blank(row.get("id")):
-        return False
-    ev = row.get("evidence")
-    return isinstance(ev, Mapping) and sound_schema(row, ev) and ev.get("unit") == unit \
-        and ev.get("choice") in OUTCOMES and not _blank(ev.get("assessment_card_id"))
+def answered(events: Sequence[Any], kind: str) -> list[dict[str, Any]]:
+    """Join an owner answer to its own question and effect. A refusal never grants a later manual start."""
+    asked = {e.id: e for e in events if e.type == "decision.asked" and e.data["kind"] == kind}
+    requests = {e.cause: e.id for e in events if e.type == "action.requested" and e.data["kind"] == kind}
+    ends = {e.cause: e.data for e in events if e.type == "action.settled"}
+    out = []
+    for e in events:
+        if e.type != "decision.made" or e.actor != "owner" or e.cause not in asked or e.data["kind"] != kind:
+            continue
+        question = asked[e.cause]
+        if e.stream != question.stream or e.data["digest"] != question.data["digest"] or e.data["option"] not in {o["id"] for o in question.data["options"]}:
+            continue
+        if not str(question.data["facts"].get("card_id") or "").strip() or e.id not in requests:
+            continue
+        end = ends.get(requests[e.id], {})
+        out.append({**question.data["facts"], "id": e.id, "at": e.at, "workstream": e.stream,
+                    "repo": question.data["repo"], "choice": e.data["option"], "why": e.data["note"],
+                    "outcome": end.get("outcome"), "started": end.get("result", {}).get("card_id")})
+    return out
 
 
-def governing_decision(rows: Sequence[Any], unit: Optional[str]) -> Optional[dict[str, Any]]:
-    """The newest valid decision of ``unit`` among ``rows`` (Decision Trail append order, oldest first)."""
-    valid = [r for r in rows if valid_retry_decision(r, unit)]
-    if not valid:
+def governing_decision(events: Sequence[Any], unit: Optional[str], *, card_id: Optional[str] = None) -> Optional[dict[str, Any]]:
+    decisions = [d for d in answered(events, "retry_limit") if d["unit"] == unit and card_id in (None, d["card_id"])]
+    if not decisions or decisions[-1]["outcome"] == "refused":
         return None
-    row = valid[-1]
-    return {"id": str(row["id"]), "choice": row["evidence"]["choice"],
-            "assessment_card_id": str(row["evidence"]["assessment_card_id"]), "why": row.get("why") or "",
-            **reviewed_fields(row["evidence"])}
+    return dict(decisions[-1], assessment_card_id=decisions[-1]["card_id"])
+
 
 
 def decided_assessment(decision: Optional[Mapping[str, Any]], runs: Mapping[str, Any]) -> dict[str, Any]:
@@ -231,36 +234,21 @@ def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], 
                for t in bound_amendments(tasks, decision, workstream, unit))
 
 
-def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
-                              tasks: Sequence[Any], runs: Mapping[str, Any]) -> list[str]:
-    """Why a ``retry_limit_decision`` row does not authorize Builds of ``unit`` in ``workstream`` of ``repo``
-    (``slug`` and full ``repo`` name): its Repository, Workstream and Unit must be the ones its assessment Card (a Card
-    of ``tasks``) is stamped for, and that Card's outcome must back its choice (`retry_choice_failures`). ``[]``: it
-    binds."""
-    if not valid_retry_decision(row, unit):
-        return [f"it is no schema-1 Retry-limit decision of {unit or 'the implicit Unit'}"]
-    ev = row["evidence"]
-    out = [f"its {name} {got!r} is not {want!r}" for name, got, want in (
-        ("Repository", row.get("repo_slug"), repo["slug"]), ("Workstream", ev.get("workstream"), workstream)
-    ) if got != want]
-    card = _assessment_card(tasks, str(ev["assessment_card_id"]))
-    if card is None:
-        return out + [f"{ev['assessment_card_id']} is no assessment Card of Workstream {workstream}"]
-    body = card.get("body")
-    stamped = assessment_stamps(body)
-    if stamped != (repo["repo"], workstream, unit):
-        out.append(f"assessment Card {card['id']} is stamped for Repository {stamped[0]!r}, Workstream "
-                   f"{stamped[1]!r}, Unit {stamped[2]!r}, not {repo['repo']!r}, {workstream!r}, {unit!r}")
-    return out + retry_choice_failures(decided_assessment(governing_decision([row], unit), runs),
-                                       ledger_open_code_ids(body), ev["choice"])
-
-
-def bound_decision(rows: Sequence[Any], *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
+def bound_decision(events: Sequence[Any], *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
                    tasks: Sequence[Any], runs: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-    """The `governing_decision` among only the rows bound to this Repository, Workstream and Unit
-    (`decision_binding_failures`): a mismatched row authorizes nothing."""
-    return governing_decision([r for r in rows if not decision_binding_failures(
-        r, repo=repo, workstream=workstream, unit=unit, tasks=tasks, runs=runs)], unit)
+    """Only the newest answer for this exact assessment and Repository can govern."""
+    for row in reversed(answered(events, "retry_limit")):
+        if (row["repo"], row["workstream"], row["unit"]) != (repo["slug"], workstream, unit):
+            continue
+        card = _assessment_card(tasks, row["card_id"])
+        if not card or assessment_stamps(card.get("body")) != (repo["repo"], workstream, unit):
+            continue
+        decision = dict(row, assessment_card_id=row["card_id"])
+        if row["outcome"] == "refused" or retry_choice_failures(
+                decided_assessment(decision, runs), ledger_open_code_ids(card.get("body")), decision["choice"]):
+            return None
+        return decision
+    return None
 
 
 def decision_effect(mode: Any, choice: Any) -> str:
@@ -272,20 +260,6 @@ def decision_effect(mode: Any, choice: Any) -> str:
     if choice in AMENDMENT_CHOICES:
         return "directed_build" if mode in OWNER_DIRECTED_MODES else "amendment"
     return "none"
-
-
-def owner_reason_required(mode: Any, choice: Any) -> bool:
-    """Must the owner type the why of ``choice`` because it directs the next Build (``directed_build``)? Then no
-    surface may record it without one, nor substitute the assessment's recommendation for it."""
-    return decision_effect(mode, choice) == "directed_build"
-
-
-def owner_reason_failures(mode: Any, choice: Any, why: Any) -> list[str]:
-    """Why a required owner reason is missing: ``[]`` when none is required or ``why`` is a non-blank string."""
-    if owner_reason_required(mode, choice) and _blank(why):
-        return [f"why is required: in a {mode} Workstream the owner's {choice} reason is the direction the next Build "
-                "follows (there is no Specification amendment); give a non-blank why"]
-    return []
 
 
 # --- Allowance ---------------------------------------------------------------------------------------------------
@@ -327,9 +301,6 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
     choice, effect = decision["choice"], decision_effect(mode, decision["choice"])
     if effect == "none":
         return _verdict(False, "the owner chose verification_problem: the fix is in verification, not a Build",
-                        awaiting="none", decision=decision)
-    if effect == "directed_build" and _blank(owner_direction(decision)):
-        return _verdict(False, f"the owner's {choice} decision {decision['id']} records no reason to direct a Build",
                         awaiting="none", decision=decision)
     if effect == "amendment" and not amendment_done:
         return _verdict(False, f"the owner chose {choice}: a Build waits for the done amendment Card stamped with "
@@ -591,34 +562,29 @@ def _shown(value: Any) -> str:
 
 
 def render_fix_inventory(inventory: Sequence[Mapping[str, Any]], decision: Mapping[str, Any]) -> str:
-    """The ``## Fix Inventory`` of the one Build Card a ``complete_fix`` decision allows. A reviewed decision's
-    reason directs nothing, so it stays on the Trail."""
+    """The complete inventory. The owner note is in the accompanying direction section."""
     items = [f"- `{', '.join(_shown(i) for i in item['finding_ids'])}` at {_shown(item['location'])}: "
              f"{_shown(item['violation'])}\n  - fix: {_shown(item['fix'])}" for item in inventory]
     return (f"\n{FIX_INVENTORY_HEADING}\n"
             "The owner chose `complete_fix` after the Retry-limit assessment. Fix every item below in this Change.\n"
-            + ("" if is_reviewed(decision) else f"Owner's why: {_shown(decision['why'])}\n") + "\n" + ("\n".join(items) or "none") + "\n")
+            + "\n" + ("\n".join(items) or "none") + "\n")
 
 
 def render_owner_direction(decision: Mapping[str, Any], recommendation: Any) -> str:
-    """The ``## Owner Direction`` of each Build a ``directed_build`` decision allows: a reviewed decision's quoted
-    instructions, else the owner's why (folded, holdout-scrubbed prose below the trusted header, never a stamp), binds;
-    the assessment's recommendation is context only."""
-    rec = recommendation if isinstance(recommendation, str) and recommendation.strip() else "none"
-    return (f"\n{OWNER_DIRECTION_HEADING}\n"
-            f"The owner chose `{decision['choice']}` (decision `{decision['id']}`) at the Retry limit. This Workstream "
-            "has no Specification amendment: the owner's direction below binds this Build and wins over the "
-            "assessment's recommendation wherever they differ.\n"
-            + (f"They win over the brief above too.\nOwner's instructions:\n{quoted(decision['instructions'])}\n\n"
-               if is_reviewed(decision) else f"Owner's direction: {_shown(decision['why'])}\n") +
-            f"Assessment recommendation (context only): {_shown(rec)}\n")
+    """Quote free text below the header so the note cannot supply a stamp or heading."""
+    note = str(decision.get("why") or "")
+    quoted = "\n".join("> " + line for line in note.splitlines()) if not contains_holdout_reference(note) else WITHHELD_BARRIER
+    return (f"\n{OWNER_DIRECTION_HEADING}\nThe owner chose `{decision['choice']}` (decision `{decision['id']}`). "
+            "The owner's direction wins over the brief and the assessment wherever they differ.\n"
+            f"Owner's direction: {quoted or 'No additional note.'}\n"
+            f"Assessment recommendation (context only): {_shown(recommendation or '') or 'none'}\n")
 
 
 def _choices_rule(mode: Any) -> str:
     if decision_effect(mode, "different_approach") != "directed_build":
         return ""
     return (f" This `{mode}` Workstream has no Specification to amend: under `different_approach` or `spec_conflict` "
-            "the owner's typed reason directs the next Build.")
+            "the owner's choice and optional note direct the next Build.")
 
 
 def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[str, str]], ledger: str) -> str:
@@ -760,16 +726,19 @@ def _promise_section(lines: Sequence[str], headings: Sequence[Any], title: str) 
     return out
 
 
-def promise_digest(spec_text: str) -> Optional[str]:
-    """The sha256 of the promise in ``spec.md``: its first ``## Goals and acceptance criteria`` and ``## Non-goals``
-    sections (CommonMark headings), trailing whitespace on each line ignored. ``None`` without a Goals section; raises
-    `ImportError` without markdown-it-py, so the caller refuses instead of guessing."""
+def promise_sections(spec_text: str) -> list[list[str]]:
+    """The same normalized Goals and Non-goals are shown to the owner and checked on handoff."""
     headings = markdown_headings(spec_text)
     lines = LINE_BREAK_RE.split(spec_text)
     goals = _promise_section(lines, headings, GOALS_TITLE)
-    if not goals:
+    return [goals, _promise_section(lines, headings, NON_GOALS_TITLE)] if goals else []
+
+
+def promise_digest(spec_text: str) -> Optional[str]:
+    sections = promise_sections(spec_text)
+    if not sections:
         return None
-    payload = json.dumps([goals, _promise_section(lines, headings, NON_GOALS_TITLE)])
+    payload = json.dumps(sections)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -792,14 +761,14 @@ def promise_approval_failures(card: Optional[Mapping[str, Any]], *, repo_full: s
     return out
 
 
-def promise_approved(rows: Sequence[Any], *, card_id: str, workstream: str, unit: Optional[str],
-                     digest: Optional[str]) -> bool:
-    """Does an owner ``promise_approval`` row bind to exactly this amendment Card: its id, Workstream, Unit and the
-    promise digest it is stamped with?"""
-    want = {"schema": 1, "amendment_card_id": card_id, "workstream": workstream, "unit": unit, "promise_digest": digest}
-    return digest is not None and any(
-        isinstance(r, Mapping) and r.get("decision") == PROMISE_APPROVAL_DECISION and r.get("card_id") == card_id
-        and isinstance(r.get("evidence"), Mapping) and {k: r["evidence"].get(k) for k in want} == want for r in rows)
+def promise_approved(events: Sequence[Any], *, card_id: str, workstream: str, unit: Optional[str],
+                     digest: Optional[str], proposed: Optional[str]) -> bool:
+    decisions = [d for d in answered(events, "promise_change") if d["card_id"] == card_id]
+    if not decisions or not digest or not proposed:
+        return False
+    last = decisions[-1]
+    return (last["workstream"], last["unit"], last["original"], last["proposed"], last["choice"], last["outcome"]) == (
+        workstream, unit, digest, proposed, "approve_promise", "done") and last["started"] == card_id
 
 
 def promise_changed_failures(stamped: bool, stamps: Optional[AmendmentStamps], spec_text: Optional[str], *,
@@ -823,21 +792,19 @@ def promise_changed_failures(stamped: bool, stamps: Optional[AmendmentStamps], s
         "promise_changed: spec.md's `## Goals and acceptance criteria` or `## Non-goals` differ from the promise this "
         "amendment Card was stamped with (or cannot be compared). Changing promised behaviour needs the owner's "
         "promise approval for this Card: restore them, or call kanban_block with kind \"needs_input\" asking the "
-        f"owner to approve it with {PROMISE_APPROVAL_SURFACE}."]
+        "owner for a decision. Factonio will show the proposed promise."]
 
 
 def _folded(value: Any) -> str:
     return " ".join(str(value or "").split())
 
 
-def _promise_rule(reason: str, reviewed: bool) -> str:
+def _promise_rule(reason: str) -> str:
     if reason == "spec_conflict":
-        return ("The owner approved a change to the promised behaviour (`spec_conflict`): change the Goals and "
-                f"Non-goals only as far as the owner's {'instructions require' if reviewed else 'why requires'}.")
-    return ("Promised behaviour stays unchanged: `kanban_complete` is refused with `promise_changed` unless the "
-            "`## Goals and acceptance criteria` and `## Non-goals` of spec.md keep the promise digest above. When the "
-            "promise must change, call `kanban_block` with kind `needs_input`: the owner approves it for this Card "
-            f"only with {PROMISE_APPROVAL_SURFACE}.")
+        return "The owner approved a change to the promised behaviour. Change only what that direction requires."
+    return ("Keep the Goals and Non-goals unchanged or handoff is refused with `promise_changed`. "
+            "If the promise must change, stop with `kanban_block` of kind "
+            "`needs_input`. Factonio asks the owner to approve that exact promise or keep the original.")
 
 
 def _continuation(reason: str) -> str:
@@ -849,16 +816,11 @@ def _continuation(reason: str) -> str:
 def render_decision(decision: Optional[Mapping[str, Any]], assessment: Mapping[str, Any]) -> str:
     if decision is None:
         return "## Owner Decision\nnone: a `scenario_fix` amendment answers the open non-code findings below.\n\n"
-    return ("## Owner Decision\n"
-            f"- Choice: `{decision['choice']}` (decision `{decision['id']}`)\n"
-            + ("- Owner's instructions, which bind this amendment and win over the Brief wherever they differ:\n\n"
-               f"{quoted(decision['instructions'])}\n\n" if is_reviewed(decision) else
-               f"- Owner's why: {_folded(decision.get('why'))}\n\n") +
+    return (render_owner_direction(decision, assessment.get("recommendation")) + "\n" +
             "## Retry-limit Assessment\n"
             f"- Assessment Card: `{decision['assessment_card_id']}`\n"
             f"- Outcome: `{_folded(assessment.get('outcome'))}`\n"
-            f"- Why: {_folded(assessment.get('why'))}\n"
-            f"- Recommendation: {_folded(assessment.get('recommendation'))}\n\n")
+            f"- Why: {_folded(assessment.get('why'))}\n\n")
 
 
 def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mapping[str, Any]],
@@ -884,7 +846,7 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
         "## Amendment\n"
         "Follow the Amendment section of `factonio:define`: amend the existing Specification, Acceptance Contract and "
         "this Unit's hidden scenarios (paths above) together so they stay consistent with each other, and keep every "
-        f"other Unit's content. Read the Repository in this Card's own worktree. {_promise_rule(h['reason'], is_reviewed(decision))} {_continuation(h['reason'])} {h.get('contract_rule', '')}"
+        f"other Unit's content. Read the Repository in this Card's own worktree. {_promise_rule(h['reason'])} {_continuation(h['reason'])} {h.get('contract_rule', '')}"
         "Complete as §4, with `planned_units` counting the whole Task DAG.\n\n"
         f"{render_decision(decision, assessment)}"
         f"## Brief\n{brief.strip()}\n"
