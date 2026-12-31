@@ -986,7 +986,7 @@ class TestForgeRouting(unittest.TestCase):
         denied = glab(1, "Creating merge request for feat/x into main in grp/sub/app\n\n   ERROR  \n\n  POST https://gitlab.com/api/v4/"
                          "projects/grp%2Fsub%2Fapp/merge_requests: 403 {message: 403   \n  Forbidden} glpat-s3cret /home/me/.netrc")
         missing = "Base branch 'main' does not exist on grp/sub/app. Nothing was pushed."
-        failed = "Could not check base branch 'main' on grp/sub/app. Nothing was pushed."
+        failed = "Could not check base branch 'main' on grp/sub/app, so nothing was sent this time."
         no_access = "Kept pushme/feat/x. GitLab denied permission to open a merge request on grp/sub/app."
         cases: dict[str, tuple[Any, Any, str, str]] = {
             "only a tag": (tag_only, None, "base_missing", missing),
@@ -1086,17 +1086,17 @@ class TestForgeRouting(unittest.TestCase):
         for base, repo, want in (
             ("main", "acme/app", [
                 "Base branch 'main' does not exist on acme/app. Nothing was pushed.",
-                "Could not check base branch 'main' on acme/app. Nothing was pushed.",
+                "Could not check base branch 'main' on acme/app, so nothing was sent this time.",
                 "Base branch 'main' does not exist on acme/app", f"Base branch 'main' {unnamed} on acme/app.",
                 f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
             ("holdout-v2", "acme/app", [
                 "The base branch does not exist on acme/app. Nothing was pushed.",
-                "Could not check the base branch on acme/app. Nothing was pushed.",
+                "Could not check the base branch on acme/app, so nothing was sent this time.",
                 "The base branch does not exist on acme/app", f"The base branch {unnamed} on acme/app.",
                 f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
             ("main", "acme/holdout-tools", [
                 "Base branch 'main' does not exist on the Repository. Nothing was pushed.",
-                "Could not check base branch 'main' on the Repository. Nothing was pushed.",
+                "Could not check base branch 'main' on the Repository, so nothing was sent this time.",
                 "Base branch 'main' does not exist on the Repository", f"Base branch 'main' {unnamed} on the Repository.",
                 f"This{local}", f"The verified base branch for the Repository {unnamed}."]),
         ):

@@ -1393,7 +1393,7 @@ class TestPublishAvailability(unittest.TestCase):
         res = self.client.post(url, json=pins)
         self.assertEqual((res.status_code, res.json()["detail"]["check"]), (502, "base_check_failed"))
         self.assertEqual(res.json()["detail"]["error"],
-                         "Could not check base branch 'main' on acme/sample. Nothing was pushed.")
+                         "Could not check base branch 'main' on acme/sample, so nothing was sent this time.")
         self.assertEqual(self._served(), self.CHECKING)
         fx.origin.with_name("gone.git").rename(fx.origin)
         self.rf._git(fx.origin, "update-ref", "refs/heads/main", fx.base_sha)

@@ -597,7 +597,8 @@ class TestPublishPr(unittest.TestCase):
                 res, _ = self._publish(fx, gh)
                 self.assertEqual((res["ok"], res["published"], res["created"]), (False, False, True))
                 self.assertTrue(res["error"])
-                self.assertEqual([r["result"] for r in _publish_rows()], ["pending"])
+                # A request that goes elsewhere is a fact. The other three only mean that it could not be read yet.
+                self.assertEqual([r["result"] for r in _publish_rows()], ["refused" if name == "base mismatch" else "pending"])
 
     def test_unverified_or_rebased_target_is_refused_before_push(self):
         with isolated_hermes_home(stores=True) as home, _git_env():

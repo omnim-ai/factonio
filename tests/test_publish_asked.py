@@ -86,6 +86,25 @@ class TestAsking(AskedCase):
         self.nothing_sent(w, j)
         self.assertEqual(len(self.publishing_items(w)), 1)
 
+    def test_an_interactive_terminal_that_an_agent_opened_asks_too(self) -> None:
+        w, j = self.reviewed()
+        said = w.agent_types(*j.publishing())
+        self.assertNotEqual(said["exit"], 0)
+        self.assertIn("question_id", said)
+        self.assertNotEqual(w.agent_types("decide", said["question_id"], "--option", "publish")["exit"], 0)
+        w.tick()
+        self.nothing_sent(w, j)
+
+    def test_a_session_whose_question_another_one_replaced_hears_it(self) -> None:
+        w, j, said = self.asked()
+        with w.messages() as told:
+            other = w.tool_from("local-another", "factonio_publish_change", repo=w.name, branch=j.branch, expected_head_sha=j.head,
+                                title="feat: value", workstream=j.id, body="Better words.")
+            self.assertNotEqual(other["question_id"], said["question_id"])
+            for _ in range(2):
+                w.tick()
+        self.assertEqual([said["question_id"] in m["content"] for m in told], [True], told)
+
     def test_the_owners_own_terminal_publishes(self) -> None:
         w, j = self.reviewed()
         self.assertTrue(w.owner_types(*j.publishing())["published"])
@@ -108,6 +127,7 @@ class TestAnswering(AskedCase):
                 w.tick()
         self.assertEqual((w.forge.opened(), w.forge.branch(j.branch), w.forge.pushes(j.branch)), ([41], j.head, 1))
         self.assertIn("Sets the value.", w.forge.pr(41)["body"])
+        self.assertFalse(w.forge.pr(41)["draft"], "the owner was shown a request that is ready")
         self.assertEqual(len([m for m in told if "/pull/41" in m["content"]]), 1, told)
         self.assertEqual(self.publishing_items(w), [])
 
@@ -192,6 +212,36 @@ class TestAnswering(AskedCase):
             for _ in range(2):
                 w.tick()
         self.assertEqual(len([m for m in told if "Published" in m["content"] and "/pull/41" in m["content"]]), 1, told)
+
+    def test_two_answers_in_a_row_are_told_as_the_last_one(self) -> None:
+        w, j, said = self.asked()
+        assert w.forge is not None
+        w.forge.set(lose_reply=True, hidden=[41])
+        with w.messages() as told:
+            self.assertEqual(w.press(w.ask("decide", j.id, option="publish"), note="Go ahead.")[0], 201)
+            w.forge.set(lose_reply=False, hidden=[])
+            w.forge.pr(41, title="Something", body="Written from scratch.")
+            w.tick()
+            self.assertEqual(w.press(w.ask("decide", j.id, option="leave"), note="That one is mine.")[0], 201)
+            for _ in range(3):
+                w.tick()
+        [last] = [m["content"] for m in told]
+        self.assertIn("That one is mine.", last)
+        for old in ("Go ahead.", "Waiting for the owner"):
+            self.assertNotIn(old, last)
+
+    def test_a_question_about_finished_work_is_closed_wherever_it_is_kept(self) -> None:
+        """The owner published without naming the Workstream, and has to say whose pull request it is."""
+        w, j = self.reviewed()
+        assert w.forge is not None
+        w.forge.set(lose_reply=True, hidden=[41])
+        w.owner_types("publish-change", w.name, j.branch, "--expected-head-sha", j.head, "--title", "feat: value")
+        w.forge.set(lose_reply=False, hidden=[])
+        w.forge.pr(41, title="Something", body="Written from scratch.")
+        w.tick()
+        [use] = [a for a in w.asks() if a["kind"] == "decide" and a["pins"]["option"] == "use"]
+        j.archive()
+        self.assertEqual(w.press(use)[0], 409)
 
     def test_a_pause_keeps_the_answer_until_it_ends(self) -> None:
         w, j, said = self.asked()

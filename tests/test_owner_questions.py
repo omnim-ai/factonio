@@ -228,6 +228,31 @@ class TestGoingOn(QuestionCase):
         self.assertEqual(self.w.owner("questions")["questions"], [])
         self.assertEqual(self.w.tool("factonio_ask_owner", workstream=self.j.id, status=asked)["state"], "finished")
 
+    def test_a_published_change_that_landed_finishes_it_too(self) -> None:
+        w: World = self.enterContext(world(hosted=True))
+        j = w.start()
+        self.assertTrue(w.tool("factonio_ask_owner", workstream=j.id, question="Anything?", why="To know.", options=OPTIONS, recommended="allow")["ok"])
+        allow = w.ask("decide", j.id, option="allow")
+        j.build()
+        j.review()
+        self.assertTrue(j.publish()["published"])
+        self.assertTrue(j.land()["merged"])
+        self.assertEqual(j.shown()["status"], "done")
+        self.assertEqual(w.press(allow)[0], 409)
+        self.assertNotEqual(w.owner_types("decide", allow["pins"]["question"], "--option", "allow")["exit"], 0)
+        self.assertEqual([e for e in ledger.read(j.id) if e.type == "decision.made" and e.data["kind"] == "question"], [])
+
+    def test_work_that_is_archived_while_the_owner_answers_takes_no_answer(self) -> None:
+        self.ask()
+        allow, real = self.option("allow"), ledger.append
+
+        def append(*args: Any, **kw: Any) -> Any:
+            self.j.archive()
+            return real(*args, **kw)
+        with mock.patch.object(ledger, "append", append):
+            self.assertEqual(self.w.press(allow)[0], 409)
+        self.assertEqual(self.made(), [])
+
     def test_an_answer_can_be_looked_up_and_cited(self) -> None:
         asked = self.ask()
         before = self.w.tool("factonio_ask_owner", workstream=self.j.id, status=asked["question_id"])

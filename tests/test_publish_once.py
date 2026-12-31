@@ -26,14 +26,16 @@ class PublishCase(unittest.TestCase):
         j.review()
         return w, j
 
-    def published(self, w: World, j: Work, number: int = 41) -> None:
-        """Exactly pull request ``number`` came of it, and Factonio knows it without sending anything again."""
+    def published(self, w: World, j: Work, number: int = 41, draft: bool = False, before: int = 0) -> None:
+        """Exactly pull request ``number`` and one push after the ``before`` ones came of it, and Factonio knows it without sending
+        anything again."""
         assert w.forge is not None
-        self.assertEqual((w.forge.opened(), w.forge.pushes(j.branch), w.forge.branch(j.branch)), ([number], 1, j.head))
-        self.assertEqual(w.forge.pr(number)["state"], "OPEN")
+        self.assertEqual((w.forge.opened(), w.forge.pushes(j.branch), w.forge.branch(j.branch)), ([number], before + 1, j.head))
+        self.assertEqual((w.forge.pr(number)["state"], w.forge.pr(number)["draft"]), ("OPEN", draft))
         sent = w.forge.did("pr", "create"), w.forge.pushes(j.branch, sent=True)
         again = j.publish()
         self.assertEqual((again["published"], again["change_id"], again["exit"]), (True, number, 0), again)
+        self.assertIs(again["draft"], draft, "the receipt says what is there")
         self.assertEqual((w.forge.did("pr", "create"), w.forge.pushes(j.branch, sent=True)), sent, "asking again sends nothing")
 
     def crashed(self, step: str, when: str, **settings: str) -> tuple[World, Work]:
@@ -232,6 +234,80 @@ class TestNothingIsGuessed(PublishCase):
         w, j = self.crashed("create", "after")
         assert w.forge is not None
         w.forge.pr(41, draft=True)
+        w.tick()
+        self.published(w, j, draft=True)
+
+    def test_git_failing_at_any_call_delays_it_and_does_not_end_it(self) -> None:
+        """Each Git call in turn fails: with Git's own error code, by taking too long, or because it cannot start."""
+        import factonio.repos as repos
+
+        real = repos._run_git
+        for problem in (None, subprocess.TimeoutExpired("git", 30), OSError("Too many open files")):
+            with self.subTest(problem=str(problem)):
+                w, j = self.crashed("push", "before")
+                w.git("push", "-q", "origin", f"main:refs/heads/{j.branch}")  # so that it also has to compare the two
+                for nth in range(1, 80):
+                    seen: list[list[str]] = []
+
+                    def git(argv: list[str], *args: Any, seen: list[list[str]] = seen, nth: int = nth, problem: Any = problem, **kw: Any) -> Any:
+                        seen.append(argv)
+                        if len(seen) != nth:
+                            return real(argv, *args, **kw)
+                        if problem is not None:
+                            raise problem
+                        return subprocess.CompletedProcess(argv, 128, "", "fatal: unable to read")
+                    with mock.patch.object(repos, "_run_git", git):
+                        w.tick()
+                    ended = [e.data for e in ledger.read(j.id) if e.type == "action.settled" and e.data["outcome"] != "done"]
+                    self.assertEqual(ended, [], (nth, seen[nth - 1:]))
+                    if len(seen) < nth:
+                        break
+                w.tick()
+                self.published(w, j, before=1)
+
+    def test_asking_again_shows_it_as_it_is_now(self) -> None:
+        w, j = self.reviewed()
+        assert w.forge is not None
+        self.assertFalse(j.publish()["draft"])
+        w.forge.pr(41, draft=True)
+        again = j.publish()
+        self.assertEqual((again["published"], again["change_id"], again["draft"]), (True, 41, True))
+
+    def test_one_that_someone_sent_to_another_branch_ends_it(self) -> None:
+        for state in ("OPEN", "MERGED"):
+            with self.subTest(state=state):
+                w, j = self.crashed("create", "after")
+                assert w.forge is not None
+                w.git("push", "-q", "origin", "main:refs/heads/release")
+                w.forge.pr(41, base="release", state=state, head_sha=j.head)
+                w.tick()
+                [end] = [e for e in ledger.read(j.id) if e.type == "action.settled"]
+                self.assertEqual(end.data["outcome"], "refused")
+                self.assertIn("release", end.data["result"]["error"])
+                self.assertEqual("merged" in end.data["result"]["error"], state == "MERGED")
+                self.assertEqual((w.forge.opened(), w.forge.did("pr", "create")), ([41], 1))
+                self.assertNotIn((j.id, "decision"), w.waiting(), "there is nothing to choose")
+
+    def test_it_never_says_that_nothing_was_pushed_when_something_was(self) -> None:
+        w, j = self.crashed("push", "after")
+        assert w.forge is not None
+        subprocess.run(["git", "-C", str(w.forge.origin), "update-ref", "-d", "refs/heads/main"], check=True)
+        w.tick()
+        self.assertEqual(w.forge.pushes(j.branch), 1)
+        [end] = [e.data["result"]["error"] for e in ledger.read(j.id) if e.type == "action.settled"]
+        self.assertNotIn("Nothing was pushed", end)
+        self.assertIn("does not exist", end)
+
+    def test_a_remote_that_is_away_after_the_push_does_not_say_that_nothing_was_pushed(self) -> None:
+        w, j = self.crashed("push", "after")
+        assert w.forge is not None
+        away = w.forge.origin.with_name("away")
+        w.forge.origin.rename(away)
+        w.tick()
+        said = [e.data["progress"]["error"] for e in ledger.read(j.id) if e.type == "observation.recorded" and e.data.get("progress", {}).get("error")]
+        self.assertTrue(said)
+        self.assertNotIn("Nothing was pushed", said[-1])
+        away.rename(w.forge.origin)
         w.tick()
         self.published(w, j)
 

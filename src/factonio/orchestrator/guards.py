@@ -18,6 +18,7 @@ from ..trail import (
 from ..trail.retry_continuations import recorded_pins
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
+from ..metrics.card_repos import promote_published_groups
 from ..metrics.workstream_closure import workstream_closure
 from ..verification.panel import (
     card_targets,
@@ -45,8 +46,10 @@ class StoreUnreadable(ValueError):
 
 
 def closure_cards(tasks: list[dict[str, Any]], runs_by_task: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Raw workstream cards plus the ``pr`` target `workstream_closure` matches against merged PRs."""
-    return [{**task, "pr": card_targets(task, list(runs_by_task.get(task["id"]) or []))[0]} for task in tasks]
+    """Raw workstream cards plus the ``pr`` target `workstream_closure` matches against merged PRs, or the ``local_target`` that
+    `promote_published_groups` turns into one."""
+    targets = [(task, *card_targets(task, list(runs_by_task.get(task["id"]) or []))[:2]) for task in tasks]
+    return [{**task, "pr": pr, "local_target": local} for task, pr, local in targets]
 
 
 def card_pr_keys(cards: list[dict[str, Any]]) -> set[tuple[str, int]]:
@@ -107,6 +110,7 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
         return {"ok": False, "workstream": workstream, "closed": False, "closed_reason": None,
                 "error": f"kanban.db at {db_path} is unreadable; workstream closure cannot be determined"}, [], {}
     cards = closure_cards(tasks, runs)
+    promote_published_groups([workstream], trail_db, cards)
     mode, report_path = workstream_mode(workstream, cards, runs, trail_db)
     merged = merged_prs_from_trail(
         [workstream], card_prs_by_workstream={workstream: card_pr_keys(cards)}, repo_aliases=registry_repo_aliases(),

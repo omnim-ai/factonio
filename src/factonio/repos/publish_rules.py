@@ -56,8 +56,9 @@ def base_missing_error(base: str, repo: str) -> str:
 
 
 def check_failed_error(base: str, repo: str) -> str:
+    """Also true after a crash, when an earlier push may have arrived."""
     named = _name(f"base branch '{base}'", "the base branch")
-    return f"Could not check {named} on {_name(repo, 'the Repository')}. Nothing was pushed."
+    return f"Could not check {named} on {_name(repo, 'the Repository')}, so nothing was sent this time."
 
 
 def unavailable_reason(state: str, base: Optional[str], repo: str) -> Optional[str]:

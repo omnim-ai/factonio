@@ -78,6 +78,7 @@ def node(state: dict[str, Any], number: int) -> dict[str, Any]:
             "mergedAt": "2026-12-30T00:00:00Z" if pr["state"] == "MERGED" else None,
             "mergeCommit": {"oid": pr["merged_sha"]} if pr["merged_sha"] else None, "closingIssuesReferences": _conn([]),
             "reviewThreads": _conn(threads), "reviews": _conn([]), "labels": _conn([]), "files": _conn([]),
+            "statusCheckRollup": _checks(pr)["contexts"]["nodes"],
             "commits": {"totalCount": 1, "nodes": [{"commit": {"oid": head, "statusCheckRollup": _checks(pr)}}]}}
 
 
@@ -178,7 +179,8 @@ COMMANDS: dict[tuple[str, ...], Any] = {
     ("pr", "view"): _pr_view,
     ("pr", "list"): lambda state, argv, opt, fields: json.dumps(_listed(state, opt)),
     ("repo", "view"): lambda state, argv, opt, fields: json.dumps({
-        "nameWithOwner": state["repo"], "defaultBranchRef": {"name": "main"}, "url": f"https://github.com/{state['repo']}"}),
+        "nameWithOwner": state["repo"], "defaultBranchRef": {"name": "main"}, "isPrivate": True,
+        "url": f"https://github.com/{state['repo']}"}),
 }
 
 
@@ -204,6 +206,30 @@ def _ledger_held(ledger: str) -> bool:
     return False
 
 
+# What `gh` 2.97 can be asked for with ``--json``. It refuses the whole call for any other name.
+PR_FIELDS = frozenset("""assignees author autoMergeRequest baseRefName baseRefOid body changedFiles closed closedAt closingIssuesReferences comments
+    commits createdAt deletions additions files fullDatabaseId headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository
+    isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number
+    potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title
+    updatedAt url""".split())
+REPO_FIELDS = frozenset("defaultBranchRef description id isArchived isFork isPrivate name nameWithOwner owner parent url visibility".split())
+
+
+def _requested(state: dict[str, Any], argv: list[str], opt: dict[str, str], answer: str) -> str:
+    """The answer with the fields that were asked for and no others."""
+    if "--json" not in opt:
+        return answer
+    names, known = opt["--json"].split(","), REPO_FIELDS if argv[0] == "repo" else PR_FIELDS
+    for name in names:
+        if name not in known:
+            raise _Failed(f'Unknown JSON field: "{name}"')
+    full = json.loads(answer)
+    for item in full if isinstance(full, list) else [full]:
+        if missing := set(names) - item.keys():
+            state["unexpected"].append([*argv, f"not imitated: {sorted(missing)}"])
+    return json.dumps([{n: i.get(n) for n in names} for i in full] if isinstance(full, list) else {n: full.get(n) for n in names})
+
+
 def _answer(path: Path, argv: list[str]) -> int:
     state = json.loads(path.read_text(encoding="utf-8"))
     if _ledger_held(state["ledger"]):
@@ -226,7 +252,7 @@ def _answer(path: Path, argv: list[str]) -> int:
         if command is None:
             state["unexpected"].append(argv)
             raise _Failed(f"unexpected gh call: {argv}")
-        answer = command(state, argv, opt, fields)
+        answer = _requested(state, argv, opt, command(state, argv, opt, fields))
         if creates and dies == "after":
             state["die"] = None
             os.kill(int(os.environ[VICTIM]), signal.SIGKILL)

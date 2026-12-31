@@ -69,6 +69,11 @@ class TestAppend(LedgerCase):
         ledger.append("w", rule)
         self.assertEqual((seen, len(ledger.read("w"))), ([1], 2))
 
+    def test_a_rule_can_read_the_ledger_also_for_the_very_first_event(self) -> None:
+        with mock.patch("factonio.ledger.store._WAIT", 0.2):
+            ledger.append("w", lambda _: [note(str(len(ledger.read("x"))))])
+        self.assertEqual([e.data["text"] for e in ledger.read("w")], ["0"])
+
     def test_a_rule_that_refuses_writes_nothing(self) -> None:
         class Refused(Exception):
             pass

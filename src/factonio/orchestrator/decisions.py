@@ -34,9 +34,18 @@ def finished(stream: str) -> bool:
 
 
 def _require_open(stream: str) -> None:
+    if stream.startswith("repo:"):  # a Repository is never finished
+        return
     if finished(stream):
         raise Conflict("This Workstream is finished. It no longer takes questions or answers.")
     require_known_state(stream)  # a pause is known state and permits a decision
+
+
+def _require_answerable(stream: str, same: bool) -> None:
+    """Inside the append, so that no kind of question is answered for work that finished while it was being checked."""
+    if not same:
+        raise Conflict("The record changed while checking this answer. Review it again.")
+    _require_open(stream)
 
 
 def _get(events: list[Event], identity: str) -> Question:
@@ -116,6 +125,8 @@ def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: lis
                 previous.append(q)
         elif not q.end:
             writes.append(New("decision.withdrawn", "system", {"reason": "The publication terms changed."}, cause=q.asked.id))
+            if old["session"] not in ("", data["session"]):
+                writes.append(actions.notice(q.asked, "Another session asked with other terms.", ledger.PREVIOUS))
     return writes
 
 
@@ -282,14 +293,14 @@ def _resume(data: dict[str, Any]) -> dict[str, Any] | None:
             receipt = end.data["result"]
             replay = Publication(prior, histories[prior.stream])
             replay.number = receipt["change_id"]
-            return dict(receipt) if replay.look() == "done" else replay.result
+            return {**receipt, "draft": replay.result["draft"]} if replay.look() == "done" else replay.result
         break
     return None
 
 
 def _publish_command(stream: str, data: dict[str, Any], caller: Caller) -> dict[str, Any]:
     if not data["initial"]["refused"]:
-        for q in questions(ledger.read(data.get("verified_stream") or stream)).values():
+        for q in questions(ledger.read(stream)).values():
             if q.end or q.asked.data["kind"] != "publish":
                 continue
             proposal = q.asked.data["publication"]
@@ -308,7 +319,7 @@ def publish(data: dict[str, Any], caller: Caller | None, session: str | None = N
     if caller and (caller.worker is not False or in_worker_context()):
         raise PermissionError("Workers cannot authorize publication.")
     initial = data["initial"]
-    stream = data["workstream"] or f"repo:{data['slug']}"
+    stream = data["workstream"] or data.get("verified_stream") or f"repo:{data['slug']}"  # where the change belongs, also unnamed
     try:
         ledger.events.check_stream(stream)
     except ValueError:
@@ -370,8 +381,6 @@ def _prepare_answer(stream: str, question: str, digest: str, option: str) -> tup
     if q.end:
         return snapshot, None
     _check_terms(q, q.asked.data, digest, question, option)
-    if not stream.startswith("repo:"):  # no kind of question can be answered for finished work
-        _require_open(stream)
     return snapshot, _KINDS[q.asked.data["kind"]][1](q, q.option(option), snapshot)
 
 
@@ -405,8 +414,8 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
                 raise Conflict("This question was withdrawn or already has a different answer.")
             previous.append(q.end)
             return []
-        if q and (events != snapshot or prepared is None):
-            raise Conflict("The record changed while checking this answer. Review it again.")
+        if q:
+            _require_answerable(stream, events == snapshot and prepared is not None)
         request = prepared if q else data
         assert request is not None
         action = New("action.requested", "system", request, cause=ledger.PREVIOUS)

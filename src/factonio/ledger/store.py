@@ -94,7 +94,7 @@ def _initialize(path: Path) -> None:
 
 @contextmanager
 def _guard(*, create: bool = False, replace: bool = False) -> Iterator[Path | None]:
-    """Hold the same inode from before open through close. Only first use and restore exclude other opens."""
+    """Hold the same inode from before open through close. Only creating it and a restore exclude other opens."""
     try:
         path = ledger_path()
         marker = path.with_suffix(".lock")
@@ -118,6 +118,8 @@ def _guard(*, create: bool = False, replace: bool = False) -> Iterator[Path | No
                 _private_files(path)
             if create:
                 _mark_used(fd)
+                # Created: let others in, and a rule that reads the ledger while it decides what to append.
+                lock_store(fd, exclusive=False, deadline=time.monotonic() + _WAIT)
             yield path
             if replace and _exists(path):  # A preview alone must not mark an unused home as used.
                 _mark_used(fd)

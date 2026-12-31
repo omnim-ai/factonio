@@ -33,17 +33,23 @@ def base_target(entry: Mapping[str, Any], remote: str, base: str) -> dict[str, A
             "remote": remote, "base": base}
 
 
+def git_read(cwd: Path, *argv: str, absent: tuple[int, ...] = ()) -> str:
+    """What Git answers, ``""`` for an exit code in ``absent`` that means "there is none". Any other failure says nothing
+    about the facts, so it is an ``OSError`` and never an answer."""
+    proc = _facade._run_git(list(argv), cwd=cwd, timeout=30)
+    if proc.returncode and proc.returncode not in absent:
+        raise OSError(git_err(proc, argv[0]))
+    return "" if proc.returncode else proc.stdout or ""
+
+
 def _urls(cwd: Path, remote: str, *flags: str) -> list[str]:
-    proc = _facade._run_git(["remote", "get-url", *flags, "--all", "--", remote], cwd=cwd)
-    return (proc.stdout or "").splitlines() if proc.returncode == 0 else []
+    return git_read(cwd, "remote", "get-url", *flags, "--all", "--", remote, absent=(2,)).splitlines()
 
 
 def _rewritten(cwd: Path, url: str) -> bool:
     """Whether Git would send ``url`` elsewhere: the longest matching ``insteadOf`` / ``pushInsteadOf`` changes it."""
-    proc = _facade._run_git(["config", "-z", "--get-regexp", r"^url\..*\.(push)?insteadof$"], cwd=cwd)
-    if proc.returncode not in (0, 1):  # 1: no such setting
-        return True
-    rules = [row.partition("\n") for row in (proc.stdout or "").split("\0") if row]
+    found_rules = git_read(cwd, "config", "-z", "--get-regexp", r"^url\..*\.(push)?insteadof$", absent=(1,))
+    rules = [row.partition("\n") for row in found_rules.split("\0") if row]
     for setting in (".insteadof", ".pushinsteadof"):
         found = [(old, key[len("url."):-len(setting)]) for key, _, old in rules
                  if key.endswith(setting) and url.startswith(old)]
@@ -55,7 +61,8 @@ def _rewritten(cwd: Path, url: str) -> bool:
 def push_destination(entry: Mapping[str, Any], cwd: Path, remote: str) -> Optional[str]:
     """The URL or path ``remote`` pushes to right now, never its name: the name follows a later configuration change.
     It may carry credentials, so it stays out of every result. ``None`` when it is ambiguous, on the network but not the
-    registered Repository, or something Git would resolve once more (another remote's name, a URL it rewrites)."""
+    registered Repository, or something Git would resolve once more (another remote's name, a URL it rewrites).
+    ``OSError`` when Git cannot say."""
     push = _urls(cwd, remote, "--push")
     if len(push) != 1 or not push[0]:
         return None

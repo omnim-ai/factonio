@@ -182,20 +182,18 @@ class _Terminal(io.StringIO):
 
 
 @contextlib.contextmanager
-def _owners_terminal() -> Iterator[None]:
-    """Factonio tells the owner's terminal from an agent's by the host and by the processes above it, which no test can have, so
-    this stands in for them."""
+def _owners_terminal(**above: str) -> Iterator[None]:
+    """Factonio tells the owner's terminal from an agent's by the processes above it. A test runs below an agent or a CI job, so
+    only those are replaced: by a plain shell, with ``above`` in its environment."""
     from factonio.runtime import decision_host as dh
-    from factonio.verification.decision_host import HostFacts
 
-    host = HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True)
-    with mock.patch.object(dh, "host_facts", return_value=host), \
-            mock.patch.object(dh, "_process_environs", return_value=[{}, {"SHELL": "/bin/sh"}]):
+    with mock.patch.object(dh, "ancestor_environs", return_value=[{"SHELL": "/bin/sh", **above}]):
         yield
 
 
-def _in_terminal(argv: Sequence[str], typed: Optional[str] = None, meanwhile: Callable[[], Any] = lambda: None) -> tuple[int, str, str]:
-    """Run a command in the owner's terminal: its exit code, its output and what the owner saw."""
+def _in_terminal(argv: Sequence[str], typed: Optional[str] = None, meanwhile: Callable[[], Any] = lambda: None,
+                 **above: str) -> tuple[int, str, str]:
+    """Run a command in an interactive terminal: its exit code, its output and what it showed."""
     from tests._repo_fixtures import _cli_entry
 
     entry, parser = _cli_entry()
@@ -205,7 +203,7 @@ def _in_terminal(argv: Sequence[str], typed: Optional[str] = None, meanwhile: Ca
         meanwhile()
         return re.findall(r"Type (\S+) to confirm", screen.getvalue())[-1] if typed is None else typed
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(screen), mock.patch.object(sys, "stdin", _Terminal()), \
-            mock.patch("builtins.input", side_effect=lambda *_: types()), _owners_terminal():
+            mock.patch("builtins.input", side_effect=lambda *_: types()), _owners_terminal(**above):
         try:
             entry["handler_fn"](parser.parse_args([*argv, "--json"]))
         except SystemExit as exc:
@@ -263,6 +261,11 @@ class World:
         code, text, screen = _in_terminal(argv, typed, meanwhile)
         return {**(json.loads(text) if text.startswith("{") else {"ok": False, "error": text + screen}), "exit": code, "screen": screen}
 
+    def agent_types(self, *argv: str) -> dict[str, Any]:
+        """The same in an interactive terminal that an agent opened."""
+        code, text, screen = _in_terminal(argv, HERMES_EXEC_ASK="1")
+        return {**(json.loads(text) if text.startswith("{") else {"ok": False, "error": text + screen}), "exit": code, "screen": screen}
+
     def api(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
         if self._client is None:
             from fastapi import FastAPI
@@ -281,6 +284,12 @@ class World:
         from tools.calls import handle_function_call
 
         return dict(json.loads(handle_function_call(name, args, session_id=SESSION)))
+
+    def tool_from(self, session: str, name: str, **args: Any) -> dict[str, Any]:
+        """The same from another session."""
+        from tools.calls import handle_function_call
+
+        return dict(json.loads(handle_function_call(name, args, session_id=session)))
 
     def agent_tools(self) -> list[str]:
         """The names of every tool Factonio gives an agent."""
@@ -562,6 +571,11 @@ class Work:
         """The built branch gains one more commit after its hand-off; its id."""
         with _git_env():
             return commit_on(str(self.w.repo / ".git"), self.branch, "app.py", f"VALUE = {value}\n")
+
+    def archive(self) -> None:
+        """The owner archives every Card of it on the Hermes board."""
+        for card in self.cards():
+            _host(lambda kb, conn, card=card: kb.archive_task(conn, card.id))
 
     def repair(self, value: int = 2, *, answers: Optional[int] = None) -> dict[str, Any]:
         """The next Build of the rejected branch: asked for, then built with a correction for each finding it was given, or for

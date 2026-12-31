@@ -27,12 +27,11 @@ from ..verification.land_gate import approval_status, publish_authorization
 from . import publish_rules as rules
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
 from .git_ops import (
-    gh_call_kwargs, gh_repo_arg, is_configured_remote, is_local_only_repo, local_only_error, repo_host,
-    validate_remote, verify_commit,
+    gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host, validate_remote,
 )
 from .pause_gate import delivery_held, forge_pause_refusal
 from .publish_body import read_confined_body_file
-from .publish_remote import check_base, push_commit, push_destination
+from .publish_remote import check_base, git_read, push_commit, push_destination
 from .publish_verify import local_round_id, local_verification_refusal
 from .specialist_clearance import SpecialistClearance
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
@@ -71,7 +70,7 @@ def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance, *, propos
     branch, sha, base, repo = d["branch"], d["head"], d["base"], d["repo"]
     ws = d["workstream"] or None
     r["check"] = "missing_branch"
-    head = verify_commit(cwd, f"refs/heads/{branch}")
+    head = git_read(cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", f"refs/heads/{branch}^{{commit}}", absent=(1,)).strip()
     if not head:
         raise ValueError(f"Local branch refs/heads/{branch} does not exist in {cwd}")
     r["head_sha"] = head.lower()
@@ -80,7 +79,7 @@ def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance, *, propos
         r["check"] = publish_authorization(head_status="stale", local_verified=False, specialist_state="blocked", **consent).check
         raise ValueError(f"HEAD drift: refs/heads/{branch} is at {head}, expected verified {sha}")
     r["check"] = "unknown_remote"
-    if not is_configured_remote(cwd, d["remote"]):
+    if d["remote"] not in git_read(cwd, "remote").splitlines():
         raise ValueError(f"remote {d['remote']!r} is not a configured git remote in {cwd}; refusing to push")
     refusal, status = local_verification_refusal(repo, branch, sha, base, ws)
     r["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
@@ -106,8 +105,7 @@ def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance, *, propos
             raise ValueError(f"Specialist review blocks publishing: {review['reason']}")
         raise ValueError(refusal if refusal and decision.check == "local_verification" else decision.reason)
     shadows = [f"refs/{prefix}{sha}" for prefix in ("", "tags/", "heads/", "remotes/")]
-    refs = _facade._run_git(["for-each-ref", "--format=%(refname)", *shadows], cwd=cwd, timeout=30)
-    if refs.returncode or refs.stdout.strip():
+    if git_read(cwd, "for-each-ref", "--format=%(refname)", *shadows).strip():
         r["check"] = "ambiguous_ref"
         raise ValueError(f"Cannot exclude a local ref named after {sha}; git push could send its tip")
     r.pop("check", None)
@@ -349,15 +347,23 @@ class Publication:
         self.result.update(change_id=number, waiting_for_owner=True)
         return self.stop(self.result.get("check", "readback_mismatch"), reason + " Waiting for the owner's decision.", "unknown")
 
-    def _base(self, entry: Row, cwd: Path, dest: str | None) -> str | None:
-        d = self.d
-        state, destination = check_base(entry, cwd, d["remote"], d["base"])
+    def _base(self, seen: tuple[str, str | None], dest: str | None) -> str | None:
+        state, destination = seen
         if state == rules.MISSING:
-            return self.stop("base_missing", rules.base_missing_error(d["base"], d["repo"]))
+            return self._no_base()
         if state != rules.PRESENT or not dest or destination != dest:
-            self.result.update(check="base_check_failed", error=rules.check_failed_error(d["base"], d["repo"]))
-            return "wait" if dest else "refused"
+            return self._unchecked("wait" if dest else "refused")
         return None
+
+    def _unchecked(self, outcome: str = "wait") -> str:
+        """The remote could not be read. That is not a refusal."""
+        self.result.update(check="base_check_failed", error=rules.check_failed_error(self.d["base"], self.d["repo"]))
+        return outcome
+
+    def _no_base(self) -> str:
+        d, sent = self.d, " The branch is there, but no request was opened."
+        return self.stop("base_missing", rules.missing_error(d["base"], d["repo"]) + "." + sent if self.result["pushed"]
+                         else rules.base_missing_error(d["base"], d["repo"]))
 
     def look(self) -> str:
         d = self.d
@@ -368,18 +374,20 @@ class Publication:
             dest = push_destination(entry, cwd, d["remote"])
             if _pin(entry, dest) != d["target"]:
                 return self.stop("target_changed", "The registered destination changed.")
-            if not self.stage and not self.number and (failure := self._base(entry, cwd, dest)):
-                return failure
+            # Looked up first, since the screens show it. Judged last, so that a base that is gone does not hide a push that arrived.
+            base = None if dest and (self.stage or self.number) else check_base(entry, cwd, d["remote"], d["base"])
             if not dest:
-                return self.stop("target_changed", "The registered destination changed.")
+                return self._base(base or (rules.UNKNOWN, None), dest) or "refused"
             branch = d["branch"]
             ref = f"refs/heads/{branch}"
             proc = _facade._run_git(["ls-remote", "--exit-code", "--", dest, ref], cwd=cwd, timeout=20)
             state = rules.lookup_state(proc.returncode, proc.stdout, ref)
             if state == rules.UNKNOWN or len(proc.stdout.splitlines()) > 1:
-                return self.stop("base_check_failed", rules.check_failed_error(d["base"], d["repo"]) +
-                                 " Factonio will check again automatically.", "wait")
+                return self._unchecked()
             tip = proc.stdout.split("\t")[0].lower() if state == rules.PRESENT else None
+            self.result["pushed"] = self.result["pushed"] or tip == d["head"]
+            if base and (failure := self._base(base, dest)):
+                return failure
             return self._inspect(entry, cwd, tip, _listed(entry, branch))
         except FORGE_ERRORS + (TypeError, AttributeError, KeyError):
             return self.wait()
@@ -415,11 +423,14 @@ class Publication:
             live = _gh(entry, ["view", str(n)])
             if not isinstance(live, dict) or any(live.get(k) != pr.get(k) for k in _FIELDS.split(",")):
                 return self.wait("readback_failed")
-        if self.number not in (None, n) or pr["baseRefName"] != d["base"]:
+        if self.number not in (None, n):
             return self.wait("readback_mismatch")
-        self.result.update(change_id=n, url=pr["url"], state=pr["state"])
+        self.result.update(change_id=n, url=pr["url"], state=pr["state"], draft=pr["isDraft"])
+        elsewhere = f" into {pr['baseRefName']}" if pr["baseRefName"] != d["base"] else ""
         if pr["state"] != "OPEN":
-            return self.stop("request_ended", f"Request #{n} was {pr['state'].lower()}.")
+            return self.stop("request_ended", f"Request #{n} was {pr['state'].lower()}{elsewhere}.")
+        if elsewhere:
+            return self.stop("base_changed", f"Request #{n} was changed to go{elsewhere} instead of {d['base']}. Nothing was changed back.")
         if pr["headRefOid"].lower() != d["head"]:
             return self.stop("source_moved", f"Request #{n} now points to another commit.")
         if not marked:
@@ -432,6 +443,8 @@ class Publication:
         return "done"
 
     def told(self) -> str:
+        if self.question:  # it has not ended: the owner is asked first
+            return ""
         said = "Published" if self.result["published"] else f"Publication not confirmed: {self.result['error']}"
         return f"{said} {self.result.get('url') or ''}".rstrip()
 
@@ -443,9 +456,18 @@ class Publication:
     def _advance(self, cwd: Path, tip: str | None, opened: bool) -> str:
         if opened or self.result["pushed"]:
             return self.stop("source_moved", "The remote branch moved or has an open request. Nothing was changed.")
-        if tip and _facade._run_git(["merge-base", "--is-ancestor", tip, self.d["head"]], cwd=cwd, timeout=30).returncode:
+        if tip and not self._behind(cwd, tip):
             return self.stop("source_moved", "The remote branch cannot be fast-forwarded to the reviewed commit.")
         return "push"
+
+    def _behind(self, cwd: Path, tip: str) -> bool:
+        """Whether the reviewed commit contains ``tip``. One that this checkout does not have is someone else's."""
+        if not git_read(cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{tip}^{{commit}}", absent=(1,)):
+            return False
+        proc = _facade._run_git(["merge-base", "--is-ancestor", tip, self.d["head"]], cwd=cwd, timeout=30)
+        if proc.returncode not in (0, 1):
+            raise OSError("Git could not compare the branches.")
+        return proc.returncode == 0
 
     def perform(self, step: str) -> str | None:
         d, r = self.d, self.result
@@ -456,9 +478,9 @@ class Publication:
                 return self.stop("workstream_paused", paused["error"], "wait")
             state, dest = check_base(entry, cwd, remote, base)
             if state == rules.MISSING:
-                return self.stop("base_missing", rules.base_missing_error(base, d["repo"]))
+                return self._no_base()
             if state != rules.PRESENT or not dest:
-                return self.stop("base_check_failed", rules.check_failed_error(base, d["repo"]), "wait")
+                return self._unchecked()
             clearance = SpecialistClearance()
             _verify(d, r, cwd, clearance)
             with clearance.held() as moved:

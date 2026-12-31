@@ -37,7 +37,7 @@ class Notice:
         self.decision = next(e for e in events if e.id == request.cause and e.type in ("decision.made", "decision.withdrawn"))
 
     def look(self) -> str:
-        return "send" if self.decision.cause == self.request.data.get("question_id") else "wait"
+        return "send"
 
     def confirmed(self) -> None:
         pass
@@ -81,15 +81,15 @@ def _execute(action: Action) -> str:
     return outcome
 
 
-def _asker(events: list[Event], request: Event) -> tuple[Event, Event] | None:
-    """The owner's answer that led to this action and the question a session had asked. A question about an unclear action
-    belongs to whoever started that action."""
+def _asker(events: list[Event], request: Event) -> Event | None:
+    """The question of a session that led to this action. A question about an unclear action belongs to whoever started that
+    action."""
     known = {e.id: e for e in events}
     while (decision := known.get(request.cause or "")) and decision.type == "decision.made":
         if not (asked := known.get(decision.cause or "")):
             return None
         if asked.data["session"]:
-            return decision, asked
+            return asked
         if not (origin := known.get(asked.cause or "")):
             return None
         request = origin
@@ -97,7 +97,7 @@ def _asker(events: list[Event], request: Event) -> tuple[Event, Event] | None:
 
 
 def notice(asked: Event, label: str, cause: str | ledger.events.Cause) -> New:
-    """Tell the session that asked how its question ended."""
+    """Tell the session that asked how its question ended. ``cause`` is the newest answer, whose note counts."""
     return New("action.requested", "system", {"kind": "tell_session", "session": asked.data["session"], "question_id": asked.id,
                                               "question": asked.data["question"], "label": label}, cause=cause)
 
@@ -125,8 +125,8 @@ def claimed(request: Event) -> dict[str, Any]:
     writes = [New("action.settled", "system", data, cause=request.id)]
     if action.question:
         writes.append(New("decision.asked", "system", action.question, cause=request.id))
-    if (told := action.told()) and (asker := _asker(events, request)):
-        writes.append(notice(asker[1], told, asker[0].id))
+    if (told := action.told()) and (asked := _asker(events, request)):
+        writes.append(notice(asked, told, str(request.cause)))
     if not ledger.append(request.stream, lambda history: writes if request in _owed(history) else []):
         raise ledger.LedgerUnavailable("Cannot confirm the action's receipt.")
     return action.result

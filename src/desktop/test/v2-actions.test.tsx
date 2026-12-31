@@ -224,7 +224,7 @@ describe('ActionControl', () => {
 
   test('publish: pins (base included) post once, and the whole failure stays readable once a refresh disables the action', async () => {
     const reason = "Base branch 'redesign' does not exist on acme/api"
-    const lookup = "Could not check base branch 'redesign' on acme/api. Nothing was pushed."
+    const lookup = "Could not check base branch 'redesign' on acme/api, so nothing was sent this time."
     const missing = `${reason}. Nothing was pushed.`
     const kept = 'Kept origin/feat/x. GitHub could not open the pull request because there are no commits between redesign and feat/x.'
     const unconfirmed = "Base branch 'redesign' has not yet been confirmed on acme/api."
@@ -420,7 +420,7 @@ describe('ActionControl', () => {
 
 describe('a failed Publish in the Unit Inspector', () => {
   const PINS = { repo: 'acme/api', branch: 'feat/x', expected_head_sha: HEAD, base_branch: 'redesign' }
-  const LOOKUP = "Could not check base branch 'redesign' on acme/api. Nothing was pushed."
+  const LOOKUP = "Could not check base branch 'redesign' on acme/api, so nothing was sent this time."
   const KEPT = 'Kept origin/feat/x. GitHub denied permission to open a pull request on acme/api.'
   const GONE = "Base branch 'redesign' does not exist on acme/api"
   const UNCONFIRMED = "Base branch 'redesign' has not yet been confirmed on acme/api."
