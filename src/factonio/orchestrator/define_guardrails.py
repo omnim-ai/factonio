@@ -62,8 +62,7 @@ def load_define_card(card_id: str) -> Optional[DefineCard]:
         return _cached_define_card(str(resolve_kanban_db_path()), card_id)
 
 
-@functools.lru_cache(maxsize=64)
-def _cached_define_card(db_path: str, card_id: str) -> Optional[DefineCard]:
+def _read_define_card(db_path: str, card_id: str) -> Optional[DefineCard]:
     row = read_task_row(db_path, card_id, (
         "id, title, body, skills, tenant AS workstream, workspace_path, workspace_kind, status, current_run_id, (SELECT "
         "r.started_at FROM task_runs r WHERE r.id = tasks.current_run_id AND r.task_id = tasks.id) AS run_started_at"))
@@ -75,12 +74,13 @@ def _cached_define_card(db_path: str, card_id: str) -> Optional[DefineCard]:
     return card
 
 
+_cached_define_card = functools.lru_cache(maxsize=64)(_read_define_card)
 clear_define_card_cache = _cached_define_card.cache_clear
 
 
 def private_promise_refusal(card_id: str) -> Optional[str]:
-    """Do not let an amendment stop on a question the owner cannot read."""
-    card = load_define_card(card_id)
+    """Do not let an amendment stop on a question the owner cannot read. Leaves the cached Card to the guards that own it."""
+    card = _read_define_card(str(resolve_kanban_db_path()), card_id)
     if card and card.amendment and card.amendment.digest and card.spec_path:
         text = _read_text(card.spec_path)
         if text and promise_digest(text) != card.amendment.digest and public_promise(text) is None:

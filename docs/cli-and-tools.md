@@ -84,7 +84,7 @@ When these do not prove one Unit, the landing is refused with the reason: exit `
 
 ## Agent tools (toolset `factonio`)
 
-Owner and Orchestrator sessions register all 24 tools below. A `factonio` worker profile or Kanban worker run registers only the worker-safe set (`agent_tools.WORKER_SAFE_TOOLS`: `factonio_change_gate`, `factonio_log_decision`, `factonio_request_intervention`). The [Manual](https://factonio.omnim.ai/docs/reference/agent-tools/#agent-tools) lists them.
+Owner and Orchestrator sessions register all 23 tools below. A `factonio` worker profile or Kanban worker run registers only the worker-safe set (`agent_tools.WORKER_SAFE_TOOLS`: `factonio_change_gate`, `factonio_log_decision`, `factonio_request_intervention`). The [Manual](https://factonio.omnim.ai/docs/reference/agent-tools/#agent-tools) lists them.
 
 An incomplete `factonio_start`, `factonio_spawn_build`, `factonio_log_decision` or `factonio_change_gate` call is refused before it changes anything, and `error` names each missing or invalid argument and what it takes. `factonio_log_decision` requires `why`.
 

@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sqlite3
 import threading
 from contextlib import closing, contextmanager
 from typing import Any, Iterator, Optional
@@ -207,23 +206,34 @@ def _handoff_due(card_id: str, run_id: Optional[int], kind: Any) -> Optional[int
 
 
 def handoff_directive(tool_name: str, args: Any) -> Optional[dict[str, Any]]:
-    """``pre_tool_call`` directive for a worker's ``kanban_block``: refuse a ``needs_input`` block whose run recorded
-    no request (`interventions.decide_block_handoff`), at most `interventions.HANDOFF_MAX_REFUSALS` times per process
-    even for overlapping calls. Never refuses after a role-drift refusal, without a run id, or when the check itself
-    fails; an exempt call returns before any lock or store read."""
+    """``pre_tool_call`` directive for a worker's ``kanban_block``: a ``needs_input`` block needs a recorded request, and
+    an amendment must not stop on a promise that the owner cannot read."""
     card_id = _env_card()
     if tool_name != HANDOFF_TOOL or not card_id:
         return None
     run_id = _env_run()
     kind = args.get("kind") if isinstance(args, dict) else None
-    if kind == "needs_input" and run_id is not None and card_id not in _DRIFT_REFUSED:
+    # First the check that imports nothing: it must also answer while the plugin is being reloaded.
+    return _request_directive(card_id, run_id, kind) or _private_promise_directive(card_id, run_id, kind)
+
+
+def _private_promise_directive(card_id: str, run_id: Optional[int], kind: Any) -> Optional[dict[str, Any]]:
+    if kind != "needs_input" or run_id is None or card_id in _DRIFT_REFUSED:
+        return None
+    try:
         from ..orchestrator.define_guardrails import private_promise_refusal
 
-        try:
-            if refusal := private_promise_refusal(card_id):
-                return {"action": "block", "message": "BLOCKED: " + refusal}
-        except (OSError, RuntimeError, sqlite3.Error):
-            logger.warning("Cannot check the amendment on %s", card_id, exc_info=True)
+        refusal = private_promise_refusal(card_id)
+    except Exception:  # advisory here: the question itself is refused for private text as well
+        logger.warning("Cannot check the amendment on %s", card_id, exc_info=True)
+        return None
+    return {"action": "block", "message": "BLOCKED: " + refusal} if refusal else None
+
+
+def _request_directive(card_id: str, run_id: Optional[int], kind: Any) -> Optional[dict[str, Any]]:
+    """Refuse a ``needs_input`` block whose run recorded no request (`interventions.decide_block_handoff`), at most
+    `interventions.HANDOFF_MAX_REFUSALS` times per process even for overlapping calls. Never refuses after a role-drift
+    refusal, without a run id, or when the check itself fails; an exempt call returns before any lock or store read."""
     if run_id is None or _handoff_due(card_id, run_id, kind) is None:
         return None
     with _HANDOFF_LOCK:  # one due check at a time: the count read, the store reads and the increment are one step

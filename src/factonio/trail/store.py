@@ -42,7 +42,7 @@ from ..foundation.store_kanban import (
 from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, contains_holdout_reference, trail_phase_filter_values
 from ..foundation.vocabulary import parse_iso as parse_iso  # re-export for trail callers
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"  # never lower it: stores already say 6, and the guards accept only this number
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 1000
 
@@ -488,11 +488,12 @@ def _rename_legacy_workstream_columns(conn: sqlite3.Connection) -> None:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Bring the store up to `SCHEMA_VERSION` (v1 -> ... -> v5) atomically; never downgrade a newer store.
+    """Bring the store up to `SCHEMA_VERSION` (v1 -> ... -> v6) atomically; never downgrade a newer store.
 
     v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4
     `tenant` column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only
-    triggers are preserved); v5 adds the append-only `decision_idempotency` table."""
+    triggers are preserved); v5 adds the append-only `decision_idempotency` table.
+    v6 added a table that nothing uses any more; an existing one is left alone."""
     target = int(SCHEMA_VERSION)
     if _schema_version(conn) >= target:
         return

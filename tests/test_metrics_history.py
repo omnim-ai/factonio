@@ -133,7 +133,7 @@ class TestSchemaV2Migration(unittest.TestCase):
         with isolated_hermes_home(stores=True):
             trail.record_metric_snapshot(_snapshot_metrics(), source="manual")
             path = trail.trail_db_path()
-            self.assertEqual(_meta(path)["schema_version"], "5")
+            self.assertEqual(_meta(path)["schema_version"], "6")
             with contextlib.closing(trail._connect()) as conn:
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(metric_snapshots)").fetchall()]
                 self.assertEqual(tuple(cols), trail.SNAPSHOT_COLUMNS)
@@ -174,7 +174,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             self.assertEqual(_decisions_schema(db), (cols, names))
             with contextlib.closing(trail._connect(db)):
                 pass
-            self.assertEqual(_meta(db)["schema_version"], "5")
+            self.assertEqual(_meta(db)["schema_version"], "6")
             cols, names = _decisions_schema(db)
             self.assertEqual(cols[2], "workstream")
             self.assertNotIn("tenant", cols)
@@ -208,7 +208,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(str(unversioned))) as conn:
                 conn.executescript(trail._SCHEMA_SQL)
             trail.record_metric_snapshot(_snapshot_metrics(), db_path=unversioned)
-            self.assertEqual(_meta(unversioned)["schema_version"], "5")
+            self.assertEqual(_meta(unversioned)["schema_version"], "6")
 
             newer = home / "newer" / "trail.db"
             newer.parent.mkdir(parents=True)
@@ -246,7 +246,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             failed = [r for r in results if r[0] != 0]
             self.assertEqual(failed, [], f"{len(failed)}/{len(procs)} concurrent migrate+write children failed")
             for db in stores:
-                self.assertEqual(_meta(db)["schema_version"], "5")
+                self.assertEqual(_meta(db)["schema_version"], "6")
                 self.assertEqual(len(trail.query_metric_snapshots(db_path=db, limit=1000)), 4, db)
                 self.assertEqual(trail.summarize_trail(db_path=db)["total"], 14, db)
                 self.assertNotIn("tenant", _decisions_schema(db)[0], db)
