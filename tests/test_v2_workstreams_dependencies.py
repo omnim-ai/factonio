@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT
-from tests._repo_fixtures import _register, seed_plan
+from tests._repo_fixtures import _register, definition, seed_plan
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -31,34 +31,16 @@ from tests.test_v2_workstreams import (  # noqa: E402
     API, T0, _card, _changed, _client, _facts, _fixtures, _home, _pr, _schemas, enrichment_snapshot,
 )
 
-DAG = ("# T\n## Goals\n- [ ] x\n## Task DAG\n1. `core`: the core (depends on: none)\n"
-       "2. `cli`: the CLI; rigor: high recommended (depends on: 1)\n\n"
-       "3. `docs`: the docs (depends on: `core`)\n4. `later`: never spawned (depends on: 2, docs)\n## After\nprose\n")
-# Reviewers' malformed entries: each, appended to `DAG`'s four nodes, leaves four parsable nodes; the last five lack
-# a valid list marker. `NOT_ENTRIES` are lines the strict format rejects although no entry in them looks broken.
-MALFORMED_FIFTH = ("   5. extra: missing backticks and dependency clause", "   - extra: missing backticks and dependency clause",
-                   "   5. `extra` missing colon and dependency clause",
-                   "   5. extra: broken dependency clause (depends on 1)",
-                   "   `extra`: fifth deliverable (depends on: 1)", "   5 `extra`: fifth deliverable (depends on: 1)",
-                   "   5: `extra`: fifth deliverable (depends on: 1)", "   `extra`: fifth deliverable",
-                   "   5 `extra`: fifth deliverable (depends 1)")
-NOT_ENTRIES = ("   plain prose under the last item", "   - a sub-bullet under the last item", "Top-level prose",
-               "   ## An indented heading under the last item")
-# A fence inside the section is no entry either, so a node or prose it hides rejects the plan.
-FENCED = ("```\n5. `hidden`: fifth deliverable (depends on: missing)\n```",
-          "~~~\n5. `hidden`: fifth deliverable (depends on: missing)\n~~~", "```\nfenced prose\n```")
-MIXED_BULLETS = DAG.replace("1. `core`", "- `core`").replace("2. `cli`", "* `cli`").replace("3. `docs`", "+ `docs`") \
-    .replace("4. `later`", "- `later`")
+DAG = definition("core", "cli", "docs", "later", dependencies={"cli": ["core"], "docs": ["core"], "later": ["cli", "docs"]},
+                 approach="For the CLI, rigor: high recommended.")
 ONE, MANY = "Waiting for this Unit to finish its Build:", "Waiting for these Units to finish their Build:"
 VERIFY, UNKNOWN = "Its Build passed. Verify hasn't started yet.", "We don't know why this Unit is queued."
 
 
-def _dag(*items: str, head: str = "## Task DAG\n") -> str:
-    return head + "".join(f"{item}\n" for item in items)
-
-
-def _detail(cards: list[dict[str, Any]], spec: Optional[str] = DAG, planned: Any = 4) -> dict[str, Any]:
-    return ws.project_workstream(_facts(cards, spec_text=spec, meta={"planned_units": planned}))
+def _detail(cards: list[dict[str, Any]], spec: Optional[dict[str, Any]] = DAG, planned: Any = 4,
+            *, readable: bool = True) -> dict[str, Any]:
+    return ws.project_workstream(_facts(cards, spec_text=spec and spec["units"], spec_readable=readable,
+                                        meta={"planned_units": planned}))
 
 
 def _units(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -76,82 +58,6 @@ def _four() -> list[dict[str, Any]]:
             _card("t_cli", "build", "todo", T0 + 1, unit="cli", parents=["t_core"], title="Cli"),
             _card("t_docs", "build", "done", T0 + 2, unit="docs", pr=_pr(3), title="Docs"),
             _card("t_more", "build", "ready", T0 + 3, unit="follow-up", parents=["t_core"], title="Cli")]
-
-
-class TestTaskDag(unittest.TestCase):
-    def test_numbered_mixed_bullets_refs_and_fenced_examples_outside(self):
-        self.assertEqual(deps.parse_task_dag(DAG), [(1, "core", []), (2, "cli", [1]), (3, "docs", [1]),
-                                                    (4, "later", [2, 3])])
-        bullets = _dag("- `a`: x (depends on: none)", "- `b`: y (Depends on: `a`, 1, a)")
-        self.assertEqual(deps.parse_task_dag(bullets), [(1, "a", []), (2, "b", [1])])
-        self.assertEqual(deps.parse_task_dag(MIXED_BULLETS), deps.parse_task_dag(DAG))
-        stars = _dag("* `a`: x (depends on: none)", "* `b`: y (depends on: none)", head="  ## Task DAG (v2)\n")
-        self.assertEqual(deps.parse_task_dag(stars), [(1, "a", []), (2, "b", [])])
-        explicit = _dag("  3. `a`: x (depends on: none)", "  7. `b`: y (depends on: 3)")
-        self.assertEqual(deps.parse_task_dag(explicit), [(3, "a", []), (7, "b", [3])])
-        fenced_heading = "```\n## Task DAG\n- `z`: q (depends on: none)\n```\n" + _dag("- `a`: x (depends on: none)")
-        self.assertEqual(deps.parse_task_dag(fenced_heading), [(1, "a", [])])
-        fenced_after = _dag("- `a`: x (depends on: none)") + "## After\n```\n## Task DAG\n- `z`: q\n```\n"
-        self.assertEqual(deps.parse_task_dag(fenced_after), [(1, "a", [])])
-        self.assertEqual(deps.parse_task_dag(DAG.replace("\n", "\r\n")), deps.parse_task_dag(DAG))
-        self.assertEqual(deps.parse_task_dag(_dag("1. `a`: x (depends on: none)", "10. `b`: y (depends on: 1)")),
-                         [(1, "a", []), (10, "b", [1])])
-
-    def test_any_doubt_rejects_the_whole_plan(self):
-        ok = "1. `a`: x (depends on: none)"
-        bad = {
-            "no section": "# T\n- `a`: x (depends on: none)\n",
-            "level-three heading": _dag(ok, head="### Task DAG\n"),
-            "two sections": _dag(ok) + _dag(ok),
-            "empty section": _dag("", "") + "## Next\n",
-            "prose": _dag("The Units:", ok),
-            "missing clause": _dag(ok, "2. `b`: y"),
-            "no deliverable": _dag(ok, "2. `b`: (depends on: 1)"),
-            "two clauses": _dag(ok, "2. `b`: y (depends on: 1) (depends on: 1)"),
-            "upper-case slug": _dag(ok, "2. `B`: y (depends on: 1)"),
-            "holdout slug": _dag(ok, "2. `holdout`: y (depends on: 1)"),
-            "unquoted slug": _dag(ok, "2. b: y (depends on: 1)"),
-            "numbers mixed with bullets": _dag(ok, "- `b`: y (depends on: 1)"),
-            "indented prose": _dag(ok, "   a note (depends on: 1)", "2. `b`: y (depends on: 1)"),
-            "tabbed prose": _dag(ok, "\ta tabbed note"),
-            "indented heading": _dag(ok, "  ### an indented note"),
-            "trailing prose": _dag(ok, "That is all."),
-            "dedented item": _dag("  " + ok, "2. `b`: y (depends on: 1)"),
-            "indented broken entry": _dag(ok, " 2. `b`: y (depends on: missing)"),
-            "indented valid entry": _dag(ok, " 2. `b`: y (depends on: 1)"),
-            "nested valid entry": _dag(ok, "   2. `b`: y (depends on: 1)"),
-            "nested entry shape": _dag(ok, "   - `b`: y"),
-            "nested clause": _dag(ok, "   - a note (depends on: 1)"),
-            "indented sub-bullet": _dag(ok, "   - a sub-bullet", "2. `b`: y (depends on: 1)"),
-            "indented star and plus": _dag(ok, "   * a note", "   + a note"),
-            "indented numbered note": _dag(ok, "   1) a numbered note"),
-            "tabbed bullet": _dag(ok, "\t- a tabbed note"),
-            **{f"fifth line: {tail}": DAG.replace("## After\n", f"{tail}\n## After\n")
-               for tail in (*MALFORMED_FIFTH, *NOT_ENTRIES, *FENCED)},
-            "fenced only": _dag("```", ok, "```"),
-            "note short of the content column": _dag(ok, "  a lazy note", "2. `b`: y (depends on: 1)"),
-            "duplicate number": _dag(ok, "1. `b`: y (depends on: none)"),
-            "leading zero": _dag(ok, "02. `b`: y (depends on: 1)"),
-            "duplicate slug": _dag(ok, "2. `a`: y (depends on: none)"),
-            "dangling number": _dag(ok, "2. `b`: y (depends on: 3)"),
-            "dangling slug": _dag(ok, "2. `b`: y (depends on: c)"),
-            "empty reference": _dag(ok, "2. `b`: y (depends on: 1,)"),
-            "bad reference": _dag(ok, "2. `b`: y (depends on: #1)"),
-            "self loop": _dag(ok, "2. `b`: y (depends on: 2)"),
-            "cycle": _dag("1. `a`: x (depends on: c)", "2. `b`: y (depends on: 1)", "3. `c`: z (depends on: b)"),
-            "ambiguous number": _dag("1. `2`: x (depends on: none)", "2. `b`: y (depends on: none)",
-                                     "3. `c`: z (depends on: 2)"),
-            "unclosed fence": _dag(ok, "```", "2. `b`: y (depends on: 1)"),
-            "indented level-two heading between entries": _dag(ok, "   ## Notes", "2. `b`: y (depends on: 1)"),
-            "indented level-one heading between entries": _dag(ok, " # Notes", "2. `b`: y (depends on: 1)"),
-            "NUL": _dag(ok + "\0"),
-            "too many": _dag(*(f"{i}. `n{i}`: x (depends on: none)" for i in range(1, deps.MAX_NODES + 2))),
-        }
-        for name, text in bad.items():
-            with self.subTest(name):
-                self.assertIsNone(deps.parse_task_dag(text))
-        self.assertIsNone(deps.parse_task_dag(None))
-        self.assertEqual(deps.parse_task_dag(_dag(ok, "2. `2`: y (depends on: 1)")), [(1, "a", []), (2, "2", [1])])
 
 
 class TestDependencyPlan(unittest.TestCase):
@@ -200,7 +106,7 @@ class TestDependencyPlan(unittest.TestCase):
                 self.assertEqual(_reasons(detail)["Cli"]["kind"], "upstream_unit")  # reasons never need a plan
 
     def test_only_build_stamps_match_and_an_unstamped_build_stays_outside_a_full_match(self):
-        spec = _dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: 1)")
+        spec = definition("core", "cli", dependencies={"cli": ["core"]})
         cards = [_card("t_core", "build", "done", T0, unit="core", pr=_pr(1)),
                  _card("t_cli", "build", "running", T0 + 1, unit="cli", pr=_pr(2)),
                  _card("t_vc", "verify-code", "running", T0 + 2, pr=_pr(5), unit="core"),
@@ -216,7 +122,7 @@ class TestDependencyPlan(unittest.TestCase):
     def test_the_plan_never_reads_planned_units(self):
         cards = [_card("t_a", "build", "running", T0, unit="a", title="A"),
                  _card("t_b", "build", "todo", T0 + 1, unit="b", parents=["t_a"], title="B")]
-        valid = _dag("1. `a`: first deliverable (depends on: none)", "2. `b`: second deliverable (depends on: 1)")
+        valid = definition("a", "b", dependencies={"b": ["a"]})
         reasons = _reasons(_detail(cards, valid, planned=2))
         for planned in (2, None, 1, 3, True, "2"):
             with self.subTest(planned=planned):
@@ -226,16 +132,15 @@ class TestDependencyPlan(unittest.TestCase):
                                  (["card:t_a", "card:t_b"], []))
                 self.assertEqual(ws.summary_of(detail, [])["dependency_plan"], plan)
                 self.assertEqual(_reasons(detail), reasons)
-        dropped = _dag("1. `a`: first deliverable (depends on: none)", "   2. b: second deliverable")
         for planned in (1, 2, None):
-            with self.subTest(dropped=planned):
-                self.assertIsNone(_detail(cards, dropped, planned=planned)["dependency_plan"])
+            with self.subTest(unreadable=planned):
+                self.assertIsNone(_detail(cards, None, planned=planned, readable=False)["dependency_plan"])
 
     def test_no_or_broken_spec_serves_null_plans_and_the_same_reasons(self):
         reasons = _reasons(_detail(_four()))
-        for spec in (None, "", "# T\nno dag\n", DAG.replace("(depends on: 1)", "(depends on: 9)")):
-            with self.subTest(spec=spec):
-                detail = _detail(_four(), spec)
+        for readable in (True, False):
+            with self.subTest(readable=readable):
+                detail = _detail(_four(), None, readable=readable)
                 self.assertIsNone(detail["dependency_plan"])
                 self.assertEqual(_reasons(detail), reasons)
 
@@ -263,7 +168,7 @@ class TestQueueReasons(unittest.TestCase):
                  _card("t_a2", "build", "running", T0 + 1, unit="core", pr=_pr(1), parents=["t_a"]),
                  _card("t_b", "build", "running", T0 + 2, unit="docs", pr=_pr(3)),
                  _card("t_w", "build", "todo", T0 + 3, unit="cli", parents=["t_a", "t_a2"])]
-        detail = _detail(cards, "## Task DAG\n- broken\n")
+        detail = _detail(cards, None, readable=False)
         self.assertIsNone(detail["dependency_plan"])
         self.assertEqual(_reasons(detail)["t_w"], {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#1"]})
         cards[-1]["parents"] = ["t_b", "t_a2", "t_a"]
@@ -443,16 +348,14 @@ class TestRoutes(unittest.TestCase):
         with _seeded() as (home, client):
             self.assertEqual(len(_both(client)[1]["dependency_plan"]["nodes"]), 4)
             other = _both(client, "ws-other")[1]
-            path = seed_plan("ws-dag", _dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: none)",
-                                           "3. `docs`: c (depends on: cli)", "4. `later`: d (depends on: 1)"))
+            path = seed_plan("ws-dag", definition("core", "cli", "docs", "later",
+                                                  dependencies={"docs": ["cli"], "later": ["core"]}))
             summary, detail = _both(client)
             _agree(self, summary, detail)
             self.assertEqual([n["depends_on"] for n in detail["dependency_plan"]["nodes"]], [[], [], [2], [1]])
             self.assertEqual(_both(client, "ws-other")[1]["version"], other["version"])
             original = path.rename(home / "saved.md")
-            for bad in (_dag("1. `core`: a (depends on: none)", "   2. cli: b"), DAG.replace("(depends on: 1)", "(depends on: 2)")):
-                with self.assertRaisesRegex(ValueError, "Task DAG"):
-                    seed_plan("ws-dag", bad)
+            for bad in ("Truncated", original.read_text().replace("Core", "Forged")):
                 path.write_text(bad, encoding="utf-8")
                 summary, detail = _both(client)
                 self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
@@ -465,13 +368,13 @@ class TestRoutes(unittest.TestCase):
     def test_the_strict_list_rule_through_both_reads(self):
         with _seeded() as (home, client):
             full = _both(client)[1]["dependency_plan"]
-            for tail in (*MALFORMED_FIFTH, *NOT_ENTRIES, *FENCED):
-                with self.subTest(tail):
-                    with self.assertRaisesRegex(ValueError, "Task DAG"):
-                        seed_plan("ws-dag", DAG.replace("## After\n", f"{tail}\n## After\n"))
+            for extra in ({"id": "extra"}, DAG["units"][0], {**DAG["units"][0], "id": "extra", "depends_on": ["missing"]}):
+                with self.subTest(extra=extra):
+                    with self.assertRaisesRegex(ValueError, "units"):
+                        seed_plan("ws-dag", {**DAG, "units": [*DAG["units"], extra]})
                     summary, detail = _both(client)  # a refused handoff cannot replace the last valid plan
                     self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (full, full))
-            seed_plan("ws-dag", MIXED_BULLETS)
+            seed_plan("ws-dag", {**DAG, "approach": "Another approach."})
             summary, detail = _both(client)
             _agree(self, summary, detail)
             self.assertEqual(detail["dependency_plan"], full)
@@ -491,8 +394,7 @@ class TestRoutes(unittest.TestCase):
         with _seeded() as (home, client):
             _fixtures()[1]._insert_cards(home / "kanban.db", "ws-dag", [
                 _build("t_a", "aa", "running", 4), _build("t_b", "bb", "done", 5)])
-            seed_plan("ws-dag", _dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: 1)",
-                                    "3. `docs`: c (depends on: 1)"))
+            seed_plan("ws-dag", definition("core", "cli", "docs", dependencies={"cli": ["core"], "docs": ["core"]}))
             summary, detail = _both(client)  # the running outside Unit is served before the done one
             _agree(self, summary, detail)
             outside = detail["dependency_plan"]["outside_unit_keys"]
@@ -500,8 +402,7 @@ class TestRoutes(unittest.TestCase):
             self.assertEqual(outside, [u["key"] for u in detail["units"] if u["key"] in outside])
 
     def test_upstream_reasons_name_their_units_in_the_served_activity_order(self):
-        dag = _dag("1. `first`: a (depends on: none)", "2. `second`: b (depends on: none)",
-                   "3. `child`: c (depends on: 1, 2)")
+        dag = definition("first", "second", "child", dependencies={"child": ["first", "second"]})
         for spec in (None, dag):
             with self.subTest(plan=spec is not None), _home() as home:
                 _fixtures()[1]._insert_cards(home / "kanban.db", "ws-o", [
@@ -540,7 +441,7 @@ class TestRoutes(unittest.TestCase):
             os.symlink(real, path)
             self.assertIsNone(_both(client)[1]["dependency_plan"])
             path.unlink()
-            path.write_bytes(DAG.encode("utf-8").replace(b"none", b"\xff\xfe"))
+            path.write_bytes(real.read_bytes() + b"\xff\xfe")
             self.assertIsNone(_both(client)[1]["dependency_plan"])
             path.unlink()
             path.mkdir()
@@ -1147,7 +1048,7 @@ class TestWarmReuse(unittest.TestCase):
     """Reads of ``ws-dag`` while an earlier one is paused inside its projection (it already took its own plan)."""
 
     def _plan(self, home: Path, units: int) -> None:
-        seed_plan("ws-dag", _dag(*(f"{n}. `unit-{n}`: x (depends on: none)" for n in range(1, units + 1))))
+        seed_plan("ws-dag", definition(*(f"unit-{n}" for n in range(1, units + 1))))
 
     def _read(self, client: Any) -> tuple[dict[str, Any], int]:
         """The detail and how many Workstreams its read projected."""
@@ -1187,14 +1088,19 @@ class TestWarmReuse(unittest.TestCase):
 
     def test_warm_reuse_after_overlap_projects_only_new_plans(self):
         with _seeded() as (home, client):
-            self._read(client)
+            self._plan(home, 1)
+            original, _ = self._read(client)
+            memo.clear()
             late, current, work = self._overlap(home, client)
+            # The late page retains its snapshot but cannot offer to change a superseded plan.
+            self.assertEqual([a["kind"] for a in original["actions"]], ["change_plan"])
+            self.assertEqual(late, {**original, "actions": []})
             (first, n1), (quiet, n2) = self._read(client), self._read(client)
             self._plan(home, 3)
             (changed, n3), (again, n4) = self._read(client), self._read(client)
             self.assertEqual([work, n1, n2, n3, n4], [2, 0, 0, 1, 0])
             self.assertEqual((first, quiet, again), (current, current, changed))
-            for units, body in enumerate((late, current, changed), 1):
+            for units, body in enumerate((original, current, changed), 1):
                 self.assertEqual(len(body["dependency_plan"]["nodes"]), units)
                 memo.clear()
                 self._plan(home, units)

@@ -20,6 +20,10 @@ class PlanRecord:
     decisions: tuple[tuple[Event, Event], ...]
 
     @property
+    def unit_ids(self) -> tuple[str, ...]:
+        return tuple(u["id"] for u in self.submission.data["units"]) if self.submission else ()
+
+    @property
     def direct(self) -> bool:
         return bool(self.request and self.request.data.get("skip_define"))
 
@@ -65,9 +69,11 @@ def governing_plan(events: Sequence[Event]) -> PlanRecord:
         elif submission and event.type == "plan.adopted" and _adopts(event, submission, by_id):
             adoption = event
     subject = submission or returned
-    decisions = tuple((q.asked, q.end) for q in questions(list(events)).values()
-                      if subject and q.asked.seq > subject.seq and q.asked.data["kind"] == "plan"
-                      and q.end and q.end.type == "decision.made" and q.end.actor == "owner")
+    # The terms of a direct owner command live on the decision itself, not on a question.
+    history = questions(list(events))
+    decisions = tuple((terms, end) for end in events
+                      if subject and end.type == "decision.made" and end.actor == "owner" and end.data["kind"] == "plan"
+                      and (terms := history[end.cause].asked if end.cause else end).seq > subject.seq)
     return PlanRecord(origin, request, card_id, submission, adoption, returned, decisions)
 
 
@@ -92,7 +98,8 @@ def _comes_back(events: Sequence[Event], request: Event, data: dict[str, Any]) -
             e.seq > request.seq and e.type == "decision.made" and e.data["option"] == "keep_promise" for e in events):
         return False
     older = next((e.data for e in reversed(before) if e.type == "plan.submitted"), None)
-    return older is not None and all(older[key] == data[key] for key in ("documents", "has_ui"))
+    return older is not None and all(older["documents"][name] == data["documents"][name]
+                                     for name in ("spec.md", "acceptance.md"))
 
 
 def submit(events: Sequence[Event], data: dict[str, Any]) -> list[New]:
@@ -102,8 +109,7 @@ def submit(events: Sequence[Event], data: dict[str, Any]) -> list[New]:
     if plan.submission and plan.submission.data["version"] == data["version"]:
         return []
     if _comes_back(events, plan.request, data):
-        raise ValueError("This is the same plan as the one that was replaced. Write what this Card asks for into `spec.md` and "
-                         "generate `acceptance.md` again. If the plan should stay as it is, block this Card and say why.")
+        raise ValueError("This is the same plan as the one that was replaced. Update `definition.json` for this Card. If the plan should stay as it is, block this Card and say why.")
     writes = [New("plan.submitted", "worker", data, cause=plan.request.id)]
     if not data["waits"]:
         writes.append(New("plan.adopted", "system", {"version": data["version"]}, cause=PREVIOUS))

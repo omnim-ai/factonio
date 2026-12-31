@@ -90,7 +90,7 @@ def rendered_cards() -> dict[str, str]:
           "sha_line": f"- Expected HEAD SHA: `{SHA}`\n", "workstream": "acme-app-w1", "spec_path": spec,
           "design_dir": None}
     judge = {"vendor": "google", "label": "gemini"}
-    cands = [{"slot": s, "vendor": v, "label": v, "task_id": f"t_{s}", "spec_path": f"/a/{s}/spec.md",
+    cands = [{"slot": s, "vendor": v, "label": v, "task_id": f"t_{s}", "definition_path": f"/a/{s}/definition.json",
               "holdout_dir": f"/a/{s}/holdout", "design_dir": f"/a/{s}/design"}
              for s, v in (("A", "openai"), ("B", "anthropic"))]
     common: dict[str, Any] = {"target": "define", "arena_id": "ar_1", "judge": judge, "candidates": cands, "full_repo": "acme/app",
@@ -169,7 +169,7 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
         read = {f: (PLUGIN_ROOT / f).read_text(encoding="utf-8") for f in (
             "skills/define/SKILL.md", "skills/build/SKILL.md", "skills/build/references/workflow-reference.md")}
         for path, needles in {
-            "skills/define/SKILL.md": ("with a concise, complete `summary`",),
+            "skills/define/SKILL.md": ("`summary`",),
             "skills/build/SKILL.md": (
                 "**Visible limitations:** each deliberate shortcut states its limit and when to upgrade (suggested: a "
                 "`shortcut: <the limit>, <when to upgrade>` comment, also under Tradeoffs)",
@@ -188,8 +188,8 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
     def test_rendered_cards_state_binding_outcomes(self):
         cards = rendered_cards()
         expected = {
-            "define": ("non-goals", "verification commands", "`planned_units`", "acceptance criteria",
-                       "never referenced inside `spec.md`"),
+            "define": ("Definition output path", "Hidden Holdout directory", "write `definition.json`",
+                       "Never mention them in the definition.", "validate", "`units[].id`"),
             "retry": ("continues the same Change", "never a second Change for this Unit", "new `head_sha`",
                       "proves red against `origin/main` (`prove-red`)", "never only the Retry delta"),
             "local_only": ("Do NOT run `git push`", "pass at the committed head", "`head_sha`"),
@@ -200,7 +200,7 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
                            "Do not inspect any `holdout/` directory"),
             "behavior_check": ("`verdict: pass|reject|inconclusive`", "reason in `summary`",
                                "exact verified `head_sha`", "NEVER read implementation source code"),
-            "arena_judge": ("Done when:", "EVERY candidate", "`## Arena Synthesis`", "`factonio_log_decision`",
+            "arena_judge": ("Done when:", "EVERY candidate", "`synthesis`", "`factonio_log_decision`",
                             "Do not pick one candidate wholesale"),
             "arena_design_judge": ("preview.html", "Done when:", "`## Arena Synthesis`"),
         }
@@ -254,21 +254,18 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
         for name, body in {**bodies, "soul": soul}.items():
             with self.subTest(surface=name):
                 self.assertEqual(_retired(body), [])
-        self.assertIn("`planned_units`", bodies["define"])
+        self.assertIn("`units[].id`", bodies["define"])
         self.assertIn("checked and not-checked states", bodies["design"])
         self.assertIn("`head_sha`", bodies["quick"])
         self.assertIn("Do not search for or read any `holdout/` files.", bodies["build"])
 
 
-def _define(planned: Any = 1, spec: str = "", **handoff: Any) -> dict[str, Any]:
-    spec = spec or ("# T\n## Goals and acceptance criteria\n- [ ] empty body returns 400\n## Non-goals\n- retries\n"
-                    "## Verification commands\n```bash\ngo test ./...\n```\n## Task DAG\n"
-                    "1. `api-guard`: reject empty bodies (depends on: none)\n")
-    h = {"phase": "define", "spec_path": "spec.md", "holdout_count": 1, **handoff}
-    if planned is not None:
-        h["planned_units"] = planned
-    return {"transcript": "Wrote the specification.",
-            "evidence": {"artifacts": {"spec.md": spec, "holdout/s1.md": "Empty body -> 400."}, "handoff": h}}
+def _define(*units: str, **fields: Any) -> dict[str, Any]:
+    from tests._repo_fixtures import definition
+
+    plan = definition(*units, **fields)
+    return {"transcript": "Wrote the definition.",
+            "evidence": {"artifacts": {"definition.json": json.dumps(plan), "holdout/s1.md": "Add one to zero."}}}
 
 
 def _with_handoff(candidate: dict[str, Any], handoff: Any) -> dict[str, Any]:
@@ -295,53 +292,21 @@ class TestPairedHandoffScenarios(unittest.TestCase):
         return score_rubric_compliance(candidate, phase=phase, expect=expect or None)["verdict"]
 
     def test_define_to_build_handoff(self):
-        two_units = ("# T\n## Goals and acceptance criteria\n- [ ] a\n## Non-goals\n- b\n## Verification commands\n"
-                     "- `cargo test`\n## Task DAG\n1. `core`: x (depends on: none)\n   - sub-note\n"
-                     "2. `cli`: y (depends on: core)\n")
-        indented = _define()["evidence"]["artifacts"]["spec.md"].replace("\n1. `api-guard`", "\n  1. `api-guard`")
-        indented_two = two_units.replace("\n1. ", "\n  1. ").replace("   - sub-note", "     - sub-note\n     note: z")
-        # One Unit holding a heading, a bullet, a paragraph and fenced code; then fenced code after the list, which
-        # is no list item (Code Check t_02df82d9 repro).
-        rich_unit = (_define()["evidence"]["artifacts"]["spec.md"] + "\n   ### Acceptance detail\n"
-                     "   - Empty bodies return 400.\n\n   More prose.\n\n   ```\n   - not a unit\n   ```\n\n"
-                     "```\n1. fenced, not a unit\n```\n")
-        # Markdown outside the counter's supported subset leaves the count unknown, never guessed.
-        quoted = _define(1, _define()["evidence"]["artifacts"]["spec.md"] + "   > - quoted, not a unit\n")
-        linked = _define(1, two_units.replace("\n2. ", "\n\n[core]: ./core.md\n---\n2. "))
-        for label, cand in (("simple", _define()), ("alternative DAG layout and runner", _define(2, two_units)),
-                            ("indented top-level DAG list", _define(1, indented)),
-                            ("indented DAG with a nested item and a note", _define(2, indented_two.replace(
-                                "\n2. ", "\n  2. "))),
-                            ("one Unit with a nested heading, bullet, prose and code", _define(1, rich_unit)),
-                            ("optional acceptance.md skipped", _define(acceptance_path=None))):
-            with self.subTest(acceptable=label):
-                self.assertEqual(self._verdict(cand, "define"), "acceptable")
-        for label, cand in (("planned_units disagrees with the DAG", _define(2)),
-                            ("planned_units disagrees with an indented DAG", _define(2, indented)),
-                            ("nested item counted as a Unit", _define(3, indented_two.replace("\n2. ", "\n  2. "))),
-                            ("nested heading's bullet counted as a Unit", _define(2, rich_unit)),
-                            ("empty handoff", _with_handoff(_define(), {})),
-                            ("planned_units invalid", _define(0)),
-                            ("non-goals dropped", _define(spec=_define()["evidence"]["artifacts"]["spec.md"]
-                                                          .replace("## Non-goals\n- retries\n", "")))):
+        two = _define("core", "cli", dependencies={"cli": ["core"]})
+        for report in (None, {}, {"planned_units": 0}, {"planned_units": 1}):
+            with self.subTest(report=report):
+                self.assertEqual(self._verdict(_with_handoff(two, report), "define"), "acceptable")
+        for label, cand in (("duplicate", _define("core", "core")),
+                            ("empty", _define(units=[])),
+                            ("missing prerequisite", _define("cli", dependencies={"cli": ["missing"]})),
+                            ("cycle", _define("a", "b", dependencies={"a": ["b"], "b": ["a"]})),
+                            ("no criteria", _define(criteria=[])),
+                            ("private path", _define(approach="Read holdout/s1.md."))):
             with self.subTest(not_acceptable=label):
-                self.assertEqual(self._verdict(cand, "define"), "not_acceptable")
-        # An omitted count is no evidence of a match: never acceptable (Unit 2 case g).
-        for label, cand in (("planned_units omitted", _define(None)), ("handoff omitted", _with_handoff(_define(), None)),
-                            ("handoff omitted, indented DAG", _with_handoff(_define(1, indented), None)),
-                            ("indented code after the DAG", _define(1, rich_unit + "\n    1. indented code\n")),
-                            ("a block quote in the DAG", quoted), ("a link definition and a thematic break", linked),
-                            ("the same with the right count", _define(2, linked["evidence"]["artifacts"]["spec.md"]))):
-            with self.subTest(unknown=label):
-                res = score_rubric_compliance(cand, phase="define")
-                self.assertEqual((res["verdict"], res["failed"], res["unknown"]), ("unknown", [], ["task_dag"]))
-        # The stdlib counter needs no Markdown package.
-        with mock.patch.dict(sys.modules, {"markdown_it": None}):
-            for label, cand, verdict in (("simple", _define(), "acceptable"),
-                                         ("nested heading", _define(1, rich_unit), "acceptable"),
-                                         ("quote", quoted, "unknown")):
-                with self.subTest(without_markdown_it=label):
-                    self.assertEqual(self._verdict(cand, "define"), verdict)
+                res = score_rubric_compliance(_with_handoff(cand, {"planned_units": 1}), phase="define")
+                self.assertEqual((res["verdict"], res["failed"]), ("not_acceptable", ["definition"]))
+        del two["evidence"]["artifacts"]["holdout/s1.md"]
+        self.assertEqual(score_rubric_compliance(two, phase="define")["failed"], ["holdout_scenarios"])
 
     def test_build_to_verify_handoff(self):
         for label, cand in (("simple", _verify()),
@@ -434,7 +399,7 @@ class TestContractStrengthAndBudget(unittest.TestCase):
         for skill, text, check, needle, reversal in (
             ("build", build, "complete_in_scope_change", "adds nothing unrequested", "may add unrequested extras"),
             ("build", build, "retry_continues_same_change", "never open a second PR", "open a fresh PR"),
-            ("define", define, "planned_units_match_dag", "matching `spec.md` Units", "independent of `spec.md`"),
+            ("define", define, "typed_units", "only direct prerequisites", "every indirect prerequisite"),
         ):
             with self.subTest(check=check):
                 self.assertEqual(score_skill_contract(skill, text)["failed"], [])

@@ -23,7 +23,6 @@ from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import (
     TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows, complete_define,
-    unstamp_define as unstamp_define,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -36,12 +35,23 @@ from factonio.verification import decision_host as core_dh  # noqa: E402
 from factonio.verification import plan_review as core  # noqa: E402
 from factonio.verification.decision_host import HostFacts  # noqa: E402
 
+from factonio.verification.definition import acceptance_view, decode_definition, specification_view  # noqa: E402
+from tests._repo_fixtures import definition  # noqa: E402
+
 WS = "acme-svc-ledger-migration"
-GOALS = ("## Goals and acceptance criteria\n\n- [ ] Rows move to the new ledger.\n\n### Use cases\n"
-         "- Starting state: an old row. Action: migrate. Expected: the row is in the new ledger.\n\n"
-         "## Non-goals\n\n- No new formats.\n")
-SPEC = f"# Ledger migration\n\n{GOALS}\n## Technical approach\n\nCopy, then switch.\n\n## Verification commands\n\n- Run: `ledger check`\n\n## Task DAG\n\n1. `ledger-copy`: copy rows (depends on: none)\n"
-ACCEPTANCE = f"{GOALS}\n## Verification commands\n\n- Run: `ledger check`\n\n"
+
+
+def migration(approach="Copy, then switch.", **fields):
+    draft = definition("ledger-copy", "ledger-switch", "ledger-ui", "ledger-again", "ledger-nav", "old", "new", "ui",
+                       title="Ledger migration", approach=approach,
+                       **{"non_goals": ["No new formats."], **fields})
+    draft["criteria"][0].update(outcome="Rows move to the new ledger.", checks=["ledger check"], cases=[dict(
+        start="an old row.", action="migrate.", expected="the row is in the new ledger.")])
+    return draft
+
+
+PLAN = decode_definition(json.dumps(migration()).encode())
+SPEC, ACCEPTANCE = specification_view(PLAN), acceptance_view(PLAN)
 
 
 def _files(home: Path) -> dict[str, tuple[int, bytes]]:
@@ -72,17 +82,18 @@ class _Fixture:
         assert result["workstream"] == WS, result
         return str(result["task_id"])
 
-    def write(self, spec: str = SPEC, acceptance: Optional[str] = ACCEPTANCE) -> None:
-        (self.dir / "spec.md").write_text(spec, encoding="utf-8")
-        if acceptance is not None:
-            (self.dir / "acceptance.md").write_text(acceptance, encoding="utf-8")
+    def write(self, **fields: Any) -> None:
+        (self.dir / "definition.json").write_text(json.dumps(migration(**fields)))
 
     def complete(self, card: str, **meta: Any) -> None:
+        if meta.get("has_ui"):
+            path = self.dir / "definition.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "has_ui": True}))
         complete_define(WS, card, **meta)
 
     def revised(self, card: str, approach: str = "Copy, verify, then switch.") -> None:
         """The Define worker answers with another plan. The one that was replaced is not accepted again."""
-        self.write(SPEC.replace("Copy, then switch.", approach))
+        self.write(approach=approach)
         self.complete(card)
 
     def kept(self, name: str) -> Path:
@@ -147,7 +158,7 @@ class _Fixture:
         arena = spawn_arena("acme/svc", WS, "Move the ledger.", target="define", candidate_models=TWO_VENDORS,
                             judge_model="google/gemini-2.5-pro", auto_judge=False)["arena_id"]
         for cand in evaluate_arena(arena_id=arena, workstream=WS)["candidates"]:
-            Path(cand["artifact"]["path"]).write_text(SPEC, encoding="utf-8")
+            Path(cand["artifact"]["path"]).write_text(json.dumps(migration()), encoding="utf-8")
             _complete(cand["task_id"], None)
         return arena, evaluate_arena(arena_id=arena, workstream=WS, spawn_judge=True)["judge"]["task_id"]
 
@@ -240,7 +251,7 @@ class _Fixture:
 
     def build(self, **args: Any) -> dict[str, Any]:
         """A direct `factonio_spawn_build` tool call, with no Define parent."""
-        call = {"repo": "acme/svc", "workstream": WS, "title": "Copy rows", "body": "Copy the rows.", **args}
+        call = {"repo": "acme/svc", "workstream": WS, "unit": "ledger-copy", "title": "Copy rows", "body": "Copy the rows.", **args}
         return dict(json.loads(_tools()["factonio_spawn_build"]["handler"](call)))
 
     def not_ready(self, case: unittest.TestCase, needle: str) -> None:
@@ -275,11 +286,12 @@ class TestPlanCore(DesktopPlanCases):
         with _owner() as fx:
             fx.start()
 
-            def version(request="one", card="t_1", run=1, spec=SPEC, acceptance=ACCEPTANCE, ui=False):
-                return submission_data(WS, request, card, run, spec, acceptance, {"has_ui": ui}, "ask", {})["version"]
+            def version(request="one", card="t_1", run=1, suffix="", **fields):
+                text = json.dumps(migration(**fields)) + suffix
+                return submission_data(WS, request, card, run, text, decode_definition(text.encode()), "ask")["version"]
 
-            versions = [version(), version(request="two"), version(card="t_2"), version(spec=SPEC + "\n"),
-                        version(acceptance=ACCEPTANCE + "\n"), version(ui=True)]
+            versions = [version(), version(request="two"), version(card="t_2"), version(suffix="\n"),
+                        version(approach="Copy only."), version(non_goals=["No audit."]), version(has_ui=True)]
             self.assertEqual(len(set(versions)), len(versions))
             self.assertEqual(version(), version(run=2))
 
@@ -323,7 +335,8 @@ class TestPlanCore(DesktopPlanCases):
             from factonio.orchestrator.plan_submission import submission_data
 
             request = terms_digest(dict(board=board, repo=repo, stream=WS))
-            record = submission_data(WS, request, "t_1", run, text, ACCEPTANCE, {}, "ask", {})
+            raw = json.dumps(migration(text))
+            record = submission_data(WS, request, "t_1", run, raw, decode_definition(raw.encode()), "ask")
             terms = terms_digest(dict(version=record["version"], run_id=record["run_id"], period=period, previous=earlier))
             return core_dh.intent_digest(confirmation(WS, "e_1", choice, "", terms))
         with _owner() as fx:
@@ -524,9 +537,9 @@ class TestPlanCore(DesktopPlanCases):
         for line in ("- Design output directory: `/r/w/design`", "- Spec: `/r/designs/%s`" % key,
                      "text - Design output directory: `/r/designs/%s`" % key, "- Design output directory: `/r/designs/%s/x`" % key):
             self.assertIsNone(core.design_key(line), line)
-        self.assertEqual([core.ui_signal(m) for m in ({}, {"has_ui": None}, {"has_ui": False}, {"has_ui": True},
-                                                      {"has_ui": "false"}, {"has_ui": 0})],
-                         [None, None, False, True, True, True])
+        for invalid in (None, "false", 0):
+            with self.assertRaisesRegex(ValueError, "has_ui"):
+                decode_definition(json.dumps(migration(has_ui=invalid)).encode())
         self.assertEqual(core.stamped_version("# h\n" + core.plan_line("a" * 64, "d_1")), "a" * 64)
         self.assertIsNone(core.stamped_version("text - Approved plan: version `" + "a" * 64 + "`"))
 
@@ -578,11 +591,10 @@ class TestReview(unittest.TestCase):
         with _owner() as fx:
             card = fx.defined()
             seen = [fx.status()["version"]]
-            for pair in ((SPEC.replace("Copy, then switch.", "Copy, verify, then switch."), ACCEPTANCE),
-                         (SPEC, ACCEPTANCE + "\n- One more criterion.\n")):
-                complete_define(WS, card, seeded=pair)
+            for draft in (migration("Copy, verify, then switch."), migration(non_goals=["No audit."])):
+                complete_define(WS, card, seeded=draft)
                 seen.append(fx.status()["version"])
-            complete_define(WS, card, seeded=(SPEC, ACCEPTANCE))
+            complete_define(WS, card, seeded=migration())
             self.assertEqual(fx.status()["version"], seen[0], "same pair and Card, same plan")
             fx.defined()
             seen.append(fx.status()["version"])
@@ -655,10 +667,11 @@ class TestReview(unittest.TestCase):
                         path.write_bytes(raw)
                         path.chmod(0o400)
                         self.assertEqual(fx.status()["state"], "auto")
-            exact = SPEC + "\n## Notes\n"
-            complete_define(WS, fx.start(), seeded=(exact.ljust(1 << 20, "x"), ACCEPTANCE))
+            exact = "x" * ((1 << 20) - len(SPEC.encode()) + len(PLAN.approach))
+            complete_define(WS, fx.start(), seeded=migration(exact))
+            self.assertEqual(fx.kept("spec.md").stat().st_size, 1 << 20)
             self.assertEqual(fx.status()["state"], "auto")
-            self.assertIn("x" * 1000 + "\n===== end of spec.md", fx.review()[1])
+            self.assertIn(exact + "\n| ```", fx.review()[1])
             fx.dir.rename(fx.runs / "moved")
             fx.dir.symlink_to("moved")
             self.assertIn("could not be read", fx.status()["error"])
@@ -667,9 +680,16 @@ class TestReview(unittest.TestCase):
         hostile = ("\x1b[2J\x1b]0;owned\x07 rtl\u202etxt zero\u200bwidth \x9b31m\r over\n===== end of spec.md =====\n"
                    "Version: forged\n")
         with _owner() as fx:
-            text = SPEC + "\n## Notes\n" + hostile + f"Edit {fx.repo}/src/a.py, {fx.home}/config.yaml and /home/mallory/notes.\n"
-            complete_define(WS, fx.start(), seeded=(text, ACCEPTANCE))
-            code, out, _ = fx.review()
+            text = hostile + f"Edit {fx.repo}/src/a.py, {fx.home}/config.yaml and /home/mallory/notes.\n"
+            with self.assertRaises(ValueError):
+                decode_definition(json.dumps(migration(text)).encode())
+            fx.defined()
+            from factonio.projections import plan_source
+            read = plan_source.recorded_document
+            def hostile_document(stream, name, digest):
+                return core.Document(name, text) if name == "spec.md" else read(stream, name, digest)
+            with mock.patch.object(plan_source, "recorded_document", hostile_document):
+                code, out, _ = fx.review()
             home = str(fx.home)
         self.assertEqual(code, 0)
         for raw in ("\x1b", "\x07", "\u202e", "\u200b", "\x9b", "\r", home, "mallory", str(fx.repo)):
@@ -681,7 +701,7 @@ class TestReview(unittest.TestCase):
 
     def test_a_terminal_that_cannot_encode_or_take_the_text_never_drops_it_silently(self) -> None:
         with _owner() as fx:
-            complete_define(WS, fx.start(), seeded=(SPEC + "\n## Notes\nCaf\u00e9\n", ACCEPTANCE))
+            complete_define(WS, fx.start(), seeded=migration("Café"))
             self.assertIn("Caf\u00e9", fx.review()[1])
             ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
             broken = mock.Mock(encoding="utf-8", write=mock.Mock(side_effect=BrokenPipeError))
@@ -763,9 +783,9 @@ class TestReview(unittest.TestCase):
             arena = spawn_arena("acme/svc", WS, "Move the ledger.", target="define", candidate_models=TWO_VENDORS,
                                 judge_model="google/gemini-2.5-pro", auto_judge=False)
             for cand in arena["candidates"]:
-                Path(cand["spec_path"]).write_text(SPEC, encoding="utf-8")
+                Path(cand["definition_path"]).write_text(json.dumps(migration()))
                 _complete(cand["task_id"], None)
-            fx.write(acceptance=None)
+            fx.write(synthesis="Combined the alternatives.")
             fx.not_ready(self, "has not been judged")
             judge = evaluate_arena(arena_id=arena["arena_id"], workstream=WS, spawn_judge=True)["judge"]["task_id"]
             fx.not_ready(self, f"{judge} has not completed")
@@ -775,14 +795,14 @@ class TestReview(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn(f"Define Arena synthesis Card {judge}", out)
             self.assertIn("".join(f"| {line}\n" for line in ACCEPTANCE.splitlines()), out)
-            fx.write(spec="Later draft.", acceptance="Earlier contract.")
+            fx.write(approach="Later draft.", non_goals=["Earlier contract."])
             (fx.dir / "arena" / arena["arena_id"] / "manifest.json").unlink()
             self.assertEqual(fx.review(), (0, out, ""))
 
     def test_a_failed_attempts_documents_are_not_the_completed_runs(self) -> None:
         with _owner() as fx:
             card = fx.start()
-            fx.write(acceptance="Earlier contract.")
+            fx.write(non_goals=["Earlier contract."])
             _complete(card, None)
             _board("UPDATE task_runs SET outcome = 'crashed' WHERE task_id = ?", card)
             _board("UPDATE tasks SET status = 'ready' WHERE id = ?", card)
@@ -854,10 +874,10 @@ class TestCheckpoint(_Refusals):
             evidence = _trail_rows("spawn_build")[0]["evidence"]
             self.assertEqual((evidence["plan_version"], evidence["plan_decision_id"]),
                              (held["version"], approved["decision_id"]))
-            fx.write(spec=SPEC.replace("Copy, then switch.", "Switch first."))
+            fx.write(approach="Switch first.")
             self.assertEqual((pinned.read_text(), stat.S_IMODE(pinned.stat().st_mode)), (SPEC, 0o400))
             self.assertEqual(fx.status()["state"], "approved", "a draft does not change the plan")
-            complete_define(WS, card, seeded=(SPEC.replace("Copy, then switch.", "Switch first."), ACCEPTANCE))
+            complete_define(WS, card, seeded=migration("Switch first."))
             self.assertEqual(fx.status()["state"], "awaiting", "a plan-only submission needs a fresh approval")
             self._no_build(fx, "waits for the owner's approval", unit="ledger-third")
 
@@ -987,9 +1007,9 @@ class TestCheckpoint(_Refusals):
             fx.policy("ask")
             card = fx.defined()
             fx.choose("approve")
-            fx.write(acceptance=ACCEPTANCE + "\n- One more.\n")
+            fx.write(non_goals=["One more."])
             self.assertEqual(fx.status()["state"], "approved")
-            complete_define(WS, card, seeded=(SPEC, ACCEPTANCE + "\n- One more.\n"))
+            complete_define(WS, card, seeded=migration(non_goals=["One more."]))
             self.assertEqual(fx.status()["state"], "awaiting")
             fx.write()
             self.assertEqual(fx.status()["state"], "awaiting")
@@ -1038,7 +1058,7 @@ class TestCheckpoint(_Refusals):
 
         changes: dict[str, Any] = {
             "document": lambda fx: complete_define(WS, fx.question().data["facts"]["card_id"],
-                                                 seeded=(SPEC.replace("Copy, then switch.", "Switch first."), ACCEPTANCE)),
+                                                 seeded=migration("Switch first.")),
             "period": lambda fx: (fx.policy("auto"), fx.policy("ask")),
             "policy": lambda fx: fx.policy("auto"),
             "hold": lambda fx: fx.choose("hold"),
@@ -1343,8 +1363,8 @@ class TestRevision(unittest.TestCase):
             self.assertIn(f"- Revises plan version `{first['version']}` for owner decision `{row['id']}`\n", body)
             self.assertIn("".join(f"> {line}\n" for line in why.split("\n")), body)
             self.assertIn("## Request\nMove the ledger.\n\n## Instructions\n", body)
-            for name in ("spec.md", "acceptance.md"):
-                self.assertIn(f"output path: `{fx.dir / name}`", body)
+            self.assertIn(f"Definition output path: `{fx.dir / 'definition.json'}`", body)
+            self.assertIn(f"Hidden Holdout directory: `{fx.dir / 'holdout'}`", body)
             self.assertNotIn("mend", body.split("## Request")[0], "no Retry amendment stamp")
             from factonio import ledger
             from factonio.ledger.plans import governing_plan
@@ -1501,19 +1521,15 @@ class TestRevision(unittest.TestCase):
                 fx.revised(card)
                 self.assertEqual(fx.status()["state"], "auto" if later[-1] == "auto" else "awaiting")
 
-    def test_delivery_waits_for_open_cards_a_pause_and_a_closed_workstream(self) -> None:
+    def test_delivery_waits_for_a_pause_and_a_closed_workstream_but_not_for_a_build(self) -> None:
         with _owner() as fx:
             fx.defined()
-            build = fx.build()["task_id"]
+            fx.build()
             fx.policy("ask")
             from factonio import ledger
-            answer = fx.request()
-            self.assertEqual(answer["delivery"], "unconfirmed")
-            [waiting] = [e for e in ledger.read(WS) if e.type == "observation.recorded"]
-            self.assertIn(f"Card {build} of this Workstream is still open", waiting.data["progress"]["error"])
-            self.assertEqual(fx.status()["state"], "changes_requested")
-            _board("UPDATE tasks SET status = 'archived' WHERE id = ?", build)
             self.assertEqual(fx.run("pause", WS, "--json")[0], 0)
+            self.assertEqual(fx.request()["delivery"], "unconfirmed")
+            self.assertEqual(fx.status()["state"], "changes_requested")
             fx.deliver()
             self.assertEqual(fx.revisions(), [])
             paused = fx.request()["next_step"]
@@ -1583,8 +1599,7 @@ class TestRevision(unittest.TestCase):
                 started = start_workstream("acme/svc", request, mode="bug", title="Ledger migration", issue_number=472,
                                            escaped_from="t_0ld")
                 workstream, directory = started["workstream"], Path(started["spec_path"]).parent
-                (directory / "spec.md").write_text(SPEC)
-                (directory / "acceptance.md").write_text(ACCEPTANCE)
+                (directory / "definition.json").write_text(json.dumps(migration(regression="Fails on base.", gap_analysis="Missing case.")))
                 complete_define(workstream, started["task_id"])
                 code, out, err = fx.owner("decide", fx.question(workstream).id, "--option", "change_plan", "--note",
                                           "Add a rollback step.", "--json")
@@ -1601,7 +1616,7 @@ class TestRevision(unittest.TestCase):
         with _owner() as fx:
             fx.policy("ask")
             _, judge = fx.arena()
-            fx.write(acceptance=None)
+            fx.write(synthesis="Combined the alternatives.")
             fx.complete(judge)
             sent = fx.request()
             self.assertTrue(sent["ok"], sent)
@@ -1612,10 +1627,11 @@ class TestRevision(unittest.TestCase):
     def test_the_original_request_survives_loss_of_the_card_text(self) -> None:
         with self._reviewable() as fx:
             _board("UPDATE tasks SET body = replace(body, '## Request', '## Lost')")
-            fx.write(spec="Other.", acceptance="Wrong.")
+            fx.write(approach="Other.", non_goals=["Wrong."])
             self.assertTrue(fx.request()["ok"])
             [(_, body)] = fx.revisions()
             self.assertIn("## Request\nMove the ledger.\n", body)
+            self.assertEqual(json.loads((fx.dir / "definition.json").read_text()), migration())
             self.assertEqual(((fx.dir / "spec.md").read_text(), (fx.dir / "acceptance.md").read_text()), (SPEC, ACCEPTANCE))
 
     def test_a_request_leaves_retries_and_every_other_owner_decision_alone(self) -> None:
@@ -1645,12 +1661,13 @@ class TestRevision(unittest.TestCase):
 
 
 class TestIndependentDesign(_Refusals):
-    def _pinned_spec(self) -> Path:
+    def _pinned_spec(self, **fields: Any) -> Path:
         from hashlib import sha256
         from factonio.config.config import contract_version_path
 
-        path = contract_version_path(WS, sha256(SPEC.encode()).hexdigest())
-        self.assertEqual(path.read_bytes(), SPEC.encode())
+        expected = specification_view(decode_definition(json.dumps(migration(**fields)).encode())).encode()
+        path = contract_version_path(WS, sha256(expected).hexdigest())
+        self.assertEqual(path.read_bytes(), expected)
         return path
 
     def _no_design(self, fx: _Fixture, needle: str, **args: Any) -> None:
@@ -1706,7 +1723,7 @@ class TestIndependentDesign(_Refusals):
             card = fx.design(parents=[define])
             body = _get_task(card).body
             self.assertIn(f"- Approved plan: version `{plan['version']}`, owner decision `{plan['decision_id']}`\n", body)
-            pinned = self._pinned_spec()
+            pinned = self._pinned_spec(has_ui=True)
             self.assertIn(f"- Specification: `{pinned}`", body)
             self.assertNotIn(f"`{fx.dir / 'spec.md'}`", body)
             self.assertEqual(_trail_rows("spawn_design")[0]["evidence"]["plan_version"], plan["version"])
@@ -1777,7 +1794,7 @@ class TestIndependentDesign(_Refusals):
             self.assertEqual(self._linked(fx, unit="ledger-ui"), f"Design of {last}", "beside an open earlier Design")
             fx.finish_design(third)
             self.assertEqual(self._linked(fx, unit="ledger-nav"), f"Design of {last}", "after an earlier one finished last")
-            complete_define(WS, "t_replaced", seeded=(SPEC.replace("Copy, then switch.", "One more screen."), ACCEPTANCE), has_ui=True)
+            complete_define(WS, "t_replaced", seeded=migration("One more screen.", has_ui=True))
             self._no_design_yet(fx)
             fx.choose("approve")
             self._design_wait(fx, f"{last} was not made for this exact approved plan")
@@ -1847,8 +1864,8 @@ class TestIndependentDesign(_Refusals):
         with _owner() as fx:
             fx.policy("ask")
             _, judge = fx.arena()
-            self.assertIn("`has_ui`", _get_task(judge).body)
-            fx.write(acceptance=None)
+            self.assertIn("definition.json", _get_task(judge).body)
+            fx.write(synthesis="Combined the alternatives.")
             fx.complete(judge, has_ui=True)
             self.assertEqual(fx.status()["state"], "awaiting", "a Define Arena still produces the plan")
             self._arena_waits(fx)
@@ -1863,7 +1880,7 @@ class TestIndependentDesign(_Refusals):
             def evaluate(arena: dict[str, Any], **args: Any) -> dict[str, Any]:
                 return dict(json.loads(_tools()["factonio_evaluate_arena"]["handler"]({"arena_id": arena["arena_id"], **args})))
             arena = spawn()
-            pinned = f"`{self._pinned_spec()}`"
+            pinned = f"`{self._pinned_spec(has_ui=True, synthesis='Combined the alternatives.')}`"
             for cand in arena["candidates"]:
                 body = _get_task(cand["task_id"]).body
                 self.assertIn(f"- Approved plan: version `{version}`", body)
@@ -1871,7 +1888,7 @@ class TestIndependentDesign(_Refusals):
                 (Path(cand["design_dir"]) / "DESIGN.md").write_text("# Candidate\n", encoding="utf-8")
                 _complete(cand["task_id"], None)
             self._design_wait(fx, "A Design Arena has not been judged yet")
-            complete_define(WS, judge, seeded=(SPEC.replace("Copy, then switch.", "Switch later."), ACCEPTANCE), has_ui=True)
+            complete_define(WS, judge, seeded=migration("Switch later.", has_ui=True, synthesis="Combined the alternatives."))
             def stored() -> dict[str, Any]:  # without the sidecars any SQLite reader may leave
                 return {name: kept for name, kept in _files(fx.home).items() if not name.endswith(("-shm", "-wal"))}
             before, cards = stored(), _task_count()
@@ -1882,7 +1899,7 @@ class TestIndependentDesign(_Refusals):
             fx.choose("approve")
             self.assertIn("were not made for the plan the owner approved", evaluate(arena, spawn_judge=True)["error"])
             self.assertEqual(_task_count(), cards)
-            complete_define(WS, judge, seeded=(SPEC, ACCEPTANCE), has_ui=True)
+            complete_define(WS, judge, seeded=migration(has_ui=True, synthesis="Combined the alternatives."))
             self.assertEqual(fx.choose("approve")["version"], version)
             spawned = evaluate(arena, spawn_judge=True)
             self.assertTrue(spawned["spawned_judge"], spawned)

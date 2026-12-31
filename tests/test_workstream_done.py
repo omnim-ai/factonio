@@ -24,6 +24,7 @@ from factonio.metrics.workstream_closure import (  # noqa: E402
     planned_unit_count,
     workstream_closure,
 )
+from tests._repo_fixtures import definition, seed_plan  # noqa: E402
 from tests.test_orchestrator_unit_guards import REPO, WS, _board, _merged, _register, _rows, _seed  # noqa: E402
 from factonio import ledger  # noqa: E402
 
@@ -182,13 +183,19 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
         from factonio.orchestrator import spawn_build_card, workstream_closure_status
 
         with _home():
-            _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 2}),
-                   ("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
+            _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 1})])
+            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})], body="- Unit: `a`\n")
+            seed_plan(WS, definition("a", "b"), repository=REPO, card="t_plan")
             _merged(5)
             client = _client()
             self.assertEqual(_status(client), ("waiting", "Between units"))
             self.assertFalse(workstream_closure_status(WS)["closed"])
-            res = spawn_build_card(REPO, WS, "B", "Unit B")  # the next planned unit needs no override
+            # A landed Unit outside this plan cannot take B's place, even at the exact planned count.
+            _seed([("t_extra", "[implement] Extra", WS, "done", {"pr_number": 7, "repo": REPO})], body="- Unit: `extra`\n")
+            _merged(7)
+            self.assertEqual(_status(client), ("waiting", "Between units"))
+            self.assertFalse(workstream_closure_status(WS)["closed"])
+            res = spawn_build_card(REPO, WS, "B", "Unit B", unit="b")  # the next planned unit needs no override
             self.assertNotIn("closed_workstream_override", _rows("spawn_build", WS)[0]["evidence"])
             _finish(res["task_id"], 6)
             _merged(6)
@@ -375,7 +382,9 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
         }
         for name, (cards, merged, investigation) in states.items():
             with self.subTest(state=name), _home() as home:
-                _seed(cards)
+                _seed(cards, body="- Unit: `a`\n" if name == "planned_reached" else "")
+                if name == "planned_reached":
+                    seed_plan(WS, definition("a"), repository=REPO, card="t_plan")
                 if merged:
                     _merged(5)
                 if investigation:

@@ -279,20 +279,11 @@ def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
     card = define_guardrails.load_define_card(card_id)
     if card is None or not card.factory:
         return None
-    if card.arena:
-        from ..orchestrator.plan_submission import synthesis
-        result = synthesis(card)
-        if result is None:
-            return None
-        card, state = result
-    else:
-        state = define_guardrails.read_handoff_state(card)
+    state = define_guardrails.read_handoff_state(card)
     failures = define_guardrails.define_handoff_failures(card, state)
     if failures:
         return {"action": "block", "message": define_guardrails.handoff_message(failures)}
-    if not card.generated and card.mode != define_guardrails.INVESTIGATE_MODE:
-        return {"action": "block", "message": "The plan could not be recorded. Define must generate its Acceptance Contract."}
-    if card.mode == define_guardrails.INVESTIGATE_MODE:
+    if card.mode == define_guardrails.INVESTIGATE_MODE or card.arena == "candidate":
         return None
     return _submit_define(card, state, args)
 
@@ -306,7 +297,7 @@ def _submit_define(card: define_guardrails.DefineCard, state: Any, args: Any) ->
     if not isinstance(metadata, dict):
         return {"action": "block", "message": "BLOCKED: kanban_complete metadata must be a JSON object."}
     try:
-        record_plan(card, state, metadata, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
+        record_plan(card, state, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
     except StateUnknown:
         reason = "The Workstream record is unavailable. Try again when it can be read and written."
     except ValueError as exc:

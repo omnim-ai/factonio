@@ -2175,8 +2175,8 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
                "request": "x", "mode_section": "", "escaped_from": None, "escape_prefix": "", "short_title": "x"}
         _, body = _build_define_card(ctx, mode="feature", spec_path=Path("/s/spec.md"), holdout_dir=Path("/h/holdout"),
                                      report_path=None, acceptance_path=Path("/s/acceptance.md"))
-        self.assertIn("A multi-unit Task DAG (>1 unit) puts each unit's scenarios in `/h/holdout/<unit-slug>/`", body)
-        self.assertIn("`units[].slug`) so Behavior Check scopes to that unit", body)
+        self.assertIn("For multiple Units put each Unit's scenarios in `/h/holdout/<unit-id>/` (matching `units[].id`)", body)
+        self.assertIn("for one Unit keep them flat", body)
         self.assertIn("Hidden scenarios are prose `.md` files only, never executable scripts", body)
         self.assertNotIn("prefers executable", body)
 

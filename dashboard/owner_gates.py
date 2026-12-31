@@ -44,6 +44,10 @@ _RESPONSES: dict[int | str, dict[str, Any]] = {code: {"model": _schemas.V2Error}
 _RESPONSES[200] = _RESPONSES[201] = {"model": _schemas.DecideResponse}
 
 
+_plans = importlib.import_module(f"{_PKG}.orchestrator.plan_questions")
+plan_offer = _decisions.offered_plan_change
+
+
 def read_question(question_id: str) -> dict[str, Any]:
     try:
         data = _decisions.read_question(question_id)
@@ -67,8 +71,28 @@ def decide(request: Request, response: Response, caller: Any = _OWNER, payload: 
         note = body.get("note", "")
         if "\0" in note:
             raise validation.unprocessable("A note cannot contain NUL.")
+    return _record(response, caller, stream, body["question"], body["option"], note, body["digest"])
+
+
+@router.post("/v2/plan/change", status_code=201, responses=_RESPONSES)
+@documents_body(_schemas.PlanChangeRequest)
+def change_plan(request: Request, response: Response, caller: Any = _OWNER, payload: Any = _BODY) -> dict[str, Any]:
+    """Return a governing plan to Define without opening a question."""
+    v2_query(request, ())
+    with as_v2_error():
+        body = validation.require_json_object(payload)
+        if not body.get("note") or isinstance(body["note"], str) and not body["note"].strip():
+            raise validation.unprocessable(_plans.PLAN_NOTE_NEEDED)
+        validation.validate_action_body(_schemas.PlanChangeRequest, body, "workstream, version, note and confirmed: true")
+        stream = validation.validate_workstream_slug(body["workstream"])
+        if "\0" in body["note"]:
+            raise validation.unprocessable("A note cannot contain NUL.")
+    return _record(response, caller, stream, "", "change_plan", body["note"], body["version"])
+
+
+def _record(response: Response, caller: Any, stream: str, question: str, option: str, note: str, digest: str) -> dict[str, Any]:
     try:
-        result = _decisions.decide(stream, body["question"], body["option"], note, body["digest"], caller)
+        result = _decisions.decide(stream, question, option, note, digest, caller)
     except PermissionError:
         raise v2_error(403, "forbidden", OWNER_ONLY) from None
     except _decisions.NoteNeeded as exc:

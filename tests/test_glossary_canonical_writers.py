@@ -102,8 +102,10 @@ class TestCanonicalCardWriters(unittest.TestCase):
                     [row] = _rows(res["workstream"], "start_workstream")
                     self.assertEqual(row["phase"], "define")
                     if kind != "investigate":
-                        self.assertIn(f"- Specification output path: `{res['spec_path']}`\n", task["body"])
-                        self.assertIn(f"- Acceptance Contract output path: `{res['acceptance_path']}`\n", task["body"])
+                        target = Path(res["spec_path"]).with_name("definition.json")
+                        self.assertIn(f"- Definition output path: `{target}`\n", task["body"])
+                        for view in ("Specification", "Acceptance Contract"):
+                            self.assertNotIn(f"- {view} output path:", task["body"])
                         self.assertIn("- Hidden Holdout directory: `", task["body"])
 
     def test_spawned_build_and_design_cards(self):

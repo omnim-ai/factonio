@@ -130,6 +130,21 @@ class TestAskingForWork(PromiseCase):
         self.refused(j.spawn_build(unit="value"), "plan being revised")
         self.assertNotIn("build", j.roles())
 
+    def test_s4_the_owner_changes_their_mind_about_a_plan_that_nobody_had_to_approve(self) -> None:
+        with world() as w:
+            j = w.start(mode="feature")
+            self.assertTrue(j.define()["ok"])
+            w.tick()
+            self.assertEqual(w.waiting(), [], "plans are approved automatically here")
+            self.assertTrue(w.offers(j.id, "plan in force")["change"].press("Make it nine.").taken)
+            w.tick()
+            self.assertFalse(j.spawn_build(unit="value").get("ok"), "the plan they no longer want is not built")
+            self.assertIn("Make it nine.", j.reads("define"))
+            self.assertTrue(j.define(9, goal="app.VALUE is 9.")["ok"])
+            w.tick()
+            self.assertTrue(j.spawn_build(unit="value")["ok"])
+            self.assertIn("app.VALUE is 9.", j.reads("build"))
+
     def test_s5_r17_where_plans_wait_an_approved_plan_still_waits_for_its_design(self) -> None:
         w = self.world()
         self.plans_wait(w)

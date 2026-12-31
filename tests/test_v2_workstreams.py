@@ -24,7 +24,7 @@ from unittest import mock
 
 from tests import _review
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
-from tests._repo_fixtures import published_bases
+from tests._repo_fixtures import _register, definition, published_bases, seed_plan
 from tests.test_v2_foundation import _design_question
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -324,8 +324,7 @@ class TestStatusAndActions(unittest.TestCase):
         self.assertEqual(ws.project_workstream(_facts([_card("t_d", "define", "done", T0)]))["status"], "waiting")
         queued = ws.project_workstream(_facts([_card("t_b1", "build", "ready", T0, pr=_pr())]))
         self.assertEqual(queued["status"], "waiting")
-        from factonio.projections.dependencies import plan_units
-        units = plan_units("## Task DAG\n1. `core`: API (depends on: none)\n2. `docs`: Guide (depends on: 1)\n")
+        units = definition("core", "docs", dependencies={"docs": ["core"]})["units"]
         planned = ws.project_workstream(_facts(_verified_pr_unit(), spec_text=units, meta={
             "planned_units": 99, "merged_prs": [{"repo": "acme/api", "number": 7}]}))
         self.assertEqual((planned["status"], planned["planned_units"], planned["done_units"]), ("waiting", 2, 1))
@@ -1383,12 +1382,14 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
     def test_merged_pr_fixture_is_done_with_a_passing_merge_gate_stage(self):
 
         with _home() as home:
+            _register(home, "omnim-ai/factonio")
+            seed_plan("ws-pr152", definition("retry"), repository="omnim-ai/factonio", card="t_d")
             pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 152}
             _fixtures()[1]._insert_cards(home / "kanban.db", "ws-pr152", [
                 {"id": "t_d", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": -5,
                  "meta": {"planned_units": 1}},
                 {"id": "t_i", "title": "[build] Retry 1", "status": "done", "skill": "factonio:build", "offset": 0,
-                 "meta": pr_meta},
+                 "body": "- Unit: `retry`\n", "meta": pr_meta},
                 {"id": "t_c", "title": "[verify:code] #152", "status": "done", "skill": "factonio:verify-code",
                  "offset": 10, "meta": {"verdict": "pass"}},
             ], links=[("t_i", "t_c")])

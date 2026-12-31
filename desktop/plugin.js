@@ -2866,7 +2866,7 @@ function receiptOf(kind, result) {
     return "Queued, not landed yet";
   if (kind === "land_change" && r.merged === true)
     return "Landed";
-  if (kind === "decide")
+  if (kind === "decide" || kind === "change_plan")
     return decisionReceipt(r.decision_id, r.message);
   const said = typeof r.message === "string" ? r.message.trim().replace(/\.$/, "") : "";
   return said === "" ? "Recorded" : said;
@@ -2882,7 +2882,7 @@ function announce(action, receipt, result) {
   if (SELF_ANNOUNCED_ACTIONS.has(action.kind))
     return;
   const delivery = isRecord(result) ? result["delivery"] : null;
-  if (isOwnerGate(action))
+  if (isOwnerGate(action) || action.kind === "change_plan")
     host.notify({ kind: delivery === "pending" || delivery === "refused" ? "warning" : "success", message: `${action.label} · ${receipt}` });
   else
     host.notify({ kind: receipt.startsWith("Queued") ? "info" : "success", message: `${action.label} · ${receipt.startsWith("Queued") ? receipt : "done"}` });
@@ -22126,48 +22126,55 @@ function WorkUnits({ view, detail, ...p }) {
 // src/desktop/views/workstreams/BeforeBuild.tsx
 import { jsx as jsx80, jsxs as jsxs73, Fragment as Fragment23 } from "react/jsx-runtime";
 function Step({ ctx, detail, step, place, actions }) {
+  const changes = step.phase === "define" ? detail.actions.filter((a) => a.kind === "change_plan") : [];
   const decides = step.phase === "design" && actions.some((a) => a.enabled && a.kind === "decide");
   const receipt = useDesignReceipt(ctx, detail.workstream, step);
   const open = place.fold(step.phase) ?? (decides || receipt !== undefined);
   const ref = useFocusWhen(open && place.link?.stage === step.phase ? place.link : undefined);
-  return /* @__PURE__ */ jsx80("div", {
+  return /* @__PURE__ */ jsxs73("div", {
     ref,
     className: "fc2-wfold",
     tabIndex: -1,
     role: "group",
     "aria-label": step.label,
     "data-section": step.phase,
-    children: /* @__PURE__ */ jsx80(Disclosure, {
-      id: `fc2-before-${step.phase}`,
-      open,
-      onToggle: () => place.onFold(step.phase, !open),
-      summary: /* @__PURE__ */ jsxs73(Fragment23, {
-        children: [
-          /* @__PURE__ */ jsx80("span", {
-            className: "fc2-spine",
-            children: /* @__PURE__ */ jsx80(FramingGlyph, {
-              status: step.status
-            })
-          }, "g"),
-          /* @__PURE__ */ jsx80("span", {
-            className: "fc2-wfold-title",
-            children: step.label
-          }, "t"),
-          /* @__PURE__ */ jsx80("span", {
-            className: "fc2-wrow-n",
-            children: /* @__PURE__ */ jsx80(FramingSub, {
-              step
-            })
-          }, "s")
-        ]
+    children: [
+      /* @__PURE__ */ jsx80(Disclosure, {
+        id: `fc2-before-${step.phase}`,
+        open,
+        onToggle: () => place.onFold(step.phase, !open),
+        summary: /* @__PURE__ */ jsxs73(Fragment23, {
+          children: [
+            /* @__PURE__ */ jsx80("span", {
+              className: "fc2-spine",
+              children: /* @__PURE__ */ jsx80(FramingGlyph, {
+                status: step.status
+              })
+            }, "g"),
+            /* @__PURE__ */ jsx80("span", {
+              className: "fc2-wfold-title",
+              children: step.label
+            }, "t"),
+            /* @__PURE__ */ jsx80("span", {
+              className: "fc2-wrow-n",
+              children: /* @__PURE__ */ jsx80(FramingSub, {
+                step
+              })
+            }, "s")
+          ]
+        }),
+        children: /* @__PURE__ */ jsx80(FramingPanel, {
+          ctx,
+          detail: { ...detail, actions: [...actions] },
+          step,
+          item: undefined
+        })
       }),
-      children: /* @__PURE__ */ jsx80(FramingPanel, {
+      changes.length > 0 ? /* @__PURE__ */ jsx80(Actions, {
         ctx,
-        detail: { ...detail, actions: [...actions] },
-        step,
-        item: undefined
-      })
-    })
+        actions: changes
+      }, "plan") : null
+    ]
   });
 }
 var BeforeBuild = ({ steps, ...p }) => /* @__PURE__ */ jsxs73("section", {
@@ -23041,7 +23048,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
   const steps = framingOf(detail);
   const unlisted = useUnlisted(ctx, detail.workstream, [...detail.units, ...steps].map((u) => u.need?.item_id), settled);
   const { unread, unsure } = useAskState(ctx, null, unlisted);
-  const rest = unoffered(detail.actions, asks.listed);
+  const rest = unoffered(detail.actions.filter((a) => a.kind !== "change_plan"), asks.listed);
   const inDesign = (a) => a.kind === "decide" && steps.some((s) => s.phase === "design" && s.status === "awaiting");
   const asked = asks.listed.length > 0;
   const calm = !asked && !unsure && asks.quiet.length === 0 && !rest.some((a) => a.enabled) && !UNSETTLED.has(detail.tone);

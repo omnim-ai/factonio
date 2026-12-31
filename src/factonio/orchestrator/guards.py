@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, holdout_dir_path, list_repos
-from ..metrics import card_scope, define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
+from ..metrics import card_scope, merged_prs_from_trail, workstream_modes_from_trail
 from .. import ledger
+from ..ledger.plans import governing_plan
 from ..foundation.host_bindings import CardFence
 from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_calling_session_id, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
@@ -28,8 +29,9 @@ from ..verification.findings_ledger import (
     GROUP_OPEN_CODE, build_findings_ledger, has_build_card, ledger_groups, open_non_code_only,
     render_findings_ledger, review_reports, unfinished_verify_cards, unit_builds,
 )
+from ..verification.definition import Definition
 from ..verification.retry_assessment import (
-    promise_digest, promise_sections, AmendmentStamps, decided_assessment, decision_effect, early_wait,
+    promise_digest, promise_text, AmendmentStamps, decided_assessment, decision_effect, early_wait,
     promise_approved, render_fix_inventory, render_owner_direction, repeated_blockers, stamp_repeated_blockers,
 )
 from ..verification.review_correction import ReviewTarget
@@ -117,7 +119,8 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
         db_path=trail_db,
     ).get(workstream, [])
     report_exists = mode == "investigate" and report_file_exists(workstream, report_path)
-    closure = workstream_closure(mode, cards, merged, planned_units=define_planned_units((tasks, runs), mode),
+    required = governing_plan(ledger.read(workstream)).unit_ids
+    closure = workstream_closure(mode, cards, merged, planned_units=len(required) or None, required_units=required,
                                  marks=workstream_closure_marks_from_trail([workstream], db_path=trail_db).get(workstream),
                                  report_exists=report_exists)
     return {"ok": True, "workstream": workstream, "mode": mode, **closure, "closed_reason": closure["reason"],
@@ -341,25 +344,19 @@ def keep_wait(board: Optional[str], card: Mapping[str, Any], repeats: list[str])
 PRIVATE_PROMISE = "The changed promise cannot be shown in full. Remove private details before requesting approval."
 
 
-def public_promise(spec: str) -> str | None:
+def public_promise(spec: Definition) -> str | None:
     """Return only a promise that can be shown verbatim. Approval must never cover hidden text."""
     from ..ledger.events import stored_text
 
-    try:
-        shown = "\n\n".join("\n".join(part) for part in promise_sections(spec))
-    except ImportError:
-        return None
+    shown = promise_text(spec)
     return shown if stored_text(shown, "system") == shown else None
 
 
 def promise_change_allowed(card_id: str, workstream: str, unit: Optional[str],
-                           stamps: Optional[AmendmentStamps], spec: Optional[str]) -> bool:
-    if stamps is None or stamps.digest is None or not spec:
+                           stamps: Optional[AmendmentStamps], spec: Definition) -> bool:
+    if stamps is None or stamps.digest is None:
         return False
-    try:
-        proposed = promise_digest(spec)
-    except ImportError:
-        return False
+    proposed = promise_digest(spec)
     return promise_approved(ledger.read(workstream), card_id=card_id, workstream=workstream, unit=unit,
                             digest=stamps.digest, proposed=proposed)
 

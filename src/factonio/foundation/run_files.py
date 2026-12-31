@@ -190,16 +190,6 @@ def _settled_entries(parent: int, name: str, top: int) -> Optional[Scenarios]:
     return tuple(entries) if same else None
 
 
-def read_public_pair(directory: Path) -> tuple[tuple[Optional[str], str], tuple[Optional[str], str], Scenarios]:
-    """`spec.md` and `acceptance.md` of the run ``directory`` as one state (`read_public_document`), and its
-    `private_names`."""
-    entries = private_names(directory / "holdout")
-    spec, acceptance = (read_public_document(directory, name) for name in ("spec.md", "acceptance.md"))
-    if read_public_document(directory, "spec.md") != spec:
-        spec = None, "changed while it was read"
-    return spec, acceptance, entries
-
-
 def replace_public_document(directory: Path, name: str, text: str, current: Callable[[], bool]) -> None:
     """`replace_public_documents` of the one document ``name``, which is atomic."""
     replace_public_documents(directory, {name: text}, current)

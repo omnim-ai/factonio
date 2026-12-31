@@ -21,6 +21,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
+from .. import ledger
 from ..config.config import infer_model_vendor
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
@@ -32,6 +33,7 @@ from ..foundation.store_kanban import (
     query_workstreams_cards,
     read_snapshot,
 )
+from ..ledger.plans import PlanRecord, governing_plan
 from ..trail import merge_live_gates, workstream_closure_marks_from_trail
 from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 from ..foundation.validators import is_full_sha
@@ -260,12 +262,6 @@ def _open_ro_safe(db_path: Optional[Path]) -> Optional[sqlite3.Connection]:
         return None
 
 
-def _header_or_body(task: dict[str, Any], memo: Optional[CardMemo]) -> Any:
-    """The card's memoized header (stamp parsers cut it to itself), else its body."""
-    header = header_once(task, memo)
-    return task.get("body") if header is None else header
-
-
 def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo] = None
                   ) -> dict[str, Any]:
     pr, local_target = targets_once(task, runs, memo)
@@ -281,7 +277,7 @@ def _unit_projection(
     max_retries: Optional[int],
     merged_prs: Sequence[Mapping[str, Any]],
     memo: Optional[CardMemo] = None,
-    planned_units: Optional[int] = None,
+    required_units: tuple[str, ...],
     marks: Optional[Mapping[str, Any]] = None,
     inputs_sink: Optional[dict[str, Any]] = None,
     records: RetryRecords,
@@ -294,8 +290,8 @@ def _unit_projection(
         return {"closed": False, "closed_reason": None, "waiting_reason": None, "units": {},
                 **({"retry_explanation": unknown_explanation()} if explain else {})}
     rows, runs = with_units(snapshot[0], memo), snapshot[1]
-    inputs: dict[str, Any] = {"mode": mode, "cards": rows, "merged_prs": merged_prs, "planned_units": planned_units,
-                              "marks": marks, "report_exists": report_exists}
+    inputs: dict[str, Any] = {"mode": mode, "cards": rows, "merged_prs": merged_prs, "marks": marks,
+                              "planned_units": len(required_units) or None, "required_units": required_units, "report_exists": report_exists}
     closure = workstream_closure(**inputs)
     if inputs_sink is not None:
         inputs_sink.update(inputs, cards=[{**row, "runs": runs.get(row["id"], [])} for row in rows])
@@ -320,21 +316,6 @@ def _workstream_card_mode(snapshot: WorkstreamSnapshot, page_mode: Optional[Mapp
     return next(iter(_stamp_card_modes(live_newest_first, runs, memo).values()), {})
 
 
-def define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str], memo: Optional[CardMemo] = None
-                          ) -> Optional[int]:
-    """``planned_units`` from the latest done canonical (non-Arena-candidate) ``define`` card's latest run;
-    ``None`` fails closed (unreadable snapshot, ``investigate``, or an absent / non-positive-int value)."""
-    if snapshot is None or mode == "investigate":
-        return None
-    rows, runs_by_task = snapshot
-    row = next((r for r in reversed(rows) if r.get("status") == "done" and classify_phase(r) == "define"
-                and (parse_arena_tag(_header_or_body(r, memo)) or {}).get("role") != "candidate"), None)
-    runs = runs_by_task.get(row["id"], []) if row is not None else []
-    if not runs:
-        return None
-    return positive_int(parse_json_dict(runs[-1].get("metadata")).get("planned_units"))
-
-
 GateTargets = dict[str, list[dict[str, Any]]]
 ClosureInputs = dict[str, dict[str, Any]]
 
@@ -352,6 +333,7 @@ def _resolve_workstreams(
     gate_targets: Optional[GateTargets] = None,
     trail_conn: Optional[sqlite3.Connection] = None,
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
+    plans: Mapping[str, PlanRecord] | None = None,
     memo: Optional[CardMemo] = None,
     closure_inputs: Optional[ClosureInputs] = None,
     explained: Optional[str] = None,
@@ -394,6 +376,9 @@ def _resolve_workstreams(
     governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db, **lent)
     marks = workstream_closure_marks_from_trail(workstream_ids, db_path=trail_db, **lent)
     live = _facade().read_live_check_progress(workstream_ids) if live_checks is None else live_checks
+    if plans is None:
+        histories = ledger.histories("plan.submitted") if workstream_ids else {}
+        plans = {ws: governing_plan(histories.get(ws, [])) for ws in workstream_ids}
     page_by_workstream: dict[Any, list[Mapping[str, Any]]] = {}
     for c in cards:
         page_by_workstream.setdefault(c.get("workstream"), []).append(c)
@@ -418,10 +403,11 @@ def _resolve_workstreams(
         )
         entry["merged_prs"] = merged.get(workstream, [])
         entry["mechanical_verifications"] = merge_live_gates(gates.get(workstream, []), live.get(workstream, []))
-        entry["planned_units"] = define_planned_units(snapshot, mode, memo)
+        required = plans[workstream].unit_ids if snapshot is not None else ()
+        entry["planned_units"] = len(required) or None
         entry.update(_unit_projection(
             snapshot, mode=mode, report_exists=entry["report_exists"], max_retries=entry["max_retries"],
-            merged_prs=entry["merged_prs"], memo=memo, planned_units=entry["planned_units"], marks=marks.get(workstream), records=records,
+            merged_prs=entry["merged_prs"], memo=memo, required_units=required, marks=marks.get(workstream), records=records,
             explain=workstream == explained, inputs_sink=None if closure_inputs is None else closure_inputs.setdefault(workstream, {}),
         ))
         rows = governing.get(workstream, [])
@@ -485,6 +471,7 @@ def _load_thread_cards(
     conn: Optional[sqlite3.Connection] = None,
     trail_conn: Optional[sqlite3.Connection] = None,
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
+    plans: Mapping[str, PlanRecord] | None = None,
     closure_inputs: Optional[ClosureInputs] = None, explain: bool = False,
 ) -> Loaded:
     """``({cards, counts}, workstreams, workstream ids, run starts, complete live cards per workstream)`` read over
@@ -518,7 +505,7 @@ def _load_thread_cards(
     metas = _resolve_workstreams(
         workstream_ids, card_modes, records, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
         snapshots=snapshots, gate_targets=gate_targets, trail_conn=trail_conn, live_checks=live_checks, memo=memo,
-        closure_inputs=closure_inputs, explained=workstream if explain else None)
+        plans=plans, closure_inputs=closure_inputs, explained=workstream if explain else None)
     return result, metas, workstream_ids, run_starts, complete
 
 
@@ -536,6 +523,7 @@ def thread_cards(
     conn: Optional[sqlite3.Connection] = None,
     trail_conn: Optional[sqlite3.Connection] = None,
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
+    plans: Mapping[str, PlanRecord] | None = None,
     summary_keys: Optional[dict[str, WorkstreamKeys]] = None,
     summary_unread: Optional[set[str]] = None,
     status_shares: Optional[dict[str, StatusShare]] = None,
@@ -562,7 +550,7 @@ def thread_cards(
     result, metas, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
         trail_db=trail_db, gate_targets=gate_targets, workstreams=workstreams, conn=conn, trail_conn=trail_conn,
-        live_checks=live_checks, closure_inputs=closure_inputs, explain=explain,
+        live_checks=live_checks, plans=plans, closure_inputs=closure_inputs, explain=explain,
     )
     for card in result["cards"]:
         card["workstream_mode"] = (metas.get(str(card.get("workstream") or "")) or {}).get("mode")

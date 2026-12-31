@@ -21,17 +21,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..foundation.git_cli import clean_git_env, parse_status_z, run_git_ro
-from ..foundation.run_files import (
-    DocumentChanged, is_public_document, observe_public_document, private_names, read_public_pair, scan_scenarios,
-)
+from ..foundation.run_files import private_names, read_public_document
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import SPEC_MODES, contains_holdout_reference
-from ..verification.define_outputs import (
-    ACCEPTANCE_MISSING, CONTRACT_STAMP_INVALID, INVESTIGATE_MODE, DefineCard, HandoffState, contract_failures,
-    define_card_from_row, spec_failures, use_case_failures,
-)
+from ..verification.define_outputs import INVESTIGATE_MODE, DefineCard, HandoffState, define_card_from_row, references_scenarios
+from ..verification.definition import Definition, DefinitionRefused, decode_definition, specification_view
 from ..verification.retry_assessment import promise_changed_failures, promise_digest
-from ..verification.use_cases import LINE_BREAK_RE
 from .guards import PRIVATE_PROMISE, promise_change_allowed, public_promise
 
 _SAFE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
@@ -81,22 +76,21 @@ clear_define_card_cache = _cached_define_card.cache_clear
 def private_promise_refusal(card_id: str) -> Optional[str]:
     """Do not let an amendment stop on a question the owner cannot read. Leaves the cached Card to the guards that own it."""
     card = _read_define_card(str(resolve_kanban_db_path()), card_id)
-    if card and card.amendment and card.amendment.digest and card.spec_path:
-        text = _read_text(card.spec_path)
-        if text and promise_digest(text) != card.amendment.digest and public_promise(text) is None:
+    if card and card.amendment and card.amendment.digest and card.primary_path:
+        try:
+            _, definition = read_definition(card.primary_path.parent)
+        except DefinitionRefused:
+            return PRIVATE_PROMISE
+        if promise_digest(definition) != card.amendment.digest and public_promise(definition) is None:
             return PRIVATE_PROMISE
     return None
 
 
-# --- pure handoff checks ----------------------------------------------------------------------------------------
-
-
 def _undeclared(card: DefineCard) -> bool:
     if card.mode == INVESTIGATE_MODE:
-        return card.report_path is None
-    if card.mode in SPEC_MODES:
-        return None in (card.spec_path, card.acceptance_path, card.scenario_dir)
-    return True
+        return card.primary_path is None
+    return (card.mode not in SPEC_MODES or not card.primary_path or card.primary_path.name != "definition.json"
+            or not card.scenario_dir)
 
 
 def _is_prose(rel: str, kind: str) -> bool:
@@ -121,19 +115,18 @@ def _not_prose_line(bad: list[tuple[str, str]]) -> str:
     return f"scenarios_not_prose: {len(bad)} {verb} not a prose .md file ({shown})."
 
 
-def _document_failures(card: DefineCard, scenario_dir: Path, state: HandoffState) -> list[str]:
-    """What is wrong with `spec.md` and `acceptance.md`: as one generated pair on a stamped Card, else each by itself."""
-    promise = promise_changed_failures(card.amendment_stamped, card.amendment, state.spec_text, approved=state.promise_approved)
-    if promise and state.spec_text and public_promise(state.spec_text) is None:
-        promise = ["promise_changed: " + PRIVATE_PROMISE]
-    if card.generated:
-        assert card.spec_path is not None and state.contract is not None  # `read_handoff_state` reads it for this Card
-        spec, acceptance, entries = state.contract
-        return contract_failures(spec, acceptance, card.spec_path.parent / "holdout", entries) + promise
-    failures = spec_failures(scenario_dir, state) + promise
-    if state.acceptance_text is None:
-        return [*failures, ACCEPTANCE_MISSING]
-    return failures + use_case_failures("acceptance.md", state.acceptance_text)
+def _document_failures(card: DefineCard, state: HandoffState) -> list[str]:
+    definition = state.definition
+    if not definition:
+        return [state.problem or "definition.json is missing or empty."]
+    failures = promise_changed_failures(card.amendment_stamped, card.amendment, definition, approved=state.promise_approved)
+    if failures and public_promise(definition) is None:
+        return ["promise_changed: " + PRIVATE_PROMISE]
+    for needed, field in ((card.mode == "bug", "regression"), (card.escaped, "gap_analysis"),
+                          (card.arena == "judge", "synthesis")):
+        if needed and not getattr(definition, field):
+            failures.append(f"definition.json needs `{field}` for this Card.")
+    return failures
 
 
 def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str, ...]:
@@ -143,13 +136,10 @@ def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str,
         mode = card.mode or "unknown"
         return (f"outputs_undeclared: the Card header does not declare every output path of mode `{mode}` as one "
                 f"absolute path.",)
-    if card.generated is False:
-        return (CONTRACT_STAMP_INVALID,)
     if card.mode == INVESTIGATE_MODE:
         return () if state.report_ok else (
             "report_missing: the investigation report is missing or empty at the Investigation report path.",)
-    assert card.scenario_dir is not None  # narrowed by _undeclared
-    failures = _document_failures(card, card.scenario_dir, state)
+    failures = _document_failures(card, state)
     if not any(kind == "file" and rel.endswith(".md") for rel, kind in state.scenario_entries):
         failures.append("scenarios_missing: the hidden scenario directory holds no non-empty prose .md file.")
     bad = [(rel, kind) for rel, kind in state.scenario_entries if kind != "dir" and not _is_prose(rel, kind)]
@@ -186,58 +176,29 @@ def _nonempty_readable(path: Optional[Path]) -> bool:
         return bool(fh.read(1))
 
 
-def _read_text(path: Optional[Path]) -> Optional[str]:
-    if _regular_stat(path) is None:
-        return None
-    assert path is not None
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return text if text else None
-
-
-def _ineligible_text(path: Path) -> Optional[str]:
-    """What an older amendment is checked against when ``path`` was just observed to be no document that can be kept:
-    links are followed and any bytes are decoded. `DocumentChanged` when it is one by now, which would pass these checks
-    without being the version on record."""
-    entry = Path(os.path.realpath(path.parent.parent), path.parent.name, path.name)
-    real = Path(os.path.realpath(path))
-    if _regular_stat(real) is None:
-        return None
-    raw = real.read_bytes()
-    if real == entry and is_public_document(raw):
-        raise DocumentChanged("acceptance.md changed while it was read")
-    return LINE_BREAK_RE.sub("\n", raw.decode("utf-8", "replace")) or None
+def read_definition(folder: Path) -> tuple[str, Definition]:
+    text, why = read_public_document(folder, "definition.json")
+    if text is None:
+        raise DefinitionRefused(f"definition.json {why or 'is missing or empty'}.")
+    definition = decode_definition(text.encode())
+    root = folder / "holdout"
+    if references_scenarios(specification_view(definition), root, private_names(root)):
+        raise DefinitionRefused("definition.json refers to private verification material.")
+    return text, definition
 
 
 def read_handoff_state(card: DefineCard) -> HandoffState:
-    """Read the Card's declared outputs: a missing file is state, any other `OSError` propagates. The documents of a stamped
-    Card are read only by the checked reader, and not at all when its stamp already refuses it."""
-    contract, handed_over = None, None
-    if card.generated and card.spec_path is not None and card.scenario_dir is not None:
-        spec, acceptance, every = read_public_pair(card.spec_path.parent)
-        handed_over = acceptance
-        contract = spec, acceptance, every  # of every Unit: an amendment Card declares only its own Unit's scenarios
-        spec_text, acceptance_text, entries = spec[0], acceptance[0], private_names(card.scenario_dir)
-    elif card.generated is None:
-        spec_text = _read_text(card.spec_path)
-        if card.amendment is not None and card.acceptance_path is not None:  # one read is both checked and kept
-            handed_over = observe_public_document(card.acceptance_path.parent, card.acceptance_path.name)
-            exact, problem = handed_over
-            acceptance_text = LINE_BREAK_RE.sub("\n", exact) if exact is not None \
-                else _ineligible_text(card.acceptance_path) if problem else None
-        else:
-            acceptance_text = _read_text(card.acceptance_path)
-        entries = scan_scenarios(card.scenario_dir)
-    else:
-        spec_text, acceptance_text, entries = None, None, ()
-    return HandoffState(
-        spec_text=spec_text,
-        acceptance_text=acceptance_text,
-        report_ok=_nonempty_readable(card.report_path),
-        scenario_entries=entries,
-        promise_approved=promise_change_allowed(card.card_id, card.workstream, card.unit, card.amendment, spec_text),
-        contract=contract,
-        handed_over=None if card.amendment is None else handed_over,
-    )
+    if card.mode == INVESTIGATE_MODE:
+        return HandoffState(report_ok=_nonempty_readable(card.primary_path))
+    if not card.primary_path or not card.scenario_dir:
+        return HandoffState()
+    entries = private_names(card.scenario_dir)
+    try:
+        text, definition = read_definition(card.primary_path.parent)
+    except DefinitionRefused as exc:
+        return HandoffState(problem=str(exc), scenario_entries=entries)
+    approved = promise_change_allowed(card.card_id, card.workstream, card.unit, card.amendment, definition)
+    return HandoffState(text, definition, scenario_entries=entries, promise_approved=approved)
 
 
 # --- pure role-drift messages ----------------------------------------------------------------------------------
@@ -347,5 +308,6 @@ def role_drift_findings(card: DefineCard) -> RoleDrift:
         files = _modified_tracked_files(checkout)
     elif card.isolated and elapsed is not None:
         raise RuntimeError(f"workspace {checkout} is not this Card's own worktree")
-    return role_drift_decision(card, elapsed=elapsed, primary_ok=_nonempty_readable(card.primary_path),
+    info = _regular_stat(card.primary_path)
+    return role_drift_decision(card, elapsed=elapsed, primary_ok=bool(info and info.st_size),
                                modified=((checkout, files),) if checkout is not None and files else ())

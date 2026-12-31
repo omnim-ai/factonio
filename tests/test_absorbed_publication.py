@@ -93,7 +93,7 @@ def _land(test: unittest.TestCase, home: Path, forge: str, *, seeded: Optional[H
     stack = _Stack(test, home, follow_up=follow_up, register=_register if forge == "github" else _register_gitlab)
     if setup is not None:
         setup(stack)
-    _seed(stack.head, [], planned=1, verify=verify, url=lambda repo, n: _url(forge, n))
+    _seed(stack.head, [], verify=verify, url=lambda repo, n: _url(forge, n))
     if seeded is not None:
         seeded(stack)
     if forge == "github":

@@ -3,7 +3,7 @@
 `spawn_arena` fans one isolated candidate card out per member of a multi-vendor model panel
 (reusing `config.resolve_verify_panel`), each writing only inside its own
 `runs/<workstream>/arena/<arena_id>/candidates/<slot>/` directory, and a dependent judge card that
-hand-grafts the canonical `spec.md` (+ `holdout/`) or `design/` from every candidate.
+hand-grafts the canonical `definition.json` (+ `holdout/`) or `design/` from every candidate.
 `evaluate_arena` reports progress from a read-only `kanban.db` connection plus on-disk artifacts.
 """
 

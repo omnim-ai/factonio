@@ -42,7 +42,7 @@ from .common import (
     facade,
     forge_publication_section,
     local_only_delivery_section,
-    optional_unit,
+    meant_unit,
     phase_model_kwargs,
     require_supplied_unit_stamp,
     require_unit_stamp,
@@ -231,7 +231,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     elif selected.route.seed_branch is not None:
         validate_seed_branch(repo, selected.route.seed_branch, base_branch=selected.route.base_branch,
                              stack_parent_pr=selected.route.stack_parent_pr)
-    approved = admit_build(repo, workstream, board)
+    approved = admit_build(repo, workstream, board, unit)
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None, start=start,
                               repair=lambda: gate_repair(workstream, board, repo, unit, tasks, runs, asked))
     decision_id = limit["decision_id"]
@@ -314,7 +314,7 @@ def spawn_build_card(
     """
     finding_ids = None if retry_finding_ids is OMITTED else parse_finding_selection(retry_finding_ids)
     validate_workstream_slug(workstream)
-    clean_unit = optional_unit(unit)
+    clean_unit = meant_unit(workstream, unit)
     allow_closed = strict_flag(allow_closed_workstream, "allow_closed_workstream")
     if base_branch is not None:
         base_branch = validate_default_branch(base_branch)

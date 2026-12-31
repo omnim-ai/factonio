@@ -13,14 +13,13 @@ import threading
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests.test_v2_workstreams import API, _client
 from tests._repo_fixtures import seed_plan
-from tests.test_work_active import DAG, ONE, REPO, _build, _insert, _merge, _start, _store
+from tests.test_work_active import DAG, ONE, REPO, _build, _forge, _insert, _merge, _start, _store
 from tests.test_work_done_review import _row, rows_read
 
 from factonio import trail  # isort: skip
@@ -63,15 +62,6 @@ def _closures(home: Path) -> Counter[str]:
     """The Done decisions by Workstream."""
     from factonio import ledger
     return Counter(event.stream for event in ledger.commands(["done"]))
-
-
-def _forge(workstream: str, number: int, state: str) -> None:
-    """What the forge last said of the Change of ``workstream``."""
-    from factonio.trail.gate_snapshots import capture_gate_snapshot
-
-    url = f"https://github.com/{REPO}/pull/{number}"
-    gate = {"ok": True, "repo": REPO, "url": url, "state": state, "head_sha": "a" * 40, "head_rollup_state": "SUCCESS", "check_details": []}
-    assert capture_gate_snapshot(gate, repo_slug="acme-api", forge="github", change_id=number, url=url, now=datetime.now(timezone.utc)), workstream
 
 
 def _api() -> Any:
@@ -178,10 +168,12 @@ class TestChangedSince(Owner):
     def after(self, change: Callable[[Path], Any], outcome: str, reason: Optional[str], *, count: int = 0,
               planned: bool = False) -> None:
         """``count``: the Done decisions of ``fin-b`` afterwards."""
-        with self.store() as home:
+        with self.store(*(("fin-a", "fin-c") if planned else NAMES)) as home:
             if planned:
-                with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
-                    conn.execute("UPDATE tasks SET body = ? WHERE id = 't_fin-b'", ("- Unit: `core`\n",))
+                # Settled but not merged: a merged last planned Unit is already Done without a review.
+                _start("fin-b")
+                _insert(home, "fin-b", [_build("t_fin-b", 903, body="- Unit: `core`\n")])
+                _forge("fin-b", 903, "CLOSED")
                 seed_plan("fin-b", ONE)
             review = self.review()
             undo = change(home)
@@ -227,7 +219,8 @@ class TestChangedSince(Owner):
 
     def test_a_plan_with_more_to_do_or_only_other_words(self) -> None:
         self.after(lambda _: seed_plan("fin-b", DAG), "changed", "Its plan does not match the started Units.")
-        for revised in (ONE.replace("the core", "the revised core"), ONE.replace("# T\n", "# T\nA different promise.\n")):
+        for revised in ({**ONE, "units": [{**ONE["units"][0], "title": "The revised core"}]},
+                        {**ONE, "non_goals": ["No import."]}):
             with self.subTest(revised=revised):
                 self.after(lambda _, spec=revised: seed_plan("fin-b", spec),
                            "changed", f"It changed since the review. {STILL}", planned=True)

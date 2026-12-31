@@ -29,7 +29,7 @@ from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_M
 from .common import (
     facade,
     mapping_or_empty,
-    optional_unit,
+    meant_unit,
     phase_model_kwargs,
     require_supplied_unit_stamp,
     require_unit_stamp,
@@ -170,9 +170,10 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
     from ..config.config import contract_version_path
     plan = recorded_plan(repo, workstream, "Verify", board)
     if plan.direct:
-        spec, acceptance = spec_file_path(workstream), None
+        spec, acceptance = spec_file_path(workstream), plan.request
     elif plan.adopted and (digest := plan.documents[0].sha256):
-        spec, acceptance = contract_version_path(workstream, digest), plan.documents[1].text
+        spec = contract_version_path(workstream, digest)
+        acceptance = plan.behavior_acceptance(unit)
     else:
         raise ValueError("Verify must wait for the newest requested plan to be finished and adopted.")
     full_repo, repo_path = str(repo["repo"]), str(repo["path"])
@@ -199,7 +200,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "board": board,
         "holdout_dir": scoped_holdout_dir(workstream, unit),
         "zero_scope": zero,
-        "acceptance": acceptance.encode() if acceptance else None,
+        "acceptance": acceptance.encode(), "direct": plan.direct,
         "contract": None,  # set for a new round with a Behavior Check (`assign_contract`)
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
@@ -517,7 +518,7 @@ def spawn_verification_pair(
     """
     validate_workstream_slug(workstream)
     require_known_state(workstream, board)
-    clean_unit = optional_unit(unit)
+    clean_unit = meant_unit(workstream, unit)
     require_supplied_unit_stamp(clean_unit, workstream, run_hint)
     repo = facade().get_repo(repo_spec)
     if repo is None:

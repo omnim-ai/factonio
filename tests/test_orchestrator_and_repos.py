@@ -384,10 +384,10 @@ class TestOrchestratorAndRepos(unittest.TestCase):
 
 
 class TestAcceptanceIsolation(unittest.TestCase):
-    """`acceptance.md` replaces `spec.md` on Black-Box cards only; `spec.md` stays for implement / diff."""
+    """Only Behavior sees the pinned Unit contract or direct request; Code sees the Specification."""
 
     _BB_ACCEPTANCE_NOTE = "(public Goals, Acceptance Criteria, Non-goals & Verification commands only)"
-    _BB_SPEC_NOTE = "(read ONLY the Goals & Acceptance Criteria sections)"
+    _BB_REQUEST_NOTE = "(the owner's recorded request)"
 
     def _bodies(self, ver: dict) -> tuple[list[str], list[str]]:
         from hermes_cli import kanban_db as kb
@@ -408,7 +408,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
         add_repo("acme/acc", local_path=str(repo), clone=False, inspect_remote=False)
         return repo
 
-    def test_definition_cards_name_acceptance_output_except_investigate_and_direct(self):
+    def test_definition_cards_name_the_source_and_leave_both_views_to_factonio(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
         from factonio.orchestrator import acceptance_file_path, start_workstream
@@ -421,9 +421,10 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     self.assertEqual(res["acceptance_path"], str(acceptance_file_path(res["workstream"])))
                     with connect_closing() as conn:
                         body = kb.get_task(conn, res["task_id"]).body or ""
-                    self.assertIn(f"- Acceptance Contract output path: `{res['acceptance_path']}`", body)
-                    self.assertIn("ONLY the Goals & Acceptance Criteria, the Non-goals", body)
-                    self.assertIn("zero Technical approach", body)
+                    source = Path(res["spec_path"]).with_name("definition.json")
+                    self.assertIn(f"- Definition output path: `{source}`", body)
+                    self.assertIn("Factonio makes `spec.md` and `acceptance.md`", body)
+                    self.assertNotIn(res["acceptance_path"], body)
                     self.assertFalse(Path(res["acceptance_path"]).exists())
             for kwargs in ({"mode": "investigate"}, {"mode": "quick"}, {"mode": "bug", "skip_define": True}):
                 with self.subTest(**kwargs):
@@ -432,8 +433,10 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     with connect_closing() as conn:
                         self.assertNotIn("acceptance.md", kb.get_task(conn, res["task_id"]).body or "")
 
-    def test_blackbox_reads_acceptance_md_for_pr_local_and_panel_targets(self):
-        from factonio.orchestrator import acceptance_file_path, spawn_verification_pair, spec_file_path
+    def test_blackbox_reads_unit_contract_for_pr_local_and_panel_targets(self):
+        from factonio.orchestrator import acceptance_file_path, spawn_verification_pair
+        from factonio.verification.definition import decode_definition, unit_acceptance_view
+        from tests._repo_fixtures import definition, seed_plan
         from factonio.trail import query_decisions
 
         with isolated_hermes_home(stores=True) as home:
@@ -444,7 +447,10 @@ class TestAcceptanceIsolation(unittest.TestCase):
             sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
                                  check=True).stdout.strip()
             workstream = "acme-acc-i3"
-            write_spec(workstream)
+            draft = definition("rows", "header")
+            spec = seed_plan(workstream, draft, repository="acme/acc")
+            expected = unit_acceptance_view(decode_definition(json.dumps(draft).encode()), "rows").encode()
+            self.assertNotIn(b"header", expected)
             acceptance = acceptance_file_path(workstream)
             acceptance.write_text("## Goals and acceptance criteria\n- works\n", encoding="utf-8")
             panel = ["openai/gpt-5", "anthropic/claude-sonnet-4"]
@@ -456,8 +462,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
             }
             for label, kwargs in targets.items():
                 with self.subTest(target=label):
-                    ver = spawn_verification_pair("acme/acc", workstream, session_id="s", **kwargs)
-                    target = assigned_contract(self, ver, b"## Goals and acceptance criteria\n- works\n", "acceptance_document")
+                    ver = spawn_verification_pair("acme/acc", workstream, unit="rows", session_id="s", **kwargs)
+                    target = assigned_contract(self, ver, expected, "acceptance_document")
                     ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
                     self.assertEqual((ev.get("acceptance_contract"), "acceptance_path" in ev), (True, False))
                     diffs, bbs = self._bodies(ver)
@@ -466,10 +472,10 @@ class TestAcceptanceIsolation(unittest.TestCase):
                         self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_ACCEPTANCE_NOTE}\n", bb)
                         self.assertNotIn("spec.md", bb)
                     for diff in diffs:
-                        self.assertIn(str(spec_file_path(workstream)), diff)
+                        self.assertIn(str(spec), diff)
                         self.assertNotIn("acceptance.md", diff)
 
-    def test_blackbox_falls_back_to_spec_md_byte_identically(self):
+    def test_direct_blackbox_only_receives_the_recorded_request(self):
         from factonio.orchestrator import acceptance_file_path, spawn_verification_pair
         from factonio.trail import query_decisions
 
@@ -484,8 +490,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
             self.assertNotIn("acceptance_path", baseline)
             ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
             self.assertNotIn("acceptance_contract", ev)
-            goals = b"## Goals and acceptance criteria\n\n- The fixture's change behaves.\n"  # of `write_spec`, whole
-            assigned_contract(self, baseline, goals, "spec_goals")
+            request = b"The fixture's change behaves."
+            assigned_contract(self, baseline, request, "request")
             base_bb = self._bodies(baseline)[1][0]
             cases = {
                 "empty": lambda: path.write_text("", encoding="utf-8"),
@@ -502,8 +508,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
                         self.assertNotIn("acceptance_path", ver)
                         self.assertEqual(set(ver), set(baseline))
                         bb = self._bodies(ver)[1][0]
-                        target = assigned_contract(self, ver, goals, "spec_goals")
-                        self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_SPEC_NOTE}\n", bb)
+                        target = assigned_contract(self, ver, request, "request")
+                        self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_REQUEST_NOTE}\n", bb)
                         self.assertNotIn("acceptance.md", bb)
                         self.assertEqual(bb, base_bb)
                     finally:
@@ -520,24 +526,22 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 finally:
                     path.chmod(0o600)
 
-    def test_acceptance_in_symlinked_run_dir_or_malformed_path_falls_back(self):
-        from factonio.orchestrator import _has_acceptance_file, acceptance_file_path, run_data_dir
+    def test_symlinked_run_directory_never_supplies_a_contract(self):
+        from factonio.orchestrator import run_data_dir, spawn_verification_pair
+        from tests._repo_fixtures import definition, seed_plan, _task_count
 
         with isolated_hermes_home(stores=True) as home:
+            self._repo(home)
             workstream = "acme-acc-i6"
-            self.assertIsNone(_has_acceptance_file(workstream))
+            seed_plan(workstream, definition(), repository="acme/acc")
             run_dir = run_data_dir(workstream)
             real = home / "elsewhere"
-            real.mkdir()
-            (real / "acceptance.md").write_text("## Goals\n- leaked\n", encoding="utf-8")
-            run_dir.rmdir()
+            run_dir.rename(real)
             run_dir.symlink_to(real, target_is_directory=True)
-            self.assertTrue(acceptance_file_path(workstream).is_file())
-            self.assertIsNone(_has_acceptance_file(workstream))
-            for bad in (Path("/tmp/acc\x00eptance.md"), Path("/tmp/\ud800/acceptance.md")):
-                with self.subTest(path=ascii(str(bad))), \
-                        mock.patch("factonio.orchestrator.acceptance_file_path", return_value=bad):
-                    self.assertIsNone(_has_acceptance_file(workstream))
+            before = _task_count()
+            with self.assertRaises(ValueError):
+                spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+            self.assertEqual(_task_count(), before)
 
     def test_implementation_cards_keep_spec_md_when_acceptance_exists(self):
         from hermes_cli import kanban_db as kb

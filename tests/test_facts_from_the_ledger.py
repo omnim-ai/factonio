@@ -71,7 +71,7 @@ LEFT: dict[str, int] = {
     "runtime.otlp_sinks": 5,
     "runtime.summary_hooks": 4,
     "runtime.watchdog": 3,
-    "verification.define_outputs": 9,
+    "verification.define_outputs": 8,
     "verification.findings_ledger": 12,
     "verification.panel": 28,
     "verification.panel_parts.refs": 3,

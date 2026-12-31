@@ -954,5 +954,9 @@ def v2_workstream_detail(workstream: str, request: Request):
     pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
     paused = pause.get("paused")
     detail = _work.with_work_view(detail, found[0], refs, paused, now)
+    version = found[0][1].get("plan_version")
+    if version and (effect := _owner_gates.plan_offer(detail["repo"], workstream, version)):
+        offer = _projection_workstreams.actions.change_plan_action(workstream, version, effect)
+        detail = {**detail, "actions": [*detail["actions"], offer]}
     return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
         _projection_specialist_reruns.with_pause_held(detail, paused), paused, _control_actions.served_pause(pause.get("pause"))))

@@ -39,6 +39,17 @@ def finished(stream: str) -> bool:
     return bool(state["closed"])
 
 
+def offered_plan_change(repository: str, stream: str, version: str) -> str | None:
+    from ..verification.plan_review import PlanRefused
+    from . import plan_change_effect
+
+    try:
+        plan = facade().current_plan(repository, stream)
+        return plan_change_effect(plan, finished) if plan.version == version else None
+    except (PlanRefused, StateUnknown):
+        return None
+
+
 def _require_open(stream: str) -> None:
     if stream.startswith("repo:"):  # a Repository is never finished
         return
@@ -436,10 +447,14 @@ def _owner(caller: Caller, command: dict[str, Any] | None, typed: str | None, st
     return confirmed_desktop(caller)
 
 
-def _ended(q: Question) -> str:
-    if q.end and q.end.type == "decision.made":
-        return f"Already answered: {q.option(q.end.data['option'])['label']}. A different answer or note is not recorded."
-    return "This question was withdrawn. Nothing was recorded."
+def _check_repeat(q: Question | None, made: dict[str, Any], previous: list[Event]) -> None:
+    if not q or not q.end:
+        return
+    if q.end.type != "decision.made":
+        raise Conflict("This question was withdrawn. Nothing was recorded.")
+    if any(q.end.data.get(k) != v for k, v in made.items()):
+        raise Conflict(f"Already answered: {q.option(q.end.data['option'])['label']}. A different answer or note is not recorded.")
+    previous.append(q.end)
 
 
 def _prepare_answer(stream: str, question: str, digest: str, option: str, note: str) -> tuple[list[Event], dict[str, Any] | None]:
@@ -534,23 +549,26 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
         raise PermissionError("Only the owner can confirm this answer.")
     if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
         raise ValueError("A note can have at most 4000 characters and no NUL.")
+    change = not question and command is None and option == "change_plan"
     result: dict[str, Any] = {}
     previous: list[Event] = []
 
     def answer(events: list[Event]) -> list[New]:
         q = _get(events, question) if question else None
-        data = q.asked.data if q else command
+        data = q.asked.data if q else {"kind": "plan"} if change else command
         assert data is not None
-        made = {"kind": data["kind"], "option": option, "note": stored_text(note, "owner"), "digest": digest}
+        made = {"kind": data["kind"], "option": option, "note": note if change else stored_text(note, "owner"), "digest": digest}
         decision = New("decision.made", "owner", made, cause=question or None, identity=identity, key=key)
         if isinstance(caller, _Authorized):
             made.update(data)
             return [decision]
-        _check_terms(q, data, digest, question, option)
-        if q and q.end:
-            if q.end.type != "decision.made" or any(q.end.data.get(k) != v for k, v in made.items()):
-                raise Conflict(_ended(q))
-            previous.append(q.end)
+        if change:
+            from . import prepare_plan_change
+            prepare_plan_change(stream, events, made, previous, finished)
+        else:
+            _check_terms(q, data, digest, question, option)
+            _check_repeat(q, made, previous)
+        if previous:
             return []
         if q:
             _require_answerable(stream, events == snapshot and prepared is not None)
@@ -564,7 +582,12 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
             effects = _answer_effects(data, option, request)
         return [decision, *effects]
 
-    with review_lock(bool(question) and _get(ledger.read(stream), question).asked.data["kind"] == "review_rejected"):
+    from ..config.config import plan_approval_lock
+    from contextlib import nullcontext
+
+    review = bool(question) and _get(ledger.read(stream), question).asked.data["kind"] == "review_rejected"
+    # Serialize retirement with admission. Delivery takes these locks itself after the commit.
+    with review_lock(change or review), plan_approval_lock() if change else nullcontext():
         snapshot, prepared = _prepare_answer(stream, question, digest, option, note) if question else ([], None)
         written = ledger.append(stream, answer)
     return _receipt(written, previous, stream, command, result, desktop=isinstance(caller, Caller) and caller.surface == "desktop")

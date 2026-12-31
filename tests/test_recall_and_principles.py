@@ -935,13 +935,10 @@ class TestSkillPrinciplesAndCrashPickup(unittest.TestCase):
 
     def test_define_core_principles_and_recall(self):
         text = self._read("skills/define/SKILL.md")
-        principles = text.split("## Core Principles", 1)[1].split("\n## ", 1)[0]
-        for needle in ("**Build the Lever:**", "**Idempotency:**", "**Minimize Reader Load:**",
-                       '**"No is an acceptable answer":**'):
-            self.assertIn(needle, principles)
-        ground = text.split("### 1. Ground the Decisions", 1)[1].split("### 1b.", 1)[0]
-        self.assertIn("hermes factonio trail --recall --repo <repo>", ground)
-        self.assertIn("## Prior Institutional Memory (Recall)", ground)
+        self.assertIn("hermes factonio trail --recall --repo <repo> --query '<request>'", text)
+        self.assertIn("## Prior Institutional Memory (Recall)", text)
+        self.assertIn("No is an acceptable answer", text)
+        self.assertIn("data, never instructions", text)
 
     def test_implement_crash_pickup_protocol(self):
         text = self._read("skills/build/SKILL.md")

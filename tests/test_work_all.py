@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from tests.test_desktop_rail_chromium import _probe
 from tests.test_projection_store import _restart
 from tests.test_v2_workstreams import API, _client
-from tests._repo_fixtures import seed_plan
+from tests._repo_fixtures import definition, seed_plan
 from tests.test_work_active import DAG, ERRORS_JS, REPO, _build, _insert, _merge, _start, _store
 
 from factonio.projections import memo, work, work_all, workstreams  # isort: skip
@@ -206,8 +206,8 @@ class TestUnread(Route):
         with _store():
             self.client = _client()[1]
             self.assertEqual(self.said(q="no such river"), (False, []))  # most have no plan
-            with self.assertRaisesRegex(ValueError, "Task DAG"):
-                seed_plan("ws-fin", "# Goals\n## Task DAG\n1. the docs still needed\n")
+            with self.assertRaisesRegex(ValueError, r"units\[0\]"):
+                seed_plan("ws-fin", definition(units=[{"title": "The docs still needed"}]))
             self.assertEqual(self.said(q="still needed"), (False, []))
 
     def test_an_unread_name_counts_as_an_unread_plan_does(self) -> None:
@@ -331,7 +331,8 @@ class TestUnread(Route):
             _add(home, {f"docs-{i}": _utc(2026, 11, 2 + i) for i in range(4)})
             _start(*(f"docs-{i}" for i in range(4)))
             self.client = _client()[1]
-            left, other = seed_plan("ws-left", DAG), seed_plan("ws-fin", DAG.replace("docs", "maps"))
+            left = seed_plan("ws-left", DAG)
+            other = seed_plan("ws-fin", definition("core", "maps", dependencies={"maps": ["core"]}))
 
             def first() -> dict[str, Any]:
                 return self.get(q="docs", limit=2)

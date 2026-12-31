@@ -23,7 +23,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 # AI Verification-focused: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import _register as _register_checkout
+from tests._repo_fixtures import _register as _register_checkout, definition, seed_plan
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -97,8 +97,9 @@ def _merged(number: int, workstream: str = WS) -> None:
 
 
 def _closed_delivery_ws() -> None:
-    _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 1}),
-           ("t_done", "[implement] Unit A", WS, "done", {"pr_number": 5, "repo": REPO})])
+    seed_plan(WS, definition("unit-a"), repository=REPO, card="t_plan")
+    _seed([("t_plan", "[define] Plan", WS, "done", {})])
+    _seed([("t_done", "[implement] Unit A", WS, "done", {"pr_number": 5, "repo": REPO})], body="- Unit: `unit-a`\n")
     _merged(5)
 
 
@@ -146,15 +147,16 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
-            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO}),
-                   ("t_b", "[implement] B", WS, "done", {"pr_number": 6, "repo": REPO})])
+            for card, unit, number in (("t_a", "unit-a", 5), ("t_b", "unit-b", 6)):
+                _seed([(card, "[implement] A", WS, "done", {"pr_number": number, "repo": REPO})], body=f"- Unit: `{unit}`\n")
             _merged(5)
             st = workstream_closure_status(WS)
             self.assertEqual((st["ok"], st["closed"], st["units_total"], st["merged_units"]), (True, False, 2, 1))
             _merged(6)
             st = workstream_closure_status(WS)  # no planned count: between units, never closed by inference
             self.assertEqual((st["closed"], st["reason"], st["waiting_reason"]), (False, None, "between_units"))
-            _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 2})])
+            _seed([("t_plan", "[define] Plan", WS, "done", {})])
+            seed_plan(WS, definition("unit-a", "unit-b"), repository=REPO, card="t_plan")
             st = workstream_closure_status(WS)
             self.assertEqual((st["closed"], st["reason"], st["closed_reason"]), (True, "planned_units_merged",
                                                                                  "planned_units_merged"))
@@ -334,12 +336,14 @@ class TestSpawnImplementationGuards(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             _closed_delivery_ws()
+            folder = get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS
+            before = set(folder.rglob("*"))
             with self.assertRaisesRegex(ValueError, r"is closed \(planned_units_merged\).*factonio_start.*"
                                                     r"allow_closed_workstream=True"):
                 spawn_build_card(REPO, WS, "Late", "Late unit")
             self.assertEqual(set(_tasks()), {"t_plan", "t_done"})
             self.assertEqual(_rows("spawn_build"), [])
-            self.assertFalse((get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS).exists())
+            self.assertEqual(set(folder.rglob("*")), before)
             res = spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
             self.assertIs(_rows("spawn_build")[0]["evidence"]["closed_workstream_override"], True)
             # The override is only recorded when it was actually needed.
@@ -371,13 +375,15 @@ class TestSpawnDesignGuard(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             _closed_delivery_ws()
+            folder = get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS
+            before = set(folder.rglob("*"))
             for bad in (1, "yes", None):
                 with self.assertRaisesRegex(ValueError, "allow_closed_workstream must be a boolean"):
                     spawn_design_card(REPO, WS, allow_closed_workstream=bad)
             with self.assertRaisesRegex(ValueError, "is closed"):
                 spawn_design_card(REPO, WS, title="Late design")
             self.assertEqual(set(_tasks()), {"t_plan", "t_done"})
-            self.assertFalse((get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS).exists())
+            self.assertEqual(set(folder.rglob("*")), before)
             self.assertEqual(_rows("spawn_design"), [])
             res = spawn_design_card(REPO, WS, title="Late design", allow_closed_workstream=True)
             self.assertTrue(res["ok"])
@@ -853,7 +859,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
             self.assertIn(phrase, JOURNEY_WITHHELD_BLIND_LINE)
         for ref in ("build/references/workflow-reference.md", "define/references/spec-and-modes-reference.md"):
             text = (PLUGIN_ROOT / "skills" / ref).read_text(encoding="utf-8")
-            self.assertIn("withholds", text.split("--evidence <file> --json`", 1)[1].split("\n", 1)[0], ref)
+            self.assertRegex(text.split("--evidence <file> --json`", 1)[1].split("\n", 1)[0], r"withh(olds|eld)", ref)
 
     def _harness(self, home: Path, hooks: list[dict[str, Any]]) -> None:
         from factonio.harness import bootstrap_verify_harness

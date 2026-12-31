@@ -317,7 +317,11 @@ class SkillVocabularyParity(unittest.TestCase):
         """Each documented deferral parses with ``deferred_kinds``, and no ``forge_checks`` example names a specific
         workflow or check: the gates enforce only the aggregate, named checks are the forge's branch protection (the
         named-check example records one only as a deferral-only ``inconclusive``, `NamedCheckRecovery`)."""
-        entries: list[dict[str, Any]] = []
+        from factonio.verification.definition.model import FORGE_OUTCOMES
+
+        examples = re.findall(r"^- `(forge_checks|forge_review)`: (.+)$", _reference("define"), re.M)
+        self.assertCountEqual(examples, FORGE_OUTCOMES.items())
+        entries: list[dict[str, Any]] = [{"kind": k, "criterion": c, "at": "definition"} for k, c in examples]
         for path in sorted((PLUGIN_ROOT / "skills").glob("*/**/*.md")) + sorted((PLUGIN_ROOT / "docs").glob("*.md")):
             text = path.read_text(encoding="utf-8")
             entries += [{"kind": k, "criterion": c, "at": path.name}
@@ -332,7 +336,8 @@ class SkillVocabularyParity(unittest.TestCase):
                 self.assertEqual(deferred_kinds(meta), frozenset({entry["kind"]}))
                 if entry["kind"] == "forge_checks":
                     self.assertNotRegex(entry["criterion"], r"(?i)\.ya?ml|workflow|named")
-                    self.assertRegex(entry["criterion"], r"SUCCESS.*none failed or pending")
+                    if entry["at"] != "definition":
+                        self.assertRegex(entry["criterion"], r"SUCCESS.*none failed or pending")
 
 
     def test_named_check_rule_reuses_the_deferral_path(self):

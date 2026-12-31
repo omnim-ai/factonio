@@ -20,7 +20,6 @@ from ..foundation.validators import validate_idempotency_key, validate_workstrea
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..metrics.card_scope import read_retry_records
 from ..trail import record_transition
-from ..verification.define_outputs import CONTRACT_STAMP
 from ..verification.plan_review import Plan
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
@@ -32,11 +31,12 @@ from ..verification.retry_assessment import (
     AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, advisory_only_retry, amendment_binding_failures,
     amendment_idempotency_key, amendment_done, amendment_refusal, amendment_stamp_lines, assessment_awaiting,
     assessment_idempotency_key, bound_decision, build_assessment, can_assess, change_diff_command, decided_assessment,
-    decision_effect, newest_build_rejected, parse_promise_digest, promise_digest, render_amendment_card, render_assessment_card,
+    decision_effect, newest_build_rejected, parse_promise_digest, render_amendment_card, render_assessment_card,
     repeat_reason, retry_allowance,
 )
 from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
-from .common import facade, generated_contract_rule, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
+from ..foundation.worker_execution import definition_command
+from .common import facade, meant_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     AutomaticStart, RetryContext, awaited_repeats, card_session, current_change, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
     resolved_mode, restricted_scenario_names, unit_label, unit_scenario_dir,
@@ -248,7 +248,7 @@ def registered_repo(repo_spec: Any) -> dict[str, Any]:
 def _amendment_inputs(workstream: Any, unit: Any, reason: Any, brief: Any, idempotency_key: Any) -> Optional[str]:
     """The validated Unit; ``ValueError`` on any malformed argument (before anything is read)."""
     validate_workstream_slug(workstream)
-    clean_unit = optional_unit(unit)
+    clean_unit = meant_unit(workstream, unit)
     if reason not in AMENDMENT_REASONS:
         raise ValueError(f"reason must be exactly one of {', '.join(AMENDMENT_REASONS)}")
     if not isinstance(brief, str) or not brief.strip() or "\x00" in brief:
@@ -262,19 +262,11 @@ def _amendment_inputs(workstream: Any, unit: Any, reason: Any, brief: Any, idemp
 
 
 def _spec_promise(plan: Plan, reason: str) -> Optional[str]:
-    text = plan.documents[0].text
-    if not text:
-        raise ValueError("The Workstream has no recorded Specification to amend.")
     if reason not in DIGEST_REASONS:
         return None
-    try:
-        digest = promise_digest(text)
-    except ImportError as exc:
-        missing = exc.name or "markdown_it"
-        raise ValueError(f"the promise digest needs markdown-it-py (`{missing}` cannot be imported)") from None
-    if digest is None:
-        raise ValueError("spec.md has no `## Goals and acceptance criteria` section to take the promise digest of")
-    return digest
+    if not plan.promise_digest:
+        raise ValueError("The original promise cannot be established.")
+    return plan.promise_digest
 
 
 def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
@@ -288,14 +280,13 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, read_retry_records())
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "mode": mode,
-        "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),
-        "acceptance_path": facade().acceptance_file_path(workstream), "scenario_dir": unit_scenario_dir(workstream, unit),
+        "unit_line": unit_line(unit), "definition_path": spec_file_path(workstream).with_name("definition.json"),
+        "scenario_dir": unit_scenario_dir(workstream, unit),
         "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest),
         "change": current_change(unit_builds(tasks, unit), runs),
     }
     body = render_amendment_card(
-        header={**header, "stamps": CONTRACT_STAMP + str(header["stamps"]),
-                "contract_rule": "\n\n" + generated_contract_rule(facade().acceptance_file_path(workstream)) + "\n"},
+        header={**header, "contract_rule": definition_command(spec_file_path(workstream).parent)},
         decision=decision, brief=brief, assessment=decided_assessment(decision, runs),
         ledger=render_findings_ledger(ledger, retry_number=int((entry or {}).get("retries") or 0), max_retries=limit))
     require_unit_stamp(body, unit, "Generated amendment Card body")

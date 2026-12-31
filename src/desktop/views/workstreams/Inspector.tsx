@@ -503,7 +503,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
   const steps = framingOf(detail)
   const unlisted = useUnlisted(ctx, detail.workstream, [...detail.units, ...steps].map(u => u.need?.item_id), settled)
   const { unread, unsure } = useAskState(ctx, null, unlisted)
-  const rest = unoffered(detail.actions, asks.listed)
+  const rest = unoffered(detail.actions.filter(a => a.kind !== 'change_plan'), asks.listed)
   const inDesign = (a: ActionV2) => a.kind === 'decide' && steps.some(s => s.phase === 'design' && s.status === 'awaiting')
   const asked = asks.listed.length > 0
   const calm = !asked && !unsure && asks.quiet.length === 0 && !rest.some(a => a.enabled) && !UNSETTLED.has(detail.tone)

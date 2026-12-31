@@ -7,9 +7,11 @@ import subprocess
 from contextlib import ExitStack, closing, contextmanager
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
+from .. import ledger
 from ..config.config import get_repo, kanban_spawn_lock
 from ..foundation.store_kanban import CardStateUnknown, forge_gate_refusal, resolve_kanban_db_path, task_workstream
 from ..foundation.vocabulary import StateUnknown
+from ..ledger.plans import governing_plan
 from ..trail import read_trail_snapshot
 from ..trail.audit import ACTIVE_DV_SQL
 from ..trail.store import (
@@ -139,6 +141,16 @@ def _check_owners(owners: Sequence[str], verified: set[str], seen: set[str], act
             raise
         if refusal is not None:
             return {"workstream": name, "error": refusal}
+    return None
+
+
+def newer_plan_refusal(repo: str, change: Any, claim: SubjectClaim) -> Optional[str]:
+    """Why an agent may not land ``change`` now: a newer plan was asked for and is not in force yet. The owner still can."""
+    for name in sorted({*filter(None, (claim.workstream,)), *recording_workstreams(repo, change), *_verifiers(repo, change, claim)}):
+        plan = governing_plan(ledger.read(name))
+        if plan.request and not plan.direct and not plan.adoption:
+            return (f"A newer plan was requested for Workstream {name}. Until it is in force, an agent cannot land work that was "
+                    "reviewed against the older one. The owner still can.")
     return None
 
 

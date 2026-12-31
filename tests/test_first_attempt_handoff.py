@@ -172,7 +172,7 @@ def _rerun_source() -> Iterator[tuple[str, str]]:
 @contextlib.contextmanager
 def _define() -> Iterator[tuple[str, str]]:
     from factonio.orchestrator import define_guardrails, start_workstream
-    from tests.test_define_use_cases import COMPLETE, DAG
+    from tests._repo_fixtures import definition
     from tests.test_workstream_modes import _register, _task
 
     with isolated_hermes_home(stores=True) as home:
@@ -182,9 +182,7 @@ def _define() -> Iterator[tuple[str, str]]:
             out = start_workstream("acme/sample", "Reject empty bodies", mode="feature", issue_number=101)
             from tests.test_workstream_modes import _claim
             _claim(out["task_id"])
-            commands = "## Verification commands\n- Run: make test\n"
-            Path(out["spec_path"]).write_text(f"{COMPLETE}## Technical approach\n- a\n{commands}{DAG}", encoding="utf-8")
-            Path(out["acceptance_path"]).write_text(f"{COMPLETE.partition('## ')[1]}{COMPLETE.partition('## ')[2]}{commands}\n", encoding="utf-8")
+            Path(out["spec_path"]).with_name("definition.json").write_text(json.dumps(definition()))
             private = Path(out["holdout_dir"])
             private.mkdir(parents=True, exist_ok=True)
             for name in ("s1.md", "s2.md"):
@@ -246,10 +244,9 @@ CASES = (
          ("12 focused tests passed", "no browser is installed", "were read"), ("t_c1#1",), (SINGLE,), subject="holdout/ files",
          optional=LOCAL_CONTEXT),
     Case("define: partial result", "define", _define,
-         {"phase": "define", "spec_path": "spec.md", "acceptance_path": "acceptance.md", "has_ui": False, "holdout_count": 2,
-          "planned_units": 1, "units": [{"slug": "unit-a", "title": "x", "depends_on": []}], "run_hint": "make test"},
+         {"phase": "define", "holdout_count": 2, "run_hint": "make test"},
          {f: "One Unit specified; 2 {subject} authored. Not checked: the run hint, because the service image is missing."
-          for f in ("summary", "result")}, ("One Unit", "2 ", "the service image is missing"), subject="Holdouts"),
+          for f in ("summary", "result")}, ("One Unit", "2 ", "the service image is missing"), subject="Holdout checks"),
     Case("behavior check: inconclusive result", "verify-behavior", _behavior(SCENARIOS),
          {"phase": "verify-behavior", "verdict": "inconclusive", "repo": board.REPO, "pr_number": 7, "head_sha": HEAD,
           "scenarios_run": 2, "scenarios_passed": 2, "disclosed_limits": [f"verified-unreachable: the checkout page — `{OPEN_CHECKOUT}` -> {NO_BROWSER}"],

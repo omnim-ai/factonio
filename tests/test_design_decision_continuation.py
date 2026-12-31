@@ -11,12 +11,13 @@ from tests._promise_world import SESSION, world
 
 
 class _Fixture(unittest.TestCase):
+    units = ("value",)
     start_api = False
 
     def setUp(self):
         self.w = self.enterContext(world())
         self.j = self.w.start(mode="feature")
-        self.assertTrue(self.j.define(has_ui=not self.start_api)["ok"])
+        self.assertTrue(self.j.define(units=self.units, has_ui=not self.start_api)["ok"])
         self.define = self.j.cards("define")[0].id
         if self.start_api:
             started = self.j.spawn_build(unit="prefs-api", parents=[self.define])

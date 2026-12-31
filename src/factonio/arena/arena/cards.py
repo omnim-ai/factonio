@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ...config.config import PLUGIN_ID, WORKER_PROFILE, design_dir_path, holdout_dir_path, spec_file_path
+from ...foundation.worker_execution import definition_command
 from ...foundation.host_bindings import AdmittedDesign
 from ...foundation.store_kanban import auto_subscribe_task, create_workstream_task
 from ...foundation.validators import SLUG_RE, stamp_token
@@ -58,16 +59,15 @@ def candidate_body(
             f"- Repository: `{full_repo}` (`{repo_path}`)\n"
             f"- Workstream: `{workstream}`\n"
             f"{stamp}"
-            f"- Candidate spec output path: `{cand['spec_path']}`\n"
-            f"- Candidate hidden holdout directory: `{cand['holdout_dir']}`\n\n"
+            f"- Definition output path: `{cand['definition_path']}`\n"
+            f"- Hidden Holdout directory: `{cand['holdout_dir']}`\n\n"
             f"## Request\n{request}\n\n"
             f"{isolation}"
             f"## Instructions\n"
             f"Follow the preloaded `factonio:define` skill. From this Card's own worktree, never the registered checkout, write "
-            f"`{cand['spec_path']}` (goals and acceptance criteria, non-goals, technical approach, verification "
-            f"commands, and task DAG), and write "
-            f"hidden black-box verification scenarios under `{cand['holdout_dir']}` (never referenced inside the spec). "
-            f"Do not write `{canonical_spec}`.\n"
+            f"`{cand['definition_path']}` and hidden scenarios under `{cand['holdout_dir']}`. "
+            f"Do not write `{canonical_spec.with_name('definition.json')}`.\n"
+            + definition_command(Path(cand['definition_path']).parent)
         )
     return (
         f"## Factonio Arena Candidate Card (design)\n"
@@ -109,7 +109,7 @@ def _judge_body(
     lines = []
     for cand in candidates:
         if target == "define":
-            artifacts = f"spec `{cand['spec_path']}`, holdout `{cand['holdout_dir']}`"
+            artifacts = f"definition `{cand['definition_path']}`, holdout `{cand['holdout_dir']}`"
         else:
             artifacts = f"design `{cand['design_dir']}`"
         lines.append(
@@ -117,18 +117,17 @@ def _judge_body(
             f"`{stamp_token(cand['label'], 'unset')}`, card `{cand['task_id']}`): {artifacts}"
         )
     if target == "define":
-        outputs = (
-            f"- Canonical spec output path: `{canonical_spec}`\n"
-            f"- Canonical hidden holdout directory: `{canonical_holdout}`\n"
-        )
-        canonical = f"`{canonical_spec}` (and the merged hidden scenarios under `{canonical_holdout}`, never referenced or quoted inside `spec.md`)"
+        definition = canonical_spec.with_name("definition.json")
+        outputs = (f"- Definition output path: `{definition}`\n"
+                   f"- Hidden Holdout directory: `{canonical_holdout}`\n")
+        canonical = f"`{definition}` (and merged hidden scenarios under `{canonical_holdout}`, never quoted in the definition)"
         skill = "factonio:define"
         switcher = ""
-        barrier = "Read the repository in this Card's own worktree, never the registered checkout.\n\n"
-        canonical_path = str(canonical_spec)
-        signal = ", `has_ui` (whether the plan changes user-facing UI)"
+        barrier = "Read the repository in this Card's own worktree, never the registered checkout.\n\n" + definition_command(definition.parent)
+        canonical_path = str(definition)
+        account = "the `synthesis` field"
     else:
-        signal = ""
+        account = "the `## Arena Synthesis` section"
         outputs = (
             f"- Spec: `{canonical_spec}`\n- Canonical design output directory: `{canonical_design}`\n"
             f"- Design provider: `hermes` (pure-Hermes synthesis on this judge's own model)\n"
@@ -163,13 +162,13 @@ def _judge_body(
         f"1. Every candidate artifact listed above was weighed in full, with at least one concrete strength and one "
         f"concrete risk cited for EVERY candidate (slot + section).\n"
         f"2. {canonical} is hand-grafted section by section from the strongest candidate material, with conflicts "
-        f"reconciled explicitly instead of averaged, and ends with an `## Arena Synthesis` section that lists each "
+        f"reconciled explicitly instead of averaged, and {account} lists each "
         f"candidate's strengths and risks and which candidate every grafted section came from.\n"
         f"{switcher}"
         f"3. The outcome is logged with `factonio_log_decision` (decision `arena_synthesis`, phase `{target}`, "
         f"workstream `{workstream}`, result `synthesized`, evidence: `arena_id`, `candidates`, `grafted_from`, "
         f"`strengths`, `risks`, `canonical_path`) in the Decision Trail.\n"
-        f"4. Completion metadata carries `arena_id: {arena_id}`, `canonical_path: {canonical_path}`{signal}, and the "
+        f"4. Completion metadata carries `arena_id: {arena_id}`, `canonical_path: {canonical_path}`, and the "
         f"`arena_synthesis` decision id.\n"
     )
 
@@ -251,7 +250,7 @@ def prepare_candidate_slots(entries: list[dict[str, Any]], arena_dir: Path, cano
             "dir": str(slot_dir),
         }
         if canon_target == "define":
-            cand["spec_path"] = str(slot_dir / "spec.md")
+            cand["definition_path"] = str(slot_dir / "definition.json")
             cand["holdout_dir"] = str(slot_dir / "holdout")
             (slot_dir / "holdout").mkdir(parents=True, exist_ok=True)
         else:

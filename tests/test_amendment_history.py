@@ -24,7 +24,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import interrupted_listing
-from tests.test_define_use_cases import COUNT_CONTRACT, COUNT_SPEC
+from factonio.verification.definition import acceptance_view, specification_view
 
 from factonio.foundation import run_files
 from factonio.orchestrator import define_guardrails as dg, run_documents as documents
@@ -35,48 +35,48 @@ from factonio.verification import define_outputs as outputs
 from tests import test_retry_limit as limit
 
 WS, REPO = limit.WS, limit.REPO
-A = COUNT_CONTRACT.encode()
-COMMAND = ("count --check", "count --verify")  # a verification command, outside the promise
-B = COUNT_CONTRACT.replace(*COMMAND).encode()
-C = COUNT_CONTRACT.replace("make count", "make  count").encode()
-# An independent document: mixed line endings, trailing blanks, a BOM and no final newline.
-LEGACY = b"\xef\xbb\xbf# A\r\n\r\n" + limit.PROMISE.encode() + b"\n## Verification commands\r\n- make test  \t\r\nlast \xe2\x9c\x93"
-LEGACY_LF = LEGACY.replace(b"\r\n", b"\n")
 
 
-def _spec(contract: bytes) -> str:
-    """The Specification that generates ``contract``, one of the variants above."""
-    return next(s for s in (COUNT_SPEC, COUNT_SPEC.replace(*COMMAND), COUNT_SPEC.replace("make count", "make  count"))
-                if outputs.generate_contract((s, ""), Path("/w/holdout"), ())[0] == contract.decode())
+def count(command="count --check", outcome="Count is one."):
+    draft = limit.greeting(outcome)
+    draft["criteria"][0]["checks"] = [command, "make count"]
+    return draft
+
+
+def contract(draft):
+    return acceptance_view(limit.checked(draft)).encode()
+
+
+A = contract(count())
+B = A.replace(b"--check", b"--verify")
+C = A.replace(b"make count", b"make  count")
+DRAFTS = {A: count(), B: count("count --verify"), C: count()}
+DRAFTS[C]["criteria"][0]["checks"][1] = "make  count"
+RAW = json.dumps(count()).encode()
 
 
 class Desk:
-    """One Workstream with a Unit whose ledger has an open scenario finding, and what a worker and a reviewer do in it."""
+    """One Workstream with a Unit whose ledger has an open scenario finding, and what a worker and a reviewer do in it.
+    Without a ``unit``, requests leave out the name of the only one."""
 
-    def __init__(self, home: Path, *, generated: bool, unit: Optional[str]) -> None:
+    def __init__(self, home: Path, *, unit: Optional[str]) -> None:
         from factonio.config.config import run_data_dir
 
-        self.home, self.unit, self.generated = home, unit, generated
+        self.home, self.unit = home, unit
         limit._register(home, max_retries=1)
         self.tools = limit._tools()
         define = limit._define_card()
-        if generated:
-            define["body"] = define["body"].replace("- Mode:", f"{outputs.CONTRACT_STAMP}- Mode:")
         self.dir = run_data_dir(WS)
         limit._seed([define], {})
-        limit.at_limit(unit=unit)
-        review = limit.card("t_beh", "behavior", 6, unit=unit)
+        limit.at_limit()
+        review = limit.card("t_beh", "behavior", 6, unit="u1")
         review["parents"] = ("t_b2",)
         finding = {"rule": "r", "kind": "scenario", "severity": "blocking", "input": "i", "observed": "o", "expected": "e"}
         limit._seed([review], {"t_beh": [limit.run("inconclusive", [finding], head_sha=limit.SHA2)]})
-        self.write(A if generated else LEGACY)
-        pair = (COUNT_SPEC, COUNT_CONTRACT) if generated else (limit.SPEC, LEGACY.decode())
-        complete_define(WS, define["id"], seeded=pair, has_ui=False)
+        complete_define(WS, define["id"], seeded=count())
 
     def write(self, contract: bytes) -> None:
-        if self.generated:
-            (self.dir / "spec.md").write_text(_spec(contract))
-        self.replace("acceptance.md", contract)
+        self.replace("definition.json", json.dumps(DRAFTS[contract]).encode())
 
     def replace(self, name: str, data: bytes) -> None:
         (self.dir / f"{name}.new").write_bytes(data)
@@ -142,7 +142,7 @@ def _sql(statement: str, *params: Any) -> None:
 
 
 @contextlib.contextmanager
-def desk(*, generated: bool = True, unit: Optional[str] = "u1", completed: Optional[Callable[..., Any]] = None) -> Iterator[Desk]:
+def desk(*, unit: Optional[str] = "u1", completed: Optional[Callable[..., Any]] = None) -> Iterator[Desk]:
     """``completed``: what hears `kanban_task_completed`; Factonio itself needs nothing to."""
     from factonio.entrypoints import agent_tools
     from hermes_cli import plugins
@@ -155,7 +155,7 @@ def desk(*, generated: bool = True, unit: Optional[str] = "u1", completed: Optio
         ctx.register_hook("kanban_task_completed", completed)
     with isolated_hermes_home(stores=True) as home, mock.patch.object(plugins, "get_plugin_manager", return_value=manager):
         try:
-            yield Desk(home, generated=generated, unit=unit)
+            yield Desk(home, unit=unit)
         finally:
             dg.clear_define_card_cache()
 
@@ -211,7 +211,7 @@ class TestVersions(unittest.TestCase):
         with desk() as d:
             card = d.issue()
             run = d.finish(card, B)
-            self.assertEqual(promise_digest(_spec(A)), promise_digest(_spec(B)))
+            self.assertEqual(promise_digest(limit.checked(DRAFTS[A])), promise_digest(limit.checked(DRAFTS[B])))
             for _ in range(2):
                 found = d.read(card)
                 self.check(found, A, B, "changed")
@@ -220,15 +220,15 @@ class TestVersions(unittest.TestCase):
                 (d.dir / "acceptance.md").unlink(missing_ok=True)
                 (d.dir / "spec.md").unlink(missing_ok=True)
 
-    def test_every_byte_of_an_older_workstreams_document_counts(self):
-        for after, comparison in ((LEGACY_LF, "changed"), (LEGACY + b"\n", "changed"), (LEGACY, "unchanged")):
-            with self.subTest(after=after), desk(generated=False, unit=None) as d:
+    def test_every_byte_of_the_only_units_contract_counts_when_no_unit_is_named(self):
+        for after, comparison in ((C, "changed"), (B, "changed"), (A, "unchanged")):
+            with self.subTest(after=after), desk(unit=None) as d:
                 card = d.issue()
-                complete_define(WS, card, seeded=(limit.SPEC, after.decode()), has_ui=False)
+                d.finish(card, after)
                 d.replace("acceptance.md", b"# Something else\n")
                 found = d.read(card)
-                self.check(found, LEGACY, after, comparison)
-                self.assertIsNone(found.unit)
+                self.check(found, A, after, comparison)
+                self.assertEqual(found.unit, "u1")
 
     def test_successive_amendments_keep_their_own_pairs_and_share_only_bytes(self):
         with desk() as d:
@@ -240,8 +240,9 @@ class TestVersions(unittest.TestCase):
             for card, pair in zip(cards, ((A, B), (B, B), (B, C)), strict=True):
                 self.check(d.read(card), *pair, "unchanged" if pair[0] == pair[1] else "changed")
             self.assertEqual(len({d.read(card).run_id for card in cards}), 3)
-            expected = {A, B, C, *(_spec(contract).encode() for contract in (A, B, C)),
-                        limit.SPEC.encode(), limit.ACCEPTANCE.encode()}
+            drafts = [limit.greeting(), *DRAFTS.values()]
+            expected = {A, B, C, contract(limit.greeting()), *(json.dumps(raw).encode() for raw in drafts),
+                        *(specification_view(limit.checked(raw)).encode() for raw in drafts)}
             paths = list((d.dir / "acceptance-versions").iterdir())
             self.assertEqual({p.read_bytes() for p in paths}, expected)
             self.assertEqual(len(paths), len(expected))
@@ -289,17 +290,21 @@ class TestVersions(unittest.TestCase):
 
     def test_an_earlier_behavior_check_assignment_keeps_its_version(self):
         with desk() as d:
-            assigned, _ = documents.capture_contract(WS, A, d.dir / "spec.md")
+            from factonio.orchestrator.verify_cards import assign_contract
+            ctx: dict[str, Any] = dict(workstream=WS, acceptance=A, direct=False)
+            assign_contract(ctx)
+            assigned = ctx["contract"]
             stored = assigned.path.stat()
             d.finish(d.issue(), B)
             after = assigned.path.stat()
             self.assertEqual((assigned.path.read_bytes(), after.st_ino, after.st_mtime_ns), (A, stored.st_ino, stored.st_mtime_ns))
             self.assertTrue(run_files.intact_version(d.home, assigned.path))
-            self.assertEqual(documents.capture_contract(WS, A, d.dir / "spec.md")[0], assigned)
+            assign_contract(ctx)
+            self.assertEqual(ctx["contract"], assigned)
 
     def test_an_amendment_started_without_a_chat_keeps_its_original_too(self):
         from factonio.config.config import acceptance_file_path
-        with desk(generated=False) as d:
+        with desk() as d:
             asked = limit._spawn(d.tools)["retry_limit"]["assessment_task_id"]
             limit._complete(asked, {"outcome": "different_approach", "why": "w", "recommendation": "r"})
             before = set(limit._cards())
@@ -308,7 +313,7 @@ class TestVersions(unittest.TestCase):
             self.assertEqual(made["task_id"], card)
             acceptance_file_path(WS).unlink()
             found = documents.amendment_revision(WS, card)
-            self.assertEqual((_sides(found), found.reason, found.decision_id), ((LEGACY, "unfinished"), "approach", made["decision_id"]))
+            self.assertEqual((_sides(found), found.reason, found.decision_id), ((A, "unfinished"), "approach", made["decision_id"]))
 
 
 class TestAttempts(unittest.TestCase):
@@ -487,8 +492,8 @@ class TestBoundaries(unittest.TestCase):
             self.assertEqual((set(limit._cards()), ledger.read(WS)), (cards, events))
             card = d.issue(idempotency_key="k")
             run = d.claim(card)
-            with _failing(run_files, "open_confined", lambda root, rel: rel.endswith("acceptance.md")):
-                self.assertIn("acceptance_invalid", d.submit(card, run)["error"])
+            with _failing(run_files, "open_confined", lambda root, rel: rel.endswith("definition.json")):
+                self.assertIn("definition.json", d.submit(card, run)["error"])
             self.assertEqual(_sides(d.read(card)), (A, "unfinished"))
             self.assertTrue(d.submit(card, run)["ok"])
             self.assertEqual(_sides(d.read(card)), (A, A))
@@ -496,14 +501,14 @@ class TestBoundaries(unittest.TestCase):
     def test_an_amendment_restores_the_original_instead_of_trusting_the_draft(self):
         for draft in (None, b"", b"\xff", b" \n", b"x" * (run_files.DOCUMENT_MAX_BYTES + 1), B):
             with self.subTest(size=len(draft) if draft is not None else None), desk() as d:
-                path = d.dir / "acceptance.md"
+                path = d.dir / "definition.json"
                 path.unlink()
                 if draft is not None:
                     path.write_bytes(draft)
                 versions = set((d.dir / "acceptance-versions").iterdir())
                 card = d.issue()
                 self.assertEqual(set((d.dir / "acceptance-versions").iterdir()), versions)
-                self.assertEqual(path.read_bytes(), A)
+                self.assertEqual(path.read_bytes(), RAW)
                 d.finish(card, B)
                 found = d.read(card)
                 self.assertEqual((_sides(found), found.lifecycle, found.comparison), ((A, B), "completed", "changed"))
@@ -576,11 +581,9 @@ class TestBoundaries(unittest.TestCase):
         with desk() as d:
             card = d.issue()
             run = d.claim(card)
-            d.replace("acceptance.md", B)
-            self.assertIn("acceptance_differs", d.submit(card, run)["error"])
-            two = COUNT_SPEC.replace("is one", "is two")
-            (d.dir / "spec.md").write_text(two)
-            d.replace("acceptance.md", COUNT_CONTRACT.replace("is one", "is two").encode())
+            d.replace("definition.json", b"{}")
+            self.assertIn("definition_field", d.submit(card, run)["error"])
+            d.replace("definition.json", json.dumps(count(outcome="Count is two.")).encode())
             self.assertIn("promise_changed", d.submit(card, run)["error"])
             self.assertIn("must be a JSON object", (d.write(B), d.submit(card, run, metadata="nonsense"))[1]["error"])
             plan = governing_plan(ledger.read(WS))
@@ -589,19 +592,19 @@ class TestBoundaries(unittest.TestCase):
 
     def test_an_unusable_document_cannot_replace_the_original(self):
         with desk() as d:
-            card, path = d.issue(), d.dir / "acceptance.md"
+            card, path = d.issue(), d.dir / "definition.json"
             run = d.claim(card)
-            (d.dir / "elsewhere.md").write_bytes(LEGACY)
+            (d.dir / "elsewhere.md").write_bytes(RAW)
             cases: dict[str, Callable[[], Any]] = {
                 "missing": lambda: None, "empty": path.touch, "blank": lambda: path.write_bytes(b" \r\n"),
-                "not text": lambda: path.write_bytes(LEGACY + b"\xff"), "NUL": lambda: path.write_bytes(LEGACY + b"\0"),
-                "too large": lambda: path.write_bytes(LEGACY + b"x" * run_files.DOCUMENT_MAX_BYTES),
+                "not text": lambda: path.write_bytes(RAW + b"\xff"), "NUL": lambda: path.write_bytes(RAW + b"\0"),
+                "too large": lambda: path.write_bytes(RAW + b"x" * run_files.DOCUMENT_MAX_BYTES),
                 "link": lambda: path.symlink_to(d.dir / "elsewhere.md"), "fifo": lambda: os.mkfifo(path)}
             for name, make in cases.items():
                 with self.subTest(name):
                     path.unlink(missing_ok=True)
                     make()
-                    self.assertIn("acceptance_", d.submit(card, run)["error"])
+                    self.assertIn("definition.json", d.submit(card, run)["error"])
                     self.assertEqual(limit._cards()[card]["status"], "running")
                     self.assertEqual(_sides(d.read(card)), (A, "unfinished"))
             path.unlink()
@@ -622,7 +625,8 @@ class TestBoundaries(unittest.TestCase):
                 return documents.store_contract(stream, data)
             with mock.patch.object(plan_submission, "store_contract", side_effect=replaced):
                 self.assertTrue(d.submit(card, run)["ok"])
-            self.assertEqual(((d.dir / "acceptance.md").read_bytes(), _sides(d.read(card))), (C, (A, B)))
+            self.assertEqual(json.loads((d.dir / "definition.json").read_bytes()), DRAFTS[C])
+            self.assertEqual(((d.dir / "acceptance.md").read_bytes(), _sides(d.read(card))), (B, (A, B)))
 
     def test_one_damaged_side_is_named_and_the_other_stays(self):
         def alter(path: Path) -> None:
@@ -667,23 +671,25 @@ class TestBoundaries(unittest.TestCase):
 
     def test_an_oversized_or_growing_file_is_never_read_whole(self):
         bound = run_files.DOCUMENT_MAX_BYTES
-        largest = LEGACY.ljust(bound, b"x")
-        with desk(generated=False) as d:
+        largest = A.ljust(bound, b"x")
+        with desk() as d:
             card = d.issue()
-            complete_define(WS, card, seeded=(limit.SPEC, largest.decode()))
-            self.assertEqual(_sides(d.read(card)), (LEGACY, largest), "the largest valid contract")
-            path = d.dir / "acceptance-versions" / f"{hashlib.sha256(largest).hexdigest()}.md"
+            d.finish(card, B)
+            path = d.dir / "acceptance-versions" / f"{hashlib.sha256(B).hexdigest()}.md"
+            from factonio.projections.plan_source import recorded_document
+            digest, _ = documents.store_contract(WS, largest)
+            self.assertEqual(recorded_document(WS, "acceptance.md", digest).text.encode(), largest)
             path.chmod(0o600)
             with path.open("ab") as fh:
                 fh.write(b"x" * (3 * bound))
-            self.assertEqual((_sides(d.read(card)), d.read(card).comparison), ((LEGACY, "unreadable"), None))
+            self.assertEqual((_sides(d.read(card)), d.read(card).comparison), ((A, "unreadable"), None))
             with _counted_reads(path, grow=True) as got:
-                self.assertEqual(_sides(d.read(card)), (LEGACY, "unreadable"))
+                self.assertEqual(_sides(d.read(card)), (A, "unreadable"))
             self.assertEqual(got, [bound + 1])
 
     def test_an_assigned_version_of_any_size_is_checked_in_small_pieces(self):
-        with desk(generated=False) as d:
-            large = LEGACY + b"y" * (3 * run_files.DOCUMENT_MAX_BYTES)
+        with desk() as d:
+            large = RAW + b"y" * (3 * run_files.DOCUMENT_MAX_BYTES)
             path = documents.store_contract(WS, large)[1]
             for intact in (True, False):
                 with _counted_reads(path) as got:
@@ -739,9 +745,9 @@ class TestBoundaries(unittest.TestCase):
             limit._complete(asked, {"outcome": "spec_conflict", "why": "w", "recommendation": "r"})
             decision = limit._answer(asked, "spec_conflict", "owner why")
             card = d.issue("spec_conflict")
-            two = COUNT_CONTRACT.replace("is one", "is two").encode()
-            (d.dir / "spec.md").write_text(COUNT_SPEC.replace("is one", "is two"))
-            d.replace("acceptance.md", two)
+            changed = count(outcome="Count is two.")
+            two = contract(changed)
+            d.replace("definition.json", json.dumps(changed).encode())
             self.assertTrue(d.submit(card, d.claim(card))["ok"])
             found = d.read(card)
             self.assertEqual((found.reason, found.decision_id, _sides(found)), ("spec_conflict", str(decision["decision_id"]), (A, two)))
@@ -758,14 +764,16 @@ class TestBoundaries(unittest.TestCase):
             self.assertEqual(submission.data["documents"]["acceptance.md"], hashlib.sha256(B).hexdigest())
             shared = json.dumps([[e.data for e in limit._amendments()], [r["metadata"] for r in _runs(card)]])
             self.assertNotRegex(shared, r"(?i)count is one")
-            self.assertNotRegex(shared + json.dumps(submission.data), r"(?i)--verify|holdout|s1\.md|" + re.escape(str(d.home)))
+            self.assertNotIn("--verify", shared)
+            self.assertIn("count --verify", submission.data["criteria"][0]["checks"])
+            self.assertNotRegex(shared + json.dumps(submission.data), r"(?i)holdout|s1\.md|" + re.escape(str(d.home)))
 
     def test_a_card_refused_at_its_last_look_leaves_no_history(self):
         with desk() as d:
             cards, events = set(limit._cards()), ledger.read(WS)
             for make in (Path.mkdir, os.mkfifo, lambda p: p.symlink_to("spec.md")):
                 with self.subTest(make=make):
-                    path = d.dir / "acceptance.md"
+                    path = d.dir / "definition.json"
                     path.unlink(missing_ok=True)
                     make(path)
                     self.assertIn("not a regular file", d.amend()["error"])

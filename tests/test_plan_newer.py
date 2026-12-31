@@ -8,10 +8,8 @@ from __future__ import annotations
 import subprocess
 import unittest
 from typing import Any
-from unittest import mock
 
 from factonio.config.config import contract_version_path
-from tests import _promise_world
 from tests._promise_world import REVIEWERS, Work, World, world
 from tests.test_limit_choice import LimitCase
 from tests.test_plan_record import GOAL, OTHER, WAYS, PlanCase, tamper
@@ -130,26 +128,12 @@ class TestTheReplacedPlanDoesNotComeBackFromTheLimit(LimitCase):
                 self.assertFalse(said.get("ok"), said)
                 self.assertRegex(str(said["error"]), r"(?i)same plan")
                 self.assertFalse(j.spawn_build(unit="value").get("ok"))
-                j.edit_plan("## Task DAG", "Set it in one place only.\n\n## Task DAG")
+                j.edit_plan("Edit the constant.", "Set it in one place only.")
                 self.assertTrue(j.hand_off(card)["ok"])
                 self.assertTrue(j.spawn_build(unit="value")["ok"])
 
 
 class TestAPlanThatCannotBeRecorded(PlanCase):
-    def test_a_unit_list_that_cannot_be_read_is_refused_with_what_to_write(self) -> None:
-        """It was accepted before, and Desktop said "Plan not confirmed". Now the worker can correct it while it still runs."""
-        w: World = self.enterContext(world())
-        j = w.start(mode="feature")
-        with mock.patch.object(_promise_world, "PLAN", _promise_world.PLAN.replace(" (depends on: none)", "")):
-            refused = j.define()
-        self.assertFalse(refused.get("ok"), refused)
-        self.assertRegex(str(refused["error"]), r"one numbered line per Unit.*\(depends on: none\)")
-        self.assertEqual(self.events(j, "plan.submitted"), [])
-        j.edit_plan("Set VALUE\n", "Set VALUE (depends on: none)\n")
-        self.assertTrue(j.hand_off(j.last("define").id)["ok"])
-        self.built_as_planned(j)
-
-
     def test_a_kept_document_that_was_altered_is_unreadable_and_not_another_plan(self) -> None:
         for waits in (False, True):
             for name in ("spec.md", "acceptance.md"):

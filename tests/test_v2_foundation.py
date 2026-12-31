@@ -140,10 +140,12 @@ class TestActions(unittest.TestCase):
                    "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS,
                    f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
                    **{path: tuple(getattr(_schemas(), model).model_fields) for path, model in (
+                       ("/v2/plan/change", "PlanChangeRequest"),
                        ("/v2/decide", "DecideRequest"),
                        ("/specialists/rerun", "SpecialistRerunRequest"))}}
         built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM),
             actions.rerun_specialist_action(pins=self._sample_pins("SpecialistRerunRequest"), name="SDK", required=True),
+            actions.change_plan_action("ws-a", "f" * 64, "Send it back."),
             actions.decide_action(pins={"stream": "ws-a", "question": "e_0123456789ab", "option": "ok", "digest": "f" * 64},
                                   label="L", consequence="C")]
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
@@ -166,7 +168,9 @@ class TestActions(unittest.TestCase):
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
-                         [False, False, False, False, True, False, False, False, True, False])
+                         [False, False, False, False, True, False, False, False, True, False, False])
+        self.assertEqual(built[-2]["pins"], {"workstream": "ws-a", "version": "f" * 64})
+        self.assertEqual(built[-2]["inputs"], [{**built[-1]["inputs"][0], "label": "Note", "required": True}])
         self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/v2/trail/decisions",
                                                         "/specialists/rerun"})
         for endpoint, accepts in (("/trail/decisions", True), ("/countersign", False), ("/v2/trail/decisions", True),

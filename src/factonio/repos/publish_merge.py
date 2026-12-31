@@ -34,7 +34,7 @@ from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo
 from .git_ops import gh_call_kwargs, gh_repo_arg, repo_host, sync_local_default_branch, verify_commit
 from .land_children import Inventory, list_children, local_protection, protect_children
 from .land_evidence import deferral_gate, land_store_health, land_store_refusal
-from .pause_gate import delivery_held, forge_pause_refusal, live_head_refusal
+from .pause_gate import delivery_held, forge_pause_refusal, live_head_refusal, newer_plan_refusal
 from .pr_gate import (
     enqueue_gate_hold, inspect_forge_gate, inspect_pr_gate, pin_refusal, record_change_gate, report_retarget,
     split_conclusions, validate_pins,
@@ -201,6 +201,8 @@ def _check(d: Row, r: Row, entry: Row, clearance: SpecialistClearance) -> Row:
     if paused := forge_pause_refusal(claim.workstream, d["repo"], cid, "landing", claim=claim):
         r.update(paused)
         return _refusal(r, paused["error"], check=paused.get("blocked_by", "workstream_paused"))
+    if d["agent"] and (newer := newer_plan_refusal(d["repo"], cid, claim)):
+        return _refusal(r, newer, check="plan")
     conclusions, gate = _inspect(d, entry)
     r.update(gate=gate)
     if not gate.get("ok"):

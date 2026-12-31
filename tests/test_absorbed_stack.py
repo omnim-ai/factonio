@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._repo_fixtures import _cli, _commit, _complete, _git, _git_env, _proc, _trail_rows, known_workstream
+from tests._repo_fixtures import _cli, _commit, _complete, _git, _git_env, _proc, _trail_rows, definition, known_workstream, seed_plan
 from tests.test_stacked_prs import StackFixture, StackGh, _pr_node, _register
 from tests.test_workstream_done import _client
 
@@ -36,7 +36,7 @@ def _cards(parent: str, child: str) -> None:
             return kb.create_task(conn, title=title, body=header + body, assignee="factonio", tenant=WS,
                                   skills=[f"factonio:{phase}"])
 
-    _complete(card("[define] Plan", "", "define"), None, planned_units=2)
+    _plan(card("[define] Plan", "", "define"), "child")
     for unit, number, sha, base in (("parent", 5, parent, "main"), ("child", 7, child, "feat/parent")):
         body = f"- Unit: `{unit}`\n- Target base branch: `{base}`\n"
         if unit == "child":
@@ -151,7 +151,12 @@ def _world() -> Iterator[Path]:
         yield home
 
 
-def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any = True, planned: int = 2,
+def _plan(card: str, *children: str) -> None:
+    seed_plan(WS, definition("parent", *children), repository=REPO, card=card)
+    _complete(card, None, planned_units=1 + len(children))
+
+
+def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any = True, unstarted: tuple[str, ...] = (),
           child_repo: str = REPO, child_url: Optional[str] = None, handoff: Optional[dict[str, Any]] = None,
           url: Callable[[str, int], str] = lambda repo, n: f"https://github.com/{repo}/pull/{n}") -> dict[str, str]:
     """`_cards` generalized: one Build Card per child ``(unit, number, head, base)`` (its ``published_pr`` is
@@ -171,7 +176,7 @@ def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any
             return kb.create_task(conn, title=title, body=f"- Repository: `{repo}`\n" + body, assignee="factonio",
                                   tenant=WS, skills=[f"factonio:{phase}"])
 
-    _complete(card("[define] Plan", "", "define"), None, planned_units=planned)
+    _plan(card("[define] Plan", "", "define"), *(unit for unit, *_ in children), *unstarted)
     for unit, number, sha, base in [("parent", 5, parent, "main"), *children]:
         repo = REPO if unit == "parent" else child_repo
         ids[unit] = card(f"[build] {unit}", f"- Unit: `{unit}`\n- Target base branch: `{base}`\n", "build", repo)
@@ -933,7 +938,7 @@ class TestMixedStack(_Case):
             stack.failing_views.add(10)
             stack.open_children = [{"number": 8, "headRefName": "feat/c8"}]
             _seed(stack.head, [(CHILD[0], CHILD[1], stack.fx.child_sha, CHILD[2]),
-                               *[(f"c{n}", n, shas[n], "feat/parent") for n in (8, 9, 10)]], planned=5)
+                               *[(f"c{n}", n, shas[n], "feat/parent") for n in (8, 9, 10)]])
             rc, res = stack.land()
             self.assertEqual(rc, 0, res)
             self.assertEqual([c["change_id"] for c in res["absorbed_changes"]], [7])
@@ -948,7 +953,7 @@ class TestMixedStack(_Case):
     def test_progress_and_manual_done_follow_the_settled_child(self) -> None:
         for name, setup, done in (("absorbed", None, True), ("unsettled", _Stack.rewrite_parent, False)):
             with self.subTest(name), _world() as home:
-                stack, rc, res = self.run_stack(home, setup=setup, planned=3)
+                stack, rc, res = self.run_stack(home, setup=setup, unstarted=("docs",))
                 self.assertEqual(rc, 0, res)
                 detail = stack.detail()
                 self.assertEqual((detail["status"], detail["done_units"]), ("waiting", 1 + int(done)))

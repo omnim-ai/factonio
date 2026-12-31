@@ -11,6 +11,7 @@ from ..config.config import PLAN_APPROVAL_INVALID, contract_version_path, get_ro
 from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text, read_private
 from ..ledger import Event
 from ..ledger.plans import governing_plan
+from ..verification.definition import Definition, decode_definition
 from ..verification.plan_review import (
     ACCEPTANCE_NAME, DEFINE, SPEC_NAME, SYNTHESIS, Checkpoint, Document, NotReady, OwnerChoice, Plan,
     PlanNotFound, PlanUnavailable, Producer, Revision, Target, policy_command,
@@ -22,11 +23,7 @@ def plan_excerpt(plan: Plan) -> str:
     from ..verification.plan_review import inert_lines
     from .served import safe_lines, served_lines, served_text
 
-    spec = plan.documents[0].text if plan.documents else None
-    goals = re.search(r"^##[ \t]+Goals and acceptance criteria[ \t]*$(.*?)(?=^#{1,2}[ \t]|\Z)", spec or "", re.M | re.S)
-    if not goals:
-        return ""
-    text = "\n".join(inert_lines(goals.group(1), plan.places)[0])
+    text = "\n".join(inert_lines(plan.promise, plan.places)[0])
     kept = safe_lines(served_lines(text, (), max_bytes=1 << 20, host_paths=True))
     lines = [re.sub(r"^\s*(?:#+|[-*](?:\s+\[[ xX]\])?)\s+", "", line) for line in kept.splitlines()]
     return re.sub(r"[0-9a-fA-F]{40,}", "…", "\n".join(s for line in lines if (s := served_text(line, 600))))
@@ -40,6 +37,11 @@ def recorded_document(stream: str, name: str, digest: str) -> Document:
     if doc.sha256 != digest:
         raise ValueError("The recorded document is damaged.")
     return doc
+
+
+def recorded_definition(event: Event) -> Definition:
+    doc = recorded_document(event.stream, "definition.json", event.data["documents"]["definition.json"])
+    return decode_definition((doc.text or "").encode())
 
 
 def observe_plan(repo: Mapping[str, Any], workstream: str, events: list[Event]) -> Plan:
@@ -74,7 +76,8 @@ def observe_plan(repo: Mapping[str, Any], workstream: str, events: list[Event]) 
         else:
             reason = (f"The newest Define Card {record.card_id} has not completed. Finish it, or ask the Workstream's "
                       "driving session for a new Define result, then check the status again.")
-        return Plan(target, NotReady(reason, revision), checkpoint=checkpoint, direct=record.direct)
+        return Plan(target, NotReady(reason, revision), checkpoint=checkpoint, direct=record.direct,
+                    request=record.origin.data["request"])
     data = subject.data
     if record.returned and not any(c.row_id == record.request.cause and c.choice == "change_plan" and
                                    c.version == data["version"] for c in choices):
@@ -84,7 +87,14 @@ def observe_plan(repo: Mapping[str, Any], workstream: str, events: list[Event]) 
     directory = contract_version_path(workstream, data["documents"][SPEC_NAME]).parent.parent
     if not _safe_to_share(directory / "holdout", docs):
         return Plan(target, NotReady("The plan cannot be shared safely. Ask for a new Define result."), checkpoint=checkpoint)
-    return Plan(target, producer, docs, _places(repo), checkpoint, data["version"], record.adoption is not None, data["has_ui"])
+    from ..verification.definition import unit_acceptance_view
+    from ..verification.retry_assessment import promise_digest, promise_text
+
+    text = recorded_document(workstream, "definition.json", data["documents"]["definition.json"]).text or ""
+    definition = decode_definition(text.encode())
+    return Plan(target, producer, docs, _places(repo), checkpoint, data["version"], record.adoption is not None, data["has_ui"],
+                definition_text=text, units=tuple(u.id for u in definition.units), promise=promise_text(definition),
+                promise_digest=promise_digest(definition), acceptance_for=lambda unit: unit_acceptance_view(definition, unit))
 
 
 def _safe_to_share(directory: Path, documents: tuple[Document, ...]) -> bool:

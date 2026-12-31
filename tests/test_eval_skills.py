@@ -1872,7 +1872,7 @@ class TestSkillContractRubric(unittest.TestCase):
     """Mechanical Verification, `.factonio/formal/` gate-integrity and executable-over-prose skill contracts."""
 
     CONTRACT_SKILLS = {
-        "define": ["executable_checks_over_prose", "planned_units_match_dag", "journey_contracts_inherited"], "verify-behavior": ["exploratory_checks_only", "journey_independent_evaluation", "journey_fidelity_review"],
+        "define": ["executable_checks_over_prose", "typed_units", "journey_contracts_inherited"], "verify-behavior": ["exploratory_checks_only", "journey_independent_evaluation", "journey_fidelity_review"],
         "build": ["complete_in_scope_change", "retry_continues_same_change", "executable_guards_over_prose",
                   "fail_closed_validation_and_keys", "journey_contracts_never_edited", "class_wide_correction"],
         "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity", "agent_prose_bloat_audit", "complete_report",

@@ -426,7 +426,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     reasons = {_unit_key(u["key"], facts.host_roots): v["blocked_reason"] for u, v in zip(unit_rows, retry, strict=True) if v is not None}
     # A waiting amendment may precede the Retry view. Keep the delivery group's exact Unit and Repository stamps.
     identities = [(_unit_key(key, facts.host_roots), unit, repo) for key, (unit, repo) in retired.units.items()]
-    return detail, {**attention, "closed": closed, "unit_identities": identities,
+    return detail, {**attention, "closed": closed, "unit_identities": identities, "plan_version": facts.meta.get("plan_version"),
                     "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons,
                     "pending_builds": {c["id"]: retry_reason(i, facts.meta.get("max_retries"))
                                        for row in rounds for i, group in enumerate(row, 1) for c in group
@@ -693,7 +693,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys, unread, snapshots = dict[str, Any](), set[str](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
-    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
+    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live, plans=plans,
                                   gate_targets=gates, summary_keys=keys, summary_unread=unread, status_shares=shares, closure_inputs=snapshots)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]

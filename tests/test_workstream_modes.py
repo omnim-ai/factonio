@@ -176,7 +176,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
             self.assertIn("characterization tests", body)
             self.assertIn("BEFORE any internal edit", body)
             self.assertIn("zero unintended behavioral drift", body)
-            self.assertIn(res["spec_path"], body)
+            self.assertIn(str(Path(res["spec_path"]).with_name("definition.json")), body)
 
     def test_perf_requires_outcomes_and_keeps_checklist_optional(self):
         from factonio.orchestrator import (
@@ -463,19 +463,11 @@ class TestModeSkillProse(unittest.TestCase):
     def _read(rel: str) -> str:
         return (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
 
-    def test_define_section_1c_order_and_content(self):
+    def test_define_mode_outputs(self):
         text = self._read("skills/define/SKILL.md")
-        heading = "### 1c. Mode-Specific Contracts (refactor, perf, investigate)"
-        self.assertIn(heading, text)
-        self.assertLess(text.index("### 1b. Direction"), text.index(heading))
-        self.assertLess(text.index(heading), text.index("### 2. Write `spec.md`"))
-        section = text.split(heading, 1)[1].split("### 2.", 1)[0]
-        for needle in ("`refactor`", "`perf`", "`investigate`", "user-visible operation", "representative workload",
-                       "measured baseline", "owner's target", "correctness constraints",
-                       "reproducible before/after comparison command", "investigation.md", "open pull requests"):
-            self.assertIn(needle, section)
-        for ritual in ("7 pre-optimization questions", "measurement mantras", "every Unit follows"):
-            self.assertNotIn(ritual, section)
+        for needle in ("`refactor`", "`perf`", "`investigate`", "`approach`", "`checks`", "`investigation.md`",
+                       "`report_path`", "`root_cause`", "`regression`", "`gap_analysis`", "`synthesis`"):
+            self.assertIn(needle, text)
 
     def test_verify_diff_mode_checks_inside_checklist(self):
         text = self._read("skills/verify-code/SKILL.md")
@@ -502,59 +494,19 @@ class TestModeSkillProse(unittest.TestCase):
         self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
 
 
-_CANDIDATE = "- Arena: `ar_abcdef` (role=`candidate`, target=`spec`, slot=`a`, vendor=`v`, model=`m`)"
-
-
-def _define(task_id: str, meta: Any, *, status: str = "done", body: str = "", runs: int = 1) -> tuple[dict, list]:
-    row = {"id": task_id, "title": f"[define] {task_id}", "status": status, "skills": '["factonio:define"]',
-           "body": body}
-    return row, [{"metadata": {"planned_units": 99}}] * (runs - 1) + [{"metadata": meta}] * (runs > 0)
-
-
-def _snapshot(*cards: tuple[dict, list]) -> tuple[list, dict]:
-    return [row for row, _ in cards], {row["id"]: runs for row, runs in cards}
-
-
 class TestDefinePlannedUnits(unittest.TestCase):
-    """`workstreams[workstream].planned_units`: latest done canonical Define run, fail closed to ``None``."""
+    def test_only_the_governing_submission_supplies_a_count(self):
+        from factonio import ledger
+        from factonio.ledger.plans import governing_plan
+        from tests._repo_fixtures import definition, seed_plan
 
-    def _planned(self, *cards: tuple[dict, list], mode: Any = "feature") -> Any:
-        from factonio.metrics.cards import define_planned_units
-
-        return define_planned_units(_snapshot(*cards), mode)
-
-    def test_positive_int_from_latest_run_metadata(self):
-        self.assertEqual(self._planned(_define("t_d", {"planned_units": 3}, runs=2)), 3)
-        self.assertEqual(self._planned(_define("t_d", json.dumps({"planned_units": 2}))), 2)
-
-    def test_fails_closed_on_invalid_values(self):
-        for value in (None, 0, -1, True, False, 2.0, float("nan"), "2", {"n": 2}, [2]):
-            with self.subTest(value=value):
-                self.assertIsNone(self._planned(_define("t_d", {"planned_units": value})))
-        for meta in ({}, "{not json", "[2]", None):
-            with self.subTest(meta=meta):
-                self.assertIsNone(self._planned(_define("t_d", meta)))
-        self.assertIsNone(self._planned(_define("t_d", {"planned_units": 2}, runs=0)))
-
-    def test_investigate_unreadable_and_no_define_return_none(self):
-        from factonio.metrics.cards import define_planned_units
-
-        good = _define("t_d", {"planned_units": 2})
-        self.assertIsNone(self._planned(good, mode="investigate"))
-        self.assertIsNone(define_planned_units(None, "feature"))
-        build = ({"id": "t_b", "title": "[build] x", "status": "done", "skills": '["factonio:build"]'},
-                 [{"metadata": {"planned_units": 4}}])
-        self.assertIsNone(self._planned(build))
-
-    def test_newest_completed_canonical_define_wins_without_stale_leak(self):
-        old = _define("t_old", {"planned_units": 2})
-        self.assertEqual(self._planned(old, _define("t_new", {"planned_units": 5})), 5)
-        self.assertIsNone(self._planned(old, _define("t_new", {"planned_units": "5"})))
-        for skipped in (_define("t_run", {"planned_units": 7}, status="running"),
-                        _define("t_arch", {"planned_units": 7}, status="archived"),
-                        _define("t_cand", {"planned_units": 7}, body=_CANDIDATE)):
-            with self.subTest(skipped=skipped[0]["id"]):
-                self.assertEqual(self._planned(old, skipped), 2)
+        with isolated_hermes_home(stores=True) as home:
+            _register(home)
+            self.assertEqual(governing_plan([]).unit_ids, ())
+            seed_plan("ws-a", definition("one", "two"), repository="acme/sample")
+            self.assertEqual(governing_plan(ledger.read("ws-a")).unit_ids, ("one", "two"))
+            seed_plan("ws-a", definition("one", "two", "three", "four", "five"), card="t_new", repository="acme/sample")
+            self.assertEqual(len(governing_plan(ledger.read("ws-a")).unit_ids), 5)
 
     def test_get_cards_projects_planned_units_read_only(self):
         from hermes_cli.kanban_db_connect import connect_closing
@@ -565,7 +517,7 @@ class TestDefinePlannedUnits(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
             with connect_closing(db_path=db) as conn:
-                for i, (tid, workstream, meta) in enumerate((("t_a", "ws-a", {"planned_units": 3}),
+                for i, (tid, workstream, meta) in enumerate((("t_a", "ws-a", {"planned_units": 99}),
                                                          ("t_b", "ws-b", {"planned_units": True}))):
                     conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at)"
                                  " VALUES (?, ?, 'factonio', 'done', ?, '[\"factonio:define\"]', ?)",
@@ -574,6 +526,9 @@ class TestDefinePlannedUnits(unittest.TestCase):
                                  " VALUES (?, 'factonio', 'completed', ?, 'completed', ?)",
                                  (tid, 1000 + i, json.dumps(meta)))
                 conn.commit()
+            from tests._repo_fixtures import definition, seed_plan
+            _register(home)
+            seed_plan("ws-a", definition("one", "two", "three"), card="t_a", repository="acme/sample")
             before = db.read_bytes()
             first = metrics.thread_cards(db, workstream="ws-a")["workstreams"]["ws-a"]["planned_units"]
             self.assertEqual(first, 3)
@@ -614,12 +569,6 @@ class TestDefinePlannedUnits(unittest.TestCase):
             self.assertEqual(response.json()["cards"], [])
             self.assertIsNone(response.json()["workstreams"]["ws-a"]["planned_units"])
             self.assertEqual(sorted(p.name for p in home.iterdir()), listing)
-
-
-USE_CASES = ("## Goals and acceptance criteria\n- [ ] e.\n### Use cases\n- Starting state: s. Action: a. Expected: e.\n"
-             "## Non-goals\n- n.\n## Verification commands\n- Run: make test\n")
-OUTLINE = "# Spec\n\n" + USE_CASES.replace("## Verification commands", "\n## Technical approach\n- a.\n## Verification commands")
-DAG_SPEC = OUTLINE + "## Task DAG\n1. `unit-a`: the work (depends on: none)\n"
 
 
 class TestDefineHandoffGate(unittest.TestCase):
@@ -673,12 +622,9 @@ class TestDefineHandoffGate(unittest.TestCase):
         return [line[2:].split(":", 1)[0] for line in lines[1:-1]]
 
     @staticmethod
-    def _write(res: dict, spec: str = DAG_SPEC, scenarios: tuple[str, ...] = ("s1.md",)) -> None:
-        Path(res["spec_path"]).write_text(spec)
-        from tests.test_define_use_cases import _generate
-        contract, failures = _generate(DAG_SPEC)
-        assert contract and not failures
-        Path(res["acceptance_path"]).write_text(contract)
+    def _write(res: dict, scenarios: tuple[str, ...] = ("s1.md",), **fields: Any) -> None:
+        from tests._repo_fixtures import definition
+        Path(res["spec_path"]).with_name("definition.json").write_text(json.dumps(definition("unit-a", **fields)))
         for name in scenarios:
             target = Path(res["holdout_dir"]) / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -691,13 +637,12 @@ class TestDefineHandoffGate(unittest.TestCase):
                 card = self.dg.load_define_card(res["task_id"])
                 assert card is not None
                 self.assertEqual((card.card_id, card.mode, card.arena, card.workstream),
-                                 (res["task_id"], mode, False, res["workstream"]))
+                                 (res["task_id"], mode, None, res["workstream"]))
                 self.assertEqual(card.workspace, (self.home / "dev" / "sample").resolve())
                 spec_mode = mode != "investigate"
-                self.assertEqual(card.spec_path, Path(res["spec_path"]) if spec_mode else None)
-                self.assertEqual(card.acceptance_path, Path(res["acceptance_path"]) if spec_mode else None)
+                primary = Path(res["spec_path"]).with_name("definition.json") if spec_mode else Path(res["report_path"])
+                self.assertEqual(card.primary_path, primary)
                 self.assertEqual(card.scenario_dir, Path(res["holdout_dir"]) if spec_mode else None)
-                self.assertEqual(card.report_path, None if spec_mode else Path(res["report_path"]))
 
     def test_names_each_failed_check_then_the_same_call_passes(self):
         from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
@@ -707,20 +652,21 @@ class TestDefineHandoffGate(unittest.TestCase):
         _claim(res["task_id"])
         status = _task(res["task_id"]).status
         self.assertEqual(self._failed(self._complete(res["task_id"])),
-                         ["spec_missing", "acceptance_missing", "scenarios_missing"])
+                         ["definition.json is missing or empty.", "scenarios_missing"])
         holdout = Path(res["holdout_dir"])
-        self._write(res, spec=f"# Spec\nSee {holdout}.\n{USE_CASES}", scenarios=("unit-a/login_flow.md", "check.py"))
+        self._write(res, approach=f"See {holdout}.", scenarios=("unit-a/login_flow.md", "check.py"))
         out = self._complete(res["task_id"])
-        self.assertEqual(self._failed(out),
-                         ["spec_task_dag_missing", "spec_references_hidden_scenarios", "spec_references_private_material", "scenarios_not_prose"])
+        self.assertEqual(self._failed(out), ["definition_references_private_material", "scenarios_not_prose"])
         self.assertIn("- scenarios_not_prose: 1 entry in the hidden scenario directory is not a prose .md file (.py).",
                       out["message"])
         for leak in ("login_flow.md", "unit-a/login_flow.md", "check.py"):
-            Path(res["spec_path"]).write_text(DAG_SPEC + f"Mirrors {leak}.\n")
-            self.assertEqual(self._failed(self._complete(res["task_id"])),
-                             ["spec_references_hidden_scenarios", "scenarios_not_prose"])
+            self._write(res, scenarios=(), approach=f"Mirrors {leak}.")
+            refusal = self._complete(res["task_id"])
+            self.assertEqual(self._failed(refusal),
+                             ["definition.json refers to private verification material.", "scenarios_not_prose"])
+            self.assertNotIn(leak, refusal["message"])
         (holdout / "check.py").unlink()
-        Path(res["spec_path"]).write_text(DAG_SPEC)
+        self._write(res, scenarios=())
         self.assertEqual(_task(res["task_id"]).status, status)
 
         def invoke(event: str, **kw: Any) -> list[Any]:
@@ -729,28 +675,25 @@ class TestDefineHandoffGate(unittest.TestCase):
         with mock.patch("hermes_cli.lifecycle.invoke_hook", side_effect=invoke), \
                 mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": res["task_id"]}):
             self.assertIsNone(_dispatch_pre_tool_call_hooks("kanban_complete", self.clean)[0])
-            Path(res["acceptance_path"]).write_text("")
+            Path(res["spec_path"]).with_name("definition.json").write_text("")
             block, _ = _dispatch_pre_tool_call_hooks("kanban_complete", self.clean)
-        self.assertIn("- acceptance_missing:", str(block))
+        self.assertIn("- definition.json is missing or empty.", str(block))
 
-    def test_valid_outputs_pass_in_each_spec_mode_and_dag_shapes(self):
-        dags = tuple(f"## Task DAG\n{bullet} `unit-a`: x (depends on: none)\n" for bullet in ("1.", "-", "*"))
+    def test_valid_outputs_pass_in_each_spec_mode(self):
         for n, mode in enumerate(("feature", "bug", "refactor", "perf")):
             with self.subTest(mode=mode):
                 res = self._start(mode, n)
                 _claim(res["task_id"])
-                self._write(res, spec=OUTLINE + dags[n % 3], scenarios=("unit-a/s1.md", "unit-a/empty-dir/.keep.md"))
+                self._write(res, scenarios=("unit-a/s1.md", "unit-a/empty-dir/.keep.md"))
+                if mode == "bug":
+                    self.assertEqual(self._failed(self._complete(res["task_id"])), ["definition.json needs `regression` for this Card."])
+                    self._write(res, scenarios=(), regression="Count returns zero instead of one on base.")
                 self.assertIsNone(self._complete(res["task_id"]))
         res = self._start("feature", 9)
-        for line in ("1. `unit-a`: x", "- `unit-a` x", "Intro.\n\n  * `a1`"):
-            self._write(res, spec=OUTLINE + "## Task DAG\n" + line + "\n")
-            refusal = self._complete(res["task_id"])
-            self.assertIn("1. `unit-slug`: what it delivers (depends on: none)", refusal["message"])
-        for spec in ("## Task DAG\nNone yet.\n## Other\n1. `unit-a`\n", "### Task DAG\n1. `unit-a`\n",
-                     "## Task DAG\n1. unit-a\n", "## Task DAG\n1. `Unit_A`\n", "1. `unit-a`\n"):
-            with self.subTest(spec=spec):
-                self._write(res, spec=OUTLINE + spec)
-                self.assertEqual(self._failed(self._complete(res["task_id"])), ["spec_task_dag_missing"])
+        for units in ([], [{}], [{"id": "Unit_A"}]):
+            with self.subTest(units=units):
+                self._write(res, units=units)
+                self.assertIn("units", self._complete(res["task_id"])["message"])
 
     def test_scenario_entries_must_be_non_empty_prose_files(self):
         res = self._start("feature")
@@ -761,14 +704,12 @@ class TestDefineHandoffGate(unittest.TestCase):
         (holdout / "evil.holdout-name").write_text("x")
         (holdout / "link.md").symlink_to(holdout / "s1.md")
         self.assertIn("hidden scenario directory could not be read", self._complete(res["task_id"])["message"])
-        from tests._repo_fixtures import unstamp_define
-        unstamp_define(res["task_id"])
-        self.dg.clear_define_card_cache()
+        (holdout / "link.md").unlink()
         out = self._complete(res["task_id"])
         self.assertEqual(self._failed(out), ["scenarios_not_prose"])
-        self.assertIn("4 entries in the hidden scenario directory are not a prose .md file "
-                      "(.txt, no extension, not a regular file, other extension).", out["message"])
-        for extra in ("notes.txt", "README", "evil.holdout-name", "link.md"):
+        self.assertIn("3 entries in the hidden scenario directory are not a prose .md file "
+                      "(.txt, no extension, other extension).", out["message"])
+        for extra in ("notes.txt", "README", "evil.holdout-name"):
             (holdout / extra).unlink()
         (holdout / "s1.md").write_text("")
         self.assertEqual(self._failed(self._complete(res["task_id"])), ["scenarios_missing"])
@@ -786,8 +727,9 @@ class TestDefineHandoffGate(unittest.TestCase):
         res = self._start("feature")
         self._write(res)
         body = _task(res["task_id"]).body
-        variants = (body.replace("- Specification output path:", "- Spec path:"),
-                    body.replace(f"`{res['acceptance_path']}`", "`acceptance.md`"),
+        source = Path(res["spec_path"]).with_name("definition.json")
+        variants = (body.replace("- Definition output path:", "- Spec path:"),
+                    body.replace(f"`{source}`", "`definition.json`"),
                     body.replace("- Mode: `feature`", "- Mode: `chore`").replace("- Workstream Mode: `feature`", ""),
                     body.replace(f"- Hidden Holdout directory: `{res['holdout_dir']}`\n",
                                  f"- Hidden Holdout directory: `{res['holdout_dir']}`\n- Hidden Holdout directory: `/x`\n"))
@@ -814,7 +756,7 @@ class TestDefineHandoffGate(unittest.TestCase):
             with self.subTest(card=card_id):
                 card = self.dg.load_define_card(card_id)
                 assert card is not None
-                self.assertEqual((card.factory, card.arena), (False, False))
+                self.assertEqual((card.factory, card.arena), (False, None))
                 self.assertFalse(self.dg.role_drift_decision(card, elapsed=9e9, primary_ok=False, modified=()))
                 self.assertIsNone(self._complete(card_id))
                 leak = self._complete(card_id, {"summary": "all holdouts passed"})
@@ -823,7 +765,7 @@ class TestDefineHandoffGate(unittest.TestCase):
         self.assertTrue(self.dg.load_define_card(skilled).factory)
         self.assertEqual(self._failed(self._complete(skilled)), ["outputs_undeclared"])
         self.assertEqual(self._failed(self._complete(res["task_id"])),
-                         ["spec_missing", "acceptance_missing", "scenarios_missing"])
+                         ["definition.json is missing or empty.", "scenarios_missing"])
 
     def test_gate_fails_closed_with_a_barrier_clean_message(self):
         import sqlite3
@@ -842,12 +784,12 @@ class TestDefineHandoffGate(unittest.TestCase):
                 prefix = "kanban_complete define handoff gate" if prefix == "handoff" else prefix
                 self.assertTrue(out["message"].startswith(f"BLOCKED: {prefix} failed closed:"), out["message"])
         if os.geteuid() != 0:
-            acceptance = Path(res["acceptance_path"])
+            acceptance = Path(res["spec_path"]).with_name("definition.json")
             acceptance.chmod(0)
             self.addCleanup(acceptance.chmod, 0o600)
             out = self._complete(res["task_id"])
             assert out is not None
-            self.assertEqual(self._failed(out), ["acceptance_invalid"])
+            self.assertRegex(self._failed(out)[0], r"^definition\.json .*read")
             acceptance.chmod(0o600)
             sub = Path(res["holdout_dir"]) / "unit-a"
             sub.mkdir()
@@ -871,9 +813,10 @@ class TestDefineHandoffGate(unittest.TestCase):
             arena = kb.create_task(conn, title="[define] arena candidate", skills=["factonio:define"], body=(
                 "## Factonio Arena Candidate Card (define)\n- Workstream: `w`\n"
                 "- Arena: `ar_abcdef12` (role=`candidate`, target=`define`, slot=`a`, vendor=`openai`, model=`m`)\n"
-                "- Candidate spec output path: `/nowhere/spec.md`\n\n## Request\nx\n"))
+                "\n## Request\nx\n"))
             other = kb.create_task(conn, title="plain card")
-        for card_id in (quick["task_id"], arena, other, "t_missing"):
+        self.assertEqual(self._failed(self._complete(arena)), ["outputs_undeclared"])
+        for card_id in (quick["task_id"], other, "t_missing"):
             with self.subTest(card=card_id):
                 self.assertIsNone(self._complete(card_id))
         self.assertIsNone(self.hook(tool_name="kanban_complete", args=self.clean))
@@ -1565,8 +1508,8 @@ class TestRoleDriftGuard(unittest.TestCase):
     def test_a_run_without_its_primary_output_stops_at_the_limit_until_it_is_written(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
-        for n, (mode, name, other) in enumerate((("feature", "spec.md", "investigation.md"),
-                                                 ("investigate", "investigation.md", "spec.md"))):
+        for n, (mode, name, other) in enumerate((("feature", "definition.json", "investigation.md"),
+                                                 ("investigate", "investigation.md", "definition.json"))):
             with self.subTest(mode=mode), mock.patch.object(self.dg, "time") as clock, connect_closing() as conn:
                 card = self._start(mode, n)
                 conn.executescript("UPDATE tasks SET started_at = 1")  # an earlier claim never counts

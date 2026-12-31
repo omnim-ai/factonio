@@ -6,7 +6,7 @@ import { Disclosure } from '../../components/Disclosure'
 import { FramingGlyph } from '../../components/Spine'
 import type { ActionV2, FramingStepV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import type { Place } from '../work/visits'
-import { FramingPanel, FramingSub, useDesignReceipt } from './StagePanels'
+import { Actions, FramingPanel, FramingSub, useDesignReceipt } from './StagePanels'
 
 interface Props {
   readonly ctx: PluginContext
@@ -18,6 +18,7 @@ interface Props {
 }
 
 function Step({ ctx, detail, step, place, actions }: Omit<Props, 'steps'> & { step: FramingStepV2 }) {
+  const changes = step.phase === 'define' ? detail.actions.filter(a => a.kind === 'change_plan') : []
   const decides = step.phase === 'design' && actions.some(a => a.enabled && a.kind === 'decide')
   const receipt = useDesignReceipt(ctx, detail.workstream, step)
   const open = place.fold(step.phase) ?? (decides || receipt !== undefined)
@@ -28,6 +29,7 @@ function Step({ ctx, detail, step, place, actions }: Omit<Props, 'steps'> & { st
       summary={<><span key="g" className="fc2-spine"><FramingGlyph status={step.status} /></span><span key="t" className="fc2-wfold-title">{step.label}</span><span key="s" className="fc2-wrow-n"><FramingSub step={step} /></span></>}>
       <FramingPanel ctx={ctx} detail={{ ...detail, actions: [...actions] }} step={step} item={undefined} />
     </Disclosure>
+    {changes.length > 0 ? <Actions key="plan" ctx={ctx} actions={changes} /> : null}
   </div>
 }
 

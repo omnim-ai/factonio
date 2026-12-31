@@ -7,7 +7,7 @@ import re
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
-from ..verification.panel import evaluate_workstream_closure, extract_pr_ref, parse_json_dict
+from ..verification.panel import classify_phase_from_card, evaluate_workstream_closure, extract_pr_ref, parse_json_dict, parse_unit_slug
 from ..verification.pause import PAUSE_BLOCK_PREFIX
 from ..verification.retry_assessment import stamped_delivery_work
 
@@ -72,6 +72,7 @@ def workstream_closure(
     merged_prs: Any,
     *,
     planned_units: Any = None,
+    required_units: tuple[str, ...] = (),
     marks: Optional[Mapping[str, Any]] = None,
     report_exists: bool = False,
 ) -> dict[str, Any]:
@@ -81,7 +82,7 @@ def workstream_closure(
     Define; ``marked_done_at``: the newest Done event, epoch seconds; ``card_ids``: the card ids it
     observed, ``None`` on a legacy row). ``investigate`` is unchanged
     (`evaluate_workstream_closure`). Delivery closes with ``planned_units_merged`` when the planned count is known (a
-    quick workstream, mode ``quick`` or ``marks.quick``, counts 1), at least that many units exist, every unit is
+    quick workstream, mode ``quick`` or ``marks.quick``, counts 1), all required Units exist, every unit is
     merged and no card is active; else with ``marked_done`` when a Done row exists, no card is active and none is new
     since (`_reopened`). Not closed with every unit merged and no active card: ``waiting_reason`` ``between_units``.
     Malformed input stays open."""
@@ -92,9 +93,19 @@ def workstream_closure(
     marks = marks if isinstance(marks, Mapping) else {}
     all_merged = base["closed"] is True
     planned = planned_unit_count(planned_units, mode == "quick" or marks.get("quick") is True)
-    if all_merged and planned is not None and base["units_total"] >= planned:
-        return {**out, "closed": True, "reason": "planned_units_merged"}
     rows = [c for c in (cards if isinstance(cards, (list, tuple)) else []) if isinstance(c, Mapping)]
+    if all_merged and planned is not None and base["units_total"] >= planned:
+        # Every started Unit landed. Extra Changes cannot stand in for an unstarted Unit.
+        missing = set(required_units)
+        for card in rows:
+            if not missing:
+                break
+            if card.get("status") == "done" and classify_phase_from_card(card) == "build":
+                unit = card["unit"] if "unit" in card else parse_unit_slug(card.get("body"))
+                if isinstance(unit, str):
+                    missing.discard(unit)
+        if not missing:
+            return {**out, "closed": True, "reason": "planned_units_merged"}
     if base["active_cards"] == 0 and done_row_current(rows, marks):
         return {**out, "closed": True, "reason": "marked_done"}
     return {**out, "closed": False, "reason": None, "waiting_reason": BETWEEN_UNITS if all_merged else None}

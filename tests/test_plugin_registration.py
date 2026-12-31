@@ -331,25 +331,13 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
         text = self._read("skills/define/SKILL.md")
         self._assert_all_in(text, (
-            "## Outcome", "Build can start without guessing product requirements",
-            "Code Check and Behavior Check can each decide whether the result meets them",
-            "## Core Principles", "**Evidence over ritual:**", "supplied evidence stands unless contradicted",
-            "Boundary discipline", "deletion bias", "### 1b. Direction and Trade-offs", "each material trade-off",
-            "**Task DAG:**", "only real dependencies", "Sharing a file alone does not force a separate Unit",
-            "**Failing repro first:**",
+            "`definition.json`", "`approach`", "`depends_on`", "`regression`", "`repro/`", "`needs_input`",
+            "Prove it fails on base", "Never include private scenario names, paths or contents",
         ), "define skill")
         for ritual in ("Throughput Checkpoint", "2 candidate shapes", "Binary-search", "Empirical prototype",
                        "pre-optimization", "measurement mantras", "Target test files", "Draft `spec.md` before"):
             self.assertNotIn(ritual, text)
-        # The outcome precedes the procedure; the direction precedes the spec; the DAG rule precedes Holdouts.
-        self.assertLess(text.index("## Outcome"), text.index("## Procedure"))
-        self.assertLess(text.index("### 1b. Direction"), text.index("### 2. Write `spec.md`"))
-        self.assertLess(text.index("## Task DAG"), text.index("**Task DAG:**"))
-        self.assertLess(text.index("**Task DAG:**"), text.index("### 3. Author Hidden Holdout Checks"))
-        self.assertIn("Never mention or leak `holdout/` scenarios inside `spec.md`.", text)
         self.assertEqual(score_skill_contract("define", text)["failed"], [])
-        rung = text.split("### 1d. Core vs. Shell and Verification Rung", 1)[1].split("\n### ", 1)[0]
-        self.assertLess(rung.index("- **Verification Rung:**"), rung.index("- **Executable checks over agent prose:**"))
 
     _DESIGN_OUTPUTS = ("**User path:**", "**Changed interactions:**", "**Meaningful states:**",
                        "**Responsive and accessibility behavior:**", "**Design system fit:**",
@@ -499,20 +487,13 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
     def test_define_skill_acceptance_md_and_holdout_guardrails(self):
         text = self._read("skills/define/SKILL.md")
-        inputs = text.split("## Inputs", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("`acceptance.md`", inputs)
-        heading = "### 2b. Write `acceptance.md`"
-        self.assertLess(text.index("**Task DAG:**"), text.index(heading))
-        self.assertLess(text.index(heading), text.index("### 3. Author Hidden Holdout Checks"))
-        section = text.split(heading, 1)[1].split("\n### ", 1)[0]
-        self._assert_all_in(section, ("ONLY", "## Goals and acceptance criteria", "## Non-goals",
-                                      "## Verification commands", "Zero Technical approach"), "define 2b")
-        holdout = text.split("### 3. Author Hidden Holdout Checks", 1)[1].split("\n### ", 1)[0]
-        self._assert_all_in(holdout, ("**Prose only, never executable:**", "**Strictly public-surface observable:**",
-                                      "AST inspection", "**Per-Unit scoping for multi-PR DAGs:**", "`inconclusive`"),
-                            "define 3")
-        complete = text.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
-        self.assertIn('"acceptance_path"', complete)
+        self._assert_all_in(text, (
+            "Factonio makes `spec.md` and `acceptance.md`", "`criteria`", "`non_goals`", "`checks`",
+            "no internal names, implementation, dependencies or other Units", "`holdout/<unit-id>/`",
+            "No executable files", "Never require source or AST inspection", "`inconclusive`",
+            "without tests, give Behavior Check a direct command, script or smoke server",
+        ), "define")
+        self.assertNotIn("acceptance_path", text)
 
     def test_verify_blackbox_prefers_acceptance_md_and_scopes_units(self):
         text = self._read("skills/verify-behavior/SKILL.md")
@@ -1189,11 +1170,9 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         # Define leaves test placement to Build (the owning-suite rule lives in Build's hygiene below).
         define = self._read("skills/define/SKILL.md")
         self.assertNotIn("target existing test files", define)
-        template = self._read("skills/define/references/spec-and-modes-reference.md").split(
-            "## Full `spec.md` template", 1)[1].split("### Task DAG (long form)", 1)
-        self.assertNotIn("target existing test files", template[0])
-        self._assert_all_in(template[1], ("Which test files Build extends is Build's choice",
-                                          "`mode: bug` `repro/` destination"), "define DAG long form")
+        reference = self._read("skills/define/references/spec-and-modes-reference.md")
+        self.assertNotIn("target existing test files", reference)
+        self.assertIn("Build chooses test files unless a bug's `repro/` names the destination", reference)
 
         build = self._read("skills/build/SKILL.md")
         hygiene = build.split("### 2b. Pre-PR Code and Comment Hygiene", 1)[1].split("\n### ", 1)[0]
@@ -1205,8 +1184,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         cost = hygiene.split("- **Test cost:**", 1)[1].split("\n", 1)[0]
         self._assert_all_in(cost, ("a wrong behavior you can name", "temporary probes don't ship",
                                    "only for cases a cheaper check cannot show"), "build 2b test cost")
-        self._assert_all_in(define.split("- **Verification Rung:**", 1)[1].split("\n", 1)[0], (
-            "name the wrong behavior it catches", "only where a cheaper check cannot show it"), "define 1d")
+        self._assert_all_in(define, ("wrong behavior it catches", "only where a cheaper check cannot show it"),
+                            "define test cost")
         long_form = self._read("skills/build/references/workflow-reference.md").split(
             "\n## Code and comment hygiene (long form)", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(long_form, (
@@ -1248,17 +1227,18 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertNotRegex(" | ".join(cells), r"(?i)copy\(\)`?[^|;]*\b(bypass|skip)\w* `init`",
                             "copy() bypasses init")
 
-    def test_define_skill_documents_planned_units_within_budget(self):
+    def test_define_example_decodes_and_skill_stays_within_budget(self):
         from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         define = self._read("skills/define/SKILL.md")
-        complete = define.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
-        self._assert_all_in(complete, ('"planned_units"', "integer `>= 1`", "`spec.md`", "omit or `0` for `investigate`"),
-                            "define 4")
+        from factonio.verification.definition import decode_definition
+
+        [example] = re.findall(r"```json\n(.*?)```", define, re.S)
+        plan = decode_definition(example.encode())
+        self.assertEqual(len(plan.units), 1)
+        self._assert_all_in(define, ("`investigate`", "`investigation.md`", "`report_path`", "`root_cause`"), "define")
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
-        payload = ref.split("## Full completion payload", 1)[1].split("\n## ", 1)[0]
-        self.assertEqual(json.loads(payload.split("```json", 1)[1].split("```", 1)[0])["planned_units"], 1)
-        self.assertIn("omit `planned_units` (or set it to `0`)", payload)
+        self.assertNotIn("planned_units", define + ref)
         retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
         prose = TestCanonicalSkillsAndGlossaryCopy.CODE_SPAN
         for text in (define, ref):
@@ -1275,7 +1255,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
         prose = TestCanonicalSkillsAndGlossaryCopy.CODE_SPAN
         neutral = ('"hidden verification scenarios"', '"prose verification scenarios"', "`[redacted]`")
-        for skill, section, ref in (("define", "### 4. Complete the Card", "spec-and-modes-reference.md"),
+        for skill, section, ref in (("define", "## 4. Complete the Card", "spec-and-modes-reference.md"),
                                     ("verify-behavior", "## Output Format", "harness-and-verdict-reference.md")):
             with self.subTest(skill=skill):
                 text = self._read(f"skills/{skill}/SKILL.md")
@@ -1419,12 +1399,12 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
     def test_define_api_and_client_design_reference_and_trigger(self):
         define = self._read("skills/define/SKILL.md")
-        architect = define.split("### 1b. Direction and Trade-offs", 1)[1].split("\n### ", 1)[0]
-        self._assert_all_in(architect, (
-            "HTTP/RPC/IPC API, wire payload, or client data-fetching flow", f"[{self._API_REF}]({self._API_REF})",
-            f'skill_view(name="factonio:define", file_path="{self._API_REF}")', "`### API & Client Contract`",
-            "`acceptance.md` checks", "prose edge-case Holdouts",
-        ), "define 1b API trigger")
+        trigger = next(line for line in define.splitlines() if "HTTP/RPC/IPC" in line)
+        self._assert_all_in(trigger, (
+            "wire payloads", "client fetching", f"]({self._API_REF})",
+            f'skill_view(name="factonio:define", file_path="{self._API_REF}")', "API & Client Contract in `approach`",
+            "observable criteria", "private edge cases",
+        ), "define API trigger")
         ref = self._read(f"skills/define/{self._API_REF}")
         self._assert_all_in(ref, (
             "## 1. Contract-first and evolution", "Hyrum's Law and the One-Version Rule", "open enums", "tolerant readers",
@@ -1433,14 +1413,10 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "truncation metadata", "## 4. Query and snapshot consistency", "one read transaction/snapshot",
             "chunked `IN (...)` queries", "recent-N window", "## 5. Client data fetching, state, and rollout skew",
             "`AbortController`", "single-flight", "`loading`, `error`, `empty`, and `content`", "non-destructive",
-            "`404`/`405`", "never mask `5xx`", "## `### API & Client Contract` template for `spec.md`",
+            "`404`/`405`", "never mask `5xx`", "## `### API & Client Contract` template for `definition.json`",
         ), "define API reference")
         self.assertIn("```markdown\n### API & Client Contract\n", ref)
-        template = self._read("skills/define/references/spec-and-modes-reference.md").split(
-            "## Full `spec.md` template", 1)[1]
-        technical = template.split("## Technical approach", 1)[1].split("## Verification commands", 1)[0]
-        self.assertIn("### API & Client Contract", technical)
-        self.assertIn(f'skill_view(name="factonio:define", file_path="{self._API_REF}")', template)
+        self.assertIn("API & Client Contract in `approach`", ref)
 
     def test_code_and_behavior_checks_pair_api_and_client_sections(self):
         code = self._read("skills/verify-code/SKILL.md")

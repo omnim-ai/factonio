@@ -45,7 +45,7 @@ __all__ = [
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
     "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkWeekV2", "WorkAllResponse", "WorkDoneEntryV2", "WorkDoneReviewResponse", "WorkDoneRequest", "WorkDoneResultV2", "WorkDoneResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
-    "DecideRequest", "DecideResponse",
+    "DecideRequest", "DecideResponse", "PlanChangeRequest",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -142,7 +142,7 @@ class ActionDescriptor(_Wire):
 # --- /v2 ---------------------------------------------------------------------------------------------------------
 
 if TYPE_CHECKING:
-    from dashboard.schemas_actions import (ActionInputV2, ActionV2, DecideRequest, DecideResponse,
+    from dashboard.schemas_actions import (ActionInputV2, ActionV2, DecideRequest, DecideResponse, PlanChangeRequest,
                                            SpecialistAttemptV2,
                                            SpecialistRerunError, SpecialistRerunErrorDetail, SpecialistRerunRequest, SpecialistRerunResponse)
 with open(__file__.removesuffix("schemas.py") + "schemas_actions.py", encoding="utf-8") as _actions: exec(compile(_actions.read(), _actions.name, "exec"))  # by path, like schemas_history.py below

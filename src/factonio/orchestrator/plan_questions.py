@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from ..arena.arena.manifests import runs_root
 from ..config.config import live_plan_approval
 from ..foundation.run_files import scan_scenarios
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import StateUnknown
+from ..ledger import Event
+from ..ledger.questions import Conflict, NoteNeeded
 from ..projections.plan_source import plan_excerpt
 from ..verification.define_outputs import references_scenarios
 from ..verification.plan_review import (
-    APPROVE, ASK, AWAITING, CHOICE_EFFECTS, HELD, HOLD, REQUEST_CHANGES, PlanRefused, PlanUnavailable,
-    Producer, feedback_failure, plan_state, review_command,
+    APPROVE, ASK, AWAITING, CHOICE_EFFECTS, HELD, HOLD, REQUEST_CHANGES, Plan, PlanRefused, PlanUnavailable,
+    Producer, build_refusal, feedback_failure, plan_state, review_command,
 )
 from .plan_design import current_design
 from .common import facade
@@ -81,6 +83,53 @@ def design_terms(f: dict[str, Any]) -> dict[str, Any]:
             "options": [{"id": "approve_design", "label": "Approve design", "consequence": "Allow Build to use this Design."},
                         {"id": "change_design", "label": "Request revision", "needs_note": True,
                          "consequence": "Start one new Design Card with your note. Build waits for the revision."}]}
+
+
+def plan_change_effect(plan: Plan, finished: Callable[[str], bool]) -> str | None:
+    """The offer on a governing plan. A plan still waiting has its own question instead."""
+    if not plan.version or build_refusal(plan) or finished(plan.target.workstream) or not _can_revise(plan):
+        return None
+    effect = "Define writes a new plan with your note. New Builds, Designs and reviews wait for it. Cards that exist already finish."
+    return effect + (" You approve the new plan before it is used." if plan.checkpoint.policy == ASK else "")
+
+
+PLAN_NOTE_NEEDED = '"Change plan" needs a note. A reason why is required. Nothing was recorded.'
+
+
+def check_plan_note(stream: str, note: str) -> None:
+    if not note.strip():
+        raise NoteNeeded(PLAN_NOTE_NEEDED)
+    try:
+        check_note(stream, note, exact=True)
+    except ValueError as exc:
+        raise NoteNeeded(str(exc)) from None
+
+
+def prepare_plan_change(stream: str, events: list[Event], made: dict[str, Any], previous: list[Event],
+                        finished: Callable[[str], bool]) -> None:
+    """Inside the append, before the new request retires this version. Repeats need no live plan."""
+    from ..foundation.store_kanban import require_known_state
+    from ..ledger.plans import governing_plan
+    from .driver import starting_session
+
+    version = made["digest"]
+    for event in events:
+        if event.type == "decision.made" and not event.cause and event.data["option"] == "change_plan" and event.data["digest"] == version:
+            if event.data["note"] != made["note"]:
+                raise Conflict("Already answered. A different note is not recorded.")
+            previous.append(event)
+            return
+    origin = governing_plan(events).origin
+    changed = "The plan changed since it was shown. Review it again."
+    if not origin:
+        raise Conflict(changed)
+    plan = facade().current_plan(origin.data["repository"], stream)
+    if plan.version != version or not plan_change_effect(plan, finished):
+        raise Conflict(changed)
+    require_known_state(stream)
+    check_plan_note(stream, made["note"])
+    made.update(repo=origin.data["repo"], session=starting_session(stream) or "",
+                facts=dict(repository=plan.target.repository, version=version, period=plan.checkpoint.period or ""))
 
 
 def _can_revise(plan: Any) -> bool:

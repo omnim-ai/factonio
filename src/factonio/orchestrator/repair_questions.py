@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from ..config.config import (
-    PLUGIN_ID, get_root_hermes_home_path, load_settings, plan_approval_lock, repos_store_lock, settings_lock, spec_file_path,
+    PLUGIN_ID, load_settings, plan_approval_lock, repos_store_lock, settings_lock, run_data_dir,
 )
-from ..foundation.run_files import confined_document
+from ..verification.definition import Definition
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, board_generation, board_txn, check_card_creation, host_add_comment, open_board, open_board_ro,
     query_workstreams_cards, read_snapshot, resolve_kanban_db_path, resume_amendment,
@@ -115,7 +115,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
 
 
 def _promise(repo: dict[str, Any], stream: str, tasks: list[dict[str, Any]], runs: dict[str, Any],
-             card_id: str, block: dict[str, Any] | None, text: str) -> dict[str, Any]:
+             card_id: str, block: dict[str, Any] | None, before: Definition, after: Definition) -> dict[str, Any]:
     card = next((t for t in tasks if t["id"] == card_id), None)
     if not card or not block or not awaits_reply(card):
         raise Changed("The amendment is no longer waiting for this answer.")
@@ -124,15 +124,17 @@ def _promise(repo: dict[str, Any], stream: str, tasks: list[dict[str, Any]], run
     if not stamp or not stamp.digest or rules.promise_approval_failures(
             card, repo_full=repo["repo"], workstream=stream, unit=unit):
         raise Changed("The original promise cannot be established.")
-    proposed = rules.promise_digest(text)
-    if not proposed or proposed == stamp.digest:
+    if rules.promise_digest(before) != stamp.digest:
+        raise Changed("The original promise has changed.")
+    proposed = rules.promise_digest(after)
+    if proposed == stamp.digest:
         raise Changed("There is no longer a changed promise to approve.")
-    shown = public_promise(text)
-    if shown is None:
+    original, shown = public_promise(before), public_promise(after)
+    if not original or not shown:
         raise Changed(PRIVATE_PROMISE)
     return {"unit": unit, "card_id": card_id, "block": block["id"], "wait": _digest([block, card["body"]]),
             "run_id": rules.newest_run_id(runs.get(card_id)), "original": stamp.digest,
-            "proposed": proposed, "promise": shown}
+            "proposed": proposed, "before": original, "promise": shown}
 
 
 def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local: bool = False,
@@ -154,27 +156,29 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
         repo = facade().get_repo(stamped) if stamped else None
         if not repo or repo["repo"] != stamped:
             raise Changed("The Card no longer names one registered Repository.")
-        if kind == "promise_change":
-            text, token = confined_document(get_root_hermes_home_path(), spec_file_path(stream))
-        else:
-            from .. import ledger
-            from ..ledger.plans import governing_plan
-            from ..projections.plan_source import recorded_document
-            events = ledger.read(stream)
-            record = governing_plan(events)
-            if record.request and record.request.data.get("requests_plan") and not record.submission:
-                record = governing_plan(events[:record.request.n - 1])
-            if record.submission:
-                token = record.submission.data["documents"]["spec.md"]
-                text = recorded_document(stream, "spec.md", token).text
-            else:
-                text, token = None, "absent"
-        if text is None and (token != "absent" or kind == "promise_change"):
-            raise OSError("Cannot read the request.")
+        from .. import ledger
+        from ..ledger.plans import governing_plan
+        from ..projections.plan_source import recorded_definition, recorded_document
+        from .define_guardrails import read_definition
+        events = ledger.read(stream)
+        record = governing_plan(events)
         settings = _digest([repo, load_settings(use_root=True)])
         if kind == "promise_change":
-            data = _promise(repo, stream, tasks, runs, card_id, block, text or "")
+            if not record.request or record.card_id != card_id or record.submission:
+                raise Changed("The amendment is no longer current.")
+            prior = governing_plan(events[:record.request.n - 1]).submission
+            if not prior:
+                raise Changed("The original promise is unavailable.")
+            _, after = read_definition(run_data_dir(stream))
+            data = _promise(repo, stream, tasks, runs, card_id, block, recorded_definition(prior), after)
+            token = data["proposed"]
         else:
+            if record.request and record.request.data.get("requests_plan") and not record.submission:
+                record = governing_plan(events[:record.request.n - 1])
+            token = "absent"
+            if record.submission:
+                token = record.submission.data["documents"]["spec.md"]
+                recorded_document(stream, "spec.md", token)
             data = _assessment(repo, stream, unit, tasks, runs, token, local, known_head)
             # Even an identical Specification can answer a different plan request.
             data["submission"] = record.submission.id if record.submission else None
@@ -209,7 +213,7 @@ def limit_terms(facts: dict[str, Any]) -> dict[str, Any]:
 
 def promise_terms(facts: dict[str, Any]) -> dict[str, Any]:
     return {"question": "Approve this change to the promised behaviour?",
-            "why": f"The amendment changes the Goals or Non-goals. Proposed promise:\n{facts['promise']}",
+            "why": f"Before:\n{facts['before']}\n\nAfter (proposed promise):\n{facts['promise']}",
             "options": [{"id": "approve_promise", "label": "Approve the change",
                          "consequence": "Resume this amendment and allow exactly the promise shown."},
                         {"id": "keep_promise", "label": "Keep the original promise",

@@ -14,8 +14,9 @@ Canonical domain terms and pipeline boundaries are enforced in `vocabulary.py` a
 
 Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](https://factonio.omnim.ai/docs/learn/how-factonio-works/#the-four-phases) explains each Phase, Specification, Acceptance Contract, Holdout, Unit, Card and Change.
 
-1. **Define (`factonio:define`)** writes the **Specification** `spec.md` (criteria, plan, Unit DAG), the public **Acceptance Contract** `acceptance.md` (on new Workstreams [generated from `spec.md`](#generated-acceptance-contract)) and hidden prose **Holdouts** in `holdout/`.
+1. **Define (`factonio:define`)** writes a [typed definition](#typed-definition) and hidden prose **Holdouts** in `holdout/`. Factonio makes the **Specification** `spec.md` and the public **Acceptance Contract** `acceptance.md`.
    - Read the result with `hermes factonio plan review <repo> <workstream>` in your own terminal, with or without a Design. `plan status` says where the plan stands. A review alone is a preview and changes nothing.
+   - To revise an approved or automatic plan, choose **Change plan** on the Workstream page or run `hermes factonio plan change <repo> <workstream> --note "…"`.
    - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Design or Build starts until you approve its exact plan. This covers a Design Arena, further Units, stacked Builds and Retries. A Define Arena can still write the plan. Quick and skip-Define starts are refused.
      - Read the plan and question with `hermes factonio plan review <repo> <workstream>`. Answer in Desktop or with `hermes factonio decide <question> --option approve_plan|hold_plan|change_plan [--note <text>]`.
      - Hold keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan and tells the driving session to continue.
@@ -77,16 +78,12 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 - Every item of a closed Workstream is `maintenance`.
 - Each item serves an `intervention`: a worker `decision` with its options, a guard `blocker` (nobody waits for a reply), a `gate`, or a `message` when no request is bound to the current block. Its `responses[]` are drafts only: nothing is sent or changed until you send one. A `decision` the owner can answer in place also serves its answer in `actions[]`.
 - **Refused Define handoff:** a Define Card carrying the `factonio:define` skill gets its `kanban_complete` refused, naming each failed check, until its declared outputs pass. The Card stays `running` meanwhile. The [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/#the-handoff-gate) explains the gate.
-  - `spec_missing`, `spec_task_dag_missing`, `spec_references_hidden_scenarios`: `spec.md` with a `## Task DAG` Unit line naming no hidden scenario path or file.
-  - `acceptance_missing`: a non-empty `acceptance.md`.
-  - `use_cases_missing`: `spec.md` and `acceptance.md` each need a plain-text `## Goals and acceptance criteria` holding a `### Use cases` heading (level 3 to 6). At least one unindented one-line entry `- Starting state: ... Action: ... Expected: ...` must follow it, each label once, in that case and order, each value with a letter or digit. Other lines are ignored. From the top of the file to the end of that section, no code fence, `<` or `&` is allowed. Headings are those the CommonMark parser markdown-it-py reports, and only the first Goals section counts. The line names the file and the expected shape.
-  - `use_cases_unverifiable`: markdown-it-py cannot be imported, so the use cases cannot be checked. The line names the missing module.
-  - `acceptance_differs`, `spec_outline`, `spec_boundary_uncertain`, `spec_section_blank`, `spec_criterion_missing`, `spec_invalid`, `acceptance_invalid`, `spec_references_private_material`, `acceptance_references_private_material`, `contract_format_invalid`: only on Cards with a [generated contract](#generated-acceptance-contract). Each line says what to correct.
+  - A [typed definition](#typed-definition) without private material, with `regression` for a bug, `gap_analysis` for an escaped regression and `synthesis` for an Arena judge. An invalid definition names the field, not its contents.
   - `scenarios_missing`, `scenarios_not_prose`: one or more non-empty prose `.md` scenarios and nothing else.
   - `report_missing`: `investigate` needs only the report.
   - `outputs_undeclared`: the Card header is malformed. Restart the Workstream.
-  - Arena Cards (competing Define or Design candidates) and Cards titled `[define]` without the skill are exempt.
-- **`role_drift` block:** a Define Card's tool calls except `kanban_block` are refused while its own worktree has a modified or staged tracked file (`git status --porcelain --untracked-files=no`). They are also refused once its current run reaches 1,800 seconds with `spec.md` (`investigation.md` for `investigate`) missing or empty. Scratch and other checkouts never count. Keep what you want on a Build branch, restore the listed checkout (`git restore --staged --worktree --recurse-submodules .`) and unblock. The [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/#the-role-drift-guard) explains the guard.
+  - Each Arena Define candidate supplies its own checked definition and scenarios. Only the judge submits the plan. Cards titled `[define]` without the skill are exempt.
+- **`role_drift` block:** a Define Card's tool calls except `kanban_block` are refused while its own worktree has a modified or staged tracked file (`git status --porcelain --untracked-files=no`). They are also refused once its current run reaches 1,800 seconds with `definition.json` (`investigation.md` for `investigate`) missing or empty. Scratch and other checkouts never count. Keep what you want on a Build branch, restore the listed checkout (`git restore --staged --worktree --recurse-submodules .`) and unblock. The [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/#the-role-drift-guard) explains the guard.
   - The worker blocks the Card `needs_input`, reason `role_drift:` plus each checkout and file. The first hit writes one reserved `role_drift` Trail row.
   - The guard reverts nothing. The restore resets listed submodules too, and the next call re-checks.
   - Its Needs you card reads the report as is until you press `Check again` (see [intervention cards](#needs-you-intervention-cards)).
@@ -97,24 +94,13 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
   - The `role_drift` row carries the worker's run id, so the block that follows is served as a guard `blocker` that names what the guard reported: modified tracked files, the missed output deadline or both. Only reported files offer `Check again`, which does not check the output.
 - **`kanban_block` handoff check:** on a Card carrying a `factonio:*` skill, a worker's `kanban_block` with kind `needs_input` is refused, with instructions, until `factonio_request_intervention` recorded a request in the same run. It refuses at most twice per worker process (overlapping checks run one at a time, so the count and numbering stay exact), then the block proceeds. Hermes tells overlapping hook calls apart by their `tool_call_id`. Calls sent without one are one call to Hermes, and Hermes refuses the overlapping ones itself (`timed out or is still running`) before Factonio sees them. It never refuses other kinds, a run without `HERMES_KANBAN_RUN_ID`, a process whose calls the `role_drift` guard refused, or when its own read fails.
 
-## Generated Acceptance Contract
+## Typed definition
 
-A new `feature`, `bug`, `refactor` or `perf` Define Card is stamped `- Acceptance Contract format:`. Its author edits only `spec.md` and generates `acceptance.md` with the command on the Card. Every later plan revision and amendment of that Workstream carries the stamp. Older Workstreams, quick and skip-Define starts, investigations and Arena Cards keep their rules.
+Define writes `definition.json` and private scenarios. Factonio checks the definition and its promise IDs against earlier submissions, records the facts and retains the definition and both generated views by fingerprint. It then publishes `spec.md` and `acceptance.md` as working copies. Neither those copies nor the completion report decides the plan. Investigations produce only a report. Quick work has no plan.
 
-```sh
-python3 -B tools/define_outcomes.py render DIR   # create or atomically replace DIR/acceptance.md
-python3 -B tools/define_outcomes.py check DIR    # compare the pair, write nothing
-```
+Build, Design, Code Check and assessments get the full Specification. Each Behavior Check keeps its assigned Unit contract (the recorded request for quick work). Revisions and amendments start from the retained definition. Changing a criterion's kind, outcome, scope or cases, or changing non-goals, requires owner approval on an amendment. Changing titles, approach or commands does not.
 
-- **Content:** the Goals and acceptance criteria, Non-goals and Verification commands sections of `spec.md`, byte for byte and in that order.
-- **Accepted `spec.md`:** a `# Title` line, then `## Goals and acceptance criteria`, `## Non-goals`, `## Technical approach`, `## Verification commands` and `## Task DAG`, once each and with content. `## Failing Regression Test`, `## Verification Gap Analysis` and `## Arena Synthesis` may be added and stay out of the contract. No other level-2 heading is accepted: no other line may start with exactly two `#`, code blocks included. `### Use cases` and other `###` or deeper headings are fine.
-- **Refusal:** exit 1 with a reason that quotes neither the documents nor a path. The previous `acceptance.md` stays as it was.
-- **Handoff and plan review:** Define refuses a mismatched pair and records the checked documents before the Card closes. Review reads only the retained copies and refuses a fingerprint mismatch. Promise and plan approvals still apply.
-- **Assigned rounds:** a Behavior Check keeps the version it was assigned.
-
-### Typed definition (offline preview)
-
-The same tool can check a plan written as one `definition.json` and generate both documents from it. No Card, handoff or review reads this format yet, so it neither replaces `render` and `check` nor approves anything.
+The tool can validate or preview a definition offline. It cannot submit or approve one.
 
 ```sh
 python3 -B tools/define_outcomes.py validate < definition.json       # print `valid`
@@ -138,7 +124,7 @@ python3 -B tools/define_outcomes.py check-definition DIR             # compare b
 - **Unit contract:** the criteria the Unit owns or shares and the Workstream constraints, once each. It names no other Unit, dependency or approach.
 - **Refusal:** exit 1, `refused:` and the field by position, without repeating the input. An unknown field, a repeated ID or outcome, an unresolved reference or a cycle refuses the whole file. The previous documents stay as they were. A render can also fail after it began to replace them, for example in its final comparison. It then undoes its own writes: it puts each previous document back, or removes the new one if there was none before. An edit saved meanwhile [can be lost](#editing-during-a-render). `views_unrestored` names each document it could not undo: either the hidden `.previous` file beside it that keeps the earlier version, or that there was none before and the new document could not be removed.
 - **Size:** `definition.json` and each generated document may hold at most 1 MiB of UTF-8. Quoting can make a document larger than its source, so `validate` does not promise that every document fits. `public` measures only the contract it prints. `render-definition` and `check-definition` measure both documents. One that is too large is refused with `view_too_large`, never cut short.
-- **Overlapping renders:** `render-definition` writes alone in its directory until it has finished or put the documents back. Another `render-definition` or `render` there meanwhile changes nothing and exits 1 with `views_busy`. Run it again afterwards. This coordinates Factonio's render commands only. It does not hold off an editor or any other program.
+- **Overlapping renders:** `render-definition` writes alone in its directory until it has finished or put the documents back. Another `render-definition` there meanwhile changes nothing and exits 1 with `views_busy`. Run it again afterwards. This coordinates Factonio's render commands only. It does not hold off an editor or any other program.
 
 #### Editing during a render
 

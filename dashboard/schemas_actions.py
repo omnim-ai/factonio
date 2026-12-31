@@ -60,6 +60,12 @@ _Count = Annotated[int, Field(ge=0)]
 _Why = Annotated[str, Field(min_length=1, max_length=4000, pattern=r"\S")]
 
 
+class PlanChangeRequest(_Wire):
+    """A confirmed request to replace the exact plan in force."""
+
+    workstream: _Ident; version: _Digest; note: _Why; confirmed: Literal[True]
+
+
 class DecideRequest(_Wire):
     """`POST /v2/decide`: the offered option on the exact question, with an optional owner note."""
 

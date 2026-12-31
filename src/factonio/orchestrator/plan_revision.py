@@ -29,7 +29,6 @@ class Brief:
     mode: str
     issue_number: Optional[int] = None
     escaped_from: Optional[str] = None
-    generated: bool = False
 
 
 def original_brief(plan: Plan) -> Brief:
@@ -40,7 +39,7 @@ def original_brief(plan: Plan) -> Brief:
     if not origin or not origin.data["request"] or origin.data["mode"] not in SPEC_MODES:
         raise PlanRefused("The Workstream's original request is missing, so the plan cannot go back to Define.")
     data = origin.data
-    return Brief(data["request"], data["title"], data["mode"], data.get("issue_number"), data.get("escaped_from"), True)
+    return Brief(data["request"], data["title"], data["mode"], data.get("issue_number"), data.get("escaped_from"))
 
 
 def _create(conn: Any, plan: Plan, request: OwnerChoice, key: str, session: str) -> str:
@@ -52,7 +51,7 @@ def _create(conn: Any, plan: Plan, request: OwnerChoice, key: str, session: str)
     card = start_card_plan(repo, target.workstream, brief.request, brief.mode, short_title=f"[revise] {brief.title}",
                            go_direct=False, read_only=False, escaped_from=brief.escaped_from,
                            issue_number=brief.issue_number, unit=None, publish_policy=resolve_publish_policy(repo=repo),
-                           revision=(stamp, revision_section(plan, request)), generated=brief.generated)
+                           revision=(stamp, revision_section(plan, request)))
     model = phase_model_kwargs("define", slug)
     with board_txn(conn):
         card_id = create_workstream_task(
@@ -72,10 +71,14 @@ class RevisionAction:
     def __init__(self, request: Event, events: list[Event]):
         self.stream, self.key = request.stream, f"decision:{request.id}"
         self.decision = next(e for e in events if e.id == request.cause)
-        asked = next(e for e in events if e.id == self.decision.cause)
-        self.session, self.facts = asked.data["session"], asked.data["facts"]
+        terms = next(e for e in events if e.id == self.decision.cause) if self.decision.cause else self.decision
+        self.session, self.facts = terms.data["session"], terms.data["facts"]
         self.phase = "Design" if request.data["kind"] == "design" else "Define"
         self.result: dict[str, Any] = {}
+        # Two workers must not write one draft. Every other Card reads the kept plan and may go on.
+        self.planners = {e.data["card_id"] for e in events if e.type in ("request.accepted", "plan.submitted")}
+        self.planners |= {e.data["result"].get("card_id") for e in events if e.type == "action.settled" and e.data["outcome"] == "done"
+                          and any(r.id == e.cause and (r.data["kind"] in ("plan", "amendment") or r.data.get("requests_plan")) for r in events)}
 
     def look(self) -> str:
         with open_board_ro() as conn:
@@ -122,8 +125,8 @@ class RevisionAction:
                 status, cards, _ = query_workstream_cards(resolve_kanban_db_path(None), workstream=self.stream)
                 if status != "ok":
                     return "wait"
-                if card := next((c for c in cards if c["status"] not in ("done", "archived", "blocked")), None):
-                    self.result = {"error": f"Card {card['id']} of this Workstream is still open."}
+                if card := next((c for c in cards if c["id"] in self.planners and c["status"] not in ("done", "archived", "blocked")), None):
+                    self.result = {"error": f"Define Card {card['id']} of this Workstream is still open."}
                     return "wait"
                 with open_board() as conn:
                     check_card_creation(conn, self.stream)

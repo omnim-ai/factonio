@@ -16,7 +16,7 @@ from tests import host_probe
 from tests._env import isolated_hermes_home
 from tests._harness_fixtures import _git
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import TWO_VENDORS, _complete, _register, _tools
+from tests._repo_fixtures import TWO_VENDORS, _complete, _register, _tools, definition
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -133,22 +133,28 @@ PENDING = {
 
 def _candidate(arena: str, slot: str, model: str, status: str, size: int) -> dict[str, Any]:
     return {"slot": slot, "vendor": slot[3:], "model": model, "task_id": f"<{arena}-{slot}>", "status": status,
-            "artifact": {"path": f"<runs>/ws-a/arena/<{arena}>/candidates/{slot}/spec.md", "exists": size > 0,
+            "artifact": {"path": f"<runs>/ws-a/arena/<{arena}>/candidates/{slot}/definition.json", "exists": size > 0,
                          "size_bytes": size},
             "artifact_ready": size > 0, "holdout_files": 0}
 
 
 ARENA = {"ok": True, "workstream": "ws-a", "repo": "acme/svc", "target": "define", "synthesized": False,
          "canonical_artifact_exists": False,
-         "canonical_artifact": {"path": "<runs>/ws-a/spec.md", "exists": False, "size_bytes": 0},
+         "canonical_artifact": {"path": "<runs>/ws-a/definition.json", "exists": False, "size_bytes": 0},
          "spawned_judge": False}
+CANDIDATE = json.dumps(definition("retry")).encode()
 JUDGING = {
     **ARENA, "arena_id": "<judged>", "status": "judging", "ready_for_synthesis": True, "advisories": [],
-    "candidates": [_candidate("judged", "c1-anthropic", "anthropic/claude-opus-4-6", "done", 7),
-                   _candidate("judged", "c2-openai", "openai/gpt-5", "done", 7)],
+    "candidates": [_candidate("judged", "c1-anthropic", "anthropic/claude-opus-4-6", "done", len(CANDIDATE)),
+                   _candidate("judged", "c2-openai", "openai/gpt-5", "done", len(CANDIDATE))],
     "judge": {"task_id": "<judge>", "status": "ready", "vendor": "google", "model": "google/gemini-2.5-pro",
               "cross_vendor": True},
     "manifest_path": "<runs>/ws-a/arena/<judged>/manifest.json"}
+MISSING_DEFINITION = {
+    **JUDGING, "status": "needs_attention", "ready_for_synthesis": False,
+    "candidates": [JUDGING["candidates"][0], _candidate("judged", "c2-openai", "openai/gpt-5", "done", 0)],
+    "advisories": ["Candidate c2-openai is done but its artifact "
+                   "<runs>/ws-a/arena/<judged>/candidates/c2-openai/definition.json is missing or empty."]}
 UNJUDGED = {
     **ARENA, "arena_id": "<open>", "status": "needs_attention", "ready_for_synthesis": False, "judge": None,
     "candidates": [_candidate("open", "c1-anthropic", "anthropic/claude-opus-4-6", "failed", 0),
@@ -369,7 +375,7 @@ class TestArena(_Case):
         self._arena("judged", 100, auto_judge=True)
         self._arena("open", 200, auto_judge=False)
         for slot in ("c1-anthropic", "c2-openai"):
-            (self._dir("judged") / "candidates" / slot / "spec.md").write_text("# Spec\n", encoding="utf-8")
+            (self._dir("judged") / "candidates" / slot / "definition.json").write_bytes(CANDIDATE)
             _complete(self.names[f"judged-{slot}"], None)
         self.sql("UPDATE tasks SET status = 'failed' WHERE id = ?", self.names["open-c1-anthropic"])
         from factonio.arena.arena import add_evaluate_listener
@@ -432,6 +438,15 @@ class TestArena(_Case):
         reply, added = self.call(self.bound({"arena_id": "<judged>"}))
         self.same(reply, JUDGING)
         self.same(added, {EVENTS: [_event(JUDGING, 100)]})
+
+    def test_pin_arena_only_names_the_done_candidate_without_a_definition(self) -> None:
+        args = self.bound({"arena_id": "<judged>"})
+        folder = self._dir("judged") / "candidates" / "c2-openai"
+        (folder / "definition.json").unlink()
+        reply, _ = self.call(args)
+        self.same(reply, MISSING_DEFINITION)
+        (folder / "definition.json").write_bytes(CANDIDATE)
+        self.same(self.call(args)[0], JUDGING)
 
     def test_pin_arena_errors_answer_whole_and_notify_nobody(self) -> None:
         broken = self._dir("open").with_name("ar_00000000ff") / "manifest.json"

@@ -992,7 +992,7 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
 class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
 
-    CAPABILITIES = ("arena_evaluate", "decide", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
+    CAPABILITIES = ("arena_evaluate", "change_plan", "decide", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
                     "repo_settings", "rerun_specialist", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_question", "v2_recheck_blocker",

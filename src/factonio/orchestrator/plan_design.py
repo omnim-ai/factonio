@@ -19,7 +19,7 @@ from ..verification.plan_review import (
     linked_design, newest_completed, stamped_version,
 )
 from .plan_checkpoint import ApprovedPlan, PlanApprovalRequired, admission_refusal, approved_plan
-from .run_documents import DOCUMENT_MAX_BYTES
+from ..foundation.run_files import DOCUMENT_MAX_BYTES
 
 DESIGN_LINE = "- Approved Design directory: `"
 
@@ -145,16 +145,22 @@ def design_for_build(repo: Mapping[str, Any], plan: Plan, board: Optional[str]) 
         raise PlanRefused(f"{exc} The design provider is off, so a new Design must name its `provider`.") from None
 
 
-def admit_build(repo: Mapping[str, Any], workstream: str, board: Optional[str]) -> Optional[ApprovedPlan]:
-    """Apply the same Design rule under both plan policies."""
+def admit_build(repo: Mapping[str, Any], workstream: str, board: Optional[str],
+                unit: Optional[str] = None, *, any_unit: bool = False) -> Optional[ApprovedPlan]:
+    """Apply the same Unit and Design rules under both plan policies. ``any_unit``: no Build is asked for."""
     admitted = approved_plan(repo, workstream, "Build", board)
     if admitted is None:
         return None
+    planned = admitted[0].units
+    if unit is not None and unit not in planned:
+        raise ValueError("This Unit is not in the recorded plan.")
     try:
         design, note = design_for_build(repo, admitted[0], board)
-        return replace(admitted[1], design=design, notes=(*admitted[1].notes, note))
     except PlanRefused as exc:
         raise admission_refusal(exc)(f"No Build was created: the plan is approved, but its Design comes first. {exc}") from None
+    if unit is None and planned and not any_unit:
+        raise ValueError(f"Name the Unit to build. The plan has {', '.join(planned)}.")
+    return replace(admitted[1], design=design, notes=(*admitted[1].notes, note))
 
 
 def _shared_design(workstream: str) -> Optional[Path]:
@@ -203,7 +209,7 @@ def design_for_verify(repo: Mapping[str, Any], workstream: str, board: Optional[
             return None if design is None else _design_dir(workstream, design)
         if auto:
             return design_files(workstream, board)
-        admitted = None if build_card_id else admit_build(repo, workstream, board)
+        admitted = None if build_card_id else admit_build(repo, workstream, board, any_unit=True)
     except (PlanRefused, PlanApprovalRequired):
         return None
     return admitted.design if admitted else None

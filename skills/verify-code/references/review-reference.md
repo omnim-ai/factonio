@@ -191,7 +191,7 @@ Apply when the PR touches API routes, wire projections, or client data fetchers 
 
 ## Declared Merge Gate criteria
 
-A criterion under `### Merge Gate criteria` (`forge_checks`, `forge_review`) needs a published Change. Behavior Check defers it in `deferred_criteria`, and every land path enforces it at the exact head. It is therefore neither a Code Check finding nor a disclosed limit: never `reject` because its forge evidence (CI, review) is absent before publication. Still review the diff that implements its behavior.
+A criterion of kind `forge_checks` or `forge_review` needs a published Change. Behavior Check defers it in `deferred_criteria`, and every land path enforces it at the exact head. It is therefore neither a Code Check finding nor a disclosed limit: never `reject` because its forge evidence (CI, review) is absent before publication. Still review the diff that implements its behavior.
 
 ## Run-proven findings (long form)
 

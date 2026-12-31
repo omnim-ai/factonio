@@ -88,7 +88,7 @@ def _missed_limits() -> None:
                     continue
 
 
-def _missed_plans() -> None:
+def _missed_plans(current: _Stamps) -> None:
     from ..config.config import live_plan_approval, plan_approval_lock
     from ..ledger.plans import adopt_waiting, governing_plan
 
@@ -98,6 +98,9 @@ def _missed_plans() -> None:
             continue
         try:
             with plan_approval_lock():
+                from .plan_submission import repair_views
+                key = (stream, "published views")
+                current[key] = repair_views(stream, plan.submission, _checked.get(key))
                 if live_plan_approval(plan.origin.data["repo"]).policy == "auto":
                     if not plan.adoption:
                         ledger.append(stream, adopt_waiting(plan.submission.id))
@@ -120,7 +123,7 @@ def _missed_handoffs(current: _Stamps) -> None:
     _missed_limits()
     with open_board_ro() as conn:
         missed_reviews(conn, decisions.finished)
-    _missed_plans()
+    _missed_plans(current)
     candidates = handoff_candidates()
     if not candidates:
         return

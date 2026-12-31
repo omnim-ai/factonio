@@ -1,14 +1,14 @@
 # Factonio Define API and Client Design Reference
 
-Load with `skill_view(name="factonio:define", file_path="references/api-and-client-design.md")` when a Workstream adds or modifies an HTTP/RPC/IPC API, a wire payload, or a client data-fetching flow. Decide the wire contract in `spec.md` before any handler or fetcher exists, so Build, Code Check, and Behavior Check all judge the same shape.
+Load with `skill_view(name="factonio:define", file_path="references/api-and-client-design.md")` when a Workstream adds or modifies an HTTP/RPC/IPC API, a wire payload, or a client data-fetching flow. Decide the wire contract in `definition.json` before any handler or fetcher exists, so Build, Code Check, and Behavior Check all judge the same shape.
 
 The required output is the observable contract: behavior, failure cases and, where relevant, compatibility. Repository-enforced rules (One Domain Core, no silent truncation) still apply. The mechanisms below (caching, singleflight, pagination strategies, polling, rollout fallbacks) are options to weigh, not requirements, unless the actual contract or a measured need calls for one; fill only the template lines that apply.
 
 ## When to load and the Information Barrier
 
-- Add an `### API & Client Contract` subsection under `## Technical approach` in `spec.md` (template below).
-- Pair every contract rule with an observable check in the Goals of `spec.md`, which `acceptance.md` repeats (public routes, status codes, payload fields, page limits), never internal names.
-- Author prose edge-case Holdouts for the contract's failure modes (truncation past a page limit, unreadable store, concurrent mutation, rollout skew). Never mention or leak Holdouts inside `spec.md` or `acceptance.md`.
+- Describe the API & Client Contract in `approach`.
+- Pair every rule with an observable criterion and public checks (routes, status codes, payload fields, page limits), never internal names.
+- Author private prose scenarios for failure modes (truncation past a page limit, unreadable store, concurrent mutation, rollout skew). Never mention them in `definition.json`.
 
 ## 1. Contract-first and evolution
 
@@ -60,7 +60,7 @@ The required output is the observable contract: behavior, failure cases and, whe
 - **Singleflight shared read caches:** a shared read cache behind polling or live feeds coalesces concurrent misses for one key into one computation; every waiter gets the same result or the same exception, and exceptions are never cached.
 - **Bootstrap never blocks scoped reads:** scoped UI reads fire on mount in parallel with a heavy global status/bootstrap aggregate and never wait on it; capability gaps degrade per read (`404`/`405`).
 
-## `### API & Client Contract` template for `spec.md`
+## `### API & Client Contract` template for `definition.json`
 
 ```markdown
 ### API & Client Contract

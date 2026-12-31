@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 from tests._repo_fixtures import auto_policy_gate
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -352,7 +352,6 @@ class TestAutomaticTransitions(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_repo(home)
-            write_spec("acme-sample-i18")
             plain = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=5)
             with connect_closing() as conn:
                 plain_task = kb.get_task(conn, plain["task_id"])
@@ -371,7 +370,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertIn("## Verification Gap Analysis (required)", body)
             self.assertIn("`t_verify9`", body)
             self.assertIn("Architecture -> Types -> Lint/CI check naming the fix -> Behavioral test -> Skill text last", body)
-            self.assertIn("analyzes BOTH independent verification lanes", body)
+            self.assertIn("`gap_analysis` to analyze BOTH independent verification lanes", body)
             self.assertIn("naming a single gate, or CI alone, is not sufficient", body)
             self.assertIn("1. Why Code Check missed the bug", body)
             self.assertIn("2. Why Behavior Check missed the bug", body)
@@ -379,9 +378,11 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertNotIn("Names the gate that should have caught it", body)
             workstream = started["workstream"]
 
-            from tests._repo_fixtures import _complete, _set_repo_field, complete_define
+            from tests._repo_fixtures import _complete, _set_repo_field, complete_define, definition
             _set_repo_field("acme-sample", design_approval="auto")
-            complete_define(workstream, started["task_id"], example=True, has_ui=False)
+            draft = definition(regression="Duplicate delivery.", gap_analysis="Missed race. Tested one delivery.")
+            Path(started["spec_path"]).with_name("definition.json").write_text(json.dumps(draft))
+            complete_define(workstream, started["task_id"])
             design = spawn_design_card("acme/sample", workstream, provider="hermes", parents=[started["task_id"]])
             (Path(design["design_dir"]) / "DESIGN.md").write_text("# Design\n")
             _complete(design["task_id"], None)
@@ -1284,11 +1285,10 @@ class TestRetroAndSkills(unittest.TestCase):
 
     def test_skills_document_gap_analysis_and_ketchup_handoffs(self):
         define = (PLUGIN_ROOT / "skills" / "define" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("### 3b. Verification Gap Analysis", define)
-        self.assertIn("`## Verification Gap Analysis`", define)
-        self.assertIn("analyzes **both** independent Verify lanes", define)
-        self.assertIn("**Why Code Check missed the bug:**", define)
-        self.assertIn("**Why Behavior Check missed the bug:**", define)
+        gap = next(line for line in define.splitlines() if "`gap_analysis`" in line)
+        for field in ("Escaped from:", "why Code Check missed", "why Behavior Check missed",
+                      "hermes factonio trail --card <card> --markdown", "`factonio_log_decision`", "`escape`"):
+            self.assertIn(field, gap)
         self.assertNotIn("Names the gate that should have caught the regression", define)
         orch = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("## Human Handoffs (Ketchup)", orch)

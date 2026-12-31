@@ -156,6 +156,9 @@ if TYPE_CHECKING:
     delivery_command = delivery.command
     delivery_stream = delivery.stream_of
     propose_delivery = delivery.propose
+    check_plan_note = plan_questions.check_plan_note
+    plan_change_effect = plan_questions.plan_change_effect
+    prepare_plan_change = plan_questions.prepare_plan_change
     check_note = plan_questions.check_note
     design_terms = plan_questions.design_terms
     plan_terms = plan_questions.plan_terms
@@ -201,7 +204,6 @@ if TYPE_CHECKING:
     _contract_token = contracts.contract_token
     _discover_formal_contract_paths = contracts.discover_formal_contract_paths
     _enqueue_panel_attention = panel.enqueue_panel_attention
-    _has_acceptance_file = verify_cards.has_acceptance_file
     _render_impl_repro_section = contracts.render_impl_repro_section
     _render_impl_verification_contract = contracts.render_impl_verification_contract
     _safe_inline_token = contracts.safe_inline_token
@@ -253,7 +255,7 @@ else:
         ".merge_only": "merge_terms current_limit limit_facts",
         ".worker_questions": "WorkerRelease worker_facts worker_terms",
         ".plan_review": "current_plan",
-        ".plan_questions": "check_note design_terms plan_terms review_facts review_stamp",
+        ".plan_questions": "check_plan_note plan_change_effect prepare_plan_change check_note design_terms plan_terms review_facts review_stamp",
         ".plan_revision": "RevisionAction",
         ".delivery": "delivery_command=command delivery_stream=stream_of propose_delivery=propose "
                      "delivery_same=SAME delivery_field=FIELD delivery_policy=POLICY related_delivery=related",
@@ -261,8 +263,7 @@ else:
         ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist review_rerun=rerun_locked ReviewForgeUnproven=ForgeUnproven",
         ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",
         ".verify": "spawn_verification_pair",
-        ".verify_cards": "_format_harness_section=format_harness_section _FAST_PATH_KEYS=FAST_PATH_KEYS "
-        "_has_acceptance_file=has_acceptance_file",
+        ".verify_cards": "_format_harness_section=format_harness_section _FAST_PATH_KEYS=FAST_PATH_KEYS",
     })
 
 

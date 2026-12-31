@@ -34,37 +34,27 @@ API = "/api/plugins/factonio"
 SESSION = "owner-session"
 REVIEWERS = ("verify:code", "verify:behavior")
 REQUEST = "Set VALUE to 2.\n\nDone when app.VALUE is 2."
-PLAN = """# Set value
-
-## Goals and acceptance criteria
-- [ ] {goal}
-
-### Unit `value`
-#### Use cases
-- Starting state: VALUE is 1. Action: read app.VALUE. Expected: it is {value}.
-
-### Merge Gate criteria
-- [ ] `forge_checks`: at least one check succeeds and none failed
-
-## Non-goals
-- No other constant changes.
-
-## Technical approach
-Edit the constant.
-
-## Verification commands
-- Run: python3 -c "import app"
-
-## Task DAG
-1. `value`: Set VALUE (depends on: none)
-"""
+CHECKS_PASS = "At least one check succeeds at the exact head and none fail or remain pending."
 
 
-TWO_UNITS = PLAN.replace("### Merge Gate criteria", """### Unit `other`
-#### Use cases
-- Starting state: OTHER is unset. Action: read other.OTHER. Expected: it is 2.
+def plan(goal: str = "app.VALUE is 2.", value: int = 2, units: tuple[str, ...] = ("value",), *, has_ui: bool = False) -> dict[str, Any]:
+    """The plan a Define worker writes: what each Unit promises, and one check the forge decides."""
+    def promises(unit: str) -> dict[str, Any]:
+        name, module, outcome = ("VALUE", "app", goal) if unit == "value" else (unit.upper(), unit, f"{unit}.{unit.upper()} is 2.")
+        return {"id": f"{unit}-set", "kind": "local", "outcome": outcome, "scope": {"units": [unit]},
+                "cases": [{"start": f"{name} has its old value.", "action": f"Read {module}.{name}.", "expected": f"It is {value}."}],
+                "checks": [f'python3 -c "import {module}"']}
 
-### Merge Gate criteria""") + "2. `other`: Set OTHER (depends on: none)\n"
+    return {
+        "schema_version": 1, "title": "Set value", "has_ui": has_ui,
+        "units": [{"id": unit, "title": f"Set {unit.upper()}", "depends_on": []} for unit in units],
+        "criteria": [*map(promises, units), {
+            "id": "checks-pass", "kind": "forge_checks", "outcome": CHECKS_PASS, "scope": {"workstream": True},
+            "cases": [{"start": "The Change is published.", "action": "Read its checks.", "expected": "One succeeded and none failed."}],
+            "checks": ["The checks of the exact head on the forge."]}],
+        "non_goals": ["No other constant changes."], "approach": "Edit the constant."}
+
+
 # What Desktop offers the owner: the action's kind and its choice there, as (what it is about, the answer) here.
 OFFERS = {
     ("plan_decision", "approve"): ("plan", "approve"), ("plan_decision", "hold"): ("plan", "hold"),
@@ -80,7 +70,8 @@ OFFERS = {
     ("decide", "complete_fix"): ("limit", "one more Build"), ("decide", "different_approach"): ("limit", "another approach"),
     ("decide", "spec_conflict"): ("limit", "change the request"), ("decide", "verification_problem"): ("limit", "fix the check"),
     ("decide", "approve_plan"): ("plan", "approve"), ("decide", "hold_plan"): ("plan", "hold"),
-    ("decide", "change_plan"): ("plan", "send back"), ("decide", "approve_design"): ("design", "approve"),
+    ("decide", "change_plan"): ("plan", "send back"), ("change_plan", None): ("plan in force", "change"),
+    ("decide", "approve_design"): ("design", "approve"),
     ("decide", "change_design"): ("design", "send back"),
     ("promise_approval", None): ("promise", "approve"),
     ("decide", "approve_promise"): ("promise", "approve"), ("decide", "keep_promise"): ("promise", "keep"),
@@ -149,7 +140,7 @@ class Offer:
 
     def press(self, note: str = "") -> Answer:
         """The owner confirms it."""
-        code, body = self.w.press(self.action, **({"note" if self.action["kind"] == "decide" else "why": note} if note else {}))
+        code, body = self.w.press(self.action, **({"note" if self.action["kind"] in ("decide", "change_plan") else "why": note} if note else {}))
         return Answer(True) if code < 300 else Answer(False, reason(json.dumps(body)))
 
     def with_other_terms(self) -> "Offer":
@@ -597,7 +588,6 @@ class Work:
 
     def hand_off(self, card_id: str) -> dict[str, Any]:
         """The Define worker of an amendment hands off what it wrote."""
-        self.render()
         return self.w.work(card_id, metadata={"phase": "define", "has_ui": False, "holdout_count": 1})
 
     def reads(self, role: str) -> str:
@@ -618,18 +608,14 @@ class Work:
         """Where this Workstream's plan, hidden scenarios and report are written."""
         return self.w.home / "plugin-data" / "factonio" / "runs" / self.id
 
-    def render(self) -> None:
-        """The public views of the plan, by the command its Card gives the Define worker."""
-        subprocess.run([sys.executable, "-B", str(PLUGIN_ROOT / "tools" / "define_outcomes.py"), "render", str(self.folder())],
-                       check=True, capture_output=True)
-
     def edit_plan(self, old: str, new: str) -> None:
-        """Someone changes the finished plan, and its views with it."""
-        spec = self.folder() / "spec.md"
-        text = spec.read_text(encoding="utf-8")
-        assert old in text, text
-        spec.write_text(text.replace(old, new), encoding="utf-8")
-        self.render()
+        """Someone changes the plan in the folder: the file Define writes, and what was made from it when it is there."""
+        for name in ("definition.json", "spec.md", "acceptance.md"):
+            file = self.folder() / name
+            if name == "definition.json" or file.is_file():
+                text = file.read_text(encoding="utf-8")
+                assert old in text or name != "definition.json", text
+                file.write_text(text.replace(old, new), encoding="utf-8")
 
     def replan(self, value: int, goal: str) -> None:
         """Another plan is asked for in this Workstream, and Define finishes it."""
@@ -640,20 +626,18 @@ class Work:
         assert done.get("ok"), done
 
     def define(self, value: int = 2, *, goal: str = "app.VALUE is 2.", hidden: str = "Given VALUE is 1. Then it is 2.\n",
-               units: tuple[str, ...] = ("value",), **report: Any) -> dict[str, Any]:
+               units: tuple[str, ...] = ("value",), has_ui: bool = False, **report: Any) -> dict[str, Any]:
         """The Define worker writes the plan and the hidden scenario of each Unit and hands off; the hand-off's answer."""
         card = self.ready("define")
         folder = self.folder()
         with self.w.as_worker(card.id):
             time.sleep(1.01 - time.time() % 1)  # Hermes records a run's start in whole seconds; this is written after it
-            plan = PLAN if len(units) == 1 else TWO_UNITS
-            (folder / "spec.md").write_text(plan.format(goal=goal, value=value), encoding="utf-8")
+            (folder / "definition.json").write_text(json.dumps(plan(goal, value, units, has_ui=has_ui), indent=2), encoding="utf-8")
             for unit in units:
                 scenario = folder / "holdout" / (f"{unit}.md" if len(units) == 1 else f"{unit}/first.md")
                 scenario.parent.mkdir(parents=True, exist_ok=True)
                 scenario.write_text(hidden, encoding="utf-8")
-            self.render()
-        return self.w.work(card.id, metadata={"phase": "define", "has_ui": False, "holdout_count": len(units),
+        return self.w.work(card.id, metadata={"phase": "define", "has_ui": has_ui, "holdout_count": len(units),
                                               **({"planned_units": len(units)} if len(units) > 1 else {}), **report})
 
     def spawn_build(self, title: str = "Set VALUE", body: str = "Set VALUE as the plan says.", **args: Any) -> dict[str, Any]:

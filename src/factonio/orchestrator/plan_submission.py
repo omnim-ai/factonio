@@ -1,57 +1,73 @@
-"""Commit the exact public bytes the Define gate checked, before handing control back to Hermes."""
+"""Keep the checked definition and views before recording a plan; publish working copies only afterwards."""
 
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import Any, Mapping
+import contextlib
+from typing import Any
 
 from .. import ledger
-from ..config.config import kanban_spawn_lock, live_plan_approval, plan_approval_lock
+from ..config.config import kanban_spawn_lock, live_plan_approval, plan_approval_lock, run_data_dir
+from ..foundation.run_files import document_text, replace_public_documents
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..ledger.plans import governing_plan, submit
-from ..projections.dependencies import plan_units
+from ..projections.plan_source import recorded_definition, recorded_document
 from ..verification.decision_host import terms_digest
 from ..verification.define_outputs import DefineCard, HandoffState
-from ..verification.plan_review import ASK, AUTO, ui_signal
-from ..verification.use_cases import goals_span
+from ..verification.definition import Definition, acceptance_view, check_lineage, specification_view
+from ..verification.definition.model import UnitScope
+from ..verification.plan_review import ASK, AUTO
 from .run_documents import board_id, store_contract
 
 
-def synthesis(card: DefineCard) -> tuple[DefineCard, HandoffState] | None:
-    from ..config.config import spec_file_path
-    from ..foundation.run_files import private_names, read_public_document
-    from ..verification.define_outputs import generate_contract
-
-    spec = spec_file_path(card.workstream)
-    if card.primary_path != spec:
-        return None
-    scenarios = spec.parent / "holdout"
-    names = private_names(scenarios)
-    document = read_public_document(spec.parent, spec.name)
-    acceptance, _ = generate_contract(document, scenarios, names)
-    judge = replace(card, mode="feature", spec_path=spec, acceptance_path=spec.parent / "acceptance.md",
-                    scenario_dir=scenarios, generated=True)
-    return judge, HandoffState(document[0], acceptance, False, names, contract=(document, (acceptance, ""), names))
-
-
-def plan_contents(spec: str) -> dict[str, Any]:
-    """The Markdown boundary, until Define delivers the typed definition."""
-    units = plan_units(spec)
-    if not units:
-        raise ValueError("The Unit list under `## Task DAG` cannot be read. Write one numbered line per Unit, for example "
-                         "1. `unit-slug`: what it delivers (depends on: none). Name the Units it needs instead of `none`.")
-    return {"units": units, "criteria": goals_span(spec.encode()).decode().strip()}
+def submission_data(stream: str, request: str, card: str, run: int, text: str, definition: Definition,
+                    policy: str) -> dict[str, Any]:
+    views = {"spec.md": specification_view(definition), "acceptance.md": acceptance_view(definition)}
+    for name, view in views.items():
+        try:
+            document_text(view.encode())
+        except ValueError as exc:
+            raise ValueError(f"The generated {name} {exc}.") from None
+    documents = {name: store_contract(stream, value.encode())[0] for name, value in {"definition.json": text, **views}.items()}
+    content = dict(card_id=card, documents=documents, has_ui=definition.has_ui)
+    units = [dict(id=u.id, title=u.title, depends_on=sorted(u.depends_on)) for u in definition.units]
+    criteria = [dict(id=c.id, kind=c.kind, outcome=c.outcome,
+                     scope={"units": sorted(c.scope.units)} if isinstance(c.scope, UnitScope) else {"workstream": True},
+                     cases=[vars(case) for case in c.cases], checks=list(c.checks)) for c in definition.criteria]
+    return dict(content, units=units, criteria=criteria, version=terms_digest(dict(content, request=request)),
+                run_id=run, waits=policy == ASK)
 
 
-def record_plan(card: DefineCard, state: HandoffState, metadata: Mapping[str, Any], run_id: int | None) -> None:
+def publish_views(stream: str, documents: dict[str, str]) -> None:
+    views = {name: recorded_document(stream, name, documents[name]).text for name in ("spec.md", "acceptance.md")}
+    replace_public_documents(run_data_dir(stream), {k: v for k, v in views.items() if v is not None}, lambda: True)
+
+
+def repair_views(stream: str, submission: ledger.Event, previous: tuple[Any, ...] | None) -> tuple[Any, ...]:
+    """Publish once per submission on this dispatcher, retrying failures even if old copies exist.
+
+    On restart there is no proof a prior process finished both replacements. Never inspect a copy's contents.
+    Called under the plan lock.
+    """
+    stamp = (submission.id, submission.data["version"])
+    directory = run_data_dir(stream)
+    if previous != stamp or not all((directory / name).is_file() for name in ("spec.md", "acceptance.md")):
+        if governing_plan(ledger.read(stream)).submission != submission:
+            return ()
+        try:
+            publish_views(stream, submission.data["documents"])
+        except (OSError, ValueError):
+            return ()
+    return stamp
+
+
+def record_plan(card: DefineCard, state: HandoffState, run_id: int | None) -> None:
     stream = card.workstream
-    spec, acceptance = state.spec_text, state.acceptance_text
-    if not spec or not acceptance:
-        raise ValueError("Missing public plan documents.")
-    facts = plan_contents(spec)
+    if not state.definition or card.primary_path != run_data_dir(stream) / "definition.json":
+        raise ValueError("Missing definition.json at the Workstream's output path.")
     db = resolve_kanban_db_path()
     with kanban_spawn_lock(db), plan_approval_lock():
-        plan = governing_plan(ledger.read(stream))
+        events = ledger.read(stream)
+        plan = governing_plan(events)
         if not plan.origin or not plan.request or plan.origin.data["board"] != board_id():
             raise ValueError("No plan was requested for this Workstream on this board.")
         if plan.card_id != card.card_id:
@@ -62,15 +78,9 @@ def record_plan(card: DefineCard, state: HandoffState, metadata: Mapping[str, An
         policy = live_plan_approval(plan.origin.data["repo"]).policy
         if policy not in (AUTO, ASK):
             raise ValueError("Unknown approval policy.")
-        data = submission_data(stream, plan.request.id, card.card_id, row["current_run_id"], spec, acceptance,
-                               metadata, policy, facts)
-        ledger.append(stream, lambda events: submit(events, data))
-
-
-def submission_data(stream: str, request: str, card: str, run: int, spec: str, acceptance: str,
-                    metadata: Mapping[str, Any], policy: str, facts: dict[str, Any]) -> dict[str, Any]:
-    documents = {name: store_contract(stream, text.encode())[0]
-                 for name, text in (("spec.md", spec), ("acceptance.md", acceptance))}
-    content = dict(card_id=card, documents=documents, has_ui=ui_signal(metadata))
-    version = terms_digest(dict(content, request=request))
-    return dict(content, **facts, version=version, run_id=run, waits=policy == ASK)
+        check_lineage(state.definition, (recorded_definition(e) for e in events if e.type == "plan.submitted"))
+        data = submission_data(stream, plan.request.id, card.card_id, row["current_run_id"], state.text, state.definition, policy)
+        ledger.append(stream, lambda current: submit(current, data))
+        # A failed copy is recoverable on the next dispatch tick. The submission already governs.
+        with contextlib.suppress(OSError, ValueError):
+            publish_views(stream, data["documents"])

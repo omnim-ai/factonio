@@ -605,6 +605,33 @@ describe('a plan decision in Work and the sidebar', () => {
   })
 })
 
+test('Change plan sits by Define without an ask, requires a note and confirms the version shown', async () => {
+  const target = { workstream: WS, version: 'b'.repeat(64) }
+  const change = act('change_plan', '/v2/plan/change', 'Change plan', target, PLANS[2]!.inputs)
+  const show = (actions: unknown[]) => { serve([], { ...detailOf(actions), needs_you_count: 0, status: 'in_progress', tone: 'info',
+    framing_steps: [{ phase: 'define', status: 'done', label: 'Define', need: null }],
+    work_view: { open: [], planned: [], done: [], item_ids: [], uncertain: null } }) }
+  show([change])
+  const s = surface('the Inspector', () => ({ ok: true, decision_id: 'e_123456789abc', delivery: 'pending', message: PENDING }))
+  const control = () => get(get(s.scope(), byAttr('data-section', 'define')), byAttr('data-kind', 'change_plan'))
+  const press = (action: string) => { fire(find(control(), byAttr('data-action', action))) }
+  expect(normText(s.scope())).toContain('Nothing needed from you')
+  expect(findAll(s.scope(), byAttr('data-kind', 'change_plan'))).toHaveLength(1)
+  press('open-confirm')
+  expect(normText(control())).toContain(change.consequence_label)
+  press('confirm')
+  await settle()
+  expect(normText(control())).toContain('Note is required.')
+  fill(control(), 'Make it nine.')
+  expect(s.posts()).toEqual([])
+  press('confirm')
+  await settle()
+  expect(s.posts()).toEqual([[change.endpoint, { ...target, note: 'Make it nine.', confirmed: true }]])
+  expect(said()).toContainEqual(['warning', `Change plan · ${PENDING} (e_123456789abc)`])
+  show([])
+  expect(findAll(s.scope(), byAttr('data-kind', 'change_plan'))).toHaveLength(0)
+})
+
 describe('a plan receipt with its decision', () => {
   const ID = 'e_a41bc51e80d2'
   const STALE = ', but the refresh failed, so what is shown here may be out of date.'

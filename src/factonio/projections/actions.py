@@ -15,7 +15,7 @@ ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel",
     "recheck_blocker",
-    "rerun_specialist", "decide",
+    "rerun_specialist", "change_plan", "decide",
 )
 WHY_MAX_LENGTH = 4000
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
@@ -44,10 +44,19 @@ def _owner_action(kind: str, endpoint: str, pins: dict[str, Pin], label: str, co
             "pins": pins}
 
 
+def _note(required: bool) -> dict[str, Any]:
+    return text_input("note", "Note" if required else "Note (optional)", multiline=True, required=required, max_length=WHY_MAX_LENGTH)
+
+
+def change_plan_action(workstream: str, version: str, effect: str) -> dict[str, Any]:
+    return _owner_action("change_plan", "/v2/plan/change", {"workstream": workstream, "version": version},
+                         "Change plan", effect, [_note(True)])
+
+
 def decide_action(*, pins: dict[str, Pin], label: str, consequence: str, needs_note: bool = False,
                   still_waits: bool = False) -> dict[str, Any]:
-    note = text_input("note", "Note" if needs_note else "Note (optional)", multiline=True, required=needs_note, max_length=WHY_MAX_LENGTH)
-    return {**_owner_action("decide", "/v2/decide", pins, label, consequence, [note]), **({"still_waits": True} if still_waits else {})}
+    offered = _owner_action("decide", "/v2/decide", pins, label, consequence, [_note(needs_note)])
+    return {**offered, **({"still_waits": True} if still_waits else {})}
 
 
 def rerun_specialist_action(*, pins: dict[str, Pin], name: str, required: bool) -> dict[str, Any]:

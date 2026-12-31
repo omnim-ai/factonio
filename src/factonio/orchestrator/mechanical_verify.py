@@ -34,7 +34,7 @@ from ..foundation.validators import (
     DIFF_EVIDENCE_KEY, is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug,
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNING
-from .common import effective_ui, facade, mapping_or_empty, optional_unit, unit_field
+from .common import effective_ui, facade, mapping_or_empty, meant_unit, optional_unit, unit_field
 from .mechanical_stamp import escape_public_path, mv_proven_line, optional_not_run, watched_files_line
 from .verify_cards import receipt_behavior_rule, resolve_verify_target, verification_mode, verify_task_ids
 
@@ -428,7 +428,7 @@ def run_mechanical_verify(
     CI pre-gate, Mechanical Checks, formal and per-hook wall ``duration_s`` (plus hook ``timeout_s``).
     """
     validate_workstream_slug(workstream)
-    clean_unit = optional_unit(unit)
+    clean_unit = meant_unit(workstream, unit)
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")

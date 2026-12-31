@@ -2,7 +2,7 @@
 Builds wait for that.
 
 ``status`` and ``policy`` without ``--set`` are read-only anywhere, workers included, and never carry document text.
-``review`` and ``policy --set`` are owner-only: a worker, an agent terminal, automation or a caller without an
+``review``, ``change`` and ``policy --set`` are owner-only: a worker, an agent terminal, automation or a caller without an
 interactive terminal is refused before the target is looked up. A choice or a setting is recorded only after the owner
 types the shown prefix of the digest that binds those exact terms. A request for changes is recorded, then delivered as
 one new Define Card; repeating it only finishes a delivery that failed. Under ``--json`` stdout carries only the result.
@@ -19,15 +19,16 @@ from ..foundation.vocabulary import PLAN_APPROVAL_POLICIES
 from ..verification.decision_host import INTENT_PREFIX_CHARS, Terms, intent_digest
 from .commands_common import emit_error_and_exit, emit_json
 
-ACTIONS = ("review", "status", "policy")
+ACTIONS = ("review", "status", "change", "policy")
 
 
 def build_plan_parser(p: Any) -> Any:
     p.add_argument("action", choices=ACTIONS,
-                   help="review: read the exact plan and its question (owner, interactive terminal) | status: "
-                        "its state (read-only) | policy: whether Design and Build wait for plan approval (--set: owner).")
+                   help="review: read the exact plan and its question | change: send the plan in force back to Define "
+                        "(owner, interactive terminal) | status: its state (read-only) | policy: whether Design and Build wait for approval.")
     p.add_argument("repo", help="Registered Repository (owner/repo or slug).")
-    p.add_argument("workstream", nargs="?", default=None, help="Workstream id (review, status).")
+    p.add_argument("workstream", nargs="?", default=None, help="Workstream id (review, status, change).")
+    p.add_argument("--note", help="What Define should change (required for change).")
     p.add_argument("--set", dest="set_policy", choices=PLAN_APPROVAL_POLICIES, default=None,
                    help="Make Design and Build wait for plan approval (ask) or not (auto), after a typed confirmation (policy).")
     return p
@@ -236,6 +237,33 @@ def _emit(result: dict[str, Any], as_json: bool, text: Optional[str]) -> None:
         print(text)
 
 
+def _change(args: Any, as_json: bool, display: TextIO) -> None:
+    from ..foundation.vocabulary import StateUnknown
+    from ..orchestrator import check_plan_note, current_plan, plan_change_effect
+    from ..orchestrator.decisions import confirmation, decide, finished
+    from ..verification.plan_review import render_review
+
+    caller, _ = _require_owner("Changing a plan", as_json)
+    stream, note = args.workstream, args.note or ""
+    try:
+        plan = current_plan(args.repo, stream)
+        effect = plan_change_effect(plan, finished)
+        if not effect or not plan.version:
+            emit_error_and_exit("There is no plan in force to change. Check `hermes factonio plan status`.", as_json)
+        check_plan_note(stream, note)
+        _show(render_review(plan, "Change plan"), display, as_json)
+        fields = (stream, "", "change_plan", note, plan.version)
+        result = _confirmed(confirmation(*fields), effect, lambda typed: decide(*fields, caller, typed=typed),
+                            f"hermes factonio plan status {args.repo} {stream}", display, as_json)
+    except PermissionError:
+        emit_error_and_exit("The code does not match or this is not an owner terminal. Nothing was recorded.", as_json)
+    except (StateUnknown, OSError):
+        emit_error_and_exit("The request could not be confirmed as recorded. Check plan status before trying again.", as_json)
+    except ValueError as exc:
+        emit_error_and_exit(exc, as_json)
+    _emit(result, as_json, _plan_receipt(result, {"repository": plan.target.repository}, "change_plan"))
+
+
 def _status(args: Any, as_json: bool, display: TextIO) -> None:
     from .. import ledger
     from ..ledger.questions import questions
@@ -288,6 +316,8 @@ def _policy(args: Any, as_json: bool, display: TextIO) -> None:
 
 
 def _misused(args: Any) -> Optional[str]:
+    if args.note is not None and args.action != "change":
+        return "--note belongs to change."
     if args.action == "policy":
         return "policy takes a Repository and optionally --set." if args.workstream else None
     if args.set_policy is not None:
@@ -307,6 +337,6 @@ def handle_plan(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..verification.plan_review import PlanRefused
 
     try:
-        {"review": _status, "status": _status, "policy": _policy}[args.action](args, as_json, display)
+        {"review": _status, "status": _status, "policy": _policy, "change": _change}[args.action](args, as_json, display)
     except PlanRefused as exc:
         emit_error_and_exit(exc, as_json)

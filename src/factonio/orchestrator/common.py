@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import logging
 import re
-import shlex
 import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional
 
+from .. import ledger
 from ..config.config import resolve_phase_model, resolve_publish_policy
 from ..foundation.registries import resolve_repo_forge_id
 from ..repos.forge import repo_forge, repo_identity
@@ -70,27 +70,11 @@ def phase_model_kwargs(phase: str, repo_slug: str, subphase: Optional[str] = Non
     }
 
 
-def generated_contract_rule(acceptance_path: Path) -> str:
-    """How the worker of a Card stamped `define_outputs.CONTRACT_STAMP` delivers its Acceptance Contract. The command names
-    the installed plugin and this interpreter, so it runs from any checkout."""
-    tool = Path(__file__).resolve().parents[3] / "tools" / "define_outcomes.py"
-    command = shlex.join([sys.executable or "python3", "-B", str(tool), "render", str(acceptance_path.parent)])
-    return (
-        f"`{acceptance_path}` is the public Acceptance Contract Behavior Check reads instead of `spec.md`. It is generated: "
-        "edit only `spec.md`, then after its last edit run\n\n"
-        f"```sh\n{command}\n```\n\n"
-        "It then contains ONLY the Goals & Acceptance Criteria, the Non-goals and the Verification commands, copied exactly "
-        "(zero Technical approach), so everything there is public: Verification commands holds only runnable public checks, and engineering checks and design reasoning go "
-        "under Technical approach. `kanban_complete` is refused while the two files disagree.\n"
-    )
-
-
 def verification_gap_section(escaped_from: str) -> str:
     """Required Define-card section for regressions that escaped a passed Verification."""
     return (
         f"## Verification Gap Analysis (required)\n"
-        f"This regression escaped Verification card `{escaped_from}`. Before the task DAG, `spec.md` MUST include a "
-        f"`## Verification Gap Analysis` section that analyzes BOTH independent verification lanes "
+        f"This regression escaped Verification card `{escaped_from}`. Use `gap_analysis` to analyze BOTH independent verification lanes "
         f"(naming a single gate, or CI alone, is not sufficient):\n"
         f"1. Why Code Check missed the bug: the code-level check, edge case, or blast-radius invariant that "
         f"failed to catch it.\n"
@@ -100,7 +84,7 @@ def verification_gap_section(escaped_from: str) -> str:
         f"Architecture -> Types -> Lint/CI check naming the fix -> Behavioral test -> Skill text last.\n"
         f"4. Proves the proposed check fails against the original escaped failure before the fix (and passes after), "
         f"recording the exact command, and adds a new hidden black-box scenario reproducing the escape "
-        f"(never referenced from `spec.md`).\n"
+        f"(never referenced from the definition).\n"
     )
 
 
@@ -113,11 +97,11 @@ def bug_repro_contract(repro_dir: Optional[Path]) -> str:
         "public boundary (CLI, HTTP API, or documented entrypoint). Never write to, commit in, or mutate the "
         "registered checkout or a tracked file of this Card's own worktree; experiments belong in scratch.\n"
         "2. Prove it fails on the current base checkout (this Card's worktree, read-only) and record the exit code.\n"
-        "3. Add `## Failing Regression Test` to `spec.md` with: the exact artifact path, the intended repo "
+        "3. Set `regression` in `definition.json` with: the exact artifact path, the intended repo "
         "destination path, the exact run command, and the observed failing exit code plus a 1-line error "
         "signature on base.\n"
         "4. This regression test is shared with Build and Code Check; keep the hidden black-box bug "
-        "checks distinct from it, and keep `spec.md` and the regression test free of `holdout/` references.\n"
+        "checks distinct from it, and keep `definition.json` and the regression test free of `holdout/` references.\n"
         "5. Complete with `repro_test_path`, `repro_command`, and `repro_base_exit_code` in metadata.\n"
     )
 
@@ -142,7 +126,7 @@ def mode_contract_section(mode: str, *, report_path: Optional[Path] = None, repr
         mantras = "\n".join(f"{i}. {m}" for i, m in enumerate(BENCHMARK_MEASUREMENT_MANTRAS, 1))
         return (
             "## Performance Contract (benchmark-checklist)\n"
-            "State in `spec.md` (or in the PR body when Definition is skipped): the user-visible operation and its "
+            "State in `definition.json` (or in the PR body when Definition is skipped): the user-visible operation and its "
             "metric, a representative workload, the measured baseline, the owner's target, the correctness "
             "constraints, and the exact reproducible before/after comparison command. Code Check compares "
             "before/after benchmarks on identical inputs, checks warmup and variance, and rejects any correctness "
@@ -244,6 +228,15 @@ def unit_line(unit: Optional[str]) -> str:
 
 def optional_unit(unit: Any) -> Optional[str]:
     return None if unit is None else validate_unit_slug(unit)
+
+
+def meant_unit(workstream: str, unit: Any) -> Optional[str]:
+    """The Unit a request is about. Only a plan of several Units has to be told which one. While a newer plan is being
+    written the last one still says so: whether work may start is decided elsewhere."""
+    if unit is not None:
+        return optional_unit(unit)
+    plans = [e.data["units"] for e in ledger.read(workstream) if e.type == "plan.submitted"]
+    return str(plans[-1][0]["id"]) if plans and len(plans[-1]) == 1 else None
 
 
 def unit_field(unit: Optional[str]) -> dict[str, Any]:

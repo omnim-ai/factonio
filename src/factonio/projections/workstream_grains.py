@@ -149,7 +149,7 @@ def spec_input(name: str, record: PlanRecord) -> tuple[list[dict[str, Any]] | No
         event = record.submission
         if not event:
             return None, "absent"
-        for name_in_plan in ("spec.md", "acceptance.md"):
+        for name_in_plan in ("definition.json", "spec.md", "acceptance.md"):
             recorded_document(name, name_in_plan, event.data["documents"][name_in_plan])
         return event.data["units"], event.data["version"]
     except (OSError, ValueError, KeyError, TypeError):

@@ -24,6 +24,16 @@ MAX_SCALAR_CHARS = 1000
 _TOKENS, _CREDENTIAL = 1, 2  # what a key says about everything under it; the stricter one wins
 
 
+def definition_command(directory: Path) -> str:
+    """Use the installed validator, even when the Card runs in an unrelated checkout."""
+    import sys
+    tool = Path(__file__).resolve().parents[3] / "tools" / "define_outcomes.py"
+    command = shlex.join([sys.executable or "python3", "-B", str(tool), "validate"])
+    source = shlex.quote(str(directory / "definition.json"))
+    return ("Factonio makes `spec.md` and `acceptance.md` from the submitted definition. Check the file with:\n\n"
+            f"```sh\n{command} < {source}\n```\n")
+
+
 class FieldEvidence(NamedTuple):
     """``status`` and, only when it is `FOUND`, the value as one JSON scalar."""
 

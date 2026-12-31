@@ -239,6 +239,10 @@ class TestWorkstreamFirstCardsPaginationRepro(unittest.TestCase):
                     )
                 conn.commit()
 
+            from tests._repo_fixtures import _register, definition, seed_plan
+            _register(home, "omnim-ai/factonio")
+            seed_plan(two_unit_workstream, definition("planned-units-backend", "sidebar-collapsed-workstream-ui"),
+                      repository="omnim-ai/factonio", card="t_two_define")
             _record_merged_pr(vanished_workstream, 101)
             _record_merged_pr(two_unit_workstream, 176)
             _record_merged_pr(two_unit_workstream, 177)

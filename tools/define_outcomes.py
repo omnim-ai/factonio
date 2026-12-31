@@ -2,10 +2,6 @@
 """Generate or check the public documents of one Define run directory, offline.
 
 Usage, for a Define Card:
-    python3 -B tools/define_outcomes.py render DIR   # DIR/spec.md -> DIR/acceptance.md, created or replaced atomically
-    python3 -B tools/define_outcomes.py check DIR    # read-only: is DIR/acceptance.md exactly what DIR/spec.md generates?
-
-Usage, for a typed definition, which no Card or gate reads yet:
     python3 -B tools/define_outcomes.py validate < definition.json          # prints `valid`
     python3 -B tools/define_outcomes.py public UNIT < definition.json       # prints the public contract of that Unit ID
     python3 -B tools/define_outcomes.py render-definition DIR               # DIR/definition.json -> spec.md, acceptance.md
@@ -14,8 +10,6 @@ Usage, for a typed definition, which no Card or gate reads yet:
 Exit 0 on success, 1 with the reasons on stderr when refused, 2 on a usage error. A refusal leaves the previous documents
 as they were, or says `views_unrestored`. No command writes anything else, needs a board or a forge, runs a submitted check, or repeats what it refused.
 `validate` checks the definition alone: a document generated from it can still be refused as larger than 1 MiB.
-`render` and `check` decide with `verification.define_outputs`, as the Define handoff and the plan review do, and need
-markdown-it-py (the Hermes environment has it). The others decide with `verification.definition`.
 """
 
 from __future__ import annotations
@@ -46,31 +40,8 @@ def _load(name: str) -> types.ModuleType:
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:  # argparse would quote the arguments
-        self.exit(2, "usage: define_outcomes.py {render,check,render-definition,check-definition} DIR\n"
+        self.exit(2, "usage: define_outcomes.py {render-definition,check-definition} DIR\n"
                      "       define_outcomes.py validate | public UNIT < definition.json\n")
-
-
-def _render(directory: Path) -> list[str]:
-    files, outputs = _load("foundation.run_files"), _load("verification.define_outputs")
-    spec, _, entries = files.read_public_pair(directory)
-    contract, failures = outputs.generate_contract(spec, directory / "holdout", entries)
-    if contract is None:
-        return list(failures)
-    try:
-        files.replace_public_document(directory, "acceptance.md", contract,
-                                      lambda: files.read_public_document(directory, "spec.md") == spec)
-    except BlockingIOError:
-        return [_BUSY]
-    except OSError:
-        return ["acceptance_unwritable: acceptance.md could not be replaced: it is not a regular file, its directory is not "
-                "writable, or spec.md changed meanwhile."]
-    return []
-
-
-def _check(directory: Path) -> list[str]:
-    files, outputs = _load("foundation.run_files"), _load("verification.define_outputs")
-    spec, acceptance, entries = files.read_public_pair(directory)
-    return list(outputs.contract_failures(spec, acceptance, directory / "holdout", entries))
 
 
 def _submitted() -> bytes:
@@ -157,8 +128,6 @@ def _check_definition(directory: Path) -> list[str]:
 
 # Each action's one operand, what it does with it and what it says on success (``None``: it printed its own result).
 _ACTIONS: dict[str, tuple[str, Callable[..., list[str]], str | None]] = {
-    "render": ("DIR", _render, "acceptance.md generated from spec.md"),
-    "check": ("DIR", _check, "acceptance.md matches spec.md"),
     "validate": ("", _validate, None),
     "public": ("UNIT", _public, None),
     "render-definition": ("DIR", _render_definition, "spec.md and acceptance.md generated from definition.json"),

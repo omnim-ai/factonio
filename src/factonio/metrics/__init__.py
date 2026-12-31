@@ -88,7 +88,6 @@ if TYPE_CHECKING:
     from .card_summaries import summary_read_set as summary_read_set
     from .card_scope import StatusShare as StatusShare
     from .cards import change_gate_targets, session_workstreams, status_counts, thread_cards
-    from .cards import define_planned_units as define_planned_units
     from .cards import load_card_parents as load_card_parents
     from .cards import open_gate_targets as open_gate_targets
     from .cards import scope_loose_held_cards as scope_loose_held_cards
@@ -140,7 +139,7 @@ else:
         ".card_memo": "build_stamps",
         ".card_summaries": "summary_read_set",
         ".card_scope": "StatusShare",
-        ".cards": "change_gate_targets session_workstreams status_counts thread_cards define_planned_units "
+        ".cards": "change_gate_targets session_workstreams status_counts thread_cards "
         "load_card_parents open_gate_targets scope_loose_held_cards scope_running_count scope_workstream_ids "
         "status_counts_or_raise",
         ".kpi": "RANGE_SECONDS capture_metrics_snapshot card_expected_head compute_metrics default_kanban_db_path "

@@ -35,7 +35,7 @@ class TestDirectBuildSpec(unittest.TestCase):
             result = json.loads(out)
             self.assertIn(f"Specification: `{spec}`", _get_task(result["verify_code_task_id"]).body)
             self.assertIsNotNone(at_start, "Quick Verify linked spec.md on Code Check but start created no file")
-            assigned_contract(self, result, _goals(at_start).encode("utf-8"), "spec_goals")
+            assigned_contract(self, result, request.encode(), "request")
             self.assertIn(request, at_start)
             self.assertEqual(spec.read_text(encoding="utf-8"), at_start)
 
@@ -202,7 +202,7 @@ class TestVerifyLinkPreflight(unittest.TestCase):
             code, res = _verify(run, ws, head, "--rigor", "standard")
             self.assertEqual(code, 0, res)
             self.assertIn(f"Specification: `{spec}`", _get_task(res["verify_code_task_id"]).body)
-            assigned_contract(self, res, _goals(text).encode("utf-8"), "spec_goals")
+            assigned_contract(self, res, REQUEST.encode(), "request")
             self.assertEqual(spec.read_text(encoding="utf-8"), text)
 
     def test_forge_target_and_legacy_contract_without_spec_refuse(self) -> None:
@@ -223,7 +223,7 @@ class TestVerifyLinkPreflight(unittest.TestCase):
             spec_file_path(ws).write_text("## Goals and acceptance criteria\n- Keep rows.\n", encoding="utf-8")
             res = spawn_verification_pair("acme/svc", ws, 7, head_sha=head, pr_gate_fn=_green(head))
             self.assertTrue(res["ok"], res)
-            assigned_contract(self, res, b"## Goals\n- Keep rows.\n", "acceptance_document")
+            assigned_contract(self, res, b"The fixture's change behaves.", "request")
 
 
 class TestSpecificationAboveDocumentLimit(unittest.TestCase):
@@ -232,18 +232,19 @@ class TestSpecificationAboveDocumentLimit(unittest.TestCase):
 
     BIG = "Keep every row of the exported report.\n" + "- Preserve row order and the final line.\n" * 26_000
 
-    def _verifies(self, run: Any, ws: str, head: str, spec: Path, goals: str) -> None:
+    def _verifies(self, run: Any, ws: str, head: str, spec: Path) -> None:
         before = _task_count()
         code, res = _verify(run, ws, head, "--rigor", "standard")
         self.assertEqual(code, 0, res.get("error"))
         self.assertEqual(_task_count(), before + 2)
         self.assertIn(f"Specification: `{spec}`", _get_task(res["verify_code_task_id"]).body)
-        assigned_contract(self, res, goals.encode("utf-8"), "spec_goals")
+        assigned_contract(self, res, self.BIG.strip().encode(), "request")
         for card in res["spawned_cards"]:  # an active round would be returned to the next request instead
             _complete(card, "pass", head_sha=head)
 
-    def test_direct_amended_and_define_specifications_above_the_limit_verify(self) -> None:
-        from factonio.orchestrator.run_documents import DOCUMENT_MAX_BYTES
+    def test_large_direct_requests_verify_but_oversize_definitions_are_refused(self) -> None:
+        from factonio.foundation.run_files import DOCUMENT_MAX_BYTES
+        from tests._repo_fixtures import definition
 
         self.assertGreater(len(self.BIG.encode("utf-8")), DOCUMENT_MAX_BYTES)
         with isolated_hermes_home(stores=True) as home:
@@ -256,12 +257,12 @@ class TestSpecificationAboveDocumentLimit(unittest.TestCase):
                     spec, ws = Path(first["spec_path"]), first["workstream"]
                     goals = _goals(spec.read_text(encoding="utf-8"))
                     self.assertIn(self.BIG.strip(), goals)
-                    self._verifies(run, ws, head, spec, goals)
+                    self._verifies(run, ws, head, spec)
                     amended = spec.read_text(encoding="utf-8") + "\n## Amendment\n- Also keep the header row.\n"
                     spec.write_text(amended, encoding="utf-8")
                     retry = _start(run, self.BIG, *argv, "--title", title)  # a retried start keeps the amendment
                     self.assertEqual((retry["workstream"], spec.read_text(encoding="utf-8")), (ws, amended))
-                    self._verifies(run, ws, head, spec, goals)
+                    self._verifies(run, ws, head, spec)
             define = _start(run, "A Define-led feature.", "--title", "Big defined")
             spec = Path(define["spec_path"])
             goals = "## Goals and acceptance criteria\n" + self.BIG
@@ -271,7 +272,8 @@ class TestSpecificationAboveDocumentLimit(unittest.TestCase):
             from tests.test_define_use_cases import _handoff
             from tests.test_workstream_modes import _claim
             _claim(define["task_id"])
-            self.assertIn("spec_invalid", _handoff(define["task_id"]))
+            spec.with_name("definition.json").write_text(json.dumps(definition(approach=self.BIG)))
+            self.assertIn("definition.json is larger than 1 MiB.", _handoff(define["task_id"]))
             before = _task_count()
             code, refusal = _verify(run, define["workstream"], head, "--rigor", "standard")
             self.assertEqual((code, _task_count()), (1, before))

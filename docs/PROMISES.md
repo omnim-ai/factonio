@@ -19,7 +19,7 @@ stated exception that the ledger removes.
 | S1 | Ask for a change in chat or from an issue, and get back a tested change to review |
 | S2 | Choose how much process it needs: feature, bug, quick, refactor, performance, or an investigation that only writes a report |
 | S3 | Ask to approve every plan before anything is designed or built, then approve it, hold it or send it back |
-| S4 | **Planned.** Change my mind about a plan, even when plans are approved automatically. *Until then: only when plans wait for approval.* |
+| S4 | Change my mind about a plan, even when plans are approved automatically |
 | S5 | See a design and approve it, or ask for a revision, before the UI is built. |
 
 ### Deciding

@@ -14,7 +14,7 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional, Sequence, TypeVar, Union
+from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, Union
 
 from ..foundation.vocabulary import (
     INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, barrier_text, is_utf8_text,
@@ -156,6 +156,18 @@ class Plan:
     adopted: bool = False
     has_ui: Optional[bool] = None
     direct: bool = False
+    definition_text: str = ""
+    request: str = ""
+
+    units: tuple[str, ...] = ()
+    promise: str = ""
+    promise_digest: str = ""
+    acceptance_for: Optional[Callable[[str], str]] = field(default=None, compare=False, repr=False)
+
+    def behavior_acceptance(self, unit: str | None) -> str:
+        if self.acceptance_for is None or (unit is None and len(self.units) != 1):
+            raise ValueError("Name the Unit to review in this plan.")
+        return self.acceptance_for(self.units[0] if unit is None else unit)
 
 
 def define_kind(header: str, mode: str) -> tuple[str, Optional[str]]:
@@ -220,11 +232,13 @@ def _next_step(plan: Plan, state: str) -> str:
     if isinstance(plan.result, NotReady):
         revising = plan.result.revision is not None and plan.checkpoint.policy == ASK
         return f"{plan.result.next_step} {_REVISION_WAITS}" if revising else plan.result.next_step
+    change = f'hermes factonio plan change {plan.target.repository} {plan.target.workstream} --note "..."'
+    hint = f" While the Workstream is open, the owner can request changes with `{change}`."
     if state == AUTO:
-        return f"Build does not wait for the owner. The owner can read this exact plan in a terminal with `{review}`."
+        return f"Build does not wait for the owner. The owner can read this exact plan in a terminal with `{review}`.{hint}"
     if state == APPROVED:
         return ("The owner approved this exact plan. Continue the session that drives this Workstream; it can request "
-                "its Design or a Build now. Every other gate still applies, Design approval included.")
+                f"its Design or a Build now. Every other gate still applies, Design approval included.{hint}")
     if state == CHANGES_REQUESTED:
         request = requested_changes(plan)
         assert request is not None
@@ -278,13 +292,6 @@ def design_key(header: str) -> Optional[str]:
     """The key of the one Design Card's directory a Design Card's ``header`` writes to, or a Build Card's links."""
     match = _DESIGN_KEY_RE.search(header)
     return match.group(1) if match else None
-
-
-def ui_signal(metadata: Mapping[str, Any]) -> Optional[bool]:
-    """Define's ``has_ui`` from its completed run's ``metadata``: ``None`` when it reported none; only a literal
-    ``false`` reads as no UI."""
-    value = metadata.get("has_ui")
-    return None if value is None else value is not False
 
 
 def _decision_wait(card_id: str, choice: Optional[str], approval: str) -> Optional[str]:
@@ -379,9 +386,11 @@ def revision_section(plan: Plan, request: OwnerChoice) -> str:
         "## Owner Revision Request\n"
         f"The owner reviewed the plan Define Card `{plan.result.card_id}` delivered and requested changes (decision "
         f"`{request.row_id}`). Their feedback, quoted:\n\n{quoted}\n\n"
-        "The documents at the output paths above are that plan. Return the whole plan with this feedback satisfied: the "
+        "The restored `definition.json` is that plan. Return the whole plan with this feedback satisfied: the "
         "Request and every other obligation of this Card still apply, and what the feedback does not affect stays.\n"
-        "An unchanged plan is not accepted. The replacement goes back to the owner for approval.\n"
+        "An unchanged plan is not accepted. "
+        + ("The replacement goes back to the owner for approval.\n" if plan.checkpoint.policy == ASK else
+           "The replacement follows the Repository's plan approval setting.\n")
     )
 
 

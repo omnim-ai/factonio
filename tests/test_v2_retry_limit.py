@@ -543,13 +543,14 @@ class TestDecidedStates(_Case):
 
 class TestImplicitUnitAndScrub(_Case):
     def test_the_implicit_unit_is_served_and_posts_a_null_unit(self):
+        """Only quick work has one: a plan names its Units."""
         with self.home():
-            self.ready(unit=None)
+            self.ready("quick", None)
             self.assertIsNone(_events("decision.asked")[0].data["facts"]["unit"])
             res = self.api.post(_pins(self.api.offers()["different_approach"]))
             self.assertEqual(res.status_code, 201, res.text)
             self.assertNotIn("unit", res.json())
-            self.assertEqual(self.api.unit()["retry_limit"]["state"], "amendment")
+            self.assertEqual(self.api.unit()["retry_limit"]["state"], "verify")
 
     def test_untrusted_text_is_folded_withheld_capped_and_never_silently_cut(self):
         with self.home():
@@ -805,7 +806,7 @@ class TestSidebarRetryWrite(_Case):
 
     def test_storage_records_an_explicit_null_unit(self):
         with self.home():
-            self.ready(unit=None)
+            self.ready("quick", None)
             did = self.record("verification_problem", note=self.ORDER)
             self.assertIsNone(_events("decision.asked")[0].data["facts"]["unit"])
             self.assertEqual(self.stored(did)["evidence"]["note"], self.ORDER)
@@ -1097,13 +1098,13 @@ class TestSidebarRetryWrite(_Case):
     def test_a_new_plan_with_the_same_specification_still_needs_a_fresh_repair_choice(self):
         from factonio.orchestrator.handoffs import check_questions
         from tests._repo_fixtures import complete_define
-        from tests.test_retry_limit import ACCEPTANCE, SPEC
+        from tests.test_retry_limit import greeting
 
         with self.home():
             self.ready()
             body = _pins(self.api.offers()["different_approach"])
             original = kept_spec(WS)
-            complete_define(WS, "t_new_definition", seeded=(SPEC, ACCEPTANCE), has_ui=False)
+            complete_define(WS, "t_new_definition", seeded=greeting())
             self.assertEqual(kept_spec(WS), original)
             before = ledger.read(WS)
             self.refused(body, 409)

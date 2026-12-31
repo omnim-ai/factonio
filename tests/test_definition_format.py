@@ -30,7 +30,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.foundation.run_files import DOCUMENT_MAX_BYTES  # noqa: E402  (path set above)
 from factonio.foundation.vocabulary import DEFERRED_CRITERIA_KINDS  # noqa: E402  (path set above)
-from factonio.projections.dependencies import parse_task_dag  # noqa: E402  (path set above)
+from factonio.projections.dependencies import dependency_plan  # noqa: E402  (path set above)
 from factonio.verification import definition as typed  # noqa: E402  (path set above)
 from factonio.verification.definition.model import FORGE_OUTCOMES  # noqa: E402  (path set above)
 
@@ -431,14 +431,15 @@ class TestRefusals(unittest.TestCase):
             ends = any(all(order.index(b) < order.index(a) for a in ids for b in needs[a]) for order in itertools.permutations(ids))
             accepted += ends
             plan = _edited(lambda p, needs=needs: [u.update(depends_on=needs[u["id"]]) for u in p[U]])
-            dag = "## Task DAG\n" + "".join(f"- `{a}`: x (depends on: {', '.join(needs[a]) or 'none'})\n" for a in ids)
             with self.subTest(needs=needs):
                 if ends:
                     self.assertEqual({u.id: u.depends_on for u in _decode(plan).units}, {a: frozenset(needs[a]) for a in ids})
-                    self.assertEqual(parse_task_dag(dag), [(n, a, [ids.index(b) + 1 for b in needs[a]]) for n, a in enumerate(ids, 1)])
+                    projected = dependency_plan(plan[U], [], [], [])
+                    assert projected is not None
+                    self.assertEqual([(n["number"], n["title"], n["depends_on"]) for n in projected["nodes"]],
+                                     [(n, a.capitalize(), [ids.index(b) + 1 for b in needs[a]]) for n, a in enumerate(ids, 1)])
                 else:
                     self.refused(plan, "definition_cycle")
-                    self.assertIsNone(parse_task_dag(dag))
         self.assertEqual(accepted, 25)
 
     def test_unit_limit_and_a_long_chain(self):
@@ -805,13 +806,15 @@ class TestCommand(unittest.TestCase):
         held = os.open(self.dir, os.O_RDONLY)
         self.addCleanup(os.close, held)
         fcntl.flock(held, fcntl.LOCK_EX)
-        for action in ("render-definition", "render"):
-            self.refused(action, BUSY)
+        self.refused("render-definition", BUSY)
         self.assertEqual(self.run_command("check-definition", str(self.dir))[0], 0)
         self.assertEqual(self.run_command("render-definition", str(other))[0], 0)
-        fcntl.flock(held, fcntl.LOCK_SH)  # as `render` does: it undoes nothing, so two of them may overlap
+        fcntl.flock(held, fcntl.LOCK_SH)
         self.refused("render-definition", BUSY)
-        self.assertEqual(self.run_command("render", str(self.dir))[::2], (0, ""))
+        for obsolete in ("render", "check"):
+            with self.assertRaises(SystemExit) as refused:
+                self.run_command(obsolete, str(self.dir))
+            self.assertEqual(refused.exception.code, 2)
 
     def undo_fails(self, stuck: tuple[str, ...], second_move: bool) -> str:
         """The diagnostic of a render refused after its first or second move, when the views ``stuck`` cannot be undone."""

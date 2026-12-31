@@ -113,7 +113,7 @@ export function receiptOf(kind: string, result: unknown): string {
   const r = (typeof result === 'object' && result !== null ? result : {}) as { queued?: unknown; merged?: unknown; message?: unknown; decision_id?: unknown }
   if (r.queued === true) return 'Queued, not landed yet'
   if (kind === 'land_change' && r.merged === true) return 'Landed'
-  if (kind === 'decide') return decisionReceipt(r.decision_id, r.message)
+  if (kind === 'decide' || kind === 'change_plan') return decisionReceipt(r.decision_id, r.message)
   const said = typeof r.message === 'string' ? r.message.trim().replace(/\.$/, '') : ''
   return said === '' ? 'Recorded' : said
 }
@@ -128,7 +128,7 @@ export function failureOf(action: Pick<ActionV2, 'kind'>, err: unknown): V2Clien
 function announce(action: ActionV2, receipt: string, result: unknown): void {
   if (SELF_ANNOUNCED_ACTIONS.has(action.kind)) return
   const delivery = isRecord(result) ? result['delivery'] : null
-  if (isOwnerGate(action)) host.notify({ kind: delivery === 'pending' || delivery === 'refused' ? 'warning' : 'success', message: `${action.label} · ${receipt}` })
+  if (isOwnerGate(action) || action.kind === 'change_plan') host.notify({ kind: delivery === 'pending' || delivery === 'refused' ? 'warning' : 'success', message: `${action.label} · ${receipt}` })
   else host.notify({ kind: receipt.startsWith('Queued') ? 'info' : 'success', message: `${action.label} · ${receipt.startsWith('Queued') ? receipt : 'done'}` })
 }
 

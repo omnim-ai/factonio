@@ -787,10 +787,10 @@ def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]
     rows: list[Keyed] = []
 
     event: events.Event | None
-    for event in events.commands(("pause", "resume", "done", "policy")):
+    for event in events.commands(("pause", "resume", "done", "policy", "plan")):
         data = event.data
         label = {"pause": "Workstream paused", "resume": "Resume requested", "done": "Workstream marked Done",
-                 "policy": "Repository policy chosen"}[data["kind"]]
+                 "policy": "Repository policy chosen", "plan": "Plan changes requested"}[data["kind"]]
         if data["kind"] == "policy":
             label += ": " + data["field"].replace("_", " ")
             if data["field"] == "generated_rebuild_command":

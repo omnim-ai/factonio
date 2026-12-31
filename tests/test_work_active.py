@@ -22,8 +22,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.projections import memo, work  # noqa: E402
-from factonio.projections.dependencies import parse_task_dag, plan_units  # noqa: E402
-from tests._repo_fixtures import seed_plan  # noqa: E402
+from tests._repo_fixtures import definition, seed_plan  # noqa: E402
 from factonio.projections.work_facts import plan_state, work_facts  # noqa: E402
 from factonio.projections.workstream_pause import with_pause  # noqa: E402
 from tests import test_v2_inbox as inbox_fx  # noqa: E402
@@ -32,8 +31,8 @@ from tests.test_v2_workstreams import API, _card, _client, _facts, _gate  # noqa
 
 REPO = "acme/api"
 DAY = 86_400
-DAG = "# T\n## Task DAG\n1. `core`: the core (depends on: none)\n2. `docs`: the docs (depends on: 1)\n"
-ONE = DAG.split("2.")[0]
+DAG = definition("core", "docs", dependencies={"docs": ["core"]})
+ONE = definition("core")
 QUIET = {"live": False, "running": False, "settled": True, "unconfirmed": False, "plan": "absent", "undated_ms": 0}
 
 
@@ -79,7 +78,7 @@ class TestWorkFacts(unittest.TestCase):
             return {"nodes": [{"unit_key": k} for k in keys], "outside_unit_keys": []}
 
         for want, args in (
-                ("absent", (None, None, 1, None, True)), ("absent", (None, 1, 1, "# Goals\nNo list of Units.", True)),
+                ("absent", (None, None, 1, None, True)), ("absent", (None, 1, 1, None, True)),
                 ("complete", (plan("a", "b"), 2, 2, DAG, True)), ("left", (plan("a", None), None, 1, DAG, True)),
                 ("left", (None, 2, 1, None, True)), ("left", (plan("a"), 2, 1, DAG, True)),
                 ("unproven", (None, None, 2, DAG, True)), ("unproven", (None, 2, 2, DAG, True)),
@@ -87,23 +86,7 @@ class TestWorkFacts(unittest.TestCase):
                 ("unreadable", (None, None, 1, None, False))):
             with self.subTest(want=want, args=args):
                 plan_view, count, started, spec, readable = args
-                self.assertEqual(plan_state(plan_view, count, started, plan_units(spec), readable), want)
-
-    def test_a_task_dag_heading_that_is_only_an_example_is_no_plan(self):
-        example = f"# Goals\n```markdown\n{DAG}```\n"
-        for want, spec in (
-                ("absent", example), ("absent", example.replace("```", "~~~~")), ("absent", example.replace("\n", "\r\n")),
-                ("absent", f"````\n{example}````\n"),  # a shorter fence inside does not close the outer one
-                ("unproven", f"{example}{DAG}"), ("unproven", f"{DAG}{example}"), ("unproven", f"Write ```x``` inline.\n{DAG}")):
-            with self.subTest(want=want, spec=spec):
-                self.assertEqual(plan_state(None, None, 1, plan_units(spec), True), want)
-        from factonio.orchestrator.plan_submission import plan_contents
-        for bad in ("### The task DAG\nprose", f"{example}### Task DAG\nprose\n", f"{example}{DAG}{DAG}",
-                    "## Task DAG\n```\n1. core\n```\n", f"```\nnever closed\n{DAG}"):
-            with self.subTest(spec=bad), self.assertRaisesRegex(ValueError, "Task DAG"):
-                plan_contents(bad)
-        self.assertEqual(parse_task_dag(example + DAG), parse_task_dag(DAG))
-        self.assertEqual(parse_task_dag(f"Write ```x``` inline.\n{DAG}"), parse_task_dag(DAG))
+                self.assertEqual(plan_state(plan_view, count, started, spec and spec["units"], readable), want)
 
     def test_last_activity_is_the_newest_recorded_time_and_an_unrecorded_one_is_bounded_or_open(self):
         def iso(at: float) -> str:
@@ -340,6 +323,15 @@ def _set(home: Path, card: str, **ages: Optional[float]) -> None:
             conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (None if age is None else now - age, card))
 
 
+def _forge(workstream: str, number: int, state: str) -> None:
+    """What the forge last said of the Change of ``workstream``."""
+    from factonio.trail.gate_snapshots import capture_gate_snapshot
+
+    url = f"https://github.com/{REPO}/pull/{number}"
+    gate = {"ok": True, "repo": REPO, "url": url, "state": state, "head_sha": "a" * 40, "head_rollup_state": "SUCCESS", "check_details": []}
+    assert capture_gate_snapshot(gate, repo_slug="acme-api", forge="github", change_id=number, url=url, now=datetime.now(timezone.utc)), workstream
+
+
 def _merge(workstream: str, number: int, age_days: float = 0) -> None:
 
     from factonio.foundation.vocabulary import iso
@@ -409,16 +401,17 @@ class TestRoute(unittest.TestCase):
     def test_an_unreadable_plan_is_not_an_absent_one(self):
         with _store() as home:
             _, client = _client()
-            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
-                conn.execute("UPDATE tasks SET body = ? WHERE id = 't_f'", ("- Unit: `core`\n",))
-            spec = seed_plan("ws-fin", ONE)
+            _start("ws-closed")
+            _insert(home, "ws-closed", [_build("t_closed", 21, body="- Unit: `core`\n")])
+            _forge("ws-closed", 21, "CLOSED")  # eligible for review, not automatically Done
+            spec = seed_plan("ws-closed", ONE)
             saved = spec.rename(home / "saved.md")
             body = self._get(client).json()
-            row = _rows(body)["ws-fin"]
-            self.assertIn("ws-fin", _placed(body)["in_progress"])
+            row = _rows(body)["ws-closed"]
+            self.assertIn("ws-closed", _placed(body)["in_progress"])
             self.assertEqual((row["uncertain"], body["partial"]), ("Plan could not be read", True))
             saved.rename(spec)
-            self.assertEqual(_placed(self._get(client).json())["finished"], ["ws-fin"])
+            self.assertCountEqual(_placed(self._get(client).json())["finished"], ["ws-closed", "ws-fin"])
 
     def test_a_failed_read_outside_the_filter_is_partial(self):
         with _store() as home:
@@ -482,7 +475,7 @@ class TestRoute(unittest.TestCase):
             self.assertEqual(before["ws-fin"][1:3], ("waiting", "Waiting"))  # the served status is not changed
             _insert(home, "ws-planned", [_build("t_p", 21, age_days=1, body="- Unit: `core`\n")])
             _start("ws-planned")
-            _merge("ws-planned", 21, 1)
+            _forge("ws-planned", 21, "CLOSED")
             seed_plan("ws-planned", ONE)
             whole = said()["ws-planned"]
             seed_plan("ws-planned", DAG)  # one more Unit, and nothing else

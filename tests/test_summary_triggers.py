@@ -134,7 +134,10 @@ class TestOrchestratorTriggers(unittest.TestCase):
             _register(home)
             _set_repo_field("acme-svc", design_approval="auto")
             started = start_workstream("acme/svc", "Add rate limiting", mode="feature")
-            complete_define(started["workstream"], started["task_id"], example=True, has_ui=True)
+            from factonio.config.config import run_data_dir
+            from tests._repo_fixtures import definition
+            (run_data_dir(started["workstream"]) / "definition.json").write_text(json.dumps(definition("bucket", has_ui=True)))
+            complete_define(started["workstream"], started["task_id"], has_ui=True)
             design = spawn_design_card("acme/svc", started["workstream"], title="Rate limit UI")
             (Path(design["design_dir"]) / "DESIGN.md").write_text("# Rate limit UI\n")
             _complete(design["task_id"], "pass", "Rate limit UI")

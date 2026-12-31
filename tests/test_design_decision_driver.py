@@ -11,6 +11,7 @@ PLAN = (("prefs-api", False, ()), ("prefs-ui", True, ()), ("theme-ui", True, ("p
 
 
 class _DriverFixture(_Fixture):
+    units = tuple(unit for unit, _, _ in PLAN)
     start_api = True
 
     def status(self):

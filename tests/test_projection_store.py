@@ -224,7 +224,7 @@ class TestRestart(unittest.TestCase):
 
     def test_one_list_does_not_read_the_ledger_per_workstream(self):
         from factonio.ledger import store as ledger_store
-        from tests._repo_fixtures import _register, seed_plan
+        from tests._repo_fixtures import _register, definition, seed_plan
         from tests.test_v2_workstreams import _seed_scale
 
         def reads(n: int) -> int:
@@ -232,26 +232,30 @@ class TestRestart(unittest.TestCase):
                 _seed_scale(home, n)
                 _register(home, "acme/api")
                 for i in range(n):
-                    seed_plan(f"scale-{i}", "## Task DAG\n1. `u-1`: first (depends on: none)\n", card=f"t_{i}_0")
-                with mock.patch.object(ledger_store, "_snapshot", wraps=ledger_store._snapshot) as snapshot:
+                    seed_plan(f"scale-{i}", definition("u-1"), card=f"t_{i}_0")
+                from factonio.projections import plan_source
+                with mock.patch.object(ledger_store, "_snapshot", wraps=ledger_store._snapshot) as snapshot, \
+                        mock.patch.object(plan_source, "recorded_document", wraps=plan_source.recorded_document) as documents:
                     self.assertEqual(len(ws.load_scope(None).views), n)
+                self.assertCountEqual([c.args[0] for c in documents.call_args_list if c.args[1] == "definition.json"],
+                                      [f"scale-{i}" for i in range(n)])
                 return snapshot.call_count
 
         small = reads(5)
         self.assertGreater(small, 0)
+        self.assertLessEqual(small, 21)
         self.assertEqual(reads(50), small)
 
     def test_a_spec_only_change_re_projects_only_its_workstream_after_a_restart(self):
         with _home() as home:
             enrichment = _seed(home)
-            from tests._repo_fixtures import _register, seed_plan
+            from tests._repo_fixtures import _register, definition, seed_plan
             _register(home, "acme/api")
-            seed_plan(enrichment.WORKSTREAM, "## Task DAG\n1. `ghost`: never spawned (depends on: none)\n")
+            seed_plan(enrichment.WORKSTREAM, definition("ghost"))
             _bodies()
             _restart()
             self.assertEqual(_projected()[0], [])
-            spec = seed_plan(enrichment.WORKSTREAM, "## Task DAG\n1. `ghost`: renamed (depends on: none)\n"
-                                                     "2. `next-one`: x (depends on: 1)\n")
+            spec = seed_plan(enrichment.WORKSTREAM, definition("ghost", "next-one", dependencies={"next-one": ["ghost"]}))
             _restart()
             changed, views = _projected()
             self.assertEqual(changed, [enrichment.WORKSTREAM])

@@ -331,12 +331,12 @@ def replace_plan(stream: str) -> None:
     from factonio import ledger
     from factonio.ledger.plans import governing_plan
     from tests._repo_fixtures import complete_define
-    from tests.test_define_use_cases import COUNT_SPEC, COUNT_CONTRACT
+    from tests._repo_fixtures import definition
 
     # A pending amendment already superseded the old Card. In that case the
     # replacement answers a different request, not the one awaiting delivery.
     card = governing_plan(ledger.read(stream)).card_id or "t_replacement"
-    complete_define(stream, card, seeded=(COUNT_SPEC, COUNT_CONTRACT))
+    complete_define(stream, card, seeded=definition())
 
 
 class TestCurrentTerms(RepairCase):

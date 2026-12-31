@@ -1061,53 +1061,57 @@ class TestAssessmentCompletionGate(unittest.TestCase):
 
 # --- Define amendments (Unit `define-amendments`) ------------------------------------------------------------------
 
-USE_CASE = "### Use cases\n- Starting state: s. Action: a. Expected: e.\n"
-PROMISE = f"## Goals and acceptance criteria\n- [ ] greets\n{USE_CASE}\n## Non-goals\n- no wave\n"
-COMMANDS = "## Verification commands\n- Run: make test\n"
-SPEC = f"# T\n\n{PROMISE}\n## Technical approach\n- plan A\n\n{COMMANDS}## Task DAG\n1. `u1`: x (depends on: none)\n"
-ACCEPTANCE = f"{PROMISE}\n{COMMANDS}"
+def greeting(outcome="greets", **fields):
+    from tests._repo_fixtures import definition
+    draft = definition("u1", **{"approach": "plan A", "non_goals": ["no wave"], **fields})
+    draft["criteria"][0].update(outcome=outcome, checks=["make test"], cases=[dict(start="s.", action="a.", expected="e.")])
+    return draft
+
+
+def checked(draft):
+    from factonio.verification.definition import decode_definition
+    return decode_definition(json.dumps(draft).encode())
+
+
+SPEC = checked(greeting())
 DIGEST = "e" * 64
 
 
-def _handoff(spec: Optional[str], stamps: str, *, approved: bool = False) -> tuple[str, ...]:
+def _handoff(spec, stamps: str, *, approved: bool = False) -> tuple[str, ...]:
     """The Define handoff failures of a generated amendment Card header carrying ``stamps``."""
     from factonio.orchestrator import define_guardrails as dg
 
     header = {"full_repo": REPO, "repo_path": "/r", "workstream": WS, "mode": "feature", "unit_line": "- Unit: `u1`\n",
-              "spec_path": "/w/spec.md", "acceptance_path": "/w/a.md", "scenario_dir": "/w/h", "reason": "approach",
+              "definition_path": "/w/definition.json", "scenario_dir": "/w/h", "reason": "approach",
               "stamps": stamps, "change": "none"}
     body = ra.render_amendment_card(header=header, decision=None, assessment={}, brief="b", ledger="")
     card = dg.define_card_from_row({"id": "t_am", "title": "[define] [amend] u1", "body": body, "workstream": WS,
                                     "skills": json.dumps(["factonio:define"])})
     assert card is not None
-    return dg.define_handoff_failures(card, dg.HandoffState(spec_text=spec, acceptance_text=ACCEPTANCE, report_ok=True,
+    return dg.define_handoff_failures(card, dg.HandoffState(definition=spec,
                                                             scenario_entries=(("s1.md", "file"),),
                                                             promise_approved=approved))
 
 
 class TestAmendmentCore(unittest.TestCase):
-    def test_promise_digest_covers_only_goals_and_non_goals(self):
+    def test_promise_digest_covers_criteria_and_non_goals_not_implementation(self):
         base = ra.promise_digest(SPEC)
         self.assertRegex(base or "", r"^[0-9a-f]{64}$")
-        same = (SPEC.replace("plan A", "plan B"), SPEC.replace("- [ ] greets\n", "- [ ] greets  \t\n"),
-                SPEC.replace("\n", "\r\n"), SPEC.replace("- no wave\n", "- no wave\n\n\n"),
-                SPEC + "\n## Goals and acceptance criteria\n- [ ] later\n", SPEC.replace("# T", "# Other"))
-        for text in same:
-            with self.subTest(text=text):
-                self.assertEqual(ra.promise_digest(text), base)
-        changed = (SPEC.replace("- [ ] greets", "- [ ] greets twice"), SPEC.replace("- no wave", "- no bow"),
-                   SPEC.replace("- [ ] greets", " - [ ] greets"), SPEC.replace("## Non-goals\n- no wave\n", ""),
-                   SPEC.replace("Expected: e.", "Expected: f."), SPEC.replace("## Non-goals", "### Non-goals"))
-        for text in changed:
-            with self.subTest(text=text):
-                self.assertNotEqual(ra.promise_digest(text), base)
-        self.assertIsNone(ra.promise_digest("# T\n\n## Non-goals\n- n\n"))
-        self.assertIsNone(ra.promise_digest("# T\n\n### Goals and acceptance criteria\n- [ ] x\n"))
-        moved = SPEC.replace(PROMISE, "## Non-goals\n- no wave\n\n## Goals and acceptance criteria\n- [ ] greets\n"
-                             f"{USE_CASE}")
-        self.assertEqual(ra.promise_digest(moved), base)
-        with mock.patch.dict(sys.modules, {"markdown_it": None}), self.assertRaises(ImportError):
-            ra.promise_digest(SPEC)
+        alternative = greeting(title="Other", approach="plan B")
+        alternative["criteria"][0]["checks"] = ["make verify"]
+        self.assertEqual(ra.promise_digest(checked(alternative)), base)
+        for changed in (greeting("greets twice"), greeting(non_goals=["no bow"])):
+            self.assertNotEqual(ra.promise_digest(checked(changed)), base)
+        for key in ("start", "action", "expected"):
+            changed = greeting()
+            changed["criteria"][0]["cases"][0][key] = "different"
+            self.assertNotEqual(ra.promise_digest(checked(changed)), base)
+        shared = greeting()
+        shared["criteria"].append(dict(shared["criteria"][0], id="all", outcome="says goodbye", scope={"workstream": True}))
+        digest = ra.promise_digest(checked(shared))
+        self.assertNotEqual(digest, base)
+        shared["criteria"].reverse()
+        self.assertEqual(ra.promise_digest(checked(shared)), digest)
 
     def test_amendment_stamps_round_trip_from_the_header_only(self):
         lines = ra.amendment_stamp_lines("approach", D1, DIGEST)
@@ -1149,7 +1153,7 @@ class TestAmendmentCore(unittest.TestCase):
 
     def test_amendment_card_renders_its_header_decision_and_promise_rule(self):
         header = {"full_repo": REPO, "repo_path": "/r", "workstream": WS, "mode": "bug", "unit_line": "- Unit: `u1`\n",
-                  "spec_path": "/s/spec.md", "acceptance_path": "/s/acceptance.md", "scenario_dir": "/s/holdout/u1",
+                  "definition_path": "/s/definition.json", "scenario_dir": "/s/holdout/u1",
                   "reason": "approach", "stamps": ra.amendment_stamp_lines("approach", D1, DIGEST),
                   "change": "`acme/svc#7`\n- Amendment for decision: `d_ffffffffffff`"}
         decision = {"id": D1, "choice": "different_approach", "assessment_card_id": "t_as", "why": "new\nway"}
@@ -1180,25 +1184,26 @@ class TestAmendmentCore(unittest.TestCase):
             return [f.split(":")[0] for f in _handoff(spec, stamps, approved=approved)]
 
         digest = ra.promise_digest(SPEC) or ""
-        edited = SPEC.replace("- [ ] greets", "- [ ] greets loudly")
+        edited = checked(greeting("greets loudly"))
         for reason, decision_id in (("approach", D1), ("scenario_fix", None)):
             with self.subTest(reason=reason):
                 stamps = ra.amendment_stamp_lines(reason, decision_id, digest)
-                self.assertEqual(failures(SPEC.replace("plan A", "plan B"), stamps), [])
+                self.assertEqual(failures(checked(greeting(approach="plan B")), stamps), [])
                 self.assertEqual(failures(edited, stamps), ["promise_changed"])
                 self.assertEqual(failures(edited, stamps, approved=True), [])
-                with mock.patch.dict(sys.modules, {"markdown_it": None}):
-                    self.assertIn("promise_changed", failures(SPEC, stamps))
+                self.assertEqual(failures(SPEC, stamps), [])
         conflict = ra.amendment_stamp_lines("spec_conflict", D2, None)
         self.assertEqual(failures(edited, conflict), [])
         self.assertEqual(failures(edited, ""), [])  # an ordinary Define Card
-        self.assertEqual(failures(None, ra.amendment_stamp_lines("approach", D1, digest)), ["spec_missing"])
-        both = failures(edited.replace("Action: a. ", ""), ra.amendment_stamp_lines("approach", D1, digest))
-        self.assertEqual(both, ["use_cases_missing", "promise_changed"])
+        self.assertEqual(failures(None, ra.amendment_stamp_lines("approach", D1, digest)), ["definition.json is missing or empty."])
+        invalid = greeting("greets loudly")
+        del invalid["criteria"][0]["cases"][0]["action"]
+        with self.assertRaisesRegex(ValueError, "cases"):
+            checked(invalid)
 
     def test_duplicated_or_malformed_amendment_stamps_fail_closed(self):
         digest = ra.promise_digest(SPEC) or ""
-        edited = SPEC.replace("- [ ] greets", "- [ ] greets loudly")
+        edited = checked(greeting("greets loudly"))
         good = ra.amendment_stamp_lines("approach", D1, digest)
         reason, decision, digest_line = good.splitlines(keepends=True)
         bad = {"duplicated reason": reason + good, "duplicated digest": good + digest_line,
@@ -1273,12 +1278,9 @@ class TestAmendmentCore(unittest.TestCase):
 
 def _define_card() -> dict[str, Any]:
     """The Workstream's original `feature` Define Card, with the outputs an amendment amends."""
-    from factonio.config.config import acceptance_file_path, holdout_dir_path, spec_file_path
-
+    from factonio.config.config import holdout_dir_path
     from tests._repo_fixtures import complete_define
-    complete_define(WS, "t_def", seeded=(SPEC, ACCEPTANCE), has_ui=False)
-    spec_file_path(WS).write_text(SPEC, encoding="utf-8")
-    acceptance_file_path(WS).write_text(ACCEPTANCE, encoding="utf-8")
+    complete_define(WS, "t_def", seeded=greeting())
     (holdout_dir_path(WS) / "s1.md").write_text("Given a user, when greeted, then hello.\n", encoding="utf-8")
     return {"id": "t_def", "title": "[define] Greet", "status": "done", "workstream": WS, "created_at": 50,
             "skills": json.dumps(["factonio:define"]), "body": "## Factonio Define Card\n- Mode: `feature`\n\n## R\nx\n"}
@@ -1328,7 +1330,7 @@ def _submit_amendment(card_id: str) -> None:
     from tests.test_define_use_cases import _claim
     from tests._repo_fixtures import complete_define
     _claim(card_id)
-    complete_define(WS, card_id, seeded=(SPEC.replace("- plan A", f"- the plan of {card_id}"), ACCEPTANCE), has_ui=False)
+    complete_define(WS, card_id, seeded=greeting(approach=f"the plan of {card_id}"))
 
 
 def _handoff_directive(card_id: str) -> Optional[dict[str, Any]]:
@@ -1410,16 +1412,17 @@ class TestAmendmentSpawning(unittest.TestCase):
 
         from tests.test_define_use_cases import _claim
         _claim(card_id)
-        spec_file_path(WS).write_text(SPEC.replace("plan A", "plan B"), encoding="utf-8")
+        draft = spec_file_path(WS).with_name("definition.json")
+        draft.write_text(json.dumps(greeting(approach="plan B")))
         (holdout_dir_path(WS) / "s2.md").write_text("Given approach B, then hello.\n", encoding="utf-8")
         self.assertIsNone(complete())
         self.assertEqual([e.data["card_id"] for e in ledger.read(WS) if e.type == "plan.submitted"][-1], card_id)
-        spec_file_path(WS).write_text(SPEC.replace("- [ ] greets", "- [ ] greets twice"), encoding="utf-8")
+        draft.write_text(json.dumps(greeting("greets twice")))
         out = complete() or {}
         self.assertEqual(out.get("action"), "block", out)
         self.assertIn("- promise_changed: ", out["message"])
         self.assertIn('kind "needs_input"', out["message"])
-        spec_file_path(WS).write_text(SPEC, encoding="utf-8")
+        draft.write_text(json.dumps(greeting()))
 
     def assert_builds_continue_under_the_decision(self, card_id: str, decision_id: str) -> None:
         waiting = _spawn(self.tools)
@@ -1467,7 +1470,6 @@ class TestAmendmentSpawning(unittest.TestCase):
     def test_an_owner_promise_approval_lets_exactly_that_card_hand_off_a_changed_promise(self):
         from factonio.config.config import spec_file_path
 
-        from tests.test_define_use_cases import _render
         at_limit()
         _seed([_define_card()], {})
         assessment = _spawn(self.tools)["retry_limit"]["assessment_task_id"]
@@ -1477,9 +1479,7 @@ class TestAmendmentSpawning(unittest.TestCase):
         _submit_amendment(other)
         card_id = _answer(assessment, "different_approach")["task_id"]
         self.assertNotEqual(card_id, other)
-        changed = SPEC.replace("- [ ] greets", "- [ ] greets twice")
-        spec_file_path(WS).write_text(changed, encoding="utf-8")
-        self.assertEqual(_render(spec_file_path(WS).parent), 0)
+        spec_file_path(WS).with_name("definition.json").write_text(json.dumps(greeting("greets twice")))
         self.assertIn('kind "needs_input"', (_handoff_directive(card_id) or {}).get("message", ""))
         _stop(card_id)
         q = question(WS, card_id)
@@ -1512,9 +1512,7 @@ class TestAmendmentSpawning(unittest.TestCase):
         _seed([_define_card()], {})
         _open_non_code("u1")
         card_id = _amend(self.tools, "scenario_fix")["task_id"]
-        from tests.test_define_use_cases import _render
-        spec_file_path(WS).write_text(SPEC.replace("- no wave", "- no bow"), encoding="utf-8")
-        self.assertEqual(_render(spec_file_path(WS).parent), 0)
+        spec_file_path(WS).with_name("definition.json").write_text(json.dumps(greeting(non_goals=["no bow"])))
         self.assertIn("- promise_changed: ", (_handoff_directive(card_id) or {}).get("message", ""))
         _stop(card_id)
         self.assertFalse(answer(WS, card_id, "approve_promise", "ok")["replayed"])
@@ -1596,9 +1594,8 @@ class TestAmendmentSpawning(unittest.TestCase):
 class TestGuidance(unittest.TestCase):
     def test_define_states_the_amendment_deliverable(self):
         skill = (PLUGIN_ROOT / "skills/define/SKILL.md").read_text(encoding="utf-8")
-        section = skill.split("\n## Amendment\n", 1)[1].split("\n## ", 1)[0]
-        for needle in ("`[amend]` Card", "`spec.md`, `acceptance.md` and the Unit's scenarios amended consistently",
-                       "other Units' content kept", "promised behaviour unchanged unless the Card says the owner approved"):
+        section = next(line for line in skill.splitlines() if "`[amend]`" in line)
+        for needle in ("restored definition", "Unit and its scenarios", "preserve other Units", "owner approval"):
             self.assertIn(needle, section)
 
     def test_guidance_states_the_limit_flow_and_drops_the_contradicting_advice(self):

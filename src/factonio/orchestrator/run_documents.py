@@ -24,11 +24,13 @@ from ..verification.plan_review import Plan, PlanRefused
 from ..config.config import contract_version_path, get_root_hermes_home_path
 from ..foundation.confined_fs import open_parent
 from ..foundation.host_bindings import CardFence
-from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text, intact_version
+from ..foundation.run_files import intact_version
 from ..foundation.store_kanban import resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..harness.checked_directory import open_checked_dir, publish_new_file
-from ..verification.use_cases import ACCEPTANCE_DOCUMENT, REQUEST_RECORD, select_contract
+from ..verification.use_cases import ACCEPTANCE_DOCUMENT
+
+REQUEST_RECORD = "<!-- factonio direct-build request sha256:{} -->"
 
 DIGEST_MAX_BYTES = 1 << 26  # per file; a larger review input has no digest, so nothing can prove it unchanged
 DIGEST_MAX_FILES = 1000
@@ -69,21 +71,6 @@ def _read_regular_prefix(path: Path, byte_count: int) -> Optional[bytes]:
         return _read_observed(path, byte_count)
     except OSError:
         return None
-
-
-def read_run_document(path: Path) -> Optional[bytes]:
-    """The optional `acceptance.md` candidate check. The bytes of ``path`` when it is a regular non-symlink file of
-    non-blank UTF-8 text and at most `DOCUMENT_MAX_BYTES` in a non-symlink directory, else ``None``. Opened with
-    ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink, a directory, a FIFO, an unreadable, malformed-path, empty,
-    whitespace-only, oversized or non-UTF-8 file is no document. A file that changes while it is read raises `OSError`."""
-    raw = _read_observed(path, DOCUMENT_MAX_BYTES + 1)
-    if raw is None:
-        return None
-    try:
-        document_text(raw)
-    except ValueError:
-        return None
-    return raw
 
 
 def _starts_with(path: Path, prefix: bytes) -> bool:
@@ -195,17 +182,6 @@ def store_contract(workstream: str, data: bytes) -> tuple[str, Path]:
     return digest, path
 
 
-def capture_contract(workstream: str, document: Optional[bytes], spec_path: Path
-                     ) -> tuple[AssignedContract, Optional[bytes]]:
-    """The contract of a new Behavior Check, stored before any Card links it, and the Specification bytes it was taken
-    from (``None`` when ``document``, the eligible `acceptance.md`, supplied it). ``spec_path`` is read at most once.
-    Raises ``ValueError``, `ImportError` or `OSError` when no contract is certain and stored."""
-    spec = None if document is not None else _read_observed(spec_path, -1)
-    source, data = select_contract(document, spec)
-    digest, path = store_contract(workstream, data)
-    return AssignedContract(source, digest, path), spec
-
-
 def before_request(repo: Mapping[str, Any], stream: str, key: str) -> Plan:
     """The version to revise is the one immediately before this outstanding action."""
     events = ledger.read(stream)
@@ -220,8 +196,9 @@ def restore_draft(plan: Plan) -> None:
     from ..config.config import run_data_dir
     from ..foundation.run_files import replace_public_documents
 
-    replace_public_documents(run_data_dir(plan.target.workstream),
-                             {doc.name: doc.text for doc in plan.documents if doc.text is not None}, lambda: True)
+    if not plan.definition_text:
+        raise ValueError("The plan has no recorded definition.json.")
+    replace_public_documents(run_data_dir(plan.target.workstream), {"definition.json": plan.definition_text}, lambda: True)
 
 
 def amendment_source(repo: Mapping[str, Any], stream: str, key: str | None, board: str | None) -> Plan:

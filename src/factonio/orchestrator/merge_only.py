@@ -137,9 +137,9 @@ def _eligible(repo: Mapping[str, Any], req: MergeOnlyRequest, board: Optional[st
     change = change_key(repo_identity(repo), req.change_id)
     prior = of_change(_admissions(rows, req.workstream), change)
     _, tasks, _ = guard_closed_workstream(req.workstream, board, None)
-    approved = admit_build(repo, req.workstream, board)
     _require_settled(prior, req, board)
     target = _live(req)
+    approved = admit_build(repo, req.workstream, board, target.source.unit)
     unfinished = unfinished_verify_cards(tasks, target.source.unit)
     if unfinished:
         raise MergeOnlyRefused(f"Verify Card {', '.join(unfinished)} of this Unit is unfinished; wait for its round")

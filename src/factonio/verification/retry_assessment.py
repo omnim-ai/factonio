@@ -29,7 +29,7 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Amendments** (`amendment_refusal`): an ``approach`` / ``spec_conflict`` Define amendment needs the Unit's
   governing ``different_approach`` / ``spec_conflict`` decision, a ``scenario_fix`` an open non-code ledger finding.
   ``approach`` and ``scenario_fix`` Cards carry the `promise_digest` of the Specification's promise (Goals and
-  Non-goals), which the Define handoff gate compares with the amended ``spec.md``.
+  Non-goals), which the Define handoff gate compares with the amended ``definition.json``.
 - **Promise approval** (`promise_approved`): the owner's approval authorizes exactly one amendment
   Card (id, Workstream, Unit, stamped digest) to hand off a changed promise, and nothing else.
 - **Selected findings** (`select_findings`): the Orchestrator may name current open findings as the reason for a Retry;
@@ -68,7 +68,8 @@ from .review_correction import (
 )
 from .retry_charges import UNKNOWN_RETRIES, fresh_budget
 from .rounds import PRIOR_SOURCES_LABEL, board_order, prior_sources_stamp, round_lanes
-from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
+from .definition import Definition
+from .definition.model import UnitScope
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 AMENDMENT_CHOICES = ("different_approach", "spec_conflict")
@@ -96,7 +97,6 @@ _AMENDMENT_REASON_RE = re.compile(rf"^- Amendment: `({'|'.join(AMENDMENT_REASONS
 _PROMISE_DIGEST_RE = re.compile(r"^- Promise digest: `([0-9a-f]{64})`[ \t]*$", re.MULTILINE)
 # Any amendment stamp line, well formed or not: a header carrying one is an amendment Card's, whatever it parses to.
 _AMENDMENT_LABEL_RE = re.compile(r"^- (?:Amendment|Amendment for decision|Promise digest):", re.MULTILINE)
-NON_GOALS_TITLE = "Non-goals"
 
 
 # --- Trusted header stamps ---------------------------------------------------------------------------------------
@@ -713,33 +713,22 @@ def amendment_refusal(reason: Any, decision: Optional[Mapping[str, Any]], open_n
     return None
 
 
-def _promise_section(lines: Sequence[str], headings: Sequence[Any], title: str) -> list[str]:
-    """The first level-2 ``title`` section (heading included, up to the next level-1 or level-2 heading), each line
-    without trailing whitespace and trailing blank lines dropped."""
-    first = next((i for i, h in enumerate(headings) if h.level == 2 and h.title == title), None)
-    if first is None:
-        return []
-    end = next((h.start for h in headings[first + 1:] if h.level <= 2), len(lines))
-    out = [line.rstrip() for line in lines[headings[first].start:end]]
-    while out and not out[-1]:
-        out.pop()
-    return out
+def promise_digest(definition: Definition) -> str:
+    """Ordering, names and the method of checking a promise are not its terms."""
+    terms = sorted((c.kind, c.outcome, sorted(c.scope.units) if isinstance(c.scope, UnitScope) else None,
+                    sorted((case.start, case.action, case.expected) for case in c.cases)) for c in definition.criteria)
+    return hashlib.sha256(json.dumps([terms, sorted(definition.non_goals)]).encode()).hexdigest()
 
 
-def promise_sections(spec_text: str) -> list[list[str]]:
-    """The same normalized Goals and Non-goals are shown to the owner and checked on handoff."""
-    headings = markdown_headings(spec_text)
-    lines = LINE_BREAK_RE.split(spec_text)
-    goals = _promise_section(lines, headings, GOALS_TITLE)
-    return [goals, _promise_section(lines, headings, NON_GOALS_TITLE)] if goals else []
-
-
-def promise_digest(spec_text: str) -> Optional[str]:
-    sections = promise_sections(spec_text)
-    if not sections:
-        return None
-    payload = json.dumps(sections)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+def promise_text(definition: Definition) -> str:
+    kinds = {"local": "Checked locally", "forge_checks": "Forge checks", "forge_review": "Forge review"}
+    lines = []
+    for c in definition.criteria:
+        scope = "Units: " + ", ".join(sorted(c.scope.units)) if isinstance(c.scope, UnitScope) else "Every delivery"
+        lines.append(f"{c.outcome} ({kinds[c.kind]}. {scope})")
+        for case in c.cases:
+            lines.extend((f"Starting state: {case.start}", f"Action: {case.action}", f"Expected: {case.expected}"))
+    return "\n".join([*lines, "Non-goals:", *definition.non_goals])
 
 
 def promise_approval_failures(card: Optional[Mapping[str, Any]], *, repo_full: str, workstream: str,
@@ -771,10 +760,10 @@ def promise_approved(events: Sequence[Any], *, card_id: str, workstream: str, un
         workstream, unit, digest, proposed, "approve_promise", "done") and last["started"] == card_id
 
 
-def promise_changed_failures(stamped: bool, stamps: Optional[AmendmentStamps], spec_text: Optional[str], *,
+def promise_changed_failures(stamped: bool, stamps: Optional[AmendmentStamps], definition: Definition, *,
                              approved: bool) -> list[str]:
     """The Define handoff's amendment lines (`amendment_stamps`): ``amendment_stamps_invalid`` for a stamped Card
-    whose stamps fail closed, ``promise_changed`` when a digest-stamped Card hands off a ``spec.md`` whose promise
+    whose stamps fail closed, ``promise_changed`` when a digest-stamped Card hands off a ``definition.json`` whose promise
     differs or cannot be compared, unless the owner ``approved`` this Card's promise change; ``[]`` otherwise."""
     if not stamped:
         return []
@@ -782,14 +771,10 @@ def promise_changed_failures(stamped: bool, stamps: Optional[AmendmentStamps], s
         return ["amendment_stamps_invalid: the Card header's `- Amendment:`, `- Amendment for decision:` or "
                 "`- Promise digest:` stamps are duplicated, malformed or inconsistent, so the promise cannot be checked. "
                 "Call kanban_block with kind \"needs_input\"; this Card cannot hand off."]
-    if spec_text is None or stamps.digest is None or approved:
+    if stamps.digest is None or approved or promise_digest(definition) == stamps.digest:
         return []
-    try:
-        kept = promise_digest(spec_text) == stamps.digest
-    except ImportError:  # fail closed: without the CommonMark parser the promise cannot be compared
-        kept = False
-    return [] if kept else [
-        "promise_changed: spec.md's `## Goals and acceptance criteria` or `## Non-goals` differ from the promise this "
+    return [
+        "promise_changed: the outcomes, scope, cases or non-goals differ from the promise this "
         "amendment Card was stamped with (or cannot be compared). Changing promised behaviour needs the owner's "
         "promise approval for this Card: restore them, or call kanban_block with kind \"needs_input\" asking the "
         "owner for a decision. Factonio will show the proposed promise."]
@@ -838,16 +823,15 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
         f"- Workstream: `{h['workstream']}`\n"
         f"- Workstream Mode: `{h['mode']}`\n- Mode: `{h['mode']}`\n"
         f"{h['unit_line']}"
-        f"- Specification output path: `{h['spec_path']}`\n"
-        f"- Acceptance Contract output path: `{h['acceptance_path']}`\n"
+        f"- Definition output path: `{h['definition_path']}`\n"
         f"- Hidden Holdout directory: `{h['scenario_dir']}`\n"
         f"{h['stamps']}"
         f"- Current Change: {_folded(h['change'])}\n\n"
         "## Amendment\n"
-        "Follow the Amendment section of `factonio:define`: amend the existing Specification, Acceptance Contract and "
+        "Follow the Amendment section of `factonio:define`: amend the existing `definition.json` and "
         "this Unit's hidden scenarios (paths above) together so they stay consistent with each other, and keep every "
         f"other Unit's content. Read the Repository in this Card's own worktree. {_promise_rule(h['reason'])} {_continuation(h['reason'])} {h.get('contract_rule', '')}"
-        "Complete as §4, with `planned_units` counting the whole Task DAG.\n\n"
+        "Complete as §4.\n\n"
         f"{render_decision(decision, assessment)}"
         f"## Brief\n{brief.strip()}\n"
         f"{ledger}"

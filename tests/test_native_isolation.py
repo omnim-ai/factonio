@@ -1404,7 +1404,8 @@ out["owner"] = gate(m, "kanban_complete", {"summary": "done"}, "c3")
         self.assertEqual([len(out[k]) for k in ("leak", "clean", "owner")], [1, 1, 0], out)
         self.assertIn("restricted verification-scenario terms", out["leak"][0])
         self.assertNotIn("spec.md", out["leak"][0])
-        self.assertIn("spec.md", out["clean"][0], "the Define handoff is checked once the barrier passes")
+        self.assertNotIn("definition.json", out["leak"][0])
+        self.assertIn("definition.json", out["clean"][0], "the Define handoff is checked once the barrier passes")
 
 
 # The approval of a landing in a fresh interactive process: the host's own dispatch, gate and hook order, with only the

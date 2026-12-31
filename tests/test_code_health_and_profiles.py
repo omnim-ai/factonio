@@ -1854,9 +1854,9 @@ class TestVerificationSkillContracts(unittest.TestCase):
 
     def test_define_requires_core_vs_shell_and_verification_rung(self):
         text = self._skill("define")
-        for needle in ("Core vs. Shell (Humble Object)", "Deep-module guardrail", "Verification Rung",
-                       "`DB/Schema constraint -> Types -> Architecture -> Code Health -> Use-Case Property Test -> "
-                       "Formal Spec`", "**Prose only, never executable:**", "public CLI / HTTP / UI entrypoints"):
+        for needle in ("pure decision core", "thin I/O shell", "Reject ceremonial interfaces", "Verification Rung",
+                       "DB/Schema constraint → Types → Architecture → Code Health → Use-Case Property Test → Formal Spec",
+                       "No executable files", "public CLI, HTTP or UI"):
             self.assertIn(needle, text)
         self.assertNotIn("Executable boundary scripts", text)
 
@@ -1872,8 +1872,8 @@ class TestVerificationSkillContracts(unittest.TestCase):
                 "**One Domain Core (zero client-side mirroring):**", "**Never gate mutations on display strings:**",
                 "**Rollout skew is transport-only, never domain mirroring:**", "`capabilities[]`",
                 "- Thin client boundary: ")),
-            ("skills/define/SKILL.md", ("name the **single** backend pure decision core",
-                                        "never a second domain core")),
+            ("skills/define/SKILL.md", ("single backend pure decision core",
+                                        "Frontend helpers format presentation only")),
             ("skills/build/SKILL.md", ("never port or mirror backend domain rules into frontend/UI code",
                                        "derived state and action eligibility come from the API")),
             ("skills/verify-code/SKILL.md", ("13. **No shadow policy in adapters:**",
@@ -1919,8 +1919,8 @@ class TestVerificationSkillContracts(unittest.TestCase):
                 "existing `otel_traces` parser (no new report parser)", "an `o11y_check` hook runs a seeded-scale probe",
                 "emits OTLP spans", '"parser": "otel_traces"', '"max_p95_duration_ms": 500', '"max_duration_ms": 2000',
                 "Raising or unbounding either budget is gate loosening")),
-            ("skills/define/references/spec-and-modes-reference.md", "- **`perf` (benchmark-checklist):**", (
-                "Name a seeded-scale benchmark", "for API/store-backed Repositories, an `o11y_check` latency budget",
+            ("skills/define/references/spec-and-modes-reference.md", "- `perf`:", (
+                "seeded-scale benchmark", "API/store-backed Repositories", "`o11y_check` latency budget",
                 "`max_p95_duration_ms` / `max_duration_ms`")),
         ):
             with self.subTest(rel=rel, heading=heading):

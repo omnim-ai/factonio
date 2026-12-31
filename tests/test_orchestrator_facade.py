@@ -47,7 +47,6 @@ LEGACY_PRIVATE = {
     "_enqueue_panel_attention": ("panel", "enqueue_panel_attention"),
     "_format_harness_section": ("verify_cards", "format_harness_section"),
     "_format_impl_verification_contract": ("contracts", "format_impl_verification_contract"),
-    "_has_acceptance_file": ("verify_cards", "has_acceptance_file"),
     "_mv_log": ("mechanical_verify", "mv_log"),
     "_render_impl_repro_section": ("contracts", "render_impl_repro_section"),
     "_render_impl_verification_contract": ("contracts", "render_impl_verification_contract"),
@@ -184,7 +183,7 @@ class TestFacadeSurface(unittest.TestCase):
     def test_legacy_private_names_alias_their_submodule_definitions(self):
         from factonio import orchestrator
 
-        self.assertEqual(len(LEGACY_PRIVATE), 16)
+        self.assertEqual(len(LEGACY_PRIVATE), 15)
         for name, (sub, target) in LEGACY_PRIVATE.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             self.assertIs(getattr(orchestrator, name), getattr(owner, target), name)
@@ -292,15 +291,6 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
         self.assertEqual(section, SENTINEL)
         self.assertIn(SENTINEL, hint)
         seam.assert_called_once()
-
-    def test_acceptance_file_path_patch_reaches_verify_cards(self):
-        from factonio import orchestrator
-
-        with isolated_hermes_home(stores=True) as home:
-            missing = Path(home) / "absent" / "acceptance.md"
-            with mock.patch("factonio.orchestrator.acceptance_file_path", return_value=missing) as seam:
-                self.assertIsNone(orchestrator._has_acceptance_file("t-seam"))
-        seam.assert_called_once_with("t-seam")
 
     def test_render_recall_and_logger_patches_reach_start(self):
         from factonio import orchestrator
