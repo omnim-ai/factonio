@@ -195,8 +195,8 @@ def _patch_specialist_policy(slug: str, body: dict[str, Any]) -> Any:
     except _repos.SpecialistPolicyConflictError as exc:
         raise HTTPException(status_code=409, detail={"ok": False, "error": str(exc), "code": "conflict",
                                                      "message": str(exc), "expected": exc.expected}) from exc
-    except _repos.SpecialistPolicyUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (_repos.SpecialistPolicyUnavailableError, _vocabulary.StateUnknown) as exc:
+        raise HTTPException(status_code=503, detail="The reviewers could not be saved. Please try again.") from exc
     except _repos.RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -207,9 +207,9 @@ def _patch_specialist_policy(slug: str, body: dict[str, Any]) -> Any:
 
 
 def patch_repo(slug: str, payload: Any) -> Any:
+    if _config.in_worker_context():
+        raise validation.forbidden("Changing Repository settings is owner-only.")
     if isinstance(payload, dict) and (_SPECIALIST_POLICY in payload or _SPECIALIST_DIGEST in payload):
-        if _config.in_worker_context():
-            raise validation.forbidden(_repos.SPECIALIST_POLICY_OWNER_ONLY_ERROR)
         return _patch_specialist_policy(slug, payload)
     body = validation.require_json_object(payload)
     unknown = sorted(str(k) for k in body if k != "confirmed" and k not in _repos.EDITABLE_REPO_FIELDS)
@@ -226,8 +226,8 @@ def patch_repo(slug: str, payload: Any) -> Any:
     validation.registered_repo(slug)  # 503 when repos.json is corrupt
     try:
         res = _repos.update_repo(slug, actor="human", **fields)
-    except _repos.RegistryUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (_repos.RegistryUnavailableError, _vocabulary.StateUnknown) as exc:
+        raise HTTPException(status_code=503, detail="The setting could not be saved. Please try again.") from exc
     except _repos.RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

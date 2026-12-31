@@ -461,7 +461,8 @@ def _run_cli(*argv: str) -> tuple[int, str]:
     setup_fn(parser)
     out = io.StringIO()
     code = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+    from tests._repo_fixtures import owner_terminal
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), owner_terminal():
         try:
             handler_fn(parser.parse_args(list(argv)))
         except SystemExit as exc:
@@ -479,7 +480,8 @@ class TestToolsAndCli(unittest.TestCase):
         self.assertNotIn("allow_retry_overflow", props["factonio_spawn_build"])
         for name in ("factonio_spawn_build", "factonio_spawn_design"):
             self.assertEqual(props[name]["allow_closed_workstream"]["type"], "boolean")
-        self.assertEqual(props["factonio_update_repo"]["max_retries"]["minimum"], 1)
+        for name in ("factonio_add_repo", "factonio_update_repo"):
+            self.assertNotIn("max_retries", props[name])
         self.assertNotIn("unit", props["factonio_update_repo"])
 
     def test_tools_forward_raw_values_so_domain_fails_closed(self):

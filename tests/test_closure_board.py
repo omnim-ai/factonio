@@ -14,8 +14,16 @@ from unittest import mock
 
 from tests.test_archive_board import _add, _Boards, _boards, _record, _state
 from tests.test_close_archive import FakeGh
-from tests.test_workstream_pause import OTHER, WS, _board, _open_holds, _rows, _status
+from tests.test_workstream_pause import OTHER, WS, _board, _open_holds, _status
+from tests.test_workstream_pause import _rows as _trail_rows
+from tests.test_workstream_done import _done
 from tests.test_workstream_pause_stores import _cli
+
+
+def _rows(name: str, ws: Any = WS) -> list[dict[str, Any]]:
+    if name == "done":
+        return [{"id": e.id, "decision": e.type, "result": e.data["kind"], "evidence": e.data} for e in _done(ws)]
+    return _trail_rows(name, ws)
 
 
 class TestClosureBoard(unittest.TestCase):
@@ -44,7 +52,7 @@ class TestClosureBoard(unittest.TestCase):
                         result = _cli("close-change", "acme/svc", "21", "--workstream", WS, "--archive-workstream")
                 after = _state(b)
                 rows = [(r["decision"], r["result"], r["evidence"]) for name in
-                        ("close_workstream", "close_change", "archive_workstream") for r in _rows(name)
+                        ("done", "close_change", "archive_workstream") for r in _rows(name)
                         if r["result"] in ("done", "abandoned", "superseded", "archived")]
                 with self.subTest(check="authority"):
                     self.assertEqual((result["ok"], result.get("blocked_by")), (False, "other_board"), result)
@@ -140,7 +148,7 @@ class TestDoneOwningBoard(unittest.TestCase):
         res = mark_workstream_done(WS, **kw)
         self.assertEqual((res["ok"], res["done"], res["already_done"]), (True, True, False), res)
         self.assertNotIn("blocked_by", res)
-        [row] = _rows("close_workstream")
+        [row] = _rows("done")
         self.assertEqual((row["id"], row["result"], row["evidence"]["card_ids"]),
                          (res["decision_id"], "done", sorted(cards)))
         return str(res["decision_id"])
@@ -177,7 +185,7 @@ class TestDoneOwningBoard(unittest.TestCase):
                     self.assertEqual((res["ok"], res["done"], res["db_error"], res["blocked_by"]),
                                      (False, False, True, "state_unknown"), res)
             again = mark_workstream_done(WS, idempotency_key="k-1")
-            self.assertEqual((again["ok"], again["decision_id"], len(_rows("close_workstream"))), (True, done, 1))
+            self.assertEqual((again["ok"], again["decision_id"], len(_rows("done"))), (True, done, 1))
 
     def test_live_cards_count_only_on_the_owning_board_and_one_decision_stands(self) -> None:
         from factonio.orchestrator.workstream_done import mark_workstream_done
@@ -194,7 +202,7 @@ class TestDoneOwningBoard(unittest.TestCase):
                 conn.commit()
             with ThreadPoolExecutor(4) as pool:
                 results = list(pool.map(lambda _: mark_workstream_done(WS), range(4)))
-            [row] = _rows("close_workstream")
+            [row] = _rows("done")
             self.assertEqual({(r["ok"], r["decision_id"]) for r in results}, {(True, row["id"])}, results)
             self.assertEqual(sorted(r["already_done"] for r in results), [False, True, True, True])
             self.assertEqual(row["evidence"]["card_ids"], [mine])
@@ -224,7 +232,7 @@ class TestDoneOwningBoard(unittest.TestCase):
             with mock.patch.object(wd, "require_archive_board", side_effect=claimed_meanwhile):
                 res = wd.mark_workstream_done(WS, board="other")
             self.assertEqual((res["ok"], res["refused"], res["blocked_by"]), (False, True, "other_board"), res)
-            self.assertEqual(_rows("close_workstream"), [])
+            self.assertEqual(_rows("done"), [])
 
     def test_a_dangling_database_link_is_unreadable_not_unknown(self) -> None:
         from factonio.orchestrator.workstream_done import mark_workstream_done
@@ -268,7 +276,7 @@ class TestDoneOwningBoard(unittest.TestCase):
                                      (503, "a Factonio store is unreadable"))
             reply = client.post(url, json={"confirmed": True, "idempotency_key": "k-1"})
             self.assertEqual((reply.status_code, reply.json()["done"]), (200, True), reply.text)
-            self.assertEqual(_rows("close_workstream")[0]["evidence"]["card_ids"], [mine])
+            self.assertEqual(_rows("done")[0]["evidence"]["card_ids"], [mine])
 
 
 class TestCloseOwningBoard(unittest.TestCase):

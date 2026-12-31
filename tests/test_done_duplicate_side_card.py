@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from tests._env import isolated_hermes_home
 from tests.test_orchestrator_unit_guards import _board
-from tests.test_workstream_done import API, REPO, WS, _client, _home, _merged, _rows, _seed, _status
+from tests.test_workstream_done import API, REPO, WS, _client, _done, _home, _merged, _seed, _status
 
 RECORD: dict[str, Any] = {
     "duplicate_of": "https://github.com/acme/svc/pull/560", "fix_commit": "32859f64",
@@ -91,15 +91,15 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             again = client.post(endpoint, json={"confirmed": True})
             self.assertIs(again.json()["already_done"], True)
             self.assertEqual(again.json()["decision_id"], response.json()["decision_id"])
-            row, = _rows("close_workstream", WS)
-            self.assertEqual(row["evidence"]["card_ids"], ["t_delivery", "t_side"])
+            row, = _done(WS)
+            self.assertEqual(row.data["card_ids"], ["t_delivery", "t_side"])
 
     def _refused(self, client: Any, units: list[str], live: Optional[list[str]] = None, workstream: str = WS) -> None:
         res = client.post(f"{API}/workstreams/{workstream}/done", json={"confirmed": True})
         self.assertEqual(res.status_code, 409, res.text)
         detail = res.json()["detail"]
         self.assertEqual((detail["open_unit_keys"], detail["live_card_ids"]), (units, live or []))
-        self.assertEqual(_rows("close_workstream", workstream), [])
+        self.assertEqual(_done(workstream), [])
 
     def test_anything_short_of_one_complete_record_refuses(self) -> None:
         side = ["card:t_side"]
@@ -177,10 +177,10 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _side(_completed(RECORD), result=f"Opened {REPO}#9")
             res = _client().post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
-            row, = _rows("close_workstream", WS)
-            self.assertEqual({u["key"]: u["state"] for u in row["evidence"]["units"]},
+            row, = _done(WS)
+            self.assertEqual({u["key"]: u["state"] for u in row.data["units"]},
                              {"pr:acme/svc#5": "merged", "card:t_side": "unknown"})
-            self.assertNotIn(f"{REPO}#9", json.dumps(row["evidence"]))
+            self.assertNotIn(f"{REPO}#9", json.dumps(row.data))
 
     def test_a_generated_retry_that_owes_a_correction_is_not_excused(self) -> None:
         with _home():
@@ -198,7 +198,7 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _record_done(later)
             res = _client().post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
-            self.assertEqual(len(_rows("close_workstream", WS)), 1)
+            self.assertEqual(len(_done(WS)), 1)
 
     def test_every_generated_header_line_is_delivery_work_or_known_neutral(self) -> None:
         """Each line real Builds are generated with, alone on the side Card: a new stamp must be classified here."""
@@ -266,8 +266,8 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             self.assertNotEqual(_status(client)[0], "done")  # one merge of two planned: no credit for the side Card
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
-            row, = _rows("close_workstream", WS)
-            self.assertEqual({u["key"]: u["state"] for u in row["evidence"]["units"]},
+            row, = _done(WS)
+            self.assertEqual({u["key"]: u["state"] for u in row.data["units"]},
                              {"pr:acme/svc#5": "merged", "card:t_side": "unknown"})
             self.assertEqual(_status(client), ("done", None))
             spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)

@@ -919,7 +919,7 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         from dashboard import plugin_api
-        from factonio import trail
+        from factonio import ledger
         from factonio.config.config import specialists as sp
         from factonio.repos import add_repo, registry
 
@@ -936,8 +936,8 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
             advisory = [reviewer("maint", "advisory")]
             good = {"confirmed": True, "specialist_reviewers": advisory, "expected_specialist_policy_digest": empty}
 
-            def rows() -> list[dict]:
-                return [r for r in trail.query_decisions(limit=50) if r["decision"] == "update_specialist_policy"]
+            def rows() -> list[ledger.Event]:
+                return [e for e in ledger.commands(["policy"], ["repo:acme-sample"]) if e.data["field"] == "specialist_reviewers"]
 
             before = store.read_bytes()
             with mock.patch.object(registry, "list_repos", side_effect=AssertionError("read")) as read:
@@ -977,7 +977,7 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
                              (True, "acme-sample", None))
             self.assertEqual(body["repo"]["merge_policy"], json.loads(before)["acme-sample"]["merge_policy"])
             (row,) = rows()
-            self.assertEqual((row["id"], row["actor"]), (body["decision_id"], "human"))
+            self.assertEqual((row.id, row.actor), (body["decision_id"], "owner"))
             digest = body["specialist_policy"]["policy_digest"]
 
             stale = patch("/repos/acme-sample", json=good)
@@ -994,14 +994,15 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
             store.write_text("{not json", encoding="utf-8")
             self.assertEqual(patch("/repos/acme-sample", json=required).status_code, 503)
             store.write_bytes(written)
-            db = trail.trail_db_path()
-            db.unlink()
+            db = ledger.ledger_path()
+            saved = db.rename(db.with_suffix(".saved"))
             db.mkdir()
             clear = {**good, "specialist_reviewers": [], "expected_specialist_policy_digest": after["specialist_policy"][
                 "policy_digest"]}
             self.assertEqual(patch("/repos/acme-sample", json=clear).status_code, 503)
             self.assertEqual(store.read_bytes(), written)
-            db.rmdir()  # a Repository-level owner write recreates the missing Trail (owner decision d_7dfac9ffd32a)
+            db.rmdir()
+            saved.rename(db)  # a missing ledger cannot be recreated in place of its history
             rows_before = rows()
             if os.name == "posix" and os.geteuid() != 0:
                 for mode in (0, 0o500):  # an inaccessible, then a readable but unwritable, registry directory

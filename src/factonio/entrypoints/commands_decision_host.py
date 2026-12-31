@@ -39,14 +39,27 @@ def cli_caller(as_json: bool) -> Any:
     return dh.cli_caller(interactive=_interactive(as_json))
 
 
-def _owner_caller(as_json: bool) -> Any:
+def _owner_caller(as_json: bool, *, anyone: bool = False, what: str = "This command") -> Any:
+    """The owner at their own terminal, else an exit. ``anyone``: the command is not only the owner's, so say who calls."""
     from ..runtime import decision_host as dh
 
+    from ..foundation.vocabulary import StateUnknown
+
     caller = cli_caller(as_json)
-    verdict = caller_verdict(caller, dh.support())
+    try:
+        verdict = caller_verdict(caller, dh.support())
+    except (OSError, StateUnknown):
+        if anyone:
+            return "worker" if caller.worker else "system"
+        emit_error_and_exit("Cannot check owner access. Please try again.", as_json)
     if not verdict.allowed:
-        emit_error_and_exit(f"{verdict.reason} Nothing was recorded.", as_json)
-    return caller
+        if anyone:
+            return "worker" if caller.worker else "orchestrator" if caller.automation else "system"
+        emit_error_and_exit(f"{what} is owner-only. {verdict.reason} Nothing was recorded.", as_json)
+    return "owner" if anyone else caller
+
+
+owner_caller = _owner_caller
 
 
 def _print_probe(view: dict[str, Any], out: Optional[TextIO] = None) -> None:

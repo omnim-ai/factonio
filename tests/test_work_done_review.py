@@ -371,18 +371,19 @@ class TestOneWorkstreamsRead(Route):
             self.assertEqual(self.client.get(f"{API}/v2/inbox").json()["summary"]["audit_count"], len(everything))
 
     def test_the_done_decision_it_names_is_the_one_in_force(self) -> None:
-        from factonio import trail
 
         with self.store() as home:
             standing = _client()[0]._reviewed.standing
-            ids = [r["id"] for r in trail.query_decisions(workstream="ws-done") if r["decision"] == "close_workstream"]
+            from factonio import ledger
+            from factonio.orchestrator.decisions import record_command
+            ids = [event.id for event in ledger.commands(["done"], ["ws-done"])]
             self.assertEqual((standing("ws-done").done_id, standing("ws-fin").done_id), (ids[0], None))
             _insert(home, "ws-done", [_build("t_more", 15)])
             _merge("ws-done", 15)
             self.assertEqual(work_done.judge_repeat(standing("ws-done")), ("changed", work_done.REOPENED, None))
-            again = trail.log_decision("close_workstream", workstream="ws-done", phase="merge", why="done", result="done", evidence={"card_ids": ["t_d", "t_more"]})
-            self.assertNotEqual(again["id"], ids[0])
-            self.assertEqual(work_done.judge_repeat(standing("ws-done")), ("already_done", None, again["id"]))
+            again = record_command("ws-done", "done", "owner", {"card_ids": ["t_d", "t_more"]}, note="done")
+            self.assertNotEqual(again["decision_id"], ids[0])
+            self.assertEqual(work_done.judge_repeat(standing("ws-done")), ("already_done", None, again["decision_id"]))
 
 
 class _Counted(sqlite3.Cursor):

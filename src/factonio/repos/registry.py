@@ -510,6 +510,9 @@ def add_repo(
             publish_policy=_local_publish_policy(local_only, _UNSET, publish),
         )
         _apply_forge_identity(entry, host=host, local_only=local_only, forge=forge)
+        explicit = {**design_updates, **{k: v for k, v in (("merge_policy", merge_policy),
+                    ("publish_policy", publish_policy), ("max_retries", max_retries)) if v is not _UNSET and v is not None}}
+        _record_settings(slug, existing, entry, explicit, "cli")
         repos[slug] = entry
         save_settings({"repos": repos})
 
@@ -661,25 +664,35 @@ def update_repo(
             else:
                 entry[field] = value
         _migrate_retry_limit_key(entry)
+        _record_settings(slug, base, entry, validated, actor)
         repos[slug] = entry
         save_settings({"repos": repos})
 
     from ..trail import record_transition
 
-    updated = sorted(validated)
-    record_transition(
-        "update_repo",
-        repo_slug=slug,
-        phase="gate",
-        actor=actor,
-        why=f"Updated repository settings: {', '.join(updated)}",
-        evidence={"updated_fields": updated, "repo": entry.get("repo")},
-        result="updated",
-    )
-    return {"ok": True, "repo": entry, "updated_fields": updated}
+    other = sorted(validated.keys() - OWNER_ONLY_REPO_FIELDS)
+    if other:
+        record_transition("update_repo", repo_slug=slug, phase="gate", actor=actor,
+                          why=f"Updated repository settings: {', '.join(other)}",
+                          evidence={"updated_fields": other, "repo": entry.get("repo")}, result="updated")
+    return {"ok": True, "repo": entry, "updated_fields": sorted(validated)}
 
 
-SPECIALIST_POLICY_DECISION = "update_specialist_policy"
+def _record_settings(slug: str, base: dict[str, Any], entry: dict[str, Any], fields: Mapping[str, Any], actor: str) -> None:
+    from ..foundation import host_bindings
+
+    policies = fields.keys() & OWNER_ONLY_REPO_FIELDS
+    if policies and (actor not in ("cli", "human") or in_worker_context()):
+        raise ValueError("Only the owner can change Repository policy.")
+    for name in sorted(policies):
+        old, new = base.get(name), entry.get(name)
+        if old != new:
+            # Build commands can carry credentials. Bind the change without copying argv to the ledger.
+            if name == "generated_rebuild_command":
+                old, new = (_specialists.policy_digest(value) if value is not None else None for value in (old, new))
+            host_bindings.record_command(f"repo:{slug}", "policy", "owner", {"field": name, "old": old, "new": new})
+
+
 SPECIALIST_POLICY_ACTORS: tuple[str, ...] = ("cli", "human")
 SPECIALIST_POLICY_OWNER_ONLY_ERROR = (
     "Specialist reviewer policy writes are owner-only: run `hermes factonio specialists set|remove` or the Dashboard "
@@ -702,15 +715,6 @@ class SpecialistPolicyConflictError(ValueError):
 
 
 SpecialistPolicyUnavailableError = RegistryUnavailableError
-
-
-def _record_policy_write(slug: str, full_repo: Any, actor: str, evidence: dict[str, Any]) -> dict[str, Any]:
-    from ..trail import log_decision
-
-    ids = ", ".join(r["id"] for r in evidence["changed_reviewers"]) or "order only"
-    return log_decision(SPECIALIST_POLICY_DECISION, repo_slug=slug, phase="gate", actor=actor,
-                        why=f"Owner changed the specialist reviewer policy: {ids}",
-                        evidence={"repo": full_repo, **evidence}, result="updated")
 
 
 def _check_policy_write(actor: Any, expected_policy_digest: Any) -> None:
@@ -745,20 +749,25 @@ def _restore(repos: dict[str, Any]) -> None:
 
 def _save_policy(repos: dict[str, Any], slug: str, entry: dict[str, Any], actor: str,
                  evidence: dict[str, Any]) -> dict[str, Any]:
-    """Restore the registry if readback or recording the policy change fails."""
+    """Record the choice before replacing the registry. Never put a reviewer's brief in the ledger."""
+    from ..foundation import host_bindings
+
+    facts = {"field": _specialists.POLICY_KEY, **evidence}
+    from .. import ledger
+    try:
+        receipt = host_bindings.record_command(f"repo:{slug}", "policy", "owner", facts)
+    except ledger.LedgerUnavailable:
+        raise RegistryUnavailableError("The reviewers could not be recorded. Nothing changed; nothing was written. Please try again.") from None
     try:
         write_repos_store({**repos, slug: entry})
-    except OSError as exc:  # the store is replaced atomically, so a failed write changed nothing
-        raise RegistryUnavailableError("the repository registry is unwritable: nothing was written") from exc
-    failure = "the saved repository registry is unreadable"
+    except OSError as exc:
+        raise RegistryUnavailableError("The choice was recorded but the registry could not be saved. Try again.") from exc
     try:
         list_repos()
-        failure = "trail.db is unwritable"
-        return _record_policy_write(slug, entry.get("repo"), actor, evidence)
+        return receipt
     except Exception as exc:
         _restore(repos)
-        raise RegistryUnavailableError(
-            f"{failure}: the specialist policy change was not recorded and was rolled back") from exc
+        raise RegistryUnavailableError("The saved registry was unreadable and was rolled back. Try again.") from exc
     except BaseException:  # an interrupt rolls back too, and still propagates when the rollback fails
         with contextlib.suppress(RegistryUnavailableError):
             _restore(repos)
@@ -776,10 +785,8 @@ def write_specialist_policy(
     `SpecialistPolicyUnavailableError` with nothing written), computes the new list with ``edit(current)`` (``current`` is ``None`` when the stored policy is invalid),
     validates all of it (``ValueError``) and refuses a mismatching ``expected_policy_digest``
     (`SpecialistPolicyConflictError`) before writing; ``None`` skips that check only for the CLI's locked
-    read-modify-write. Only that key changes, and an empty list removes it. Each change appends one
-    ``update_specialist_policy`` Decision Trail row (ids, roles, brief digests, model selections and the old and new
-    ``required_policy_revision``; never brief text); when that row cannot be written the registry is restored and
-    `SpecialistPolicyUnavailableError` is raised. An edit that changes nothing writes nothing (``changed: False``).
+    read-modify-write. Only that key changes, and an empty list removes it. Record the choice in the ledger
+    before saving, without reviewer names or brief text. An unchanged edit writes nothing.
     """
     _check_policy_write(actor, expected_policy_digest)
     with contextlib.ExitStack() as stack:
@@ -810,7 +817,7 @@ def write_specialist_policy(
         else:
             entry.pop(_specialists.POLICY_KEY, None)
         row = _save_policy(repos, slug, entry, str(actor), evidence)
-    return _policy_result(slug, entry, evidence, changed=True, decision_id=row["id"])
+    return _policy_result(slug, entry, evidence, changed=True, decision_id=row["decision_id"])
 
 
 def _policy_result(slug: str, entry: Mapping[str, Any], evidence: Mapping[str, Any], *, changed: bool,

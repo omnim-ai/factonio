@@ -85,7 +85,7 @@ def _print_policy(res: dict[str, Any]) -> None:
     if not view["valid"]:
         print(f"Error: stored policy is invalid: {view['error']}", file=sys.stderr)
         return
-    print(f"  required revision: {view['required_policy_revision'] or 'none'}")
+    print(f"  required revision: {(view['required_policy_revision'] or 'none')[:12]}")
     if not view["reviewers"]:
         print("  (none configured)")
     for r in view["reviewers"]:
@@ -102,8 +102,10 @@ def _print_status(res: dict[str, Any]) -> None:
     if review["round"] is not None:
         _print_round(review["round"], "Verify round")
         for pin, row in res["comparison"].items():
-            print(f"    {pin}: {row['status']} (recorded {row['recorded'] or 'none'}, "
-                  f"now {row['current'] or 'unknown' if row['status'] == 'unknown' else row['current'] or 'none'})")
+            recorded, current = row["recorded"] or "none", row["current"] or ("unknown" if row["status"] == "unknown" else "none")
+            if pin != "base_branch":
+                recorded, current = recorded[:12], current[:12]
+            print(f"    {pin}: {row['status']} (recorded {recorded}, now {current})")
     if review["generation"] is not None:
         print(f"  required attempts: generation {review['generation']}")
     for r in review["reviewers"]:
@@ -122,7 +124,8 @@ def _print_round(round_: dict[str, Any], title: str) -> None:
           f"Unit {round_['unit'] or 'none'}")
     for pin in ("head_sha", "base_branch", "base_commit", "diff_base_sha", "policy_revision",
                 "mechanical_verify_decision_id"):
-        print(f"    {pin}: {round_[pin] or 'not recorded'}")
+        value = round_[pin] or "not recorded"
+        print(f"    {pin}: {value if pin == 'base_branch' else value[:14]}")
 
 
 def _print_attempts(reviewer: dict[str, Any]) -> None:
@@ -202,23 +205,25 @@ def _print_write(res: dict[str, Any]) -> None:
         return
     ids = ", ".join(f"{r['id']} ({r['change']})" for r in res["changed_reviewers"]) or "order only"
     print(f"Updated specialist reviewers for {res['repo']}: {ids} [decision {res['decision_id']}]")
-    print(f"  required revision: {res['old_required_policy_revision'] or 'none'} -> "
-          f"{res['required_policy_revision'] or 'none'}")
+    print(f"  required revision: {(res['old_required_policy_revision'] or 'none')[:12]} -> "
+          f"{(res['required_policy_revision'] or 'none')[:12]}")
 
 
 def handle_specialists_write(args: Any, as_json: bool) -> None:
     """``set`` / ``remove``: the worker origin is refused before any flag is read or validated."""
     from ..repos.registry import (
-        RepoNotFoundError, SPECIALIST_POLICY_OWNER_ONLY_ERROR, SpecialistPolicyConflictError,
+        RepoNotFoundError, SpecialistPolicyConflictError,
         SpecialistPolicyOwnerOnlyError, SpecialistPolicyUnavailableError,
     )
 
-    if in_worker_context():
-        emit_error_and_exit(SPECIALIST_POLICY_OWNER_ONLY_ERROR, as_json)
+    from .commands_decision_host import owner_caller
+
+    owner_caller(as_json, what="Changing specialist reviewers")
     try:
         res = _write(args)
     except SpecialistPolicyConflictError as exc:
-        emit_error_and_exit(f"{exc} (expected policy_digest {exc.expected['policy_digest']})", as_json)
+        emit_error_and_exit(f"{exc} (expected policy_digest {exc.expected['policy_digest'][:12]})", as_json,
+                            expected=exc.expected)
     except (SpecialistPolicyOwnerOnlyError, SpecialistPolicyUnavailableError, RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:

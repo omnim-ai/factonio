@@ -579,14 +579,25 @@ def _cli_entry() -> tuple[dict[str, Any], argparse.ArgumentParser]:
     return ctx.cli["factonio"], parser
 
 
-def _cli() -> Callable[..., tuple[int, str, str]]:
+@contextlib.contextmanager
+def owner_terminal() -> Iterator[None]:
+    """Use the promises' shell and terminal with the caller's existing output capture."""
+    import sys
+    from tests._promise_world import _owners_terminal, _Terminal
+
+    with _owners_terminal(), mock.patch.object(sys, "stdin", _Terminal()), \
+            mock.patch.object(sys.stdout, "isatty", return_value=True), mock.patch.object(sys.stderr, "isatty", return_value=True):
+        yield
+
+
+def _cli(*, owner: bool = False) -> Callable[..., tuple[int, str, str]]:
     """The registered `hermes factonio` CLI run in-process: ``run(*argv) -> (exit_code, stdout, stderr)``."""
     entry, parser = _cli_entry()
 
     def run(*argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), owner_terminal() if owner else contextlib.nullcontext():
             try:
                 entry["handler_fn"](parser.parse_args(list(argv)))
             except SystemExit as exc:

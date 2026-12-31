@@ -29,9 +29,10 @@ STARTS = {
 class LimitCase(unittest.TestCase):
     maxDiff = 4000
 
-    def at_limit(self, mode: str = "quick", *, hosted: bool = False, **assessed: Any) -> tuple[World, Work]:
+    def at_limit(self, mode: str = "quick", *, hosted: bool = False, w: World | None = None, **assessed: Any) -> tuple[World, Work]:
         """A Unit whose one allowed repair was rejected too, and whose assessor reported. A hosted one has its pull request."""
-        w: World = self.enterContext(world(max_retries="1", hosted=hosted, **({"publish_policy": "auto"} if hosted else {})))
+        if w is None:
+            w = self.enterContext(world(max_retries="1", hosted=hosted, **({"publish_policy": "auto"} if hosted else {})))
         j = w.start(mode=mode)
         if mode == "feature":
             self.assertTrue(j.define()["ok"])
@@ -154,7 +155,7 @@ class TestItHoldsWhenThingsGoWrong(LimitCase):
         self.assertEqual(self.pressed(w, offer, NOTE)[0], 201)
         w.tick()
         self.assertEqual(self.cards(j), before)
-        self.assertEqual(w.owner("resume", j.id)["exit"], 0)
+        self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
         w.tick()
         self.assertEqual(len(self.cards(j)), len(before) + 1)
 
@@ -186,8 +187,9 @@ class TestItHoldsWhenThingsGoWrong(LimitCase):
     def test_a_question_that_could_not_be_asked_is_asked_later(self) -> None:
         """Nothing else would ever ask it: the assessor hands off once."""
         real = ledger.append
+        w: World = self.enterContext(world(max_retries="1"))
         with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("The process is gone.")):
-            w, j = self.at_limit()
+            _, j = self.at_limit(w=w)
         self.assertIs(ledger.append, real)
         for _ in range(2):
             w.tick()

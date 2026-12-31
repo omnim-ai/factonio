@@ -837,7 +837,7 @@ class TestRoutingWake(unittest.TestCase):
                     receipt = limit._answer(card, "different_approach")
                 self.assertFalse(receipt["replayed"])
                 for _ in range(2):
-                    for request in actions._owed(ledger.read(limit.WS)):
+                    for request in ledger.outstanding(ledger.read(limit.WS)):
                         actions.run(request)
                 self.assertEqual([c.kwargs["session_key"] for c in self.host.inject_message.call_args_list], [self.DRIVER])
                 self.assertEqual([r["id"] for r in limit._answers()], [receipt["decision_id"]])

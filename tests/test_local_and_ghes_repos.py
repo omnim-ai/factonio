@@ -501,7 +501,7 @@ class TestLocalRegistration(unittest.TestCase):
             _set_repo_field("local-app", local_only=None)
             with self.assertRaises(ValueError):  # the `local/` name alone still forbids auto
                 update_repo("local/app", publish_policy="auto", merge_policy="auto")
-            self.assertEqual(update_repo("local-app", publish_policy="ask", default_branch="dev")["updated_fields"],
+            self.assertEqual(update_repo("local-app", publish_policy="ask", default_branch="dev", actor="human")["updated_fields"],
                              ["default_branch", "publish_policy"])
 
     def test_cli_and_tool(self):

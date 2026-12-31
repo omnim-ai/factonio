@@ -355,6 +355,7 @@ class TestOwnerDecision(_Case):
             cid = self.ready()
             acts = self.api.offers()
             before = set(_cards())
+            earlier = [(i["id"], i["actor_kind"]) for i in self.api.get("trail")["items"] if i["code"] == "decision.made"]
             did = self.record("complete_fix", note="do it")
             [made] = _events("decision.made")
             self.assertEqual((made.id, made.actor, made.data["note"]), (did, "owner", "do it"))
@@ -370,7 +371,7 @@ class TestOwnerDecision(_Case):
             self.assertEqual(self.api.inbox(), [])
             self.assertEqual(set(_cards()) - before, {self.started(did)})
             self.assertEqual([(i["id"], i["actor_kind"]) for i in self.api.get("trail")["items"] if i["code"] == "decision.made"],
-                             [(did, "human")])
+                             [(did, "human"), *earlier])
 
     def test_refusals_write_nothing(self):
         with self.home():
@@ -1071,7 +1072,7 @@ class TestSidebarRetryWrite(_Case):
                                                          card_id="t_b2", evidence={"unit": "u1", "head_sha": SHA2}),
             "restack": self.restack, "rebase": self.rebase, "parent landing": self.parent_landing,
             "mode": lambda: _mode("quick"), "Specification": lambda: spec_file_path(WS).write_text("# Changed\n", encoding="utf-8"),
-            "Retry limit": lambda: update_repo(REPO, max_retries=2),
+            "Retry limit": lambda: update_repo(REPO, actor="human", max_retries=2),
         }
 
     def test_conflict_when_any_reviewed_fact_was_replaced_before_the_request(self):

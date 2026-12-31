@@ -122,7 +122,7 @@ class TestReceiptStages(unittest.TestCase):
                                      (True, True, row["id"], "unconfirmed"))
                 self.assertEqual(fx.status()["state"], "changes_requested")
                 self.assertIn("different answer", fx.request("Something else.")["error"])
-                [owed] = actions._owed(ledger.read(pr.WS))
+                [owed] = ledger.outstanding(ledger.read(pr.WS))
                 actions.run(owed)
                 done = self.submit(fx, "change_plan")
                 self.assertEqual((done["decision_id"], done["revision_card_id"]), (row["id"], fx.revisions()[0][0]))
@@ -134,7 +134,7 @@ class TestReceiptStages(unittest.TestCase):
                 answer = self.submit(fx, "change_plan")
             [row] = fx.decisions()
             self.assertEqual((answer["delivery"], answer["recorded"], answer["decision_id"]), ("unconfirmed", True, row["id"]))
-            [owed] = actions._owed(ledger.read(pr.WS))
+            [owed] = ledger.outstanding(ledger.read(pr.WS))
             with mock.patch.object(plan_revision.RevisionAction, "perform", side_effect=RuntimeError("a host bug")), \
                     self.assertRaises(RuntimeError) as escaped:
                 actions.after_commit(owed)
@@ -165,7 +165,7 @@ class TestReceiptStages(unittest.TestCase):
             with self.torn(fx, "delivery") as hits:
                 self.assertFalse(fx.status()["ok"])
             self.assertEqual(hits, ["delivery"])
-            [owed] = actions._owed(ledger.read(pr.WS))
+            [owed] = ledger.outstanding(ledger.read(pr.WS))
             actions.run(owed)
             done = self.submit(fx, "change_plan")
             self.assertEqual((done["ok"], done["revision_card_id"]), (True, fx.revisions()[0][0]))

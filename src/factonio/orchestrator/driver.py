@@ -6,17 +6,14 @@ from typing import Any, Mapping, Sequence
 
 from ..foundation.kanban_subscribe import subscription_reads
 from ..foundation.store_kanban import open_board, open_kanban_ro, read_task_row, resolve_kanban_db_path, subscribe_driver
-from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
+from ..foundation.vocabulary import ORIGIN_DECISIONS
 from ..trail import query_decisions_in_append_order
 
 
 def recorded_board(rows: list[dict[str, Any]]) -> Path | None:
-    """The board of the newest pause or resume, otherwise the newest origin."""
-    for names in (WORKSTREAM_PAUSE_DECISIONS, ORIGIN_DECISIONS):
-        board = next((row["evidence"].get("board") for row in reversed(rows) if row["decision"] in names), None)
-        if isinstance(board, str) and board:
-            return Path(board)
-    return None
+    """The board of the newest origin. A pause cannot move a Workstream."""
+    board = next((row["evidence"].get("board") for row in reversed(rows) if row["decision"] in ORIGIN_DECISIONS), None)
+    return Path(board) if isinstance(board, str) and board else None
 
 
 def wake_session_key(session_id: Any, subs: Sequence[Any], profile: str | None) -> str | None:

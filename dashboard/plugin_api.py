@@ -343,7 +343,7 @@ def archive_workstream_route(workstream: str, payload: Any = Body(None), profile
 
 @router.post("/workstreams/{workstream}/pause")
 def pause_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Pause ``workstream`` at its next transition (owner-only, confirmed): `control_actions._owner_pause_action`."""
+    """Pause ``workstream`` at its next transition (confirmed, attributed to the caller): `control_actions._owner_pause_action`."""
     return _control_actions.pause_workstream(workstream, payload)
 
 
@@ -834,7 +834,7 @@ def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) 
     repos_version, repos = _projection_repos.load_repos_versioned()
     try:
         rest = None if session_id is not None or read.focus is not None else \
-            json.dumps([read.flagged, read.running_count, read.loose_replies], sort_keys=True)
+            json.dumps([read.flagged, read.running_count, read.loose_replies, read.stuck], sort_keys=True)
     except (TypeError, ValueError):
         rest = None
     if rest is None:

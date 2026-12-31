@@ -226,7 +226,7 @@ class TestDeciding(PromiseCase):
                     self.refused(w.owner(*argv), "owner only")
         for argv in settings:
             with self.subTest(owner=argv):
-                self.assertEqual(w.owner(*argv)["exit"], 0, "the same command works for the owner")
+                self.assertEqual(w.owner_types(*argv)["exit"], 0, "the same command works for the owner")
 
     def test_r28_at_the_limit_repairs_stop_with_one_assessment_and_one_question(self) -> None:
         w = self.world(max_retries="1")
@@ -537,7 +537,7 @@ class TestStopping(PromiseCase):
         self.refused(j.verify(), "paused")
         self.refused(j.spawn_build(), "paused")
         self.assertEqual(j.reviewers(), [])
-        self.assertEqual(w.owner("resume", j.id)["exit"], 0)
+        self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
         self.stays_out(j, "review unfinished")
         for role in REVIEWERS:  # it goes on from the finished Build
             self.ok(j.report(role))
@@ -553,7 +553,7 @@ class TestStopping(PromiseCase):
                     self.unpublished(j)
                 else:
                     self.stays_out(j, "paused")
-                self.assertEqual(w.owner("resume", j.id)["exit"], 0)
+                self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
                 self.assertTrue(j.publish()["published"] if hosted else j.land()["merged"])
 
     def test_r34_work_that_is_still_open_cannot_be_marked_done(self) -> None:

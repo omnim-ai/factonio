@@ -646,15 +646,15 @@ class TestGateVerifyOnCiRegistry(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             self.assertNotIn("gate_verify_on_ci", _store(home)["acme-sample"])
-            res = update_repo("acme-sample", gate_verify_on_ci=" Always ")
+            res = update_repo("acme-sample", actor="human", gate_verify_on_ci=" Always ")
             self.assertEqual((res["repo"]["gate_verify_on_ci"], res["updated_fields"]), ("always", ["gate_verify_on_ci"]))
             self.assertEqual(_store(home)["acme-sample"]["gate_verify_on_ci"], "always")
             for clear in (None, "inherit", "INHERIT"):
                 with self.subTest(clear=clear):
-                    update_repo("acme-sample", gate_verify_on_ci="never")
-                    update_repo("acme-sample", gate_verify_on_ci=clear)
+                    update_repo("acme-sample", actor="human", gate_verify_on_ci="never")
+                    update_repo("acme-sample", actor="human", gate_verify_on_ci=clear)
                     self.assertNotIn("gate_verify_on_ci", _store(home)["acme-sample"])
-            update_repo("acme-sample", gate_verify_on_ci="never")
+            update_repo("acme-sample", actor="human", gate_verify_on_ci="never")
             before = _store(home)
             for bad in ("", "  ", "default", "sometimes", 1, True, ["auto"], {"v": "auto"}):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -2217,7 +2217,7 @@ class TestSurfaces(unittest.TestCase):
     def test_cli_add_update_list_status_verify(self):
         from factonio.config.config import get_repo
 
-        run = _cli()
+        run = _cli(owner=True)
         with isolated_hermes_home(stores=True) as home, _offline():
             repo, base, head = _feature_repo(home)
             code, _, _ = run("add", "acme/svc", "--path", str(repo), "--no-clone", "--gate-verify-on-ci", "never")

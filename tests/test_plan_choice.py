@@ -105,7 +105,7 @@ class TestPlans(ChoiceCase):
         self.assertEqual(self.pressed(w, back, NOTE), 201)
         w.tick()
         self.assertEqual(self.work(j), ["define"])
-        self.assertEqual(w.owner("resume", j.id)["exit"], 0)
+        self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
         w.tick()
         self.assertEqual(self.work(j), ["define", "define"])
 

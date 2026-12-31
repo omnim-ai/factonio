@@ -546,7 +546,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
         from factonio import trail
 
         self.assertEqual(trail.RESERVED_SYSTEM_DECISIONS, frozenset({
-            "decision.asked", "decision.withdrawn", "decision.made",
+            "decision.asked", "decision.withdrawn", "decision.made", "observation.recorded", "harness_approval",
             "deterministic_verify", "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel", "pause_workstream",
             "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "rebase_change", "close_change",
             "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "intervention_request", "blocker_recheck",

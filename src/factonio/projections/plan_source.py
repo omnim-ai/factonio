@@ -20,7 +20,7 @@ from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.run_files import DOCUMENT_MAX_BYTES, Scenarios, document_text, private_names, scan_scenarios
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import (
-    ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS, contains_holdout_reference,
+    ORIGIN_DECISIONS, contains_holdout_reference,
 )
 from ..verification.define_outputs import (
     CONTRACT_STAMP_INVALID, DefineCard, HandoffState, contract_failures, define_card_from_row, references_scenarios,
@@ -34,7 +34,7 @@ from ..verification.plan_review import (
 
 _JUDGE_SPEC_RE = re.compile(r"^- Canonical spec output path: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 # Every Decision Trail row a plan is judged from, read in append order.
-PLAN_ROWS = tuple(dict.fromkeys((*ORIGIN_KINDS, *ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS)))
+PLAN_ROWS = tuple(dict.fromkeys((*ORIGIN_KINDS, *ORIGIN_DECISIONS)))
 
 
 @dataclass(frozen=True)

@@ -3526,7 +3526,7 @@ class TestRegistryRetryAliases(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})
-            update_repo("acme-sample", merge_policy="ask")
+            update_repo("acme-sample", merge_policy="ask", actor="human")
             self.assertEqual((self._stored(home)["max_retries"], self._stored(home)["merge_policy"]), (4, "ask"))
             self.assertEqual(self._effective(home), (4, 4))
             for bad in (0, -1, "bad", True, None):
@@ -3535,7 +3535,7 @@ class TestRegistryRetryAliases(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         update_repo("acme-sample", max_retries=bad)
                     self.assertEqual(self._store(home), before)
-            update_repo("acme-sample", max_retries=6)
+            update_repo("acme-sample", actor="human", max_retries=6)
             self.assertEqual(self._stored(home)["max_retries"], 6)
             self.assertNotIn("max_fix_rounds", self._stored(home))
             self.assertEqual(self._effective(home), (6, 6))

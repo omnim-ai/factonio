@@ -41,7 +41,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_answer` writes on `answer_board`
-from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
+from ..foundation.vocabulary import ORIGIN_DECISIONS
 from ..projections.guarded_resume import (
     Grant,
     ResumeOutcome,
@@ -251,7 +251,7 @@ def _require_trail(conn: sqlite3.Connection, wait: SavedWait) -> None:
     requests = conn.execute(f"SELECT * FROM decisions WHERE card_id = ? AND decision IN ({marks}) ORDER BY rowid",
                             (wait.card_id, *BOUND_DECISIONS)).fetchall()
     refusal = trail_refusal(wait, {
-        "boards": workstream_rows_on_conn(conn, wait.workstream, (*ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS)),
+        "boards": workstream_rows_on_conn(conn, wait.workstream, ORIGIN_DECISIONS),
         "requests": enrich(conn, requests)})
     if refusal is not None:
         raise _Refused(refusal)

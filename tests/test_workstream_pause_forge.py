@@ -478,7 +478,7 @@ class TestPausedWorkerPushGuard(unittest.TestCase):
         return resolve_pre_tool_block(tool, args)
 
     def test_push_and_forge_writes_are_blocked_with_the_keep_your_commit_message(self):
-        decision = _rows("pause_workstream")[0]["id"]
+        decision = _rows("pause")[0]["id"]
         calls = [("terminal", {"command": "git push -u origin HEAD"}),
                  ("terminal", {"command": "git commit -qm x && 'git' -C . push --force"}),
                  ("terminal", {"command": "git send-pack origin HEAD"}),

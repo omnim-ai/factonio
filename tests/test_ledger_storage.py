@@ -31,6 +31,23 @@ def _start(n: int) -> int:
     return len(ledger.append("factory", build))
 
 
+class TestActionAttention(unittest.TestCase):
+    def test_attention_changes_without_a_tick_and_settlement_clears_the_inbox(self):
+        from factonio import ledger
+        from tests._promise_world import world
+
+        with world(hosted=True) as w:
+            stream = f"repo:{w.slug}"
+            [request] = ledger.append(stream, lambda _: [ledger.New("action.requested", "system", {"kind": "tell_session"})])
+            before = ledger.latest_id(attention=True)
+            self.assertNotIn("stuck", dict(w.waiting()).values())
+            with w.later(hours=1):
+                self.assertNotEqual(before, ledger.latest_id(attention=True))
+                self.assertIn("stuck", dict(w.waiting()).values())
+                ledger.append(stream, lambda _: [ledger.New("action.settled", "system", {"outcome": "done"}, cause=request.id)])
+                self.assertNotIn("stuck", dict(w.waiting()).values())
+
+
 class TestStorage(unittest.TestCase):
     def setUp(self) -> None:
         self.home = self.enterContext(isolated_hermes_home(fresh=True))

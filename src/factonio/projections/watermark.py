@@ -118,7 +118,7 @@ def _observations_fingerprint() -> str:
 def read_fingerprints() -> tuple[tuple[str, str], ...]:
     """File fingerprints and the latest committed ledger event, including writes still in the WAL."""
     try:
-        latest = ledger.latest_id()
+        latest = ledger.latest_id(attention=True)
     except ledger.LedgerUnavailable as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return (

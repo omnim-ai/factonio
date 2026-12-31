@@ -42,6 +42,7 @@ SENTENCES: dict[str, str] = {
                             "failing reviews to accept them.",
     "retry_assessment": "Retry assessment in progress",
     "decision": "Choose an option to record your answer and notify the asking session.",
+    "stuck": "The action has not finished.",
     "plan_decision": "A finished plan waits for your approval before new Design or Build work starts.",
     "merge_only_limit": "A Change reached its merge-only Build cap; decide whether it may have one more.",
 }
@@ -302,8 +303,18 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     if facts.get("closed") is True:
         out = [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                for i in out]
+    out.extend(stuck_item(d, roots, name, detail["repo"]) for d in facts.get("stuck", ()))
     out.extend(question_item(data, name, data["repository"], roots) for data in facts.get("questions", ()))
     return out
+
+
+def stuck_item(delay: Mapping[str, Any], roots: Sequence[str], name: str | None = None, repo: str | None = None) -> Item:
+    item = make_item("stuck", (delay["id"],), title=delay["title"], reason=delay["sentence"],
+                     workstream=name, repo=delay["repo"] or repo, created_ms=ts_ms(delay["at"]),
+                     card_id=delay["card_id"], unit_key=delay.get("unit_key"),
+                     deep_link=f"/v2/workstreams/{name}" if name else LOOSE_LINK, roots=roots)
+    item["sentence"] = item["intervention"]["why"] = delay["sentence"]
+    return item
 
 
 def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence[str] = ()) -> Item:
@@ -430,7 +441,7 @@ def _lower(value: Any) -> str:
 def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapping[str, Any],
                 flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = (),
                 loose: Iterable[Mapping[str, Any]] = (), *, global_need_you: Optional[int] = None,
-                focus_ids: Optional[Collection[str]] = None) -> dict[str, Any]:
+                focus_ids: Optional[Collection[str]] = None, stuck: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """The `GET /v2/inbox` body over in-scope ``views`` and the in-scope workstream-less reply facts ``loose``
     (`workstreams.loose_replies`); in ``session`` scope harness items are kept only for the session's repositories,
     and a harness item needs you only while an ``active`` in-scope workstream is on its repository.
@@ -442,6 +453,7 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     repo_names = {_lower(d["repo"]) for d, _ in views} - {""}
     session = scope == "session"
     items = [i for view in views for i in workstream_items(view, roots)]
+    items.extend(stuck_item(d, roots) for d in stuck)
     items += reply_items(loose, roots, workstream=None, repo=None, deep_link=LOOSE_LINK)
     active = {_lower(d["repo"]) for d, _ in views if d["active"]} - {""}
     asked = {_lower(i["repo"]) for i in items if i["kind"] == "approve_harness"}
@@ -464,7 +476,7 @@ def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], root
     ``in_session`` iff the focused session's inbox serves it (``None`` without a focus)."""
     def body(scope: str, part: Any, **kw: Any) -> dict[str, Any]:
         return build_inbox(scope, part.views, repos_payload, read.flagged, part.running_count, roots,
-                           part.loose_replies, **kw)
+                           part.loose_replies, stuck=read.stuck if scope == "global" else (), **kw)
 
     if session and read.focus is None:
         raise ValueError("a session inbox needs the read's focus scope")

@@ -815,7 +815,8 @@ class TestResume(_Case):
             with mock.patch.object(pause_resume, "specialist_reruns", side_effect=sqlite3.DatabaseError("malformed")), \
                     self.assertRaises(StateUnknown):
                 self._resumed(fx)
-            self.assertEqual((_task_count(), _trail_rows("resume_workstream")), (before + 1, []), "only the pause's hold Card")
+            from factonio import ledger
+            self.assertEqual((_task_count(), ledger.commands(["resume"], [WS])), (before + 1, []), "only the pause's hold Card")
         for torn in (False, True):  # one naming no round, one contradicting this round's attempts
             with self.subTest(torn=torn), fixture() as fx:
                 self._settled(fx, "maint", "sdk")
@@ -908,11 +909,11 @@ class TestLiveProof(_Case):
             self.assertEqual((first["ok"], first["retries"]), (True, 1), first)
             fx.settle(card=first["card_id"])
             before = _task_count(), 1
-            with waiting(lambda: update_repo("acme/svc", max_retries=1)):
+            with waiting(lambda: update_repo("acme/svc", actor="human", max_retries=1)):
                 res = fx.tool(expected_attempt=2)
             self.assert_refused(res, "1 of 1 retries used", before)
             self.assertEqual((res["awaiting"], res["error"].endswith("(awaiting: verify).")), ("verify", True), res["error"])
-            with waiting(lambda: update_repo("acme/svc", max_retries=3)):
+            with waiting(lambda: update_repo("acme/svc", actor="human", max_retries=3)):
                 self.assertEqual(fx.tool(expected_attempt=2)["retries"], 2)
             self.assertEqual((get_repo("acme/svc") or {})["max_retries"], 3)
 
@@ -940,7 +941,7 @@ class TestLiveProof(_Case):
             _set_repo_field("acme-svc", path=str(fx.repo))
 
             def save() -> None:
-                update_repo("acme/svc", max_retries=1)
+                update_repo("acme/svc", actor="human", max_retries=1)
                 saved.set()
 
             writer = threading.Thread(target=save)
@@ -1440,7 +1441,7 @@ class TestSharedRetries(_Case):
                                      (ra.stamp_repeated_blockers(_get_task(card).body, ["t_x#1"]), card))
                 if archived:
                     _archive(card)
-                update_repo("acme/svc", max_retries=3)
+                update_repo("acme/svc", actor="human", max_retries=3)
                 before = _task_count(), 1
                 res = fx.tool(expected_attempt=2)
                 if stamped:
@@ -1477,7 +1478,7 @@ class TestSharedRetries(_Case):
 
         with self.subTest("the first limit, raised"), fixture(max_retries=1) as fx:
             self._reviewed(fx, "reject", "reject")
-            update_repo("acme/svc", max_retries=3)
+            update_repo("acme/svc", actor="human", max_retries=3)
             res = fx.tool(expected_attempt=2)
             self.assertEqual((res["retries"], res["retries_remaining"], res["max_retries"]), (2, 1, 3))
         with self.subTest("an owner decision's fresh limit"), fixture(max_retries=2) as fx:
@@ -1540,7 +1541,9 @@ class TestSharedRetries(_Case):
 
 class TestSurfaces(_Case):
     def test_an_attempt_of_zero_is_a_rerun_flag_to_every_other_action(self):
+        from factonio import ledger
         with fixture():
+            before = ledger.commands(["policy"])
             changes = "--name", "Renamed", "--confirm"
             for argv, needle in ((("set", "acme/svc", "sdk", *changes), "set takes no target or rerun flags"),
                                  (("remove", "acme/svc", "sdk", "--confirm"), "remove takes no target or rerun flags"),
@@ -1550,7 +1553,7 @@ class TestSurfaces(_Case):
                     code, out, err = _cli()("specialists", *argv, "--expected-attempt", "0", "--json")
                     self.assertEqual(code, 1)
                     self.assertIn(needle, json.loads(out or err)["error"])
-            self.assertEqual(_trail_rows("specialist_policy_change"), [])
+            self.assertEqual(ledger.commands(["policy"]), before)
             for argv in (("list", "acme/svc"), ("status", "acme/svc", "--branch", "feat"), ("set", "acme/svc", "sdk", *changes)):
                 code, _, err = _cli()("specialists", *argv, "--json")
                 self.assertEqual(code, 0, f"an omitted flag is not one: {err}")

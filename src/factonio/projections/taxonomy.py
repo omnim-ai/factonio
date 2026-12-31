@@ -21,7 +21,7 @@ CATEGORIES: tuple[tuple[str, str], ...] = (
 )
 IMPORTANCES: tuple[str, ...] = ("routine", "key", "attention")
 TONES: tuple[str, ...] = ("ok", "bad", "warn", "info", "muted")
-HUMAN_ACTORS = frozenset({"human", "cli"})
+HUMAN_ACTORS = frozenset({"human", "cli", "owner"})
 OVERRIDE_PREFIX = "override_"
 # `evidence.decision_kind` of rows written by `POST /v2/trail/decisions`: notes and corrections never demand attention.
 NON_ENACTING_KINDS = frozenset({"note", "correction"})
@@ -53,10 +53,8 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("start_workstream", "Workstream started", "lifecycle", "key"),
     DecisionType("workstream_board", "Workstream board recorded", "lifecycle", "routine"),
     DecisionType("workstream_completed", "Workstream completed", "lifecycle", "key"),
-    DecisionType("close_workstream", "Workstream closed", "lifecycle", "key"),
     DecisionType("archive_workstream", "Workstream archived", "lifecycle", "key"),
-    DecisionType("pause_workstream", "Workstream paused", "lifecycle", "key"),
-    DecisionType("resume_workstream", "Workstream resumed", "lifecycle", "key"),
+    DecisionType("observation.recorded", "Workstream action", "lifecycle", "key"),
     DecisionType("spawn_build", "Build spawned", "lifecycle", "routine", ("spawn_implement",)),
     DecisionType("spawn_verify", "Verification spawned", "lifecycle", "routine"),
     DecisionType("spawn_design", "Design spawned", "lifecycle", "routine"),
@@ -120,6 +118,7 @@ INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
     ("specialist_rejection", "Specialist rejection"), ("retry_assessment", "Retry assessment"),
     ("plan_decision", "Plan approval"), ("merge_only_limit", "Merge-only limit"), ("decision", "Owner question"),
+    ("stuck", "Action delayed"),
 )
 MERGE_STATES: tuple[tuple[str, str], ...] = (  # a unit's served ``merge_state`` (`workstream_units.merge_state`)
     ("not_started", "Not started"), ("checking", "Checking"), ("held", "Held"), ("ready", "Ready to merge"),

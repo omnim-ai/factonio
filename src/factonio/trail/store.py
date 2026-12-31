@@ -591,6 +591,17 @@ def open_store(path: Path, *, create: bool = False) -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def board_claim(workstream: str) -> Iterator[sqlite3.Connection]:
+    """Keep the board origin and live Trail facts fixed until the ledger append commits."""
+    with store_errors(workstream):
+        conn = connect()
+    with closing(conn):
+        with store_errors(workstream):
+            conn.execute("BEGIN IMMEDIATE")
+        yield conn  # board and ledger failures are not Trail failures
+
+
 def connect(db_path: Optional[Path] = None, *, retry: bool = True, create: bool = False) -> sqlite3.Connection:
     """Open an existing trail store with WAL, busy timeout, and FK enforcement (`open_store`; ``create=True``:
     creating it if needed). Only Workstream start creates `trail.db`, through `bootstrap_store`.

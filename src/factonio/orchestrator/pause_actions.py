@@ -1,7 +1,7 @@
 """Owner action: pause one Workstream (`hermes factonio pause`), and what pause and resume share.
 
-Pause runs only when the owner asks; nothing finishes, retries or repairs it in the background. It reads its
-evidence, links every queued Card under one hold Card on its board, then records its row on the existing Trail, which
+Anyone except a worker can ask for a pause. Nothing finishes, retries or repairs it in the background. It reads its
+evidence, links every queued Card under one hold Card on its board, then records the pause in the ledger, which
 closes the Card creation gate: a Card the dispatcher starts before its link is reported running, and any failure
 before the row commits gets the hold undone. Resume is `orchestrator.pause_resume`. A ``state_unknown`` refusal
 before anything changed is raised (`StateUnknown`): the CLI entry point renders it for every command.
@@ -14,18 +14,19 @@ from typing import Any, Mapping, Optional
 
 from ..foundation.store_kanban import CardStateUnknown, WorkstreamOnOtherBoard, board_file, open_board, owner_action
 from ..foundation.vocabulary import PAUSE_WORKSTREAM_DECISION, StateUnknown
-from ..trail import new_decision_id
-from ..trail.pause import pause_row, require_writable
+from ..ledger import new_id as new_decision_id
+from ..trail.pause import require_writable
 from ..trail.store import store_errors
+from .pause_history import forge_rows
 from .pause import (
     board_errors,
     board_lock,
     claimed_board,
     ensure_hold,
-    forge_rows,
     held_ids,
     hold_cards,
     on_pause_board,
+    pause_row,
     read_state,
     recorded_board,
     row_board,
@@ -35,15 +36,15 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
-from .pause_owner import (archived_refusal, decision_why, pending_on_board, preflight, record_pause_once, refused,
+from .pause_owner import (archived_refusal, decision_why, pending_on_board, preflight, commit_hold, refused,
                           repo_slug, unknown_workstream)
 
 # --- pause -----------------------------------------------------------------------------------------------------------
 
-def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", board: Optional[str] = None
+def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "owner", board: Optional[str] = None
                      ) -> dict[str, Any]:
-    """Pause one Workstream at its next transition (owner-only, idempotent): hold every queued Card under one hold
-    Card, then record ``pause_workstream``. Running Cards finish; Factonio creates no Card for it. On a paused
+    """Pause one Workstream at its next transition (any caller, idempotent): hold every queued Card under one hold
+    Card, then record the pause in the ledger. Running Cards finish; Factonio creates no Card for it. On a paused
     Workstream it records nothing and holds every queued Card not yet held. Returns ``{ok, workstream, paused,
     already_paused, decision_id, running, held, pending_decisions, forge_operations}``, ``running`` and ``held`` read
     from the board after the hold; raises `StateUnknown` when the board or the Decision Trail cannot be read or
@@ -117,7 +118,7 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     another board is refused. Every Trail read comes before the hold, and the hold comes before the row, so a
     dispatcher tick never starts a Card that was queued when the row committed. Once the state is known, an archived
     Workstream is refused before any hold."""
-    state = read_state(conn, workstream)
+    state = read_state(conn, workstream, finishing=actor == "owner")  # until then nothing moves: owner decision d_e3fe0486b8cd
     if (archive := archived_refusal(conn, workstream)) is not None:
         return archive
     row = state["decision"]
@@ -136,7 +137,7 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     active = str(row["id"]) if state["paused"] else None
     evidence, repo = _pause_evidence(workstream, board, active)  # every Trail read before the hold changes anything
     if not state["paused"]:
-        return _first_pause(conn, workstream, why, actor, new_decision_id(), evidence, repo)
+        return _first_pause(conn, workstream, why, actor, state.get("interrupted") or new_decision_id(), evidence, repo)
     try:
         with board_errors(workstream), owner_action(workstream, str(row["id"])):
             link_errors = hold_cards(conn, workstream, str(row["id"]))
@@ -152,8 +153,7 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
 
 def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str, decision_id: str,
                  evidence: Mapping[str, Any], repo: str) -> dict[str, Any]:
-    """Hold, re-read the board and append the first pause's row, named ``decision_id``, to the existing Trail (never
-    created). Every failure after the hold Card exists and before the row commits takes `undo_first_hold`."""
+    """Hold, re-read the board and append the pause to the ledger. Undo the first hold if the append fails."""
     hold: Optional[str] = None
     stage = "holding the queued Cards on the board kanban.db"
     try:
@@ -162,8 +162,8 @@ def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], 
             link_errors = hold_cards(conn, workstream, decision_id)
         stage = "reading the board kanban.db after the hold"
         report = {**evidence, **_held_now(conn, workstream, link_errors)}
-        stage = "recording the pause in the Decision Trail trail.db"
-        row, written = record_pause_once(
+        stage = "recording the pause in the ledger"
+        row, written = commit_hold(
             PAUSE_WORKSTREAM_DECISION, workstream=workstream, actor=actor, repo=repo,
             why=decision_why(f"Paused workstream {workstream}", why), evidence=report, result="paused", row_id=decision_id,
             claim=lambda trail: claimed_board(trail, workstream, evidence["board"]))

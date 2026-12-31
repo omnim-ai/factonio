@@ -162,23 +162,23 @@ class TestOverlapRebasePolicyRegistry(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             self.assertNotIn("overlap_rebase_policy", _store(home)["acme-sample"])
-            res = update_repo("acme-sample", overlap_rebase_policy=" Conflicts_Only ")
+            res = update_repo("acme-sample", actor="human", overlap_rebase_policy=" Conflicts_Only ")
             self.assertEqual(
                 (res["repo"]["overlap_rebase_policy"], res["updated_fields"]),
                 ("conflicts_only", ["overlap_rebase_policy"]),
             )
             first = _store(home)
-            update_repo("acme-sample", overlap_rebase_policy="conflicts_only")
+            update_repo("acme-sample", actor="human", overlap_rebase_policy="conflicts_only")
             self.assertEqual(_store(home), first)
             for clear in (None, "inherit", "INHERIT"):
                 with self.subTest(clear=clear):
-                    update_repo("acme-sample", overlap_rebase_policy="strict")
-                    update_repo("acme-sample", overlap_rebase_policy=clear)
+                    update_repo("acme-sample", actor="human", overlap_rebase_policy="strict")
+                    update_repo("acme-sample", actor="human", overlap_rebase_policy=clear)
                     self.assertNotIn("overlap_rebase_policy", _store(home)["acme-sample"])
                     cleared = _store(home)
-                    update_repo("acme-sample", overlap_rebase_policy=clear)
+                    update_repo("acme-sample", actor="human", overlap_rebase_policy=clear)
                     self.assertEqual(_store(home), cleared)
-            update_repo("acme-sample", overlap_rebase_policy="strict")
+            update_repo("acme-sample", actor="human", overlap_rebase_policy="strict")
             before = _store(home)
             for bad in ("", "  ", "default", "loose", 1, True, ["strict"], {"v": "strict"}):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -368,7 +368,7 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
                     self.assertFalse(gate["ready_to_merge"])
             from factonio.repos import update_repo
 
-            update_repo("acme-sample", overlap_rebase_policy=None)
+            update_repo("acme-sample", actor="human", overlap_rebase_policy=None)
             _write_root_config(home, CORRUPT_CONFIGS[1])
             gate = self._gate(repo)
             self.assertEqual((gate["overlap_rebase_policy"], gate["blocker_category"]), ("strict", "conflicts"))
@@ -530,7 +530,7 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
 class TestOverlapRebasePolicyAdapters(unittest.TestCase):
     def test_cli_add_update_list_and_errors(self):
         with isolated_hermes_home() as home:
-            run = _cli()
+            run = _cli(owner=True)
             local = home / "dev" / "sample"
             (local / ".git").mkdir(parents=True)
             with mock.patch("factonio.repos.inspect_github_repo", return_value={
@@ -587,7 +587,7 @@ class TestOverlapRebasePolicyAdapters(unittest.TestCase):
     def test_cli_invalid_policy_exits_1_without_writes_or_gh(self):
         with isolated_hermes_home() as home:
             _register(home, overlap_rebase_policy="conflicts_only")
-            run = _cli()
+            run = _cli(owner=True)
             fresh = home / "dev" / "fresh"
             for bad in ("", "  ", "default", "loose", "bogus"):
                 for as_json in ("", "before", "after"):

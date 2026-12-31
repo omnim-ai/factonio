@@ -779,6 +779,7 @@ class ScopeRead(NamedTuple):
     focus: Optional[FocusRead] = None  # chat ``focus_session``'s scope from the same read, when one is given
     versions: tuple[tuple[str, Hashable], ...] = ()  # ``(name, memo version)`` of each of ``views``: equal, same views
     mark: Optional[Watermark] = None  # the watermark the read was taken at (before any of its store reads)
+    stuck: tuple[dict[str, Any], ...] = ()  # overdue actions without a live Workstream
 
 
 def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
@@ -931,12 +932,13 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
                 names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
                 fp, lin = mark.fingerprints(), mark.lineage()
-                extra = (fp["c"], fp["r"], fp["e"], lin["ki"], lin["ti"], paths, roots)
+                shared, local = ledger.view_anchors(names_all) if fp["e"] != ABSENT else (None, {})
+                extra = (fp["c"], fp["r"], shared, lin["ki"], lin["ti"], paths, roots)
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(audited), spec_inputs(names_all)
                 gate_tokens, gate_reads = owner_gate_reads.gate_tokens(
                     names_all, registry, owner_gate_reads.load_questions(tconn, registry))
                 bases: dict[str, Hashable] = {
-                    n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
+                    n: (versions[n], *anchors[n], (*extra, local.get(n)), json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
                         json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n])
                     for n in names_all}
                 grained, published = _grain_versions(bases, grain), publish_bases.load(registry)
@@ -978,11 +980,12 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
         specialists.record_reviews(name, based[name], final[name], done)
         publish_bases.record(name, grained[name], based[name], fresh_views[name], published)
     specialists.keep_rosters(lin["ti"] + fp["e"], mark.t, lin["ta"], index)  # `lin["ta"]`: `trail_anchor` of ``mark.t``
+    stuck = []
     if fp["e"] != ABSENT:
         cached, final = dict(cached), dict(final)
-        ledger.overlay_questions(cached, final, {"status": "needs_you", "status_label": STATUS_LABELS["needs_you"],
-                                                 "tone": STATUS_TONES["needs_you"], "status_reason": None})
+        stuck = ledger.overlay_questions(cached, final, {"status": "needs_you", "status_label": STATUS_LABELS["needs_you"],
+                                                         "tone": STATUS_TONES["needs_you"], "status_reason": None})
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,
-                     tuple((n, final[n]) for n in names if n in cached), mark)
+                     tuple((n, final[n]) for n in names if n in cached), mark, tuple(stuck))

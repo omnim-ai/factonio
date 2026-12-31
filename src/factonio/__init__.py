@@ -93,6 +93,12 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return publish(*args)
 
+    def _record_command(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        from .orchestrator.decisions import record_command
+
+        return record_command(*args, **kwargs)
+
+    host_bindings.record_command = _record_command
     host_bindings.submit_publication = _submit_publication
     defer_adapters(_load_adapters)
     register_card_gate(_card_refusal, _record_board)
@@ -120,7 +126,7 @@ ORCHESTRATOR_PROMPT_SECTION = """## Factonio Software Factory
 Factonio delivers Changes into registered Repositories through Phases: Define, optional Design (Claude Design or pure-Hermes), Build, and isolated Verify on the headless `factonio` worker profile.
 
 - For Repository work through Factonio, load `factonio:orchestrator` via `skill_view(name="factonio:orchestrator")` for the full workflow.
-- Register a Repository with `factonio_add_repo` (or `hermes factonio add <repo> --forge <forge>`); change its merge_method, max_retries (Retry limit), default_branch or design_provider with `factonio_update_repo`. Policy fields (merge_policy, publish_policy, default_rigor, ...) are owner-only: `hermes factonio update <repo>` or the Dashboard.
+- `factonio_add_repo` registers. `factonio_update_repo` edits merge_method, default_branch or design_provider. Policies including Retry need the owner (`hermes factonio update`), as does resume. Workers cannot pause.
 - Start a Workstream with `factonio_start`, spawn Design with `factonio_spawn_design` for UI work (or on request), fan out parallel Build Units in Worktrees with `factonio_spawn_build`, and always Verify with `factonio_spawn_verify`: zero-LLM Mechanical Verification (Harness, Formal Check, CI pre-gate per `gate_verify_on_ci` `auto|always|never`) fails fast before AI Verification: parallel Code Check and Behavior Check (mutually exclusive inputs) that never repeat its checks.
 - Merge Gate: before calling a Change ready or landing it, check live HEAD and CI via `factonio_change_gate`; land with `factonio_land_change` only when CI and both Verdicts pass; `merge_policy: ask` needs a one-shot human approval of that exact Change and SHA (or the owner's `hermes factonio land-change`).
 - `publish_policy: ask`: local-only Build. After `factonio_spawn_verify(branch=..., head_sha=...)` passes, call `factonio_publish_change`, show its `directive` and end the turn. Only the owner's Publish answer sends the change.

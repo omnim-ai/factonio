@@ -385,8 +385,11 @@ class TestUpdateRepoTrail(_Base):
     def test_each_surface_records_one_row_with_its_actor_and_field_names_only(self):
         from factonio.repos import update_repo
 
-        update_repo(REPO, merge_policy="auto", max_retries=4)
-        code, _ = _cli("--json", "update", REPO, "--merge-policy", "ask")
+        from factonio import ledger
+        from tests._repo_fixtures import _cli as terminal
+
+        update_repo(REPO, merge_policy="auto", max_retries=4, actor="human")
+        code, _, _ = terminal(owner=True)("--json", "update", REPO, "--merge-policy", "ask")
         self.assertEqual(code, 0)
         self.assertEqual(_tool("factonio_update_repo")({"repo": REPO, "design_provider": "off"})["updated_fields"],
                          ["design_provider"])
@@ -394,15 +397,17 @@ class TestUpdateRepoTrail(_Base):
         self.assertEqual(r.status_code, 200, r.text)
         rows = _rows("update_repo")
         self.assertEqual([(row["actor"], row["evidence"]) for row in rows], [
-            ("orchestrator", {"updated_fields": ["max_retries", "merge_policy"], "repo": REPO}),
-            ("cli", {"updated_fields": ["merge_policy"], "repo": REPO}),
             ("orchestrator", {"updated_fields": ["design_provider"], "repo": REPO}),
-            ("human", {"updated_fields": ["generated_rebuild_command"], "repo": REPO}),
         ])
+        events = ledger.commands(["policy"], ["repo:acme-sample"])
+        self.assertEqual([(e.actor, e.data["field"]) for e in reversed(events)], [
+            ("owner", "max_retries"), ("owner", "merge_policy"), ("owner", "merge_policy"),
+            ("owner", "generated_rebuild_command")])
+        self.assertEqual([e.data["new"] for e in reversed(events) if e.data["field"] == "merge_policy"], ["auto", "ask"])
         for row in rows:
             self.assertEqual((row["phase"], row["result"], row["repo_slug"], row["workstream"]), ("gate", "updated", "acme-sample", ""))
-        self.assertEqual(rows[0]["why"], "Updated repository settings: max_retries, merge_policy")
-        self.assertNotIn("secret-gen", json.dumps(rows))
+        self.assertEqual(rows[0]["why"], "Updated repository settings: design_provider")
+        self.assertNotIn("secret-gen", json.dumps([rows, [e.data for e in events]]))
         self.assert_audit_has_no_gate_loosening()
 
     def test_refused_unconfirmed_and_failed_updates_write_no_row(self):
@@ -425,6 +430,8 @@ class TestUpdateRepoTrail(_Base):
             update_repo(REPO)
         self.assertNotEqual(_cli("--json", "update", REPO, "--max-fix-rounds", "0")[0], 0)
         self.assertEqual((self.home / "plugin-data" / "factonio" / "repos.json").read_bytes(), before)
+        from factonio import ledger
+        self.assertEqual(ledger.commands(["policy"]), [])
         self.assertEqual(_rows("update_repo"), [])
 
 

@@ -395,7 +395,7 @@ class _Landing:
     def update(self, **fields: Any) -> None:
         from factonio.repos import update_repo
 
-        update_repo(self.repo, **fields)
+        update_repo(self.repo, actor="human", **fields)
 
     @contextlib.contextmanager
     def live(self, source: str, base: str, default: str, merged_base: Optional[str] = None) -> Iterator[Any]:

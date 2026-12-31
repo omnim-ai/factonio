@@ -211,7 +211,7 @@ class TestRepoPublishPolicy(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_stub(home, merge_policy="ask")
-            res = update_repo("acme/sample", publish_policy="ASK")
+            res = update_repo("acme/sample", publish_policy="ASK", actor="human")
             self.assertEqual(res["updated_fields"], ["publish_policy"])
             stored = _store(home)["acme-sample"]
             self.assertEqual((stored["publish_policy"], stored["merge_policy"]), ("ask", "ask"))
@@ -702,7 +702,7 @@ class TestPublishPr(unittest.TestCase):
 
 
 def _run_cli(*argv: str) -> tuple[int, str, str]:
-    return _cli()(*argv)
+    return _cli(owner=True)(*argv)
 
 
 class TestPublishToolAndCli(unittest.TestCase):

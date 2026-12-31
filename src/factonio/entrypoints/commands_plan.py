@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
 from ..foundation.vocabulary import PLAN_APPROVAL_POLICIES
-from ..verification.decision_host import INTENT_PREFIX_CHARS, Terms, caller_verdict, intent_digest
+from ..verification.decision_host import INTENT_PREFIX_CHARS, Terms, intent_digest
 from .commands_common import emit_error_and_exit, emit_json
 
 ACTIONS = ("review", "status", "policy")
@@ -37,13 +37,9 @@ def build_plan_parser(p: Any) -> Any:
 def _require_owner(what: str, as_json: bool) -> tuple[Any, Any]:
     """The owner's ``(caller, support)`` facts; anyone else is refused here."""
     from ..runtime import decision_host as dh
-    from .commands_decision_host import cli_caller
+    from .commands_decision_host import owner_caller
 
-    caller, support = cli_caller(as_json), dh.support()
-    verdict = caller_verdict(caller, support)
-    if not verdict.allowed:
-        emit_error_and_exit(f"{what} is owner-only. {verdict.reason}", as_json)
-    return caller, support
+    return owner_caller(as_json, what=what), dh.support()
 
 
 def _show(text: str, display: TextIO, as_json: bool) -> None:

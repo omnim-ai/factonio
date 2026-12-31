@@ -2,7 +2,7 @@
 
 Resume runs only when the owner asks; nothing finishes, retries or repairs it in the background. It recomputes
 everything from the live board and the Decision Trail every time it runs and never reads a stored plan. It records its
-one ``resume_workstream`` row first, result ``resuming`` and the plan as intent (owner decisions d_a94f36af5537,
+one resume event first, result ``resuming`` and the plan as intent (owner decisions d_a94f36af5537,
 d_0c058598037f), then (re)creates the pause's hold Card if it is
 missing, archives every unfinished Verify Card created before it, and starts one fresh full round per due Unit (from
 recorded Build heads and targets, completed rounds and land records) as children of the hold Card, verifying each
@@ -76,7 +76,7 @@ from .pause import (
 )
 from .pause_owner import (
     archived_refusal, canonical_repo, decision_why, landed_changes, pending_decisions, preflight, published_changes,
-    record_pause_once, refused, repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
+    commit_hold, refused, repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
 )
 
 def _pending_decisions(workstream: str, board: Optional[str]) -> int:
@@ -351,12 +351,12 @@ def _after_release(conn: sqlite3.Connection, workstream: str, pause_id: str, res
 # --- resume ----------------------------------------------------------------------------------------------------------
 
 
-def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", board: Optional[str] = None
+def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "owner", board: Optional[str] = None
                       ) -> dict[str, Any]:
     """Resume one paused Workstream from the state it is in now (owner-only, exactly once).
 
     Reads the board and the Decision Trail afresh and raises `StateUnknown` (still paused, nothing changed) when
-    any fact cannot be read. Records its one ``resume_workstream`` row first (`_record_resume`: ``resuming``, the plan
+    any fact cannot be read. Records its one resume event first (`_record_resume`: ``resuming``, the plan
     as intent), committed to the existing Trail, before it creates, archives or releases anything (a Trail that
     refuses the row raises `StateUnknown` with nothing changed). Then it (re)creates the pause's hold Card, archives every unfinished Verify Card created before it and
     every done Card of a round it replaces, starts one fresh full round per due Unit at its recorded head under the
@@ -435,7 +435,7 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
 
 def _record_resume(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any], why: Optional[str], actor: str,
                    board: Optional[str]) -> Mapping[str, Any]:
-    """Commit the one ``resume_workstream`` row of pause ``row`` (owner decision d_0c058598037f), result
+    """Commit the one resume event of pause ``row`` (owner decision d_0c058598037f), result
     ``resuming`` and keyed ``resume:<pause decision id>``, before anything is archived, created, released or
     unblocked. Its evidence is the plan as intent, never what was done: the outcome is the run's Cards, each linked
     to this decision, and the hold Card the finished resume completes. A re-run finds the row and never rewrites it."""
@@ -445,7 +445,7 @@ def _record_resume(workstream: str, row: Mapping[str, Any], plan: Mapping[str, A
               "unblock": list(plan["unblock"])}
     evidence = {"pause_decision_id": pause_id, "board": row_board(row) or board, "intent": intent,
                 "pending_decisions": plan["pending_decisions"], "next_steps": list(plan["next_steps"])}
-    resume, _ = record_pause_once(RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
+    resume, _ = commit_hold(RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
                                   repo=repo_slug(workstream), why=decision_why(f"Resuming workstream {workstream}", why),
                                   evidence=evidence, result=RESUMING_RESULT, idempotency_key=f"resume:{pause_id}")
     return resume

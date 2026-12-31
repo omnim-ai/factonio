@@ -234,7 +234,7 @@ class TestGoingOn(QuestionCase):
             self.assertEqual(self.w.press(self.option("allow"))[0], 201)
             self.w.tick()
             self.assertEqual(told, [], "a paused Workstream is not set going by an answer")
-            self.assertEqual(self.w.owner("resume", self.j.id)["exit"], 0)
+            self.assertEqual(self.w.owner_types("resume", self.j.id)["exit"], 0)
             self.w.tick()
         self.assertEqual(len(told), 1)
 
@@ -244,11 +244,13 @@ class TestGoingOn(QuestionCase):
         self.j.build()
         self.j.review()
         self.assertTrue(self.j.land()["merged"])
-        self.assertTrue(self.w.owner("done", self.j.id)["done"])
+        self.assertTrue(self.w.owner_types("done", self.j.id)["done"])
+        finished = [e.id for e in ledger.read(self.j.id)]
+        self.assertEqual(finished[0], asked)
         self.assertEqual((self.items(), self.w.waiting(), self.j.shown()["status"]), ([], [], "done"))
         self.assertEqual(self.w.press(allow)[0], 409, "an old screen cannot answer for finished work")
         self.refused(self.ask(question="And one more?"), "finished")
-        self.assertEqual([e.id for e in ledger.read(self.j.id)], [asked], "nothing was added, not even the refused question")
+        self.assertEqual([e.id for e in ledger.read(self.j.id)], finished, "nothing was added, not even the refused question")
         self.assertEqual(self.w.owner("questions")["questions"], [])
         self.assertEqual(self.w.tool("factonio_ask_owner", workstream=self.j.id, status=asked)["state"], "finished")
 

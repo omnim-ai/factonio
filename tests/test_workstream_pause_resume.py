@@ -130,7 +130,7 @@ class TestReleaseOnlyWithTheHold(unittest.TestCase):
             second = _cli("resume", WS)
             self.assertEqual((second["rc"], second["ok"], second["already_resumed"]), (0, True, False))
             self.assertEqual((_status(ctx["stopped"]), _status(ctx["queued"]), _open_holds()), ("ready", "ready", []))
-            self.assertEqual(len(_rows("resume_workstream")), 1)
+            self.assertEqual(len(_rows("resume")), 1)
 
     def test_the_pause_output_and_the_cli_guide_state_the_external_unblock_limit(self):
         from factonio.entrypoints.commands import handle_cli, setup_parser
@@ -347,7 +347,7 @@ class TestTheHoldMarksAFinishedResume(unittest.TestCase):
             with _commit_denied():
                 res = _cli("resume", WS)
             self.assertEqual((res["rc"], res["ok"], res["blocked_by"]), (1, False, "state_unknown"))
-            self.assertEqual((_open_holds(), _rows("resume_workstream"), _verify_cards()), ([], [], []))
+            self.assertEqual((_open_holds(), _rows("resume"), _verify_cards()), ([], [], []))
 
     def test_a_hold_archived_after_an_interrupted_resume_keeps_it_unfinished(self):
         from hermes_cli import kanban_db as kb
@@ -363,7 +363,7 @@ class TestTheHoldMarksAFinishedResume(unittest.TestCase):
             res = _cli("resume", WS)
             self.assertEqual((res["ok"], res["already_resumed"]), (True, False), res)
             self.assertEqual(_lanes(), [("[verify:behavior]", "ready"), ("[verify:code]", "ready")])
-            self.assertEqual((_open_holds(), len(_rows("resume_workstream")), _paused_status()), ([], 1, False))
+            self.assertEqual((_open_holds(), len(_rows("resume")), _paused_status()), ([], 1, False))
 
 
 class TestResumeVerifiesTheRecordedCommit(unittest.TestCase):
@@ -440,7 +440,7 @@ class TestTargetsFromStructuredFacts(unittest.TestCase):
             res = _cli("resume", WS)
             self.assertEqual((res["rc"], res["blocked_by"]), (1, "state_unknown"))
             self.assertIn(f"build {build} recorded no target", res["error"])
-            self.assertEqual((_rows("resume_workstream"), _paused_status()), ([], True))
+            self.assertEqual((_rows("resume"), _paused_status()), ([], True))
 
     def test_an_unscoped_restack_of_the_same_change_moves_the_recorded_head(self):
         from factonio.orchestrator import pause_resume as R
@@ -599,7 +599,7 @@ class TestFinalPlanUnknown(unittest.TestCase):
             late_head = _branch(repo, "gone", "g.txt")  # the evidence is repaired: the branch resolves
             second = _cli("resume", WS)
             self.assertEqual((second["rc"], second["ok"], second["paused"]), (0, True, False), second)
-            self.assertEqual((_status(queued), _open_holds(), len(_rows("resume_workstream"))), ("ready", [], 1))
+            self.assertEqual((_status(queued), _open_holds(), len(_rows("resume"))), ("ready", [], 1))
             with _board() as conn:  # one round per Build at its own head: no duplicate lane
                 bodies = [(c["title"].split()[0], kb.get_task(conn, c["id"]).body or "") for c in _verify_cards()]
             self.assertEqual(sorted((lane, head in body, late_head in body) for lane, body in bodies), [
@@ -643,7 +643,7 @@ class TestOneIncompleteResult(unittest.TestCase):
             self.assertEqual((res["rc"], res["ok"], res["paused"], res["resume_incomplete"], res["blocked_by"]),
                              (1, False, True, True, "state_unknown"))
             self.assertIn("archiving the unfinished Verify Cards failed", res["error"])
-            self.assertEqual((_status(earlier), len(_rows("resume_workstream"))), ("ready", 1))
+            self.assertEqual((_status(earlier), len(_rows("resume"))), ("ready", 1))
             self.assertTrue(_cli("resume", WS)["ok"])
 
     def test_a_required_reviewer_that_was_not_created_is_named_with_its_cause(self):
@@ -758,7 +758,7 @@ class TestResumeRecordsFirstAsIntent(unittest.TestCase):
                     first = _cli("resume", WS)
                 self.assertEqual((first["rc"], first["ok"], first["paused"], first["resume_incomplete"]),
                                  (1, False, True, True), first)
-                [row] = _rows("resume_workstream")
+                [row] = _rows("resume")
                 self.assertEqual((row["result"], row["evidence"]["pause_decision_id"]), ("resuming", ctx["decision"]))
                 self.assertFalse({"released", "invalidated", "started", "unblocked"} & set(row["evidence"]))
                 self.assertEqual(sorted(row["evidence"]["intent"]), ["archive", "release", "start", "unblock"])
@@ -771,7 +771,7 @@ class TestResumeRecordsFirstAsIntent(unittest.TestCase):
                 second = _cli("resume", WS)
                 self.assertEqual((second["rc"], second["ok"], second["paused"], second["decision_id"],
                                   second["resume_decision_id"]), (0, True, False, row["id"], row["id"]), second)
-                self.assertEqual(_rows("resume_workstream"), [row])  # the same row, never rewritten
+                self.assertEqual(_rows("resume"), [row])  # the same row, never rewritten
                 self.assertEqual((_paused_status(), pause_snapshot(WS), _status(ctx["queued"])),
                                  (False, None, "ready"))
                 self.assertEqual(sorted(self._linked(row["id"])), sorted(c["card_id"] for c in second["started"]))
@@ -829,7 +829,7 @@ class TestPauseEvidenceListsSentOperations(unittest.TestCase):
             with mock.patch.object(kb, "complete_task",
                                    side_effect=lambda c, t, **kw: False if t == hold else real(c, t, **kw)):
                 self.assertTrue(_cli("resume", WS)["resume_incomplete"])
-            self.assertEqual(len(_rows("resume_workstream")), 1)
+            self.assertEqual(len(_rows("resume")), 1)
             self.assertEqual((pause_snapshot(WS) or {}).get("forge_operations"), sent)
             self.assertEqual(_cli("pause", WS)["forge_operations"], sent)
             self.assertTrue(_cli("resume", WS)["ok"])

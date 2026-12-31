@@ -60,9 +60,8 @@ def _bytes(home: Path) -> dict[str, bytes]:
 
 def _closures(home: Path) -> Counter[str]:
     """The Done decisions by Workstream."""
-    with contextlib.closing(sqlite3.connect(_trail_db(home))) as conn:
-        col = "workstream" if any(r[1] == "workstream" for r in conn.execute("PRAGMA table_info(decisions)")) else "epic"
-        return Counter(r[0] for r in conn.execute(f"SELECT {col} FROM decisions WHERE decision = 'close_workstream'"))
+    from factonio import ledger
+    return Counter(event.stream for event in ledger.commands(["done"]))
 
 
 def _forge(workstream: str, number: int, state: str) -> None:
@@ -134,9 +133,10 @@ class TestConfirm(Owner):
             self.assertEqual(set(self.outcomes(self.confirm(review)).values()), {("done", None)})
             self.assertEqual(_closures(home), Counter({"ws-done": 1, "ws-fin": 1, **dict.fromkeys(NAMES, 1)}))
             for name in NAMES:
-                [row] = [r for r in trail.query_decisions(workstream=name) if r["decision"] == "close_workstream"]
-                self.assertEqual((row["actor"], row["phase"], row["result"], row["repo_slug"], row["evidence"]["card_ids"]),
-                                 ("human", "merge", "done", "acme-api", [f"t_{name}"]))
+                from factonio import ledger
+                [row] = ledger.commands(["done"], [name])
+                self.assertEqual((row.actor, row.type, row.data["kind"], row.data["repo"], row.data["card_ids"]),
+                                 ("owner", "decision.made", "done", "acme/api", [f"t_{name}"]))
             active = self.client.get(f"{API}/v2/work/active").json()
             self.assertEqual([g["count"] for g in active["groups"] if g["kind"] == "finished"], [0])
             done = self.client.get(f"{API}/v2/work/all", params={"status": "done"}).json()
@@ -214,7 +214,7 @@ class TestChangedSince(Owner):
         from factonio import orchestrator
 
         def pause(_home: Path) -> None:
-            self.assertTrue(orchestrator.pause_workstream("fin-b", actor="human")["ok"])
+            self.assertTrue(orchestrator.pause_workstream("fin-b", actor="owner")["ok"])
 
         self.after(pause, "changed", "It is paused.")
 
@@ -328,17 +328,17 @@ class TestStoresAndRaces(Owner):
             self.assertTrue(self.confirm(self.review())["complete"])
 
     def test_a_change_after_the_review_was_checked_and_before_the_targets_own_transaction(self) -> None:
-        real = workstream_done.log_decision_once
+        real = workstream_done.board_claim
         for change, outcome in ((lambda home: _insert(home, "fin-b", [_build("t_race", None, status="todo")]), "refused"),
                                 (lambda _home: trail.log_decision("note", workstream="fin-b", why="Wait."), "changed")):
             with self.subTest(outcome=outcome), self.store() as home:
                 def raced(*args: Any, change: Any = change, **kw: Any) -> Any:
-                    if kw["workstream"] == "fin-b":
+                    if args[0] == "fin-b":
                         change(home)
                     return real(*args, **kw)
 
                 review = self.review()
-                with mock.patch.object(workstream_done, "log_decision_once", raced):
+                with mock.patch.object(workstream_done, "board_claim", raced):
                     said = self.outcomes(self.confirm(review))
                 self.assertEqual(said.pop("fin-b")[0], outcome)
                 self.assertEqual(set(said.values()), {("done", None)})

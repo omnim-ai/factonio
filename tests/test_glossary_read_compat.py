@@ -773,7 +773,7 @@ class TestRegistryAlias(unittest.TestCase):
             for kwargs, expected in (({"max_retries": 5}, 5), ({"merge_method": "rebase"}, 9)):
                 with self.subTest(kwargs=kwargs):
                     _seed_legacy(home)
-                    res = update_repo("acme/sample", **kwargs)
+                    res = update_repo("acme/sample", actor="human", **kwargs)
                     self.assertEqual(res["updated_fields"], sorted(kwargs))
                     entry = _entry(home)
                     self.assertEqual(entry["max_retries"], expected)
@@ -822,7 +822,7 @@ class TestRegistryAlias(unittest.TestCase):
 
         self.assertIn("max_retries", EDITABLE_REPO_FIELDS)
         self.assertNotIn("max_fix_rounds", EDITABLE_REPO_FIELDS)
-        self.assertEqual(AGENT_EDITABLE_REPO_FIELDS, ("merge_method", "max_retries", "default_branch", "design_provider"))
+        self.assertEqual(AGENT_EDITABLE_REPO_FIELDS, ("merge_method", "default_branch", "design_provider"))
 
 
 def _tools() -> dict[str, dict[str, Any]]:
@@ -853,8 +853,7 @@ class TestAgentToolAlias(unittest.TestCase):
         self.assertNotIn("factonio_spawn_implement", tools)
         for name in ("factonio_add_repo", "factonio_update_repo"):
             props = tools[name]["schema"]["parameters"]["properties"]
-            self.assertEqual(props["max_retries"]["type"], "integer")
-            self.assertEqual(props["max_retries"]["minimum"], 1)
+            self.assertNotIn("max_retries", props)
             self.assertNotIn("max_fix_rounds", props)
             self.assertNotIn("max_fix_rounds", json.dumps(tools[name]["schema"]))
 
@@ -863,12 +862,11 @@ class TestAgentToolAlias(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             _seed_legacy(home)
-            res = _call(tools, "factonio_update_repo", {"repo": "acme/sample", "max_retries": 4})
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(res["updated_fields"], ["max_retries"])
-            self.assertEqual(_entry(home)["max_retries"], 4)
-            self.assertNotIn("max_fix_rounds", _entry(home))
             before = _store_bytes(home)
+            res = _call(tools, "factonio_update_repo", {"repo": "acme/sample", "max_retries": 4})
+            self.assertFalse(res["ok"], res)
+            self.assertIn("Owner-only field(s) max_retries", res["error"])
+            self.assertEqual(_store_bytes(home), before)
             cases = [{key: bad} for key in ("max_retries", "max_fix_rounds") for bad in INVALID]
             cases += [{"max_fix_rounds": 4}, {"max_fix_rounds": 4, "max_retries": 4}]
             for extra in cases:
@@ -896,8 +894,9 @@ class TestAgentToolAlias(unittest.TestCase):
         }):
             res = _call(tools, "factonio_add_repo",
                         {"repo": "acme/sample", "local_path": str(_local(home)), "clone": False, "max_retries": 2})
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(_entry(home)["max_retries"], 2)
+            self.assertFalse(res["ok"], res)
+            self.assertIn("Owner-only field(s) max_retries", res["error"])
+            self.assertFalse(_store_path(home).exists())
 
     def test_tool_copy_uses_glossary_terms(self):
         def texts(node: Any) -> list[str]:
@@ -930,7 +929,8 @@ class _Cli:
     def __call__(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        from tests._repo_fixtures import owner_terminal
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), owner_terminal():
             try:
                 self.entry["handler_fn"](self.parser.parse_args(list(argv)))
             except SystemExit as exc:

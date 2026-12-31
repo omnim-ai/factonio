@@ -41,7 +41,8 @@ def _cli(*argv: str) -> dict[str, Any]:
     setup_parser(parser)
     out, code = io.StringIO(), 0
     try:
-        with contextlib.redirect_stdout(out):
+        from tests._repo_fixtures import owner_terminal
+        with contextlib.redirect_stdout(out), owner_terminal():
             handle_cli(parser.parse_args([*argv, "--json"]), PLUGIN_ROOT)
     except SystemExit as exc:
         code = int(exc.code or 0)
@@ -213,6 +214,23 @@ class TestStoreBoundary(unittest.TestCase):
                     conn.commit()
                 self._assert_refused_everywhere(ctx, "Decision Trail trail.db is incomplete")
 
+    def test_no_hold_without_a_committed_pause(self):
+        from factonio import ledger
+        from tests.test_workstream_pause_state import _commit_denied, _open_holds, _status
+
+        with _workstream() as ctx:
+            before = _status(ctx["queued"])
+            # Refuse the pause transaction, not the creation of the ledger schema.
+            ledger.append(WS, lambda _: [ledger.New("note.recorded", "owner", {"text": "Before pause"})])
+            with _commit_denied():
+                result = _cli("pause", WS)
+            self.assertEqual((result["rc"], result["ok"], result.get("blocked_by")), (1, False, "state_unknown"), result)
+            self.assertFalse(result.get("paused"))
+            self.assertEqual((_open_holds(), _status(ctx["queued"]), ledger.commands(["pause"])), ([], before, []))
+            self.assertTrue(_cli("pause", WS)["ok"])
+            self.assertTrue(_open_holds())
+            self.assertEqual([e.stream for e in ledger.commands(["pause"])], [WS])
+
     def test_an_unopenable_spawn_lock_is_state_unknown_naming_the_workstream(self):
         if os.geteuid() == 0:
             self.skipTest("root ignores file permissions")
@@ -252,7 +270,7 @@ class TestOnlyStartCreatesTheTrail(unittest.TestCase):
 
         from tests.test_workstream_pause_state import _commit_denied
 
-        faults = {"trail_commit": _commit_denied(),
+        faults = {"trail_commit": _commit_denied("trail.db"),
                   "board_insert": mock.patch.object(kb, "create_task",
                                                     side_effect=sqlite3.OperationalError("disk I/O error"))}
         for name, fault in faults.items():
@@ -311,11 +329,18 @@ class TestOnlyStartCreatesTheTrail(unittest.TestCase):
                     with contextlib.suppress(FileNotFoundError):
                         path.with_name(part).unlink()
                 res = write()
-                self.assertTrue(res and path.exists(), (name, res))
+                if name == "specialists":
+                    from factonio import ledger
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(ledger.commands(["policy"])[0].id, res["decision_id"])
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertTrue(res and path.exists(), (name, res))
             assert isinstance(res, dict)
             self.assertEqual((res["rc"], res["ok"], res["changed"]), (0, True, True), res)
-            self.assertEqual([r["repo_slug"] for r in trail.query_decisions(limit=500)
-                              if r["decision"] == "update_specialist_policy"], [ctx["slug"]])
+            self.assertEqual([e.stream for e in ledger.commands(["policy"]) if e.data["field"] == "specialist_reviewers"],
+                             [f"repo:{ctx['slug']}"])
+            self.assertTrue(writes["note"]())  # restore an empty Workstream history, not a missing file
             paused = _cli("pause", WS)
             self.assertEqual((paused["rc"], paused.get("blocked_by")), (1, "state_unknown"), paused)
             self.assertIn("has Cards but no Decision Trail entries", paused["error"])

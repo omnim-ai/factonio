@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import io
 import json
@@ -51,25 +50,8 @@ def _store(home: Path) -> dict:
 class TestUpdateCli(unittest.TestCase):
     @staticmethod
     def _cli():
-        from factonio.entrypoints.commands import register_cli
-
-        ctx = _FakeCtx()
-        register_cli(ctx, PLUGIN_ROOT)
-        entry = ctx.cli["factonio"]
-        parser = argparse.ArgumentParser(prog="hermes factonio")
-        entry["setup_fn"](parser)
-
-        def run(*argv: str) -> tuple[int, str, str]:
-            out, err = io.StringIO(), io.StringIO()
-            code = 0
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                try:
-                    entry["handler_fn"](parser.parse_args(list(argv)))
-                except SystemExit as exc:
-                    code = int(exc.code or 0)
-            return code, out.getvalue(), err.getvalue()
-
-        return run
+        from tests._repo_fixtures import _cli
+        return _cli(owner=True)
 
     def test_update_and_edit_alias(self):
         with isolated_hermes_home() as home:
@@ -174,9 +156,13 @@ class TestUpdateCli(unittest.TestCase):
                     gh.assert_not_called()
                     git.assert_not_called()
             self.assertEqual(_store(home), before)
-            code, out, _ = run("update", "acme/sample", "--max-retries", "4", "--default-branch", "develop")
+            code, _, err = run("update", "acme/sample", "--max-retries", "4", "--default-branch", "develop")
+            self.assertEqual(code, 1)
+            self.assertIn("Owner-only field(s) max_retries", err)
+            self.assertEqual(_store(home), before)
+            code, out, _ = run("update", "acme/sample", "--default-branch", "develop")
             self.assertEqual(code, 0, out)
-            self.assertEqual(_store(home)["acme-sample"]["max_retries"], 4)
+            self.assertEqual(_store(home)["acme-sample"]["default_branch"], "develop")
 
     def test_owner_land_change_cli_forwards_every_flag_and_exit_code(self):
         sha = "B" * 40
@@ -276,15 +262,20 @@ class TestUpdateRepoTool(unittest.TestCase):
             _register(home)
             handler = self._tools()["factonio_update_repo"]["handler"]
 
+            before = _store(home)
             res = json.loads(handler({"repo": "acme/sample", "max_retries": 4, "design_provider": "off"}))
+            self.assertFalse(res["ok"], res)
+            self.assertIn("Owner-only field(s) max_retries", res["error"])
+            self.assertEqual(_store(home), before)
+            res = json.loads(handler({"repo": "acme/sample", "design_provider": "off"}))
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["updated_fields"], ["design_provider", "max_retries"])
+            self.assertEqual(res["updated_fields"], ["design_provider"])
             stored = _store(home)["acme-sample"]
             self.assertEqual(stored["merge_policy"], "ask")
             self.assertEqual(stored["design_provider"], "off")
 
             res = json.loads(handler({"repo": "acme-sample", "design_provider": None, "default_branch": "develop",
-                                      "merge_method": "rebase", "max_retries": 2}))
+                                      "merge_method": "rebase"}))
             self.assertTrue(res["ok"], res)
             stored = _store(home)["acme-sample"]
             self.assertNotIn("design_provider", stored)
@@ -299,11 +290,11 @@ class TestUpdateRepoTool(unittest.TestCase):
             update, add = tools["factonio_update_repo"]["handler"], tools["factonio_add_repo"]["handler"]
             before = _store(home)
             for field in sorted(OWNER_ONLY_REPO_FIELDS):
-                for value in ("auto", None, ["make"]):
+                for value in ("auto", None, ["make"], 4):
                     with self.subTest(field=field, value=value), mock.patch("factonio.repos._run_gh") as gh:
                         for handler, args in ((update, {"repo": "acme/sample"}),
                                               (add, {"repo": "acme/sample", "clone": True})):
-                            res = json.loads(handler({**args, field: value, "max_retries": 4}))
+                            res = json.loads(handler({**args, field: value, "default_branch": "develop"}))
                             self.assertFalse(res["ok"])
                             self.assertIn(f"Owner-only field(s) {field}", res["error"])
                             self.assertIn("hermes factonio add|update", res["error"])
@@ -313,7 +304,7 @@ class TestUpdateRepoTool(unittest.TestCase):
     def test_agent_tools_reject_retired_max_fix_rounds_with_zero_writes(self):
         from factonio.repos import AGENT_EDITABLE_REPO_FIELDS, OWNER_ONLY_REPO_FIELDS
 
-        self.assertEqual(AGENT_EDITABLE_REPO_FIELDS, ("merge_method", "max_retries", "default_branch", "design_provider"))
+        self.assertEqual(AGENT_EDITABLE_REPO_FIELDS, ("merge_method", "default_branch", "design_provider"))
         self.assertFalse(OWNER_ONLY_REPO_FIELDS & set(AGENT_EDITABLE_REPO_FIELDS))
         with isolated_hermes_home() as home:
             _register(home)
@@ -326,7 +317,7 @@ class TestUpdateRepoTool(unittest.TestCase):
                 for extra in ({"max_fix_rounds": 4}, {"max_fix_rounds": 4, "max_retries": 4}):
                     with self.subTest(tool=name, extra=extra), mock.patch("factonio.repos._run_gh") as gh:
                         res = json.loads(tools[name]["handler"]({**args, **extra}))
-                        self.assertEqual(res, {"ok": False, "error": "max_fix_rounds is no longer accepted: pass max_retries."})
+                        self.assertEqual(res, {"ok": False, "error": "max_fix_rounds is no longer accepted: only the owner can set max_retries."})
                         gh.assert_not_called()
             self.assertEqual(_store(home), before)
 
@@ -388,20 +379,20 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             before = _store(home)
             for bad in _BAD_REBUILD_COMMANDS:
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
-                    update_repo("acme/sample", generated_rebuild_command=bad)
+                    update_repo("acme/sample", actor="human", generated_rebuild_command=bad)
                 with self.subTest(add=bad), mock.patch("factonio.repos._run_gh") as gh, self.assertRaises(ValueError):
                     add_repo("acme/sample", generated_rebuild_command=bad, clone=True)
                 gh.assert_not_called()
             with self.assertRaises(ValueError):
-                update_repo("acme/sample", generated_rebuild_command=["make"], max_retries=0)
+                update_repo("acme/sample", actor="human", generated_rebuild_command=["make"], max_retries=0)
             self.assertEqual(_store(home), before)
 
-            res = update_repo("acme/sample", generated_rebuild_command=["bun", "run", "build:desktop"])
+            res = update_repo("acme/sample", actor="human", generated_rebuild_command=["bun", "run", "build:desktop"])
             self.assertEqual(res["updated_fields"], ["generated_rebuild_command"])
             self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["bun", "run", "build:desktop"])
-            update_repo("acme/sample", merge_policy="ask")
+            update_repo("acme/sample", actor="human", merge_policy="ask")
             self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["bun", "run", "build:desktop"])
-            update_repo("acme/sample", generated_rebuild_command=None)
+            update_repo("acme/sample", actor="human", generated_rebuild_command=None)
             self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
 
             local = home / "dev" / "sample"
@@ -527,10 +518,9 @@ class TestRepoOptIns(unittest.TestCase):
 
     @staticmethod
     def _update_rows() -> list[tuple[str, list[str]]]:
-        from factonio import trail
+        from factonio import ledger
 
-        rows = [r for r in trail.query_decisions(limit=500) if r["decision"] == "update_repo"]
-        return [(r["actor"], r["evidence"]["updated_fields"]) for r in reversed(rows)]
+        return [(e.actor, [e.data["field"]]) for e in reversed(ledger.commands(["policy"], ["repo:acme-sample"]))]
 
     def test_registry_validates_before_side_effects_normalizes_and_keeps_values(self):
         from factonio.repos import _CLEARABLE_REPO_FIELDS, add_repo, update_repo
@@ -552,13 +542,13 @@ class TestRepoOptIns(unittest.TestCase):
 
             res = update_repo("acme/sample", o11y_check=" ON ", actor="cli")
             self.assertEqual(res["updated_fields"], ["o11y_check"])
-            self.assertEqual(self._update_rows(), [("cli", ["o11y_check"])])
+            self.assertEqual(self._update_rows(), [("owner", ["o11y_check"])])
             local = str(home / "dev" / "sample")
             add_repo("acme/sample", local_path=local, clone=False, inspect_remote=False, flag_audit="On")
             add_repo("acme/sample", local_path=local, clone=False, inspect_remote=False)
             stored = _store(home)["acme-sample"]
             self.assertEqual((stored["o11y_check"], stored["flag_audit"]), ("on", "on"))
-            update_repo("acme/sample", o11y_check="off", flag_audit="off")
+            update_repo("acme/sample", actor="human", o11y_check="off", flag_audit="off")
             stored = _store(home)["acme-sample"]
             self.assertEqual((stored["o11y_check"], stored["flag_audit"]), ("off", "off"))
 
@@ -602,7 +592,7 @@ class TestRepoOptIns(unittest.TestCase):
             before = _store(home)
             for argv, named in (
                 (("update", "acme/sample", "--o11y-check", "on", "--flag-audit", "off"), "flag_audit, o11y_check"),
-                (("update", "acme/sample", "--flag-audit", "on", "--max-retries", "4"), "flag_audit"),
+                (("update", "acme/sample", "--flag-audit", "on", "--max-retries", "4"), "flag_audit, max_retries"),
                 (("add", "acme/sample", "--no-clone", "--o11y-check", "off"), "o11y_check"),
             ):
                 with self.subTest(argv=argv), mock.patch("factonio.repos._run_gh") as gh:
@@ -648,7 +638,7 @@ class TestRepoOptIns(unittest.TestCase):
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertEqual((resp.json()["repo"]["o11y_check"], resp.json()["repo"]["flag_audit"]), ("on", "off"))
             self.assertEqual(_store(home)["acme-sample"]["o11y_check"], "on")
-            self.assertEqual(self._update_rows(), [("human", ["o11y_check"])])
+            self.assertEqual(self._update_rows(), [("owner", ["o11y_check"])])
             repos = _store(home)
             repos["acme-sample"]["flag_audit"] = "maybe"
             (home / "plugin-data" / "factonio" / "repos.json").write_text(json.dumps(repos), encoding="utf-8")
@@ -803,7 +793,7 @@ class TestInitOptInOpportunities(unittest.TestCase):
                 " (or Dashboard Repo Policy Settings)",
                 f"    Feature Flags (flag_audit): off | detected: openfeature, flags.json (flagd) | enable: {commands[1]}"
                 " (or Dashboard Repo Policy Settings)"])
-            update_repo("acme/sample", o11y_check="on")
+            update_repo("acme/sample", actor="human", o11y_check="on")
             res, text = self._init(str(repo))
             self.assertEqual([(e["setting"], e["command"]) for e in res["opt_in_opportunities"]],
                              [("on", None), ("off", commands[1])])

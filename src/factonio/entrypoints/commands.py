@@ -154,13 +154,12 @@ def _parser_add(sub: Any) -> Any:
     return build_add_parser(p)
 
 
-def _refuse_owner_only_in_worker(fields: Any, as_json: bool) -> None:
-    """Worker-profile CLI runs never set ``OWNER_ONLY_REPO_FIELDS``; the owner CLI keeps every field."""
+def _require_policy_owner(fields: Any, as_json: bool) -> None:
     from ..repos import owner_only_fields_error
+    from .commands_decision_host import owner_caller
 
-    error = owner_only_fields_error(fields) if in_worker_context() else None
-    if error:
-        emit_error_and_exit(error, as_json)
+    if reason := owner_only_fields_error(fields):
+        owner_caller(as_json, what=reason + " Changing Repository policy")
 
 
 def _refuse_in_worker(command: str, as_json: bool) -> None:
@@ -184,7 +183,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
         if "overlap_rebase_policy" in policy_kwargs:
             strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
         policy_kwargs.update(rebuild_command_kwargs(args))
-        _refuse_owner_only_in_worker([*policy_kwargs, *(["merge_policy"] if args.merge_policy is not None else [])],
+        _require_policy_owner([*policy_kwargs, *(["merge_policy"] if args.merge_policy is not None else [])],
                                      as_json)
         res = add_repo(
             args.repo,
@@ -233,7 +232,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     kwargs.update(retry_limit_kwargs(args))
     try:
         kwargs.update(rebuild_command_kwargs(args))
-        _refuse_owner_only_in_worker(kwargs, as_json)
+        _require_policy_owner(kwargs, as_json)
         res = update_repo(args.repo, actor="cli", **kwargs)
     except (RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
@@ -458,7 +457,7 @@ def _parser_archive(sub: Any) -> Any:
 def _parser_pause(sub: Any) -> Any:
     p = sub.add_parser(
         "pause",
-        help="Owner-only: pause one Workstream at its next transition (running Cards finish, nothing new starts).",
+        help="Pause one Workstream at its next transition; an agent may, a worker may not (running Cards finish, nothing new starts).",
     )
     return build_pause_resume_parser(p, "Workstream to pause.")
 
@@ -474,7 +473,7 @@ def _parser_resume(sub: Any) -> Any:
 def _parser_done(sub: Any) -> Any:
     p = sub.add_parser(
         "done",
-        help="Owner-only: mark a Workstream Done (refuses while a Card is live or a started Unit's Change is open).",
+        help="Mark a Workstream Done (refuses while a Card is live or a started Unit's Change is open).",
     )
     return build_done_parser(p)
 

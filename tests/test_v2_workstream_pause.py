@@ -96,7 +96,7 @@ class TestPauseRoutes(unittest.TestCase):
             self.assertEqual((body["ok"], body["paused"], body["already_paused"], body["held"], body["running"]),
                              (True, True, False, [card], []))
             [row] = _rows("pause_workstream")
-            self.assertEqual((row["id"], row["actor"]), (body["decision_id"], "human"))
+            self.assertEqual((row["id"], row["actor"]), (body["decision_id"], "owner"))
             self.assertIn("Waiting on legal", row["why"])
             again = _post(client, "pause")
             self.assertEqual((again.status_code, again.json()["already_paused"], again.json()["decision_id"]),
@@ -115,7 +115,7 @@ class TestPauseRoutes(unittest.TestCase):
                              (True, False, False, False, [card], [], []))
             [row] = _rows("resume_workstream")
             self.assertEqual((body["decision_id"], row["actor"], row["evidence"]["pause_decision_id"]),
-                             (row["id"], "human", paused["decision_id"]))
+                             (row["id"], "owner", paused["decision_id"]))
             self.assertEqual((_status(card), _open_holds()), ("ready", []))
             again = _post(client, "resume")
             self.assertEqual((again.status_code, again.json()["already_resumed"], again.json()["decision_id"]),
@@ -142,7 +142,8 @@ class TestPauseRoutes(unittest.TestCase):
                 for action in ("pause", "resume"):
                     res = _post(client, action)
                     self.assertEqual(res.status_code, 403, res.text)
-            self.assertEqual((_rows("pause_workstream"), _open_holds(), _status(card)), ([], [], "ready"))
+            self.assertEqual((_rows("pause"), _open_holds(), _status(card)), ([], [], "ready"))
+            self.assertEqual(_rows("resume"), [])
 
     def test_an_unknown_workstream_is_404(self):
         with _queued() as (_, client, _card):
@@ -250,7 +251,7 @@ class TestPausedReadModels(unittest.TestCase):
             self.assertEqual(set(pause), SUMMARY_KEYS)
             self.assertEqual((pause["decision_id"], pause["actor"], pause["held"], pause["running"],
                               pause["forge_operations"], pause["pending_decisions"], pause["review_href"]),
-                             (decision, "human", [card], [], [], 0, f"/factonio?tab=ledger&workstream={WS}"))
+                             (decision, "owner", [card], [], [], 0, f"/factonio?tab=ledger&workstream={WS}"))
             self.assertIn("Hold for review", pause["why"])
             self.assertIsInstance(pause["paused_at_ms"], int)
             self.assertNotIn("pause", listed)
@@ -286,7 +287,7 @@ class TestPausedReadModels(unittest.TestCase):
         from factonio.orchestrator import pause
 
         with _queued() as (_, client, _card):
-            with mock.patch.object(pause, "histories_on", side_effect=sqlite3.OperationalError("database is locked")):
+            with mock.patch.object(pause, "pauses", side_effect=sqlite3.OperationalError("database is locked")):
                 self.assertIsNone(_listed(client)["paused"])
 
     def test_reads_of_a_paused_workstream_change_no_store(self):

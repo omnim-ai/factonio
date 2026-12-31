@@ -596,7 +596,7 @@ class TestApprovalStore(unittest.TestCase):
                 lambda: approve_harness(str(repo), actor="human"),
                 lambda: countersign_change("acme/svc", 1, expected_head_sha="a" * 40, why="w", actor="human"),
                 lambda: commands._refuse_in_worker("countersign", True),
-                lambda: commands._refuse_owner_only_in_worker(["merge_policy"], True),
+                lambda: commands._require_policy_owner(["merge_policy"], True),
                 lambda: agent_tools.require_policy_clearance("factonio_land_change", {"repo": "acme/svc"}),
                 lambda: agent_tools._harness_migrate(str(repo), {"dry_run": False}),
             ]

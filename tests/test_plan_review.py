@@ -202,8 +202,7 @@ class _Fixture:
 
     def owed(self) -> Any:
         from factonio import ledger
-        from factonio.orchestrator import actions
-        [request] = [e for e in actions._owed(ledger.read(WS)) if e.data["kind"] == "plan"]
+        [request] = [e for e in ledger.outstanding(ledger.read(WS)) if e.data["kind"] == "plan"]
         return request
 
     def deliver(self) -> None:
@@ -1231,13 +1230,14 @@ class TestCheckpoint(_Refusals):
             fx.policy("ask")
             period = _store(fx.home)["acme-svc"]["plan_approval_period"]
             fx.policy("ask")
-            update_repo("acme/svc", design_approval="auto", max_retries=5)
+            update_repo("acme/svc", actor="human", design_approval="auto", max_retries=5)
             _register(fx.home)
             self.assertEqual(policy(), {"ok": True, "plan_approval": "ask", "design_approval": "auto"})
             self.assertEqual(_store(fx.home)["acme-svc"]["plan_approval_period"], period)
             self.assertIn("Plan approval: ask\nDesign approval: auto", fx.run("plan", "policy", "acme/svc")[1])
-            self.assertEqual([r["evidence"]["updated_fields"] for r in _trail_rows("update_repo")
-                              if "plan_approval" in r["evidence"]["updated_fields"]], [["plan_approval"]])
+            from factonio import ledger
+            self.assertEqual([(e.actor, e.data["old"], e.data["new"]) for e in ledger.commands(["policy"], ["repo:acme-svc"])
+                              if e.data["field"] == "plan_approval"], [("owner", "auto", "ask")])
             for argv in (("policy", "acme/none"), ("policy", "acme/svc", WS), ("policy", "acme/svc", "--choice", "hold"),
                          ("status", "acme/svc"), ("status", "acme/svc", WS, "--choice", "hold"),
                          ("review", "acme/svc", WS, "--set", "ask")):
@@ -1298,7 +1298,8 @@ class TestCheckpoint(_Refusals):
                 return str(result["error"])
 
             def recorded() -> list[str]:
-                return [r["why"] for r in _trail_rows("update_repo") if r["evidence"]["updated_fields"] == ["plan_approval"]]
+                from factonio import ledger
+                return [e.data["note"] for e in ledger.commands(["policy"], ["repo:acme-svc"]) if e.data["field"] == "plan_approval"]
 
             def unwritable() -> str:
                 mode = stat.S_IMODE(data.stat().st_mode)
@@ -1579,7 +1580,7 @@ class TestRevision(unittest.TestCase):
             paused = fx.request()["next_step"]
             self.assertIn(f"hermes factonio resume {WS}", paused)
             self.assertNotIn(str(fx.home), paused)
-            resumed = fx.run("resume", WS, "--json")
+            resumed = _cli(owner=True)("resume", WS, "--json")
             self.assertEqual(resumed[0], 0, resumed)
             fx.deliver()
             self.assertTrue(fx.request()["replayed"])

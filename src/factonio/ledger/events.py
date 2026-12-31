@@ -51,6 +51,7 @@ class New:
     _: KW_ONLY
     cause: str | Cause | None = None
     key: str | None = None
+    identity: str | None = None  # a pause's hold Card needs its event id before the append
 
 
 @dataclass(frozen=True)

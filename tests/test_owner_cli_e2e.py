@@ -117,7 +117,8 @@ class _Hermes:
 
     def run(self, *argv: str, **extra: str) -> tuple[int, Any]:
         """Use the owner's terminal fixture for approvals; keep refusals and other commands in real subprocesses."""
-        if argv[:2] == ("harness", "approve") and not extra:
+        owner = argv[:2] in (("harness", "approve"), ("specialists", "set"), ("specialists", "remove"))
+        if (owner or argv[0] in ("done", "resume")) and not extra:
             from tests._promise_world import _in_terminal
 
             with mock.patch.dict(os.environ, self.env(), clear=True):
@@ -317,10 +318,11 @@ class TestOwnerContextCli(unittest.TestCase):
             self.assertEqual((code, res["ok"], res["done"], res["already_done"]), (0, True, True, False), res)
             code, again = h.run("done", "acme-svc-ws")
             self.assertEqual((code, again["already_done"], again["decision_id"]), (0, True, res["decision_id"]), again)
-            rows = trail.query_decisions(workstream="acme-svc-ws", db_path=db)
-            done = [r for r in rows if r["decision"] == "close_workstream"]
-            self.assertEqual([(r["id"], r["actor"], r["why"]) for r in done],
-                             [(res["decision_id"], "cli", "No more units planned")])
+            from factonio import ledger
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                done = ledger.commands(["done"], ["acme-svc-ws"])
+            self.assertEqual([(r.id, r.actor, r.data["note"]) for r in done],
+                             [(res["decision_id"], "owner", "No more units planned")])
             code, missing = h.run("done", "acme-svc-none")
             self.assertEqual((code, missing["ok"], missing["not_found"]), (1, False, True), missing)
 
@@ -349,6 +351,8 @@ class TestOwnerContextCli(unittest.TestCase):
             spec = h.data / "runs" / "acme-ws" / "spec.md"
             spec.parent.mkdir(parents=True)
             spec.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- It behaves.\n", encoding="utf-8")
+            from factonio.trail.store import bootstrap_store
+            bootstrap_store(h.data / "trail.db")  # as start does; a reviewer policy now writes only to the ledger
             with connect_closing(db_path=h.home / "kanban.db"):  # creates the board a first `hermes kanban init` would
                 pass
             code, res = h.run("verify", h.slug, "--workstream", "acme-ws", "--branch", "feat/x", "--head-sha", head)
@@ -481,6 +485,7 @@ class TestOwnerContextCli(unittest.TestCase):
             code, paused = h.run("pause", "acme-ws", "--why", "owner check")
             self.assertEqual((code, paused["paused"], paused["held"]), (0, True, [card]), paused)
             code, again = h.run("pause", "acme-ws")
+            self.assertEqual(code, 0, again)
             self.assertEqual((code, again["already_paused"], again["decision_id"]), (0, True, paused["decision_id"]))
             code, status = h.run("status", "--workstream", "acme-ws")
             self.assertEqual((code, status["paused"], status["pause"]["held"]), (0, True, [card]), status)

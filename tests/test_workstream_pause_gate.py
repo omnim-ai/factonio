@@ -449,14 +449,14 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             trail.log_decision("note", workstream=ws, why="Workstream from before recorded boards")
             with _board() as conn:
                 legacy = kb.create_task(conn, title="[build] legacy", assignee="factonio", tenant=ws)
-            real = A.record_pause_once
+            real = A.commit_hold
 
             def rival_first(*args: Any, **kw: Any) -> Any:
                 with board_lock("other"), sk.open_board("other") as conn:
                     sk.create_workstream_task(conn, workstream=ws, title="[build] B", assignee="factonio")
                 return real(*args, **kw)
 
-            with mock.patch.object(A, "record_pause_once", side_effect=rival_first):
+            with mock.patch.object(A, "commit_hold", side_effect=rival_first):
                 paused = A.pause_workstream(ws)
             self.assertEqual((paused["ok"], paused.get("blocked_by"), paused.get("paused")),
                              (False, "other_board", False), paused)
@@ -557,9 +557,8 @@ class TestFirstPauseRollback(unittest.TestCase):
         self.assertEqual((_open_holds(), _rows("pause_workstream"), _status(ctx["queued"])), ([], [], "ready"))
 
     def test_an_unreadable_repository_entry_refuses_before_the_hold(self):
-
-        with _started() as ctx, mock.patch("factonio.orchestrator.pause_owner.workstream_repos_on_conn",
-                                                  side_effect=sqlite3.OperationalError("disk I/O error")):
+        with _started() as ctx, mock.patch("factonio.trail.decisions.workstream_repos_on_conn",
+                                          side_effect=sqlite3.OperationalError("disk I/O error")):
             self._assert_unchanged(ctx, _cli("pause", WS), "trail.db")
 
     def test_a_link_failure_after_the_hold_is_undone_and_state_unknown(self):
@@ -590,7 +589,9 @@ class TestFirstPauseRollback(unittest.TestCase):
             self.assertEqual((res["rc"], res.get("blocked_by")), (1, "state_unknown"), res)
             self.assertIn(f"hold Card {hold} stays open", res["error"])
             self.assertEqual(_rows("pause_workstream"), [])
-            self.assertEqual(_cli("pause", WS).get("blocked_by"), "state_unknown")  # unknown until the owner repairs
+            self.assertEqual(_cli("resume", WS).get("blocked_by"), "state_unknown")  # unknown until the owner repairs
+            repaired = _cli("pause", WS)
+            self.assertEqual((repaired["rc"], repaired["paused"], _open_holds()), (0, True, [hold]), repaired)
 
 
 if __name__ == "__main__":

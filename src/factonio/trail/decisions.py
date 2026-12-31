@@ -28,7 +28,7 @@ from ..foundation.vocabulary import (
     MERGE_ONLY_DECISIONS, SPECIALIST_ATTEMPT_DECISIONS,
     TRAIL_SIGNALS,
     WORKSTREAM_BOARD_DECISION,
-    WORKSTREAM_PAUSE_DECISIONS,
+
     canonical_or_legacy,
     contains_holdout_reference,
     scrub_public,
@@ -78,21 +78,19 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     *MECHANICAL_VERIFY_DECISIONS, "phase_3a", "spawn_verify", "verify_panel", "decision.asked", "decision.withdrawn", "decision.made",
     "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "rebase_change", "close_change",
     # Retired system decision names stay reserved so no note can forge or supersede a historical system row.
-    "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "close_workstream",
+    "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "harness_approval", "update_specialist_policy",
+    "pause_workstream", "resume_workstream", "close_workstream", "observation.recorded",
     "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_build", "spawn_design",
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
     "countersign_rejection", "countersign_specialist", "dismiss_rejection", "undo_rejection_dismissal", *SPECIALIST_ATTEMPT_DECISIONS,
-    # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
-    "update_specialist_policy", "spawn_assessment", "spawn_amendment", "spawn_revision",
+    "spawn_assessment", "spawn_amendment", "spawn_revision",
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
     "role_drift",
     # Bound to a Card's current block by run id (`projections.interventions`): only Factonio's own request tool and
     # the read-only blocker re-check write them, so no note can forge or supersede an owner-facing intervention.
     "intervention_request", "blocker_recheck",
-    # Owner pause and resume decisions, and the outcome of continuing after a Retry limit.
-    *WORKSTREAM_PAUSE_DECISIONS,
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
     # Owner probes, plan decisions, merge-only limits and answers to workers.

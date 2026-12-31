@@ -1059,7 +1059,8 @@ class TestSeededSessions(unittest.TestCase):
             self.assertEqual(_call(ready, f"/workstreams/policy/{action}", body={"confirmed": True})[0], 403)
         self.assertEqual((repos_store_file().read_bytes(), _snapshot(ready, "policy"),
                           _call(ready, "/status")[1]["repos_count"]), (registry_bytes, *before))
-        self.assertNotIn("update_specialist_policy", [d["decision"] for d in _trail(ready, "policy")])
+        from factonio import ledger
+        self.assertNotIn("specialist_reviewers", [e.data["field"] for e in ledger.commands(["policy"])])
 
 
 class TestSeededSetupFailsClosed(unittest.TestCase):

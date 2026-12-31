@@ -44,7 +44,8 @@ def _cli(*argv: str) -> tuple[int, Any]:
     parser = argparse.ArgumentParser(prog="hermes factonio")
     setup_parser(parser)
     out, code = io.StringIO(), 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+    from tests._repo_fixtures import owner_terminal
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), owner_terminal():
         try:
             handle_cli(parser.parse_args(list(argv)), PLUGIN_ROOT)
         except SystemExit as exc:

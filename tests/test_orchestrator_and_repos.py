@@ -599,7 +599,7 @@ class TestRepoUpdate(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             self._register(home)
-            res = update_repo("acme/sample", merge_policy=" ASK ", max_retries=5)
+            res = update_repo("acme/sample", actor="human", merge_policy=" ASK ", max_retries=5)
             self.assertTrue(res["ok"])
             self.assertEqual(res["updated_fields"], ["max_retries", "merge_policy"])
             self.assertEqual(res["repo"]["merge_policy"], "ask")
@@ -609,7 +609,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertEqual(stored["max_retries"], 5)
             self.assertEqual(stored["default_branch"], "main")
 
-            res2 = update_repo("acme-sample", default_branch="develop", design_provider="Hermes", design_approval="auto")
+            res2 = update_repo("acme-sample", actor="human", default_branch="develop", design_provider="Hermes", design_approval="auto")
             self.assertEqual(res2["repo"]["default_branch"], "develop")
             repo = get_repo("acme-sample")
             assert repo is not None
@@ -655,7 +655,7 @@ class TestRepoUpdate(unittest.TestCase):
             for kwargs in bad_cases:
                 with self.subTest(kwargs=kwargs):
                     with self.assertRaises(ValueError):
-                        update_repo("acme/sample", **kwargs)
+                        update_repo("acme/sample", actor="human", **kwargs)
             self.assertEqual(self._store(home), before)
 
     def test_clearing_design_overrides_inherits_global_defaults(self):
@@ -665,14 +665,14 @@ class TestRepoUpdate(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             self._register(home)
             save_settings({"design_provider": "off", "design_approval": "auto"})
-            update_repo("acme/sample", design_provider="hermes", design_approval="ask")
+            update_repo("acme/sample", actor="human", design_provider="hermes", design_approval="ask")
             d = resolve_design_provider(repo_slug="acme-sample")
             self.assertEqual((d["configured"], d["approval"]), ("hermes", "ask"))
 
             for token in (None, "", "inherit", "DEFAULT"):
                 with self.subTest(token=token):
-                    update_repo("acme/sample", design_provider="hermes", design_approval="ask")
-                    update_repo("acme/sample", design_provider=token, design_approval=token)
+                    update_repo("acme/sample", actor="human", design_provider="hermes", design_approval="ask")
+                    update_repo("acme/sample", actor="human", design_provider=token, design_approval=token)
                     stored = self._store(home)["acme-sample"]
                     self.assertNotIn("design_provider", stored)
                     self.assertNotIn("design_approval", stored)
@@ -688,7 +688,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
             original = list_repos()["acme-legacy"]
 
-            res = update_repo("acme/legacy", max_retries=7, design_provider="inherit")
+            res = update_repo("acme/legacy", actor="human", max_retries=7, design_provider="inherit")
             self.assertEqual(res["updated_fields"], ["design_provider", "max_retries"])
             stored = self._store(home)["acme-legacy"]
             expected = {k: v for k, v in original.items() if k not in ("design_provider", "max_fix_rounds")}
@@ -726,7 +726,7 @@ class TestRepoUpdate(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             self._register(home)
             update_repo(
-                "acme/sample",
+                "acme/sample", actor="human",
                 merge_policy="ask",
                 max_retries=6,
                 default_branch="develop",
@@ -790,7 +790,7 @@ def _mp_update_worker(barrier, kwargs, queue):
         from factonio.repos import update_repo
 
         barrier.wait(timeout=30)
-        res = update_repo("acme/sample", **kwargs)
+        res = update_repo("acme/sample", actor="human", **kwargs)
         queue.put(("ok", bool(res.get("ok"))))
     except BaseException as exc:  # noqa: BLE001 - report every failure to the parent
         queue.put(("error", f"{type(exc).__name__}: {exc}"))
@@ -838,7 +838,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
             def run(i, repo, kwargs):
                 barrier.wait(timeout=10)
                 try:
-                    results[i] = update_repo(repo, **kwargs)
+                    results[i] = update_repo(repo, actor="human", **kwargs)
                 except BaseException as exc:  # noqa: BLE001
                     results[i] = exc
 
@@ -967,11 +967,11 @@ class TestDesignProviderResolution(unittest.TestCase):
             store.write_text(json.dumps(data), encoding="utf-8")
             with mock.patch("factonio.config.config.detect_claude_design_support") as probe:
                 d = resolve_design_provider(repo_slug="acme-sample")
-                update_repo("acme/sample", max_retries=4)
+                update_repo("acme/sample", actor="human", max_retries=4)
             probe.assert_not_called()
             self.assertEqual((d["configured"], d["effective"]), ("auto", "hermes"))
             with self.assertRaises(ValueError):
-                update_repo("acme/sample", design_provider="auto")
+                update_repo("acme/sample", actor="human", design_provider="auto")
 
     def test_claude_design_probes_only_the_cli(self):
         from factonio.config.config import resolve_design_provider

@@ -165,6 +165,20 @@ def _host(call: Callable[[Any, Any], Any]) -> Any:
         return call(kanban_db, conn)
 
 
+LANDING = "PROMISE_LANDING_DIES"  # Factonio runs Git without hooks, so a local landing is ended from inside (`World.landing_dies`)
+
+
+def _dying_git(real: Callable[..., Any], when: str) -> Callable[..., Any]:
+    def git(argv: Sequence[str], *args: Any, **kw: Any) -> Any:
+        moves = argv[0] == "update-ref" and "-d" not in argv and "refs/heads/main" in argv
+        if moves and when == "after":
+            real(argv, *args, **kw)
+        if moves and when:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return real(argv, *args, **kw)
+    return git
+
+
 def _separate() -> None:
     """The other side of `World.separately`: the test package gave this process a home of its own, so it takes back the one
     it was sent, with the same stand-ins as `isolated_hermes_home`."""
@@ -173,7 +187,10 @@ def _separate() -> None:
     sent = json.loads(sys.stdin.readline())
     os.environ.clear()
     os.environ.update({**sent, VICTIM: str(os.getpid())})
+    from factonio.adapters.forges import local
+
     with mock.patch("factonio.config.config._ancestor_environs", return_value=[]), \
+            mock.patch.object(local, "run_git", _dying_git(local.run_git, sent.get(LANDING, ""))), \
             mock.patch("factonio.adapters.forges.github.run_gh", _adapter_gh):
         code, out, err = _in_terminal(sys.argv[1:])
     print(out, end="")
@@ -261,8 +278,15 @@ class World:
     def owner_dies(self, *argv: str) -> None:
         """The owner's command in a process of its own, which `Forge.dies` ends at the step it names."""
         started = self.separately(*argv)
+        os.environ.pop(LANDING, None)
         out, err = started.communicate(timeout=90)
         assert started.returncode == -signal.SIGKILL, (started.returncode, out[-900:], err[-900:])
+
+    def landing_dies(self, when: str) -> None:
+        """The next command that moves the target branch is ended ``before`` or ``after`` it moved (`owner_dies`)."""
+        if self.forge is not None:
+            return self.forge.dies("merge", when)
+        os.environ[LANDING] = when
 
     def owner_types(self, *argv: str, typed: Optional[str] = None, meanwhile: Callable[[], Any] = lambda: None) -> dict[str, Any]:
         """A command in the owner's own terminal. A confirmation it asks for is typed back exactly as shown, or ``typed``
@@ -402,6 +426,19 @@ class World:
         for thread in set(threading.enumerate()) - before:  # what a tick starts may outlive it
             thread.join(30)
             assert not thread.is_alive(), thread.name
+
+    @contextlib.contextmanager
+    def later(self, *, hours: int) -> Iterator[None]:
+        """The clock of this process is ``hours`` ahead."""
+        from datetime import datetime, timezone
+
+        from factonio.foundation.vocabulary import iso
+
+        shift, now, now_ns, running = hours * 3600, time.time, time.time_ns, time.monotonic
+        with mock.patch("time.time", lambda: now() + shift), mock.patch("time.time_ns", lambda: now_ns() + shift * 10**9), \
+                mock.patch("time.monotonic", lambda: running() + shift), \
+                mock.patch("factonio.ledger.store.now_iso", lambda: iso(datetime.fromtimestamp(now() + shift, timezone.utc))):
+            yield
 
     def start(self, request: str = REQUEST, *, mode: str = "quick", title: str = "Set value", **args: Any) -> "Work":
         made = self.tool("factonio_start", repo=self.name, request=request, mode=mode, title=title, **args)
@@ -711,10 +748,14 @@ class Work:
         self.change = made.get("change_id") if made.get("published") else self.change
         return made
 
+    def landing(self, head: Optional[str] = None, *flags: str) -> tuple[str, ...]:
+        """The command that lands the pull request, or without one the local branch, at ``head``."""
+        return ("land-change", self.w.name, str(self.change or self.branch), "--expected-head-sha", head or self.head,
+                "--workstream", self.id, *flags)
+
     def land(self, head: Optional[str] = None, *flags: str) -> dict[str, Any]:
-        """The owner lands the pull request, or without one the local branch, at ``head``."""
-        return self.w.owner("land-change", self.w.name, str(self.change or self.branch), "--expected-head-sha", head or self.head,
-                            "--workstream", self.id, *flags)
+        """The owner lands it in their own terminal."""
+        return self.w.owner_types(*self.landing(head, *flags))
 
     def agent(self, verb: str, **args: Any) -> dict[str, Any]:
         """The orchestrator tries to ``publish`` or ``land`` this change by itself."""
@@ -770,7 +811,7 @@ def world(*, hosted: bool = False, **settings: str) -> Iterator[World]:
         with _git_env(), mock.patch.dict(os.environ, env):  # the owner's own Git identity
             w = World(home, name, forge)
             flags = [x for k, v in settings.items() for x in (f"--{k.replace('_', '-')}", v)]
-            added = w.owner("add", name, "--path", str(w.repo), "--no-clone" if hosted else "--local", *flags)
+            added = w.owner_types("add", name, "--path", str(w.repo), "--no-clone" if hosted else "--local", *flags)
             assert added["exit"] == 0, added
             if forge is not None:
                 from factonio import ledger

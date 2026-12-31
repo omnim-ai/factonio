@@ -320,5 +320,7 @@ def policy_change(old: list[SpecialistReviewer], new: list[SpecialistReviewer]) 
         kind = "added" if rid not in before else "removed" if rid not in after else "edited"
         changed.append({"id": rid, "change": kind, "old": _audit_row(before.get(rid)),
                         "new": _audit_row(after.get(rid))})
-    return {"changed_reviewers": changed, "old_required_policy_revision": required_policy_revision(old),
+    return {"old": [{"id": r["id"], **(_audit_row(r) or {})} for r in old],
+            "new": [{"id": r["id"], **(_audit_row(r) or {})} for r in new],
+            "changed_reviewers": changed, "old_required_policy_revision": required_policy_revision(old),
             "new_required_policy_revision": required_policy_revision(new)}

@@ -171,13 +171,12 @@ class TestUnread(Route):
         return spec
 
     def test_an_unread_plan_is_never_no_match_open_or_done_alone_or_beside_other_matches(self) -> None:
-        from factonio import trail
-
         with _store() as home:
             _start("ws-past")
             _insert(home, "ws-past", [_build("t_p", 15, body="- Unit: `core`\n")])
             _merge("ws-past", 15)
-            trail.log_decision("close_workstream", workstream="ws-past", phase="merge", why="done", result="done", evidence={"card_ids": ["t_p"]})
+            from factonio.orchestrator.decisions import record_command
+            record_command("ws-past", "done", "owner", {"card_ids": ["t_p"]}, note="done")
             self.client = _client()[1]
             left, done = self.plan(home, "ws-left"), self.plan(home, "ws-past")
             self.assertEqual(self.said(q="docs"), (False, ["ws-left", "ws-past"]))
@@ -479,13 +478,13 @@ class TestAgreement(Route):
         return out
 
     def test_all_active_and_the_detail_call_a_workstream_the_same_before_and_after_a_change(self) -> None:
-        from factonio import trail
         with _store() as home:
             api, self.client = _client()
             before = self.labels()
             self.assertEqual({n: v[0] for n, v in before.items()}, {"ws-ask": "Needs you", "ws-fin": "Finished", "ws-left": "Waiting", "ws-idle": "Waiting",
                                                                      "ws-run": "In progress", "ws-done": "Done"})
-            trail.log_decision("close_workstream", workstream="ws-fin", phase="merge", why="done", result="done", evidence={"card_ids": ["t_f"]})
+            from factonio.orchestrator.decisions import record_command
+            record_command("ws-fin", "done", "owner", {"card_ids": ["t_f"]}, note="done")
             with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
                 conn.execute("UPDATE tasks SET status = 'done', completed_at = created_at + 9 WHERE id IN ('t_a1', 't_a2')")
             memo.clear()

@@ -110,7 +110,7 @@ class TestDriverContinuation(_DriverFixture):
         self.assertEqual(self.continue_(self.said[0]["content"]), [])
         self.assertEqual(self.continue_(), [])
         self.assertEqual(self.builds(), {"prefs-api": [self.api]})
-        self.assertEqual(self.w.owner("resume", self.j.id)["exit"], 0)
+        self.assertEqual(self.w.owner_types("resume", self.j.id)["exit"], 0)
         self.assertEqual([r["ok"] for r in self.continue_()], [True])
         self.assertEqual(set(self.builds()), {"prefs-api", "prefs-ui"})
 

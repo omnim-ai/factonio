@@ -399,7 +399,7 @@ class TestItIsStillAllowed(PublishCase):
         self.assertTrue(w.owner("pause", j.id)["paused"])
         w.tick()
         self.assertEqual(w.forge.opened(), [])
-        self.assertEqual(w.owner("resume", j.id)["exit"], 0)
+        self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
         w.tick()
         self.published(w, j)
 

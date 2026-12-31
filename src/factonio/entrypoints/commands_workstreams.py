@@ -707,7 +707,10 @@ def build_done_parser(p: Any) -> Any:
 def handle_done(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..orchestrator.workstream_done import mark_workstream_done
 
-    res = mark_workstream_done(args.workstream, why=args.why, actor="cli")
+    from .commands_decision_host import owner_caller
+
+    who = {"owner": "cli", "orchestrator": "agent"}.get(owner_caller(as_json, anyone=True), "system")
+    res = mark_workstream_done(args.workstream, why=args.why, actor=who)
     if as_json:
         emit_json(res)
     elif res.get("ok"):
@@ -837,10 +840,14 @@ def _emit(res: dict[str, Any], as_json: bool, printer: Any) -> None:
 def handle_pause(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..orchestrator import pause_workstream
 
-    _emit(pause_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_pause)
+    from .commands_decision_host import owner_caller
+
+    _emit(pause_workstream(args.workstream, why=args.why, actor=owner_caller(as_json, anyone=True)), as_json, _print_pause)
 
 
 def handle_resume(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..orchestrator import resume_workstream
+    from .commands_decision_host import owner_caller
 
-    _emit(resume_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_resume)
+    owner_caller(as_json, what="Resuming work")
+    _emit(resume_workstream(args.workstream, why=args.why, actor="owner"), as_json, _print_resume)

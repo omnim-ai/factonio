@@ -347,7 +347,6 @@ def _merge(workstream: str, number: int, age_days: float = 0) -> None:
 def _store() -> Iterator[Path]:
     """One Workstream per case on Hermes's real schema: a decision-heavy one, a quiet settled one, one with a planned
     Unit left, an idle one, a running one, a Done one, and a question outside every Workstream."""
-    from factonio import trail
     from factonio.repos import add_repo
 
     with inbox_fx._home() as home:
@@ -366,8 +365,8 @@ def _store() -> Iterator[Path]:
         spec = home / "plugin-data" / "factonio" / "runs" / "ws-left" / "spec.md"
         spec.parent.mkdir(parents=True)
         spec.write_text(DAG, encoding="utf-8")
-        trail.log_decision("close_workstream", workstream="ws-done", phase="merge", why="done", result="done",
-                           evidence={"card_ids": ["t_d"]})
+        from factonio.orchestrator.decisions import record_command
+        record_command("ws-done", "done", "owner", {"card_ids": ["t_d"]}, note="done")
         yield home
 
 

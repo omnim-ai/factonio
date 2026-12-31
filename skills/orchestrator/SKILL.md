@@ -23,7 +23,7 @@ license: MIT
 
 1. Check registration via `factonio_status` (else `factonio_add_repo`); clarify ambiguous scope.
    - **"No is an acceptable answer":** push back with evidence and an alternative on an unsafe, solved, or not-worth-it request.
-2. Change `merge_method`, `max_retries`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` or `ask` (local-only, §4b).
+2. `factonio_update_repo` edits only `merge_method`, `default_branch`, `design_provider`. Only the owner sets Retry or `publish_policy` (`auto` / `ask`), via `hermes factonio update <repo> --publish-policy ask` or confirmed Desktop. Workers cannot pause; only the owner resumes.
 3. Modes: **Feature (`mode="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`mode="bug"`):** diagnosis first; **Quick (`mode="quick"`):** Build first; **Refactor (`mode="refactor"`):** characterization tests, zero drift; **Performance (`mode="perf"`):** baseline, target, benchmark (`benchmark-checklist`); **Investigation (`mode="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> '<request>' --mode investigate`).
 4. For an Escaped Regression, pass `escaped_from="<verify_card_id>"` to `factonio_start` (Define then owes a `Verification Gap Analysis`).
 

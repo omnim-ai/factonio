@@ -1,5 +1,5 @@
-"""What the owner's pause and resume share (`orchestrator.pause_actions`, `orchestrator.pause_resume`): the
-owner-only preflight, the recorded reason, the Workstream's repository, the one pause / resume row writer, the
+"""What pause and resume share (`orchestrator.pause_actions`, `orchestrator.pause_resume`): the
+preflight, the recorded reason, the Workstream's repository, the pause / resume ledger writer, the
 board-scoped pending-decision count and the landed / restacked Changes the Decision Trail recorded."""
 
 from __future__ import annotations
@@ -20,9 +20,11 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (
     PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints, workstream_archived,
 )
-from ..trail import log_decision_once, query_decisions_by_name
-from ..trail.decisions import workstream_repos_on_conn
-from ..trail.pause import latest_on, read_known
+from ..foundation import host_bindings
+from ..trail import query_decisions_by_name
+from ..trail.pause import repo_slug as repo_slug
+from .pause_history import board_stamp, latest
+from ..trail.store import board_claim
 from ..verification.pause import FORGE_DECISIONS
 from .common import facade
 
@@ -158,34 +160,28 @@ def decision_why(default: str, why: Optional[str]) -> str:
     return scrub_loosening_hints(f"{default}: {why}" if why else default, default)[:WHY_MAX_CHARS]
 
 
-def repo_slug(workstream: str) -> str:
-    """The Workstream's repository from its start entry (``""`` when none); `TrailUnavailable` when unreadable."""
-    return read_known(workstream, lambda conn: workstream_repos_on_conn(conn, [workstream]).get(workstream, ""))
-
-
-def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
+def commit_hold(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
                       result: str, repo: str, row_id: Optional[str] = None,
                       idempotency_key: Optional[str] = None,
                       claim: Optional[Callable[[sqlite3.Connection], Any]] = None
                       ) -> tuple[dict[str, Any], bool]:
-    """Append one ``decision`` row unless the Workstream's newest pause / resume row already is one, checked inside
-    the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged. A
-    written row gets ``row_id`` and ``idempotency_key`` when given. A ``claim`` (a first pause's board,
-    `orchestrator.pause.claimed_board`) runs first in the same transaction; what it raises appends nothing. The row goes only to an existing `trail.db` (only
-    Workstream start creates it); a missing one, or any other Trail store error, is `TrailUnavailable` (``state_unknown``)."""
+    """Serialize with board claims, but keep the path out of the ledger."""
     if decision not in WORKSTREAM_PAUSE_DECISIONS:
-        raise ValueError(f"decision must be one of {', '.join(WORKSTREAM_PAUSE_DECISIONS)}")
-
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
+        raise ValueError("Expected pause or resume.")
+    details = dict(evidence)
+    board = details.pop("board")
+    slug = board_slug(board)
+    if os.path.realpath(resolve_kanban_db_path(slug)) != board:
+        raise CardStateUnknown("The board could not be identified. Please try again.", workstream)
+    with board_claim(workstream) as conn:
         if claim is not None:
             claim(conn)
-        latest = latest_on(conn, [workstream]).get(workstream)
-        return str(latest["id"]) if latest is not None and latest["decision"] == decision else None
-
-    row, status = log_decision_once(
-        decision, existing=existing, workstream=workstream, repo_slug=repo, phase="gate",
-        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id, idempotency_key=idempotency_key)
-    return row, status == "written"
+        prior = latest(workstream)
+        if prior and prior["decision"] == decision:
+            return prior, False
+        facts = {"repo": repo, "board_name": slug, "board_stamp": board_stamp(board), "result": result, "evidence": details}
+        receipt = host_bindings.record_command(workstream, decision, actor, facts, note=why, identity=row_id, key=idempotency_key)
+        return {"id": receipt["decision_id"]}, True
 
 
 def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[dict[str, list[dict[str, Any]]]]]:

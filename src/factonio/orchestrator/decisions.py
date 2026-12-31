@@ -498,22 +498,47 @@ def _receipt(written: list[Event], previous: list[Event], stream: str, command: 
     return {"decision_id": (written or previous)[0].id, "workstream": stream, "replayed": not written}
 
 
-def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller,
-           *, typed: str | None = None, command: dict[str, Any] | None = None) -> dict[str, Any]:
-    if not _owner(caller, command, typed, stream, question, option, note, digest):
+# Only the host adapters can attest a direct command, never fields in an answer.
+class _Authorized:
+    pass
+
+
+def record_command(stream: str, kind: str, actor: str, facts: dict[str, Any], *, note: str = "",
+                   identity: str | None = None, key: str | None = None) -> dict[str, Any]:
+    """A direct command under the board or registry lock. No question and no deferred effect."""
+    if kind not in ("pause", "resume", "done", "policy"):
+        raise ValueError("Unknown command.")
+    data = {**facts, "kind": kind}
+    digest = terms_digest(data)
+    if actor == "owner":
+        return decide(stream, "", kind, note, digest, _Authorized(), command=data, identity=identity, key=key)
+    if kind not in ("pause", "done") or actor == "worker":
+        raise PermissionError("Only the owner can make this decision.")
+    event = New("observation.recorded", actor, {**data, "note": note, "digest": digest}, key=key, identity=identity)
+    return {"decision_id": ledger.append(stream, lambda _: [event])[0].id}
+
+
+def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller | _Authorized,
+           *, typed: str | None = None, command: dict[str, Any] | None = None,
+           identity: str | None = None, key: str | None = None) -> dict[str, Any]:
+    if not isinstance(caller, _Authorized) and not _owner(caller, command, typed, stream, question, option, note, digest):
         raise PermissionError("Only the owner can confirm this answer.")
     if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
         raise ValueError("A note can have at most 4000 characters and no NUL.")
     result: dict[str, Any] = {}
     previous: list[Event] = []
-    snapshot, prepared = _prepare_answer(stream, question, digest, option, note)
+    snapshot, prepared = _prepare_answer(stream, question, digest, option, note) if question else ([], None)
 
     def answer(events: list[Event]) -> list[New]:
         q = _get(events, question) if question else None
         data = q.asked.data if q else command
         assert data is not None
-        _check_terms(q, data, digest, question, option)
         made = {"kind": data["kind"], "option": option, "note": stored_text(note, "owner"), "digest": digest}
+        decision = New("decision.made", "owner", made, cause=question or None, identity=identity, key=key)
+        if isinstance(caller, _Authorized):
+            made.update(data)
+            return [decision]
+        _check_terms(q, data, digest, question, option)
         if q and q.end:
             if q.end.type != "decision.made" or any(q.end.data.get(k) != v for k, v in made.items()):
                 raise Conflict("This question was withdrawn or already has a different answer.")
@@ -522,13 +547,14 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
         if q:
             _require_answerable(stream, events == snapshot and prepared is not None)
         request = prepared if q else data
-        assert request is not None
+        assert request is not None and caller is not None
         if data["kind"] in command_questions.KINDS:
             effects = command_questions.record(events, q, made, request, caller, command, result)
             if effects is None:
                 return []
         else:
             effects = _requests(New("action.requested", "system", request, cause=ledger.PREVIOUS))
-        return [New("decision.made", "owner", made, cause=question or None), *effects]
+        return [decision, *effects]
 
-    return _receipt(ledger.append(stream, answer), previous, stream, command, result, desktop=caller.surface == "desktop")
+    return _receipt(ledger.append(stream, answer), previous, stream, command, result,
+                    desktop=isinstance(caller, Caller) and caller.surface == "desktop")

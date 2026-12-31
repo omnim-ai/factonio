@@ -84,8 +84,8 @@ MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "det
 # Evidence schema of an owner's exact acceptance of a weakened journey check.
 JOURNEY_ACCEPTANCE_SCHEMA_VERSION = 1
 # `trail.db` decision names of an owner's Workstream pause / resume (reserved); the latest of the two is authoritative.
-PAUSE_WORKSTREAM_DECISION = "pause_workstream"
-RESUME_WORKSTREAM_DECISION = "resume_workstream"
+PAUSE_WORKSTREAM_DECISION = "pause"
+RESUME_WORKSTREAM_DECISION = "resume"
 WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME_WORKSTREAM_DECISION)
 # `trail.db` decision name of the board a Workstream's first Card was created on, when no start entry recorded one
 # (reserved); with ``start_workstream`` these are the origin rows naming the one board a Workstream lives on.

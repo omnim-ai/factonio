@@ -372,7 +372,7 @@ class TestOverlappingReads(unittest.TestCase):
         self.assertEqual(left, files)
 
     def test_the_pause_reads_of_a_list_or_detail_that_outlast_a_scope_read_leave_no_sidecar(self) -> None:
-        for pin, module, last_read in ((watermark.pin_trail, pause, "histories_on"),
+        for pin, module, last_read in ((watermark.pin_trail, pause, "pauses"),
                                        (watermark.pin_kanban, pause_owner, "board_file")):
             with self.subTest(last_read=last_read), isolated_hermes_home() as home, contextlib.ExitStack() as scope:
                 _seed_cards(home, time.time())

@@ -7,7 +7,6 @@ import contextlib
 from contextlib import closing
 import copy
 import hashlib
-import io
 import json
 import os
 import sys
@@ -414,8 +413,10 @@ class TestSpecialistsListCli(unittest.TestCase):
 
         parser = argparse.ArgumentParser(prog="hermes factonio")
         setup_parser(parser)
+        import io
+        from tests._repo_fixtures import owner_terminal
         out, err, code = io.StringIO(), io.StringIO(), 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), owner_terminal():
             try:
                 handle_cli(parser.parse_args(list(argv)), PLUGIN_ROOT)
             except SystemExit as exc:
@@ -530,9 +531,10 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
 
     @staticmethod
     def _rows() -> list[dict[str, Any]]:
-        from factonio import trail
+        from factonio import ledger
 
-        return [r for r in trail.query_decisions(limit=200) if r["decision"] == "update_specialist_policy"]
+        return [{"id": e.id, "actor": e.actor, "repo_slug": e.stream.removeprefix("repo:"), "evidence": e.data}
+                for e in ledger.commands(["policy"]) if e.data["field"] == "specialist_reviewers"]
 
     def _set(self, *argv: str) -> tuple[int, Any]:
         code, out, _ = self.cli("specialists", *argv, "--confirm", "--json")
@@ -557,7 +559,7 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
                              (None, _rev(stored["specialist_reviewers"])))
             self.assertEqual(res["specialist_policy"]["reviewers"][0]["resolved_model"]["model"], "gpt-5-codex")
             (row,) = self._rows()
-            self.assertEqual((row["id"], row["actor"], row["repo_slug"]), (res["decision_id"], "cli", "acme-svc"))
+            self.assertEqual((row["id"], row["actor"], row["repo_slug"]), (res["decision_id"], "owner", "acme-svc"))
             self.assertEqual(row["evidence"]["changed_reviewers"], [{
                 "id": "sdk-compat", "change": "added", "old": None,
                 "new": {"role": "required", "brief_sha256": sp.brief_sha256(BRIEF + "\nSecond line."),
@@ -595,11 +597,11 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
             self.assertEqual((code, res["required_policy_revision"]), (0, None), res)
             self.assertNotIn("specialist_reviewers", self._entry(home))
             self.assertEqual(len(self._rows()), 8)
-            self.assertEqual({r["actor"] for r in self._rows()}, {"cli"})
+            self.assertEqual({r["actor"] for r in self._rows()}, {"owner"})
             for r in self._rows():
                 self.assertNotIn("SENTINEL", json.dumps(r))
                 self.assertNotIn("Maintainability", json.dumps(r))
-            self.assertNotIn(b"SENTINEL", (home / "plugin-data" / "factonio" / "trail.db").read_bytes())
+            self.assertNotIn(b"SENTINEL", (home / "plugin-data" / "factonio" / "ledger.db").read_bytes())
             code, text, _ = self.cli("specialists", "set", "acme-svc", "x", "--name", "X", "--role", "advisory",
                                      "--brief", "b", "--confirm")
             self.assertEqual(code, 0)
@@ -634,7 +636,10 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
                     code, res = self._set(*argv)
                     self.assertEqual((code, res["ok"]), (1, False), res)
                     self.assertNotIn("SENTINEL", res["error"])
-            self.assertIn(f"expected policy_digest {digest}", self._set(*cases["stale digest"])[1]["error"])
+            stale = self._set(*cases["stale digest"])[1]
+            self.assertEqual(stale["expected"]["policy_digest"], digest)
+            self.assertIn(f"expected policy_digest {digest[:12]}", stale["error"])
+            self.assertNotIn(digest, stale["error"])
             code, out, _ = self.cli("specialists", *new, "--json")
             self.assertEqual(code, 1)
             self.assertIn("pass --confirm", json.loads(out)["error"])
@@ -677,14 +682,14 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
 
         with isolated_hermes_home(fresh=True) as home:
             before = self._store(home, [reviewer()])
-            (home / "plugin-data" / "factonio" / "trail.db").mkdir()
+            (home / "plugin-data" / "factonio" / "ledger.db").mkdir()
             with self.assertRaises(SpecialistPolicyUnavailableError):
                 write_specialist_policy("acme/svc", lambda cur: [*cur, reviewer("maint", "advisory")], actor="cli")
             self.assertEqual((home / "plugin-data" / "factonio" / "repos.json").read_bytes(), before)
             code, res = self._set("remove", "acme/svc", "sdk-compat")
             self.assertEqual(code, 1)
-            self.assertIn("rolled back", res["error"])
-            (home / "plugin-data" / "factonio" / "trail.db").rmdir()
+            self.assertIn("Nothing changed", res["error"])
+            (home / "plugin-data" / "factonio" / "ledger.db").rmdir()
             path = home / "plugin-data" / "factonio" / "repos.json"
             path.write_text("{not json", encoding="utf-8")
             with self.assertRaises(SpecialistPolicyUnavailableError):
@@ -697,7 +702,7 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             before = self._store(home, [reviewer()])
-            with unittest.mock.patch.object(registry, "_record_policy_write", side_effect=KeyboardInterrupt):
+            with unittest.mock.patch("factonio.ledger.append", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     write_specialist_policy("acme/svc", lambda cur: [], actor="cli")
                 self.assertEqual((home / "plugin-data" / "factonio" / "repos.json").read_bytes(), before)
@@ -705,7 +710,8 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
                                                 side_effect=SpecialistPolicyUnavailableError("x")) as restore:
                     with self.assertRaises(KeyboardInterrupt):
                         write_specialist_policy("acme/svc", lambda cur: [], actor="cli")
-                restore.assert_called_once()
+                restore.assert_not_called()  # the registry has not been touched yet
+                self.assertEqual((home / "plugin-data" / "factonio" / "repos.json").read_bytes(), before)
 
     @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs POSIX permissions enforced for a non-root user")
     def test_inaccessible_or_unwritable_registry_storage_is_unavailable(self):
@@ -790,7 +796,7 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
             write_specialist_policy("acme/svc", lambda cur: [r for r in cur if r["role"] == "advisory"],
                                     actor="human")
             self.assertEqual(state(), "not_applicable")
-            self.assertEqual([r["actor"] for r in self._rows()], ["human"] * 3)
+            self.assertEqual([r["actor"] for r in self._rows()], ["owner"] * 3)
 
 
 if __name__ == "__main__":

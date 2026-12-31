@@ -83,11 +83,6 @@ _HANDLERS: dict[str, Callable[[Event, list[Event]], Action]] = {
 }
 
 
-def _owed(events: list[Event]) -> list[Event]:
-    settled = {e.cause for e in events if e.type == "action.settled"}
-    return [e for e in events if e.type == "action.requested" and e.id not in settled]
-
-
 def _execute(action: Action) -> str:
     sent: set[str] = set()
     outcome = action.look()
@@ -123,7 +118,7 @@ def notice(asked: Event, label: str, cause: str | ledger.events.Cause) -> New:
 def claimed(request: Event) -> dict[str, Any]:
     """Under the board lock. A lookup never grants permission to repeat a step in this turn."""
     events = ledger.read(request.stream)
-    if request not in _owed(events):
+    if request not in ledger.outstanding(events):
         return {}
     action = _HANDLERS[request.data["kind"]](request, events)
     outcome = _execute(action)
@@ -133,7 +128,7 @@ def claimed(request: Event) -> dict[str, Any]:
             last = next((e for e in reversed(events) if e.cause == request.id and e.type == "observation.recorded"), None)
             if not last or last.data.get("progress") != action.result:
                 observed = New("observation.recorded", "system", {"kind": "waiting", "progress": action.result}, cause=request.id)
-                ledger.append(request.stream, lambda history: [observed] if request in _owed(history) else [])
+                ledger.append(request.stream, lambda history: [observed] if request in ledger.outstanding(history) else [])
         return action.result
     if outcome == "done":
         action.confirmed()
@@ -145,7 +140,7 @@ def claimed(request: Event) -> dict[str, Any]:
         writes.append(New("decision.asked", "system", action.question, cause=request.id))
     if (told := action.told()) and (asked := _asker(events, request)):
         writes.append(notice(asked, told, str(request.cause)))
-    if not ledger.append(request.stream, lambda history: writes if request in _owed(history) else []):
+    if not ledger.append(request.stream, lambda history: writes if request in ledger.outstanding(history) else []):
         raise ledger.LedgerUnavailable("Cannot confirm the action's receipt.")
     return action.result
 
@@ -221,7 +216,7 @@ def _drain(board: str | None, check_questions: Callable[[], None]) -> None:
     try:
         _daily_backup()
         pending = ledger.histories("action.requested", unanswered_by="action.settled")
-        owed = {r.id: r for events in pending.values() for r in _owed(events)}
+        owed = {r.id: r for events in pending.values() for r in ledger.outstanding(events)}
         for key in _next_check.keys() - owed.keys():
             del _next_check[key]
         for key, request in owed.items():

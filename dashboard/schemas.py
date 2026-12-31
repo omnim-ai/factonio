@@ -91,7 +91,7 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
 
 
 InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
-                      "publish_change", "audit_finding", "specialist_rejection", "retry_assessment", "plan_decision", "merge_only_limit", "decision"]
+                      "publish_change", "audit_finding", "specialist_rejection", "retry_assessment", "plan_decision", "merge_only_limit", "decision", "stuck"]
 InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 

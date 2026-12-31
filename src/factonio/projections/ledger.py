@@ -534,10 +534,20 @@ def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) ->
             human = classify_row(code, who, decode_evidence(evidence_json))[1].category == "human"
         if human:
             out[str(workstream)] += 1
+    for event in events.commands(("pause", "resume", "done"), names):
+        if event.actor == "owner":
+            out[event.stream] += 1
     return out
 
 
 _ORDER = " ORDER BY ts DESC, id DESC"
+
+
+def view_anchors(names: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:
+    try:
+        return events.view_anchors(names)
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
 def read_questions() -> list[Question]:
@@ -602,9 +612,30 @@ def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str,
     return ref
 
 
-def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> None:
-    """Overlay one ledger snapshot on copies, never the persisted board views. ``waiting``: the status fields of a
-    Workstream that waits for its owner."""
+def _delays(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> list[dict[str, Any]]:
+    loose = []
+    try:
+        for delay in events.delayed():
+            name = delay["workstream"]
+            if name not in cached:
+                loose.append(delay)
+                continue
+            detail, facts = cached[name]
+            keys = {key for key, stamp, repo in facts["unit_identities"] if delay["unit"] and
+                    (stamp, repo) == (delay["unit"], delay["repo"])}
+            matches = [u for u in detail["units"] if u["key"] in keys or u["key"] == f"local:{delay['branch']}"
+                       or delay["card_id"] and any(c["id"] == delay["card_id"] for r in u["rounds"] for c in r["cards"])]
+            delay["unit_key"] = matches[0]["key"] if len(matches) == 1 else None
+            cached[name] = ({**detail, **waiting, "needs_you_count": detail["needs_you_count"] + 1},
+                            {**facts, "stuck": [*facts.get("stuck", ()), delay]})
+            versions[name] = (versions[name], delay["id"])
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    return loose
+
+
+def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Overlay questions on copies, never the persisted views. Return actions without a live view."""
     by_stream: dict[str, list[Question]] = {}
     for q in read_questions():
         targets = (q.asked.data.get("target", {"workstream": q.asked.stream}), *q.waiting)
@@ -648,12 +679,28 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
             changes["human_decision_count"] = detail["human_decision_count"] + answered
         cached[name] = ({**detail, **changes}, {**facts, "questions": opened})
         versions[name] = (versions[name], tuple((q.end or q.asked).id for q in by_stream[name]))
+    return _delays(cached, versions, waiting)
 
 
 def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]:
     rows: list[Keyed] = []
     from ..ledger.publications import publications
 
+    event: events.Event | None
+    for event in events.commands(("pause", "resume", "done", "policy")):
+        data = event.data
+        label = {"pause": "Workstream paused", "resume": "Resume requested", "done": "Workstream marked Done",
+                 "policy": "Repository policy chosen"}[data["kind"]]
+        if data["kind"] == "policy":
+            label += ": " + data["field"].replace("_", " ")
+            if data["field"] == "generated_rebuild_command":
+                data = {**data, **{k: "set" if data[k] else "unset" for k in ("old", "new")}}
+        record = {"id": event.id, "ts": event.at, "workstream": None if event.stream.startswith("repo:") else event.stream,
+                  "repo_slug": data.get("repo", event.stream.removeprefix("repo:")), "actor": event.actor,
+                  "decision": event.type, "result": "recorded", "why": data["note"] or label,
+                  "evidence": {k: data[k] for k in ("field", "old", "new", "units", "card_ids") if k in data}}
+        item = build_item(record, superseded_by=[], registered=slugs, flags={})
+        rows.append(((event.at, event.id), public({**item, "label": label})))
     for receipt in publications():
         item = build_item(receipt, superseded_by=[], registered=slugs, flags={})
         if receipt["result"] != "published":

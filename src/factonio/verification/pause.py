@@ -1,8 +1,8 @@
 """Pure Core: Workstream pause state, the owner's resume plan, the forge operations a pause reports and whether a
 worker's command writes to a forge (zero I/O).
 
-The Decision Trail is the authority: a Workstream is paused while its newest ``pause_workstream`` /
-``resume_workstream`` row is a pause, or a resume whose pause still has an open hold Card (`pause_state`).
+The ledger is the authority: a Workstream is paused while its latest event is a pause,
+or a resume whose pause still has an open hold Card (`pause_state`).
 `resume_plan` decides, from facts the shell gathered just now,
 what a resume releases, invalidates, unblocks and starts, and refuses (``state_unknown``) whenever a fact it needs is
 missing; nothing here reads a stored plan. The shell is `orchestrator.pause` / `orchestrator.pause_actions`.
@@ -46,7 +46,7 @@ FORGE_DECISIONS: Mapping[str, frozenset[str]] = {
 TERMINAL_STATUSES = frozenset({"done", "archived"})
 # The result the owner's resume completes a pause's hold Card with: only such a hold marks that resume finished.
 HOLD_RELEASED_RESULT = "resumed"
-# The result of the one ``resume_workstream`` row, written first as intent (owner decision d_0c058598037f): only the
+# The result of the one resume event, written first as intent (owner decision d_0c058598037f): only the
 # row plus a hold Card completed with `HOLD_RELEASED_RESULT` is a finished resume.
 RESUMING_RESULT = "resuming"
 FORMAL_SKILL, FORMAL_TITLE = "factonio:verify-formal", "[verify:formal]"
@@ -82,7 +82,7 @@ def invalidated_reason(pause_id: Any) -> str:
 
 
 def resumed_pause_id(row: Mapping[str, Any]) -> Optional[str]:
-    """The pause decision id a ``resume_workstream`` row resumed (``None`` for any other row)."""
+    """The pause decision id a resume event resumed (``None`` for any other row)."""
     raw = row.get("evidence")
     pause = raw.get("pause_decision_id") if isinstance(raw, Mapping) else None
     return pause if row.get("decision") == RESUME_WORKSTREAM_DECISION and isinstance(pause, str) and pause else None
@@ -187,8 +187,8 @@ def settled_state(workstream: str, row: Optional[Mapping[str, Any]], holds: tupl
                                "the Decision Trail does not hold"}
         return {"paused": True, "decision": pause, "resuming": row}
     if not state["paused"] and open_hold_ids:
-        return {"unknown": f"workstream {workstream!r} has an open pause hold Card but the Decision Trail records no "
-                           "pause for it"}
+        return {"unknown": f"workstream {workstream!r} has an open pause hold Card but no pause is recorded for it: a pause was "
+                           f"interrupted. The owner can run `hermes factonio pause {workstream}` to finish it", "interrupted": True}
     return state
 
 
@@ -494,7 +494,7 @@ def _pending(pending: Any, plan: dict[str, Any]) -> int:
 def forge_window_start(resumes: Sequence[Mapping[str, Any]], active_pause: Optional[str]) -> str:
     """Where the sent-forge window of a pause starts (ISO-8601; ``""``: the Workstream's whole history): the newest
     finished resume. Only the row plus a completed hold is a finished resume, so while pause ``active_pause`` is in
-    force (`pause_state`, which reads the holds) its own ``resume_workstream`` row is intent and ends nothing."""
+    force (`pause_state`, which reads the holds) its own resume event is intent and ends nothing."""
     return max((str(r.get("ts") or "") for r in resumes
                 if active_pause is None or resumed_pause_id(r) != str(active_pause)), default="")
 

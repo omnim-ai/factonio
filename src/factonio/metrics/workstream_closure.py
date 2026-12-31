@@ -51,13 +51,13 @@ def _reopened(cards: Sequence[Mapping[str, Any]], marks: Mapping[str, Any], done
 
 
 def done_row_current(cards: Sequence[Mapping[str, Any]], marks: Mapping[str, Any]) -> bool:
-    """Is the newest ``close_workstream`` row of ``marks`` still in force for ``cards`` (none new since, `_reopened`)?"""
+    """Is the newest Done event of ``marks`` still in force for ``cards`` (none new since, `_reopened`)?"""
     done_at = _finite(marks.get("marked_done_at"))
     return done_at is not None and not _reopened(cards, marks, done_at)
 
 
 def done_in_force(inputs: Mapping[str, Any]) -> Optional[str]:
-    """The id of the ``close_workstream`` row in force (`done_row_current`) for the `workstream_closure` ``inputs``."""
+    """The id of the Done event in force (`done_row_current`) for the `workstream_closure` ``inputs``."""
     marks = inputs.get("marks") or {}
     return marks.get("marked_done_id") if done_row_current(_rows(inputs.get("cards")), marks) else None
 
@@ -78,7 +78,7 @@ def workstream_closure(
     """``{closed, reason, waiting_reason, units_total, merged_units, active_cards}``: the single closure decision.
 
     ``marks`` are the trail facts of `trail.workstream_closure_marks_from_trail` (``quick``: the start row skipped
-    Define; ``marked_done_at``: the newest ``close_workstream`` row, epoch seconds; ``card_ids``: the card ids it
+    Define; ``marked_done_at``: the newest Done event, epoch seconds; ``card_ids``: the card ids it
     observed, ``None`` on a legacy row). ``investigate`` is unchanged
     (`evaluate_workstream_closure`). Delivery closes with ``planned_units_merged`` when the planned count is known (a
     quick workstream, mode ``quick`` or ``marks.quick``, counts 1), at least that many units exist, every unit is

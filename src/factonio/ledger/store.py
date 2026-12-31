@@ -227,14 +227,71 @@ def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
 
 
 
-def latest_id() -> str | None:
+def new_id() -> str:
+    return "e_" + secrets.token_hex(6)
+
+
+def commands(kinds: Iterable[str], streams: Iterable[str] | None = None) -> list[Event]:
+    """Direct decisions and attributed stops/closures, newest first. Never read notes as commands."""
+    with _guard() as path:
+        if path is None:
+            return []
+        with _snapshot(path) as db:
+            names = None if streams is None else json.dumps(list(streams))
+            rows = db.execute("SELECT * FROM events WHERE cause IS NULL AND "
+                              "((type='decision.made' AND actor='owner') OR (type='observation.recorded' AND "
+                              "(json_extract(data, '$.kind')='pause' OR (json_extract(data, '$.kind')='done' AND actor!='worker')))) "
+                              "AND json_extract(data, '$.kind') IN (SELECT value FROM json_each(?)) "
+                              "AND (? IS NULL OR stream IN (SELECT value FROM json_each(?))) ORDER BY seq DESC",
+                              (json.dumps(list(kinds)), names, names))
+            try:
+                return [decode(row) for row in rows]
+            except (TypeError, ValueError, RecursionError):
+                raise _Damaged("The event ledger contains an unreadable command.") from None
+
+
+def view_anchors(streams: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:
+    """Closing a Workstream changes only that view. Other events can affect several Repositories."""
+    with _guard() as path:
+        if path is None:
+            return None, {}
+        with _snapshot(path) as db:
+            shared = db.execute("SELECT id FROM events WHERE NOT (cause IS NULL AND type IN "
+                                "('decision.made','observation.recorded') AND json_extract(data,'$.kind') IS 'done') "
+                                "ORDER BY seq DESC LIMIT 1").fetchone()
+            local = db.execute("SELECT value, (SELECT id FROM events WHERE stream=value ORDER BY n DESC LIMIT 1) "
+                               "FROM json_each(?)", (json.dumps(list(streams)),))
+            return shared[0] if shared else None, dict(local)
+
+
+def latest_id(*, attention: bool = False) -> str | None:
     """Change-feed anchor, including when a backup replaces the current history."""
     with _guard() as path:
         if path is None:
             return None
         with _snapshot(path) as db:
             row = db.execute("SELECT id FROM events ORDER BY seq DESC LIMIT 1").fetchone()
-            return str(row[0]) if row else None
+            if not row or not attention:
+                return str(row[0]) if row else None
+            return _attention(db, str(row[0]))
+
+
+# A polling client must see the hour pass even when the dispatcher is down. Recompute deadlines only
+# when the immutable history changes, not on every poll. Readers race only to replace this one tuple.
+_deadlines: tuple[str, tuple[float, ...]] = ("", ())
+DELAY_SECONDS = 3600
+
+
+def _attention(db: sqlite3.Connection, latest: str) -> str:
+    global _deadlines
+    previous, due = _deadlines
+    if previous != latest:
+        rows = db.execute("SELECT at FROM events WHERE type='action.requested' AND id NOT IN "
+                          "(SELECT cause FROM events WHERE type='action.settled' AND cause IS NOT NULL)")
+        due = tuple(datetime.fromisoformat(at).timestamp() + DELAY_SECONDS for (at,) in rows)
+        _deadlines = latest, due
+    now = time.time()
+    return f"{latest}:{sum(t <= now for t in due)}"
 
 
 def append(stream: str, build: Callable[[list[Event]], Iterable[New]]) -> list[Event]:
@@ -283,7 +340,7 @@ def _insert(db: sqlite3.Connection, stream: str, n: int, new: New, cause: str | 
             if (prior.stream, prior.type, prior.actor, prior.cause, row[-1]) != (stream, new.type, new.actor, cause, data):
                 raise KeyReused("Another event already uses this key.")
             return prior
-    fields = ("e_" + secrets.token_hex(6), stream, n, new.type, EVENT_VERSION, now_iso(), new.actor, cause, new.key, data)
+    fields = (new.identity or new_id(), stream, n, new.type, EVENT_VERSION, now_iso(), new.actor, cause, new.key, data)
     return decode(db.execute("INSERT INTO events VALUES (NULL,?,?,?,?,?,?,?,?,?,?) RETURNING *", fields).fetchone())
 
 

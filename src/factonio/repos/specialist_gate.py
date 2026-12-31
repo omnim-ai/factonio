@@ -162,7 +162,7 @@ def roster_index(conn: Optional[sqlite3.Connection], *, after: int = 0, upto: in
             return RosterIndex()
         raise
     return index_rosters((str(r[0] or ""), r[1], r[2], decode_evidence(r[3])) for r in rows).merged(
-        index_rosters((p["repo_slug"], p["decision"], p["result"], p["evidence"]) for p in published_links()))
+        index_rosters((p["repo_slug"], p["decision"], p["result"], p["evidence"]) for p in (() if after else published_links())))
 
 
 def _hashable(value: Any) -> bool:

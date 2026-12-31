@@ -182,7 +182,7 @@ class TestMergeOnlyAdmission(_Case):
         from factonio.repos import update_repo
 
         with fixture(CONFLICT) as fx:
-            update_repo(REPO, publish_policy="ask")
+            update_repo(REPO, actor="human", publish_policy="ask")
             fx.move_base(TRUNK)
             res = ask(fx)
             self.assertTrue(res["ok"], res)
@@ -209,7 +209,7 @@ class TestMergeOnlyAdmission(_Case):
         def second(change_branch: str = BRANCH, **over: Any) -> dict[str, Any]:
             """The next eligible request after a first Build whose brief was followed, with ``over`` reported instead."""
             with on_branch(change_branch), fixture(CONFLICT) as fx:
-                update_repo(REPO, publish_policy="ask")
+                update_repo(REPO, actor="human", publish_policy="ask")
                 fx.move_base(TRUNK)
                 first = ask(fx)
                 self.assertTrue(first["ok"], first)

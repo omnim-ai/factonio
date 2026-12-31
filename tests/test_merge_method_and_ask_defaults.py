@@ -372,7 +372,7 @@ class TestMergePrMethod(unittest.TestCase):
     def test_merge_tool_passes_method_raw(self):
         from factonio.repos import update_repo
 
-        update_repo(REPO, merge_method="rebase", merge_policy="auto")
+        update_repo(REPO, actor="human", merge_method="rebase", merge_policy="auto")
         schema = _Ctx()
         from factonio.entrypoints.agent_tools import register_tools
 
@@ -1147,7 +1147,7 @@ class TestPolicyGate(unittest.TestCase):
     def test_every_repo_spelling_binds_the_same_policy_and_escalation(self):
         from factonio.repos import update_repo
 
-        update_repo(REPO, merge_policy="auto")
+        update_repo(REPO, actor="human", merge_policy="auto")
         want = self._key("factonio_land_change", self.merge_args)
         self.assertIsNotNone(want)
         for spec in SPELLINGS:
@@ -1164,7 +1164,7 @@ class TestPolicyGate(unittest.TestCase):
     def test_worker_profile_always_blocks_hook_and_handler(self):
         from factonio.repos import update_repo
 
-        update_repo(REPO, merge_policy="auto", publish_policy="auto")
+        update_repo(REPO, actor="human", merge_policy="auto", publish_policy="auto")
         merge, gh = _tool("factonio_land_change"), FakeGh()  # an owner-registered handler still refuses in a worker
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), self._session():
             for tool, args in (("factonio_land_change", self.merge_args), ("factonio_publish_change", self.publish_args)):
@@ -1180,7 +1180,7 @@ class TestPolicyGate(unittest.TestCase):
     def test_auto_policy_runs_ungated_and_unknown_or_broken_policy_is_ask(self):
         from factonio.repos import update_repo
 
-        update_repo(REPO, merge_policy="auto")
+        update_repo(REPO, actor="human", merge_policy="auto")
         self.assertIsNone(self.hook(tool_name="factonio_land_change", args=self.merge_args))
         res, gh = self._merge_tool(self.merge_args)
         self.assertTrue(res["merged"], res)
@@ -1310,7 +1310,7 @@ class TestPolicyGate(unittest.TestCase):
     def test_auto_policy_still_rejects_non_boolean_flags_before_the_domain_call(self):
         from factonio.repos import update_repo
 
-        update_repo(REPO, merge_policy="auto", publish_policy="auto")
+        update_repo(REPO, actor="human", merge_policy="auto", publish_policy="auto")
         # publish_pr's own strict `draft` refusal (with its refused trail row) is pinned in tests/test_publish_pr.py.
         for name in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch"):
             for bad in ("false", "true", 0, None):

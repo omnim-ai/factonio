@@ -1610,7 +1610,7 @@ class TestAssessments(rl._Case):
             sr._complete(assessment, None, outcome="verification_problem", why="w", recommendation="r")
             past = [("round", 1, None, False), ("round", 2, None, False)]
             self.assertEqual(strip(rounds()), [*past, ("assessment", 2, "pass", True)])
-            update_repo("acme/svc", max_retries=3)
+            update_repo("acme/svc", actor="human", max_retries=3)
             rerun = fixture.tool(expected_attempt=2)
             self.assertTrue(rerun["ok"], rerun)
             got = rounds()

@@ -37,10 +37,10 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
 # worker-profile CLI runs refuse them. Every other EDITABLE_REPO_FIELDS entry stays agent-editable.
 OWNER_ONLY_REPO_FIELDS: frozenset[str] = frozenset({
     "merge_policy", "publish_policy", "generated_rebuild_command", "gate_verify_on_ci", "overlap_rebase_policy",
-    "default_rigor", "design_approval", *REPO_OPT_IN_FIELDS, SPECIALIST_POLICY_FIELD,
+    "default_rigor", "design_approval", "max_retries", *REPO_OPT_IN_FIELDS, SPECIALIST_POLICY_FIELD,
 })
 AGENT_EDITABLE_REPO_FIELDS: tuple[str, ...] = (
-    "merge_method", "max_retries", "default_branch", "design_provider",
+    "merge_method", "default_branch", "design_provider",
 )
 
 

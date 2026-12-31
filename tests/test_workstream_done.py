@@ -25,6 +25,11 @@ from factonio.metrics.workstream_closure import (  # noqa: E402
     workstream_closure,
 )
 from tests.test_orchestrator_unit_guards import REPO, WS, _board, _merged, _register, _rows, _seed  # noqa: E402
+from factonio import ledger  # noqa: E402
+
+
+def _done(ws: Optional[str] = None) -> list[ledger.Event]:
+    return ledger.commands(["done"], [ws] if ws else None)
 
 API = "/api/plugins/factonio"
 
@@ -205,17 +210,17 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual(res.status_code, 200, res.text)
             body = res.json()
             self.assertEqual((body["ok"], body["done"], body["already_done"]), (True, True, False))
-            (row,) = _rows("close_workstream", WS)
-            self.assertEqual((row["id"], row["actor"], row["phase"], row["result"]),
-                             (body["decision_id"], "human", "merge", "done"))
-            self.assertEqual(row["evidence"]["units"], [{"key": "pr:acme/svc#5", "change_id": 5, "state": "merged"}])
-            self.assertEqual((row["evidence"]["actor"], row["evidence"]["why"], row["evidence"]["card_ids"]),
-                             ("human", "Scope complete", ["t_a"]))
+            (row,) = _done(WS)
+            self.assertEqual((row.id, row.actor, row.type, row.data["kind"]),
+                             (body["decision_id"], "owner", "decision.made", "done"))
+            self.assertEqual(row.data["units"], [{"key": "pr:acme/svc#5", "change_id": 5, "state": "merged"}])
+            self.assertEqual((row.actor, row.data["note"], row.data["card_ids"]),
+                             ("owner", "Scope complete", ["t_a"]))
             self.assertEqual(_status(client), ("done", None))  # the memoized view re-keys on the new row
             again = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(again.json(), {"ok": True, "done": True, "already_done": True,
                                             "decision_id": body["decision_id"]})
-            self.assertEqual(len(_rows("close_workstream", WS)), 1)
+            self.assertEqual(len(_done(WS)), 1)
             with self.assertRaisesRegex(ValueError, r"is closed \(marked_done\)"):
                 spawn_build_card(REPO, WS, "Late", "Late unit")
             spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
@@ -257,7 +262,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual(_status(client), ("done", None))
             again = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True}).json()
             self.assertEqual((again["already_done"], again["decision_id"]), (True, first["decision_id"]))
-            self.assertEqual(len(_rows("close_workstream", WS)), 1)
+            self.assertEqual(len(_done(WS)), 1)
             from factonio.orchestrator import spawn_build_card
 
             late = spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)["task_id"]
@@ -280,11 +285,11 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
                 _merged(5)
                 if done_first:
                     self.assertTrue(wd.mark_workstream_done(WS)["done"])
-                rows = len(_rows("close_workstream", WS))
+                rows = len(_done(WS))
                 with mock.patch.object(wd, "_snapshot", side_effect=racing):
                     res = wd.mark_workstream_done(WS)
                 self.assertEqual((res["ok"], res["refused"], res["live_card_ids"]), (False, True, ["t_live"]), res)
-                self.assertEqual(len(_rows("close_workstream", WS)), rows)
+                self.assertEqual(len(_done(WS)), rows)
                 self.assertEqual(_status(_client())[0], "in_progress")
 
     def test_a_card_created_after_the_snapshot_is_not_covered_by_the_row(self):
@@ -302,8 +307,8 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             _merged(5)
             with mock.patch.object(wd, "_snapshot", side_effect=late_card):
                 res = wd.mark_workstream_done(WS)
-            (row,) = _rows("close_workstream", WS)
-            self.assertEqual((res["decision_id"], row["evidence"]["card_ids"]), (row["id"], ["t_a"]))
+            (row,) = _done(WS)
+            self.assertEqual((res["decision_id"], row.data["card_ids"]), (row.id, ["t_a"]))
             self.assertNotEqual(_status(_client())[0], "done")  # the unobserved card reopens the workstream
 
     def test_concurrent_done_requests_record_one_row_and_the_losers_are_already_done(self):
@@ -324,8 +329,8 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             _merged(5)
             with mock.patch.object(wd, "_snapshot", side_effect=slow), ThreadPoolExecutor(4) as pool:
                 results = list(pool.map(lambda _: wd.mark_workstream_done(WS), range(4)))
-            (row,) = _rows("close_workstream", WS)
-            self.assertTrue(all(r["ok"] and r["done"] and r["decision_id"] == row["id"] for r in results), results)
+            (row,) = _done(WS)
+            self.assertTrue(all(r["ok"] and r["done"] and r["decision_id"] == row.id for r in results), results)
             self.assertEqual(sorted(r["already_done"] for r in results), [False, True, True, True])
             from factonio.orchestrator import spawn_build_card
 
@@ -333,7 +338,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             _finish(late, 6)
             _merged(6)
             reopened = wd.mark_workstream_done(WS)  # the old row no longer holds: a new closure generation
-            self.assertEqual((reopened["already_done"], len(_rows("close_workstream", WS))), (False, 2), reopened)
+            self.assertEqual((reopened["already_done"], len(_done(WS))), (False, 2), reopened)
 
     def test_an_investigation_without_its_report_refuses_and_stays_waiting(self):
         from factonio import trail
@@ -347,7 +352,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 409, res.text)
             self.assertIn("report exists", res.json()["detail"]["message"])
-            self.assertEqual((_status(client)[0], _rows("close_workstream", WS)), ("waiting", []))
+            self.assertEqual((_status(client)[0], _done(WS)), ("waiting", []))
 
     def test_every_done_success_is_served_done_and_every_refusal_writes_nothing(self):
         from factonio import trail
@@ -380,12 +385,12 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
                     report(home)
                 client = _client()
                 for attempt in range(2):  # the second request sees the first one's outcome
-                    rows = len(_rows("close_workstream", WS))
+                    rows = len(_done(WS))
                     res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
                     if res.status_code == 200:
                         self.assertEqual(_status(client)[0], "done", (name, attempt, res.json()))
                     else:
-                        self.assertEqual(len(_rows("close_workstream", WS)), rows, (name, attempt, res.text))
+                        self.assertEqual(len(_done(WS)), rows, (name, attempt, res.text))
                 outcomes = (res.status_code, res.json().get("already_done"))
                 self.assertEqual(outcomes[0] == 200, name in {"between_units", "planned_reached",
                                                               "investigation_reported"}, (name, outcomes))
@@ -409,12 +414,12 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual(client.post(f"{API}/workstreams/ws-none/done", json={"confirmed": True}).status_code, 404)
             self.assertEqual(client.post(f"{API}/workstreams/..%2Fx/done", json={"confirmed": True}).status_code // 100,
                              4)
-            self.assertEqual(_rows("close_workstream"), [])
+            self.assertEqual(_done(), [])
             with mock.patch("factonio.orchestrator.workstream_done.thread_cards", side_effect=sqlite3.OperationalError):
                 res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 503)
             self.assertNotIn("/", json.dumps(res.json()["detail"]))
-            self.assertEqual(_rows("close_workstream"), [])
+            self.assertEqual(_done(), [])
 
 
 class TestMarkDoneFailClosed(unittest.TestCase):
@@ -437,16 +442,16 @@ class TestMarkDoneFailClosed(unittest.TestCase):
             trail.log_decision_idempotent("note", workstream=WS, why="other request", idempotency_key="k-1")
             res = mark_workstream_done(WS, idempotency_key="k-1")
             self.assertEqual((res["ok"], res["refused"]), (False, True))
-            with mock.patch("factonio.orchestrator.workstream_done.log_decision_once",
+            with mock.patch("factonio.ledger.append",
                             side_effect=sqlite3.OperationalError("disk I/O error")):
                 res = mark_workstream_done(WS)
             self.assertEqual((res["ok"], res["db_error"]), (False, True))
             self.assertNotIn("disk", res["error"])
-            self.assertEqual(_rows("close_workstream"), [])
+            self.assertEqual(_done(), [])
             _board().write_bytes(b"not a sqlite database" * 64)
             res = mark_workstream_done(WS)
             self.assertEqual((res["ok"], res["db_error"], res["not_found"]), (False, True, False))
-            self.assertEqual(_rows("close_workstream"), [])
+            self.assertEqual(_done(), [])
 
 
 class TestMarkDoneTool(unittest.TestCase):
@@ -473,12 +478,12 @@ class TestMarkDoneTool(unittest.TestCase):
             with mock.patch.object(agent_tools_workflow, "in_worker_context", return_value=True):
                 refused = json.loads(handler({"workstream": WS}))
             self.assertEqual(refused["ok"], False)
-            self.assertIn("owner-only", refused["error"])
-            self.assertEqual(_rows("close_workstream"), [])
+            self.assertIn("Workers cannot mark work Done", refused["error"])
+            self.assertEqual(_done(), [])
             with mock.patch.object(agent_tools_workflow, "in_worker_context", return_value=False):
                 done = json.loads(handler({"workstream": WS, "why": "No more units planned"}))
             self.assertEqual((done["done"], done["already_done"]), (True, False), done)
-            self.assertEqual(_rows("close_workstream", WS)[0]["actor"], "agent")
+            self.assertEqual(_done(WS)[0].actor, "orchestrator")
 
 
 if __name__ == "__main__":

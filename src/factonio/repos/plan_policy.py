@@ -12,7 +12,7 @@ from ..config.config import (
     PLAN_APPROVAL_INVALID, PlanApproval, get_repo, list_repos, plan_approval_lock, repos_store_lock,
     resolve_design_provider, stored_plan_approval, with_plan_approval, write_repos_store,
 )
-from ..trail import record_transition
+from ..foundation import host_bindings
 from ..verification.decision_host import Caller, caller_verdict, intent_digest, intent_verdict, typed_prefix_verdict
 from ..verification.plan_review import PlanNotFound, PlanRefused, PlanUnavailable, policy_command, policy_terms
 
@@ -67,9 +67,20 @@ def set_plan_policy(slug_or_full: str, new: str, *, shown: PlanApproval, typed: 
                 raise PlanRefused("The typed confirmation does not match; nothing was changed.")
             if not intent_verdict(intent_digest(terms), policy_terms(full_repo, live.policy, live.period, new)).allowed:
                 raise PlanRefused("The setting changed since it was shown; nothing was changed. Run the command again.")
+            if live.policy == new and (new != "ask" or live.period is not None):
+                return
             repos = list_repos()
+            entry = with_plan_approval(repos[slug], new)
+            from .. import ledger
             try:
-                write_repos_store({**repos, slug: with_plan_approval(repos[slug], new)})
+                host_bindings.record_command(f"repo:{slug}", "policy", "owner",
+                                             {"field": "plan_approval", "old": live.policy, "new": new,
+                                              "period": stored_plan_approval(entry).period},
+                                             note=f"Owner turned plan approval to {new}")
+            except ledger.LedgerUnavailable:
+                raise PlanRefused("The decision could not be written; nothing was changed. Please try again.") from None
+            try:
+                write_repos_store({**repos, slug: entry})
             except OSError:
                 raise PlanRefused("The Repository registry could not be written; nothing was changed.") from None
             written = True
@@ -78,8 +89,3 @@ def set_plan_policy(slug_or_full: str, new: str, *, shown: PlanApproval, typed: 
         raise PlanRefused("The change could not be confirmed as stored. Check the setting with "
                           f"`{policy_command(full_repo)}`." if written else
                           "The Repository registry could not be locked or read; nothing was changed.") from None
-    finally:
-        if written:
-            record_transition("update_repo", repo_slug=slug, phase="gate", actor="cli",
-                              why=f"Owner turned plan approval to {new}",
-                              evidence={"updated_fields": ["plan_approval"], "repo": full_repo}, result="updated")

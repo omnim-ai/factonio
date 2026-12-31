@@ -449,7 +449,12 @@ def run_doctor(plugin_dir: Path, *, probe_commands: bool = True) -> dict[str, An
     checks.append(_cmd_check("git", ["--version"], probe=probe_commands))
     checks.extend(_forge_doctor_checks(probe=probe_commands))
     if probe_commands:
+        from .. import ledger
+
         checks.append(_ledger_check(warnings))
+        if checks[-1]["ok"]:
+            checks.extend({"name": "stuck", "ok": False, "detail": f"{item['workstream']}: {item['sentence']}"}
+                          for item in ledger.delayed())
 
     has_profile = profile_exists(WORKER_PROFILE)
     profile_dir = get_profile_dir(WORKER_PROFILE)

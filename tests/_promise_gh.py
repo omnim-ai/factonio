@@ -149,6 +149,8 @@ def _pr_merge(state: dict[str, Any], argv: list[str], opt: dict[str, str], field
         raise _Failed("head commit does not match")
     if not state["ignore_merge"]:
         _merge(state, int(argv[2]))
+    if state["lose_reply"]:
+        raise _Failed("connection reset")
     return ""
 
 
@@ -234,7 +236,9 @@ def _answer(path: Path, argv: list[str]) -> int:
     state = json.loads(path.read_text(encoding="utf-8"))
     if _ledger_held(state["ledger"]):
         state["held"].append(argv[:3])
-    dies, creates = state["die"], argv[:2] == ["pr", "create"]
+    creates = argv[:2] == ["pr", "create"]
+    verb, when = state["die"] or ("", "")
+    dies = when if argv[:2] == ["pr", verb] else ""
     state["calls"].append(argv)
     opt = {a: argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith("-")}
     fields = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv[:-1]) if a in ("-f", "-F") and "=" in argv[i + 1])
@@ -243,7 +247,7 @@ def _answer(path: Path, argv: list[str]) -> int:
     try:
         if state["down"] or state["blind"] and not creates:
             raise _Failed("could not reach the forge")
-        if creates and dies == "before":
+        if dies == "before":
             state["die"] = None
             os.kill(int(os.environ[VICTIM]), signal.SIGKILL)
             return 1
@@ -253,7 +257,7 @@ def _answer(path: Path, argv: list[str]) -> int:
             state["unexpected"].append(argv)
             raise _Failed(f"unexpected gh call: {argv}")
         answer = _requested(state, argv, opt, command(state, argv, opt, fields))
-        if creates and dies == "after":
+        if dies == "after":
             state["die"] = None
             os.kill(int(os.environ[VICTIM]), signal.SIGKILL)
         print(answer)
@@ -303,11 +307,11 @@ class Forge:
         return dict(state["prs"][str(number)])
 
     def dies(self, step: str, when: str) -> None:
-        """The next ``push`` or ``create`` ends its sender ``before`` or ``after`` it took effect (`World.owner_dies`)."""
+        """The next ``push``, ``create`` or ``merge`` ends its sender ``before`` or ``after`` it took effect (`World.owner_dies`)."""
         if step == "push":
             (self.origin / f"die-{when}").touch()
         else:
-            self.set(die=when)
+            self.set(die=[step, when])
 
     def pushes(self, branch: str, *, sent: bool = False) -> int:
         """How often a push moved ``branch``, or with ``sent`` how often one arrived at all."""

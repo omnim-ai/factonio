@@ -59,7 +59,8 @@ def _cli():
     def run(*argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        from tests._repo_fixtures import owner_terminal
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), owner_terminal():
             try:
                 entry["handler_fn"](parser.parse_args(list(argv)))
             except SystemExit as exc:
@@ -310,19 +311,19 @@ class TestPerRepoDefaultRigor(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             store = home / "plugin-data" / "factonio" / "repos.json"
-            res = update_repo("acme/svc", default_rigor="High")
+            res = update_repo("acme/svc", actor="human", default_rigor="High")
             self.assertEqual(res["updated_fields"], ["default_rigor"])
             self.assertEqual(json.loads(store.read_text())["acme-svc"]["default_rigor"], "high")
             self.assertEqual(resolve_rigor(repo_slug="acme-svc"), "high")
 
             before = store.read_text()
             with self.assertRaisesRegex(ValueError, "default_rigor must be one of standard, high"):
-                update_repo("acme/svc", default_rigor="max", merge_policy="ask")
+                update_repo("acme/svc", actor="human", default_rigor="max", merge_policy="ask")
             self.assertEqual(store.read_text(), before)
 
             for clear in ("inherit", None, "", "default"):
-                update_repo("acme/svc", default_rigor="high")
-                update_repo("acme/svc", default_rigor=clear)
+                update_repo("acme/svc", actor="human", default_rigor="high")
+                update_repo("acme/svc", actor="human", default_rigor=clear)
                 with self.subTest(clear=clear):
                     self.assertNotIn("default_rigor", json.loads(store.read_text())["acme-svc"])
 

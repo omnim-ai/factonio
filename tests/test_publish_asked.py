@@ -251,7 +251,7 @@ class TestAnswering(AskedCase):
         self.assertEqual(w.press(yes)[0], 201)
         w.tick()
         self.nothing_sent(w, j)
-        self.assertEqual(w.owner("resume", j.id)["exit"], 0)
+        self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
         w.tick()
         self.assertEqual(w.forge.opened(), [41])
 

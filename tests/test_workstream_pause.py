@@ -70,6 +70,11 @@ def _status(task_id: str) -> str:
 def _rows(decision: str, ws: str = WS) -> list[dict[str, Any]]:
     from factonio import trail
 
+    from factonio.orchestrator.pause_history import pauses
+
+    command = decision.removesuffix("_workstream")
+    if command in ("pause", "resume"):
+        return [r for r in pauses([ws]) if r["decision"] == command]
     return [r for r in trail.query_decisions(workstream=ws, limit=500) if r["decision"] == decision]
 
 
@@ -262,10 +267,10 @@ class TestPauseCore(unittest.TestCase):
         from factonio.verification.pause import pause_state
 
         self.assertEqual(pause_state([]), {"paused": False, "decision": None})
-        pause, resume = {"decision": "pause_workstream", "id": "p"}, {"decision": "resume_workstream", "id": "r"}
+        pause, resume = {"decision": "pause", "id": "p"}, {"decision": "resume", "id": "r"}
         self.assertTrue(pause_state([{"decision": "note"}, pause, resume])["paused"])
         self.assertEqual(pause_state([resume, pause]), {"paused": False, "decision": resume})
-        resumed = {"decision": "resume_workstream", "id": "r", "evidence": {"pause_decision_id": "p"}}
+        resumed = {"decision": "resume", "id": "r", "evidence": {"pause_decision_id": "p"}}
         self.assertEqual(pause_state([resumed, pause], {"p"}), {"paused": True, "decision": resumed, "resuming": "p"})
         self.assertEqual(pause_state([resumed], {"q"}, {"p"}), {"paused": False, "decision": resumed})
         # finding 18: only a hold the resume completed finishes it; a missing or hand-archived hold does not
@@ -460,7 +465,7 @@ class TestPauseCore(unittest.TestCase):
         from factonio.verification.pause import forge_window_start
 
         def resume(ts: str, pause: str) -> dict[str, Any]:
-            return {"decision": "resume_workstream", "ts": ts, "evidence": {"pause_decision_id": pause}}
+            return {"decision": "resume", "ts": ts, "evidence": {"pause_decision_id": pause}}
 
         rows = [resume("2026-01-01", "d_p1"), resume("2026-01-03", "d_p2")]
         self.assertEqual((forge_window_start(rows, None), forge_window_start(rows, "d_p2"),
@@ -496,8 +501,8 @@ class TestPauseDecisionsReserved(unittest.TestCase):
         for name in ("pause_workstream", " Resume_Workstream "):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
                 trail.validate_user_decision(name)
-        self.assertEqual(taxonomy.classify("pause_workstream"),
-                         taxonomy.Classification("pause_workstream", "Workstream paused", "lifecycle", "key"))
+        self.assertEqual(taxonomy.classify("observation.recorded"),
+                         taxonomy.Classification("observation.recorded", "Workstream action", "lifecycle", "key"))
         self.assertEqual(taxonomy.classify_result("resumed"), ("Resumed", "info"))
 
     def test_the_note_tool_cannot_write_either_name(self):
@@ -794,8 +799,8 @@ class TestOneCardCreationPoint(unittest.TestCase):
                     with sk.owner_action(WS, "d_other"), self.assertRaisesRegex(sk.CardCreationRefused, "paused"):
                         sk.create_workstream_task(conn, **card, resume_of="d_other")
                 self.assertEqual(_count(), before)
-            A.record_pause_once("resume_workstream", workstream=WS, actor="cli", why="resume", result="resumed",
-                                evidence={"pause_decision_id": decision}, repo="")
+            A.commit_hold("resume", workstream=WS, actor="owner", why="resume", result="resumed",
+                          evidence={"pause_decision_id": decision, "board": _rows("pause")[0]["evidence"]["board"]}, repo="")
             with lock(), sk.open_board() as conn, sk.owner_action(WS, decision):
                 for kw, error in (({"title": "[build] x", "skills": ["factonio:build"]}, "only Verification Cards"),
                                   ({"parents": [done]}, "child of that pause's open hold Card")):
@@ -881,7 +886,7 @@ class TestOneCardCreationPoint(unittest.TestCase):
 
     def _refused_with_no_card(self, call: Any, ws: str = WS) -> None:
         before = _count()
-        with self.assertRaisesRegex(ValueError, "is paused \\(decision d_"):
+        with self.assertRaisesRegex(ValueError, "is paused \\(decision e_"):
             call()
         self.assertEqual((_count(), _rows("pause_workstream", ws)[0]["result"]), (before, "paused"))
 
@@ -1387,7 +1392,9 @@ class TestResumeGrantsNoApproval(unittest.TestCase):
             self.assertEqual(res["pending_decisions"], 2)
             self.assertTrue(any("approved none" in s for s in res["next_steps"]))
             names = {r["decision"] for r in trail.query_decisions(workstream=WS, limit=500)}
-            self.assertEqual(names, {"start_workstream", "pause_workstream", "resume_workstream"})
+            self.assertEqual(names, {"start_workstream"})
+            from factonio import ledger
+            self.assertEqual([e.data["kind"] for e in ledger.read(WS)], ["pause", "resume"])
 
 
 class TestOwnerOnlyAndCli(unittest.TestCase):
@@ -1402,7 +1409,7 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
                     res = fn(WS)
                     self.assertFalse(res["ok"])
                     self.assertIn("owner-only", res["error"])
-            self.assertEqual((_rows("pause_workstream"), _status(queued)), ([], "ready"))
+            self.assertEqual((_rows("pause"), _status(queued), _rows("resume")), ([], "ready", []))
 
     def test_bad_input_and_unknown_workstream_refuse(self):
         from factonio.orchestrator import pause_actions as A
@@ -1422,9 +1429,11 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
         setup_parser(parser)
 
         def run(*argv: str, as_json: bool = True) -> tuple[int, str]:
+            import io
+            from tests._repo_fixtures import owner_terminal
             out = io.StringIO()
             code = 0
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(out), owner_terminal():
                 try:
                     handle_cli(parser.parse_args([*argv, *(["--json"] if as_json else [])]), PLUGIN_ROOT)
                 except SystemExit as exc:
@@ -1440,6 +1449,7 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
             code_x, refused = run("resume", "no/such")
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
                 code_w, worker = run("pause", WS)
+                code_denied, denied = run("resume", WS)
         self.assertEqual((code_p, json.loads(paused)["paused"], len(json.loads(paused)["held"])), (0, True, 1))
         self.assertEqual(code_t, 0)
         self.assertIn("already paused", text)
@@ -1449,6 +1459,8 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
         self.assertEqual((code_x, json.loads(refused)["ok"]), (1, False))
         self.assertEqual((code_w, json.loads(worker)["ok"]), (1, False))
         self.assertIn("owner-only", json.loads(worker)["error"])
+        self.assertEqual((code_denied, json.loads(denied)["ok"]), (1, False))
+        self.assertIn("owner-only", json.loads(denied)["error"])
 
     def test_status_reports_the_pause_read_only(self):
         from factonio.orchestrator import pause_actions as A
