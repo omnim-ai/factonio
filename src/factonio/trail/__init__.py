@@ -74,7 +74,7 @@ if TYPE_CHECKING:
         scrub_loosening_hints as scrub_loosening_hints,
         scrub_public as scrub_public,
     )
-    from ..ledger.publications import publications
+    from ..ledger.publications import publications as _publications
     from .audit import audit_trail_evidence as audit_trail_evidence, evidence_object as evidence_object
     from .decisions import (
         MAX_QUERY_CHARS as MAX_QUERY_CHARS,
@@ -197,7 +197,6 @@ if TYPE_CHECKING:
     _connect = _store.connect
     _open = _store.open_store
     _open_trail_ro = _store.open_trail_ro
-    _publications = publications
     _iso = _store.iso
     _now_iso = _store.now_iso
     _parse_iso = _store.parse_iso
