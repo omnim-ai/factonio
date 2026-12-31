@@ -1,8 +1,8 @@
 """Completion-wake subscriptions of the calling chat session to the Cards Factonio creates (as Hermes
 `kanban_create` does): `resolve_calling_session_id` and `auto_subscribe_task` (re-exported by `store_kanban`).
 
-The one owner of Hermes's session context, notifier profile and Card subscriptions as routing facts. `subscription_reads`
-hands the read half to `orchestrator.design_decision`. Nothing here decides whom to wake."""
+The one owner of Hermes's session context, notifier profile and Card subscriptions as routing facts.
+Nothing here decides whom to wake."""
 
 from __future__ import annotations
 

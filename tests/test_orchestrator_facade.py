@@ -22,9 +22,9 @@ from tests._repo_fixtures import _git, _trail_rows
 SUBMODULES = (
     "command_owner", "command_questions", "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
-    "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "run_documents", "design_decision",
-    "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
-    "merge_only", "desktop_gates", "plan_feedback", "mechanical_stamp", "worker_answer", "actions", "decisions",
+    "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "run_documents", "driver",
+    "plan_review", "plan_checkpoint", "plan_questions", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
+    "merge_only", "mechanical_stamp", "worker_answer", "actions", "decisions", "handoffs",
     "specialist_rerun", "rerun_target", "amendment_history",
 )
 SEAMS = {

@@ -648,25 +648,3 @@ MARK_DONE_TOOL = ToolSpec(
     },
     handler=tool_mark_done,
 )
-
-
-def _ask_owner(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    from ..orchestrator.decisions import ask_owner
-
-    if in_worker_context(kwargs.get("plugin_ctx")) is not False:
-        raise ValueError("A worker cannot ask on behalf of the orchestrator.")
-    return ask_owner(args, kwargs.get("session_id"))
-
-
-ASK_OWNER_TOOL = ToolSpec(
-    name="factonio_ask_owner",
-    description="Ask the owner. Put the returned directive on its own line in chat. Give question, why, options, "
-                "recommended option id and optionally what this blocks. Or give just the Workstream and status (question id) to read the "
-                "recorded answer, or withdraw (question id) and why to take it back. Chat never answers it.",
-    parameters={"type": "object", "required": ["workstream"], "additionalProperties": False, "properties": {
-        **{k: {"type": "string"} for k in ("workstream", "question", "why", "recommended", "blocks", "status", "withdraw")},
-        "options": {"type": "array", "minItems": 2, "items": {
-            "type": "object", "required": ["id", "label", "consequence"], "additionalProperties": False,
-            "properties": {k: {"type": "string"} for k in ("id", "label", "consequence")}}}}},
-    handler=_ask_owner,
-)

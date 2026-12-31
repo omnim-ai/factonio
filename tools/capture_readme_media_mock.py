@@ -541,13 +541,12 @@ export const RAIL_LAND_ID = `land_change:${V2_REPO}:352`;
 const RAIL_DESIGN_ID = `approve_design:${V2_REPO}:pill`;
 const RAIL_REPLY_ID = `reply_blocked:${V2_REPO}:idem`;
 const RAIL_RETRY_LINE = 'Retry 2 of 4 is queued; countersign opens when it ends.';
-/** The served design decisions (`approve_design` / `request_design_revision`): a Why form posted to `/trail/decisions`. */
-const designAction = (kind, label, consequence_label, workstream) => v2Action({ kind, label, consequence_label, endpoint: '/trail/decisions',
-  pins: { decision: kind, phase: 'design', workstream, card_id: 't_des_pill' },
-  inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] });
+const designAction = (option, label, consequence_label, stream) => v2Action({ kind: 'decide', label, consequence_label, endpoint: '/v2/decide',
+  pins: { option, stream, question: 'e_ae2234ee0501', digest: 'c'.repeat(64) },
+  inputs: [{ name: 'note', label: 'Note', type: 'multiline', required: option === 'change_design', max_length: 4000 }] });
 export const railDesignActions = (workstream) => [
   designAction('approve_design', 'Approve design', 'Records the design as approved; Build may start.', workstream),
-  designAction('request_design_revision', 'Request revision', 'Records a design revision request; the design is reworked before Build.', workstream)];
+  designAction('change_design', 'Request revision', 'Records a design revision request; the design is reworked before Build.', workstream)];
 // ===== v2 fixtures: Define and Design rows (UI-v2.2 Unit 5) =====
 // Served `framing_steps` with cards, latest timers, Arenas and a need, `framing_cards` / `arenas` in the details, and
 // `human_decision_count`: a running Define (queued Design) and a Design awaiting approval.
@@ -668,7 +667,7 @@ export const RAIL_DETAILS = Object.fromEntries(RAIL_WORKSTREAMS.workstreams.map(
 export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: { human: 3 }, by_repo: { [V2_REPO]: 3 }, by_result_tone: { ok: 2, info: 1 }, by_actor_kind: { human: 3 } },
   items: [
     ledgerItem({ id: 'd_railfixture003', ts_ms: V2_NOW - 1500000, canonical_code: 'reply', label: 'Reply', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, phase: 'build', why: 'One open set per chat; the sidebar remembers it across remounts.' }),
-    ledgerItem({ id: 'd_railfixture002', ts_ms: V2_NOW - 7200000, canonical_code: 'approve_design', label: 'Design approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'design', why: 'The 320 px previews read well in both themes.' }),
+    ledgerItem({ id: 'd_railfixture002', ts_ms: V2_NOW - 7200000, canonical_code: 'decision.made', label: 'Design approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'design', why: 'The 320 px previews read well in both themes.' }),
     ledgerItem({ id: 'd_railfixture001', ts_ms: V2_NOW - 86400000, canonical_code: 'approve_harness', label: 'Harness approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'verify', why: 'Reviewed the four harness commands before Mechanical Verification.' }),
   ] };
 export const RAIL_TRAIL_PATH = `/v2/trail?workstream=${RW_UI}&preset=human&limit=5`;

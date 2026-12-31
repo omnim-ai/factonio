@@ -548,7 +548,8 @@ describe('a typed SHA is spent as it is sent', () => {
 })
 
 describe('typed text stays with its exact terms', () => {
-  const PLAN = ask('a', { kind: 'plan_decision', unit_key: null, actions: [{ ...LAND('a'), kind: 'plan_decision', label: 'Request changes', endpoint: '/plan', pins: { card_id: 'a', choice: 'request-changes', terms_digest: 'd1' } }] })
+  const PLAN = ask('a', { kind: 'plan_decision', unit_key: null, actions: [{ ...LAND('a'), kind: 'decide', label: 'Request changes', endpoint: '/v2/decide',
+    pins: { stream: 'alpha', question: 'e_bb1234567890', digest: 'a'.repeat(64), option: 'change_plan' }, inputs: LAND('a').inputs.map(i => ({ ...i, name: 'note', label: 'Note' })) }] })
   const b = ask('b')
   const LEAVE: Readonly<Record<string, (m: Mounted) => void>> = { 'another question opened': m => toggleAsk(m, 'b'), 'Next pressed': next }
   /** `item`'s reason typed; with `answer`, sent too. */
@@ -556,7 +557,7 @@ describe('typed text stays with its exact terms', () => {
     serve(HERE, [item, b])
     const m = mount(makeStorage(), () => answer)
     openForm(m)
-    type(m, 'a', 'My long reason')
+    type(m, 'a', 'My long reason', ['name', item === PLAN ? 'note' : 'why'])
     if (answer === undefined) return m
     if (find(askItem(m.render(), 'a'), byAttr('data-action', 'type-sha')) === null) press(m, 'a', 'confirm')
     else {
@@ -578,7 +579,7 @@ describe('typed text stays with its exact terms', () => {
         answer.reject(error)
         await settle(m)
         openForm(m)
-        expect([refusal, typedIn(m, 'a'), m.posts().length]).toEqual([refusal, 'My long reason', 1])
+        expect([refusal, typedIn(m, 'a', ['name', item === PLAN ? 'note' : 'why']), m.posts().length]).toEqual([refusal, 'My long reason', 1])
         m.unmount()
       }
     })

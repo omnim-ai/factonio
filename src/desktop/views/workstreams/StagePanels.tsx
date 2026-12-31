@@ -2,9 +2,8 @@
 // Verification, a served Retry assessment and Merge Gate, each rendering only served fields.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
-import { ANSWER_ACTIONS, actionId, isOwnerGate } from '../../api/actions'
+import { actionId, useActionExecutor } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
-import { useDesignOutcome } from '../../api/designOutcome'
 import { RETRY_STAGE } from '../../api/routes'
 import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
@@ -26,8 +25,8 @@ import { CardRow, PastRow, RoundList, ServedState, VendorChip } from './Rounds'
 import type { Keep } from '../../components/Disclosure'
 
 /** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's). */
-export const Actions = ({ ctx, actions, emphasis = false }: { ctx: PluginContext; actions: readonly ActionV2[]; emphasis?: boolean }) =>
-  <div className="fc2-acts" data-emphasis={emphasis ? 'primary' : undefined}>{actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} />)}</div>
+export const Actions = ({ ctx, actions, topic, emphasis = false }: { ctx: PluginContext; actions: readonly ActionV2[]; topic?: string; emphasis?: boolean }) =>
+  <div className="fc2-acts" data-emphasis={emphasis ? 'primary' : undefined}>{actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} topic={topic} />)}</div>
 
 /** Served unit action kinds that render in their stage panel (not in the owner bar), by stage. */
 const STAGE_ACTIONS: Readonly<Record<string, string>> = { recheck_panel: 'ai_verification', refresh_gate: 'merge_gate' }
@@ -49,26 +48,32 @@ export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_m
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
 
-/** The Design step's own decisions: an owner gate has its own card, and a worker's question is answered only beside its
- * options (`WorkerAnswer`). */
-const isDesignAct = (a: ActionV2): boolean => !isOwnerGate(a) && !ANSWER_ACTIONS.has(a.kind)
-const designActs = (actions: readonly ActionV2[], item: InboxItemV2 | undefined): readonly ActionV2[] => {
-  const own = actions.filter(isDesignAct)
-  return own.length > 0 ? own : (item?.actions ?? []).filter(isDesignAct)
+/** The Inbox group shown in this step, not the option the owner picked. */
+export const DESIGN_TOPIC = 'approve_design'
+
+/** A worker's own reply controls stay on its card. They must not mask a separate question here. */
+function designActions({ detail, item, step }: FramingPanelProps) {
+  if (!item && step.status !== 'awaiting') return []
+  const own = item?.actions.filter(a => a.kind === 'decide') ?? []
+  return own.length > 0 ? own : detail.actions.filter(a => a.kind === 'decide')
 }
 
-/** The design decision: the workstream's served actions (else its item's); while its item needs you, its sentence and
- * the filled first action; the kept outcome of a decision recorded from any surface (`useDesignOutcome`), as text,
- * stays after the actions and item clear. */
-function DesignDecision({ ctx, ws, actions, item }: { ctx: PluginContext; ws: string; actions: readonly ActionV2[]; item: InboxItemV2 | undefined }) {
+/** A new Design waiting for approval replaces the previous receipt, even when listed above. */
+export function useDesignReceipt(ctx: PluginContext, stream: string, step: FramingStepV2 | undefined) {
+  const receipt = useActionExecutor(ctx).questionReceipt(stream, DESIGN_TOPIC)
+  return step?.phase === 'design' && step.status !== 'awaiting' ? receipt : undefined
+}
+
+function DesignDecision(props: FramingPanelProps) {
+  const { ctx, detail, item, step } = props
   const needs = item?.needs_you === true
-  const acts = designActs(actions, item)
-  const said = useDesignOutcome(ctx, ws, acts)
-  if (!needs && acts.length === 0 && said === null) return null
+  const acts = designActions(props)
+  const receipt = useDesignReceipt(ctx, detail.workstream, step)
+  if (!needs && acts.length === 0 && !receipt) return null
   return <div className="fc2-stage-group" data-lane={needs ? 'needs_you' : undefined}>
     {needs ? <p key="s">{item.sentence}</p> : null}
-    {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} emphasis={needs} /> : null}
-    {said === null ? null : <p key="r" className="fc2-help" role="status" data-part="design-outcome">{said}</p>}
+    {acts.length > 0 ? <Actions key="a" ctx={ctx} topic={DESIGN_TOPIC} actions={acts} emphasis={needs} />
+      : receipt ? <p key="r" className="fc2-help" role="status">{receipt}</p> : null}
   </div>
 }
 
@@ -98,7 +103,7 @@ export function FramingPanel({ ctx, detail, step, item }: FramingPanelProps) {
         <span key="n" className="fc2-help">{plural(a.candidate_count, 'candidate', 'candidates')}</span>
       </li>)}
     </ul></Group> : null}
-    {step.phase === 'design' ? <DesignDecision key="d" ctx={ctx} ws={detail.workstream} actions={detail.actions} item={item} /> : null}
+    {step.phase === 'design' ? <DesignDecision key="d" ctx={ctx} detail={detail} step={step} item={item} /> : null}
   </>
 }
 

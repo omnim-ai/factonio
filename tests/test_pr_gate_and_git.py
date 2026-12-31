@@ -1696,7 +1696,7 @@ class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
                 self.assertEqual(inspect_pr_gate("acme/sample", 12, record_trail=False), baseline)
 
     def test_local_forge_and_local_only_repositories_never_write_snapshots(self):
-        from factonio.repos.forge import capture_gate_result
+        from factonio.repos.pr_gate import capture_gate_result
         from factonio.trail.gate_snapshots import gate_snapshots_dir
 
         with isolated_hermes_home():

@@ -559,9 +559,10 @@ describe('session watch rail', () => {
 
 // --- sidebar cockpit: scope, Needs you actions, Being handled, reveal --------------------------------------------
 
-const WHY = [{ name: 'reason', label: 'Why', type: 'multiline', required: true, max_length: 500 }]
-const APPROVE = { ...LAND, kind: 'approve_design', label: 'Approve design', consequence_label: 'Units are planned from this design.', endpoint: '/designs/approve', pins: { workstream: 'alpha' }, inputs: WHY, confirmation: 'confirm', accepts_idempotency_key: false }
-const REVISE = { ...APPROVE, kind: 'reject_design', label: 'Request revision', consequence_label: 'Design runs again with your note.', endpoint: '/designs/reject' }
+const NOTE = { name: 'note', label: 'Note', type: 'multiline', required: false, max_length: 4000 }
+const APPROVE = { ...LAND, kind: 'decide', label: 'Approve design', consequence_label: 'Units are planned from this design.', endpoint: '/v2/decide',
+  pins: { stream: 'alpha', question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' }, inputs: [NOTE], confirmation: 'confirm', accepts_idempotency_key: false }
+const REVISE = { ...APPROVE, label: 'Request revision', consequence_label: 'Design runs again with your note.', pins: { ...APPROVE.pins, option: 'change_design' }, inputs: [{ ...NOTE, required: true }] }
 const PUBLISH = { ...LAND, kind: 'publish_change', label: 'Publish change', consequence_label: 'Pushes the branch.', endpoint: '/changes/publish', pins: { expected_digest: '0123abcd99' }, accepts_idempotency_key: false }
 const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, need_you_count: 6 }, items: [
   item('land:1', 'land_change', true, { actions: [LAND] }),
@@ -671,7 +672,7 @@ describe('sidebar cockpit', () => {
     expect(env.navigations).toEqual([])
   })
 
-  test('inline Why form: opens in the item (field focused), refuses a blank Why, posts the note; a 409 shows the server message in place', async () => {
+  test('inline revision form: opens in the item (field focused), refuses a blank note, posts the note; a 409 shows the server message in place', async () => {
     let answer: () => unknown = () => ({ ok: true })
     const m = mountRail({ width: 320, answers: cockpit(), rest: () => answer() })
     m.render()
@@ -680,21 +681,21 @@ describe('sidebar cockpit', () => {
     toggleAsk(m, 'design:a')
     expect(findAll(design(), byAttr('data-action', 'open-confirm')).map(h => [normText(h.node), h.node.props['aria-label']]))
       .toEqual([['Approve design', 'Approve design: Approve the export design'], ['Request revision', 'Request revision: Approve the export design']])
-    fire(find(design(), byAttr('data-action', 'open-confirm')))
+    fire(find(design(), n => n.props['data-action'] === 'open-confirm' && normText(n) === 'Request revision'))
     const form = get(design(), byAttr('role', 'group'))
-    expect([form.props['data-density'], normText(form)]).toEqual(['compact', 'Units are planned from this design. Why (required) Confirm Cancel'])
+    expect([form.props['data-density'], normText(form)]).toEqual(['compact', 'Design runs again with your note. Note (required) Confirm Cancel'])
     m.render()
-    expect(m.focusLog.at(-1)).toMatch(/^fc2-act-.*approve.*-in-reason$/)
+    expect(m.focusLog.at(-1)).toMatch(/^fc2-act-.*decide.*-in-note$/)
     fire(find(design(), byAttr('data-action', 'confirm')))
     await settle()
-    expect([m.posts(), normText(get(design(), byAttr('role', 'alert')))]).toEqual([[], 'Why is required.'])
+    expect([m.posts(), normText(get(design(), byAttr('role', 'alert')))]).toEqual([[], 'Note is required.'])
     // The refusal hands focus back to the field.
-    expect(m.focusLog.filter(n => n.endsWith('-in-reason')).length).toBe(2)
-    act(get(design(), byAttr('name', 'reason')), 'onChange', { target: { value: 'Ship it' } })
+    expect(m.focusLog.filter(n => n.endsWith('-in-note')).length).toBe(2)
+    act(get(design(), byAttr('name', 'note')), 'onChange', { target: { value: 'Ship it' } })
     answer = () => Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'The design changed; review it again.' } } })
     fire(find(design(), byAttr('data-action', 'confirm')))
     await settle()
-    expect(m.posts()).toEqual([{ path: '/designs/approve', opts: { method: 'POST', body: { workstream: 'alpha', reason: 'Ship it', confirmed: true } } }])
+    expect(m.posts()).toEqual([{ path: '/v2/decide', opts: { method: 'POST', body: { ...REVISE.pins, note: 'Ship it', confirmed: true } } }])
     expect([normText(get(design(), byAttr('role', 'alert'))), env.notifications.at(-1), m.client.invalidated]).toEqual(['The design changed; review it again.', { kind: 'error', message: 'The design changed; review it again.' }, ['factonio/v2']])
     expect(env.navigations).toEqual([])
   })
@@ -754,7 +755,7 @@ describe('sidebar cockpit', () => {
     const dec = item('dec:2', 'reply_blocked', true, { title: 'Decide', card_id: 't_89', intervention, actions: [RECHECK, APPROVE] })
     const inbox = { ...COCKPIT_INBOX, items: [dec, ...COCKPIT_INBOX.items.filter(i => i.needs_you).slice(0, 2)] }
     const answers = cockpit({ status: status(ATT(3), [...CAPS, 'v2_interventions']), [`inbox/session/${S}`]: inbox })
-    const counts = (n: unknown, it: { actions: readonly Rec[] }) => it.actions.map(a => findAll(n, n2 => hasCls('fc2-act')(n2) && n2.props['data-kind'] === a['kind']).length)
+    const counts = (n: unknown, it: { actions: readonly Rec[] }) => it.actions.map(a => findAll(n, n2 => hasCls('fc2-act')(n2) && n2.props['data-kind'] === a['kind'] && normText(n2).includes(String(a['label']))).length)
     const m = mountRail({ width: 320, answers })
     for (const it of inbox.items) {
       expect([it.id, counts(m.render(), it)]).toEqual([it.id, it.actions.map(() => 0)])
@@ -823,8 +824,8 @@ describe('sidebar cockpit', () => {
       ['why', 'design:a', m => {
         toggleAsk(m, 'design:a')
         fire(find(askItem(m.render(), 'design:a'), byAttr('data-action', 'open-confirm')))
-        act(get(askItem(m.render(), 'design:a'), byAttr('name', 'reason')), 'onChange', { target: { value: 'Ship it' } })
-      }, /^fc2-act-.*approve.*-in-reason$/, 'Ship it', 'confirm'],
+        act(get(askItem(m.render(), 'design:a'), byAttr('name', 'note')), 'onChange', { target: { value: 'Ship it' } })
+      }, /^fc2-act-.*decide.*-in-note$/, 'Ship it', 'confirm'],
       ['sha', 'land:1', m => {
         toggleAsk(m, 'land:1')
         fire(find(askItem(m.render(), 'land:1'), byAttr('data-action', 'type-sha')))

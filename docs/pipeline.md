@@ -16,22 +16,21 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
 
 1. **Define (`factonio:define`)** writes the **Specification** `spec.md` (criteria, plan, Unit DAG), the public **Acceptance Contract** `acceptance.md` (on new Workstreams [generated from `spec.md`](#generated-acceptance-contract)) and hidden prose **Holdouts** in `holdout/`.
    - Read the result with `hermes factonio plan review <repo> <workstream>` in your own terminal, with or without a Design. `plan status` says where the plan stands. A review alone is a preview and changes nothing.
-   - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Design or Build starts until you approve its exact plan with `plan review <repo> <workstream> --choice approve`, or directly in the Desktop Inbox, Sidebar or Inspector. This covers a Design Arena, further Units, stacked Builds and Retries. A Define Arena can still write the plan. Quick and skip-Define starts are refused.
-     - `--choice hold` keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan.
-     - `--choice request-changes --why "<feedback>"` closes this exact plan to approval and returns it to Define in the same Workstream. One new Define Card gets your feedback, the original request and the obligations of its mode. New Design and Build work waits until you approve the replacement, even if its text is the same. No Retry is spent.
-     - If that Card cannot be created yet, for example while other Cards of the Workstream are open or it is paused, the request stays recorded and `plan status` says `changes_requested`. Repeat the same command with the same feedback to finish the delivery. It never creates a second Card for one request.
+   - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Design or Build starts until you approve its exact plan. This covers a Design Arena, further Units, stacked Builds and Retries. A Define Arena can still write the plan. Quick and skip-Define starts are refused.
+     - Read the plan and question with `hermes factonio plan review <repo> <workstream>`. Answer in Desktop or with `hermes factonio decide <question> --option approve_plan|hold_plan|change_plan [--note <text>]`.
+     - Hold keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan and tells the driving session to continue.
+     - Requesting changes requires a note. One new Define Card gets your note, the original request and the obligations of its mode. If paused, delivery waits for resume. New Design and Build work waits until you approve the replacement, even if its text is the same. No Retry is spent.
      - Any edit to `spec.md` or `acceptance.md`, a new Define result, or turning the setting off and on needs a fresh approval.
-     - Approving starts nothing. Continue the session that drives the Workstream, which requests the Design or Build again. Work already created keeps running.
-     - It is separate from `design_approval`: neither one stands in for the other. The Design step below shows how the two combine.
 2. **Design, optional (`factonio:design`)** runs for UI (`has_ui: true` or on request). `design_provider: hermes` (default) builds HTML/CSS previews, `claude-design` uses the `claude` CLI, `design_provider: off` skips it.
-   - `design_approval: ask` (default) waits for you before Build, `design_approval: auto` does not.
-   - While plan approval is on, a UI plan (`has_ui: true`, or any plan you asked a Design for) goes plan, then Design, then Build:
+   - Answer the Design question with `approve_design` or `change_design`. The latter starts one revised Design with your required note.
+   - A UI plan goes plan, then Design, then Build:
 
      | `plan_approval` | `design_approval` | Before Build |
      |---|---|---|
      | `ask` | `ask` | You approve the plan, Design runs, you approve that Design |
      | `ask` | `auto` | You approve the plan, then Design runs and completes |
-     | `auto` | either | No plan stop, and Design works as described above |
+     | `auto` | `ask` | Design runs and you approve that Design |
+     | `auto` | `auto` | Design runs and completes |
 
      - Every Build of that plan waits, because Factonio cannot tell which of its Units touch the UI. A plan with no UI, or with `design_provider: off`, skips Design but never the plan approval.
      - Only the newest Design counts, made for the approved plan. After a revision request or a changed plan, a new Design is needed. Each such Design Card writes its own `designs/<key>/` directory. Build links only that Card's directory, and Verify only the one its Build was given, unless you asked for a revision of it. Files left in `design/` release nothing.

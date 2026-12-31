@@ -243,7 +243,7 @@ describe('Work: the selected Workstream', () => {
   })
 
   test('an item that needs nothing is shown exactly once, whatever the Workstream asks', () => {
-    const DESIGN = item('design', { kind: 'approve_design', title: 'Approve the design', actions: [{ ...action('design'), kind: 'approve_design' }] })
+    const DESIGN = item('design', { kind: 'approve_design', title: 'Approve the design', actions: [{ ...action('design'), kind: 'decide', endpoint: '/v2/decide', pins: { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' } }] })
     const other = item('other', { unit_key: 'pr:1', needs_you: false, lane: 'handled', lane_reason: 'A worker has it.', actions: [] })
     const awaiting = (ws: string) => detailOf(ws, { framing: { define: 'done', design: 'awaiting' }, units: [], actions: DESIGN.actions })
     const calm = (ws: string) => detailOf(ws, { needs_you_count: 0 })
@@ -375,7 +375,7 @@ describe('Work: a read that failed or is out of date', () => {
   const badge = (tree: unknown) => normText(get(get(detail(tree), hasCls('fc2-insp-meta')), hasCls('fc2-badge')))
   const INBOX_DOWN = 'Could not refresh the decisions: kanban.db is unreadable. Retry'
   const PAUSED = 'Live updates paused \u00b7 retrying Retry'
-  const DESIGN = item('design', { kind: 'approve_design', actions: [{ ...action('design'), kind: 'approve_design' }] })
+  const DESIGN = item('design', { kind: 'approve_design', actions: [{ ...action('design'), kind: 'decide', endpoint: '/v2/decide', pins: { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' } }] })
   const waits = (ws: string) => detailOf(ws, { framing: { define: 'done', design: 'awaiting' }, units: [], actions: DESIGN.actions })
   const quiet = (ws: string) => detailOf(ws, { status: 'waiting', status_label: 'Waiting', tone: 'muted', needs_you_count: 0 })
   /** Every way a decision is shown: where, over which items and detail, and what must stay on screen. */

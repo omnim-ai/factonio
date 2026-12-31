@@ -21,7 +21,7 @@ from factonio.projections import taxonomy  # noqa: E402
 
 LEGACY_PAIRS = {
     "pr_gate": "change_gate", "spawn_implement": "spawn_build", "deterministic_verify": "mechanical_verify",
-    "merge_pr": "land_change", "design_approved": "approve_design",
+    "merge_pr": "land_change",
     "restack_pr": "restack_change", "close_pr": "close_change",
 }
 
@@ -34,7 +34,8 @@ class TestTaxonomy(unittest.TestCase):
                 self.assertEqual(taxonomy.classify(legacy), taxonomy.classify(canonical))
                 entry = next(t for t in taxonomy.DECISION_TYPES if t.code == canonical)
                 self.assertIn(legacy, entry.aliases)
-        self.assertEqual(taxonomy.canonical_code("design_revision_requested"), "request_design_revision")
+        self.assertTrue({"design_revision_requested", "design_approved"}.isdisjoint(
+            alias for entry in taxonomy.DECISION_TYPES for alias in entry.aliases))
 
     def test_codes_and_aliases_are_unique_disjoint_and_closed(self):
         codes = [t.code for t in taxonomy.DECISION_TYPES]
@@ -53,7 +54,7 @@ class TestTaxonomy(unittest.TestCase):
                 self.assertEqual(t.code, t.code.strip().lower())
         seeded = {"change_gate", "spawn_verify", "spawn_build", "mechanical_verify", "verify_panel_consensus",
                   "bootstrap_verify", "land_change", "harness_audit", "start_workstream", "workstream_completed",
-                  "spawn_design", "countersign_rejection", "approve_design", "request_design_revision",
+                  "spawn_design", "countersign_rejection", "decision.made",
                   "escaped_regression", "archive_workstream", "publish_change", "restack_change", "close_change",
                   "note", "correction", "accept_risk"}
         self.assertEqual(seeded - set(codes), set())

@@ -161,14 +161,14 @@ function Offer(p: Shared) {
  * action's consequence under its button; `help`: a one-click action shows its consequence as visible text
  * describing the button.
  */
-export function ActionControl({ ctx, action: served, density: d = 'regular', target, focus, onDone, explain, help = false }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; focus?: unknown
+export function ActionControl({ ctx, action: served, density: d = 'regular', target, topic, focus, onDone, explain, help = false }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; topic?: string | undefined; focus?: unknown
   onDone?: (result: unknown) => void; explain?: boolean; help?: boolean }) {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const handoffRef = useRef(false)
   const action = offered(served)
   const settled = useActionExecutor(ctx).settled(action)
   const scope = useRequestScope()
-  const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help, rootRef, handoffRef }
+  const shared: Shared = { ctx, action, topic, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help, rootRef, handoffRef }
   // Another connection or profile is another target: nothing typed or held for one carries over to it.
   // Once a fresh read agrees, what it serves wins: an action it disables says why again.
   if (settled === null || (settled.phase === 'reconciled' && !action.enabled)) return <Offer key={scope} {...shared} />

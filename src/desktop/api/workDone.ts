@@ -50,7 +50,7 @@ export interface DoneRun { readonly entries: readonly WorkDoneEntryV2[]; readonl
 /** The confirmation as the one executor sends it. No served action has a list of entries among its pins; they are posted as they are. */
 const actionOf = ({ entries, review }: DoneReview): ActionV2 => ({
   kind: MARK_WORK_DONE, label: `Mark ${entries.length} Done`, consequence_label: '', enabled: review !== null, disabled_reason: null, endpoint: '/v2/work/done', method: 'POST',
-  pins: { review, entries } as unknown as ActionV2['pins'], inputs: [], confirmation: 'confirm', accepts_idempotency_key: false,
+  pins: { review, entries } as unknown as ActionV2['pins'], inputs: [], confirmation: 'confirm', accepts_idempotency_key: false, still_waits: null,
 })
 
 /** One result for each entry, in its order: anything else says nothing of what was written. */

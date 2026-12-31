@@ -2,8 +2,7 @@
 and the read-only copy of the approved Specification its Card links. The rule is `verification.plan_review`'s.
 
 An admission runs under the board's `kanban_spawn_lock`, then the shared `plan_approval_lock`, both held until the Card
-exists. The owner's choices (`plan_choice`) take the same two and setting changes (`repos.plan_policy`) the second one
-exclusively, so none of them, nor a new Define Card, can slip between the check and the Card.
+exists. Setting changes take the second lock exclusively. A Card binds the version read at admission.
 """
 
 from __future__ import annotations
@@ -52,10 +51,12 @@ class ApprovedPlan:
     decision_id: str
     spec: str
     design: Optional[Path] = None
+    notes: tuple[str, ...] = ()
 
     @property
     def card_line(self) -> str:
-        return plan_line(self.version, self.decision_id)
+        lines = ''.join(f"- Owner note: {note!r}\n" for note in self.notes if note)
+        return plan_line(self.version, self.decision_id) + lines
 
     @property
     def evidence(self) -> dict[str, str]:
@@ -63,11 +64,20 @@ class ApprovedPlan:
 
 
 def approved_plan(repo: Mapping[str, Any], workstream: str, work: str) -> Optional[tuple[Plan, ApprovedPlan]]:
-    """The approved current plan new ``work`` is bound to, ``None`` when plan approval is ``auto``;
+    """The current plan new ``work`` is bound to; auto approval needs no owner answer and may have no plan;
     `PlanApprovalRequired` while the plan waits. Read-only; call it under `kanban_spawn_lock` and `plan_approval_lock`,
     before the first side effect."""
     if live_plan_approval(str(repo["slug"])).policy == AUTO:
-        return None
+        from ..verification.plan_review import PlanNotFound
+        try:
+            plan = facade().current_plan(str(repo["repo"]), workstream)
+        except PlanNotFound:
+            return None
+        except PlanUnavailable as exc:
+            raise PlanStateUnknown(str(exc)) from exc
+        if plan.version is None:
+            return None
+        return plan, ApprovedPlan(plan.version, "", plan.documents[0].text or "")
     refused: type[PlanApprovalRequired] = PlanApprovalRequired
     try:
         plan = facade().current_plan(str(repo["repo"]), workstream)
@@ -80,12 +90,11 @@ def approved_plan(repo: Mapping[str, Any], workstream: str, work: str) -> Option
             f"`{review_command(str(repo['repo']), workstream)}`.")
     standing, spec = standing_choice(plan), plan.documents[0].text
     assert standing is not None and spec is not None
-    return plan, ApprovedPlan(standing.version, standing.row_id, spec)
+    return plan, ApprovedPlan(standing.version, standing.row_id, spec, notes=(standing.why,))
 
 
 def admit_design(repo: Mapping[str, Any], workstream: str) -> Optional[AdmittedDesign]:
-    """The approval new Design Cards are bound to (`approved_plan`), its Specification copy stored; ``None`` when plan
-    approval is ``auto``. Each admission names a new Design directory, so no other Card ever writes there."""
+    """Pin the current Specification for Design. Each admission names a new directory, so no other Card writes there."""
     admitted = approved_plan(repo, workstream, "Design")
     if admitted is None:
         return None

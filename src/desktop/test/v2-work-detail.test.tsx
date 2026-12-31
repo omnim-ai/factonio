@@ -113,7 +113,7 @@ describe('Work detail: a Workstream', () => {
   })
 
   test('the design approval is asked once: on its item while one is listed, else in Design, which then opens', () => {
-    const approve = { ...action('approve_design', 'Approve design', { workstream: WS, card_id: 't_d' }), endpoint: '/trail/decisions' }
+    const approve = { ...action('decide', 'Approve design', { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' }), endpoint: '/v2/decide' }
     const ask = item('design', null, { kind: 'approve_design', actions: [approve] })
     const framing_steps = [{ phase: 'define', label: 'Define', status: 'done', latest: null, wall_seconds: 60 }, { phase: 'design', label: 'Design', status: 'awaiting', latest: null, wall_seconds: null }]
     const over = { actions: [approve], framing: { define: 'done', design: 'awaiting' }, framing_steps, work_view: { ...VIEW, item_ids: ['design'] } }
@@ -123,6 +123,23 @@ describe('Work detail: a Workstream', () => {
       const offered = (root: unknown) => findAll(root, n => n.type === 'button' && normText(n).startsWith('Approve design')).length
       expect([want, offered(tree), offered(section(tree, want))]).toEqual([want, 1, 1])
     }
+  })
+
+  test('the Design fold keeps the receipt when the question leaves, but not beside a replacement', async () => {
+    const choice = { ...action('decide', 'Approve design', { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'yes' }), endpoint: '/v2/decide' }
+    const served = (actions: unknown[], design: string) => serve({ inbox: ok(inboxOf([A, B])), workstream: ok(detailOf({ actions, framing: { define: 'done', design } })) })
+    served([choice], 'awaiting')
+    const message = 'Your choice was saved.'
+    const m = mountArea('page', { rest: () => ({ decision_id: 'e_123456789abc', message, delivery: 'pending' }) })
+    const fold = () => section(detail(at(m)), 'design')
+    press(fold(), 'run')
+    await tick()
+    served([], 'done')
+    expect(normText(fold())).toContain(message)
+    expect(env.notifications).toEqual([{ kind: 'warning', message: `Approve design · ${message} (e_123456789abc)` }])
+    served([{ ...choice, pins: { ...choice.pins, question: 'e_aa1234567891' } }], 'awaiting')
+    expect(normText(fold())).not.toContain(message)
+    expect(m.posts()).toHaveLength(1)
   })
 
   test('`Next` goes on from the decision last gone to, whatever left or arrived since, and wraps at the end', () => {

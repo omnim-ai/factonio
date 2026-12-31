@@ -70,7 +70,8 @@ const UNIT = {
   actions: [action()], active_seconds: 660, wall_seconds: 900, anchor_epoch_ms: null, live_anchors_ms: [],
 }
 const MERGED = { ...UNIT, key: 'pr:40', title: 'Old unit', state: 'merged', badge: 'Merged', tone: 'ok', actions: [] }
-const DESIGN = action({ kind: 'approve_design', label: 'Approve design', endpoint: '/trail/decisions', pins: { workstream: WS, card_id: 't_design' } })
+const DESIGN = action({ kind: 'decide', label: 'Approve design', endpoint: '/v2/decide', pins: { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' } })
+const REVISE = action({ kind: 'decide', label: 'Request revision', endpoint: '/v2/decide', pins: { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'change_design' } })
 const detailOf = (over: Rec = {}) => ({ ...summary(WS), arenas: [], actions: [DESIGN], units: [UNIT, MERGED], ...over })
 const ledgerItem = (id: string, cardId: string | null, ts: number, over: Rec = {}) => ({
   id, ts: new Date(ts).toISOString(), ts_ms: ts, code: 'accept_risk', canonical_code: 'accept_risk', label: 'Accepted risk', category: 'human', importance: 'key',
@@ -332,7 +333,7 @@ describe('Unit Inspector', () => {
     const show = (s: string) => stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=${s}`))
     expect([normText(show('define')), findAll(show('define'), hasCls('fc2-act')).length]).toEqual(['Define Mode: feature', 0])
     const design = show('design')
-    expect([normText(get(design, hasCls('fc2-stage-title'))), findAll(design, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['Design', ['approve_design']])
+    expect([normText(get(design, hasCls('fc2-stage-title'))), findAll(design, hasCls('fc2-act')).map(h => normText(h.node))]).toEqual(['Design', ['Approve design']])
     const build = show('build')
     expect(findAll(build, hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_build1', 't_build2'])
     const live = findAll(build, hasCls('fc2-timer')).map(h => [h.node.props['data-live'], normText(h.node)])
@@ -471,22 +472,25 @@ describe('Unit Inspector', () => {
 
   test('a design awaiting approval: its decision sits in the Design step (filled Approve); other steps point there', () => {
     const design = { ...INBOX.items[0], id: 'approve_design-1', kind: 'approve_design', title: 'Approve design', sentence: 'The design waits for your approval.', unit_key: null, actions: [DESIGN] }
-    v2Env({ workstream: ok(detailOf()), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [...INBOX.items, design] }) })
+    const framing_steps = [STEP('define', 'Define', 'pass'), STEP('design', 'Design', 'awaiting', { need: { item_id: design.id, kind: design.kind } })]
+    v2Env({ workstream: ok(detailOf({ framing_steps, actions: [] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [...INBOX.items, design] }) })
     const m = mountArea('page')
     let tree = at(m, INSPECT)
     expect([stagePanel(tree).props['data-stage'], find(tree, byAttr('aria-label', 'Owner action')), find(tree, hasCls('fc2-insp-calm'))]).toEqual(['design', null, null])
     const decide = get(stagePanel(tree), byAttr('data-lane', 'needs_you'))
-    expect([normText(sentence(decide)), get(decide, hasCls('fc2-acts')).props['data-emphasis'], findAll(decide, hasCls('fc2-act')).map(h => h.node.props['data-kind'])])
-      .toEqual(['The design waits for your approval.', 'primary', ['approve_design']])
+    expect([normText(sentence(decide)), get(decide, hasCls('fc2-acts')).props['data-emphasis'], findAll(decide, hasCls('fc2-act')).map(h => normText(h.node))])
+      .toEqual(['The design waits for your approval.', 'primary', ['Approve design']])
     tree = at(m, `${INSPECT}&stage=define`)
     const pointer = get(tree, byAttr('aria-label', 'Owner action'))
     expect([normText(pointer), findAll(tree, hasCls('fc2-act')).length]).toEqual(['The design waits for your approval. Open the Design step', 0])
     fire(find(pointer, byAttr('data-action', 'open-design')))
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&stage=design`)
     // No served workstream action: the Design step offers its item's served actions.
-    v2Env({ workstream: ok(detailOf({ actions: [] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [{ ...design, actions: [DESIGN, { ...DESIGN, kind: 'request_design_revision', label: 'Request revision' }] }] }) })
-    const own = get(stagePanel(at(mountArea('page'), INSPECT)), byAttr('data-lane', 'needs_you'))
-    expect(findAll(own, hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['approve_design', 'request_design_revision'])
+    v2Env({ workstream: ok(detailOf({ actions: [], framing_steps })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [{ ...design, actions: [DESIGN, REVISE] }] }) })
+    const single = at(mountArea('page'), INSPECT)
+    expect(findAll(single, hasCls('fc2-act')).map(h => normText(h.node))).toEqual(['Approve design', 'Request revision'])
+    const own = get(stagePanel(single), byAttr('data-lane', 'needs_you'))
+    expect(findAll(own, hasCls('fc2-act')).map(h => normText(h.node))).toEqual(['Approve design', 'Request revision'])
   })
 
   test('V3: a being-handled unit shows its served actions only (each disabled reason once); without one, its sentence once; a maintenance item its reason first', () => {
@@ -535,20 +539,20 @@ describe('Unit Inspector', () => {
         type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which layout?', why: 'W.', goal: null, answer: saved ? { option_id: 'one', label: 'Layout one' } : null, request_key: 'k1', who_can_act: 'Owner', condition: null,
         recommendation: null, parked: null, replies_since: 0, message_clipped: false, responses: [], options: ['one', 'two'].map(id => ({ id, label: `Layout ${id}`, consequence: `Uses ${id}.`, recommended: false })) },
     })
-    const revise = action({ kind: 'request_design_revision', label: 'Request revision', endpoint: '/trail/decisions' })
     const show = (item: Rec, actions: unknown[]) => {
       const framing_steps = [STEP('define', 'Define', 'pass'), STEP('design', 'Design', 'blocked', { card_count: 1, need: { item_id: item['id'], kind: item['kind'] } })]
       v2Env({ workstream: ok(detailOf({ framing: { define: 'done', design: 'blocked' }, framing_steps, framing_cards: [card('t_des', 'design', { status: 'blocked' })], actions, units: [] })),
         trail: ok(TRAIL), inbox: (o: Opts) => (o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items: [item] })) }, [...CAPS, 'v2_interventions'])
       const tree = at(mountArea('page'), `${INSPECT}&stage=design`)
       const inStep = findAll(stagePanel(tree), n => n.type === 'button' && (n.props['data-action'] === 'run' || /_worker$/.test(String(n.props['data-action'])))).map(h => normText(h.node))
+      expect(findAll(tree, n => n.type === 'button' && n.props['data-action'] === 'run').map(h => normText(h.node))).toEqual(inStep)
       return [inStep, findAll(tree, n => /_worker$/.test(String(n.props['data-action']))).map(h => h.node.props['aria-label'])]
     }
     const named = ['Send: Layout one', 'Send: Layout two']
     expect(show(asked(false), [])).toEqual([[], named])
     expect(show(asked(true), [])).toEqual([[], ['Retry resume: Layout one']])
-    expect(show(asked(false), [DESIGN, revise])).toEqual([['Approve design', 'Request revision'], named])
-    expect(show({ ...asked(false), actions: [...sends, DESIGN, revise] }, [])).toEqual([['Approve design', 'Request revision'], named])
+    expect(show(asked(false), [DESIGN, REVISE])).toEqual([['Approve design', 'Request revision'], named])
+    expect(show({ ...asked(false), actions: [...sends, DESIGN, REVISE] }, [])).toEqual([['Approve design', 'Request revision'], named])
   })
 
   test('served framing_steps: Define and Design are two steps (a running Define never reads queued; its time ticks); each panel lists its cards and Arenas', () => {

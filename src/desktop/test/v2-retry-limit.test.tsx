@@ -389,7 +389,7 @@ describe('a decision recorded here leaves the pending navigation while the reads
   }
 
   test('a Design approval: the Workstream\u2019s own need line follows the same rule', async () => {
-    const APPROVE = { ...LAND, kind: 'approve_design', label: 'Approve', endpoint: '/trail/decisions', pins: { workstream: WS, phase: 'design', decision: 'approve' } }
+    const APPROVE = { ...LAND, kind: 'decide', label: 'Approve', endpoint: '/v2/decide', pins: { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' } }
     const need = { item_id: 'design:1', kind: 'approve_design' }
     const framed = (items: unknown[]) => {
       serve(null, items, { need: null })

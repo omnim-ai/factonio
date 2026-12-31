@@ -36,6 +36,7 @@ class Notice:
         self.result: dict[str, Any] = {}
         self.request = request
         self.decision = next(e for e in events if e.id == request.cause and e.type in ("decision.made", "decision.withdrawn"))
+        self.kind = next((e.data["kind"] for e in events if e.id == self.decision.cause and e.type == "decision.asked"), None)
 
     def look(self) -> str:
         return "send"
@@ -60,10 +61,24 @@ class Notice:
 
     def _say(self, text: str) -> str:
         session = self.request.data["session"]
-        return "done" if summaries.inject_session_notice(lambda: keyed_route(session), lambda: text) else "wait"
+
+        def route() -> str | None:
+            from .driver import review_driver
+            if self.kind in ("plan", "design") and review_driver(self.request.stream) != session:
+                return None
+            return keyed_route(session)
+
+        return "done" if summaries.inject_session_notice(route, lambda: text) else "wait"
+
+
+def _revision(request: Event, events: list[Event]) -> Action:
+    from . import RevisionAction
+
+    return RevisionAction(request, events)
 
 
 _HANDLERS: dict[str, Callable[[Event, list[Event]], Action]] = {
+    "plan": _revision, "design": _revision,
     "tell_session": Notice, "publish": Publication, "retry_limit": Repair, "promise_change": Repair,
 }
 
@@ -142,6 +157,51 @@ def run(request: Event, board: str | None = None) -> None:
                 claimed(request)
     except (StateUnknown, OSError, sqlite3.Error, ValueError, KeyError, TypeError, StopIteration):
         logging.getLogger(__name__).warning("Could not confirm delivery of action %s", request.id)
+
+
+def after_commit(request: Event, *, desktop: bool = False) -> None:
+    try:
+        run(request)
+    except KeyboardInterrupt:
+        logging.getLogger(__name__).warning("Delivery interrupted after recording decision %s", request.cause)
+    except RuntimeError as exc:
+        if desktop:
+            logging.getLogger(__name__).exception("Delivery pending for decision %s", request.cause)
+            return
+        exc.add_note(f"Decision {request.cause} was recorded before delivery failed.")
+        raise
+
+
+_ANSWERED = {"approve_plan": "Approval", "approve_design": "Approval", "hold_plan": "Hold", "change_plan": "Request", "change_design": "Request"}
+
+
+def receipt(stream: str, decision: str, replayed: bool) -> dict[str, Any]:
+    """What the owner reads after an answer, also after the same one again: that it is recorded, and what became of what it
+    starts. ``delivery`` says the latter in one word, or nothing when it starts nothing. A lost read cannot undo a saved answer."""
+    try:
+        events = ledger.read(stream)
+    except StateUnknown:
+        events = []
+    answer = next((e for e in events if e.id == decision), None)
+    text = _ANSWERED.get(answer.data["option"] if answer else "", "Decision")
+    text += " already recorded. Nothing new was written." if replayed else " recorded."
+    started = [(e, next((s for s in events if s.cause == e.id and s.type == "action.settled"), None))
+               for e in events if e.cause == decision and e.type == "action.requested"]
+    if not started:
+        return {"message": text, "delivery": None}
+    request, end = next((pair for pair in started if not pair[1]), started[0])  # one that is still owed decides
+    state = "pending" if not end else "done" if end.data["outcome"] == "done" else "refused"
+    kind, card = request.data["kind"], end.data.get("result", {}).get("card_id") if end else None
+    phase = {"plan": "Define", "design": "Design"}.get(kind)
+    if kind == "tell_session":
+        said = f"The session{'s were' if len(started) > 1 else ' was'} notified." if state == "done" else "Notification is pending. You can continue in that Workstream's chat."
+    elif state == "pending":
+        said = f"Delivery to {phase} is pending." if phase else "What it starts is still pending. Factonio tries again by itself."
+    elif state == "refused":
+        said = "It could not be carried out."
+    else:
+        said = f"{phase + ' ' if phase else ''}Card {card} delivers your request." if card else ""
+    return {"message": f"{text} {said}".strip(), "delivery": state}
 
 
 def _daily_backup() -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 import subprocess
 from typing import Any
@@ -13,10 +12,10 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import StateUnknown, is_utf8_text
 from ..ledger import Event, New
 from ..ledger.events import stored_text
-from ..ledger.questions import FIELDS, Conflict, NoteNeeded, Question, bound_terms, questions
+from ..ledger.questions import FIELDS, Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
-from . import RepairChanged, actions, limit_terms, pause_owner, promise_terms, refreshed_repair, repair_facts
+from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
 from . import command_questions
 from .common import facade
 
@@ -118,9 +117,13 @@ def _withdraw(q: Question, reason: str) -> list[New]:
 def _repair_duplicate(q: Question, facts: dict[str, Any], previous: list[Question]) -> list[New]:
     old = q.asked.data["facts"]
     same_handoff = all(old.get(k) == facts.get(k) for k in ("card_id", "run_id", "block"))
+    if q.asked.data["kind"] in ("plan", "design"):
+        if old["slug"] != facts["slug"]:
+            return []
+        same_handoff = old == facts and q.asked.data["kind"] == "design"
     if (not q.end and old == facts) or (q.end and q.end.type == "decision.made" and same_handoff):
         previous.append(q)
-    elif not q.end and old["card_id"] == facts["card_id"]:
+    elif not q.end and (old["card_id"] == facts["card_id"] or q.asked.data["kind"] in ("plan", "design")):
         return _withdraw(q, "The terms changed.")
     return []
 
@@ -155,14 +158,15 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
     prepare, _ = _KINDS[kind]
     fields = prepare(args)
     publishing = kind == "publish"
-    automatic = kind in ("retry_limit", "promise_change")
+    automatic = kind in ("retry_limit", "promise_change", "plan", "design")
     if session is not None or not (automatic or publishing and args["surface"] == "cli"):
         if not isinstance(session, str) or not host.valid_session(session) or stored_text(session, "orchestrator") != session:
             raise ValueError("The asking session is missing or cannot receive an answer.")
     repo = args["slug"] if publishing or automatic else pause_owner.repo_slug(stream)
     if not repo:
         raise ValueError("Unknown Workstream. Ask about a Workstream that has started.")
-    data = {**fields, "digest": terms_digest(fields), "kind": kind, "session": session or "", "repo": repo}
+    digest = terms_digest(dict(fields, facts=args) if kind in ("plan", "design") else fields)
+    data = {**fields, "digest": digest, "kind": kind, "session": session or "", "repo": repo}
     if publishing:
         data["publication"] = args
     if automatic:
@@ -265,63 +269,32 @@ def _check_publication(q: Question) -> dict[str, Any]:
     return dict(d)
 
 
-def _missed_handoffs() -> None:
-    """Recover a lost hook without rereading completed Workstreams or polling the forge."""
-    from ..foundation.store_kanban import WORKSTREAM_SELECT
-    from ..ledger.store import asked_handoffs
-
-    command_questions.recover()
-    with open_board_ro() as conn:
-        candidates = conn.execute(
-            f"SELECT {WORKSTREAM_SELECT}, id, (SELECT max(id) FROM task_runs WHERE task_id=tasks.id), "
-            "CASE WHEN status != 'done' THEN (SELECT max(id) FROM task_events WHERE task_id=tasks.id "
-            "AND kind IN ('blocked','block_loop_detected')) END FROM tasks WHERE "
-            "(status='done' AND skills LIKE '%factonio:assess%') OR (status IN ('blocked','triage') "
-            "AND block_kind='needs_input' AND skills LIKE '%factonio:define%' AND body LIKE '%- Amendment:%')"
-        ).fetchall()
-    if candidates:
-        asked = asked_handoffs()
-        for stream, card, run, block in candidates:
-            if (stream, card, run, block) not in asked:
-                handoff_question(task_id=card)
-
-
-def handoff_question(**kwargs: Any) -> None:
-    from ..foundation.store_kanban import WORKSTREAM_SELECT, read_task_row, resolve_kanban_db_path
-    from ..verification.panel import classify_phase_from_card, parse_unit_slug
-    from ..verification.retry_assessment import amendment_stamps
-    from .design_decision import starting_session
-
-    card_id = kwargs.get("task_id")
-    if not card_id:
-        return
-    db = resolve_kanban_db_path(kwargs.get("board"))
-    card = read_task_row(db, card_id, f"id, title, body, skills, status, {WORKSTREAM_SELECT}")
-    if not card or not (stream := card["workstream"]):
-        return
-    phase = classify_phase_from_card(card)
-    if phase == "assess" and card["status"] == "done":
-        kind = "retry_limit"
-    elif phase == "define" and card["status"] in ("blocked", "triage") and amendment_stamps(card["body"])[1]:
-        kind = "promise_change"
-    else:
-        return
-    try:
-        facts = repair_facts(stream, kind, card_id, parse_unit_slug(card["body"]), local=True)
-        if facts["card_id"] == card_id:
-            ask(stream, kind, facts, starting_session(stream))
-    except (RepairChanged, Conflict):
-        return
-    except StateUnknown as exc:
-        logging.getLogger(__name__).warning("Cannot ask about %s yet: %s", card_id, exc)
-
-
 def _authorize_repair(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
     return _check_repair(q, local=False)
 
 
+def _review_data(data: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+    fields = _KINDS[data["kind"]][0](facts)
+    return dict(data, **fields, facts=facts, digest=terms_digest(dict(fields, facts=facts)))
+
+
+def _authorize_review(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
+    request = _check_repair(q, local=False)
+    if choice["id"] == "hold_plan":
+        return _review_data(q.asked.data, dict(q.asked.data["facts"], held=True))
+    return _tell_session(q, choice, events) if choice["id"].startswith("approve_") else request
+
+
 def _check_repair(q: Question, *, local: bool) -> dict[str, Any]:
-    live, reason = refreshed_repair(q, local=local)
+    data = q.asked.data
+    if data["kind"] in ("plan", "design"):
+        from . import review_facts
+        old = data["facts"]
+        facts = review_facts(q.asked.stream, data["kind"], old["repository"], old["unit"])
+        live = _review_data(data, facts) if facts and facts["card_id"] == old["card_id"] else None
+        reason = "The question changed since it was shown."
+    else:
+        live, reason = refreshed_repair(q, local=local)
     if live != q.asked.data:
         if live:
             reason += " Review the current request."
@@ -333,22 +306,14 @@ def _check_repair(q: Question, *, local: bool) -> dict[str, Any]:
     return {"kind": q.asked.data["kind"]}
 
 
-def check_questions() -> None:
-    for events in ledger.histories("decision.asked", unanswered_by="decision.made").values():
-        for q in questions(events).values():
-            if not q.end:
-                try:
-                    if q.asked.data["kind"] == "publish":
-                        _check_publication(q)
-                    elif q.asked.data["kind"] in command_questions.KINDS:
-                        command_questions.check(q, local=True)
-                    elif "facts" in q.asked.data:
-                        _check_repair(q, local=True)
-                except Conflict:
-                    continue
-                except StateUnknown as exc:
-                    logging.getLogger(__name__).warning("Question %s stays open: %s", q.asked.id, exc)
-    _missed_handoffs()
+def check_question(q: Question) -> None:
+    """Withdraw or replace a question only on proof that its terms changed."""
+    if q.asked.data["kind"] == "publish":
+        _check_publication(q)
+    elif q.asked.data["kind"] in command_questions.KINDS:
+        command_questions.check(q, local=True)
+    elif "facts" in q.asked.data:
+        _check_repair(q, local=True)
 
 
 def _authorize_publish(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
@@ -360,11 +325,21 @@ def _authorize_publish(q: Question, choice: dict[str, str], events: list[Event])
 
 
 # One entry per kind: prepare the options and facts, then recheck them and name the action.
+from . import check_note, design_terms, plan_terms
+
 _KINDS = {"question": (_terms, _tell_session), "publication": (_terms, _resolve_publication),
+          "plan": (plan_terms, _authorize_review), "design": (design_terms, _authorize_review),
           "retry_limit": (limit_terms, _authorize_repair),
           "promise_change": (promise_terms, _authorize_repair),
           "publish": (_publish_terms, _authorize_publish),
           **{kind: (_terms, command_questions.authorize) for kind in command_questions.KINDS}}
+
+
+def refuse_owner_decision(decision: str) -> None:
+    name = decision.strip().lower().replace("-", "_")
+    if any(name in (kind, f"approve_{kind}", f"hold_{kind}", f"change_{kind}", f"{kind}_decision",
+                    f"request_{kind}_revision", f"{kind}_approved", f"{kind}_revision_requested") for kind in _KINDS):
+        raise ValueError("Only the owner can answer this question. Use the Inbox or `hermes factonio decide`.")
 
 
 def _resume(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -451,7 +426,7 @@ def confirmation(stream: str, question: str, option: str, note: str, digest: str
 def _check_terms(q: Question | None, data: dict[str, Any], digest: str, question: str, option: str) -> None:
     if q:
         if terms_digest(bound_terms(data)) != digest or data["digest"] != digest or data["kind"] not in _KINDS:
-            raise Conflict("The question changed. Review it again.")
+            raise Conflict("The question changed since it was shown. Review it again.")
     elif data["kind"] in command_questions.KINDS and not question and digest == terms_digest(data):
         return
     elif question or option != "publish" or data["kind"] != option or digest != terms_digest(data):
@@ -481,14 +456,26 @@ def _prepare_answer(stream: str, question: str, digest: str, option: str, note: 
     if q.end:
         return snapshot, None
     _check_terms(q, q.asked.data, digest, question, option)
-    chosen = q.option(option)
-    if chosen.get("needs_note") and not note.strip():
-        raise NoteNeeded(f"\"{chosen['label']}\" needs a note that says why. Nothing was recorded.")
-    return snapshot, _KINDS[q.asked.data["kind"]][1](q, chosen, snapshot)
+    chosen = q.checked_option(option, note)
+    try:
+        check_note(stream, note, exact=q.asked.data["kind"] in ("plan", "design"))
+    except ValueError as exc:
+        raise NoteNeeded(str(exc)) from None
+    try:
+        return snapshot, _KINDS[q.asked.data["kind"]][1](q, chosen, snapshot)
+    except (StateUnknown, Conflict):
+        # A concurrent answer may itself have changed the plan. Only an answer is replayed: a withdrawal, which this check
+        # may just have written, keeps its own reason.
+        end = _get(ledger.read(stream), question).end
+        if not end or end.type != "decision.made":
+            raise
+        return snapshot, None
 
 
 def _requests(action: New) -> list[New]:
     request = action.data
+    if request["kind"] == "plan" and "facts" in request:
+        return [New("decision.asked", "system", request)]
     if request["kind"] == "tell_session" and not request["session"]:
         return []
     writes = [action]
@@ -498,14 +485,14 @@ def _requests(action: New) -> list[New]:
 
 
 def _receipt(written: list[Event], previous: list[Event], stream: str, command: dict[str, Any] | None,
-             result: dict[str, Any]) -> dict[str, Any]:
+             result: dict[str, Any], *, desktop: bool) -> dict[str, Any]:
     if command and command["kind"] == "publish":
         if not written:
             raise Conflict("The publication has already been authorized. Check its status.")
         return dict(command["initial"]) if command["initial"]["refused"] else actions.claimed(written[1])
     for effect in written[1:]:
         if effect.type == "action.requested":
-            actions.run(effect)
+            actions.after_commit(effect, desktop=desktop)
     if result and command:
         return result
     return {"decision_id": (written or previous)[0].id, "workstream": stream, "replayed": not written}
@@ -544,4 +531,4 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
             effects = _requests(New("action.requested", "system", request, cause=ledger.PREVIOUS))
         return [New("decision.made", "owner", made, cause=question or None), *effects]
 
-    return _receipt(ledger.append(stream, answer), previous, stream, command, result)
+    return _receipt(ledger.append(stream, answer), previous, stream, command, result, desktop=caller.surface == "desktop")

@@ -745,9 +745,10 @@ def _bad_seeds() -> dict[str, tuple[Any, str]]:
                                                            "why": "x"}])]}, "decision must be one of"),
         "dangling Trail card": ({"workstreams": [_ws(trail=[{"decision": "note", "phase": "build", "why": "x",
                                                              "card_id": "t_0000000f"}])]}, "name a Card of this"),
-        "Design decision on a Build": ({"workstreams": [_ws(cards=[_card()], trail=[
-            {"decision": "approve_design", "phase": "design", "why": "x", "card_id": "t_00000001"}])]},
-            "records a Design decision"),
+        "Design decision on a Build": (_repo_ws([_card(status="done")], design_review={
+            "card_id": "t_00000001", "approval": "x"}), "latest Design Card, done"),
+        "Design approval in Trail": (_repo_ws([_card(phase="design", status="done")], trail=[
+            {"decision": "approve_design", "phase": "design", "why": "x", "card_id": "t_00000001"}]), "decision must be one of"),
         "NUL why": ({"workstreams": [_ws(trail=[{"decision": "note", "phase": "build", "why": "a\u0000b"}])]},
                     "control characters"),
         "evidence list": ({"workstreams": [_ws(trail=[{"decision": "note", "phase": "build", "why": "x",
@@ -794,7 +795,8 @@ class TestSeedContract(unittest.TestCase):
                                                                                      ["sdk", "maint"]))
         self.assertEqual(specialist.workstreams[0].rounds[0].specialists, (("sdk", "t_c1000004"), ("maint", "t_c1000005")))
         design = vfs.parse_seed(vfx.example_seed("design").encode(), _identity)
-        self.assertEqual([(e.decision, e.card_id) for e in design.workstreams[1].trail], [("approve_design", "t_d2000001")])
+        self.assertEqual(design.workstreams[1].design_review, (design.workstreams[1].cards[0], "The tokens read well in both themes."))
+        self.assertEqual(design.workstreams[1].cards[0].id, "t_d2000001")
 
     def test_specialist_lanes_spawn_required_first_and_local_targets_keep_their_branch(self):
         seed = _repo_ws([_round({**_pair(), "specialists": [
@@ -926,18 +928,25 @@ class TestSeededSessions(unittest.TestCase):
         def during(ready: dict[str, Any]) -> None:
             badge = _call(ready, "/v2/workstreams/badge")[1]
             self.assertEqual(badge["framing"]["design"], "awaiting")
-            pins = {"phase": "design", "workstream": "badge", "card_id": "t_d1000001"}
-            self.assertEqual([(a["kind"], a["pins"]) for a in badge["actions"]],
-                             [("approve_design", {"decision": "approve_design", **pins}),
-                              ("request_design_revision", {"decision": "request_design_revision", **pins})])
+            from factonio import ledger
+            from factonio.ledger.questions import questions
+
+            [open_review] = questions(ledger.read("badge")).values()
+            self.assertIsNone(open_review.end)
+            pins = {"stream": "badge", "question": open_review.asked.id, "digest": open_review.asked.data["digest"]}
             [item] = _call(ready, "/v2/inbox?scope=global")[1]["items"]
-            self.assertEqual((item["kind"], item["title"], item["actions"]), ("approve_design", "Badge colours",
-                                                                              badge["actions"]))
+            self.assertEqual([(a["kind"], a["pins"]) for a in item["actions"]],
+                             [("decide", {**pins, "option": option}) for option in ("approve_design", "change_design")])
+            self.assertEqual((item["kind"], item["title"], item["card_id"]), ("approve_design", "Badge colours", "t_d1000001"))
+            [design] = [step for step in badge["framing_steps"] if step["phase"] == "design"]
+            self.assertEqual(design["need"]["item_id"], item["id"])
             palette = _call(ready, "/v2/workstreams/palette")[1]
             self.assertEqual((palette["framing"]["design"], palette["actions"]), ("done", []))
-            [_, approval] = _trail(ready, "palette")
-            self.assertEqual((approval["decision"], approval["card_id"], approval["result"]),
-                             ("approve_design", "t_d2000001", "pass"))
+            [approval] = questions(ledger.read("palette")).values()
+            self.assertEqual((approval.asked.data["facts"]["card_id"], approval.end.type, approval.end.data["option"],
+                              approval.end.data["note"]), ("t_d2000001", "decision.made", "approve_design",
+                                                          "The tokens read well in both themes."))
+            self.assertEqual([e["decision"] for e in _trail(ready, "palette")], ["start_workstream"])
             self.assertEqual((_call(ready, "/v2/workstreams/badge")[1], _call(ready, "/v2/workstreams/palette")[1]),
                              (badge, palette))  # a repeated read decides nothing
 
@@ -1248,7 +1257,8 @@ class TestSeededCapture(unittest.TestCase):
         self.assertEqual(missing.exception.code, 404)
 
     def test_a_settled_design_offers_no_decision_in_the_snapshot(self):
-        seed = {"workstreams": [json.loads(vfx.example_seed("design"))["workstreams"][1]]}
+        seed = json.loads(vfx.example_seed("design"))
+        seed["workstreams"] = seed["workstreams"][1:]
         snap = self.seeded.take_snapshot(json.dumps(seed))
         self.assertEqual(snap["inbox"]["items"], [])
         self.assertEqual(snap["details"]["/v2/workstreams/palette"]["actions"], [])

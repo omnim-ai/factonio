@@ -547,24 +547,42 @@ def read_questions() -> list[Question]:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
+def _check_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
+    data = q.asked.data
+    target = next(t for t in (data["target"], *q.waiting) if t["workstream"] == detail["workstream"])
+    ref = {"kind": data["kind"], "stream": q.asked.stream, "card_id": target["card_id"]}
+    keys = {key for key, stamp, repo in facts["unit_identities"] if (stamp, repo) == (target["unit"], data["repo"])}
+    branch_key = f"local:{target['branch']}" if target["branch"] else None
+    matches = [u for u in detail["units"] if u["key"] == branch_key or target["card_id"] and any(
+        c["id"] == target["card_id"] for r in u["rounds"] for c in r["cards"])]
+    if not matches:
+        matches = [u for u in detail["units"] if u["key"] in keys]
+    if len(matches) == 1:
+        unit = matches[0]
+        ref.update(unit_key=unit["key"], unit_title=unit["title"])
+        builds = [c["id"] for r in unit["rounds"] for c in r["cards"] if c["phase"] == "build"]
+        if not ref["card_id"] and len(builds) == 1:
+            ref["card_id"] = builds[0]
+    return ref
+
+
+def _review_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
+    data = q.asked.data
+    target = data["facts"]
+    card = target["card_id"]
+    unit = next((key for key, stamp, repo in facts["unit_identities"]
+                 if target.get("unit") and (stamp, repo) == (target["unit"], data["repo"])), None)
+    return {"kind": data["kind"], "card_id": card, "unit_key": unit, "held": target.get("held"),
+            "unit_title": detail["title"] if data["kind"] == "plan" else next(
+                (c["title"] for c in detail["framing_cards"] if c["id"] == card), None)}
+
+
 def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
     data = q.asked.data
     if "target" in data:
-        target = next(t for t in (data["target"], *q.waiting) if t["workstream"] == detail["workstream"])
-        ref = {"kind": data["kind"], "stream": q.asked.stream, "card_id": target["card_id"]}
-        keys = {key for key, stamp, repo in facts["unit_identities"] if (stamp, repo) == (target["unit"], data["repo"])}
-        branch_key = f"local:{target['branch']}" if target["branch"] else None
-        matches = [u for u in detail["units"] if u["key"] == branch_key or target["card_id"] and any(
-            c["id"] == target["card_id"] for r in u["rounds"] for c in r["cards"])]
-        if not matches:
-            matches = [u for u in detail["units"] if u["key"] in keys]
-        if len(matches) == 1:
-            unit = matches[0]
-            ref.update(unit_key=unit["key"], unit_title=unit["title"])
-            builds = [c["id"] for r in unit["rounds"] for c in r["cards"] if c["phase"] == "build"]
-            if not ref["card_id"] and len(builds) == 1:
-                ref["card_id"] = builds[0]
-        return ref
+        return _check_target(q, detail, facts)
+    if data["kind"] in ("plan", "design"):
+        return _review_target(q, detail, facts)
     if data["kind"] not in ("retry_limit", "promise_change"):
         return {"kind": data["kind"]}
     target = data["facts"]
@@ -610,6 +628,22 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
             facts = {**facts, "reply": replies}
         if opened:
             changes.update(waiting, needs_you_count=changes.get("needs_you_count", detail["needs_you_count"]) + len(opened))
+            pending = {q["card_id"] for q in opened if q["kind"] in ("plan", "design")}
+            if pending:
+                changes["framing"] = dict(detail["framing"])
+                changes["framing_cards"] = [dict(c, display_status="awaiting") if c["id"] in pending else c
+                                            for c in detail["framing_cards"]]
+                from .framing import latest_view
+                steps = []
+                for step in detail["framing_steps"]:
+                    phase = step["phase"]
+                    waiting_card = next((c for c in reversed(changes["framing_cards"]) if c["id"] in pending
+                                         and c["phase"] == phase), None)
+                    if waiting_card and changes["framing"][phase] not in ("needs_input", "attention"):
+                        changes["framing"][phase] = "awaiting"
+                        step = dict(step, status="awaiting", latest=latest_view(waiting_card))
+                    steps.append(step)
+                changes["framing_steps"] = steps
         if answered and detail["human_decision_count"] is not None:
             changes["human_decision_count"] = detail["human_decision_count"] + answered
         cached[name] = ({**detail, **changes}, {**facts, "questions": opened})

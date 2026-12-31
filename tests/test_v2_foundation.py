@@ -29,6 +29,24 @@ from factonio.projections import events as feed  # noqa: E402
 API = "/api/plugins/factonio"
 
 
+def _design_question(stream: str, card: str = "t_ds", *, approve: bool = False) -> None:
+    """For a board seeded without files, supply only the worker's facts. Use the real question and answer writers."""
+    from factonio import ledger, orchestrator, trail
+    from factonio.ledger.questions import questions
+    from factonio.orchestrator import decisions
+    from factonio.verification.decision_host import Caller
+
+    if not trail.read_workstream_rows(stream, ("start_workstream",)):
+        trail.log_decision("start_workstream", workstream=stream, why="Plan")
+    facts = dict(stream=stream, card_id=card, run_id=1, repository="acme/api", slug="acme-api", unit=None,
+                 version="a" * 64, key="b" * 12, names=["DESIGN.md", "preview.html"], files="c" * 64)
+    question = decisions.ask(stream, "design", facts, None)["question_id"]
+    if approve:
+        digest = questions(ledger.read(stream))[question].asked.data["digest"]
+        with mock.patch.object(orchestrator, "review_facts", return_value=facts):
+            decisions.decide(stream, question, "approve_design", "Looks right", digest, Caller("desktop", False, (), True))
+
+
 def _client() -> tuple[Any, Any]:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -99,8 +117,6 @@ def _all_actions(**disabled: Any) -> list[dict[str, Any]]:
         actions.publish_change_action(repo="acme", branch="feat", expected_head_sha=SHA, title="Feat", **disabled),
         actions.countersign_action(repo="acme", change_id=7, expected_head_sha=SHA, verify_card_ids=["t_1"], **disabled),
         actions.revoke_countersign_action(repo="acme", change_id=7, countersign_id="d_1", **disabled),
-        actions.approve_design_action(workstream="ws-a", card_id="t_d", **disabled),
-        actions.request_design_revision_action(workstream="ws-a", **disabled),
         actions.approve_harness_action(slug="acme", expected_digest="f" * 64, **disabled),
         actions.revoke_harness_action(slug="acme", **disabled),
         actions.add_evidence_action(supersedes_id="d_9", phase="build", **disabled),
@@ -129,10 +145,9 @@ class TestActions(unittest.TestCase):
                    "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS,
                    f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
                    **{path: tuple(getattr(_schemas(), model).model_fields) for path, model in (
-                       ("/v2/decide", "DecideRequest"), ("/v2/plan-decision", "PlanDecisionRequest"),
+                       ("/v2/decide", "DecideRequest"),
                        ("/v2/merge-only-limit", "MergeOnlyLimitRequest"), ("/specialists/rerun", "SpecialistRerunRequest"))}}
         built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM),
-            actions.plan_decision_action(pins=self._sample_pins("PlanDecisionRequest"), label="L", consequence="C", feedback=True),
             actions.merge_only_limit_action(pins=self._sample_pins("MergeOnlyLimitRequest"), label="L", consequence="C"),
             actions.rerun_specialist_action(pins=self._sample_pins("SpecialistRerunRequest"), name="SDK", required=True),
             actions.decide_action(pins={"stream": "ws-a", "question": "e_0123456789ab", "option": "ok", "digest": "f" * 64},
@@ -148,7 +163,7 @@ class TestActions(unittest.TestCase):
                 self.assertIn(("POST", path), routes)
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
-                if act["kind"] in ("decide", "plan_decision", "merge_only_limit"):  # every pin is posted, null too
+                if act["kind"] in ("decide", "merge_only_limit"):  # every pin is posted, null too
                     self.assertEqual(set(body), set(allowed[act["endpoint"]]))
                 if act["kind"] == "rerun_specialist":  # the client adds only its key
                     self.assertEqual({*body, "idempotency_key"}, set(allowed[act["endpoint"]]))
@@ -157,8 +172,7 @@ class TestActions(unittest.TestCase):
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
-                         [False, False, True, True, True, True, False, False, True, False, False, True, False, False,
-                          False, True, False])
+                         [False, False, True, True, False, False, True, False, False, True, False, False, True, False])
         self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions",
                                                         "/specialists/rerun"})
         for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
@@ -174,23 +188,47 @@ class TestActions(unittest.TestCase):
         self.assertNotIn("base_branch", built[1]["pins"])
         self.assertEqual(built[2]["inputs"], [{"name": "why", "label": "Why", "type": "multiline", "required": True,
                                                "max_length": 4000, "initial": None}])
-        self.assertEqual(built[4]["pins"], {"decision": "approve_design", "phase": "design", "workstream": "ws-a",
-                                            "card_id": "t_d"})
-        self.assertEqual(built[7]["pins"], {"revoke": True})
-        self.assertEqual(built[8]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
-        self.assertEqual(built[8]["endpoint"], "/v2/trail/decisions")
-        self.assertEqual((built[9]["endpoint"], built[9]["pins"], built[9]["confirmation"], built[9]["label"]),
+        self.assertEqual(built[-1]["pins"], {"stream": "ws-a", "question": "e_0123456789ab", "option": "ok", "digest": "f" * 64})
+        self.assertEqual(built[5]["pins"], {"revoke": True})
+        self.assertEqual(built[6]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
+        self.assertEqual(built[6]["endpoint"], "/v2/trail/decisions")
+        self.assertEqual((built[7]["endpoint"], built[7]["pins"], built[7]["confirmation"], built[7]["label"]),
                          ("/changes/acme/7/refresh-gate", {"expected_head_sha": SHA, "workstream": "ws-a"}, "none",
                           "Refresh gate"))
-        self.assertEqual((built[10]["endpoint"], built[10]["pins"], built[10]["confirmation"], built[10]["label"]),
+        self.assertEqual((built[8]["endpoint"], built[8]["pins"], built[8]["confirmation"], built[8]["label"]),
                          ("/panels/evaluate", {"panel_id": "vp_0123abcdef", "workstream": "ws-a"}, "none",
                           "Re-evaluate panel"))
         self.assertEqual(api.PANEL_ID_RE, actions.PANEL_ID_RE)
-        self.assertEqual((built[12]["pins"], built[12]["confirmation"], built[12]["label"], built[12]["inputs"]),
+        self.assertEqual((built[10]["pins"], built[10]["confirmation"], built[10]["label"], built[10]["inputs"]),
                          ({}, "none", "Check again", []))
         for bad in ("reply_blocked-" + "A" * 16, "x", "../reply_blocked-" + "a" * 16, None):
             with self.assertRaisesRegex(ValueError, "inbox item id"):
                 actions.recheck_blocker_action(item_id=bad)  # type: ignore[arg-type]
+
+    def test_actions_validate_and_post_to_routes_accepting_their_pins(self):
+        from dashboard import plugin_api as api
+        from factonio.projections import inbox, workstreams as ws
+        from tests import test_v2_workstreams as fx
+
+        allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
+                   "/countersign": api._COUNTERSIGN_FIELDS, "/v2/decide": tuple(_schemas().DecideRequest.model_fields),
+                   "/changes/acme-api/7/refresh-gate": api._REFRESH_GATE_FIELDS,
+                   "/panels/evaluate": api._PANEL_EVALUATE_FIELDS}
+        rejected = fx._verified_pr_unit()
+        rejected[1].update(verdict="reject")
+        built = [ws.project_workstream(fx._facts(fx._verified_pr_unit(panel_id=fx.PANEL), meta={"change_gates": [fx._gate()]},
+                                              gate_targets=[fx._target()])),
+                 ws.project_workstream(fx._facts(rejected))]
+        found = [a for d in built for a in [*d["actions"], *(a for u in d["units"] for a in u["actions"])]]
+        [design] = inbox.workstream_items(fx._design_view([fx._card("t_ds", "design", "done", fx.T0)]))
+        found.extend(design["actions"])
+        self.assertEqual({a["kind"] for a in found}, {"land_change", "countersign", "decide", "refresh_gate", "recheck_panel"})
+        for act in found:
+            with self.subTest(kind=act["kind"]):
+                _schemas().ActionV2.model_validate(act)
+                body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
+                self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
+                self.assertEqual(act["disabled_reason"] is None, act["enabled"])
 
     def test_disabled_actions_carry_a_reason_and_bad_facts_fail(self):
         for act in _all_actions(disabled_reason="Retry 2 of 4 is running"):
@@ -216,7 +254,12 @@ class TestActions(unittest.TestCase):
             with self.subTest(panel_id=pid), self.assertRaisesRegex(ValueError, "panel_id"):
                 actions.recheck_panel_action(panel_id=pid)  # type: ignore[arg-type]
 
-    def test_approve_design_and_add_evidence_actions_post_as_built(self):
+    @staticmethod
+    def _design_note() -> dict[str, Any]:
+        return actions.action("note", "Record note", "Adds a note.", "/v2/trail/decisions",
+                              pins={"kind": "note", "phase": "design", "workstream": "ws-a"}, inputs=[actions.text_input("why", "Why")])
+
+    def test_design_note_and_add_evidence_actions_post_as_built(self):
         with isolated_hermes_home():
             _, client = _client()
 
@@ -226,8 +269,8 @@ class TestActions(unittest.TestCase):
                 self.assertEqual(res.status_code, 201, res.text)
                 return dict(res.json()["decision"])
 
-            design = post(actions.approve_design_action(workstream="ws-a"))
-            self.assertEqual(design["decision"], "approve_design")
+            design = post(self._design_note())
+            self.assertEqual(design["code"], "note")
             fix = post(actions.add_evidence_action(supersedes_id=design["id"], phase="design", workstream="ws-a"))
             from factonio import trail
 
@@ -269,7 +312,7 @@ class TestActions(unittest.TestCase):
                 body = {**act["pins"], "why": "Looks right", "confirmed": True, "idempotency_key": key}
                 return [client.post(f"{API}{act['endpoint']}", json=body) for _ in range(2)]
 
-            first, again = post_twice(actions.approve_design_action(workstream="ws-a"), "k-design")
+            first, again = post_twice(self._design_note(), "k-design")
             self.assertEqual((first.status_code, again.status_code, again.json()["replayed"]), (201, 200, True))
             self.assertEqual(again.json()["decision"]["id"], first.json()["decision"]["id"])
             fixes = post_twice(actions.add_evidence_action(supersedes_id=first.json()["decision"]["id"], phase="design",
@@ -277,7 +320,7 @@ class TestActions(unittest.TestCase):
             self.assertEqual([(r.status_code, r.json()["replayed"]) for r in fixes], [(201, False), (200, True)])
             self.assertEqual(fixes[0].json()["decision"]["id"], fixes[1].json()["decision"]["id"])
             rows = trail.query_decisions(workstream="ws-a", limit=10)
-        self.assertEqual(sorted(r["decision"] for r in rows), ["approve_design", "correction"])
+        self.assertEqual(sorted(r["decision"] for r in rows), ["correction", "note"])
 
 
 class TestV2Schemas(unittest.TestCase):

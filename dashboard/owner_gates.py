@@ -1,4 +1,4 @@
-"""The owner's Plan and Merge-only decisions: `POST /v2/plan-decision` and
+"""The owner's decisions: `POST /v2/decide` and
 `/v2/merge-only-limit` (Thin Shell, mounted by `dashboard/plugin_api.py`).
 
 The boundary is `POST /v2/decide`'s and Land's: the host authenticated the caller, a worker is refused (``403``)
@@ -22,12 +22,10 @@ from .v2_writes import DocumentedBodyRoute, documents_body, json_body
 _PKG = bootstrap.PKG_NAME
 _schemas = bootstrap.schemas
 _decisions = importlib.import_module(f"{_PKG}.orchestrator.decisions")
+_actions = importlib.import_module(f"{_PKG}.orchestrator.actions")
 _validators = importlib.import_module(f"{_PKG}.foundation.validators")
 _orchestrator = importlib.import_module(f"{_PKG}.orchestrator")
-_plan_choice = importlib.import_module(f"{_PKG}.orchestrator.plan_choice")
-_plan_feedback = importlib.import_module(f"{_PKG}.orchestrator.plan_feedback")
-_gates = importlib.import_module(f"{_PKG}.orchestrator.desktop_gates")
-_plan_rules = importlib.import_module(f"{_PKG}.verification.plan_review")
+_config = importlib.import_module(f"{_PKG}.config.config")
 _merge_rules = importlib.import_module(f"{_PKG}.verification.merge_only")
 
 router = APIRouter(route_class=DocumentedBodyRoute)
@@ -41,10 +39,10 @@ UNKNOWN = "There is no such Repository, Workstream or request."
 
 def refuse_worker() -> Any:
     """The host authenticates direct Desktop actions. Refuse a worker before reading any body."""
-    try:
-        return _gates.desktop_owner()
-    except PermissionError:
-        raise v2_error(403, "forbidden", OWNER_ONLY) from None
+    caller = _decisions.Caller(surface="desktop", worker=_config.in_worker_context(), automation=(), interactive=True)
+    if not _decisions.confirmed_desktop(caller):
+        raise v2_error(403, "forbidden", OWNER_ONLY)
+    return caller
 
 
 async def _body(request: Request) -> Any:
@@ -143,35 +141,7 @@ def decide(request: Request, response: Response, caller: Any = _OWNER, payload: 
             raise validation.unprocessable("A note cannot contain NUL.")
     result = _attempt(lambda: _decisions.decide(stream, body["question"], body["option"], note, body["digest"], caller),
                       (), (), (_decisions.Conflict,))
-    return _answer(_schemas.DecideResponse, response, {**result, "message": _RECORDED[result["replayed"]]})
-
-
-@router.post("/v2/plan-decision", status_code=201, responses=_responses(_schemas.PlanDecisionResponse, 200, 201),
-             dependencies=[_OWNER])
-@documents_body(_schemas.PlanDecisionRequest)
-def plan_decision(request: Request, response: Response, payload: Any = _BODY) -> dict[str, Any]:
-    """The owner's choice on one exact plan, and the delivery of a request for changes: ``201`` new, ``200`` the same
-    choice again."""
-    v2_query(request, ())
-    pins, why = _decision(_schemas.PlanDecisionRequest, payload)
-    repo, workstream = _repo(pins.pop("repo")), pins.pop("workstream")
-    if why is not None:
-        try:
-            _plan_feedback.require_feedback(workstream, why)
-        except _plan_rules.PlanUnavailable as exc:
-            _refused(503, exc, UNCONFIRMED)
-        except _plan_rules.PlanRefused as exc:
-            _refused(422, Exception(str(exc).replace("--why", "why")), "why cannot be sent to Define as written.")
-    result = _attempt(lambda: _gates.record_desktop_choice(repo["slug"], workstream, pins, why),
-                      (_plan_rules.PlanNotFound,), (_plan_rules.PlanUnavailable,), (_plan_rules.PlanRefused,),
-                      _plan_choice.DESKTOP_UNCONFIRMED)
-    message, reason = _RECORDED[result["replayed"]], result.pop("pending_reason", None)
-    if "revision_card_id" in result:
-        card_id = result["revision_card_id"]
-        result["delivery"] = "pending" if card_id is None else "delivered"
-        message = f"{message} Define Card {card_id} delivers your request." if card_id is not None else (
-            f"No Define Card delivers your request yet. {reason} Confirm the same request again to deliver it.")
-    return _answer(_schemas.PlanDecisionResponse, response, {**result, "message": message})
+    return _answer(_schemas.DecideResponse, response, {**result, **_actions.receipt(stream, result["decision_id"], result["replayed"])})
 
 
 @router.post("/v2/merge-only-limit", status_code=201, responses=_responses(_schemas.MergeOnlyLimitResponse, 200, 201),

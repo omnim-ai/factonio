@@ -2026,21 +2026,15 @@ ${IDLE}::after {
 var sameSet = (v) => Array.isArray(v) ? v.map(String).sort() : v;
 var pinned = (pins) => JSON.stringify(Object.keys(pins).sort().map((k) => [k, sameSet(pins[k])]));
 var actionId = (action) => `${action.method} ${action.endpoint} ${action.kind} ${pinned(action.pins)}`;
-var DESIGN = new Set(["approve_design", "request_design_revision"]);
 var HARNESS = new Set(["approve_harness", "revoke_harness"]);
-var CHOICES = new Set(["plan_decision", "merge_only_limit"]);
 function decisionId(action) {
   if (action.kind === "decide")
     return `decide ${pinned({ ...action.pins, option: null })}`;
-  if (DESIGN.has(action.kind))
-    return `design ${pinned({ ...action.pins, decision: null })}`;
-  if (CHOICES.has(action.kind))
+  if (action.kind === "merge_only_limit")
     return `${action.kind} ${pinned({ ...action.pins, choice: null, terms_digest: null })}`;
   return HARNESS.has(action.kind) ? `harness ${action.endpoint}` : actionId(action);
 }
 var REPEATABLE_ACTIONS = new Set(["refresh_gate", "recheck_panel", "recheck_blocker", "add_evidence"]);
-var keepsAsking = (action) => action.kind === "plan_decision" && action.pins["choice"] === "hold";
-var isDelivery = (action) => action.kind === "plan_decision" && Array.isArray(action.inputs) && action.inputs.some((i) => typeof i.initial === "string");
 var text = (v) => typeof v === "string" && v.trim() !== "";
 var ids = (v) => Array.isArray(v) && v.length > 0 && v.every(text);
 var SPECIALIST_PINS = ["specialist_reviewer_ids", "policy_revision", "specialist_generation"];
@@ -2308,30 +2302,6 @@ function useAskedDrafts(ctx, scope, items) {
   }, [store, scope, items]);
 }
 
-// src/desktop/api/designOutcome.ts
-var DESIGN_DECISION_ACTIONS = new Set(["approve_design", "request_design_revision"]);
-var DESIGN_RECORDED = "Decision recorded. If the Workstream’s chat does not continue with it, continue there.";
-var RESULT = "design-decision-result";
-var CARD = "design-decision-card";
-var messageOf = (result) => {
-  const r = result;
-  return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
-};
-var pin = (action, name) => String(action.pins[name] ?? "");
-function keepDesignOutcome(scope, action, result) {
-  const ws = pin(action, "workstream");
-  const out = messageOf(result);
-  refusalsFor(scope, CARD).set(ws, pin(action, "card_id"));
-  refusalsFor(scope, RESULT).set(ws, out?.message ?? DESIGN_RECORDED);
-  host.notify(out === null ? { kind: "info", message: DESIGN_RECORDED } : { kind: out.notified ? "success" : "warning", message: out.message });
-}
-function useDesignOutcome(ctx, ws, offered) {
-  const scope = useScopeOf(ctx);
-  const results = useRefusals(scope, RESULT);
-  const cards = useRefusals(scope, CARD);
-  return offered.every((a) => pin(a, "card_id") === cards.get(ws)) ? results.get(ws) : null;
-}
-
 // src/desktop/api/lanes.ts
 var LANES = ["needs_you", "handled", "maintenance"];
 function laneOf(item) {
@@ -2341,27 +2311,6 @@ function laneOf(item) {
   return item.needs_you === true ? "needs_you" : "handled";
 }
 var inLane = (items, lane) => items.filter((i) => laneOf(i) === lane);
-
-// src/desktop/api/planReceipt.ts
-var PLAN_UNCONFIRMED = "We couldn’t confirm whether your choice was recorded. Check Plan status before trying again.";
-var RECORDED = new Map([["approve", "Approval"], ["hold", "Hold"], ["request-changes", "Request"]]);
-var isText = (v) => typeof v === "string" && v.trim() !== "";
-function deliveryOf(answer) {
-  if (answer["delivery"] === "pending")
-    return "Delivery to Define is pending";
-  return answer["delivery"] === "delivered" && isText(answer["revision_card_id"]) ? `Define Card ${answer["revision_card_id"]} delivers your request` : null;
-}
-function planReceipt(choice, answer) {
-  const served = answer ?? {};
-  const what = RECORDED.get(choice);
-  if (what === undefined || !isText(served["decision_id"]))
-    return null;
-  const replayed = served["replayed"] === true;
-  const first = `${what}${replayed ? " already" : ""} recorded (decision ${served["decision_id"]})`;
-  if (choice !== "request-changes")
-    return replayed ? `${first}. Nothing new was written` : first;
-  return [first, replayed ? "No new decision was written" : null, deliveryOf(served)].filter(isText).join(". ");
-}
 
 // src/desktop/api/reads.ts
 var KEPT2 = 32;
@@ -2459,12 +2408,11 @@ function* objectsIn(data) {
 }
 var offersIn = (data) => [...objectsIn(data)].filter((v) => isAction(v) && v["enabled"] === true);
 var offersAction = (data, id) => offersIn(data).some((a) => actionId(a) === id);
-var offerId = (action) => `${actionId(action)}${isDelivery(action) ? " delivery" : ""}`;
+var offerId = actionId;
 var isAskItem = (v) => isObj(v) && typeof v["id"] === "string" && Array.isArray(v["actions"]);
 var needsYou = (item) => laneOf(item) === "needs_you";
 var asksIn = (data) => isObj(data) && Array.isArray(data["items"]) ? data["items"].filter(isAskItem).filter(needsYou) : [];
 var asksFor = (data, id) => asksIn(data).some((i) => i.id === id) || [...objectsIn(data)].some((v) => v["item_id"] === id);
-var stillAsks = (e) => e.undelivered || keepsAsking(e.action);
 var stagedOn = (e) => new Set([...e.staged.values()].flat());
 var chatOf = (key) => String(JSON.parse(key).at(-1));
 
@@ -2477,7 +2425,7 @@ class Settlements {
     this.changed = changed;
     log.listen((answer) => this.onRead(answer));
   }
-  record(action, receipt, undelivered = false) {
+  record(action, receipt, topic) {
     const id = actionId(action);
     const decision = decisionId(action);
     const reads = this.log.latest();
@@ -2486,8 +2434,8 @@ class Settlements {
     boundedSet(this.entries, decision, {
       action,
       receipt,
+      topic,
       repeats: REPEATABLE_ACTIONS.has(action.kind),
-      undelivered,
       recordedAt: at,
       since: at,
       refresh: "asked",
@@ -2508,30 +2456,35 @@ class Settlements {
       return null;
     return { mine: actionId(e.action) === actionId(action), repeats: e.repeats, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt };
   }
+  questionReceipt(stream, topic) {
+    return [...this.entries.values()].findLast((e) => e.topic === topic && e.action.kind === "decide" && e.action.pins["stream"] === stream)?.receipt;
+  }
+  takesOne(e) {
+    return !e.repeats && e.action.still_waits !== true;
+  }
   handled(item) {
     return item.actions.some((a) => {
       const e = this.entries.get(decisionId(a));
-      return a.enabled && e !== undefined && !stillAsks(e) && !this.isStaged(a) && this.isSpent(this.of(a));
+      return a.enabled && e !== undefined && !this.isStaged(e, a) && !e.reopened.has(offerId(a)) && this.isSpent(e);
     });
   }
   decided(id) {
-    return [...this.entries.values()].some((e) => e.items.has(id) && !stillAsks(e) && this.isSpent(e) && !this.log.since(e.recordedAt).some((data) => asksFor(data, id)));
+    return [...this.entries.values()].some((e) => e.items.has(id) && this.isSpent(e) && !this.log.since(e.recordedAt).some((data) => asksFor(data, id)));
   }
   left(id, started) {
-    const own = [...this.entries.values()].filter((e) => e.items.has(id) && !e.repeats && !stillAsks(e) && (e.goneAt === 0 || started < e.goneAt));
+    const own = [...this.entries.values()].filter((e) => e.items.has(id) && this.takesOne(e) && (e.goneAt === 0 || started < e.goneAt));
     if (own.length === 0)
       return null;
     return own.some((e) => e.doubt === "offered") ? "unsure" : "spent";
   }
-  isStaged(action) {
-    const e = this.entries.get(decisionId(action));
-    return e !== undefined && e.goneAt > 0 && stagedOn(e).has(offerId(action));
+  isStaged(e, action) {
+    return e.goneAt > 0 && stagedOn(e).has(offerId(action));
   }
-  isSpent(s) {
-    return s !== null && !s.repeats && s.doubt !== "offered";
+  isSpent(e) {
+    return this.takesOne(e) && e.doubt !== "offered";
   }
   askedSince(started) {
-    return [...this.entries.values()].filter((e) => e.recordedAt > started && !stillAsks(e) && this.isSpent(e));
+    return [...this.entries.values()].filter((e) => e.recordedAt > started && this.isSpent(e));
   }
   countedSince(statusStarted) {
     return new Set(this.askedSince(statusStarted).flatMap((e) => [...e.items])).size;
@@ -2630,8 +2583,6 @@ class Settlements {
     return true;
   }
   isStillOffered(e, answer, offers) {
-    if (e.undelivered)
-      return offers.some((a) => !isDelivery(a));
     return offers.some((a) => actionId(a) === actionId(e.action)) && (e.goneAt === 0 || answer.started < e.goneAt);
   }
   sawFailure(e, key) {
@@ -2644,7 +2595,7 @@ class Settlements {
     return true;
   }
   sawGone(e, key) {
-    if (!e.carriers.has(key) && !e.answers.has(key) && !(e.undelivered && e.staged.has(key)))
+    if (!e.carriers.has(key) && !e.answers.has(key))
       return;
     e.answers.set(key, "gone");
     const answers = [...e.answers.values()];
@@ -2759,8 +2710,8 @@ var getWorkAll = (ctx, query) => ctx.rest(withQuery("/v2/work/all", QUERY_PARAMS
 var getWorkstream = (ctx, workstream, opts) => ctx.rest(`/v2/workstreams/${seg(workstream)}`, opts);
 var getQuestion = (ctx, id) => ctx.rest(`/v2/questions/${seg(id)}`);
 var getInbox = (ctx, query) => ctx.rest(withQuery("/v2/inbox", QUERY_PARAMS.inbox, query));
-var getInboxItem = (ctx, itemId, query) => ctx.rest(withQuery(`/v2/inbox/${seg(itemId)}`, QUERY_PARAMS.inboxItem, query)).then((d) => isRecord(d) ? { ...d, message: messageOf2(d["message"]) } : d);
-function messageOf2(raw) {
+var getInboxItem = (ctx, itemId, query) => ctx.rest(withQuery(`/v2/inbox/${seg(itemId)}`, QUERY_PARAMS.inboxItem, query)).then((d) => isRecord(d) ? { ...d, message: messageOf(d["message"]) } : d);
+function messageOf(raw) {
   if (!isRecord(raw) || typeof raw["text"] !== "string")
     return null;
   const lines = raw["withheld_lines"];
@@ -2869,7 +2820,7 @@ var SELF_ANNOUNCED_ACTIONS = new Set(["rerun_specialist", MARK_WORK_DONE]);
 var refreshesOnStale = (action, error) => isStaleState(error) && !SELF_ANNOUNCED_ACTIONS.has(action.kind);
 var ANSWER_ACTIONS = new Set(["answer_worker", "resume_worker"]);
 var rowActions = (actions) => actions.filter((a) => !INSPECTOR_ONLY_ACTIONS.has(a.kind) && !ANSWER_ACTIONS.has(a.kind));
-var OWNER_GATES = new Set(["plan_decision", "merge_only_limit", "decide"]);
+var OWNER_GATES = new Set(["merge_only_limit", "decide"]);
 var isOwnerGate = (action) => OWNER_GATES.has(action.kind);
 var valueOf = (values, name) => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined;
@@ -2915,37 +2866,28 @@ function refreshStale(client, message) {
   host.notify({ kind: "error", message });
   refreshAll2(client);
 }
-var isUndelivered = (result) => typeof result === "object" && result !== null && result.delivery === "pending";
+var decisionReceipt = (id, message) => typeof id === "string" && id.trim() !== "" ? `${typeof message === "string" ? message : "Answer recorded."} (${id})` : "Recorded";
 function receiptOf(kind, result) {
   const r = typeof result === "object" && result !== null ? result : {};
   if (r.queued === true)
     return "Queued, not landed yet";
-  if (isUndelivered(result))
-    return "Recorded, not delivered yet";
   if (kind === "land_change" && r.merged === true)
     return "Landed";
-  const said = !DESIGN_DECISION_ACTIONS.has(kind) && typeof r.message === "string" ? r.message.trim().replace(/\.$/, "") : "";
+  if (kind === "decide")
+    return decisionReceipt(r.decision_id, r.message);
+  const said = typeof r.message === "string" ? r.message.trim().replace(/\.$/, "") : "";
   return said === "" ? "Recorded" : said;
 }
-var planReceiptOf = (action, result) => action.kind === "plan_decision" ? planReceipt(action.pins["choice"], result) : null;
 function failureOf(action, err) {
   const error = parseV2Error(err);
-  return action.kind === "plan_decision" && !isV2Refusal(err) ? { ...error, message: PLAN_UNCONFIRMED } : error;
+  return action.kind === "decide" && !isV2Refusal(err) ? { ...error, unknownWrite: true, message: "Could not confirm your answer. Check the question before trying again." } : error;
 }
-function announceGate(action, result) {
-  const r = typeof result === "object" && result !== null ? result : {};
-  const served = typeof r.message === "string" && r.message !== "" ? r.message : null;
-  const saved = planReceiptOf(action, result);
-  const message = saved === null ? served ?? `${action.label} · done` : [`${saved}.`, ...isUndelivered(result) && served !== null ? [served] : []].join(" ");
-  host.notify({ kind: isUndelivered(result) ? "warning" : "success", message });
-}
-function announce(scope, action, result, receipt) {
+function announce(action, receipt, result) {
   if (SELF_ANNOUNCED_ACTIONS.has(action.kind))
     return;
-  if (DESIGN_DECISION_ACTIONS.has(action.kind))
-    keepDesignOutcome(scope, action, result);
-  else if (isOwnerGate(action))
-    announceGate(action, result);
+  const delivery = isRecord(result) ? result["delivery"] : null;
+  if (isOwnerGate(action))
+    host.notify({ kind: delivery === "pending" || delivery === "refused" ? "warning" : "success", message: `${action.label} · ${receipt}` });
   else if (ANSWER_ACTIONS.has(action.kind))
     host.notify({ kind: "success", message: "This Card resumed with your answer" });
   else
@@ -3052,15 +2994,18 @@ class ActionExecutor {
       return { ...refuse("invalid_request", first), fields };
     return this.inflight.has(decisionId(action)) || this.busy(action) || this.settled(action) !== null ? { ok: false, skipped: true } : null;
   }
-  recorded(action, result, client) {
-    const receipt = planReceiptOf(action, result) ?? receiptOf(action.kind, result);
+  recorded(action, result, client, topic) {
+    const receipt = receiptOf(action.kind, result);
     this.attempts.delete(actionId(action));
     forgetForm(this.scope, action);
-    this.settlements.record(action, receipt, isUndelivered(result));
-    announce(this.scope, action, result, receipt);
+    this.settlements.record(action, receipt, topic);
+    announce(action, receipt, result);
     this.settlements.follow(action, refreshAll2(client));
   }
-  async run(action, values, client, settling) {
+  questionReceipt(stream, topic) {
+    return this.settlements.questionReceipt(stream, topic);
+  }
+  async run(action, values, client, settling, topic) {
     const refused = this.refusal(action, values);
     if (refused !== null)
       return refused;
@@ -3078,17 +3023,17 @@ class ActionExecutor {
       const result = await this.ctx.rest(action.endpoint, { method: action.method, body: actionBody(action, values, key) });
       remember(action.label, false);
       settling?.();
-      this.recorded(action, result, client);
+      this.recorded(action, result, client, topic);
       return { ok: true, result };
     } catch (err) {
       const error = failureOf(action, err);
       remember(null, error.status === 409);
       if (question === null)
         refusalsFor(this.scope, FAILED_POST).set(id, error.message);
-      else
-        refreshAll2(client);
-      if (question === null && refreshesOnStale(action, error))
+      if (refreshesOnStale(action, error) || error.unknownWrite)
         refreshStale(client, error.message);
+      else if (question !== null)
+        refreshAll2(client);
       return { ok: false, error };
     } finally {
       this.running.delete(id);
@@ -4322,7 +4267,7 @@ var focusIsFree = () => {
   return doc?.activeElement == null || doc.activeElement === doc.body;
 };
 var progressOf = (busy, refreshing, waits) => refreshing ? "Recorded; refreshing…" : busy ? "Sending…" : waits ? "Another choice on this decision is being sent…" : null;
-function useActionRun({ ctx, action, onDone, rootRef, handoffRef }) {
+function useActionRun({ ctx, action, topic, onDone, rootRef, handoffRef }) {
   const client = useQueryClient();
   const [fields, setFields] = useState({});
   const [refused, setRefused] = useState(null);
@@ -4332,7 +4277,7 @@ function useActionRun({ ctx, action, onDone, rootRef, handoffRef }) {
     setRefused(null);
     const out = await executor.run(action, values, client, () => {
       handoffRef.current = holdsFocus(rootRef.current);
-    });
+    }, topic);
     if (out.ok) {
       setFields({});
       onDone?.(out.result);
@@ -4734,10 +4679,10 @@ function useActionForm(p) {
 
 // src/desktop/components/ReasonedHold.tsx
 import { jsx as jsx10, jsxs as jsxs7 } from "react/jsx-runtime";
-var pin2 = (pins, name) => String(pins[name] ?? "");
+var pin = (pins, name) => String(pins[name] ?? "");
 function Target({ pins }) {
   const change = pins["change_id"];
-  const rows = [["Repository", pin2(pins, "repo")], typeof change === "number" ? ["Change", `#${change}`] : ["Branch", pin2(pins, "change_id")], ["Head", pin2(pins, "expected_head_sha")]];
+  const rows = [["Repository", pin(pins, "repo")], typeof change === "number" ? ["Change", `#${change}`] : ["Branch", pin(pins, "change_id")], ["Head", pin(pins, "expected_head_sha")]];
   return /* @__PURE__ */ jsx10("dl", {
     className: "fc2-act-target",
     children: rows.map(([term, value]) => /* @__PURE__ */ jsxs7("div", {
@@ -4758,7 +4703,7 @@ function TypedConfirm({ p, busy, ready, onConfirm }) {
   const [open, setOpen] = useCarried(p.ctx, carryKey(p, "typing"), false);
   const [sha, setSha] = useCarried(p.ctx, carryKey(p, "sha"), "");
   const [tried, setTried] = useState(false);
-  const head = pin2(action.pins, "expected_head_sha");
+  const head = pin(action.pins, "expected_head_sha");
   const short = head.slice(0, SHA_PREFIX_LEN).toLowerCase();
   const matches = namesHead(sha, head);
   const wrong = !matches && (tried || sha.trim().length >= SHA_PREFIX_LEN);
@@ -5247,13 +5192,13 @@ function Offer(p) {
     ...p
   });
 }
-function ActionControl({ ctx, action: served, density: d = "regular", target, focus, onDone, explain, help = false }) {
+function ActionControl({ ctx, action: served, density: d = "regular", target, topic, focus, onDone, explain, help = false }) {
   const rootRef = useRef(null);
   const handoffRef = useRef(false);
   const action = offered(served);
   const settled = useActionExecutor(ctx).settled(action);
   const scope = useRequestScope();
-  const shared = { ctx, action, compact: d === "compact", name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help, rootRef, handoffRef };
+  const shared = { ctx, action, topic, compact: d === "compact", name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help, rootRef, handoffRef };
   if (settled === null || settled.phase === "reconciled" && !action.enabled)
     return /* @__PURE__ */ jsx11(Offer, {
       ...shared
@@ -6336,7 +6281,7 @@ function Check({ ctx, end }) {
     children: "Refresh"
   });
 }
-var messageOf3 = (end) => {
+var messageOf2 = (end) => {
   if (end.unread === null)
     return end.message;
   return [end.end === "unconfirmed" ? null : end.message, end.choice, end.unread].filter(Boolean).join(" ");
@@ -6346,7 +6291,7 @@ var Ended = ({ ctx, end, check = false, earlier = false }) => /* @__PURE__ */ js
   item: end.item,
   end,
   title: earlier ? `Earlier question: ${end.title}` : end.title,
-  message: messageOf3(end),
+  message: messageOf2(end),
   children: check ? /* @__PURE__ */ jsx17(Check, {
     ctx,
     end
@@ -6860,7 +6805,7 @@ function Decision({ iv, slot }) {
     ]
   });
 }
-function ServedActions({ ctx, actions: served, fill, onDone, compact, target, focus }) {
+function ServedActions({ ctx, actions: served, fill, onDone, compact, item, focus }) {
   const actions = served.filter((a) => !ANSWER_ACTIONS.has(a.kind));
   if (actions.length === 0)
     return null;
@@ -6874,7 +6819,8 @@ function ServedActions({ ctx, actions: served, fill, onDone, compact, target, fo
       onDone,
       explain: true,
       density: compact ? "compact" : "regular",
-      target: compact ? target : undefined,
+      topic: item.kind,
+      target: compact ? item.title : undefined,
       focus: i === 0 ? focus : undefined
     }, actionId(a)))
   });
@@ -7114,7 +7060,7 @@ function Respond({ ctx, item, actions, compact, onDone, focus, own }) {
     fill: fill.acts && !compact,
     onDone,
     compact,
-    target: item.title,
+    item,
     focus: takes === "action" ? focus : undefined
   }, "acts");
   const drafts = offersDrafts(item, compact) ? /* @__PURE__ */ jsx18(DraftResponses, {
@@ -7136,7 +7082,7 @@ function Respond({ ctx, item, actions, compact, onDone, focus, own }) {
     fill: false,
     onDone,
     compact,
-    target: item.title,
+    item,
     focus: undefined
   }, "rest");
   return fill.cleared ? [drafts, choice, others] : [choice, others, drafts];
@@ -7169,7 +7115,7 @@ function AnswerBody({ ctx, item, iv, actions, compact, onDone }) {
         fill: false,
         onDone,
         compact,
-        target: item.title,
+        item,
         focus: undefined
       }, "acts")
     ]
@@ -16206,6 +16152,7 @@ function ItemActions({ ctx, item, rail, focus }) {
     children: actions.map((a, i) => /* @__PURE__ */ jsx52(ActionControl, {
       ctx,
       action: a,
+      topic: item.kind,
       density,
       target,
       focus: i === 0 ? focus : undefined
@@ -19689,12 +19636,13 @@ function retryHistory(unit) {
 
 // src/desktop/views/workstreams/StagePanels.tsx
 import { jsx as jsx69, jsxs as jsxs62, Fragment as Fragment14 } from "react/jsx-runtime";
-var Actions = ({ ctx, actions, emphasis = false }) => /* @__PURE__ */ jsx69("div", {
+var Actions = ({ ctx, actions, topic, emphasis = false }) => /* @__PURE__ */ jsx69("div", {
   className: "fc2-acts",
   "data-emphasis": emphasis ? "primary" : undefined,
   children: actions.map((a) => /* @__PURE__ */ jsx69(ActionControl, {
     ctx,
-    action: a
+    action: a,
+    topic
   }, actionId(a)))
 });
 var STAGE_ACTIONS2 = { recheck_panel: "ai_verification", refresh_gate: "merge_gate" };
@@ -19716,16 +19664,23 @@ function stageSub(stage, hint, own = null) {
   const word = own?.toLowerCase() ?? stageStateWord(stage.status, hint);
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word;
 }
-var isDesignAct = (a) => !isOwnerGate(a) && !ANSWER_ACTIONS.has(a.kind);
-var designActs = (actions, item) => {
-  const own = actions.filter(isDesignAct);
-  return own.length > 0 ? own : (item?.actions ?? []).filter(isDesignAct);
-};
-function DesignDecision({ ctx, ws, actions, item }) {
+var DESIGN_TOPIC = "approve_design";
+function designActions({ detail, item, step }) {
+  if (!item && step.status !== "awaiting")
+    return [];
+  const own = item?.actions.filter((a) => a.kind === "decide") ?? [];
+  return own.length > 0 ? own : detail.actions.filter((a) => a.kind === "decide");
+}
+function useDesignReceipt(ctx, stream, step) {
+  const receipt = useActionExecutor(ctx).questionReceipt(stream, DESIGN_TOPIC);
+  return step?.phase === "design" && step.status !== "awaiting" ? receipt : undefined;
+}
+function DesignDecision(props) {
+  const { ctx, detail, item, step } = props;
   const needs = item?.needs_you === true;
-  const acts = designActs(actions, item);
-  const said = useDesignOutcome(ctx, ws, acts);
-  if (!needs && acts.length === 0 && said === null)
+  const acts = designActions(props);
+  const receipt = useDesignReceipt(ctx, detail.workstream, step);
+  if (!needs && acts.length === 0 && !receipt)
     return null;
   return /* @__PURE__ */ jsxs62("div", {
     className: "fc2-stage-group",
@@ -19736,15 +19691,14 @@ function DesignDecision({ ctx, ws, actions, item }) {
       }, "s") : null,
       acts.length > 0 ? /* @__PURE__ */ jsx69(Actions, {
         ctx,
+        topic: DESIGN_TOPIC,
         actions: acts,
         emphasis: needs
-      }, "a") : null,
-      said === null ? null : /* @__PURE__ */ jsx69("p", {
+      }, "a") : receipt ? /* @__PURE__ */ jsx69("p", {
         className: "fc2-help",
         role: "status",
-        "data-part": "design-outcome",
-        children: said
-      }, "r")
+        children: receipt
+      }, "r") : null
     ]
   });
 }
@@ -19806,8 +19760,8 @@ function FramingPanel({ ctx, detail, step, item }) {
       }, "a") : null,
       step.phase === "design" ? /* @__PURE__ */ jsx69(DesignDecision, {
         ctx,
-        ws: detail.workstream,
-        actions: detail.actions,
+        detail,
+        step,
         item
       }, "d") : null
     ]
@@ -23150,8 +23104,9 @@ function WorkUnits({ view, detail, ...p }) {
 // src/desktop/views/workstreams/BeforeBuild.tsx
 import { jsx as jsx83, jsxs as jsxs76, Fragment as Fragment25 } from "react/jsx-runtime";
 function Step({ ctx, detail, step, place, actions }) {
-  const decides = step.phase === "design" && actions.some((a) => a.enabled && DESIGN_DECISION_ACTIONS.has(a.kind));
-  const open = place.fold(step.phase) ?? decides;
+  const decides = step.phase === "design" && actions.some((a) => a.enabled && a.kind === "decide");
+  const receipt = useDesignReceipt(ctx, detail.workstream, step);
+  const open = place.fold(step.phase) ?? (decides || receipt !== undefined);
   const ref = useFocusWhen(open && place.link?.stage === step.phase ? place.link : undefined);
   return /* @__PURE__ */ jsx83("div", {
     ref,
@@ -23947,15 +23902,21 @@ function UnitSections({ ctx, detail, unit, jump, rejection, keep, children }) {
     ]
   });
 }
-function designOf(detail, unit, items, item) {
+function designOf(detail, unit, items, here) {
   const framing = framingOf(detail);
   const design = framing.find((s) => s.phase === "design");
   const awaiting = unit === null && design?.status === "awaiting";
   const needId = design?.need?.item_id;
-  const designItem = (needId === undefined ? undefined : items.find((i) => i.id === needId)) ?? (awaiting && item?.kind === "approve_design" ? item : undefined);
+  const designItem = items.find((i) => i.id === needId) ?? (awaiting ? here.find((i) => i.kind === DESIGN_TOPIC) : undefined);
   return { framing, awaiting, designItem };
 }
-var listedOf = (asks, awaiting, designItem) => asks.listed.filter((i) => !(awaiting && i.kind === "approve_design" && i === designItem));
+var listedOf = (asks, awaiting, designItem) => asks.listed.flatMap((i) => {
+  if (i !== designItem)
+    return [i];
+  if (awaiting && i.kind === DESIGN_TOPIC)
+    return [];
+  return [{ ...i, actions: i.actions.filter((a) => a.kind !== "decide") }];
+});
 var blockShown = (asks, awaiting) => !awaiting && asks.listed.length + asks.ends.length === 0;
 function asksRead({ inbox, enabled, paused }, unit) {
   const loading = enabled && unit === null && inbox.data === undefined && !inbox.isError;
@@ -23969,8 +23930,10 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }) {
     stage,
     go
   }, "design") : null;
+  const separate = unit === null && (awaiting || designItem !== undefined);
+  const actions = (unit ?? detail).actions.filter((a) => !separate || a.kind !== "decide");
   if (unit === null && asks.listed.length + asks.ends.length > 0) {
-    const unlisted = detail.actions.filter((a) => !gates.some((g) => g.actions.some((b) => actionId(b) === actionId(a))));
+    const unlisted = unoffered(actions, asks.listed);
     return /* @__PURE__ */ jsxs77(Fragment26, {
       children: [
         /* @__PURE__ */ jsx84(PendingDecisions, {
@@ -23999,8 +23962,8 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }) {
       /* @__PURE__ */ jsx84(OwnerGates, {
         keep,
         ctx,
-        items: gates,
-        actions: (unit ?? detail).actions
+        items: gates.filter((i) => !awaiting || i !== designItem),
+        actions
       }, "gates"),
       pointer ?? /* @__PURE__ */ jsx84(UnitAction, {
         ...act,
@@ -24021,7 +23984,7 @@ function LimitedContent({ ctx, detail, route, go, clock, place, panel }) {
   const others = [...items.filter((i) => unit?.need != null && i.id === unit.need.item_id), ...here];
   const item = others.find((i) => !isGateItem(i));
   const unitItem = (kind) => unit === null ? undefined : items.find((i) => i.kind === kind && i.workstream === detail.workstream && i.unit_key === unit.key);
-  const { framing, awaiting, designItem } = designOf(detail, unit, items, item);
+  const { framing, awaiting, designItem } = designOf(detail, unit, items, here);
   const asks = { ...every, listed: listedOf(every, awaiting, designItem) };
   const steps = stepsOf(framing, unit, ci, taxonomy);
   const stage = selectedStage(steps, route.stage, featuredOf(unit));
@@ -24153,6 +24116,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
   const unlisted = useUnlisted(ctx, detail.workstream, [...detail.units, ...steps].map((u) => u.need?.item_id), settled);
   const { unread, unsure } = useAskState(ctx, null, unlisted);
   const rest = unoffered(detail.actions, asks.listed);
+  const inDesign = (a) => a.kind === "decide" && steps.some((s) => s.phase === "design" && s.status === "awaiting");
   const asked = asks.listed.length + asks.ends.length > 0;
   const calm = !asked && !unsure && asks.quiet.length === 0 && !rest.some((a) => a.enabled) && !UNSETTLED.has(detail.tone);
   return /* @__PURE__ */ jsxs77(Fragment26, {
@@ -24194,7 +24158,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
       /* @__PURE__ */ jsx84(OwnerGates, {
         ctx,
         items: [],
-        actions: rest
+        actions: rest.filter((a) => !inDesign(a))
       }, "gates"),
       calm ? /* @__PURE__ */ jsx84("p", {
         className: "fc2-insp-calm",
@@ -24222,7 +24186,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
         detail,
         steps,
         place,
-        actions: rest
+        actions: rest.filter(inDesign)
       }, "before"),
       /* @__PURE__ */ jsx84(QuietItems, {
         items: asks.quiet,
@@ -25324,15 +25288,15 @@ var OLDER_BACKEND = "Reviewing them all for Mark Done needs a newer Factonio bac
 var UNREADABLE3 = "Factonio sent an answer this page cannot read.";
 var NOT_NOW2 = "Nothing can be confirmed right now.";
 var NOT_SENT = "The connection or profile changed before this was sent. Nothing was written.";
-var isText2 = (v) => typeof v === "string" && v !== "";
-var isEntry = (e) => isRecord(e) && ["workstream", "title", "pin"].every((k) => isText2(e[k]));
+var isText = (v) => typeof v === "string" && v !== "";
+var isEntry = (e) => isRecord(e) && ["workstream", "title", "pin"].every((k) => isText(e[k]));
 var isReview = (d) => isRecord(d) && Array.isArray(d["entries"]) && d["entries"].every(isEntry) && d["count"] === d["entries"].length;
 async function readDoneReview(ctx, repo) {
   try {
     const d = await getWorkDoneReview(ctx, repo === null ? {} : { repo });
     if (!isReview(d))
       return { phase: "failed", message: UNREADABLE3 };
-    const review = isText2(d.review) && d.entries.length > 0 ? d.review : null;
+    const review = isText(d.review) && d.entries.length > 0 ? d.review : null;
     return { phase: "ready", review: { entries: d.entries, review, held: review === null ? d.disabled_reason ?? NOT_NOW2 : null } };
   } catch (err) {
     const { status, message } = parseV2Error(err);
@@ -25350,9 +25314,10 @@ var actionOf = ({ entries, review }) => ({
   pins: { review, entries },
   inputs: [],
   confirmation: "confirm",
-  accepts_idempotency_key: false
+  accepts_idempotency_key: false,
+  still_waits: null
 });
-var isAnswer = (d, entries) => isRecord(d) && Array.isArray(d["results"]) && d["results"].length === entries.length && d["results"].every((r, i) => isRecord(r) && r["workstream"] === entries[i]?.workstream && isText2(r["outcome"]));
+var isAnswer = (d, entries) => isRecord(d) && Array.isArray(d["results"]) && d["results"].length === entries.length && d["results"].every((r, i) => isRecord(r) && r["workstream"] === entries[i]?.workstream && isText(r["outcome"]));
 var REFUSALS = new Set([401, 403, 404, 405, 409, 422]);
 function stateOf2(out, entries) {
   if (out.ok)
@@ -27756,31 +27721,31 @@ function RailPane({ ctx }) {
 }
 
 // src/desktop/api/desktopTest.ts
-var CHOICES2 = ["confirm", "decline"];
+var CHOICES = ["confirm", "decline"];
 var TERMS = [["version", "version"], ["question", "question"], ["effect", "effect"], ["expires_at", "expiry"], ["terms_digest", "terms digest"]];
 var TEST_ID = /^d_[0-9a-f]{12}$/;
 var DIGEST = /^[0-9a-f]{64}$/;
 var isTestId = (id) => TEST_ID.test(id);
 var isRecord6 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-var isText3 = (v) => typeof v === "string" && v.trim() !== "";
-var isTime = (v) => isText3(v) && Number.isFinite(Date.parse(v));
+var isText2 = (v) => typeof v === "string" && v.trim() !== "";
+var isTime = (v) => isText2(v) && Number.isFinite(Date.parse(v));
 var isDigest = (v) => typeof v === "string" && DIGEST.test(v);
-var isChoice = (v) => CHOICES2.includes(v);
+var isChoice = (v) => CHOICES.includes(v);
 function parseReceipt(v) {
   if (!isRecord6(v))
     return null;
   const { id, choice, surface, recorded_at } = v;
-  return typeof id === "string" && isTestId(id) && isChoice(choice) && isText3(surface) && isTime(recorded_at) ? { id, choice, surface, recorded_at } : null;
+  return typeof id === "string" && isTestId(id) && isChoice(choice) && isText2(surface) && isTime(recorded_at) ? { id, choice, surface, recorded_at } : null;
 }
 function parseTerms(v) {
   const { version, question, effect, expires_at, terms_digest } = v;
-  return isText3(version) && isText3(question) && isText3(effect) && isTime(expires_at) && isDigest(terms_digest) ? { version, question, effect, expires_at, terms_digest } : null;
+  return isText2(version) && isText2(question) && isText2(effect) && isTime(expires_at) && isDigest(terms_digest) ? { version, question, effect, expires_at, terms_digest } : null;
 }
 function parseIntents(v) {
-  if (!Array.isArray(v) || v.length !== CHOICES2.length)
+  if (!Array.isArray(v) || v.length !== CHOICES.length)
     return null;
   const intentOf = (id) => {
-    const entry = v.find((c) => isRecord6(c) && c["id"] === id && isText3(c["label"]));
+    const entry = v.find((c) => isRecord6(c) && c["id"] === id && isText2(c["label"]));
     return isRecord6(entry) ? entry["intent"] : null;
   };
   const confirm = intentOf("confirm");
@@ -28226,7 +28191,7 @@ function DesktopTest({ ctx }) {
                 /* @__PURE__ */ jsxs89("div", {
                   className: "fc2-dt-row",
                   children: [
-                    view.phase === "ready" ? CHOICES2.map((c) => button(c, c === "confirm" ? "Confirm" : "Decline", () => session.choose(c))) : null,
+                    view.phase === "ready" ? CHOICES.map((c) => button(c, c === "confirm" ? "Confirm" : "Decline", () => session.choose(c))) : null,
                     NO_CHECK.has(view.phase) ? null : button("check-again", "Check again", () => session.check()),
                     CHANGE_ID.has(view.phase) ? button("change-id", "Change ID", () => session.changeId()) : null
                   ]

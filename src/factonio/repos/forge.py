@@ -7,19 +7,15 @@ landed, closed and retargeted through their adapter here. `forge_display_name` /
 
 from __future__ import annotations
 
-import logging
 import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..foundation.ports import ChangeBase, ChangeId, ChangeMerge, ChangeState, ForgeAdapter, ForgeError, RepoIdentity
 from ..foundation.registries import FORGE_REGISTRY, resolve_repo_forge_id
-from ..trail import capture_gate_snapshot
 from ..foundation.validators import is_local_only_entry, validate_change_id
 from ..foundation.vocabulary import forge_display_name as forge_display_name, format_change_ref as format_change_ref
-from .git_ops import fetch_refspec, is_local_only_repo, repo_host
-
-logger = logging.getLogger(__name__)
+from .git_ops import fetch_refspec, repo_host
 
 # Everything an adapter call may raise for a reachable-but-failing forge (never a programming error).
 FORGE_ERRORS: tuple[type[BaseException], ...] = (ForgeError, ValueError, OSError, subprocess.SubprocessError)
@@ -100,26 +96,3 @@ def inspect_forge_change_identity(entry: Mapping[str, Any], change_id: Any, *, t
     if not live.head_sha or not live.base_branch:
         raise ForgeError("the forge did not name the Change's head and base")
     return live
-
-
-def capture_gate_result(entry: Optional[Mapping[str, Any]], full_repo: str, change_id: Any, gate: Mapping[str, Any], *,
-                        source: str) -> Optional[dict[str, Any]]:
-    """Best-effort `trail.capture_gate_snapshot` of a numbered remote Change's gate result (healthy or failed), keyed
-    by the registered slug (else ``full_repo``, also the fallback ``repo`` of a gate without one) with the forge's
-    validated Change URL; skipped for the local forge and
-    local-only repositories, and never raises or alters ``gate``. Returns the persisted snapshot (``None``: not
-    persisted)."""
-    identity: Mapping[str, Any] = entry or {"repo": full_repo}
-    try:
-        forge = repo_forge_id(identity)
-        if forge == "local" or gate.get("local_only") or is_local_only_repo(identity):
-            return None
-        cid = int(change_id)
-        return capture_gate_snapshot(
-            {**gate, "repo": gate.get("repo") or full_repo}, repo_slug=str(identity.get("slug") or full_repo), forge=forge, change_id=cid,
-            url=change_url(identity, cid) or gate.get("url"),
-            entry_has_required_checks=identity.get("has_required_checks"), source=source,
-        )
-    except (KeyError, TypeError, ValueError, OSError) as exc:
-        logger.debug("factonio gate snapshot: capture skipped: %s", exc)
-        return None

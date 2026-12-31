@@ -378,11 +378,11 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((ws["shared_attention"], ws["framing"]["define"]), ("block", "attention"))
         self.assertEqual(len(ws["attention_subtitle"]["text"]), 80)
         self.assertTrue(ws["attention_subtitle"]["text"].endswith("…"))
-        design = self._ws([_wire("d", "define", at=1), _wire("g", "design", at=2)])
+        card = _wire("g", "design", at=2)
+        design = self._ws([_wire("d", "define", at=1), dict(card, awaiting_owner=True)])
         self.assertEqual((design["framing"]["design"], design["human_badge"], design["human_turn"]),
                          ("awaiting", "Approve design", True))
-        approved = [{"decision": "approve_design", "card_id": "g", "ts": "2026-01-01T00:00:00Z"}]
-        self.assertEqual(self._ws([_wire("g", "design", at=2)], trail=approved)["framing"]["design"], "done")
+        self.assertEqual(self._ws([card])["framing"]["design"], "done")
         unknown = self._ws([_wire("g", "design", at=2)], trail=None)
         self.assertEqual((unknown["human_badge"], unknown["human_turn"]), (None, False))
         stray = self._ws([_wire("x", "verify-formal", at=1, status="running")], workstream="")
@@ -1300,23 +1300,27 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
                              ("active", [("Pending", False)]))
 
     def test_design_approval_survives_205_unrelated_rows_until_superseded(self):
-        from factonio import trail
+        from tests._promise_world import SESSION, world
 
-        with isolated_hermes_home() as home:
-            _seed_governed(home / "kanban.db", self.T)
-            with contextlib.closing(sqlite3.connect(str(home / "kanban.db"))) as conn:
-                conn.execute("DELETE FROM tasks WHERE id != 't_g'")
-                conn.commit()
-            client = _api_client()
-            self.assertEqual(self._summary(client)["framing"]["design"], "awaiting")
-            approval = trail.log_decision("design_approved", workstream=self.T, phase="design", card_id="t_g",
-                                          actor="human", why="ship it")
+        with world() as w:
+            job = w.start(mode="feature")
+            self.T = job.id
+            self.assertTrue(job.define(has_ui=True)["ok"])
+            job.design()
+
+            def summary():
+                code, data = w.api("GET", f"/workstreams?session_id={SESSION}")
+                self.assertEqual(code, 200, data)
+                [ws] = data["workstreams"]
+                return ws
+
+            self.assertEqual(summary()["framing"]["design"], "awaiting")
+            self.assertEqual(w.press(w.offers(job.id, "design")["approve"].action, note="ship it")[0], 201)
             self._noise()
-            ws = self._summary(client)
+            ws = summary()
             self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]), ("done", None, False))
-            trail.log_decision("note", workstream=self.T, phase="design", actor="human", why="redo",
-                               supersedes_id=approval["id"])
-            ws = self._summary(client)
+            job.design()
+            ws = summary()
             self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]),
                              ("awaiting", "Approve design", True))
 
@@ -1328,11 +1332,11 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             self.assertEqual(trail.governing_decisions_from_trail([self.T, "", 3], db_path=db), {self.T: []})
             self.assertFalse(db.exists(), "a missing trail.db is never created")
             init_trail_store(db)  # only Workstream start creates trail.db
-            trail.log_decision("Design_Approved", workstream=self.T, phase="design", card_id="t_g", db_path=db)
+            trail.log_decision("verify_panel_consensus", workstream=self.T, phase="design", card_id="t_g", db_path=db)
             trail.log_decision("spawn_verify", workstream="other", phase="verify", db_path=db)
             rows = trail.governing_decisions_from_trail([self.T, "other"], db_path=db)
             self.assertEqual({t: [r["decision"] for r in v or ()] for t, v in rows.items()},
-                             {self.T: ["Design_Approved"], "other": ["spawn_verify"]})
+                             {self.T: ["verify_panel_consensus"], "other": ["spawn_verify"]})
             trail.log_decision("verify_panel_consensus", workstream="other", phase="verify", db_path=db)
             # Chunked: more workstreams than SQLite's bound-variable limit, newest first within each workstream.
             with contextlib.closing(sqlite3.connect(":memory:")) as probe:
@@ -1340,7 +1344,7 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             rows = trail.governing_decisions_from_trail([*many, self.T, "other"], db_path=db)
             self.assertEqual(len(rows), len(many) + 2)
             self.assertEqual([r["decision"] for r in rows["other"] or ()], ["verify_panel_consensus", "spawn_verify"])
-            self.assertEqual([r["decision"] for r in rows[self.T] or ()], ["Design_Approved"])
+            self.assertEqual([r["decision"] for r in rows[self.T] or ()], ["verify_panel_consensus"])
             db.unlink()
             for shape in ("dir", "corrupt"):
                 db.mkdir() if shape == "dir" else db.write_bytes(b"not a database" * 100)
@@ -1476,7 +1480,7 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             _seed_governed(home / "kanban.db", self.T)
             consensus = trail.log_decision("verify_panel_consensus", workstream=self.T, phase="verify", result="pass",
                                            why="holdout/s1.md agreed", evidence={"panel_id": "vp_abc"})
-            design = trail.log_decision("design_approved", workstream=self.T, phase="design", card_id="t_g", actor="human")
+            panel = trail.log_decision("spawn_verify", workstream=self.T, phase="verify", card_id="t_v0", actor="human")
             _record_merged_pr(self.T, 7)
             trail.log_decision("land_change", workstream=self.T, phase="merge", result="refused", evidence={"change_id": 7})
             for _ in range(205):
@@ -1486,9 +1490,9 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             self.assertEqual(body.status_code, 200, body.text)
             rows = body.json()["workstreams"][self.T]["governing_trail"]
             self.assertEqual([(r["decision"], r["result"]) for r in rows][:1], [("land_change", "merged")])
-            self.assertEqual({r["decision"] for r in rows}, {"land_change", "design_approved", "verify_panel_consensus"})
+            self.assertEqual({r["decision"] for r in rows}, {"land_change", "spawn_verify", "verify_panel_consensus"})
             self.assertIn(consensus["id"], [r["id"] for r in rows])
-            self.assertIn(design["id"], [r["id"] for r in rows])
+            self.assertIn(panel["id"], [r["id"] for r in rows])
             self.assertNotIn("holdout", body.text.lower())
             with mock.patch.object(metrics, "governing_decisions_from_trail",
                                    wraps=metrics.governing_decisions_from_trail) as gov:
@@ -1517,8 +1521,8 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                          "lanes": [{"task_id": "t_v0", "verdict": "pass", "report": "/srv/private/r"},
                                                    {"task_id": "t_v1", "verdict": "pass"}],
                                          "lane_fingerprint": [["t_v0", "pass"], ["t_v1", "pass"]]})
-            trail.log_decision("design_approved", workstream=self.T, phase="design", card_id="t_g", actor="human",
-                               evidence=paths)
+            trail.log_decision("merge_pr", workstream=self.T, phase="merge", card_id="t_g", actor="human",
+                               result="merged", evidence=paths)
             trail.log_decision("land_change", workstream=self.T, repo_slug="omnim-ai-factonio", phase="merge",
                                result="merged", evidence={**paths, "repo": "omnim-ai/factonio", "change_id": 7,
                                                           "url": "https://github.com/omnim-ai/factonio/pull/7"})
@@ -1535,8 +1539,8 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                                      "lanes": [{"task_id": "t_v0"}, {"task_id": "t_v1"}]})
             for row in rows.values():
                 self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS), row["decision"])
-            self.assertEqual((rows["design_approved"]["card_id"], rows["design_approved"]["phase"],
-                              rows["design_approved"]["evidence"]), ("t_g", "design", {}))
+            self.assertEqual((rows["merge_pr"]["card_id"], rows["merge_pr"]["phase"],
+                              rows["merge_pr"]["evidence"]), ("t_g", "merge", {}))
             self.assertEqual(rows["land_change"]["evidence"], {"repo": "omnim-ai/factonio", "change_id": 7,
                                                             "url": "https://github.com/omnim-ai/factonio/pull/7"})
             self.assertEqual((rows["land_change"]["result"], rows["land_change"]["repo_slug"]), ("merged", "omnim-ai-factonio"))
@@ -1568,12 +1572,15 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
     def test_design_rows_never_expose_evidence_or_supersession_links(self):
         text, rows = self._governing(
             ("request_design_revision", {"phase": "design", "card_id": "t_g", "evidence": {"panel_id": "vp_abc"}}),
-            ("design_approved", {"phase": "design", "card_id": "t_g", "supersedes_id": "<prev>",
-                                 "evidence": {"repo": "file:///srv/private/repo", "url": "file:///srv/private/report",
-                                              "pr_number": -1, "panel_id": "vp_deadbeef"}}),
+            ("design_approved", {"phase": "design", "card_id": "t_g", "supersedes_id": "<prev>"}),
+            ("land_change", {"phase": "merge", "result": "merged", "evidence": {"panel_id": "vp_abc"}}),
+            ("merge_pr", {"phase": "merge", "result": "merged", "supersedes_id": "<prev>",
+                          "evidence": {"repo": "file:///srv/private/repo", "url": "file:///srv/private/report",
+                                       "pr_number": -1, "panel_id": "vp_deadbeef"}}),
         )
-        self.assertEqual([r["evidence"] for r in rows["design_approved"] + rows["request_design_revision"]], [{}, {}])
-        self.assertEqual([r["is_superseded"] for r in rows["request_design_revision"]], [True])
+        self.assertEqual(set(rows), {"land_change", "merge_pr"}, "Design-like notes do not govern anything")
+        self.assertEqual([r["evidence"] for r in rows["merge_pr"] + rows["land_change"]], [{}, {}])
+        self.assertEqual([r["is_superseded"] for r in rows["land_change"]], [True])
         for needle in ("file://", "/srv/private", "supersedes_id", "superseded_by", "vp_deadbeef"):
             self.assertNotIn(needle, text)
 

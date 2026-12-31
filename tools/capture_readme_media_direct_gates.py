@@ -2,7 +2,7 @@
 
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers). One waiting item per gate, each with
 its own full pins, while `decision_support.desktop.owner_input` is false: a finished Plan of a Workstream without Units
-(`POST /v2/plan-decision`), a worker question with a reply draft, a separate amendment asking to change a promise
+(`POST /v2/decide`), a worker question with a reply draft, a separate amendment asking to change a promise
 (`POST /v2/decide`), and a Change past its merge-only Build cap (`POST /v2/merge-only-limit`). A Plan or Promise
 decision succeeds and is served from then on (a held Plan keeps waiting); the merge-only one always answers a simulated
 stale `409`. Submissions are in `window.__harnessRequests`: they show presentation and transport only. Not a production
@@ -21,19 +21,16 @@ const DG_UNIT_WS = 'omnim-ai-factonio-greeting-rework';
 const DG_REPO = 'omnim-ai-factonio';
 const DG_HEX = (seed, n = 64) => Array.from({ length: n }, (_, i) => ((seed * (i + 3) + i * i) % 16).toString(16)).join('');
 const DG_WHY = (label) => ({ name: 'why', label, type: 'multiline', required: true, max_length: 4000, initial: null });
-const DG_VERSION = DG_HEX(7);
-const DG_PLAN_WHERE = `omnim-ai/factonio, Workstream ${DG_PLAN_WS}: Define Card t_5c19ab20, run 412, version ${DG_VERSION}`;
+const DG_PLAN_WHERE = `omnim-ai/factonio, Workstream ${DG_PLAN_WS}: Define Card t_5c19ab20, run 412`;
 const DG_EFFECTS = {
-  approve: ['Approve plan', 'New Design and Build work may start from this exact plan. Design keeps its own approval.', 11],
-  hold: ['Hold', 'New Design and Build work keeps waiting. This plan can still be approved later.', 12],
-  'request-changes': ['Request changes', 'This exact plan can no longer be approved. It goes back to Define once with your feedback and the original request.', 13],
+  approve_plan: ['Approve plan', 'New Design and Build work may start from this exact plan. Design keeps its own approval.'],
+  hold_plan: ['Hold', 'New Design and Build work keeps waiting. This plan can still be approved later.'],
+  change_plan: ['Request changes', 'This exact plan can no longer be approved. It goes back to Define once with your feedback and the original request.'],
 };
-const dgPlanActions = (held) => Object.entries(DG_EFFECTS).map(([choice, [label, effect, seed]]) => v2Action({ kind: 'plan_decision', label,
-  consequence_label: `${effect} Plan of ${DG_PLAN_WHERE}.`, endpoint: '/v2/plan-decision',
-  pins: { repo: DG_REPO, workstream: DG_PLAN_WS, producer_card_id: 't_5c19ab20', run_id: 412, version: DG_VERSION, period: DG_HEX(5, 32), generation: held ? 1 : 0,
-    terms_digest: DG_HEX(seed), choice },
-  inputs: choice === 'request-changes' ? [DG_WHY('What should change')] : [],
-  ...(held && choice === 'hold' ? { enabled: false, disabled_reason: 'This exact plan is already on hold.' } : {}) }));
+const dgPlanActions = (held) => Object.entries(DG_EFFECTS).filter(([option]) => !held || option !== 'hold_plan').map(([option, [label, effect]]) => v2Action({ kind: 'decide', label,
+  consequence_label: `${effect} Plan of ${DG_PLAN_WHERE}.`, endpoint: '/v2/decide',
+  pins: { stream: DG_PLAN_WS, question: held ? 'e_5c19ab20d4e2' : 'e_5c19ab20d4e1', digest: DG_HEX(held ? 12 : 11), option },
+  inputs: [{ ...DG_WHY(option === 'change_plan' ? 'What should change' : 'Note'), name: 'note', required: option === 'change_plan' }] }));
 const DG_PLAN_TITLE = 'Export the ledger as CSV';
 const dgPlanItem = (held) => ({ ...railItem('plan_decision-5c19ab20d4e1f307', 'plan_decision', true, DG_PLAN_TITLE, { workstream: DG_PLAN_WS, card_id: 't_5c19ab20', ago: 12, repo: DG_REPO,
   sentence: 'A finished plan waits for your approval before new Design or Build work starts.',
@@ -62,9 +59,8 @@ const DG_LIMIT_ITEM = { ...railItem('merge_only_limit-3fa1c07be294d805', 'merge_
   sentence: 'A Change reached its merge-only Build cap; decide whether it may have one more.', context: DG_LIMIT_WHERE }), reason: 'Merge-only Build cap reached', actions: DG_LIMIT_ACTIONS };
 
 const DG_TAXONOMY = { ...VERIFY_TAXONOMY, inbox_kinds: [...VERIFY_TAXONOMY.inbox_kinds, { code: 'plan_decision', label: 'Plan approval' }, { code: 'merge_only_limit', label: 'Merge-only limit' }, QUESTION_KIND] };
-const DG_STATUS = { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'merge_only_limit', 'plan_decision', 'v2_question', 'decide'],
+const DG_STATUS = { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'merge_only_limit', 'v2_question', 'decide'],
   decision_support: { ...V2_DECISION_SUPPORT, desktop: { ...V2_DECISION_SUPPORT.desktop, owner_input: false } } };
-const DG_POSTS = { '/v2/plan-decision': 'plan', '/v2/merge-only-limit': 'limit' };
 /** `?scene=direct-gates` (`page`: `sidebar` or `dashboard`): its `__fcV2Scene` answer, stored rail choices and the
  * Inspector route of the Plan; else undefined. */
 export function directGatesScene(scene, page = 'sidebar') {
@@ -72,13 +68,7 @@ export function directGatesScene(scene, page = 'sidebar') {
   let planState = 'awaiting';
   let promise = DG_PROMISE;
   const question = questionRoutes(promise, () => { promise = null; });
-  const post = (gate) => {
-    if (gate === 'limit') return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'The Change or its base moved since it was shown; nothing was recorded. Review it again.' } } });
-    const body = (window.__harnessRequests ?? []).at(-1)?.body ?? {};
-    planState = body.choice === 'hold' ? 'held' : 'settled';
-    return { ok: true, decision_id: 'd_5c19ab20d4e1', workstream: DG_PLAN_WS, replayed: false, message: 'Decision recorded.',
-      ...(body.choice === 'request-changes' ? { delivery: 'delivered', revision_card_id: 't_5c19ab21' } : {}) };
-  };
+  const plans = [false, true].map(held => questionRoutes(dgPlanItem(held), ({ option }) => { planState = option === 'hold_plan' ? 'held' : 'settled'; }));
   const current = () => {
     const plan = planState === 'settled' ? [] : [dgPlanItem(planState === 'held')];
     const waiting = [DG_DRAFT, promise, DG_LIMIT_ITEM].filter(Boolean);
@@ -89,11 +79,13 @@ export function directGatesScene(scene, page = 'sidebar') {
     const unit = { ...railUnit('pr:518', 'Greet people by name', 'attention', ['pass', 'pass', 'pass', 'fail'], { change: { forge: 'github', change_id: 518, url: 'https://github.com/omnim-ai/factonio/pull/518', head_sha: DG_HEX(6, 40), state: 'open', merged_ms: null } }), need: need(promise ?? DG_LIMIT_ITEM) };
     const unitWs = railWs(DG_UNIT_WS, 'Rework the greeting', 'needs_you', [unit], { needs_you_count: waiting.length, needs: needs(waiting), framing_need: need(DG_DRAFT) });
     return { items, wss: [planWs, unitWs], details: {
-      [`/v2/workstreams/${DG_PLAN_WS}`]: railDetail(planWs, {}, { actions: plan.flatMap(i => i.actions) }),
+      [`/v2/workstreams/${DG_PLAN_WS}`]: railDetail(planWs, {}),
       [`/v2/workstreams/${DG_UNIT_WS}`]: railDetail(unitWs, { 'pr:518': { served: { actions: DG_LIMIT_ACTIONS } } }) } };
   };
   const answer = (route, query = '') => {
-    if (Object.hasOwn(DG_POSTS, route)) return post(DG_POSTS[route]);
+    if (route === '/v2/merge-only-limit') return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'The Change or its base moved since it was shown; nothing was recorded. Review it again.' } } });
+    const id = route === '/v2/decide' ? window.__harnessRequests.at(-1)?.body?.question : route.split('/').at(-1);
+    if (id === 'e_5c19ab20d4e1' || id === 'e_5c19ab20d4e2') return plans[Number(id.endsWith('2'))](route);
     const result = question(route);
     if (result !== undefined) return result;
     const { items, wss, details } = current();

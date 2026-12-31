@@ -317,7 +317,7 @@ class Repair:
 
     def confirmed(self) -> None:
         # This runs for both creation and recovery by key, before the runner settles the action.
-        from .design_decision import subscribe_starting_session
+        from .driver import subscribe_starting_session
 
         session = self.q.asked.data["session"]
         if session and self.request.data["kind"] == "retry_limit" and (card := self.result.get("card_id")):

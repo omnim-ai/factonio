@@ -7,6 +7,7 @@ agent tool ``factonio_mark_done``); the closure the row feeds is `metrics.workst
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from contextlib import closing
@@ -20,7 +21,6 @@ from ..metrics import thread_cards
 from ..metrics.workstream_closure import duplicate_side_units, manual_done_decision
 from ..metrics.workstream_summary import change_lifecycle, norm_phase, workstream_projection
 from ..trail import IdempotencyConflictError, log_decision_once
-from .common import facade
 from .pause_actions import require_archive_board
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent")
@@ -213,7 +213,7 @@ def mark_reviewed_done(entries: Sequence[Mapping[str, Any]], checks: Checks) -> 
         try:
             outcome, reason, decision_id = _reviewed_outcome(entry, checks)
         except Exception as exc:  # one target's failure is its own; its commit may have happened, so nothing is claimed
-            facade().logger.warning("factonio mark Done of %s not confirmed: %s", scrub_public(entry["workstream"]), type(exc).__name__)
+            logging.getLogger("factonio.orchestrator").warning("factonio mark Done of %s not confirmed: %s", scrub_public(entry["workstream"]), type(exc).__name__)
             outcome, reason, decision_id = "unreadable", UNCONFIRMED, None
         results.append({"workstream": entry["workstream"], "title": entry["title"], "outcome": outcome, "reason": reason,
                         "decision_id": decision_id})

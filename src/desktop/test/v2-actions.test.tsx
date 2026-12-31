@@ -28,7 +28,7 @@ function action(over: Partial<ActionV2> = {}): ActionV2 {
   return {
     kind: 'land_change', label: 'Land change', consequence_label: 'Merges change 42 of acme/api at a1b2c3d (squash).', enabled: true,
     disabled_reason: null, endpoint: '/land-change', method: 'POST', pins: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD },
-    inputs: [], confirmation: 'none', accepts_idempotency_key: false, ...over,
+    inputs: [], confirmation: 'none', accepts_idempotency_key: false, still_waits: null, ...over,
   }
 }
 

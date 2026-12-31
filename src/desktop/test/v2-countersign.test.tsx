@@ -20,7 +20,7 @@ const SCOPES: Readonly<Record<string, ActionV2['pins']>> = {
 }
 const sign = (kind = 'countersign', over: Partial<ActionV2> = {}): ActionV2 => ({
   kind, label: 'Countersign', consequence_label: COVERS, enabled: true, disabled_reason: null, endpoint: '/countersign', method: 'POST',
-  pins: SCOPES[kind] ?? {}, inputs: WHY, confirmation: 'hold_or_sha', accepts_idempotency_key: true, ...over,
+  pins: SCOPES[kind] ?? {}, inputs: WHY, confirmation: 'hold_or_sha', accepts_idempotency_key: true, still_waits: null, ...over,
 })
 
 let held = new Map<number, () => void>()

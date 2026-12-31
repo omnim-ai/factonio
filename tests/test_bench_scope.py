@@ -126,7 +126,7 @@ class TestSeedOwnership(unittest.TestCase):
 
         with self._home():
             labels = list(store.destinations())
-        self.assertEqual(set(labels), {"board", "Decision Trail", "Repository registry", "Merge Gate snapshots"})
+        self.assertEqual(set(labels), {"board", "Decision Trail", "Repository registry", "Merge Gate snapshots", "ledger", "run files"})
         for label in labels:
             with self.subTest(label), self._home() as home:
                 path = Path(store.destinations()[label])

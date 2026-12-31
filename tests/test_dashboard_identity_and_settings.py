@@ -1077,7 +1077,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
 
     CAPABILITIES = ("arena_evaluate", "countersign", "decide", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
-                    "merge_only_limit", "metrics_history", "panel_evaluate", "plan_decision", "publish_change", "record_decision", "refresh_gate",
+                    "merge_only_limit", "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
                     "rejection_dismissal", "repo_settings", "rerun_specialist", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox", "v2_inbox_answer",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_question", "v2_recheck_blocker",
                     "v2_refresh", "v2_repos", "v2_resources", "v2_resources_write", "v2_trail", "v2_trail_decisions", "v2_work_active", "v2_work_all", "v2_work_done", "v2_work_done_review", "v2_workstreams",

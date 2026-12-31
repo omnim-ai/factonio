@@ -555,7 +555,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
             "skill_eval", "countersign_rejection", "countersign_specialist", "update_specialist_policy", "role_drift", "spawn_assessment",
             "spawn_amendment", "spawn_revision", "workstream_board",
-            "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", "plan_decision",
+            "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation",
             "merge_only_request", "merge_only_choice", "rerun_specialist", "specialist_result",
             "dismiss_rejection", "undo_rejection_dismissal", "worker_answer"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
@@ -1617,7 +1617,7 @@ class TestTrailAuditApi(unittest.TestCase):
 
 class TestHumanDecisionsApi(unittest.TestCase):
     URL = "/api/plugins/factonio/trail/decisions"
-    OK = {"decision": "approve_design", "phase": "design", "why": "Previews match DESIGN.md", "confirmed": True}
+    OK = {"decision": "review_previews", "phase": "design", "why": "Previews match DESIGN.md", "confirmed": True}
 
     def test_validation_is_strict(self):
         from factonio import trail
@@ -1648,7 +1648,7 @@ class TestHumanDecisionsApi(unittest.TestCase):
                 {**self.OK, "evidence": {"blob": "x" * (17 * 1024)}},
                 {**self.OK, "spawn": True},
                 *({**self.OK, "decision": d} for d in ("land_change", "Spawn_Verify", "DETERMINISTIC_VERIFY", "skill_eval",
-                                                       " Countersign_Rejection ")),
+                                                       " Countersign_Rejection ", "approve_design", "request_design_revision", "plan_decision")),
             ]
             for payload in bad:
                 with self.subTest(payload=payload):
@@ -1669,7 +1669,7 @@ class TestHumanDecisionsApi(unittest.TestCase):
             row = first.json()["decision"]
             self.assertTrue(first.json()["ok"])
             self.assertEqual((row["actor"], row["decision"], row["phase"], row["workstream"], row["result"]),
-                             ("human", "approve_design", "design", "ws-1", "approved"))
+                             ("human", "review_previews", "design", "ws-1", "approved"))
             fix = client.post(self.URL, json={"decision": "request_revision", "phase": "design", "confirmed": True,
                                               "why": "Contrast too low\nsee holdout/a.md", "supersedes_id": row["id"],
                                               "evidence": {"holdout_note": "x", "ok": 1}})

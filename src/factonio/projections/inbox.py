@@ -276,12 +276,7 @@ def gate_items(gates: Mapping[str, Any], detail: Mapping[str, Any], base: Mappin
     """The plan's one item and one per open merge-only question (`owner_gates.project`), each with all its choices and
     its own ``repo``, and its whole target as ``context``: already served text, too long for `make_item`'s one clipped
     line."""
-    out, plan = [], gates["plan"]
-    if plan is not None:
-        item = make_item("plan_decision", (detail["workstream"], plan["card_id"]), title=detail["title"], roots=roots,
-                         card_id=plan["card_id"], created_ms=plan["created_ms"], actions_=plan["actions"],
-                         reason=PLAN_REASONS[plan["held"]], **{**base, "repo": served_text(plan["repo"], roots=roots)})
-        out.append({**item, "context": plan["context"]})
+    out = []
     for limit in gates["limits"]:
         item = make_item("merge_only_limit", (limit["request_id"],), title=limit["title"], roots=roots,
                          card_id=limit["card_id"], created_ms=limit["created_ms"], unit_key=limit["unit_key"],
@@ -301,12 +296,6 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     gates = facts.get("gates") or {"plan": None, "limits": []}
     out = reply_items(facts["reply"], roots, goal=detail["title"], answerable=facts.get("closed") is not True, **base)
     out += gate_items(gates, detail, base, roots)
-    for card in facts["designs"]:
-        acts = [a for a in detail["actions"] if a["pins"].get("card_id") == card["card_id"]]
-        out.append(make_item("approve_design", (name, card["card_id"]), title=card["title"] or card["card_id"],
-                             context=detail["title"], actions_=acts, reason=DESIGN_REASON,
-                             unit_key=card["unit_key"], card_id=card["card_id"], created_ms=card["created_ms"],
-                             roots=roots, **base))
     for unit in detail["units"]:
         out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]),
                           (facts.get("rejections") or {}).get(unit["key"]))
@@ -320,19 +309,23 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
 def question_item(data: Mapping[str, Any], name: str, repo: str, roots: Sequence[str] = ()) -> Item:
     pins = {"stream": data.get("stream", name), "question": data["id"], "digest": data["digest"]}
     choices = [actions.decide_action(pins={**pins, "option": o["id"]}, label=o["label"], consequence=o["consequence"],
-                                     needs_note=bool(o.get("needs_note")))
+                                     needs_note=bool(o.get("needs_note")), still_waits=bool(o.get("still_waits")))
                for o in data["options"]]
     kind = data.get("kind", "question")
     sentence = "Retry limit: choose what happens next" if kind == "retry_limit" else data["question"]
-    category = "approve_harness" if kind == "commands" else "decision"
-    item = make_item(category, (data["id"],), title=data.get("unit_title") or data["question"], actions_=choices, roots=roots,
-                     reason="The orchestrator needs your answer" if kind == "question" else sentence,
+    topic = {"plan": "plan_decision", "design": "approve_design", "commands": "approve_harness"}.get(kind, "decision")
+    reason = {"plan": PLAN_REASONS[bool(data.get("held"))], "design": DESIGN_REASON,
+              "question": "The orchestrator needs your answer"}.get(kind, sentence)
+    item = make_item(topic, (data["id"],), title=data.get("unit_title") or data["question"], actions_=choices, roots=roots,
+                     reason=reason,
                      created_ms=ts_ms(data["at"]), unit_key=data.get("unit_key"), card_id=data.get("card_id"),
                      workstream=name, repo=repo, deep_link=f"/v2/workstreams/{name}")
-    if kind != "question":
+    if kind in ("plan", "design"):
+        item["context"] = data["why"]
+    elif kind != "question":
         item["sentence"] = sentence
     why = data["why"] + (f"\nBlocked: {data['blocks']}" if data["blocks"] else "")
-    item["intervention"].update(type="decision", headline=data["question"], why=why,
+    item["intervention"].update(type="gate" if kind == "design" else "decision", headline=data["question"], why=why,
                                 options=[{**{k: o[k] for k in ("id", "label", "consequence")}, "recommended": o["id"] == data["recommended"]}
                                          for o in data["options"]])
     state = data.get("state", "open")

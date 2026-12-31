@@ -128,7 +128,6 @@ from .workstream_units import (
     workstream_title,
 )
 from .workstream_actions import (
-    design_actions,
     land_block_reason as land_block_reason,
     max_rounds as max_rounds,
     publish_targets,
@@ -199,7 +198,6 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
         "specialist_rejection": sum(1 for u in units for a in (u.get("specialist_review") or {}).get("actions", ())
                                     if a["enabled"] and a["kind"] == "countersign_specialists"
                                     and change_lifecycle(u, snapshots) == "open"),
-        "plan_decision": int(bool(gates and gates["plan"])),
         "merge_only_limit": len(gates["limits"]) if gates else 0,
     }
 
@@ -425,7 +423,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "latest_activity_ms": latest_ms, "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version, "paused": None, "pause": None,  # served per request (`workstream_pause.with_pause`)
         "arenas": detail_arenas,
-        "actions": [*design_actions(facts, rows), *owner_gates.actions_of(gates, unit_of, None)], "human_decision_count": facts.human_decisions,
+        "actions": owner_gates.actions_of(gates, unit_of, None), "human_decision_count": facts.human_decisions,
         **framing.served(summary["framing"], framing_raw, detail_arenas, facts, bool(units)),
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)

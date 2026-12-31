@@ -221,8 +221,9 @@ def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
         with _snapshot(path) as db:
             return set(db.execute("SELECT stream, json_extract(data, '$.facts.card_id'), json_extract(data, '$.facts.run_id'), "
                                   "json_extract(data, '$.facts.block') FROM events WHERE type='decision.asked' AND "
-                                  "json_extract(data, '$.kind') IN ('retry_limit','promise_change') AND id NOT IN "
-                                  "(SELECT cause FROM events WHERE type='decision.withdrawn' AND cause IS NOT NULL)"))
+                                  "json_extract(data, '$.kind') IN ('retry_limit','promise_change','plan','design') AND id NOT IN "
+                                  "(SELECT cause FROM events WHERE type='decision.withdrawn' OR "
+                                  "(type='decision.made' AND json_extract(data, '$.kind') IN ('plan','design') AND cause IS NOT NULL))"))
 
 
 

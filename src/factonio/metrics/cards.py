@@ -583,9 +583,8 @@ def thread_cards(
 
 
 def session_workstreams(
-    db_path: Path,
-    *,
-    session_id: Optional[str],
+    db_path: Path, *, session_id: Optional[str],
+    pending_designs: set[tuple[str, str]],
     assignee: str = WORKER_PROFILE,
     trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -609,6 +608,8 @@ def session_workstreams(
     by_workstream: dict[str, list[dict[str, Any]]] = {}
     for card in cards:
         workstream = card.get("workstream")
+        if (workstream, card["id"]) in pending_designs:
+            card["awaiting_owner"] = True
         by_workstream.setdefault(workstream if isinstance(workstream, str) and workstream.strip() else "", []).append(card)
     arenas = arena_summaries(workstream_ids, db_path)
     summaries = [

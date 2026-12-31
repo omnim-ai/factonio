@@ -23,7 +23,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import findings_ledger as fl, retry_assessment as ra  # noqa: E402
 from factonio import ledger  # noqa: E402
 from factonio.ledger.questions import Conflict  # noqa: E402
-from factonio.orchestrator import design_decision as wn  # noqa: E402
+from factonio.orchestrator import driver as wn  # noqa: E402
 from tests._repeat_fixtures import (  # noqa: E402
     BLOCKER, CONTROLS, LINKED, Edit, TestRepeatedBlockerCore, _corrects, _meta, _open, archive, repeat_board,
 )
@@ -649,7 +649,7 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertEqual(_answers(), [])
 
     def test_dispatcher_checks_the_hosted_change_only_when_answering(self):
-        from factonio.orchestrator import decisions
+        from factonio.orchestrator import handoffs
 
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
@@ -657,8 +657,8 @@ class TestOwnerDecision(unittest.TestCase):
             _complete(card_id, _full_fix(card_id))
             live = SimpleNamespace(state="open", base_branch="main", head_sha=SHA2)
             with mock.patch("factonio.repos.delivery_target.inspect_forge_change_identity", return_value=live) as inspect_change:
-                decisions.check_questions()
-                decisions.check_questions()
+                handoffs.check_questions()
+                handoffs.check_questions()
                 self.assertEqual(len([e for e in ledger.read(WS) if e.type == "decision.asked"]), 1)
                 inspect_change.assert_not_called()
                 answer(WS, card_id, "verification_problem")

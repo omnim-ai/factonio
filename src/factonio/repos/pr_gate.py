@@ -29,7 +29,7 @@ from .git_ops import (
 )
 from .forge import (
     FORGE_ERRORS,
-    capture_gate_result,
+    change_url,
     fetch_change_head,
     inspect_forge_change,
     repo_forge,
@@ -403,9 +403,7 @@ def _public(gate: dict[str, Any], raw_conclusions: bool) -> dict[str, Any]:
 
 def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str, Any], *,
                                  source: str) -> Optional[dict[str, Any]]:
-    """Resolve ``repo_spec`` and persist ``gate`` best-effort as the Change's Merge Gate snapshot
-    (`forge.capture_gate_result`); never raises or alters ``gate``. Returns the persisted snapshot (``None``: not
-    persisted)."""
+    """Resolve the repository and save its Merge Gate snapshot without changing the gate."""
     try:
         entry = get_repo(repo_spec)
         full_repo = str(entry["repo"]) if entry else normalize_repo(repo_spec)[0]
@@ -413,6 +411,27 @@ def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str,
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
         return None
     return capture_gate_result(entry, full_repo, change_id, gate, source=source)
+
+
+def capture_gate_result(entry: Optional[Mapping[str, Any]], full_repo: str, change_id: Any, gate: Mapping[str, Any], *,
+                        source: str) -> Optional[dict[str, Any]]:
+    """Capture only remote Changes, keyed by the registered slug and the forge's validated URL."""
+    from ..trail import capture_gate_snapshot
+
+    identity: Mapping[str, Any] = entry or {"repo": full_repo}
+    try:
+        forge = repo_forge_id(identity)
+        if forge == "local" or gate.get("local_only") or is_local_only_repo(identity):
+            return None
+        cid = int(change_id)
+        return capture_gate_snapshot(
+            {**gate, "repo": gate.get("repo") or full_repo}, repo_slug=str(identity.get("slug") or full_repo), forge=forge, change_id=cid,
+            url=change_url(identity, cid) or gate.get("url"),
+            entry_has_required_checks=identity.get("has_required_checks"), source=source,
+        )
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        logger.debug("factonio gate snapshot: capture skipped: %s", exc)
+        return None
 
 
 class _RevisionDoubt(Exception):

@@ -25,14 +25,14 @@ class TestPlanReceipt(unittest.TestCase):
                 rows = read(conn, workstream, decisions)
                 # Fail only the fresh read that sees the actual committed decision, never the append transaction.
                 if workstream == pr.WS and not conn.in_transaction:
-                    committed = [row["id"] for row in rows if row["decision"] == "plan_decision"]
+                    committed = [row["id"] for row in fx.decisions()]
                     if committed:
                         observed.extend(committed)
                         raise StoreChangedError("trail changed during an immutable read")
                 return rows
 
             with mock.patch.object(store, "workstream_rows_on_conn", changed):
-                answer = fx.choose("approve")  # plan review acme/svc ... --choice approve --json
+                answer = fx.choose("approve")
             ids = [row["id"] for row in fx.decisions()]
             self.assertEqual(len(ids), 1)
             self.assertEqual(set(observed), set(ids), "must have reached the post-commit read")

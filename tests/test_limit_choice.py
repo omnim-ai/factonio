@@ -300,6 +300,19 @@ class TestItHoldsWhenThingsGoWrong(LimitCase):
         w.tick()
         self.assertEqual(len(self.cards(j)), len(before) + 1)
 
+    def test_a_note_cannot_name_hidden_scenarios(self) -> None:
+        """The next Build reads the note, and must not learn what it is checked against."""
+        w, j = self.at_limit("feature")
+        hidden = j.folder() / "holdout" / "late-count.md"
+        hidden.parent.mkdir(exist_ok=True)
+        hidden.write_text("Private steps.\n", encoding="utf-8")
+        w.tick()
+        before = self.cards(j)
+        code, said = self.pressed(w, w.offers(j.id, "limit")["one more Build"], "Make late-count.md pass.")
+        self.assertEqual((code, self.made(j), self.cards(j)), (422, [], before))
+        self.assertNotIn("late-count", json.dumps(said))
+        self.assertEqual(self.pressed(w, w.offers(j.id, "limit")["one more Build"], NOTE)[0], 201)
+
     def test_nobody_but_the_owner_answers_and_no_agent_tool_does(self) -> None:
         w, j = self.at_limit()
         pins = w.offers(j.id, "limit")["another approach"].action["pins"]

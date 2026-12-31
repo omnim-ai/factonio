@@ -6,7 +6,7 @@ judge. Arena candidates and investigations never do. An unfinished, unproven or 
 ``not_ready``; an older result never stands in for it. ``plan_version`` binds the board, Repository, Workstream, producing
 Card and run and the SHA-256 (or explicit absence) of each document, so any other bytes or run is another version.
 
-The checkpoint: under plan approval ``ask`` a Design or Build needs the owner's newest ``plan_decision`` on the
+The checkpoint: under plan approval ``ask`` a Design or Build needs the owner's newest plan answer on the
 Workstream to be ``approve`` for exactly the current version and the current enabling period. Any newer owner choice,
 version or period makes the plan wait again; ``auto`` never waits. The setting and the rows are facts the caller read.
 
@@ -28,19 +28,18 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence, TypeVar, Union
 
 from ..foundation.vocabulary import (
-    DESIGN_DECISION_CHOICES, INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, PLAN_DECISION, barrier_text, is_utf8_text,
+    INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, barrier_text, is_utf8_text,
 )
-from .decision_host import ALLOWED, Terms, Verdict, intent_digest, terms_digest
+from .decision_host import Terms, terms_digest
 from .panel_parts.stamps import ARENA_TAG_RE
 
 NOT_READY = "not_ready"
 AWAITING, HELD, APPROVED, AUTO = "awaiting", "held", "approved", "auto"
 CHANGES_REQUESTED = "changes_requested"
 ASK = "ask"
-APPROVE, HOLD, REQUEST_CHANGES = "approve", "hold", "request-changes"
+APPROVE, HOLD, REQUEST_CHANGES = "approve_plan", "hold_plan", "change_plan"
 CHOICE_STATES: Mapping[str, str] = {APPROVE: APPROVED, HOLD: HELD, REQUEST_CHANGES: CHANGES_REQUESTED}
 FEEDBACK_MAX_CHARS = 4000
-DECISION_SCHEMA = 1
 SPEC_NAME, ACCEPTANCE_NAME = "spec.md", "acceptance.md"
 DEFINE, SYNTHESIS, CANDIDATE, INVESTIGATION = "define", "synthesis", "candidate", "investigation"
 # Trail rows that name the Card they spawned as a canonical Define producer, by producer kind.
@@ -140,21 +139,13 @@ class Document:
 
 @dataclass(frozen=True)
 class OwnerChoice:
-    """One owner ``plan_decision`` row; fields it does not hold as text read as ``""`` and match nothing."""
+    """One owner answer and the plan it was about."""
 
     row_id: str
     choice: str
     version: str
     period: str
-    card_id: str = ""
-    evidence: Mapping[str, Any] = field(default_factory=dict)
-
-    @property
-    def why(self) -> Optional[str]:
-        """The feedback of a request for changes, ``None`` for any other choice."""
-        inputs = self.evidence.get("inputs")
-        why = inputs.get("why") if isinstance(inputs, Mapping) else None
-        return why if isinstance(why, str) else None
+    why: str = ""
 
 
 @dataclass(frozen=True)
@@ -276,57 +267,6 @@ def plan_version(target: Target, producer: Producer, documents: Sequence[Documen
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-# The surface each owner actor confirms on: a recorded choice counts only as this exact pair.
-CLI, DESKTOP = "cli", "desktop"
-OWNER_SURFACES: Mapping[str, str] = {CLI: CLI, "human": DESKTOP}
-SURFACE_ACTORS: Mapping[str, str] = {surface: actor for actor, surface in OWNER_SURFACES.items()}
-
-
-def _desktop_bound(evidence: Mapping[str, Any], target: Optional[Target]) -> bool:
-    """Whether ``evidence`` is one confirmed Desktop choice on ``target``: its recorded digests are exactly those of
-    the version, period, documents, choice and feedback it names."""
-    choice, inputs, documents = (evidence.get(key) for key in ("choice", "inputs", "documents"))
-    if target is None or evidence.get("surface") != DESKTOP or not isinstance(choice, str) or choice not in CHOICE_STATES \
-            or type(evidence.get("generation")) is not int or not isinstance(inputs, Mapping) \
-            or not isinstance(documents, Mapping):
-        return False
-    digest = _choice_digest(target, choice, evidence.get("version"), evidence.get("period"), documents)
-    terms = Terms(_request_id(target), evidence["generation"], digest, choice, inputs, DESKTOP)
-    return (evidence.get("terms_digest"), evidence.get("intent")) == (digest, intent_digest(terms))
-
-
-def _unrelated_note(actor: Any, evidence: Any) -> bool:
-    """A readable human row that claims no confirmation at all: it neither decides nor hides an earlier choice."""
-    return actor == "human" and isinstance(evidence, Mapping) and evidence.get("schema") == DECISION_SCHEMA \
-        and "surface" not in evidence and "intent" not in evidence
-
-
-def _owner_evidence(actor: str, raw: Any, target: Optional[Target]) -> Mapping[str, Any]:
-    """The evidence of one owner row, ``{}`` when it is unreadable or not bound to its actor's own surface."""
-    if not isinstance(raw, Mapping) or raw.get("schema") != DECISION_SCHEMA:
-        return {}
-    if actor == CLI:
-        return raw if raw.get("surface", CLI) == CLI else {}
-    return raw if _desktop_bound(raw, target) else {}
-
-
-def owner_choices(rows: Iterable[Mapping[str, Any]], repo_slug: str, target: Optional[Target] = None
-                  ) -> tuple[OwnerChoice, ...]:
-    """The choices the owner recorded for ``repo_slug``, in the append order of ``rows``: from the CLI, or from Desktop
-    when bound to ``target`` (`_desktop_bound`). An owner row with unreadable or unbound evidence still counts as the
-    newest choice, so nothing older revives behind it."""
-    found = []
-    for row in rows:
-        actor, raw = row.get("actor"), row.get("evidence")
-        if (row.get("decision"), row.get("phase"), row.get("repo_slug")) != (PLAN_DECISION, "define", repo_slug) \
-                or actor not in OWNER_SURFACES or _unrelated_note(actor, raw):
-            continue
-        evidence = _owner_evidence(str(actor), raw, target)
-        choice, version, period = (str(evidence.get(key) or "") for key in ("choice", "version", "period"))
-        found.append(OwnerChoice(str(row["id"]), choice, version, period, str(row.get("card_id") or ""), evidence))
-    return tuple(found)
-
-
 def standing_choice(plan: Plan) -> Optional[OwnerChoice]:
     """The newest owner choice, when it is about exactly this version in this enabling period."""
     checkpoint = plan.checkpoint
@@ -346,7 +286,7 @@ def requested_changes(plan: Plan) -> Optional[OwnerChoice]:
 def standing_request(plan: Plan) -> Optional[OwnerChoice]:
     """`requested_changes` while it is also the standing choice, so its delivery may still be due."""
     standing = standing_choice(plan)
-    return standing if standing is not None and standing.choice == REQUEST_CHANGES else None
+    return standing if plan.checkpoint.policy == ASK and standing is not None and standing.choice == REQUEST_CHANGES else None
 
 
 def plan_state(plan: Plan) -> str:
@@ -377,23 +317,16 @@ def _next_step(plan: Plan, state: str) -> str:
         return (f"New Design and Build work waits for the owner's approval, but the setting was not turned on by the owner's command. The "
                 f"owner runs `{policy_command(plan.target.repository)} --set ask`, then `{review}`.")
     if state == CHANGES_REQUESTED:
-        return _delivery_step(plan, f"{review} --choice {REQUEST_CHANGES} --why TEXT")
+        request = requested_changes(plan)
+        assert request is not None
+        delivery = ("No Define Card delivers the request yet. Factonio will try again." if standing_request(plan) else
+                    "That request no longer applies. Ask for changes again in the Inbox.")
+        return (f"The owner requested changes to this exact plan (decision {request.row_id}), so it cannot be approved "
+                f"and new Design and Build work waits. {delivery}")
     waits = "The owner holds this plan, so new Design and Build work waits." if state == HELD else \
         "New Design and Build work waits for the owner's approval."
-    return (f"{waits} The owner reads this exact plan in a terminal with `{review}` and decides with "
-            f"`{review} --choice approve`, `--choice hold` or `--choice {REQUEST_CHANGES} --why TEXT`.")
-
-
-def _delivery_step(plan: Plan, command: str) -> str:
-    request = requested_changes(plan)
-    assert request is not None
-    closed = (f"The owner requested changes to this exact plan (decision {request.row_id}), so it cannot be approved and "
-              "new Design and Build work waits.")
-    if standing_request(plan) is None:
-        return (f"{closed} That request no longer applies: the setting was turned on again or another choice followed. "
-                f"The owner requests changes again in a terminal with `{command}`.")
-    return (f"{closed} No Define Card delivers the request yet. The owner finishes the delivery in a terminal by "
-            f"repeating `{command}` with the same feedback, which that decision records in the Decision Trail.")
+    return (f"{waits} The owner reads this exact plan with `{review}` and answers in the Inbox or with "
+            "`hermes factonio decide QUESTION --option OPTION`.")
 
 
 def plan_status(plan: Plan) -> dict[str, Any]:
@@ -421,6 +354,8 @@ def build_refusal(plan: Plan) -> Optional[str]:
 
 def plan_line(version: str, decision_id: str) -> str:
     """The header line of a Card admitted under an approved plan."""
+    if not decision_id:
+        return f"- Approved plan: version `{version}`, automatic plan approval\n"
     return f"- Approved plan: version `{version}`, owner decision `{decision_id}`\n"
 
 
@@ -443,10 +378,9 @@ def ui_signal(metadata: Mapping[str, Any]) -> Optional[bool]:
 
 
 def _decision_wait(card_id: str, choice: Optional[str], approval: str) -> Optional[str]:
-    if choice == DESIGN_DECISION_CHOICES["request_design_revision"]:
-        return (f"The owner asked for a revision of Design Card {card_id}, so that Design is not used. Start a revised "
-                "Design with that feedback.")
-    if approval != AUTO and choice != DESIGN_DECISION_CHOICES["approve_design"]:
+    if choice == "change_design":
+        return f"The owner asked for a revision of Design Card {card_id}, so Build waits for the revised Design."
+    if approval != AUTO and choice != "approve_design":
         return (f"Design Card {card_id} waits for the owner's Design decision. A plan approval does not decide it. The "
                 "owner approves that Card or requests a revision of it.")
     return None
@@ -481,6 +415,9 @@ def due_design(version: Optional[str], designs: Sequence[DesignFacts], choices: 
     commissioned = any(not card.withdrawn and (card.follows_define or ui is None) for card in designs)
     if not commissioned and not (ui and enabled):
         return None
+    if designs and not _completed(designs[-1]) and (previous := newest_completed(designs)):
+        if choices.get(previous.card_id) == "change_design":
+            raise PlanRefused(_decision_wait(previous.card_id, "change_design", approval))
     design = _newest_design(version, designs)
     wait = _decision_wait(design.card_id, choices.get(design.card_id), approval)
     if wait is not None:
@@ -498,43 +435,6 @@ def newest_completed(designs: Sequence[DesignFacts]) -> Optional[DesignFacts]:
     return next((card for card in reversed(designs) if card.kind != CANDIDATE and _completed(card)), None)
 
 
-def _closed_verdict(plan: Plan, choice: str, why: Optional[str]) -> Verdict:
-    """`choice_verdict` of a version the owner requested changes to: only a request that no longer applies can be made
-    again."""
-    request = standing_request(plan)
-    if choice == REQUEST_CHANGES and request is None:
-        return ALLOWED
-    if choice == REQUEST_CHANGES and request is not None and request.why == why:
-        return Verdict(False, "standing", "These changes are already requested; nothing new was recorded.")
-    return Verdict(False, "settled", "The owner already requested changes to this exact plan, which settles it; nothing "
-                                     f"new was recorded. {_next_step(plan, CHANGES_REQUESTED)}")
-
-
-def choice_verdict(plan: Plan, choice: str, why: Optional[str] = None) -> Verdict:
-    """Whether the owner may record ``choice`` (with feedback ``why``) on ``plan`` now. An approval or a request for
-    changes settles its version; a hold does not."""
-    state = plan_state(plan)
-    if state == NOT_READY:
-        return Verdict(False, "not_ready", f"This plan is not ready for review. {_next_step(plan, state)}")
-    if state == AUTO:
-        return Verdict(False, "auto", "Plan approval is off for this Repository, so there is nothing to decide. The "
-                                      f"owner turns it on with `{policy_command(plan.target.repository)} --set ask`.")
-    if plan.checkpoint.period is None:
-        return Verdict(False, "no_period", _next_step(plan, state))
-    if choice not in CHOICE_STATES:
-        return Verdict(False, "unknown_choice", "Unknown choice.")
-    if state == CHANGES_REQUESTED:
-        return _closed_verdict(plan, choice, why)
-    if state == CHOICE_STATES[choice]:
-        return Verdict(False, "standing", f"This exact plan is already {state}; nothing new was recorded.")
-    if state == APPROVED:
-        return Verdict(False, "settled", "The owner already approved this exact plan, which settles it. A new Define "
-                                         "result needs a fresh choice.")
-    return ALLOWED
-
-
-# Part of the terms a recorded request is matched against until it is delivered (`request_due`): a new REQUEST_CHANGES
-# text strands the requests recorded under this one. Explain more in `CHOICE_NOTES`, which binds nothing.
 CHOICE_EFFECTS: Mapping[str, str] = {
     APPROVE: ("The Design of this exact plan may start and every eligible Unit of it may be built while plan approval "
               "stays on. This approves no Design, waives no other gate, and starts, publishes and lands nothing."),
@@ -551,66 +451,11 @@ def feedback_failure(why: Any) -> Optional[str]:
     if isinstance(why, str) and why.strip() and len(why) <= FEEDBACK_MAX_CHARS and is_utf8_text(why) \
             and all(char == "\n" or _inert_char(char) == char for char in why) and barrier_text(why) == why:
         return None
-    return (f"--why must be 1 to {FEEDBACK_MAX_CHARS} characters of visible text (line breaks and tabs are fine) "
+    return (f"A note must be 1 to {FEEDBACK_MAX_CHARS} characters of visible text (line breaks and tabs are fine) "
             "without a secret, a URL, an absolute host path or private verification material.")
 
 
-def _request_id(target: Target) -> str:
-    return f"plan:{target.repository}:{target.workstream}"
-
-
-def _choice_digest(target: Target, choice: str, version: Any, period: Any, documents: Mapping[str, Any]) -> str:
-    return terms_digest({"action": PLAN_DECISION, "effect": CHOICE_EFFECTS[choice], "board": target.board,
-                         "repository": target.repository, "workstream": target.workstream, "version": version,
-                         "period": period, "documents": dict(documents)})
-
-
-def choice_terms(plan: Plan, choice: str, why: Optional[str] = None, *, generation: Optional[int] = None,
-                 surface: str = CLI) -> Terms:
-    """What one owner choice is bound to: the action and its effect, the target, the exact version and documents, the
-    enabling period, its feedback, how many choices came before it (``generation``; default: all recorded ones) and the
-    ``surface`` it is confirmed on. The terms digest is the same on every surface."""
-    checkpoint = plan.checkpoint
-    digest = _choice_digest(plan.target, choice, plan.version, checkpoint.period,
-                            {d.name: d.sha256 for d in plan.documents})
-    return Terms(_request_id(plan.target), len(checkpoint.choices) if generation is None else generation, digest, choice,
-                 {} if why is None else {"why": why}, surface)
-
-
-def decision_evidence(plan: Plan, terms: Terms) -> dict[str, Any]:
-    """The ``plan_decision`` evidence of one owner choice: every identity it is pinned to."""
-    assert isinstance(plan.result, Producer)
-    return {"schema": DECISION_SCHEMA, "choice": terms.choice, "version": plan.version,
-            "period": plan.checkpoint.period, "generation": terms.generation, "run_id": plan.result.run_id,
-            "documents": {d.name: d.sha256 for d in plan.documents}, "inputs": dict(terms.inputs),
-            "terms_digest": terms.terms_digest, "intent": intent_digest(terms), "surface": terms.audience}
-
-
-def request_due(plan: Plan, decision_id: str) -> Optional[OwnerChoice]:
-    """The owner's request ``decision_id`` when it may be delivered now: it stands on this ready plan, and every
-    identity its row recorded is still the live one. ``None`` otherwise."""
-    request = standing_request(plan)
-    if plan_state(plan) != CHANGES_REQUESTED or request is None or request.row_id != decision_id:
-        return None
-    assert isinstance(plan.result, Producer)
-    terms = choice_terms(plan, REQUEST_CHANGES, request.why, generation=len(plan.checkpoint.choices) - 1,
-                         surface=str(request.evidence.get("surface")))
-    pinned = request.card_id == plan.result.card_id and request.evidence == decision_evidence(plan, terms)
-    return request if pinned and feedback_failure(request.why) is None else None
-
-
-def delivered_request(plan: Plan, why: str) -> Optional[Revision]:
-    """The unfinished revision Card of the owner's newest choice, when that is the request with feedback ``why``."""
-    revision = plan.result.revision if isinstance(plan.result, NotReady) else None
-    checkpoint = plan.checkpoint
-    if revision is None or checkpoint.policy != ASK or not checkpoint.choices:
-        return None
-    newest = checkpoint.choices[-1]
-    same = (newest.row_id, newest.period, newest.why) == (revision.decision_id, checkpoint.period, why)
-    return revision if same else None
-
-
-_REVISION_RE = re.compile(r"^- Revises plan version `([0-9a-f]{64})` for owner decision `(d_[0-9a-f]{12})`$", re.MULTILINE)
+_REVISION_RE = re.compile(r"^- Revises plan version `([0-9a-f]{64})` for owner decision `(e_[0-9a-f]{12})`$", re.MULTILINE)
 
 
 def revision_stamp(version: str, decision_id: str) -> str:
@@ -697,12 +542,12 @@ def render_review(plan: Plan, choice: Optional[str] = None) -> str:
         f"Repository: {target.repository}",
         f"Workstream: {target.workstream}",
         f"Produced by: {_KIND_LABEL[producer.kind]} {producer.card_id}, run {producer.run_id}",
-        f"Version: {plan.version}",
+        f"Version: {str(plan.version)[:12]}",
         f"State: {plan_state(plan)}",
     ]
     for d in documents:
         head.append(f"{d.name}: not delivered by this Define result" if d.text is None else
-                    f"{d.name}: sha256 {d.sha256}, {len(d.text.encode('utf-8'))} bytes, {len(shown[d.name][0])} lines")
+                    f"{d.name}: sha256 {str(d.sha256)[:12]}, {len(d.text.encode('utf-8'))} bytes, {len(shown[d.name][0])} lines")
     shortened = sum(count for _, count in shown.values())
     if shortened:
         head.append(f"{shortened} host location(s) are shortened to a <label>; the rest of each path is shown.")

@@ -18,6 +18,7 @@ from typing import Any, Iterator, Sequence
 from unittest import mock
 
 from tests import test_v2_workstreams as fx
+from tests.test_v2_foundation import _design_question
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 from tests._mechanical_verify import _register
 from tests._repo_fixtures import published_bases
@@ -112,14 +113,24 @@ class TestWorkstreamItems(unittest.TestCase):
         self.assertFalse(ws.awaits_reply({**cards[0], "block_kind": "transient"}))
         self.assertFalse(ws.awaits_reply({**cards[0], "status": "ready"}))
 
-    def test_approve_design_reuses_the_workstream_design_actions(self):
-        [item] = self.assert_parity(_view([fx._card("t_ds", "design", "done", T0)]))
-        self.assertEqual((item["kind"], item["needs_you"], item["card_id"], item["reason"]),
-                         ("approve_design", True, "t_ds", "Design waits for your approval"))
-        self.assertEqual([a["kind"] for a in item["actions"]], ["approve_design", "request_design_revision"])
-        self.assertEqual({a["pins"]["card_id"] for a in item["actions"]}, {"t_ds"})
-        row = {"id": "d_ok", "decision": "approve_design", "card_id": "t_ds", "is_superseded": False}
-        approved = _view([fx._card("t_ds", "design", "done", T0)], meta={"governing_trail": [row]})
+    def test_approve_design_offers_only_the_workstream_question_until_answered(self):
+        cards = [fx._card("t_ds", "design", "done", T0)]
+        self.assertEqual(self.assert_parity(_view(cards)), [], "a Card alone does not ask")
+        view = fx._design_view(cards)
+        [item] = self.assert_parity(view)
+        self.assertEqual((item["kind"], item["needs_you"], item["card_id"]), ("approve_design", True, "t_ds"))
+        self.assertIn("design", item["reason"].lower())
+        self.assertRegex(item["reason"].lower(), "approv|review|decide")
+        for part in ("t_ds", "acme/api", "DESIGN.md", "preview.html"):
+            self.assertIn(part, item["intervention"]["why"])
+        self.assertEqual([[i["required"] for i in a["inputs"] if i["name"] == "note"] for a in item["actions"]],
+                         [[False], [True]])
+        [question] = view[1]["questions"]
+        self.assertEqual([(a["kind"], a["pins"]["option"]) for a in item["actions"]],
+                         [("decide", "approve_design"), ("decide", "change_design")])
+        for action in item["actions"]:
+            self.assertEqual((action["pins"]["question"], action["pins"]["digest"]), (question["id"], question["digest"]))
+        approved = fx._design_view(cards, approve=True)
         self.assertEqual(self.assert_parity(approved), [])
 
     @staticmethod
@@ -423,10 +434,13 @@ class TestHarnessItems(unittest.TestCase):
 
 
 class TestBuildInbox(unittest.TestCase):
+    def setUp(self) -> None:
+        self.design = fx._design_view([fx._card("t_ds", "design", "done", T0 + 40)])
+
     def _views(self) -> list[ws.WorkstreamView]:
         running = [fx._card("t_r", "build", "running", T0 + 50, pr=fx._pr(8))]
         return [_view(_rejected(), meta=fx.OPEN), _view([*running, *fx._verified_pr_unit()], meta=fx.OPEN),
-                _view([fx._card("t_ds", "design", "done", T0 + 40)])]
+                self.design]
 
     def test_order_summary_preview_and_version(self):
         flagged = [_flagged(f"d_{i}", ts_ms=1000 + i) for i in range(6)]
@@ -884,6 +898,7 @@ def _blocked(cid: str = "t_q", title: str = "[build] Retry queue", reason: str =
 def _seed_mixed(home: Any) -> None:
     _insert(home, "ws-in", [_blocked(), {"id": "t_ds", "title": "[design] Flow", "status": "done",
                                          "skill": "factonio:design", "offset": 1}])
+    _design_question("ws-in")
     _insert(home, "ws-run", [{"id": "t_run", "title": "[build] Busy", "status": "running", "skill": "factonio:build",
                               "offset": 2, "meta": {"repo": "acme/api", "pr_number": 3}}])
 
@@ -955,7 +970,7 @@ class TestV2InboxRoutes(unittest.TestCase):
         with _home() as home:
             _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                     "offset": 0}])
-            row = trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+            row = trail.log_decision("note", workstream="ws-a", phase="design", why="", evidence={})
             _, client = fx._client()
 
             def counts() -> tuple[Any, ...]:
@@ -982,15 +997,15 @@ class TestV2InboxRoutes(unittest.TestCase):
         with _home() as home:
             _insert(home, "ws-in", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                      "offset": 0}])
-            row = trail.log_decision("approve_design", workstream="ws-in", phase="design", why="", evidence={})
+            row = trail.log_decision("note", workstream="ws-in", phase="design", why="", evidence={})
             real = workstreams.load_scope
 
             def then_write(*args: Any, **kwargs: Any) -> Any:
                 read = real(*args, **kwargs)  # a writer commits right after the projection's read
-                trail.log_decision("approve_design", workstream="ws-in", phase="design", why="Approved in #7",
+                trail.log_decision("note", workstream="ws-in", phase="design", why="Approved in #7",
                                    evidence={"decision_kind": "correction", "change_id": 7}, supersedes_id=row["id"])
                 for _ in range(2):
-                    trail.log_decision("approve_design", workstream="ws-out", phase="design", why="", evidence={})
+                    trail.log_decision("note", workstream="ws-out", phase="design", why="", evidence={})
                 return read
 
             _, client = fx._client()
@@ -1006,7 +1021,7 @@ class TestV2InboxRoutes(unittest.TestCase):
         with _home() as home:
             _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                     "offset": 0}])
-            trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+            trail.log_decision("note", workstream="ws-a", phase="design", why="", evidence={})
             real, calls = ws.ledger.flagged_on, []
 
             def flagged_on(*args: Any) -> Any:
@@ -1018,7 +1033,7 @@ class TestV2InboxRoutes(unittest.TestCase):
 
             with mock.patch.object(ws.ledger, "flagged_on", side_effect=flagged_on):
                 self.assertEqual([audits(), audits(), len(calls)], [1, 1, 1])
-                trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+                trail.log_decision("note", workstream="ws-a", phase="design", why="", evidence={})
                 self.assertEqual([audits(), len(calls)], [2, 2])
                 tokens = iter(range(10**6))
                 with mock.patch.object(ws, "_stat_token", side_effect=lambda _p: str(next(tokens))):
@@ -1046,7 +1061,7 @@ class TestV2InboxRoutes(unittest.TestCase):
                 _insert(home, "ws-b", [{"id": "t_c", "title": "[build] Done", "status": "done",
                                         "skill": "factonio:build", "offset": 1}])
                 self.assertEqual([names(), len(calls)], [["ws-a", "ws-b"], 2])
-                trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+                trail.log_decision("note", workstream="ws-a", phase="design", why="", evidence={})
                 self.assertEqual([names(), len(calls)], [["ws-a", "ws-b"], 3])
                 ws.load_scope("sess_none"), ws.load_scope(None, only="ws-a")  # session / detail scopes: never stored
                 self.assertEqual(len(calls), 5)
@@ -1228,7 +1243,7 @@ class TestV2InboxRoutes(unittest.TestCase):
         with _home() as home:
             repo = fx_harness_repo(home)
             _insert(home, "ws-in", [_blocked(title="[build] Svc", reason="q")])
-            row = trail.log_decision("approve_design", workstream="ws-in", repo_slug="acme-svc", phase="design",
+            row = trail.log_decision("note", workstream="ws-in", repo_slug="acme-svc", phase="design",
                                      card_id="t_q", why="", evidence={})
             trail.log_decision("land_change", workstream="ws-in", why="", evidence={})  # reserved: not correctable
             api, client = fx._client()
@@ -1256,7 +1271,7 @@ class TestV2InboxRoutes(unittest.TestCase):
         with _home() as home:
             _seed_mixed(home)
             api, client = fx._client()
-            res = client.post(f"{API}/trail/decisions", json={"decision": "approve_design", "phase": "design",
+            res = client.post(f"{API}/v2/trail/decisions", json={"kind": "note", "phase": "design",
                                                                "why": "w", "confirmed": True})
             self.assertEqual(res.status_code, 201, res.text)
             files = sorted(str(p.relative_to(home)) for p in home.rglob("*"))

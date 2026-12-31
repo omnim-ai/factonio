@@ -411,8 +411,10 @@ class World:
     # --- Cards, as the Hermes board shows them ---
 
     def cards(self, workstream: str, role: Optional[str] = None, status: Optional[str] = None) -> list[Any]:
+        """In the order in which they were made; several can be made in one second."""
         found = _host(lambda kb, conn: kb.list_tasks(conn, tenant=workstream, include_archived=True))
-        return [t for t in sorted(found, key=lambda t: (t.created_at, t.id))
+        order = _host(lambda kb, conn: {row[0]: n for n, row in enumerate(conn.execute("SELECT id FROM tasks ORDER BY rowid"))})
+        return [t for t in sorted(found, key=lambda t: order[t.id])
                 if (role is None or t.title.startswith(f"[{role}]")) and (status is None or t.status == status)]
 
     def card(self, card_id: str) -> Any:

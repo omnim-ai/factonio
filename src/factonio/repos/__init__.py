@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from .close_archive import archive_workstream, close_pr
     from .base_refresh import kick_base_refresh
     from .delivery_target import (
-        bind_live_branches, require_push_target,
+        bind_live_branches, live_repair_head as live_repair_head, require_push_target,
         resolve_delivery_route,
     )
     from .publish_change import Publication as Publication, publish_pr
@@ -71,6 +71,7 @@ if TYPE_CHECKING:
         assess_trunk_drift,
         compute_patch_id,
         ensure_worktrees_excluded,
+        read_remote_branch as read_remote_branch,
         seed_stacked_branch,
         verify_patch_continuity,
     )
@@ -139,10 +140,10 @@ else:
         "..foundation.vocabulary": "INACTIVE_CARD_STATUSES WORKTREE_BUCKETS scrub_loosening_hints",
         ".close_archive": "archive_workstream close_pr",
         ".base_refresh": "kick_base_refresh",
-        ".delivery_target": "bind_live_branches require_push_target resolve_delivery_route",
+        ".delivery_target": "bind_live_branches live_repair_head require_push_target resolve_delivery_route",
         ".publish_change": "publish_pr Publication",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
-        ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
+        ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded read_remote_branch seed_stacked_branch "
         "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",

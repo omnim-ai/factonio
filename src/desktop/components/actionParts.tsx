@@ -18,6 +18,8 @@ export interface Shared {
   ctx: PluginContext
   action: ActionV2
   compact: boolean
+  /** The Inbox group to which a question receipt belongs. Never posted. */
+  topic?: string | undefined
   /** The accessible name of the main button: the action and what it acts on (unset: its label). */
   name: string | undefined
   /** Truthy (and changed): the control now in front takes focus: the main button, or an open form's first field. */
@@ -59,7 +61,7 @@ export const focusIsFree = (): boolean => {
 export const progressOf = (busy: boolean, refreshing: boolean, waits: boolean): string | null =>
   (refreshing ? 'Recorded; refreshing\u2026' : busy ? 'Sending\u2026' : waits ? 'Another choice on this decision is being sent\u2026' : null)
 
-export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<Shared, 'ctx' | 'action' | 'onDone' | 'rootRef' | 'handoffRef'>) {
+export function useActionRun({ ctx, action, topic, onDone, rootRef, handoffRef }: Pick<Shared, 'ctx' | 'action' | 'topic' | 'onDone' | 'rootRef' | 'handoffRef'>) {
   const client = useQueryClient()
   const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
   /** Why the last attempt was refused before it was sent; a failed post is kept by the executor instead. */
@@ -69,7 +71,7 @@ export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<
   /** `invalid`: refused for its values, before anything was sent. */
   const run = async (values: InputValues): Promise<'done' | 'invalid' | 'failed'> => {
     setRefused(null)
-    const out = await executor.run(action, values, client, () => { handoffRef.current = holdsFocus(rootRef.current) })
+    const out = await executor.run(action, values, client, () => { handoffRef.current = holdsFocus(rootRef.current) }, topic)
     if (out.ok) {
       setFields({})
       onDone?.(out.result)

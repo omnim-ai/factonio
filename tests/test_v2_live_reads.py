@@ -146,9 +146,19 @@ class TestCommitsDuringReads(unittest.TestCase):
             _seed_mixed(home)
             _, client = _client()
             before, files = client.get(f"{API}/v2/inbox").json(), _files(home)
-            during, fetches = self._get_during(client, "/v2/inbox", lambda: trail.log_decision(
-                "approve_design", workstream="ws-in", phase="design", card_id="t_ds", actor="human", why="ok"))
-            self.assertEqual((during.status_code, fetches), (200, 1), during.text)
+            from factonio.projections import ledger
+            from tests.test_v2_foundation import _design_question
+
+            read = ledger.read_questions
+
+            def answer_after_snapshot() -> Any:
+                snapshot = read()
+                _design_question("ws-in", approve=True)
+                return snapshot
+
+            with mock.patch.object(ledger, "read_questions", side_effect=answer_after_snapshot) as reads:
+                during = client.get(f"{API}/v2/inbox")
+            self.assertEqual((during.status_code, reads.call_count), (200, 1), during.text)
             self.assertEqual(during.json(), before)
             after = client.get(f"{API}/v2/inbox").json()
             self.assertEqual([i for i in before["items"] if i not in after["items"]],

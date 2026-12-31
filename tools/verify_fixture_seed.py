@@ -46,8 +46,7 @@ CHECK_PHASES = frozenset(p for p in PHASES if p.startswith("verify-"))
 STATUSES = ("triage", "todo", "ready", "running", "blocked", "scheduled", "review", "done", "archived")
 TARGET_STATUSES = ("running", "blocked", "review", "done", "archived")  # a Build that has reported its target
 VERDICTS = ("pass", "reject", "inconclusive")
-TRAIL_DECISIONS = ("note", "approve_design", "request_design_revision")
-DESIGN_DECISIONS = frozenset(TRAIL_DECISIONS[1:])
+TRAIL_DECISIONS = ("note",)
 TRAIL_PHASES = ("define", "design", "build", "verify")
 CARD_ID_RE = re.compile(r"t_[0-9a-f]{8,16}")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -56,7 +55,8 @@ Keys = tuple[frozenset[str], frozenset[str]]  # (required, optional) fields of o
 ROOT_KEYS: Keys = (frozenset({"workstreams"}), frozenset({"repos"}))
 REPO_KEYS: Keys = (frozenset({"repo"}), frozenset({"specialist_reviewers"}))
 REVIEWER_KEYS: Keys = (frozenset({"id", "name", "role", "brief"}), frozenset())
-WORKSTREAM_KEYS: Keys = (frozenset({"name", "cards"}), frozenset({"repo", "trail"}))
+WORKSTREAM_KEYS: Keys = (frozenset({"name", "cards"}), frozenset({"repo", "trail", "design_review"}))
+REVIEW_KEYS: Keys = (frozenset({"card_id"}), frozenset({"approval"}))
 CARD_KEYS: Keys = (frozenset({"id", "phase", "status"}),
                    frozenset({"title", "unit", "parents", "verdict", "target", "verify"}))
 TARGET_KEYS: Keys = (frozenset({"base_branch", "head_sha"}), frozenset({"pr_number", "branch", "stack_parent_pr"}))
@@ -148,6 +148,7 @@ class Workstream:
     cards: tuple[Card, ...]  # creation order: each Build is followed by its lanes
     rounds: tuple[Round, ...]
     trail: tuple[TrailEntry, ...]
+    design_review: Optional[tuple[Card, Optional[str]]] = None  # Card and optional approval note
 
 
 @dataclasses.dataclass(frozen=True)
@@ -476,8 +477,6 @@ def parse_trail_entry(item: Any, where: str, scope: _Scope) -> TrailEntry:
     cards = {c.id: c for c in scope.cards}
     if card_id is not None and card_id not in cards:
         raise SeedError(f"{where}.card_id must name a Card of this Workstream")
-    if decision in DESIGN_DECISIONS and (phase != "design" or (card_id and cards[card_id].phase != "design")):
-        raise SeedError(f"{where} records a Design decision: its phase is design and its card_id a design Card")
     return TrailEntry(decision, phase, _text(obj["why"], f"{where}.why", MAX_WHY), card_id,
                       _text(obj["result"], f"{where}.result", MAX_RESULT) if "result" in obj else None,
                       _evidence(obj["evidence"], f"{where}.evidence") if "evidence" in obj else None)
@@ -499,7 +498,16 @@ def parse_workstream(item: Any, where: str, repos: Mapping[str, Repo], seen: set
         parse_card(card, f"{where}.cards[{n}]", scope)
     trail = tuple(parse_trail_entry(e, f"{where}.trail[{n}]", scope)
                   for n, e in enumerate(_array(obj.get("trail", []), f"{where}.trail", 0, MAX_TRAIL)))
-    return Workstream(name, repo, tuple(scope.cards), tuple(scope.rounds), trail)
+    review = None
+    if "design_review" in obj:
+        path = f"{where}.design_review"
+        fields = _object(obj["design_review"], path, REVIEW_KEYS)
+        design = next((c for c in reversed(scope.cards) if c.phase == "design"), None)
+        if not design or design.status != "done" or design.id != fields["card_id"] or not repo:
+            raise SeedError(f"{path} needs a Repository and the latest Design Card, done")
+        note = _text(fields["approval"], f"{path}.approval", MAX_WHY) if "approval" in fields else None
+        review = (design, note)
+    return Workstream(name, repo, tuple(scope.cards), tuple(scope.rounds), trail, review)
 
 
 def pr_builds(ws: Workstream) -> dict[int, Card]:

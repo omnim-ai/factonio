@@ -6,18 +6,16 @@ import type { PluginContext, QueryClient, QueryKey } from '@hermes/plugin-sdk'
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
 import { INCOMPLETE_COUNTERSIGN, actionId, decisionId, offered } from './actionOffer'
 import { forgetForm } from './carried'
-import { DESIGN_DECISION_ACTIONS, keepDesignOutcome } from './designOutcome'
 import { PendingLocks, refusalsFor, useRefusals, useSubscribed } from './locks'
 import { host } from './runtime'
 import { inLane } from './lanes'
-import { PLAN_UNCONFIRMED, planReceipt } from './planReceipt'
 import { readLogFor } from './reads'
 import type { Supply } from './reads'
 import { getOrCreate } from './registry'
 import { scopeOf, useScopeOf } from './scope'
 import { Settlements, offersAction } from './settlement'
 import type { Settled } from './settlement'
-import { STATUS_KEY, V2_KEY, isV2Refusal, parseV2Error } from './v2'
+import { STATUS_KEY, V2_KEY, isRecord, isV2Refusal, parseV2Error } from './v2'
 import type { V2ClientError } from './v2'
 
 export { actionId } from './actionOffer'
@@ -40,7 +38,7 @@ export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.
 
 /** The owner decisions shown with their own inbox item, whose served context names the whole target: never repeated beside
  * another need or in the Design step. */
-const OWNER_GATES: ReadonlySet<string> = new Set(['plan_decision', 'merge_only_limit', 'decide'])
+const OWNER_GATES: ReadonlySet<string> = new Set(['merge_only_limit', 'decide'])
 export const isOwnerGate = (action: Pick<ActionV2, 'kind'>): boolean => OWNER_GATES.has(action.kind)
 
 export type ActionOutcome =
@@ -103,50 +101,36 @@ export const isStaleState = (error: Pick<V2ClientError, 'status'>): boolean => e
 export const refreshAll = (client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<unknown> =>
   client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined) ?? Promise.resolve()
 
-/** Refetch every `/v2` query after a stale-state refusal; the message also goes to a notice, so it stays
+/** Refetch every `/v2` query after a stale refusal or lost reply; the message also goes to a notice, so it stays
  *  visible when the refetch removes the row that showed it inline. */
 export function refreshStale(client: Pick<QueryClient, 'invalidateQueries'> | null, message: string): void {
   host.notify({ kind: 'error', message })
   void refreshAll(client)
 }
 
-/** A recorded request no Define Card delivers yet: the server offers its delivery next, under the same pins. */
-const isUndelivered = (result: unknown): boolean => typeof result === 'object' && result !== null && (result as { delivery?: unknown }).delivery === 'pending'
+const decisionReceipt = (id: unknown, message: unknown): string =>
+  typeof id === 'string' && id.trim() !== '' ? `${typeof message === 'string' ? message : 'Answer recorded.'} (${id})` : 'Recorded'
 
 /** What a 2xx says happened, never more than the server served: a queued landing is not a landing. */
 export function receiptOf(kind: string, result: unknown): string {
-  const r = (typeof result === 'object' && result !== null ? result : {}) as { queued?: unknown; merged?: unknown; message?: unknown }
+  const r = (typeof result === 'object' && result !== null ? result : {}) as { queued?: unknown; merged?: unknown; message?: unknown; decision_id?: unknown }
   if (r.queued === true) return 'Queued, not landed yet'
-  if (isUndelivered(result)) return 'Recorded, not delivered yet'
   if (kind === 'land_change' && r.merged === true) return 'Landed'
-  const said = !DESIGN_DECISION_ACTIONS.has(kind) && typeof r.message === 'string' ? r.message.trim().replace(/\.$/, '') : ''
+  if (kind === 'decide') return decisionReceipt(r.decision_id, r.message)
+  const said = typeof r.message === 'string' ? r.message.trim().replace(/\.$/, '') : ''
   return said === '' ? 'Recorded' : said
 }
 
-/** The receipt of a plan choice whose answer names its saved decision; null for any other action or answer. */
-const planReceiptOf = (action: ActionV2, result: unknown): string | null => (action.kind === 'plan_decision' ? planReceipt(action.pins['choice'], result) : null)
-
-/** Why a post failed. A plan choice without Factonio's own refusal may still have been recorded. */
-function failureOf(action: ActionV2, err: unknown): V2ClientError {
+export function failureOf(action: Pick<ActionV2, 'kind'>, err: unknown): V2ClientError & { unknownWrite?: true } {
   const error = parseV2Error(err)
-  return action.kind === 'plan_decision' && !isV2Refusal(err) ? { ...error, message: PLAN_UNCONFIRMED } : error
+  return action.kind === 'decide' && !isV2Refusal(err)
+    ? { ...error, unknownWrite: true, message: 'Could not confirm your answer. Check the question before trying again.' } : error
 }
 
-/** An owner gate's served outcome; a request still waiting for its Define Card is a warning that says why. */
-function announceGate(action: ActionV2, result: unknown): void {
-  const r = (typeof result === 'object' && result !== null ? result : {}) as { message?: unknown }
-  const served = typeof r.message === 'string' && r.message !== '' ? r.message : null
-  const saved = planReceiptOf(action, result)
-  const message = saved === null ? served ?? `${action.label} · done` : [`${saved}.`, ...(isUndelivered(result) && served !== null ? [served] : [])].join(' ')
-  host.notify({ kind: isUndelivered(result) ? 'warning' : 'success', message })
-}
-
-/** A success's notice: a Design decision keeps (for its request scope) and announces its served outcome
- * (`keepDesignOutcome`), an owner gate announces its own, a specialist rerun is announced by its section, a queued landing says it is queued, any other action that it is done. */
-function announce(scope: object, action: ActionV2, result: unknown, receipt: string): void {
+function announce(action: ActionV2, receipt: string, result: unknown): void {
   if (SELF_ANNOUNCED_ACTIONS.has(action.kind)) return
-  if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(scope, action, result)
-  else if (isOwnerGate(action)) announceGate(action, result)
+  const delivery = isRecord(result) ? result['delivery'] : null
+  if (isOwnerGate(action)) host.notify({ kind: delivery === 'pending' || delivery === 'refused' ? 'warning' : 'success', message: `${action.label} · ${receipt}` })
   else if (ANSWER_ACTIONS.has(action.kind)) host.notify({ kind: 'success', message: 'This Card resumed with your answer' })
   else host.notify({ kind: receipt.startsWith('Queued') ? 'info' : 'success', message: `${action.label} · ${receipt.startsWith('Queued') ? receipt : 'done'}` })
 }
@@ -288,18 +272,22 @@ export class ActionExecutor {
   }
 
   /** Keep a 2xx: its receipt, its notice and the refresh that settles it. */
-  private recorded(action: ActionV2, result: unknown, client: Pick<QueryClient, 'invalidateQueries'> | null): void {
-    const receipt = planReceiptOf(action, result) ?? receiptOf(action.kind, result)
+  private recorded(action: ActionV2, result: unknown, client: Pick<QueryClient, 'invalidateQueries'> | null, topic: string | undefined): void {
+    const receipt = receiptOf(action.kind, result)
     this.attempts.delete(actionId(action))
     forgetForm(this.scope, action)
-    this.settlements.record(action, receipt, isUndelivered(result))
-    announce(this.scope, action, result, receipt)
+    this.settlements.record(action, receipt, topic)
+    announce(action, receipt, result)
     void this.settlements.follow(action, refreshAll(client))
+  }
+
+  questionReceipt(stream: string, topic: string): string | undefined {
+    return this.settlements.questionReceipt(stream, topic)
   }
 
   /** Validate, then post once; success notifies and invalidates every `/v2` query. `settling` runs once it was
    * recorded, before any surface hears so. Never throws. */
-  async run(action: ActionV2, values: InputValues, client: Pick<QueryClient, 'invalidateQueries'> | null, settling?: () => void): Promise<ActionOutcome> {
+  async run(action: ActionV2, values: InputValues, client: Pick<QueryClient, 'invalidateQueries'> | null, settling?: () => void, topic?: string): Promise<ActionOutcome> {
     const refused = this.refusal(action, values)
     if (refused !== null) return refused
     const id = actionId(action)
@@ -315,14 +303,14 @@ export class ActionExecutor {
       const result = await this.ctx.rest<unknown>(action.endpoint, { method: action.method, body: actionBody(action, values, key) })
       remember(action.label, false)
       settling?.()
-      this.recorded(action, result, client)
+      this.recorded(action, result, client, topic)
       return { ok: true, result }
     } catch (err) {
       const error = failureOf(action, err)
       remember(null, error.status === 409)
       if (question === null) refusalsFor(this.scope, FAILED_POST).set(id, error.message)
-      else void refreshAll(client)
-      if (question === null && refreshesOnStale(action, error)) refreshStale(client, error.message)
+      if (refreshesOnStale(action, error) || error.unknownWrite) refreshStale(client, error.message)
+      else if (question !== null) void refreshAll(client)
       return { ok: false, error }
     } finally {
       this.running.delete(id)

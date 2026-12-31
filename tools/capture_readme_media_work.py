@@ -196,7 +196,7 @@ const WA_REJECTION = { ...railItem('review_rejection-orchard-8200', 'review_reje
     inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }], pins: { repo: 'synthetic/orchard', change_id: 8200, expected_head_sha: WA_HEAD, verify_card_ids: ['t_8200c'], workstream: WA_WS } })] };
 const waPlan = (ws) => { const item = dgPlanItem(false); return { ...item, id: 'plan_decision-atlas-0001', title: waTitle(1), workstream: ws, repo: 'atlas', created_ms: V2_NOW - 2 * WA_HOUR, deep_link: `/v2/workstreams/${ws}`,
   context: 'State: awaiting your approval. Excerpt of its goals: every printed map names its projection.',
-  actions: item.actions.map(a => ({ ...a, consequence_label: a.consequence_label.replace(DG_PLAN_WHERE, `synthetic/atlas, Workstream ${ws}`), pins: { ...a.pins, repo: 'atlas', workstream: ws } })) }; };
+  actions: item.actions.map(a => ({ ...a, consequence_label: a.consequence_label.replace(DG_PLAN_WHERE, `synthetic/atlas, Workstream ${ws}`), pins: { ...a.pins, stream: ws } })) }; };
 const WA_HARNESS = { ...LANE_MAINTENANCE.at(-1), id: 'approve_harness-harbor', title: 'Approve the harness of harbor', repo: 'harbor', actions: [] };
 
 /** Signal Orchard's Units: the rejected one, one moving, then 18 settled ones, so its detail scrolls. */

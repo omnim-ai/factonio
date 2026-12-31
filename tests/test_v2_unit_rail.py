@@ -540,12 +540,13 @@ class TestHumanGateStatus(unittest.TestCase):
 
     def _read(self, rows: list[dict[str, Any]], *decisions: tuple[str, str]) -> dict[str, Any]:
         """The served detail of ``rows`` (created in order), after checking that repeated reads and the list agree."""
-        from factonio import trail
+        from tests.test_v2_foundation import _design_question
 
         with _home() as home:
             _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**r, "offset": 10 * i} for i, r in enumerate(rows)])
-            for decision, card in decisions:
-                trail.log_decision(decision, workstream=WS_GATE, card_id=card, phase="design", why="Looks right", actor="human")
+            for row in rows:
+                if row["skill"] == "factonio:design" and row["status"] in ("done", "review"):
+                    _design_question(WS_GATE, row["id"], approve=("approve_design", row["id"]) in decisions)
             api, client = _client()
             reads = []
             for _ in range(2):
@@ -594,7 +595,8 @@ class TestHumanGateStatus(unittest.TestCase):
         self.assertEqual(self._step("design", [define, self._row("t_ds", "design", "review")]), (*waiting, "review"))
         self.assertEqual(self._step("design", [define, design], ("approve_design", "t_ds")), ("done", "pass", None, "done"))
         newer = self._row("t_d2", "design", "ready")  # the step speaks for the Design awaiting approval, not the newer queue
-        self.assertEqual(self._step("design", [define, design, newer]), (*waiting, "done"))
+        with self.subTest(newer="queued"):
+            self.assertEqual(self._step("design", [define, design, newer]), (*waiting, "done"))
         self.assertEqual(self._step("design", [define, design, newer], ("approve_design", "t_ds")), ("queued", "pending", "queued", "ready"))
         asks = self._row("t_d2", "design", "blocked", "needs_input")
         self.assertEqual(self._step("design", [define, asks]), ("needs_input", "needs_input", "needs_input", "blocked"))

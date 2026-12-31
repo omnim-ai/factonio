@@ -4,7 +4,7 @@ before the session serves.
 Every destination is first proven fresh inside the run directory this process created (`prove_fresh`), the stores are
 initialized through the product's own schema, and the plan is written as the stored facts the product itself records:
 Card rows (stamped headers, run metadata and parent links) in `kanban.db`, `start_workstream` / `spawn_verify` /
-note / Design decision rows through `trail.log_decision`, offline Repository registration (`add_repo`, no clone and no
+note rows through `trail.log_decision`, Design questions and answers through the ledger, registration (`add_repo`, no clone and no
 forge call) and an open Merge Gate snapshot per numbered Change. The specialist reviewer policy is written here by a
 fixture-local writer into this run's own `repos.json`: no product writer gains a path around its owner gate. Nothing
 is projected or decided here; the Dashboard computes counts, decisions and action pins from these rows.
@@ -21,7 +21,9 @@ from typing import Any, Iterable, Iterator, Optional, Protocol
 
 from verify_fixture_seed import Card, Plan, Repo, Round, TrailEntry, Workstream, pr_builds, target_ref
 
-from factonio import trail
+from factonio import ledger, trail
+from factonio.arena.arena.manifests import runs_root
+from factonio.foundation.validators import safe_workstream_dirname
 from factonio.config.config import repos_store_file
 from factonio.config.config.specialists import POLICY_KEY, ROSTER_SCHEMA_VERSION, SpecialistReviewer, brief_sha256
 from factonio.foundation import store_kanban
@@ -64,6 +66,7 @@ class Owned(Protocol):
 def destinations() -> dict[str, Path]:
     """Every store a seed writes, as the product resolves it in this process."""
     return {"board": store_kanban.resolve_kanban_db_path(), "Decision Trail": trail_db_path(),
+            "ledger": ledger.ledger_path(), "run files": runs_root(),
             "Repository registry": repos_store_file(), "Merge Gate snapshots": gate_snapshots_dir()}
 
 
@@ -115,6 +118,9 @@ def prove_fresh(owned: Owned) -> None:
 def prove_seeded(owned: Owned, plan: Plan) -> None:
     """After the seeded writes: each written store is a single-link object of the run directory."""
     written = destinations()
+    if not any(ws.design_review for ws in plan.workstreams):
+        written.pop("ledger")
+        written.pop("run files")
     if not plan.repos:
         written.pop("Repository registry")
     if not any(pr_builds(ws) for ws in plan.workstreams):
@@ -169,11 +175,17 @@ def _policy(repo: Optional[Repo]) -> dict[str, SpecialistReviewer]:
     return {r["id"]: r for r in (repo.reviewers if repo else ())}
 
 
+def _design_dir(ws: Workstream) -> Path:
+    return runs_root() / safe_workstream_dirname(ws.name) / "designs" / "000000000001"
+
+
 def card_body(ws: Workstream, card: Card, panel_id: Optional[str]) -> str:
     """The trusted header the product stamps on such a Card, rendered by its own stamp builders from the plan's
     validated tokens (free text never reaches it), then the seeded note below the first heading."""
     lines = f"## Factonio {HEADINGS[card.phase]} Card\n"
-    if card.repo is not None:
+    if ws.design_review and ws.design_review[0] == card and ws.repo:
+        lines += f"- Repository: `{ws.repo.full}`\n- Design output directory: `{_design_dir(ws)}`\n"
+    elif card.repo is not None:
         lines += f"- Repository: `{card.repo}`\n"
     if card.lane is not None and card.target is not None:
         t = card.target
@@ -313,6 +325,25 @@ def _entry_fields(entry: TrailEntry) -> dict[str, Any]:
     return fields
 
 
+def _review_design(ws: Workstream, card: Card, approval: str | None) -> None:
+    """Before serving, seed a real file and handoff. Only a fixed approval can be seeded, never a dispatch."""
+    from factonio.ledger.questions import questions
+    from factonio.orchestrator.decisions import decide
+    from factonio.orchestrator.handoffs import handoff_question
+    from factonio.verification.decision_host import Caller
+
+    directory = _design_dir(ws)
+    directory.mkdir(parents=True)
+    (directory / "DESIGN.md").write_text(f"# {card.title}\n", encoding="utf-8")
+    handoff_question(task_id=card.id)
+    pending = list(questions(ledger.read(ws.name)).values())
+    if len(pending) != 1 or pending[0].asked.data["facts"]["card_id"] != card.id:
+        raise SeedSetupError("the completed Design did not ask for review")
+    if approval is not None:
+        asked = pending[0].asked
+        decide(ws.name, asked.id, "approve_design", approval, asked.data["digest"], Caller("desktop", False, (), True))
+
+
 def record_trail(plan: Plan) -> None:
     for ws in plan.workstreams:
         for entry in ws.trail:
@@ -361,5 +392,8 @@ def materialize(plan: Plan, owned: Owned) -> None:
     insert_cards(plan, Path(store_kanban.resolve_kanban_db_path()))
     record_rounds(plan)
     record_trail(plan)
+    for ws in plan.workstreams:
+        if ws.design_review:
+            _review_design(ws, *ws.design_review)
     capture_gates(plan)
     prove_seeded(owned, plan)

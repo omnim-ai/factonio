@@ -6,7 +6,7 @@
 // offered it failed last. A later refresh is held to the same. State is per plugin context and request scope, bounded,
 // and never written into served data.
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
-import { REPEATABLE_ACTIONS, actionId, decisionId, isDelivery, keepsAsking } from './actionOffer'
+import { REPEATABLE_ACTIONS, actionId, decisionId } from './actionOffer'
 import type { Identity } from './actionOffer'
 import { laneOf } from './lanes'
 import type { ReadAnswer, ReadLog } from './reads'
@@ -23,10 +23,10 @@ export type Phase = 'refreshing' | 'reconciled' | 'unconfirmed'
 interface Entry {
   readonly action: ActionV2
   readonly receipt: string
+  /** The Inbox group that presented this offer, even when the item disappears. */
+  readonly topic: string | undefined
   /** A repeatable kind: it may be sent again once its refresh ends. */
   readonly repeats: boolean
-  /** A request recorded but not delivered: only its delivery, served by a read since, may follow it. */
-  readonly undelivered: boolean
   readonly recordedAt: number
   /** Only reads started after this moment are evidence. */
   since: number
@@ -72,8 +72,7 @@ const offersIn = (data: unknown): Identity[] => [...objectsIn(data)].filter(v =>
 /** Whether `data` offers the action `id`. */
 export const offersAction = (data: unknown, id: string): boolean => offersIn(data).some(a => actionId(a) === id)
 
-/** `actionId`, telling a request's delivery from the request itself: both are served under the same pins. */
-const offerId = (action: Identity): string => `${actionId(action)}${isDelivery(action) ? ' delivery' : ''}`
+const offerId = actionId
 
 type AskItem = Pick<InboxItemV2, 'id' | 'needs_you' | 'lane' | 'actions' | 'in_session'>
 const isAskItem = (v: unknown): v is AskItem => isObj(v) && typeof v['id'] === 'string' && Array.isArray(v['actions'])
@@ -82,9 +81,6 @@ const asksIn = (data: unknown): AskItem[] => (isObj(data) && Array.isArray(data[
 
 /** Whether `data` asks for inbox item `id`: it lists the item as needing you, or serves a need (`UnitNeedRefV2`) naming it. */
 const asksFor = (data: unknown, id: string): boolean => asksIn(data).some(i => i.id === id) || [...objectsIn(data)].some(v => v['item_id'] === id)
-
-/** Whether a recorded decision leaves its item waiting for the owner, whatever other choices that item still shows. */
-const stillAsks = (e: Entry): boolean => e.undelivered || keepsAsking(e.action)
 
 const stagedOn = (e: Entry): ReadonlySet<string> => new Set([...e.staged.values()].flat())
 
@@ -99,14 +95,14 @@ export class Settlements {
   }
 
   /** Record a 2xx; the caller announces the change. */
-  record(action: ActionV2, receipt: string, undelivered = false): void {
+  record(action: ActionV2, receipt: string, topic: string | undefined): void {
     const id = actionId(action)
     const decision = decisionId(action)
     const reads = this.log.latest()
     const asks = reads.flatMap(([key, data]) => asksIn(data).map(item => ({ key, item }))).filter(({ item }) => item.actions.some(a => actionId(a) === id))
     const at = this.log.mark()
     boundedSet(this.entries, decision, {
-      action, receipt, repeats: REPEATABLE_ACTIONS.has(action.kind), undelivered, recordedAt: at, since: at, refresh: 'asked', phase: 'refreshing', doubt: null, answers: new Map(), goneAt: 0, staged: new Map(), reopened: new Set<string>(),
+      action, receipt, topic, repeats: REPEATABLE_ACTIONS.has(action.kind), recordedAt: at, since: at, refresh: 'asked', phase: 'refreshing', doubt: null, answers: new Map(), goneAt: 0, staged: new Map(), reopened: new Set<string>(),
       carriers: new Set(reads.filter(([, data]) => offersAction(data, id)).map(([key]) => key)),
       items: new Set(asks.map(({ item }) => item.id)),
       chats: new Set(asks.filter(({ item }) => item.in_session === true).map(({ key }) => chatOf(key))),
@@ -120,17 +116,24 @@ export class Settlements {
     return { mine: actionId(e.action) === actionId(action), repeats: e.repeats, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt }
   }
 
-  /** Whether an item's ask is recorded and no fresh read still offers it (one only waiting for the refresh to end does). */
+  /** The latest receipt in this group survives the refresh that removes its controls. */
+  questionReceipt(stream: string, topic: string): string | undefined {
+    return [...this.entries.values()].findLast(e => e.topic === topic && e.action.kind === 'decide' && e.action.pins['stream'] === stream)?.receipt
+  }
+
+  /** A recorded answer locks the offer, but need not remove a pending matter from any count. */
+  private takesOne(e: Entry): boolean { return !e.repeats && e.action.still_waits !== true }
+
   handled(item: Pick<InboxItemV2, 'actions'>): boolean {
     return item.actions.some(a => {
       const e = this.entries.get(decisionId(a))
-      return a.enabled && e !== undefined && !stillAsks(e) && !this.isStaged(a) && this.isSpent(this.of(a))
+      return a.enabled && e !== undefined && !this.isStaged(e, a) && !e.reopened.has(offerId(a)) && this.isSpent(e)
     })
   }
 
   /** Whether inbox item `id`'s ask is recorded and nothing read since asks for it: a need naming it is an older read's. */
   decided(id: string): boolean {
-    return [...this.entries.values()].some(e => e.items.has(id) && !stillAsks(e) && this.isSpent(e)
+    return [...this.entries.values()].some(e => e.items.has(id) && this.isSpent(e)
       && !this.log.since(e.recordedAt).some(data => asksFor(data, id)))
   }
 
@@ -138,21 +141,20 @@ export class Settlements {
    * names: `spent`, or `unsure` while another fresh read offers it. Null for one not recorded, or that the read, started
    * after it was seen gone, asks anew. */
   left(id: string, started: number): 'spent' | 'unsure' | null {
-    const own = [...this.entries.values()].filter(e => e.items.has(id) && !e.repeats && !stillAsks(e) && (e.goneAt === 0 || started < e.goneAt))
+    const own = [...this.entries.values()].filter(e => e.items.has(id) && this.takesOne(e) && (e.goneAt === 0 || started < e.goneAt))
     if (own.length === 0) return null
     return own.some(e => e.doubt === 'offered') ? 'unsure' : 'spent'
   }
 
-  private isStaged(action: ActionV2): boolean {
-    const e = this.entries.get(decisionId(action))
-    return e !== undefined && e.goneAt > 0 && stagedOn(e).has(offerId(action))
+  private isStaged(e: Entry, action: ActionV2): boolean {
+    return e.goneAt > 0 && stagedOn(e).has(offerId(action))
   }
 
-  private isSpent(s: Pick<Settled, 'doubt' | 'repeats'> | null): boolean { return s !== null && !s.repeats && s.doubt !== 'offered' }
+  private isSpent(e: Entry): boolean { return this.takesOne(e) && e.doubt !== 'offered' }
 
   /** The asks recorded since `started`, which a count served then still includes. */
   private askedSince(started: number): Entry[] {
-    return [...this.entries.values()].filter(e => e.recordedAt > started && !stillAsks(e) && this.isSpent(e))
+    return [...this.entries.values()].filter(e => e.recordedAt > started && this.isSpent(e))
   }
 
   /** How many asks recorded since `statusStarted` a count served then still includes. */
@@ -247,10 +249,7 @@ export class Settlements {
     return true
   }
 
-  /** Whether an answer offers the old decision still. One asked for before it was seen gone does, its other choices too; so
-   * does any choice but the delivery of a request not delivered yet: a plan that took one offers nothing else. */
   private isStillOffered(e: Entry, answer: ReadAnswer, offers: readonly Identity[]): boolean {
-    if (e.undelivered) return offers.some(a => !isDelivery(a))
     return offers.some(a => actionId(a) === actionId(e.action)) && (e.goneAt === 0 || answer.started < e.goneAt)
   }
 
@@ -266,7 +265,7 @@ export class Settlements {
   /** `key` no longer offers it: reconciled, unless it never did (and serves no delivery of it), or another query's newest
    * read still does or failed. */
   private sawGone(e: Entry, key: string): void {
-    if (!e.carriers.has(key) && !e.answers.has(key) && !(e.undelivered && e.staged.has(key))) return
+    if (!e.carriers.has(key) && !e.answers.has(key)) return
     e.answers.set(key, 'gone')
     const answers = [...e.answers.values()]
     if (answers.includes('offered')) return

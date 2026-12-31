@@ -150,6 +150,13 @@ if TYPE_CHECKING:
         read_limit_request, record_desktop_limit_choice, record_limit_choice, recorded_choice,
     )
     from .plan_review import current_plan
+    from . import plan_questions, plan_revision
+    check_note = plan_questions.check_note
+    design_terms = plan_questions.design_terms
+    plan_terms = plan_questions.plan_terms
+    review_facts = plan_questions.review_facts
+    review_stamp = plan_questions.review_stamp
+    RevisionAction = plan_revision.RevisionAction
     from .mechanical_verify import run_mechanical_verify
     from .specialist_rerun import ForgeUnproven, RerunTargetUnknown, RetryLimitReached, rerun_specialist
     from . import repair_questions
@@ -229,6 +236,8 @@ else:
         ".pause_resume": "resume_workstream",
         ".merge_only": "read_limit_request record_desktop_limit_choice record_limit_choice recorded_choice",
         ".plan_review": "current_plan",
+        ".plan_questions": "check_note design_terms plan_terms review_facts review_stamp",
+        ".plan_revision": "RevisionAction",
         ".mechanical_verify": "run_mechanical_verify run_mechanical_verification=run_mechanical_verify _mv_log=mv_log",
         ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist",
         ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",

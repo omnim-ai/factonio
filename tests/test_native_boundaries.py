@@ -627,7 +627,7 @@ class TestTransactionOwner(unittest.TestCase):
 
 
 class TestRoutingOwner(unittest.TestCase):
-    CALLER = "src/factonio/orchestrator/design_decision.py"
+    CALLER = "src/factonio/orchestrator/driver.py"
 
     def flagged(self, path: str, source: str) -> list[str]:
         return _flagged(_routing_violations, path, source)
@@ -682,7 +682,7 @@ class TestRoutingOwner(unittest.TestCase):
 
 
 class TestRoutingWakeReads(unittest.TestCase):
-    """The order in which the wake reads a driver's facts, on a real board (`design_decision._driver_key`)."""
+    """The order in which the wake reads a driver's facts, on a real board (`driver._driver_key`)."""
 
     @contextlib.contextmanager
     def driver(self) -> Iterator[tuple[str, list[str]]]:
@@ -690,10 +690,10 @@ class TestRoutingWakeReads(unittest.TestCase):
         from hermes_cli import kanban_db, kanban_db_notify, profiles
         from hermes_cli.kanban_db_connect import connect_closing
 
-        from factonio.orchestrator import design_decision
+        from factonio.orchestrator import driver
 
         events: list[str] = []
-        list_subs, open_board = kanban_db_notify.list_notify_subs, design_decision.open_kanban_ro
+        list_subs, open_board = kanban_db_notify.list_notify_subs, driver.open_kanban_ro
 
         def opened(*args: Any, **kwargs: Any) -> Any:
             events.append("open")
@@ -716,37 +716,37 @@ class TestRoutingWakeReads(unittest.TestCase):
                 card = str(kanban_db.create_task(conn, title="[define] Pin", session_id="driver"))
                 kanban_db_notify.add_notify_sub(conn, task_id=card, platform="tui", chat_id="driver",
                                                 notifier_profile="default")
-            with mock.patch.object(design_decision, "open_kanban_ro", opened), \
+            with mock.patch.object(driver, "open_kanban_ro", opened), \
                     mock.patch.object(kanban_db_notify, "list_notify_subs", listed), \
                     mock.patch.object(profiles, "current_profile_name", profile):
                 yield card, events
 
     def test_routing_wake_reads_subscriptions_then_closes_then_the_profile(self) -> None:
-        from factonio.orchestrator import design_decision
+        from factonio.orchestrator import driver
 
         with self.driver() as (card, events):
-            self.assertEqual(design_decision._driver_key(card), "driver")
+            self.assertEqual(driver._driver_key(card), "driver")
             self.assertEqual(events, ["open", "subscriptions", "profile or default"])
             events.clear()
-            self.assertIsNone(design_decision._driver_key("t_missing"))
+            self.assertIsNone(driver._driver_key("t_missing"))
             self.assertEqual(events, ["open", "subscriptions"], "no Card, no profile read")
 
     def test_routing_wake_on_an_unsupported_host_opens_no_board(self) -> None:
         import hermes_cli
 
-        from factonio.orchestrator import design_decision
+        from factonio.orchestrator import driver
 
         for module in ("hermes_cli.kanban_db_notify", "hermes_cli.profiles"):
             with self.subTest(module), self.driver() as (card, events), mock.patch.dict(sys.modules, {module: None}), \
                     mock.patch.object(hermes_cli, module.rpartition(".")[2]):
                 delattr(hermes_cli, module.rpartition(".")[2])
                 with self.assertRaises(ImportError):
-                    design_decision._driver_key(card)
+                    driver._driver_key(card)
                 self.assertEqual(events, [])
 
 
 class TestSettingsOwner(unittest.TestCase):
-    CALLER = "src/factonio/orchestrator/design_decision.py"
+    CALLER = "src/factonio/orchestrator/driver.py"
 
     def flagged(self, path: str, source: str) -> list[str]:
         return _flagged(_settings_violations, path, source)

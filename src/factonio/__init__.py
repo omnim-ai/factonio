@@ -313,13 +313,13 @@ def _register_watchdog(ctx: Any) -> None:
 def _register_actions(ctx: Any) -> None:
     def _on_tick(**kwargs: Any) -> None:
         from .orchestrator.actions import retry_actions
-        from .orchestrator.decisions import check_questions
+        from .orchestrator.handoffs import check_questions
 
         if not kwargs.get("dry_run"):
             retry_actions(kwargs.get("board"), check_questions)
 
     def _on_handoff(**kwargs: Any) -> None:
-        from .orchestrator.decisions import handoff_question
+        from .orchestrator.handoffs import handoff_question
 
         handoff_question(**kwargs)
 

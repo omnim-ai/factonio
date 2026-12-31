@@ -6,7 +6,7 @@ from typing import Any
 def question(stream: str, card: str) -> Any:
     from factonio import ledger
     from factonio.ledger.questions import questions
-    from factonio.orchestrator.decisions import handoff_question
+    from factonio.orchestrator.handoffs import handoff_question
 
     handoff_question(task_id=card)
     found = [q for q in questions(ledger.read(stream)).values() if q.asked.data.get("facts", {}).get("card_id") == card]

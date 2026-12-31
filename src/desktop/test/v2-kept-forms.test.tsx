@@ -23,7 +23,7 @@ const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
 const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 200, initial: null }]
 const offer = (over: Partial<ActionV2>): ActionV2 => ({
   kind: 'publish_change', label: 'Publish', consequence_label: 'Publishes it.', enabled: true, disabled_reason: null, endpoint: '/act', method: 'POST',
-  pins: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD, verify_card_ids: ['t_1'], workstream: 'w' }, inputs: [], confirmation: 'confirm', accepts_idempotency_key: false, ...over,
+  pins: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD, verify_card_ids: ['t_1'], workstream: 'w' }, inputs: [], confirmation: 'confirm', accepts_idempotency_key: false, still_waits: null, ...over,
 })
 const COVERS = 'Accepts it. Covers 1 failure of Code Check.'
 const INBOX = v2Key('inbox', 'global')

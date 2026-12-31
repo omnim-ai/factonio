@@ -81,7 +81,10 @@ def _apply_forge_change(card: dict[str, Any], entries: dict[str, Any]) -> None:
 
 def workstreams(session_id: Optional[str], tenant: Optional[str]) -> Any:
     validation.reject_retired_tenant(tenant)
-    result = _metrics.session_workstreams(validation.kanban_db(), session_id=session_id)
+    questions = importlib.import_module(f"{bootstrap.PKG_NAME}.ledger.questions")
+    pending = {(q.asked.stream, q.asked.data["facts"]["card_id"]) for q in questions.all_questions()
+               if not q.end and q.asked.data["kind"] == "design"}
+    result = _metrics.session_workstreams(validation.kanban_db(), session_id=session_id, pending_designs=pending)
     for entry in result.get("workstreams") or []:
         for field in _SUMMARY_TEXT_FIELDS:
             if not validation.barrier_clean(entry.get(field)):

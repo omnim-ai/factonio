@@ -107,6 +107,26 @@ class TestCommands(CommandsCase):
         self.assertCountEqual([m["session_key"] for m in told], [SESSION, "second-session"])
         self.assertFalse(ran.exists())
 
+    def test_the_owner_is_not_told_that_all_heard_while_one_did_not(self) -> None:
+        from hermes_cli.plugins_context import PluginContext
+
+        from tests._promise_world import SESSION
+
+        for deaf in (SESSION, "second-session"):
+            with self.subTest(deaf=deaf):
+                w, j, ran = self.stopped()
+                other = w.start(title="Second review")
+                self.assertTrue(other.build()["ok"])
+                self.assertFalse(w.tool_from("second-session", "factonio_spawn_verify", repo=w.name, workstream=other.id,
+                                             head_sha=other.head, branch=other.branch, base_branch="main")["ok"])
+                approve = self.choices(w)["approve_commands"]
+                with mock.patch.object(PluginContext, "inject_message", lambda *_, session_key="", deaf=deaf, **__: session_key != deaf):
+                    code, said = w.press(approve)
+                self.assertEqual((code, said["delivery"]), (201, "pending"), said)
+                with w.messages():
+                    w.tick()
+                    self.assertEqual(w.press(approve)[1]["delivery"], "done")
+
 
 class TestItHoldsWhenThingsGoWrong(CommandsCase):
     def test_a_forge_outage_keeps_the_same_question_open(self) -> None:

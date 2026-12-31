@@ -221,17 +221,17 @@ function Decision({ iv, slot }: { iv: InterventionV2; slot: DecisionSlot | undef
   </>
 }
 
-interface ActsProps { ctx: PluginContext; actions: readonly ActionV2[]; fill: boolean; onDone: (result: unknown) => void; compact: boolean; target: string; focus: unknown }
+interface ActsProps { ctx: PluginContext; actions: readonly ActionV2[]; fill: boolean; onDone: (result: unknown) => void; compact: boolean; item: InboxItemV2; focus: unknown }
 
 /** The served actions (`Check again`, a gate's action); with `fill` the first is the card's one filled button;
  * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. An answer is
  * sent only beside its option (`WorkerAnswer`). */
-function ServedActions({ ctx, actions: served, fill, onDone, compact, target, focus }: ActsProps) {
+function ServedActions({ ctx, actions: served, fill, onDone, compact, item, focus }: ActsProps) {
   const actions = served.filter(a => !ANSWER_ACTIONS.has(a.kind))
   if (actions.length === 0) return null
   return <div className="fc2-item-act" data-part="actions" data-emphasis={fill ? 'primary' : undefined}>
     {actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} onDone={onDone} explain density={compact ? 'compact' : 'regular'}
-      target={compact ? target : undefined} focus={i === 0 ? focus : undefined} />)}
+      topic={item.kind} target={compact ? item.title : undefined} focus={i === 0 ? focus : undefined} />)}
   </div>
 }
 
@@ -422,12 +422,12 @@ function Respond({ ctx, item, actions, compact, onDone, focus, own }: RespondPro
   const takes = revealControl(item, actions, compact)
   const [pair, rest] = pairOf(item, laneOf(item) === 'handled' ? [] : actions)
   const acts = <ServedActions key="acts" ctx={ctx} actions={pair} fill={fill.acts && !compact} onDone={onDone} compact={compact}
-    target={item.title} focus={takes === 'action' ? focus : undefined} />
+    item={item} focus={takes === 'action' ? focus : undefined} />
   const drafts = offersDrafts(item, compact)
     ? <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} focus={takes === 'draft' ? focus : undefined} />
     : null
   const choice = own ? <RejectionChoice key="acts" ctx={ctx} item={item} compact={compact}>{acts}</RejectionChoice> : acts
-  const others = <ServedActions key="rest" ctx={ctx} actions={rest} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
+  const others = <ServedActions key="rest" ctx={ctx} actions={rest} fill={false} onDone={onDone} compact={compact} item={item} focus={undefined} />
   return fill.cleared ? [drafts, choice, others] : [choice, others, drafts]
 }
 
@@ -439,7 +439,7 @@ function AnswerBody({ ctx, item, iv, actions, compact, onDone }: { iv: Intervent
       {iv.why === null ? null : <p key="w" data-part="why" data-by="worker">{marked(iv.why)}</p>}
     </div>
     <WorkerAnswer key="answer" ctx={ctx} item={item} />
-    <ServedActions key="acts" ctx={ctx} actions={actions} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
+    <ServedActions key="acts" ctx={ctx} actions={actions} fill={false} onDone={onDone} compact={compact} item={item} focus={undefined} />
   </>
 }
 

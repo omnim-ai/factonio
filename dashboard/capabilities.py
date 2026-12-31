@@ -15,7 +15,6 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "metrics_history": ("GET", "/metrics/history"),
     "panel_evaluate": ("POST", "/panels/evaluate"),
     "decide": ("POST", "/v2/decide"),
-    "plan_decision": ("POST", "/v2/plan-decision"),
     "publish_change": ("POST", "/publish-change"),
     "record_decision": ("POST", "/trail/decisions"),
     "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),

@@ -12,9 +12,9 @@ from typing import Any, Optional
 
 CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
-    "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
+    "land_change", "publish_change", "countersign", "revoke_countersign",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
-    "recheck_blocker", "plan_decision", "merge_only_limit",
+    "recheck_blocker", "merge_only_limit",
     "rerun_specialist", "decide",
 )
 WHY_MAX_LENGTH = 4000
@@ -45,18 +45,10 @@ def _owner_action(kind: str, endpoint: str, pins: dict[str, Pin], label: str, co
             "pins": pins}
 
 
-def plan_decision_action(*, pins: dict[str, Pin], label: str, consequence: str, feedback: bool,
-                         recorded: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
-    """The owner's choice on the exact plan ``pins`` name (`POST /v2/plan-decision`); a request for changes asks for its
-    ``feedback``, filled in with the ``recorded`` one while that still has to be delivered."""
-    asked = text_input("why", "What should change", multiline=True, max_length=WHY_MAX_LENGTH, initial=recorded)
-    return _owner_action("plan_decision", "/v2/plan-decision", pins, label, consequence, [asked] if feedback else [],
-                         disabled_reason)
-
-
-def decide_action(*, pins: dict[str, Pin], label: str, consequence: str, needs_note: bool = False) -> dict[str, Any]:
+def decide_action(*, pins: dict[str, Pin], label: str, consequence: str, needs_note: bool = False,
+                  still_waits: bool = False) -> dict[str, Any]:
     note = text_input("note", "Note" if needs_note else "Note (optional)", multiline=True, required=needs_note, max_length=WHY_MAX_LENGTH)
-    return _owner_action("decide", "/v2/decide", pins, label, consequence, [note])
+    return {**_owner_action("decide", "/v2/decide", pins, label, consequence, [note]), **({"still_waits": True} if still_waits else {})}
 
 
 def merge_only_limit_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
@@ -100,6 +92,7 @@ def action(kind: str, label: str, consequence_label: str, endpoint: str, *, pins
         "kind": kind, "label": label, "consequence_label": consequence_label, "enabled": disabled_reason is None,
         "disabled_reason": disabled_reason, "endpoint": endpoint, "method": method, "pins": clean_pins,
         "inputs": fields, "confirmation": confirmation, "accepts_idempotency_key": endpoint in IDEMPOTENT_ENDPOINTS,
+        "still_waits": None,
     }
 
 
@@ -177,28 +170,6 @@ def revoke_countersign_action(*, repo: str, change_id: Any, countersign_id: str,
         pins={"repo": repo, "change_id": change_id, "revoke": countersign_id}, inputs=[_why()],
         disabled_reason=disabled_reason,
     )
-
-
-def _design_decision(kind: str, label: str, consequence: str, workstream: str, card_id: Optional[str],
-                     disabled_reason: Optional[str]) -> dict[str, Any]:
-    return action(
-        kind, label, consequence, "/trail/decisions",
-        pins={"decision": kind, "phase": "design", "workstream": workstream, "card_id": card_id},
-        inputs=[_why()], disabled_reason=disabled_reason,
-    )
-
-
-def approve_design_action(*, workstream: str, card_id: Optional[str] = None,
-                   disabled_reason: Optional[str] = None) -> dict[str, Any]:
-    return _design_decision("approve_design", "Approve design", "Records the design as approved; Build may start.",
-                            workstream, card_id, disabled_reason)
-
-
-def request_design_revision_action(*, workstream: str, card_id: Optional[str] = None,
-                            disabled_reason: Optional[str] = None) -> dict[str, Any]:
-    return _design_decision("request_design_revision", "Request revision",
-                            "Records a design revision request; the design is reworked before Build.",
-                            workstream, card_id, disabled_reason)
 
 
 def approve_harness_action(*, slug: str, expected_digest: str, disabled_reason: Optional[str] = None) -> dict[str, Any]:

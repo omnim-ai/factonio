@@ -1,5 +1,5 @@
 """The owner's direct Desktop decisions: the Plan, Promise and Merge-only actions served by `/v2/inbox` and
-`/v2/workstreams/{workstream}` and their three POSTs, through the isolated `/api/plugins/factonio` router over real stores,
+`/v2/workstreams/{workstream}` and their two POSTs, through the isolated `/api/plugins/factonio` router over real stores,
 with the CLI beside them (never a live profile)."""
 
 from __future__ import annotations
@@ -10,6 +10,8 @@ import os
 import sqlite3
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -21,19 +23,18 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio import ledger, trail  # noqa: E402
 from tests._repair import question as repair_question  # noqa: E402
-from factonio.orchestrator.decisions import check_questions  # noqa: E402
+from factonio.orchestrator.handoffs import check_questions  # noqa: E402
 from tests._promise_world import _in_terminal  # noqa: E402
 from factonio.foundation import run_files  # noqa: E402
 from factonio.foundation.shared_reads import StoreChangedError  # noqa: E402
-from factonio.orchestrator import current_plan, desktop_gates  # noqa: E402
-from factonio.projections import memo, owner_gate_reads  # noqa: E402
+from factonio.orchestrator import actions, decisions, plan_review  # noqa: E402
+from factonio.projections import memo  # noqa: E402
 from factonio.trail import store  # noqa: E402
 from factonio.verification import retry_assessment as ra  # noqa: E402
-from factonio.verification.plan_pins import plan_pins  # noqa: E402
+from factonio.verification.decision_host import Caller  # noqa: E402
 from factonio.verification.plan_review import Producer  # noqa: E402
 from tests import test_merge_only_build as mo  # noqa: E402
 from tests import test_plan_review as pr  # noqa: E402
-from tests._plan_confirmations import NOT_REACHED, OBSERVED, ROWS_READ, Confirmations  # noqa: E402
 from tests._repo_fixtures import interrupted_listing  # noqa: E402
 from tests.test_findings_ledger import REPO, WS, _register, _seed  # noqa: E402
 from tests.test_projection_store import _restart  # noqa: E402
@@ -41,8 +42,9 @@ from tests.test_rejection_retry_repos import _register as _register_other  # noq
 from tests.test_retry_limit import D1, SPEC, _db, _define_card, amendment_card, at_limit  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
-PLAN, PROMISE, LIMIT = "/v2/plan-decision", "/v2/decide", "/v2/merge-only-limit"
-KINDS = {PLAN: "plan_decision", PROMISE: "decide", LIMIT: "merge_only_limit"}
+PLAN = PROMISE = "/v2/decide"
+LIMIT = "/v2/merge-only-limit"
+KINDS = {PLAN: "decide", LIMIT: "merge_only_limit"}
 QUESTION = "May the greeting change?"
 OTHER = "other/project"
 
@@ -62,7 +64,7 @@ class _Api:
         return [i for i in self.get("/v2/inbox", **kw)["items"] if i["kind"] == kind]
 
     def offered(self, path: str, workstream: str, **kw: Any) -> dict[str, dict[str, Any]]:
-        """Plan or merge-only choice -> its action, the same in the inbox, its item and the detail."""
+        """Merge-only choice -> its action, the same in the inbox, its item and the detail."""
         kind = KINDS[path]
         found = [(i, a) for i in self.get("/v2/inbox", **kw)["items"] for a in i["actions"] if a["kind"] == kind]
         detail = self.get(f"/v2/workstreams/{workstream}", **kw)
@@ -122,19 +124,17 @@ class TestWorkerRefusal(_Case):
 
     def test_the_recorders_refuse_a_worker_themselves(self) -> None:
         from factonio.orchestrator.merge_only import record_desktop_limit_choice
-        from factonio.orchestrator.desktop_gates import record_desktop_choice
-        from factonio.orchestrator.plan_revision import deliver_recorded
 
         with isolated_hermes_home(stores=True), worker_origin("ancestor"):
-            for call in (lambda: record_desktop_choice("acme", "w", {"choice": "approve"}, None),
-                         lambda: record_desktop_limit_choice({}, "w"),
-                         lambda: deliver_recorded(pr.TestPlanCore.TARGET, "0" * 64, "d")):
-                self.assertRaises(PermissionError, call)
+            self.assertRaises(PermissionError, record_desktop_limit_choice, {}, "w")
+            self.assertRaises(PermissionError, decisions.decide, "w", "e_123456789abc", "approve_plan", "", "0" * 64,
+                              Caller("desktop", True, (), True))
 
     def test_status_advertises_the_three_controls(self) -> None:
         with isolated_hermes_home(stores=True):
             capabilities = self.api.get("/status")["capabilities"]
-        self.assertLessEqual({*KINDS.values()}, {*capabilities})
+        self.assertLessEqual({*KINDS.values(), "v2_question"}, {*capabilities})
+        self.assertNotIn("plan_decision", capabilities)
 
 
 class TestPlanGate(_Case):
@@ -145,6 +145,7 @@ class TestPlanGate(_Case):
             fx.card = fx.defined()
             fx.designed_card = fx.designed() if design else None
             fx.policy("ask")
+            check_questions()
             yield fx
 
     @staticmethod
@@ -153,7 +154,19 @@ class TestPlanGate(_Case):
         return {name: data for name, (_, data) in pr._files(fx.home).items() if data and not name.endswith(("-shm", "-wal"))}
 
     def offers(self, **kw: Any) -> dict[str, dict[str, Any]]:
-        return self.api.offered(PLAN, pr.WS, **kw)
+        found = self.api.items("plan_decision", **kw)
+        if not found:
+            return {}
+        [item] = found
+        self.assertEqual(self.api.get(f"/v2/inbox/{item['id']}", **kw)["item"]["actions"], item["actions"])
+        self.assertEqual({a["kind"] for a in item["actions"]}, {"decide"})
+        self.assertEqual(len({a["pins"]["question"] for a in item["actions"]}), 1)
+        return {a["pins"]["option"]: a for a in item["actions"]}
+
+    def facts(self, action: dict[str, Any]) -> dict[str, Any]:
+        event = next(e for e in ledger.read(pr.WS) if e.id == action["pins"]["question"])
+        self.assertEqual(event.data["digest"], action["pins"]["digest"])
+        return dict(event.data["facts"])
 
     def test_a_plan_without_units_is_one_waiting_item_with_its_whole_target(self) -> None:
         with self.ready() as fx:
@@ -161,56 +174,69 @@ class TestPlanGate(_Case):
             [item] = self.api.items("plan_decision")
             offers, detail = self.offers(), self.api.get(f"/v2/workstreams/{pr.WS}")
             self.assertEqual(self.stored(fx), before)
-            self.assertEqual([*offers], ["approve", "hold", "request-changes"])
-            for text in (version, fx.card, "acme/svc", pr.WS, "Rows move to the new ledger."):
-                self.assertIn(text, item["context"])
+            self.assertEqual([*offers], ["approve_plan", "hold_plan", "change_plan"])
+            for text in (fx.card, "acme/svc", pr.WS, "Rows move to the new ledger."):
+                self.assertIn(text, item["intervention"]["why"])
+            self.assertNotRegex(item["intervention"]["why"], r"[a-f0-9]{40}")
             for choice, action in offers.items():
-                self.assertEqual((action["pins"]["version"], action["confirmation"], action["enabled"]), (version, "confirm", True))
-                self.assertEqual([i["name"] for i in action["inputs"]], ["why"] if choice == "request-changes" else [])
-                self.assertIn(version, action["consequence_label"])
+                facts = self.facts(action)
+                self.assertEqual((facts["version"], facts["card_id"], facts["repository"]), (version, fx.card, "acme/svc"))
+                self.assertTrue(facts["period"] and facts["run_id"])
+                self.assertEqual((action["endpoint"], action["confirmation"], action["enabled"]), (PLAN, "confirm", True))
+                self.assertEqual([(i["name"], i["required"]) for i in action["inputs"]], [("note", choice == "change_plan")])
+                self.assertTrue(action["consequence_label"])
+                self.assertNotRegex(action["consequence_label"], r"[a-f0-9]{40}")
             self.assertEqual((detail["needs_you_count"], detail["units"]), (1, []))
+            [define] = [step for step in detail["framing_steps"] if step["phase"] == "define"]
+            self.assertEqual(define["need"], {"item_id": item["id"], "kind": "plan_decision"})
             self.assertEqual(self.api.get("/v2/inbox")["summary"]["need_you_count"], 1)
 
     def test_hold_keeps_the_gate_and_approve_clears_only_the_plan(self) -> None:
         with self.ready(design=True) as fx:
-            first = self.offers()["hold"]
+            first = self.offers()["hold_plan"]
             held = self.recorded(self.api.post(PLAN, body(first)))
             self.assertEqual(self.recorded(self.api.post(PLAN, body(first)), 200)["decision_id"], held["decision_id"])
             self.assertEqual(fx.status()["state"], "held")
             offers = self.offers(warm=True)
-            self.assertEqual([offers[c]["enabled"] for c in offers], [True, False, True])
+            self.assertEqual(list(offers), ["approve_plan", "change_plan"])
+            self.assertTrue(all(a["enabled"] for a in offers.values()))
+            self.assertNotEqual(first["pins"]["question"], offers["approve_plan"]["pins"]["question"])
             self.assertFalse(fx.build()["ok"])
-            done = self.recorded(self.api.post(PLAN, body(offers["approve"])))
+            done = self.recorded(self.api.post(PLAN, body(offers["approve_plan"])))
             self.assertEqual((fx.status()["state"], self.offers(warm=True)), ("approved", {}))
             self.assertEqual([i["card_id"] for i in self.api.items("approve_design")], [fx.designed_card])
             self.assertFalse(fx.build()["ok"])  # the Design keeps its own approval
             [_, row] = fx.decisions()
-            self.assertEqual((row["id"], row["actor"], row["evidence"]["surface"]), (done["decision_id"], "human", "desktop"))
-            self.refused(self.api.post(PLAN, body(first)), 409, "conflict")
+            self.assertEqual((row["id"], row["option"]), (done["decision_id"], "approve_plan"))
+            saved = next(e for e in ledger.read(pr.WS) if e.id == row["id"])
+            self.assertEqual((saved.actor, saved.cause), ("owner", offers["approve_plan"]["pins"]["question"]))
+            self.assertEqual(self.recorded(self.api.post(PLAN, body(first)), 200)["decision_id"], held["decision_id"])
+            self.refused(self.api.post(PLAN, dict(body(first), option="approve_plan")), 409, "conflict")
 
     def test_the_cli_and_desktop_see_and_repeat_each_others_choice(self) -> None:
         with self.ready() as fx:
-            offer = self.offers()["approve"]
+            offer = self.offers()["approve_plan"]
             given = fx.choose("approve")
             self.assertEqual(self.recorded(self.api.post(PLAN, body(offer)), 200)["decision_id"], given["decision_id"])
             self.assertTrue(fx.build()["ok"])
         with self.ready() as fx:
-            given = self.recorded(self.api.post(PLAN, body(self.offers()["approve"])))
+            given = self.recorded(self.api.post(PLAN, body(self.offers()["approve_plan"])))
             self.assertEqual(fx.choose("approve")["decision_id"], given["decision_id"])
             self.assertEqual(len(fx.decisions()), 1)
             self.assertTrue(fx.build()["ok"])
 
     def test_a_moved_plan_or_period_is_a_conflict_and_records_nothing(self) -> None:
         with self.ready() as fx:
-            stale = self.offers()["approve"]
+            stale = self.offers()["approve_plan"]
             fx.policy("auto")
+            check_questions()
             self.assertEqual(self.offers(warm=True), {})
             fx.policy("ask")
+            check_questions()
             self.refused(self.api.post(PLAN, body(stale)), 409, "conflict")
-            fresh = self.offers(warm=True)["approve"]
-            self.assertNotEqual(fresh["pins"]["period"], stale["pins"]["period"])
-            for name, value in (("version", "0" * 64), ("run_id", 99), ("generation", 5), ("terms_digest", "1" * 64),
-                                ("producer_card_id", "t_other")):
+            fresh = self.offers(warm=True)["approve_plan"]
+            self.assertNotEqual(self.facts(fresh)["period"], self.facts(stale)["period"])
+            for name, value in (("digest", "0" * 64), ("question", "e_0123456789ab"), ("option", "approve_design")):
                 with self.subTest(pin=name):
                     self.refused(self.api.post(PLAN, {**body(fresh), name: value}), 409, "conflict")
             self.assertEqual(fx.decisions(), [])
@@ -219,6 +245,7 @@ class TestPlanGate(_Case):
         with self.ready() as fx:
             self.assertTrue(self.offers())
             (fx.dir / "acceptance.md").write_text("changed after the handoff\n", encoding="utf-8")
+            check_questions()
             self.assertEqual(self.offers(warm=True), {})
 
     def test_a_warm_cache_agrees_with_the_live_plan_on_the_private_inventory(self) -> None:
@@ -235,63 +262,57 @@ class TestPlanGate(_Case):
                 else:
                     (private / "s1.md").unlink()
                 for make in (lambda p: p.symlink_to(away), lambda p: p.write_text("Private steps.\n")):
-                    offers, files = self.offers(warm=True), self.stored(fx)
-                    self.assertEqual([*offers], ["approve", "hold", "request-changes"])
-                    with mock.patch.object(owner_gate_reads, "observe_plan", side_effect=AssertionError("a healthy hit reads again")):
+                    check_questions()
+                    offers = self.offers(warm=True)
+                    self.assertEqual([*offers], ["approve_plan", "hold_plan", "change_plan"])
+                    with mock.patch.object(plan_review, "observe_plan", side_effect=AssertionError("a healthy hit reads again")):
                         self.assertEqual(self.offers(warm=True), offers)
                     replaced(private, away, make)
+                    check_questions()
                     self.assertEqual((fx.status()["state"], self.offers(warm=True), self.offers()), ("not_ready", {}, {}))
                     private.unlink()
+                    check_questions()
                     if not name:
-                        self.assertEqual((fx.status()["state"], self.offers(warm=True)), ("awaiting", offers), "absent is healthy")
+                        self.assertEqual((fx.status()["state"], list(self.offers(warm=True))), ("awaiting", list(offers)), "absent is healthy")
                         make(private)
+                        check_questions()
                         self.assertEqual(self.offers(warm=True), {})
                         private.unlink()
                     away.rename(private)
-                    self.assertEqual((self.offers(warm=True), self.stored(fx)), (offers, files))
+                    check_questions()
+                    files = self.stored(fx)
+                    self.assertEqual((list(self.offers(warm=True)), self.stored(fx)), (list(offers), files))
             replaced(private, away, lambda p: p.symlink_to(away))
+            check_questions()
             with mock.patch.object(run_files, "_walk_entries", side_effect=AssertionError("a linked inventory was walked")):
                 for _ in range(2):
                     self.assertEqual(self.offers(warm=True), {})
             pr.unstamp_define(fx.card)
+            check_questions()
             self.assertEqual((fx.status()["state"], [*self.offers(warm=True)]), ("awaiting", [*offers]), "older plans keep their rule")
 
     def test_a_failed_inventory_read_is_forgotten_by_the_next_healthy_one(self) -> None:
-        """Whichever view reads first and whichever listing fails, without a board or document change in between."""
-        def plans(path: str) -> list[dict[str, Any]]:
-            served = self.api.get(path, warm=True)
-            return [a for i in served.get("items", [served]) for a in i["actions"] if a["kind"] == "plan_decision"]
-
-        views = ("/v2/inbox", f"/v2/workstreams/{pr.WS}")
+        """A warm projection cannot bypass the actual inventory read at confirmation."""
         for older in (False, True):
-            with self.ready() as fx:
-                if older:
-                    pr.unstamp_define(fx.card)
-                private = fx.dir / "holdout"
-                (private / "s1.md").write_text("Private steps.\n", encoding="utf-8")
-                offers, before = [*self.offers().values()], self.stored(fx)
-                self.assertEqual(len(offers), 3)
-                error = PermissionError(13, "denied", "/secret/s1.md") if older else FileNotFoundError(2, "gone", "/secret/s1.md")
-                failed = mock.Mock(side_effect=error)  # an older plan reads a vanished directory as an empty one
-                for first, second in (views, views[::-1]):
-                    for at in (None, 1, 2):
-                        for restarted in (False, True):
-                            with self.subTest(older=older, first=first, at=at, restarted=restarted):
-                                memo.clear()
-                                with interrupted_listing(private, failed, at) as seen:
-                                    shown = plans(first)
-                                    self.assertGreaterEqual(len(seen), at or 1, "the failure happened in this very read")
-                                    if at is None or not older:  # an older plan lists again for itself, as it always did
-                                        self.assertEqual(shown, [])
-                                    self.assertEqual(plans(second), [] if at is None else offers)
-                                if restarted:
-                                    _restart()
-                                self.assertEqual((plans(first), plans(second)), (offers, offers))
-                                with mock.patch.object(owner_gate_reads, "observe_plan", side_effect=AssertionError("read again")):
-                                    self.assertEqual((plans(second), plans(first)), (offers, offers))
-                                with interrupted_listing(private, failed):
-                                    self.assertEqual((plans(first), plans(second)), ([], []), "an older offer came back")
-                self.assertEqual(self.stored(fx), before)
+            for at in (None, 1, 2):
+                with self.subTest(older=older, at=at), self.ready() as fx:
+                    if older:
+                        pr.unstamp_define(fx.card)
+                    private = fx.dir / "holdout"
+                    (private / "s1.md").write_text("Private steps.\n", encoding="utf-8")
+                    check_questions()
+                    sent = body(self.offers(warm=True)["approve_plan"])
+                    failed = mock.Mock(side_effect=PermissionError(13, "denied", "/secret/s1.md"))
+                    with interrupted_listing(private, failed, at) as seen:
+                        # Two incomplete observations invalidate a generated pair. One torn read is unavailable.
+                        invalid = not older and at is None
+                        self.refused(self.api.post(PLAN, sent), 409 if invalid else 503,
+                                     "conflict" if invalid else "store_unavailable")
+                        self.assertGreaterEqual(len(seen), at or 1)
+                    self.assertEqual(fx.decisions(), [])
+                    _restart()
+                    check_questions()
+                    self.recorded(self.api.post(PLAN, body(self.offers(warm=True)["approve_plan"])))
 
     def test_an_older_plan_follows_the_names_of_a_linked_inventory_on_a_warm_cache(self) -> None:
         with pr._owner() as fx:
@@ -299,23 +320,26 @@ class TestPlanGate(_Case):
             fx.write(pr.SPEC.replace("Copy, then switch.", "Copy, then switch. See late-count.md."))
             fx.complete(card)
             fx.policy("ask")
+            check_questions()
             private, away = fx.dir / "holdout", fx.dir / "away"
             private.rename(away)
             private.symlink_to(away)
             for _ in range(2):
-                self.assertEqual([*self.offers(warm=True)], ["approve", "hold", "request-changes"])
+                check_questions()
+                self.assertEqual([*self.offers(warm=True)], ["approve_plan", "hold_plan", "change_plan"])
                 (away / "late-count.md").write_text("Private steps.\n", encoding="utf-8")
+                check_questions()
                 self.assertEqual((fx.status()["state"], self.offers(warm=True)), ("not_ready", {}))
                 (away / "late-count.md").unlink()
 
     def test_a_build_of_another_repository_keeps_the_plan_waiting(self) -> None:
         def seen(warm: bool = True) -> tuple[list[str], set[str], list[str], int, int]:
             offers, items = self.offers(warm=warm), self.api.items("plan_decision", warm=warm)
-            return ([*offers], {a["pins"]["repo"] for a in offers.values()}, [i["repo"] for i in items],
+            return ([*offers], {self.facts(a)["slug"] for a in offers.values()}, [i["repo"] for i in items],
                     self.api.get(f"/v2/workstreams/{pr.WS}", warm=warm)["needs_you_count"],
                     self.api.get("/v2/inbox", warm=warm)["summary"]["need_you_count"])
 
-        waits, none = (["approve", "hold", "request-changes"], {"acme-svc"}, ["acme/svc"], 1, 1), ([], set(), [], 0, 0)
+        waits, none = (["approve_plan", "hold_plan", "change_plan"], {"acme-svc"}, ["acme/svc"], 1, 1), ([], set(), [], 0, 0)
         with self.ready() as fx:
             before = self.offers()
             _register_other(fx.home, OTHER)
@@ -323,22 +347,25 @@ class TestPlanGate(_Case):
             self.assertEqual((seen(), seen(warm=False), self.offers()), (waits, waits, before))
             self.assertFalse(fx.build()["ok"])
             fx.policy("auto")
+            check_questions()
             self.assertEqual(seen(), none)
             fx.owner("policy", OTHER, "--set", "ask")  # the newest Card's Repository asks, the plan's does not
             self.assertEqual(seen(), none)
             fx.policy("ask")
+            check_questions()
             self.assertEqual(seen(), waits)
-            self.recorded(self.api.post(PLAN, body(self.offers(warm=True)["approve"])))
+            self.recorded(self.api.post(PLAN, body(self.offers(warm=True)["approve_plan"])))
             self.assertEqual((fx.status()["state"], seen()), ("approved", none))
 
     def test_a_workstream_two_repositories_started_offers_no_plan(self) -> None:
         with self.ready() as fx:
-            sent = body(self.offers()["approve"])
+            sent = body(self.offers()["approve_plan"])
             _register_other(fx.home, OTHER)
             fx.owner("policy", OTHER, "--set", "ask")
             trail.log_decision("start_workstream", workstream=pr.WS, repo_slug="other-project", phase="define", result="spawned")
+            check_questions()
             self.assertEqual((self.offers(warm=True), self.api.items("plan_decision")), ({}, []))
-            self.refused(self.api.post(PLAN, sent), 404, "not_found")
+            self.refused(self.api.post(PLAN, sent), 409, "conflict")
             self.assertEqual(fx.decisions(), [])
 
     def test_a_change_request_reaches_define_once_and_a_failed_delivery_can_be_finished(self) -> None:
@@ -346,49 +373,57 @@ class TestPlanGate(_Case):
 
         with self.ready() as fx:
             why = "Add a rollback step."
-            offer = self.offers()["request-changes"]
-            with mock.patch.object(plan_revision, "_deliver", side_effect=OSError("/home/x/kanban.db")):
-                res = self.api.post(PLAN, body(offer, why))
+            offer = self.offers()["change_plan"]
+            sent = dict(body(offer), note=why)
+            with mock.patch.object(plan_revision, "_create", side_effect=OSError("/home/x/kanban.db")):
+                res = self.api.post(PLAN, sent)
             pending = self.recorded(res)
             self.assertNotIn("/home/", res.text)
-            self.assertEqual((pending["delivery"], pending["revision_card_id"], fx.revisions()), ("pending", None, []))
-            again = self.offers(warm=True)
-            self.assertEqual([*again], ["request-changes"])
-            self.assertEqual(again["request-changes"]["inputs"][0]["initial"], why)
-            self.refused(self.api.post(PLAN, body(again["request-changes"], "Something else.")), 409, "conflict")
-            done = self.recorded(self.api.post(PLAN, body(again["request-changes"], why)), 200)
+            self.assertIn("pending", pending["message"])
+            self.assertEqual((fx.revisions(), self.offers(warm=True)), ([], {}))
+            self.assertEqual(fx.decisions()[0]["note"], why)
+            self.refused(self.api.post(PLAN, dict(sent, note="Something else.")), 409, "conflict")
+            self.assertIn("pending", self.recorded(self.api.post(PLAN, sent), 200)["message"])
+            request = next(e for e in ledger.read(pr.WS) if e.type == "action.requested" and e.cause == pending["decision_id"])
+            actions.run(request)
+            actions.run(request)
+            done = self.recorded(self.api.post(PLAN, sent), 200)
             [(card_id, text)] = fx.revisions()
-            self.assertEqual((done["decision_id"], done["delivery"], done["revision_card_id"]),
-                             (pending["decision_id"], "delivered", card_id))
+            self.assertEqual(done["decision_id"], pending["decision_id"])
+            self.assertIn(card_id, done["message"])
             self.assertIn(why, text)
-            self.assertEqual(self.recorded(self.api.post(PLAN, body(offer, why)), 200)["revision_card_id"], card_id)
             self.assertEqual((len(fx.revisions()), len(fx.decisions()), self.offers(warm=True)), (1, 1, {}))
 
     def test_a_request_that_no_longer_applies_can_be_made_again(self) -> None:
         from factonio.orchestrator import plan_revision
 
         with self.ready() as fx:
-            first = self.offers()["request-changes"]
-            with mock.patch.object(plan_revision, "_deliver", side_effect=OSError):
-                self.recorded(self.api.post(PLAN, body(first, "Add a rollback step.")))
-            self.assertIn("not delivered yet", self.api.items("plan_decision")[0]["context"])
+            first = self.offers()["change_plan"]
+            with mock.patch.object(plan_revision, "_create", side_effect=OSError):
+                pending = self.recorded(self.api.post(PLAN, dict(body(first), note="Add a rollback step.")))
+            self.assertIn("pending", pending["message"])
             fx.policy("auto")
+            actions.run(next(e for e in ledger.read(pr.WS) if e.type == "action.requested" and e.cause == pending["decision_id"]))
+            self.assertEqual(fx.revisions(), [])
+            check_questions()
             self.assertEqual(self.offers(warm=True), {})
             fx.policy("ask")
+            check_questions()
             offers = self.offers(warm=True)
-            self.assertEqual([*offers], ["request-changes"])
-            again = offers["request-changes"]
-            self.assertEqual((again["enabled"], again["label"], again["inputs"][0]["initial"]), (True, "Request changes", None))
-            self.assertNotEqual(again["pins"]["period"], first["pins"]["period"])
+            self.assertEqual([*offers], ["change_plan"])
             [item] = self.api.items("plan_decision")
-            self.assertIn("no longer applies", item["context"])
+            with self.subTest("the owner knows the earlier request did not go through"):
+                self.assertRegex(item["intervention"]["why"].lower(), "no longer|expired|changed|not delivered|not sent|did not reach")
+            again = offers["change_plan"]
+            self.assertEqual((again["enabled"], again["label"], again["inputs"][0]["initial"]), (True, "Request changes", None))
+            self.assertNotEqual(self.facts(again)["period"], self.facts(first)["period"])
             self.assertEqual((self.api.get("/v2/inbox")["summary"]["need_you_count"],
                               self.api.get(f"/v2/workstreams/{pr.WS}")["needs_you_count"]), (1, 1))
-            for choice in ("approve", "hold"):
-                pins = plan_pins(current_plan("acme/svc", pr.WS), choice)
-                self.refused(self.api.post(PLAN, {**again["pins"], **(pins or {}), "confirmed": True}), 409, "conflict")
-            done = self.recorded(self.api.post(PLAN, body(again, "Add two rollback steps.")))
-            self.assertEqual((done["delivery"], [card for card, _ in fx.revisions()]), ("delivered", [done["revision_card_id"]]))
+            for option in ("approve_plan", "hold_plan"):
+                self.refused(self.api.post(PLAN, dict(body(again), option=option)), 409, "conflict")
+            done = self.recorded(self.api.post(PLAN, dict(body(again), note="Add two rollback steps.")))
+            [(card_id, _)] = fx.revisions()
+            self.assertIn(card_id, done["message"])
             self.assertEqual((len(fx.decisions()), self.offers(warm=True)), (2, {}))
 
     def test_an_unreadable_document_is_unavailable_and_a_replaced_one_a_conflict(self) -> None:
@@ -396,7 +431,7 @@ class TestPlanGate(_Case):
 
         real = plan_source.read_confined
         with self.ready() as fx:
-            sent = body(self.offers()["approve"])
+            sent = body(self.offers()["approve_plan"])
             for name in ("spec.md", "acceptance.md"):
                 def denied(root: Any, rel: str, limit: int, name: str = name) -> bytes:
                     if rel.endswith(name):
@@ -412,6 +447,8 @@ class TestPlanGate(_Case):
                     self.refused(self.api.post(PLAN, sent), 409, "conflict")
                     (fx.dir / name).unlink()
                     kept.rename(fx.dir / name)
+                    check_questions()
+                    sent = body(self.offers()["approve_plan"])
             self.assertEqual(fx.decisions(), [])
             self.recorded(self.api.post(PLAN, sent))
             arena = (Producer("t_j", 1, "synthesis"), "ar_1", [], (), fx.dir)
@@ -420,87 +457,98 @@ class TestPlanGate(_Case):
                 self.assertRaises(PermissionError, plan_source._origin_failure, *arena)
 
     def test_feedback_that_cannot_be_checked_is_unavailable_and_unsafe_feedback_invalid(self) -> None:
-        from factonio.orchestrator import plan_feedback, plan_revision
+        from factonio.orchestrator import plan_questions, plan_revision
 
         with self.ready() as fx:
-            sent = body(self.offers()["request-changes"], "Add a rollback step.")
-            with mock.patch.object(plan_feedback, "scan_scenarios", side_effect=OSError("/home/x")):
+            sent = dict(body(self.offers()["change_plan"]), note="Add a rollback step.")
+            with mock.patch.object(plan_questions, "scan_scenarios", side_effect=OSError("/home/x")):
                 self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
             with mock.patch.object(plan_revision, "query_workstream_cards", return_value=("unreadable", [], {})):
                 self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
             (fx.dir / "holdout" / "ledger-secret.md").write_text("Private steps.\n", encoding="utf-8")
-            self.assertNotIn("secret", self.refused(self.api.post(PLAN, {**sent, "why": "Run ledger-secret.md."}), 422, "invalid_request"))
+            self.assertNotIn("secret", self.refused(self.api.post(PLAN, {**sent, "note": "Run ledger-secret.md."}), 422, "invalid_request"))
             self.assertEqual(fx.decisions(), [])
-            self.assertEqual(self.recorded(self.api.post(PLAN, sent))["delivery"], "delivered")
+            done = self.recorded(self.api.post(PLAN, sent))
+            self.assertIn(fx.revisions()[0][0], done["message"])
             self.assertEqual((len(fx.decisions()), len(fx.revisions())), (1, 1))
 
-    @contextlib.contextmanager
-    def confirming(self, choice: str = "approve") -> Iterator[tuple[Any, Confirmations]]:
-        """Four requests of the same served ``choice``, not started yet."""
-        with self.ready() as fx:
-            sent = body(self.offers()[choice], "Add a rollback step." if choice == "request-changes" else None)
-            with Confirmations(self.api, fx, sent, f"{API}{PLAN}") as run:
-                yield fx, run
+    def simultaneous(self, option: str, point: str | None) -> None:
+        with self.subTest(option=option, point=point), self.ready() as fx, ThreadPoolExecutor(4) as pool:
+            sent = dict(body(self.offers()[option]), note="Add a rollback step.")
+            start = Barrier(4, timeout=15)
+
+            def press() -> Any:
+                start.wait()
+                return self.api.post(PLAN, sent)
+
+            if point:
+                stopped, release = Event(), Event()
+                read = getattr(plan_review, point)
+
+                def paused(*args: Any, **kw: Any) -> Any:
+                    value = read(*args, **kw)
+                    if not stopped.is_set():
+                        stopped.set()
+                        self.assertTrue(release.wait(15))
+                    return value
+
+                with mock.patch.object(plan_review, point, paused):
+                    first = pool.submit(self.api.post, PLAN, sent)
+                    try:
+                        self.assertTrue(stopped.wait(15))
+                        results = [self.api.post(PLAN, sent) for _ in range(3)]
+                    finally:
+                        release.set()
+                    results.append(first.result(15))
+            else:
+                results = [p.result(30) for p in [pool.submit(press) for _ in range(4)]]
+            self.assertEqual(sorted(r.status_code for r in results), [200, 200, 200, 201], [r.text for r in results])
+            [row] = fx.decisions()
+            self.assertEqual({self.recorded(r, r.status_code)["decision_id"] for r in results}, {row["id"]})
+            self.assertEqual(len(fx.revisions()), int(option == "change_plan"))
 
     def test_simultaneous_confirmations_record_one_decision(self) -> None:
-        for choice in ("approve", "request-changes"):
-            with self.subTest(choice=choice), self.confirming(choice) as (_, run):
-                run.run().assert_one_decision(self)
+        for option in ("approve_plan", "change_plan"):
+            self.simultaneous(option, None)
 
     def test_a_confirmation_that_overlaps_the_recording_replays_it(self) -> None:
-        """Two requests stop in the middle of a read. A third records the same choice and a fourth repeats it meanwhile,
-        unless they wait for a lock a stopped one holds."""
-        for point in (OBSERVED, ROWS_READ):
-            for choice in ("approve", "request-changes"):
-                with self.subTest(point=point, choice=choice), self.confirming(choice) as (_, run):
-                    run.hold(0, 1, at=point)
-                    run.start(0, 1)
-                    run.settle(0, 1)
-                    for later in (2, 3):
-                        run.start(later)
-                        run.settle(later)
-                    run.release()
-                    run.join()
-                    report = run.assert_one_decision(self)
-                    said = json.dumps(report, sort_keys=True)
-                    self.assertFalse(any(attempt.paused for attempt in run.attempts), said)
-                    self.assertTrue(report["overlap"]["stopped"], said)
-                    self.assertNotIn("moving", report["overlap"], said)
-                    for attempt in report["attempts"]:  # each one judged a whole, stable plan under the locks
-                        [plan] = attempt["validation"]["plans"]
-                        self.assertEqual((plan["outcome"], plan["first"]), ("stable", plan["second"]), said)
+        for point in ("observe_plan", "read_workstream_rows"):
+            for option in ("approve_plan", "change_plan"):
+                self.simultaneous(option, point)
 
     def test_a_plan_that_really_changes_during_a_confirmation_records_nothing(self) -> None:
-        changes: dict[str, Any] = {
-            "document": lambda fx: fx.write(spec=f"{pr.SPEC}\nLater.\n"),
-            "producer": lambda fx: pr._board("UPDATE tasks SET status = 'ready' WHERE id = ?", fx.card)}
-        for name, change in changes.items():
-            with self.subTest(change=name), self.confirming() as (fx, run):
-                run.hold(0, 1, at=OBSERVED)
-                run.start(0, 1)
-                run.settle(0, 1)
-                change(fx)
-                run.release()
-                run.start(2, 3)
-                run.join()
-                report = run.assert_nothing_recorded(self, {409, 503})
-                stopped = report["attempts"][report["overlap"]["stopped"][0]]
-                plans = [plan for stage in ("target", "validation") if stopped[stage] != NOT_REACHED
-                         for plan in stopped[stage]["plans"]]
-                self.assertEqual((plans[-1]["outcome"], stopped["answer"]["status"]), ("changed_while_read", 503), report)
+        for name in ("document", "producer"):
+            with self.subTest(name=name), self.ready() as fx:
+                sent = body(self.offers()["approve_plan"])
+                read = plan_review.observe_plan
+                calls = iter(range(10))
+
+                def moved(*args: Any, name: str = name, read: Any = read, calls: Iterator[int] = calls) -> Any:
+                    plan = read(*args)
+                    if next(calls) == 0:
+                        if name == "document":
+                            fx.write(spec=f"{pr.SPEC}\nLater.\n")
+                        else:
+                            pr._board("UPDATE tasks SET status = 'ready' WHERE id = ?", fx.card)
+                    return plan
+
+                with mock.patch.object(plan_review, "observe_plan", moved):
+                    self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+                self.refused(self.api.post(PLAN, sent), 409, "conflict")
+                self.assertEqual(fx.decisions(), [])
 
     def test_a_trail_that_stays_unreadable_records_nothing(self) -> None:
-        with self.confirming() as (_, run):
+        with self.ready() as fx:
+            sent = body(self.offers()["approve_plan"])
             with mock.patch.object(store, "row_to_dict", side_effect=StoreChangedError("/home/x/trail.db")):
-                run.run()
-            run.assert_nothing_recorded(self, {503})
+                for _ in range(4):
+                    self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+            self.assertEqual(fx.decisions(), [])
 
     def test_a_failure_before_the_write_records_nothing_and_one_during_it_stays_unknown(self) -> None:
-        from factonio.orchestrator import plan_choice, plan_review
-
         with self.ready() as fx:
-            sent, read = body(self.offers()["approve"]), plan_review.read_workstream_rows
-            for torn in (0, 1):  # the read that finds the board to lock, then the first one under the locks
+            sent, read = body(self.offers()["approve_plan"]), plan_review.read_workstream_rows
+            for torn in (0, 1):  # first observation, then the stability check
                 calls = iter(range(9))
 
                 def rows(*args: Any, torn: int = torn, calls: Iterator[int] = calls) -> Any:
@@ -508,20 +556,20 @@ class TestPlanGate(_Case):
                         raise StoreChangedError("/home/x/trail.db changed")
                     return read(*args)
                 with self.subTest(torn=torn), mock.patch.object(plan_review, "read_workstream_rows", rows):
-                    self.assertIn("This attempt recorded nothing.",
+                    self.assertIn("could not be confirmed",
                                   self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
                     self.assertEqual(fx.decisions(), [])
-            write = plan_choice.log_decision_once
+            write = ledger.append
             for landed, error in ((False, sqlite3.OperationalError), (False, RuntimeError), (True, sqlite3.OperationalError)):
 
                 def lost(*args: Any, landed: bool = landed, error: Any = error, **kwargs: Any) -> Any:
                     if landed:
                         write(*args, **kwargs)
                     raise error("/home/x/trail.db")
-                with self.subTest(landed=landed, error=error), mock.patch.object(plan_choice, "log_decision_once", lost):
-                    self.assertEqual(self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"),
-                                     "We couldn\u2019t confirm whether your choice was recorded. Check Plan status before "
-                                     "trying again.")
+                with self.subTest(landed=landed, error=error), mock.patch.object(ledger, "append", lost):
+                    message = self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+                    self.assertIn("could not be confirmed", message)
+                    self.assertIn("Check the Decision Trail", message)
                     self.assertEqual(len(fx.decisions()), int(landed))
             self.assertEqual(self.recorded(self.api.post(PLAN, sent), 200)["decision_id"], fx.decisions()[0]["id"])
 
@@ -529,125 +577,50 @@ class TestPlanGate(_Case):
         from factonio.orchestrator import plan_revision
 
         with self.ready() as fx:
-            sent = body(self.offers()["request-changes"], "Add a rollback step.")
-            with mock.patch.object(plan_revision, "_deliver", side_effect=RuntimeError("/home/x")):
+            sent = dict(body(self.offers()["change_plan"]), note="Add a rollback step.")
+            with mock.patch.object(plan_revision, "_create", side_effect=RuntimeError("/home/x")):
                 pending = self.recorded(self.api.post(PLAN, sent))
-            self.assertEqual((pending["decision_id"], pending["delivery"], pending["revision_card_id"]),
-                             (fx.decisions()[0]["id"], "pending", None))
+            self.assertEqual(pending["decision_id"], fx.decisions()[0]["id"])
+            self.assertIn("pending", pending["message"])
             self.assertNotIn("/home/", pending["message"])
+            actions.run(next(e for e in ledger.read(pr.WS) if e.type == "action.requested" and e.cause == pending["decision_id"]))
             done = self.recorded(self.api.post(PLAN, sent), 200)
-            self.assertEqual((done["decision_id"], done["revision_card_id"]), (pending["decision_id"], fx.revisions()[0][0]))
-
-    def test_the_account_of_a_failed_run_is_whole_and_private(self) -> None:
-        secret = "private-sentinel"
-
-        def fails(run: Confirmations) -> dict[str, Any]:
-            with self.assertRaises(AssertionError) as got:
-                run.assert_one_decision(self)
-            report = run.report()
-            self.assertIn(json.dumps(report, sort_keys=True), str(got.exception))
-            self.assertNotRegex(str(got.exception), rf"{secret}|/(home|tmp|dev)/|Traceback")
-            return report
-
-        with self.confirming("request-changes") as (_, run):
-            run.sent["why"] = f"Add {secret}."
-            real, first = desktop_gates.commit_choice, iter((True,))
-
-            def broken(*args: Any) -> Any:
-                if next(first, False):
-                    raise RuntimeError(f"/home/{secret}/trail.db")
-                return real(*args)
-            with mock.patch.object(desktop_gates, "commit_choice", broken):
-                run.run()
-            report = fails(run)
-            [lost] = [a for a in report["attempts"] if a["answer"]["status"] == 503]
-            self.assertEqual((lost["answer"]["error"], lost["append"], report["stored"]["count"]),
-                             ("store_unavailable", NOT_REACHED, 1))
-        with self.confirming() as (_, run):
-            run.hold(0, at=OBSERVED)
-            run.start(0)
-            run.settle(0)
-            self.assertEqual([a["answer"] for a in fails(run)["attempts"]], ["missing"] * 4)
-        with self.confirming() as (_, run):
-            with mock.patch.object(run, "client") as client:
-                client.post.side_effect = OSError(secret)
-                run.run()
-            self.assertEqual([a["answer"] for a in fails(run)["attempts"]], [{"exception": "OSError"}] * 4)
-        with self.confirming() as (_, run):
-            run.run()
-            trail.trail_db_path().write_bytes(secret.encode() * 90)
-            self.assertEqual(fails(run)["stored"], {"readable": False, "error": "DatabaseError"})
-
-    def test_a_stopped_request_that_goes_on_before_its_release_fails_the_run(self) -> None:
-        """Even when the request itself ends in a refusal the test expects."""
-        from factonio.orchestrator import plan_choice
-
-        with self.assertRaises(AssertionError) as got, self.confirming() as (_, run):
-            def refused(*_: Any, **__: Any) -> Any:
-                run.release()  # while the request is still on its way
-                raise OSError("private-sentinel")
-            run.hold(0, at=OBSERVED)
-            with mock.patch("tests._plan_confirmations.BOUND_S", 0), mock.patch.object(plan_choice, "log_decision_once", refused):
-                run._post(run.attempts[0])
-            report = run.report()
-        self.assertIn(json.dumps(report, sort_keys=True), str(got.exception))
-        self.assertNotIn("private-sentinel", str(got.exception))
-        self.assertEqual((report["overlap"], report["stored"]["count"]), ({"moving": [0, 1, 2, 3]}, 0))
-        self.assertEqual([a["overdue"] for a in report["attempts"]], [True, False, False, False])
-        self.assertEqual([a.status for a in run.attempts], [503, 0, 0, 0])
-
-    def test_a_schedule_that_does_not_settle_fails_with_the_whole_account(self) -> None:
-        with self.confirming() as (_, run):
-            run.hold(0, at=OBSERVED)
-            run.start(0)
-            run.settle(0)
-            with mock.patch.object(run._moved, "wait_for", lambda settled, _: settled()):  # its time is over at once
-                with self.assertRaises(AssertionError) as got:
-                    run.settle(0, 1)  # the second one never started
-            report = run.report()
-            self.assertIn(json.dumps(report, sort_keys=True), str(got.exception))
-            self.assertEqual((report["overlap"], report["stored"]["count"]), ({"stopped": [0], "moving": [1, 2, 3]}, 1))
-            self.assertEqual([a.status for a in run.attempts], [201, 0, 0, 0])
-            self.assertEqual([a["answer"] for a in report["attempts"][1:]], ["missing"] * 3)
+            self.assertEqual(done["decision_id"], pending["decision_id"])
+            self.assertIn(fx.revisions()[0][0], done["message"])
 
     def test_a_forged_human_row_approves_nothing(self) -> None:
         with self.ready() as fx:
-            self.recorded(self.api.post(PLAN, body(self.offers()["approve"])))
-            [row] = fx.decisions()
-            for change in ({"surface": "cli"}, {"intent": "0" * 64}, {"version": "0" * 64}, {"choice": ["approve"]}):
-                with self.subTest(change=change):
-                    trail.log_decision("plan_decision", workstream=pr.WS, repo_slug=row["repo_slug"], phase="define",
-                                       actor="human", card_id=row["card_id"], result="approved",
-                                       evidence={**row["evidence"], **change})
-                    self.assertEqual(fx.status()["state"], "awaiting")
-                    self.assertFalse(fx.build()["ok"])
+            res = self.api.post("/trail/decisions", {"decision": "plan_decision", "workstream": pr.WS, "phase": "define",
+                                                    "why": "Approved.", "confirmed": True})
+            self.assertEqual(res.status_code, 422, res.text)
+            self.assertEqual(fx.status()["state"], "awaiting")
+            self.assertFalse(fx.build()["ok"])
 
     def test_the_body_is_exactly_the_pins_inputs_and_true(self) -> None:
         with self.ready() as fx:
             offers = self.offers()
-            good, ask = body(offers["approve"]), body(offers["request-changes"], "Add it.")
-            bad = [{k: v for k, v in good.items() if k != "period"}, {**good, "actor": "human"}, {**good, "confirmed": 1},
-                   {**good, "confirmed": "true"}, {**good, "run_id": True}, {**good, "run_id": "1"},
-                   {**good, "generation": 0.0}, {**good, "version": good["version"][:12]},
-                   {**good, "version": good["version"] + "\n"}, {**good, "choice": "reject"}, {**good, "why": "x"},
-                   {**good, "why": None}, {**good, "idempotency_key": "k"}, {**good, "workstream": "../x"},
-                   {**good, "repo": " "}, {**good, "repo": "a\x00b"}, {k: v for k, v in ask.items() if k != "why"},
-                   {**ask, "why": "  \n"}, {**ask, "why": "x" * 4001}, {**ask, "why": "a\x00b"}, [], None, "x"]
+            good, ask = body(offers["approve_plan"]), body(offers["change_plan"])
+            bad: list[Any] = [{k: v for k, v in good.items() if k != omit} for omit in good]
+            bad.extend([{**good, "actor": "human"}, {**good, "confirmed": 1}, {**good, "confirmed": "true"},
+                        {**good, "question": True}, {**good, "question": "1"}, {**good, "option": 0.0},
+                        {**good, "digest": good["digest"][:12]}, {**good, "digest": good["digest"] + "\n"},
+                        {**good, "why": "x"}, {**good, "note": None}, {**good, "idempotency_key": "k"},
+                        {**good, "stream": "../x"}, {**good, "stream": " "}, {**good, "stream": "a\x00b"}, ask,
+                        {**ask, "note": "  \n"}, {**ask, "note": "x" * 4001}, {**ask, "note": "a\x00b"}, [], None, "x"])
             for sent in bad:
                 with self.subTest(sent=sent):
                     self.refused(self.api.post(PLAN, sent), 422, "invalid_request")
             raw = json.dumps(good)
-            for text in (raw[:-1] + ', "confirmed": true}', raw.replace('"generation": 0', '"generation": NaN'), "{nope"):
+            for text in (raw[:-1] + ', "confirmed": true}', raw.replace('"confirmed": true', '"confirmed": NaN'), "{nope"):
                 self.refused(self.api.client.post(f"{API}{PLAN}", content=text), 422, "invalid_request")
-            self.refused(self.api.post(PLAN, {**good, "repo": "nope"}), 404, "not_found")
-            self.refused(self.api.post(PLAN, {**good, "workstream": "no-such-workstream"}), 404, "not_found")
+            self.refused(self.api.post(PLAN, {**good, "stream": "no-such-workstream"}), 409, "conflict")
             self.assertEqual(fx.decisions(), [])
 
-    def test_an_unreadable_trail_is_unavailable_not_a_conflict(self) -> None:
+    def test_an_unreadable_ledger_is_unavailable_not_a_conflict(self) -> None:
         with self.ready():
-            sent = body(self.offers()["approve"])
-            with mock.patch("factonio.orchestrator.plan_choice.log_decision_once", side_effect=OSError("/home/x/trail.db")):
-                self.assertIn("confirm whether your choice was recorded", self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
+            sent = body(self.offers()["approve_plan"])
+            with mock.patch.object(ledger, "read", side_effect=OSError("/home/x/ledger.db")):
+                self.assertIn("could not be confirmed", self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
 
 
 class TestPromiseGate(_Case):

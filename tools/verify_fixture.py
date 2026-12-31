@@ -117,9 +117,10 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
            repo's policy once. One spawn_verify receipt names every lane.
     LANE   {"id", "status", "verdict"}: a new Card id (never also listed in "cards") that inherits the Build's Unit,
            target and parent; a done lane needs pass, reject or inconclusive, any other status no verdict.
-    ENTRY  {"decision": note|approve_design|request_design_revision, "phase": define|design|build|verify, "why"}
-           plus optional "card_id" (a Card of this Workstream; a design Card for a Design decision), "result" and
-           "evidence" (an object). start_workstream and spawn_verify are generated, never entered.
+    ENTRY  {"decision": note, "phase": define|design|build|verify, "why"} plus optional "card_id" (a Card of this
+           Workstream), "result" and "evidence" (an object). start_workstream and spawn_verify are generated.
+    A Workstream with a repo can also have "design_review": {"card_id": the latest Design Card, done}. Add
+    "approval": "<note>" inside it for an approved Design instead of one waiting for the owner.
   limits: 65536 bytes of JSON, 8 Workstreams, 8 Repositories, 8 reviewers per Repository, 128 Cards in all (lanes
   included), 32 Trail entries per Workstream, 8 parents per Card, 2 to 4 panel members, title 200, why 1000 and
   result 80 characters, evidence 4096 bytes nested at most 4 deep; no control characters or Information Barrier

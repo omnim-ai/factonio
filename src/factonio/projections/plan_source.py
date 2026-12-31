@@ -20,7 +20,7 @@ from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.run_files import DOCUMENT_MAX_BYTES, Scenarios, document_text, private_names, scan_scenarios
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import (
-    ORIGIN_DECISIONS, PLAN_DECISION, WORKSTREAM_PAUSE_DECISIONS, contains_holdout_reference,
+    ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS, contains_holdout_reference,
 )
 from ..verification.define_outputs import (
     CONTRACT_STAMP_INVALID, DefineCard, HandoffState, contract_failures, define_card_from_row, references_scenarios,
@@ -29,13 +29,12 @@ from ..verification.define_outputs import (
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.plan_review import (
     ACCEPTANCE_NAME, DEFINE, ORIGIN_KINDS, SPEC_NAME, SYNTHESIS, Checkpoint, DefineFacts, Document, NotReady, Plan,
-    PlanNotFound, PlanUnavailable, Producer, Target, authorship_failure, current_producer, define_kind, owner_choices,
-    policy_command, proven_producers, revision_decision,
+    PlanNotFound, PlanUnavailable, Producer, Target, authorship_failure, current_producer, define_kind, policy_command, proven_producers, revision_decision,
 )
 
 _JUDGE_SPEC_RE = re.compile(r"^- Canonical spec output path: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 # Every Decision Trail row a plan is judged from, read in append order.
-PLAN_ROWS = tuple(dict.fromkeys((*ORIGIN_KINDS, *ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS, PLAN_DECISION)))
+PLAN_ROWS = tuple(dict.fromkeys((*ORIGIN_KINDS, *ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS)))
 
 
 @dataclass(frozen=True)
@@ -48,14 +47,19 @@ class StoreFacts:
     unread: bool = False  # its caller could not read them: a generated pair is refused, never read again
 
 
-def recorded_board(rows: list[dict[str, Any]]) -> Optional[Path]:
-    """The board the Workstream lives on: the one its newest pause / resume row names, else its newest origin row's,
-    else ``None`` (a start older than recorded boards: the board used when none is named)."""
-    for names in (WORKSTREAM_PAUSE_DECISIONS, ORIGIN_DECISIONS):
-        board = next((row["evidence"].get("board") for row in reversed(rows) if row["decision"] in names), None)
-        if isinstance(board, str) and board:
-            return Path(board)
-    return None
+def plan_excerpt(plan: Plan) -> str:
+    """Keep goals, Units and use cases on separate lines. Exclude private material and machine identifiers."""
+    from ..verification.plan_review import inert_lines
+    from .served import safe_lines, served_lines, served_text
+
+    spec = plan.documents[0].text if plan.documents else None
+    goals = re.search(r"^##[ \t]+Goals and acceptance criteria[ \t]*$(.*?)(?=^#{1,2}[ \t]|\Z)", spec or "", re.M | re.S)
+    if not goals:
+        return ""
+    text = "\n".join(inert_lines(goals.group(1), plan.places)[0])
+    kept = safe_lines(served_lines(text, (), max_bytes=1 << 20, host_paths=True))
+    lines = [re.sub(r"^\s*(?:#+|[-*](?:\s+\[[ xX]\])?)\s+", "", line) for line in kept.splitlines()]
+    return re.sub(r"[0-9a-fA-F]{40,}", "…", "\n".join(s for line in lines if (s := served_text(line, 600))))
 
 
 def _card_repository(card: Mapping[str, Any]) -> Optional[str]:
@@ -65,7 +69,7 @@ def _card_repository(card: Mapping[str, Any]) -> Optional[str]:
 
 def origin_slugs(rows: list[dict[str, Any]]) -> set[str]:
     """The registered Repositories a Workstream's `PLAN_ROWS` name as its origin; the owner's choices name none."""
-    return {row["repo_slug"] for row in rows if row["decision"] != PLAN_DECISION and row.get("repo_slug")}
+    return {row["repo_slug"] for row in rows if row.get("repo_slug")}
 
 
 def belongs(facts: StoreFacts, repo: Mapping[str, Any]) -> bool:
@@ -202,7 +206,16 @@ def _checkpoint(repo: Mapping[str, Any], rows: list[dict[str, Any]], target: Tar
     if setting.policy == PLAN_APPROVAL_INVALID:
         raise PlanUnavailable("The Repository's stored plan approval setting is invalid, so Design and Build wait. The "
                               f"owner sets it with `{policy_command(str(repo['repo']))} --set ask` or `--set auto`.")
-    return Checkpoint(setting.policy, setting.period, owner_choices(rows, str(repo["slug"]), target))
+    from .. import ledger
+    from ..ledger.questions import questions
+    from ..verification.plan_review import OwnerChoice
+
+    choices = []
+    for q in questions(ledger.read(target.workstream)).values():
+        if q.asked.data["kind"] == "plan" and q.asked.data["repo"] == repo["slug"] and q.end and q.end.type == "decision.made":
+            facts = q.asked.data["facts"]
+            choices.append(OwnerChoice(q.end.id, q.end.data["option"], facts["version"], facts["period"], q.end.data["note"]))
+    return Checkpoint(setting.policy, setting.period, tuple(choices))
 
 
 def observe_plan(repo: Mapping[str, Any], workstream: str, facts: StoreFacts) -> Plan:

@@ -14,7 +14,6 @@ from .. import ledger
 from ..foundation.vocabulary import StateUnknown
 from ..harness import approval as ha
 from ..ledger import Event, New
-from ..ledger.events import Cause, stored_text
 from ..ledger.questions import Conflict, Question, bound_terms, questions
 from ..repos.journey_acceptance import journey_evidence
 from ..verification.decision_host import Caller, terms_digest
@@ -97,7 +96,7 @@ def _terms(kind: str, slug: str, facts: dict[str, Any], grants: list[dict[str, A
     if kind == "journey_loosened" and not journey_only:
         why += " Other checks also changed, so accepting this journey alone cannot clear the review."
         options = [LATER]
-    return {"question": title, "why": stored_text(why, "system"), "options": options,
+    return {"question": title, "why": ledger.events.stored_text(why, "system"), "options": options,
             "recommended": None, "blocks": "Mechanical Verification"}
 
 
@@ -119,8 +118,7 @@ def _current(root: Path, target: dict[str, Any], local: bool) -> bool:
             return False
     if local:
         return True
-    from ..repos.delivery_target import live_repair_head
-    from ..repos.git_ops import read_remote_branch
+    from ..repos import live_repair_head, read_remote_branch
 
     repo = facade().get_repo(target["repository"])
     if not repo:
@@ -257,4 +255,4 @@ def record(events: list[Event], q: Question | None, made: dict[str, Any], facts:
     sessions = {t["session"] for t in (q.asked.data["target"], *q.waiting) if t["session"]}
     return [New("action.requested", "system", {"kind": "tell_session", "session": session, "question_id": q.asked.id,
                                                 "question": q.asked.data["question"], "label": q.option(option)["label"]},
-                cause=Cause.DECISION) for session in sorted(sessions)]
+                cause=ledger.events.Cause.DECISION) for session in sorted(sessions)]

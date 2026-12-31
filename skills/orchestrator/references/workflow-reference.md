@@ -193,8 +193,8 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 #### 2. Optional Design (UI Work)
 
 1. When Define reports `has_ui: true` (or the user asks) and `design_provider` is not `off`, call `factonio_spawn_design(repo, workstream, title=..., brief=..., parents=[define_task_id])`. The `brief` states the outcome the owner wants, the surfaces in scope and explicit owner constraints and measurements; it never prescribes a design method, step order or implementation technique.
-2. Non-UI Units run in parallel (under plan approval `ask`, every Build of the plan waits for a due Design); UI Units wait on Design approval. On completion, inspect `design_dir`, `artifact_url`, `preview_files`, and `screenshots`; with `approval_policy == "ask"`, show them and wait for explicit approval.
-3. A human decision already recorded on that Design Card (Needs you's **Approve design** / **Request revision**) is that approval or revision request. The sidebar asks the Workstream's driving session to continue once; that wake, like a manual "continue", authorizes nothing by itself: re-read the live decision, pause, dependencies and the Cards already dispatched. A superseded or stale decision releases nothing; a replacement Design Card needs its own. Never turn a chat reply into `design_approved`.
+2. Every Build of a UI plan waits for the due Design, even under automatic plan approval. Show the owner the previews and screenshots. When `approval_policy == "ask"`, wait for the owner to answer the Design question in the Inbox or with `hermes factonio decide`.
+3. Approval tells the driving session to continue. A revision request starts one replacement Design with the owner's note; do not start a second one. Recheck the live decision, pause, dependencies and Cards already dispatched. A chat reply never approves a Design.
 
 #### 3. Fan-Out Build
 

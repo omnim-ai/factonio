@@ -13,7 +13,6 @@ from ..metrics.workstream_summary import (
     can_publish,
     chrono_key,
     countersign_target,
-    design_awaiting,
     local_target_landed,
     norm_phase,
     publish_target,
@@ -335,14 +334,3 @@ def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], fac
     return [*_land(unit, gate, facts), *_publish(unit, facts, panels),
             *_countersign(unit, facts, panels, rounds, retired),
             *_revoke(unit, facts), *_refresh_gate(unit, facts), *_recheck_panel(unit, facts, panels)]
-
-
-def design_actions(facts: WorkstreamFacts, trail_rows: Any) -> list[dict[str, Any]]:
-    """Approve / request revision of every design card awaiting the owner (`design_awaiting`)."""
-    out: list[dict[str, Any]] = []
-    for card in sorted(facts.cards, key=chrono_key):
-        if design_awaiting(card, facts.cards, trail_rows):
-            cid = safe_card_id(card.get("id"))
-            out += [actions.approve_design_action(workstream=facts.workstream, card_id=cid),
-                    actions.request_design_revision_action(workstream=facts.workstream, card_id=cid)]
-    return out

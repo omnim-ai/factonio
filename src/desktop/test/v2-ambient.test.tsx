@@ -161,9 +161,10 @@ const segBtn = (tree: unknown, v: string) => hit(tree, n => n.props['className']
 
 // --- sidebar fixtures (as in v2-rail.test.tsx) ----------------------------------------------------------
 
-const WHY = [{ name: 'reason', label: 'Why', type: 'multiline', required: true, max_length: 500 }]
-const APPROVE = { ...LAND, kind: 'approve_design', label: 'Approve design', consequence_label: 'Units are planned from this design.', endpoint: '/designs/approve', pins: { workstream: 'alpha' }, inputs: WHY, confirmation: 'confirm', accepts_idempotency_key: false }
-const REVISE = { ...APPROVE, kind: 'reject_design', label: 'Request revision', consequence_label: 'Design runs again with your note.', endpoint: '/designs/reject' }
+const NOTE = { name: 'note', label: 'Note', type: 'multiline', required: false, max_length: 4000 }
+const APPROVE = { ...LAND, kind: 'decide', label: 'Approve design', consequence_label: 'Units are planned from this design.', endpoint: '/v2/decide',
+  pins: { stream: 'alpha', question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' }, inputs: [NOTE], confirmation: 'confirm', accepts_idempotency_key: false }
+const REVISE = { ...APPROVE, label: 'Request revision', consequence_label: 'Design runs again with your note.', pins: { ...APPROVE.pins, option: 'change_design' }, inputs: [{ ...NOTE, required: true }] }
 const PUBLISH = { ...LAND, kind: 'publish_change', label: 'Publish change', consequence_label: 'Pushes the branch.', endpoint: '/changes/publish', pins: { expected_digest: '0123abcd99' }, accepts_idempotency_key: false }
 const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, need_you_count: 6 }, items: [
   item('land:1', 'land_change', true, { actions: [LAND] }),

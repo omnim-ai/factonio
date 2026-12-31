@@ -122,7 +122,7 @@ MOVED_REVIEW_JS = r"""(async (item, form) => {
     window.__fcMock.__version++;
     (await import('react')).__rerender();
     await wait();
-    const at = document.activeElement, field = row()?.querySelector('textarea[name="why"]');
+    const at = document.activeElement, field = row()?.querySelector('textarea[name="why"],textarea[name="note"]');
     return { text: field?.value ?? null, focus: at === field ? 'field' : at?.dataset?.action ?? at?.tagName, selection: [field?.selectionStart, field?.selectionEnd],
       unit: row()?.closest('.fc2-u')?.dataset.activity ?? null, place: row()?.parentElement.getAttribute('aria-label') ?? null, scroll: document.querySelector('.fc2-rail').scrollTop };
   };
@@ -136,7 +136,7 @@ MOVED_REVIEW_JS = r"""(async (item, form) => {
     await wait();
     [...row().querySelectorAll('[data-action="open-confirm"]')].find(b => b.textContent === form).click();
     await wait();
-    const field = row().querySelector('textarea[name="why"]');
+    const field = row().querySelector('textarea[name="why"],textarea[name="note"]');
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Split it in two');
     field.dispatchEvent(new Event('input', { bubbles: true }));
     await wait();
@@ -222,8 +222,8 @@ HELD_REVIEW_JS = r"""(() => {
     await wait();
     for (const label of forms) { [...row().querySelectorAll('[data-action="open-confirm"]')].find(b => b.textContent === label).click(); await wait(); }
     for (let shut; (shut = row().querySelector('.fc2-disc-btn[aria-expanded="false"]')) !== null;) { shut.click(); await wait(); }
-    const field = row().querySelector('textarea[name="why"]');
-    if (field === null) return;
+    const field = [...row().querySelectorAll('textarea[name="why"],textarea[name="note"]')].at(-1);
+    if (!field) return;
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Split it in two');
     field.dispatchEvent(new Event('input', { bubbles: true }));
     await wait();
@@ -233,7 +233,7 @@ PLAN_ID, PLAN_FORMS = "plan_decision-5c19ab20d4e1f307", ["Approve plan", "Reques
 LIMIT_ID, LIMIT_FORMS = "merge_only_limit-3fa1c07be294d805", ["Grant one more", "Decline"]
 ANSWER_ID, SAVED_ID = "reply_blocked-4d1e7a90c3b25f81", "reply_blocked-9a27c5e1d04b6f38"
 HEAD = "toggle-item"
-PLAN_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/plan-decision').map(r => [r.body.choice, r.body.why ?? null])"
+PLAN_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/decide').map(r => [r.body.option, r.body.note ?? null])"
 # The worker question's detail, with an earlier block of its Card.
 EARLIER = """(served, route) => (!route.startsWith('/v2/inbox/reply_blocked') ? served : { ...served, prior_total: 1, prior: [{ type: 'decision', headline: 'Which month?',
   message: null, asked_ms: null, closed: null, replies: [], replies_total: 0, decisions: [], decisions_total: 0, decisions_next: null }] })"""
@@ -266,7 +266,7 @@ class TestMovedFocusInChromium(unittest.TestCase):
             return names, places, out
 
         cases = {
-            ("direct-gates", PLAN_ID): (PLAN_FORMS, {f"{form} / {do}" for form in PLAN_FORMS for do in ("confirm", "cancel")} | {"Request changes / why"}),
+            ("direct-gates", PLAN_ID): (PLAN_FORMS, {f"{form} / {do}" for form in PLAN_FORMS for do in ("confirm", "cancel")} | {f"{form} / note" for form in PLAN_FORMS}),
             ("direct-gates", LIMIT_ID): (LIMIT_FORMS, {f"{form} / {do}" for form in LIMIT_FORMS for do in ("confirm", "cancel")}),
             ("cards", "land_change:omnim-ai-factonio:521"): ([], {"hold / Land #521", "type-sha / Type SHA instead"}),
             ("sign", SIGN[1]): ([SIGN[2]], {f"Countersign / {do}" for do in ("hold", "cancel", "sha", "confirm-sha")}),
@@ -290,14 +290,14 @@ class TestMovedFocusInChromium(unittest.TestCase):
             page.press("Enter", 400)
             return at, page.evaluate(PLAN_SENT)
 
-        self.assertEqual(self._review("direct-gates", PLAN_ID, PLAN_FORMS, confirm), ("Request changes / confirm", [["request-changes", "Split it in two"]]))
+        self.assertEqual(self._review("direct-gates", PLAN_ID, PLAN_FORMS, confirm), ("Request changes / confirm", [["change_plan", "Split it in two"]]))
 
     def test_a_control_that_cannot_be_told_from_its_sibling_gives_focus_to_the_question(self):
         same = """(served, route) => (route !== '/v2/inbox' ? served : { ...served, items: served.items.map(i => ({ ...i,
-          actions: i.actions.map(a => (a.kind === 'plan_decision' ? { ...a, label: 'Decide' } : a)) })) })"""
+          actions: i.actions.map(a => (a.kind === 'decide' ? { ...a, label: 'Decide' } : a)) })) })"""
 
         def confirm(page: Any) -> Any:
-            page.evaluate("document.querySelector('textarea[name=\"why\"]').closest('.fc2-act').querySelector('[data-action=\"confirm\"]').focus()")
+            page.evaluate("document.querySelector('textarea[name=\"note\"]').closest('.fc2-act').querySelector('[data-action=\"confirm\"]').focus()")
             at = [page.evaluate("window.__at()"), page.evaluate("window.__poll(true)")]
             page.press("Enter", 400)
             return at, page.evaluate(PLAN_SENT)

@@ -219,7 +219,7 @@ function ItemActions({ ctx, item, rail, focus }: ActionsProps) {
   const density = rail ? 'compact' : 'regular'
   const target = rail ? item.title : undefined
   return <div className="fc2-item-act">
-    {actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
+    {actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} topic={item.kind} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
   </div>
 }
 

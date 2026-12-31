@@ -17,6 +17,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import threading
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -225,8 +226,24 @@ def _judge_home() -> Iterator[_Admission]:
 def _revision_home() -> Iterator[_Admission]:
     with plan_suite._owner() as fx:
         fx.policy("ask")
-        fx.defined()
-        yield _Admission(fx.request, "spawn_revision", joined=True)
+        from factonio import ledger
+        from factonio.orchestrator import actions
+
+        with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": KEY}):
+            starter = fx.defined()
+        plan_suite._board("UPDATE tasks SET session_id=? WHERE id=?", KEY, starter)
+        with mock.patch.object(actions, "run"):
+            answer = fx.request()
+        [request] = [e for e in ledger.read(plan_suite.WS) if e.cause == answer["decision_id"]]
+
+        def deliver() -> dict[str, Any]:
+            try:
+                with actions.kanban_spawn_lock(actions.resolve_kanban_db_path(None)):
+                    result = actions.claimed(request)
+            except (ValueError, sqlite3.Error, OSError) as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": "card_id" in result, "error": "Delivery not confirmed", **result}
+        yield _Admission(deliver, "spawn_revision", joined=True)
 
 
 @contextlib.contextmanager
@@ -690,13 +707,24 @@ class TestRoutingWake(unittest.TestCase):
         app = FastAPI()
         app.include_router(router, prefix=self.API)
         self.host.inject_message.reset_mock()
-        with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "clicker"}):
-            res = TestClient(app).post(self.API + "/trail/decisions", json={
-                "decision": "approve_design", "phase": "design", "workstream": WS, "card_id": design, "why": "Good.",
-                "confirmed": True})
-        self.assertEqual((res.status_code, _trail("approve_design")), (201, ["approve_design"]), res.text)
+        from factonio import ledger
+        from factonio.orchestrator import decisions, driver
+
+        facts = dict(stream=WS, repository="acme/svc", slug="acme-svc", unit=None, card_id=design,
+                     key="abcdef123456", names=["DESIGN.md"], version="v", files="files", run_id=1)
+        with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "clicker"}), \
+                mock.patch("factonio.orchestrator.review_facts", return_value=facts), \
+                mock.patch.object(decisions, "require_known_state", return_value=None):  # exercise routing, not admission
+            session = (driver.starting_session(WS) or "").strip()
+            decisions.ask(WS, "design", facts, session or None)
+            [asked] = [e for e in ledger.read(WS) if e.type == "decision.asked"]
+            res = TestClient(app).post(self.API + "/v2/decide", json={
+                "stream": WS, "question": asked.id, "digest": asked.data["digest"], "option": "approve_design",
+                "note": "Good.", "confirmed": True})
+        made = [e.data["option"] for e in ledger.read(WS) if e.type == "decision.made"]
+        self.assertEqual((res.status_code, made), (201, ["approve_design"]), res.text)
         woken = [call.kwargs["session_key"] for call in self.host.inject_message.call_args_list]
-        self.assertIs(res.json()["notified"], bool(woken))
+        self.assertIs("was notified" in res.json()["message"], bool(woken))
         return woken
 
     def test_routing_wakes_only_the_proven_original_driver(self) -> None:
@@ -735,7 +763,16 @@ class TestRoutingWake(unittest.TestCase):
                 _query("UPDATE kanban_notify_subs SET task_id = ? WHERE task_id = ?", starter, same_id)
                 paths = {"other": other, "current": os.path.realpath(_db()), "gone": str(home / "gone.db")}
                 self.started(starter, paths.get(str(recorded)))
-                self.assertEqual(self.approve(self.card("design", "clicker", ())), woken)
+                told = self.approve(self.card("design", "clicker", ()))
+                if recorded == "other":
+                    from factonio.orchestrator import actions
+
+                    self.assertEqual(told, [], "whether that board is paused cannot be read from here, so nothing is sent yet")
+                    actions.retry_actions("other", lambda: None)  # the dispatcher's next turn on the Workstream's own board
+                    for turn in [t for t in threading.enumerate() if t.name == "factonio-actions"]:
+                        turn.join(30)
+                    told = [call.kwargs["session_key"] for call in self.host.inject_message.call_args_list]
+                self.assertEqual(told, woken)
                 self.assertFalse((home / "gone.db").exists())
 
     def test_routing_unproven_or_unreadable_driver_keeps_the_decision(self) -> None:
@@ -778,7 +815,7 @@ class TestRoutingWake(unittest.TestCase):
                     card = limit._spawn(limit._tools())["retry_limit"]["assessment_task_id"]
                 self.assertEqual([s["chat_id"] for s in _subs(card)], ["another-session"])
                 limit._complete(card, {"outcome": "different_approach", "why": "w", "recommendation": "Rethink."})
-                with mock.patch("factonio.orchestrator.design_decision._starter", return_value=("t_def", None)):
+                with mock.patch("factonio.orchestrator.driver._starter", return_value=("t_def", None)):
                     receipt = limit._answer(card, "different_approach")
                 self.assertFalse(receipt["replayed"])
                 for _ in range(2):

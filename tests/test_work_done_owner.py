@@ -196,7 +196,15 @@ class TestChangedSince(Owner):
         self.after(lambda home: _card(home, "fin-b", **DEFINE), "changed", f"It changed since the review. {STILL}")
 
     def test_a_pending_decision(self) -> None:
-        self.after(lambda home: _card(home, "fin-b", **DESIGN), "changed", "A decision waits for you.")
+        from factonio.orchestrator.decisions import ask
+
+        def pending(home: Path) -> None:
+            _card(home, "fin-b", **DESIGN)
+            facts = dict(stream="fin-b", slug="acme-api", repository=REPO, unit=None, card_id="t_new",
+                         run_id=1, key="abcdef123456", names=["DESIGN.md"], version=None)
+            self.assertTrue(ask("fin-b", "design", facts, None)["ok"])
+
+        self.after(pending, "changed", "A decision waits for you.")
 
     def test_a_card_that_no_cached_view_knows_of_yet(self) -> None:
         for row in (DEFINE, DESIGN):

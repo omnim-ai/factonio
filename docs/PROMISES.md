@@ -20,7 +20,7 @@ stated exception that the ledger removes.
 | S2 | Choose how much process it needs: feature, bug, quick, refactor, performance, or an investigation that only writes a report |
 | S3 | Ask to approve every plan before anything is designed or built, then approve it, hold it or send it back |
 | S4 | **Planned.** Change my mind about a plan, even when plans are approved automatically. *Until then: only when plans wait for approval.* |
-| S5 | See a design and approve it, or ask for a revision, before the UI is built. *Until the ledger: only where plans wait for approval too.* |
+| S5 | See a design and approve it, or ask for a revision, before the UI is built. |
 
 ### Deciding
 
@@ -78,9 +78,9 @@ stated exception that the ledger removes.
 
 | | |
 |---|---|
-| R13 | Only you can record your decision. Workers, agents and automation are refused. *Until the ledger: an agent can record a design approval.* |
+| R13 | Only you can record your decision. Workers, agents and automation are refused. *Until the ledger: an agent with a shell can resume work, land, and change policies or reviewers as if it were you.* |
 | R14 | A decision covers only the exact terms you were shown. If the facts have moved, you are asked again |
-| R15 | **Planned.** Silence, a timeout or a chat message is never approval. *Until then: an agent may record a design you approved in chat.* |
+| R15 | **Planned.** Silence, a timeout or a chat message is never approval. |
 | R16 | Answering the same question twice records one answer |
 | R17 | A decision grants only what it says. Accepting a review does not publish, and approving a plan does not approve a design |
 | R18 | **Planned.** Every decision can be made in Desktop, not only in a terminal. |

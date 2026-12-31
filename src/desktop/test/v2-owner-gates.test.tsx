@@ -10,7 +10,7 @@ type Rec = Record<string, unknown>
 const WS = 'acme-svc-ledger'
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
-const CAPS = ['v2_question', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams', 'plan_decision', 'merge_only_limit']
+const CAPS = ['v2_question', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams', 'decide', 'merge_only_limit']
 const NO_OWNER = { state: 'experimental', reason: 'x', owner_input: false, review: false, edit_in_place: false, driver: false }
 const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: null, decision_support: { desktop: NO_OWNER } }
 const TAXONOMY = { version: '1', decision_types: [], results: [], categories: [], inbox_kinds: [{ code: 'plan_decision', label: 'Plan approval' }], phases: [], stages: [], workstream_statuses: [] }
@@ -20,11 +20,12 @@ const act = (kind: string, endpoint: string, label: string, pins: Rec, inputs: u
   kind, label, consequence_label: `${label} for exactly this target.`, enabled: true, disabled_reason: null, endpoint, method: 'POST', pins, inputs,
   confirmation: 'confirm', accepts_idempotency_key: false,
 })
-const plan = (choice: string, o: Rec = {}, inputs: unknown[] = []) => act('plan_decision', '/v2/plan-decision', `Plan ${choice}`, {
-  repo: 'acme-svc', workstream: WS, producer_card_id: 't_def', run_id: 4, version: 'a'.repeat(64), period: 'b'.repeat(32), generation: 0, terms_digest: 'c'.repeat(64), choice, ...o }, inputs)
-const PLANS = [plan('approve'), plan('hold'), plan('request-changes', {}, [WHY])]
+const plan = (option: string, label: string) => act('decide', '/v2/decide', label, {
+  stream: WS, question: 'e_bb1234567890', digest: 'a'.repeat(64), option }, [{ ...WHY, name: 'note', label: 'Note', required: option === 'change_plan' }])
+const PLANS = [plan('approve_plan', 'Approve plan'), { ...plan('hold_plan', 'Hold'), still_waits: true }, plan('change_plan', 'Request changes')]
+const PENDING = 'Request recorded. Delivery to Define is pending.'
 const LIMIT = act('merge_only_limit', '/v2/merge-only-limit', 'Grant one more', { repo: 'acme-svc', workstream: WS, unit: null, request_id: 'd_1', change_id: 7, source_card_id: 't_b', head_sha: '1'.repeat(40), base_sha: '2'.repeat(40), count_used: 2, cap: 2, terms_digest: 'f'.repeat(64), choice: 'grant' }, [WHY])
-const DESIGN = act('approve_design', '/trail/decisions', 'Approve design', { decision: 'design_approved', phase: 'design', workstream: WS, card_id: 't_des' }, [WHY])
+const DESIGN = act('decide', '/v2/decide', 'Approve design', { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' }, [{ ...WHY, name: 'note', label: 'Note', required: false }])
 const item = (kind: string, actions: unknown[], o: Rec = {}) => ({
   id: `${kind}-1`, kind, needs_you: true, lane: 'needs_you', lane_reason: null, title: `The ${kind}`, sentence: 'It waits for you.', context: `Whole target of ${kind}`,
   workstream: WS, unit_key: null, repo: 'acme-svc', card_id: 't_x', created_ms: null, deep_link: '', in_session: null, actions, ...o,
@@ -96,7 +97,7 @@ function surface(name: keyof typeof SURFACES, rest: (path: string) => unknown = 
     const tree = draw(kind)
     return name === 'the Inspector' ? get(tree, n => String(n.props['className'] ?? '') === 'fc2-inspector', 'Inspector') : tree
   }
-  const control = (kind: string, nth = 0) => findAll(scope(kind), n => n.props['data-kind'] === kind && String(n.props['className'] ?? '').split(' ').includes('fc2-act'))[nth]?.node
+  const control = (kind: string, nth = 0) => findAll(scope(kind), n => n.props['data-kind'] === (kind === 'plan_decision' ? 'decide' : kind) && String(n.props['className'] ?? '').split(' ').includes('fc2-act'))[nth]?.node
   const press = (kind: string, action: string, nth = 0) => { fire(find(control(kind, nth), byAttr('data-action', action))) }
   const type = (kind: string, value: string, nth = 0) => {
     ;(get(control(kind, nth), n => n.type === 'textarea', 'field').props['onChange'] as (e: unknown) => void)({ target: { value } })
@@ -339,16 +340,16 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
         await tick()
         expect(s.posts().slice(before)).toEqual([[served?.endpoint, { ...served?.pins, ...(why === null ? {} : { why }), confirmed: true }]])
       }
-      expect(said()).toEqual([['success', 'Hold recorded (decision d_9).'], ['success', 'Decision recorded.']])
+      expect(said()).toEqual([['success', 'Hold · Decision recorded. (d_9)'], ['success', 'Grant one more · Decision recorded']])
     })
 
-    test('a request recorded but not delivered is reopened, without a remount, with its recorded feedback; an edited draft stays', async () => {
+    test('a request recorded but not delivered keeps its receipt without a second post; an edited draft stays', async () => {
       const recorded = 'Add a rollback step.'
       const field = (nth = 0) => get(s.control('plan_decision', nth), n => n.type === 'textarea').props['value']
-      const deliver = { ...plan('request-changes', {}, [{ ...WHY, initial: recorded }]), label: 'Deliver request' }
+      const pending = `${PENDING} (e_123456789abc)`
       const reserve = (actions: unknown[]) => { serve([item('plan_decision', actions)], detailOf(actions)) }
       reserve(PLANS)
-      const s = surface(name, () => ({ ok: true, delivery: 'pending', revision_card_id: null, message: 'Recorded, not delivered yet.' }))
+      const s = surface(name, () => ({ ok: true, decision_id: 'e_123456789abc', delivery: 'pending', message: PENDING }))
       s.press('plan_decision', 'open-confirm', 2)
       s.type('plan_decision', 'Add a', 2)
       reserve([...PLANS])
@@ -359,24 +360,17 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
       s.press('plan_decision', 'confirm', 2)
       await tick()
       const [approve, , request] = [0, 1, 2].map(nth => s.control('plan_decision', nth))
-      expect([normText(request), normText(approve).includes('was recorded for this decision')]).toEqual(['Recorded, not delivered yet; refreshing\u2026', true])
-      reserve([deliver])
+      expect([normText(request), normText(approve).includes('was recorded for this decision')]).toEqual([`${pending}; refreshing\u2026`, true])
+      reserve([])
       slow.resolve()
       await settle()
-      s.press('plan_decision', 'open-confirm')
-      expect(field()).toBe(recorded)
-      s.press('plan_decision', 'confirm')
-      await settle()
-      expect(s.posts()).toEqual([1, 2].map(() => ['/v2/plan-decision', { ...deliver.pins, why: recorded, confirmed: true }]))
-      s.press('plan_decision', 'open-confirm')
-      s.type('plan_decision', 'My own words')
-      reserve([{ ...deliver, inputs: [{ ...WHY, initial: 'Other words.' }] }])
-      expect(field()).toBe('My own words')
+      expect(s.posts()).toEqual([['/v2/decide', { ...PLANS[2]?.pins, note: recorded, confirmed: true }]])
+      expect(s.control('plan_decision')).toBeUndefined()
     })
 
     test('each gate is offered once, and none when the server serves none', () => {
       serve(ITEMS, detailOf([...PLANS, LIMIT]))
-      const count = (kind: string) => findAll(surface(name).scope(kind), n => n.props['data-kind'] === kind && String(n.props['className'] ?? '').startsWith('fc2-act')).length
+      const count = (kind: string) => findAll(surface(name).scope(kind), n => n.props['data-kind'] === (kind === 'plan_decision' ? 'decide' : kind) && String(n.props['className'] ?? '').startsWith('fc2-act')).length
       expect(['plan_decision', 'merge_only_limit'].map(count)).toEqual([3, 1])
       serve([])
       expect(['plan_decision', 'merge_only_limit'].map(count)).toEqual([0, 0])
@@ -392,7 +386,7 @@ describe('a plan decision in Work and the sidebar', () => {
     refetches(page)
     const slow = deferred<void>()
     const work = () => atLocation(`${INBOX}&item=plan_decision-1`, () => { page.render(); return page.render() })
-    const control = (i: number) => findAll(work(), n => n.props['data-kind'] === 'plan_decision' && String(n.props['className'] ?? '').split(' ').includes('fc2-act'))[i]?.node
+    const control = (i: number) => findAll(work(), n => n.props['data-kind'] === 'decide' && String(n.props['className'] ?? '').split(' ').includes('fc2-act'))[i]?.node
     const press = (i: number, act: string) => { fire(find(control(i), byAttr('data-action', act))) }
     const counts = () => {
       pane.render()
@@ -406,7 +400,7 @@ describe('a plan decision in Work and the sidebar', () => {
     press(nth, 'open-confirm')
     if (nth === 2) fill(control(nth), 'Add a rollback step.')
     press(nth, 'confirm')
-    const choices = () => page.posts().filter(p => p.path === '/v2/plan-decision').map(p => (p.opts?.body as Rec | undefined)?.['choice'])
+    const choices = () => page.posts().filter(p => p.path === '/v2/decide').map(p => (p.opts?.body as Rec | undefined)?.['option'])
     const fail = async (...paths: string[]) => {
       failing = paths
       slow.resolve()
@@ -417,10 +411,10 @@ describe('a plan decision in Work and the sidebar', () => {
 
   test('Hold keeps the badge, the heading and All chats at one through a slow and a failed refresh; Approve lowers each', async () => {
     for (const [nth, after] of [[1, ['1', 'Needs you \u00b7 1', 'All chats 1']], [0, [null, 'Needs you \u00b7 0', 'All chats']]] as const) {
-      const s = both(nth, { ok: true, message: 'Decision recorded.' })
+      const s = both(nth, { ok: true, decision_id: 'e_123456789abc', message: 'Decision recorded.' })
       expect(s.before).toEqual(['1', 'Needs you \u00b7 1', 'All chats 1'])
       await settle()
-      expect([s.counts(), normText(s.control(nth))]).toEqual([[...after], 'Decision recorded; refreshing\u2026'])
+      expect([s.counts(), normText(s.control(nth))]).toEqual([[...after], 'Decision recorded. (e_123456789abc); refreshing\u2026'])
       await s.fail('inbox', 'status')
       expect(s.counts()).toEqual([...after])
       expect(normText(s.control(nth))).toContain('the refresh failed')
@@ -428,19 +422,19 @@ describe('a plan decision in Work and the sidebar', () => {
   })
 
   test('an undelivered request says its refresh failed, offers only Refresh and sends nothing more', async () => {
-    const s = both(2, { ok: true, delivery: 'pending', revision_card_id: null, message: 'Recorded.' })
+    const s = both(2, { ok: true, decision_id: 'e_123456789abc', delivery: 'pending', message: PENDING })
     await settle()
     await s.fail('inbox')
     const [approve, hold, request] = [0, 1, 2].map(s.control)
-    expect(normText(request)).toBe('Recorded, not delivered yet, but the refresh failed, so what is shown here may be out of date. Refresh')
+    expect(normText(request)).toBe('Request recorded. Delivery to Define is pending. (e_123456789abc), but the refresh failed, so what is shown here may be out of date. Refresh')
     for (const other of [approve, hold]) expect([find(other, byAttr('data-action', 'open-confirm')), find(other, byAttr('disabled', true)) !== null]).toEqual([null, true])
     s.press(2, 'recheck-recorded')
-    expect([normText(s.control(2)), s.choices()]).toEqual(['Recorded, not delivered yet; refreshing\u2026', ['request-changes']])
+    expect([normText(s.control(2)), s.choices()]).toEqual(['Request recorded. Delivery to Define is pending. (e_123456789abc); refreshing\u2026', ['change_plan']])
   })
 })
 
 describe('a plan receipt with its decision', () => {
-  const ID = 'd_a41bc51e80d2'
+  const ID = 'e_a41bc51e80d2'
   const STALE = ', but the refresh failed, so what is shown here may be out of date.'
   const posted = (s: ReturnType<typeof surface>) => s.posts().length
   /** `nth` choice confirmed in the Inspector, whose reads wait until `end`. */
@@ -458,20 +452,21 @@ describe('a plan receipt with its decision', () => {
     return { ...s, line, end }
   }
   const CASES = [
-    [0, {}, 'success', `Approval recorded (decision ${ID})`],
-    [1, {}, 'success', `Hold recorded (decision ${ID})`],
-    [1, { replayed: true }, 'success', `Hold already recorded (decision ${ID}). Nothing new was written`],
-    [2, { delivery: 'delivered', revision_card_id: 't_50973a82' }, 'success', `Request recorded (decision ${ID}). Define Card t_50973a82 delivers your request`],
-    [2, { delivery: 'delivered', revision_card_id: 't_50973a82', replayed: true }, 'success', `Request already recorded (decision ${ID}). No new decision was written. Define Card t_50973a82 delivers your request`],
-    [2, { delivery: 'pending', revision_card_id: null, message: 'Card t_1 is still open. Confirm the same request again to deliver it.' }, 'warning', `Request recorded (decision ${ID}). Delivery to Define is pending`],
+    [0, false, null, 'success', 'Approval recorded.'],
+    [1, false, null, 'success', 'Hold recorded.'],
+    [1, true, null, 'success', 'Hold already recorded. Nothing new was written.'],
+    [2, false, 'done', 'success', 'Request recorded. Define Card t_50973a82 delivers your request.'],
+    [2, true, 'done', 'success', 'Request already recorded. Nothing new was written. Define Card t_50973a82 delivers your request.'],
+    [2, false, 'pending', 'warning', PENDING],
+    [2, true, 'refused', 'warning', 'The request no longer applies.'],
   ] as const
 
   test('the notice and the inline result name the saved decision, through a failed refresh and Refresh, which only reads', async () => {
-    for (const [nth, served, kind, receipt] of CASES) {
+    for (const [nth, replayed, delivery, kind, message] of CASES) {
       env.notifications.length = 0
-      const s = await confirmed(nth, served)
-      const why = 'message' in served ? ` ${served.message}` : ''
-      expect([said(), s.line()]).toEqual([[[kind, `${receipt}.${why}`]], `${receipt}; refreshing\u2026`])
+      const s = await confirmed(nth, { replayed, delivery, message })
+      const receipt = `${message} (${ID})`
+      expect([said(), s.line()]).toEqual([[[kind, `${PLANS[nth]?.label} · ${receipt}`]], `${receipt}; refreshing\u2026`])
       await s.end('inbox', 'workstreams')
       for (let again = 0; again < 2; again++) {
         expect(s.line()).toBe(`${receipt}${STALE} Refresh`)
@@ -488,7 +483,7 @@ describe('a plan receipt with its decision', () => {
   })
 
   test('an answer without a decision ID gets none', async () => {
-    for (const [nth, served, receipt] of [[1, {}, 'Decision recorded'], [2, { delivery: 'pending', revision_card_id: null }, 'Recorded, not delivered yet']] as const) {
+    for (const [nth, served, receipt] of [[1, {}, 'Recorded'], [2, { message: PENDING }, 'Recorded']] as const) {
       for (const none of [undefined, null, '', 7]) expect((await confirmed(nth, { ...served, decision_id: none })).line()).toBe(`${receipt}; refreshing\u2026`)
     }
   })
@@ -519,11 +514,11 @@ describe('a plan receipt with its decision', () => {
   })
 
   test('no answer, or one without a Factonio refusal, is an unknown write whatever its status, and never a receipt', async () => {
-    const unknown = 'We couldn\u2019t confirm whether your choice was recorded. Check Plan status before trying again.'
+    const unknown = 'Could not confirm your answer. Check the question before trying again.'
     const bare = [408, 418, 500, 502, 503].flatMap(status => [new Error(`${status}: `), { status, body: '' }])
     const foreign = ['<html>down</html>', '{"detail":', { detail: 'Service Unavailable' }, refused(' ', 'Down.'), refused('store_unavailable', ' '), { detail: { error: 'Down.' } }].map(body => ({ status: 503, body }))
     for (const failure of [new Error('socket hang up'), new Error('502: Bad Gateway'), new Error("Error invoking remote method 'hermes:api': Error: 503: "), ...bare, ...foreign]) {
-      expect([failure, await failed('plan_decision', failure)]).toEqual([failure, [unknown, [], null, 1]])
+      expect([failure, await failed('plan_decision', failure)]).toEqual([failure, [unknown, [['error', unknown]], null, 1]])
     }
     for (const status of [404, 409]) expect(await failed('plan_decision', new Error(`${status}: `))).toEqual([unknown, [['error', unknown]], null, 1])
   })
@@ -577,23 +572,30 @@ describe('owner gate outcomes', () => {
     expect([find(changed, n => n.type === 'textarea'), s.posts()]).toEqual([null, []])
   })
 
-  test('an undelivered request warns, and its recorded feedback is posted again exactly as served', async () => {
-    const recorded = 'Add a rollback step.\n'
-    serve([item('plan_decision', [plan('request-changes', {}, [{ ...WHY, initial: recorded }])])])
-    const s = surface('the Inbox', () => ({ ok: true, delivery: 'pending', revision_card_id: null, message: 'Recorded, not delivered yet.' }))
-    open(s)
+  test('an undelivered request warns, and the note is posted exactly once as typed', async () => {
+    const recorded = 'Add a rollback step.\nKeep the old table.'
+    serve([item('plan_decision', [PLANS[2]])])
+    const s = surface('the Inbox', () => ({ ok: true, decision_id: 'e_123456789abc', delivery: 'pending', message: PENDING }))
+    s.press('plan_decision', 'open-confirm')
+    s.type('plan_decision', recorded)
+    s.press('plan_decision', 'confirm')
     await tick()
-    expect([(s.posts()[0]?.[1] as Rec | undefined)?.['why'], said()]).toEqual([recorded, [['warning', 'Recorded, not delivered yet.']]])
+    expect(s.posts()).toEqual([['/v2/decide', { ...PLANS[2]?.pins, note: recorded, confirmed: true }]])
+    expect(said()).toEqual([['warning', `Request changes · ${PENDING} (e_123456789abc)`]])
   })
 })
 
 describe('owner gates beside other needs', () => {
   test('Inspector: a held plan stays decidable while a Design waits, and the Design step offers only its own decision', () => {
-    serve([item('approve_design', [DESIGN], { title: 'The design' }), item('plan_decision', PLANS)], detailOf([DESIGN, ...PLANS], 'awaiting'))
+    const held = [PLANS[0], PLANS[2]]
+    const framing_steps = [{ phase: 'define', status: 'awaiting', label: 'Define', need: { item_id: 'plan_decision-1', kind: 'plan_decision' } },
+      { phase: 'design', status: 'awaiting', label: 'Design', need: { item_id: 'approve_design-1', kind: 'approve_design' } }]
+    serve([item('approve_design', [DESIGN], { title: 'The design' }), item('plan_decision', held)], { ...detailOf([], 'awaiting'), framing_steps })
     const s = surface('the Inspector')
-    const kinds = findAll(s.scope(), n => String(n.props['className'] ?? '') === 'fc2-act').map(h => h.node.props['data-kind'])
-    expect(kinds).toEqual(['plan_decision', 'plan_decision', 'plan_decision', 'approve_design'])
-    expect(normText(get(s.scope(), byAttr('data-gate', 'plan_decision')))).toContain('Whole target of plan_decision')
+    const labels = findAll(s.scope(), byAttr('data-action', 'open-confirm')).map(h => normText(h.node))
+    expect(labels).toEqual(['Approve plan', 'Request changes', 'Approve design'])
+    expect(normText(s.scope())).toContain('Whole target of plan_decision')
+    expect(normText(get(s.scope(), byAttr('id', 'fc2-stage-panel')))).toContain('Approve design')
   })
 
   test('Inspector: without an inbox read the served workstream actions are still offered', () => {

@@ -77,7 +77,6 @@ from .agent_tools_schemas import (
 )
 from .agent_tools_workflow import (
     ADD_REPO_TOOL,
-    ASK_OWNER_TOOL,
     EVALUATE_ARENA_TOOL,
     EVALUATE_PANEL_TOOL,
     MARK_DONE_TOOL,
@@ -809,9 +808,31 @@ _RESTACK_CHANGE_TOOL = ToolSpec(
 )
 
 
+def _ask_owner(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator.decisions import ask_owner
+
+    if in_worker_context(kwargs.get("plugin_ctx")) is not False:
+        raise ValueError("A worker cannot ask on behalf of the orchestrator.")
+    return ask_owner(args, kwargs.get("session_id"))
+
+
+ASK_OWNER_TOOL = ToolSpec(
+    name="factonio_ask_owner",
+    description="Ask the owner. Put the returned directive on its own line in chat. Give question, why, options, "
+                "recommended option id and optionally what this blocks. Or give just the Workstream and status (question id) to read the "
+                "recorded answer, or withdraw (question id) and why to take it back. Chat never answers it.",
+    parameters={"type": "object", "required": ["workstream"], "additionalProperties": False, "properties": {
+        **{k: {"type": "string"} for k in ("workstream", "question", "why", "recommended", "blocks", "status", "withdraw")},
+        "options": {"type": "array", "minItems": 2, "items": {
+            "type": "object", "required": ["id", "label", "consequence"], "additionalProperties": False,
+            "properties": {k: {"type": "string"} for k in ("id", "label", "consequence")}}}}},
+    handler=_ask_owner,
+)
+
+
 def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..metrics import capture_metrics_snapshot
-    from ..orchestrator.design_decision import design_choice, record_design_decision
+    from ..orchestrator.decisions import refuse_owner_decision
     if "actor" in args:
         raise ValueError("actor is derived from the runtime context ('worker' or 'orchestrator') and must not be "
                          "supplied")
@@ -825,15 +846,9 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     fields: dict[str, Any] = {"repo_slug": args.get("repo"), "phase": args.get("phase"), "why": args["why"],
                               "evidence": evidence, "result": args.get("result"),
                               "supersedes_id": args.get("supersedes_id"), "reject_reserved": True}
-    choice = design_choice(decision, phase=fields["phase"], workstream=context["workstream"],
-                           card_id=context["card_id"], supersedes_id=fields["supersedes_id"])
-    out: dict[str, Any] = {"ok": True}
-    if choice is None:
-        row = log_decision(decision, **fields, **context)
-    else:  # a Design Card records one decision: echoing a recorded (human) one returns it, writes nothing
-        row, status = record_design_decision(decision, choice, **fields, **context)
-        out["replayed"] = status != "written"
-    out["decision"] = row
+    refuse_owner_decision(decision)
+    row = log_decision(decision, **fields, **context)
+    out: dict[str, Any] = {"ok": True, "decision": row}
     if str(row.get("phase") or "").lower() == "retro":
         snapshot = capture_metrics_snapshot(
             source="retro",

@@ -47,7 +47,7 @@ import type { Go, WsRoute } from './route'
 import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
 import { SpecialistReviews } from './SpecialistReviews'
-import { Actions, FramingSub, STAGE_ACTION_KINDS, StagePanel, stageSub } from './StagePanels'
+import { Actions, DESIGN_TOPIC, FramingSub, STAGE_ACTION_KINDS, StagePanel, stageSub } from './StagePanels'
 import { ChangeLink, INVESTIGATE, UnitsSection } from './Units'
 import { AllRounds, RetryFindings, StageNote, UnitMeta, WaitLines } from './UnitFacts'
 import { byUnitKey } from './UnitRow'
@@ -422,18 +422,23 @@ function UnitSections({ ctx, detail, unit, jump, rejection, keep, children }: { 
  * (served workstream actions) in the Design step; its item is the Design step's served need, else the workstream's own
  * design approval.
  */
-function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, items: readonly InboxItemV2[], item: InboxItemV2 | undefined) {
+function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, items: readonly InboxItemV2[], here: readonly InboxItemV2[]) {
   const framing = framingOf(detail)
   const design = framing.find(s => s.phase === 'design')
   const awaiting = unit === null && design?.status === 'awaiting'
   const needId = design?.need?.item_id
-  const designItem = (needId === undefined ? undefined : items.find(i => i.id === needId)) ?? (awaiting && item?.kind === 'approve_design' ? item : undefined)
+  const designItem = items.find(i => i.id === needId) ?? (awaiting ? here.find(i => i.kind === DESIGN_TOPIC) : undefined)
   return { framing, awaiting, designItem }
 }
 
 /** The decisions a workstream lists at once, whichever Unit each is on; a design's stays in the Design step. */
 const listedOf = (asks: WorkstreamAsks, awaiting: boolean, designItem: InboxItemV2 | undefined): readonly InboxItemV2[] =>
-  asks.listed.filter(i => !(awaiting && i.kind === 'approve_design' && i === designItem))
+  asks.listed.flatMap(i => {
+    if (i !== designItem) return [i]
+    if (awaiting && i.kind === DESIGN_TOPIC) return []
+    // Leave the worker's own controls on its card, not a second copy of the step's choices.
+    return [{ ...i, actions: i.actions.filter(a => a.kind !== 'decide') }]
+  })
 
 /** Whether the workstream's own first item has the action block: not beside the list of decisions, nor a design's pointer. */
 const blockShown = (asks: WorkstreamAsks, awaiting: boolean): boolean => !awaiting && asks.listed.length + asks.ends.length === 0
@@ -454,8 +459,10 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }: AskPr
   const { ctx, detail, unit, keep } = act
   const inbox = useGlobalInbox(ctx)
   const pointer = awaiting ? <DesignPointer key="design" item={designItem} stage={stage} go={go} /> : null
+  const separate = unit === null && (awaiting || designItem !== undefined)
+  const actions = (unit ?? detail).actions.filter(a => !separate || a.kind !== 'decide')
   if (unit === null && asks.listed.length + asks.ends.length > 0) {
-    const unlisted = detail.actions.filter(a => !gates.some(g => g.actions.some(b => actionId(b) === actionId(a))))
+    const unlisted = unoffered(actions, asks.listed)
     return <>
       <PendingDecisions key="asks" keep={keep} ctx={ctx} detail={detail} asks={asks} go={go} />
       <OwnerGates key="gates" ctx={ctx} items={[]} actions={unlisted} />
@@ -465,7 +472,7 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }: AskPr
   const { loading, unsure } = asksRead(inbox, unit)
   return <>
     {loading ? <ScreenState key="unread" query={inbox.inbox}>{() => null}</ScreenState> : null}
-    <OwnerGates key="gates" keep={keep} ctx={ctx} items={gates} actions={(unit ?? detail).actions} />
+    <OwnerGates key="gates" keep={keep} ctx={ctx} items={gates.filter(i => !awaiting || i !== designItem)} actions={actions} />
     {pointer ?? <UnitAction key="act" {...act} gated={unsure || gates.length > 0} />}
   </>
 }
@@ -485,7 +492,7 @@ function LimitedContent({ ctx, detail, route, go, clock, place, panel }: Content
   const others = [...items.filter(i => unit?.need != null && i.id === unit.need.item_id), ...here]
   const item = others.find(i => !isGateItem(i))
   const unitItem = (kind: string) => (unit === null ? undefined : items.find(i => i.kind === kind && i.workstream === detail.workstream && i.unit_key === unit.key))
-  const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
+  const { framing, awaiting, designItem } = designOf(detail, unit, items, here)
   const asks = { ...every, listed: listedOf(every, awaiting, designItem) }
   const steps = stepsOf(framing, unit, ci, taxonomy)
   const stage = selectedStage(steps, route.stage, featuredOf(unit))
@@ -542,6 +549,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
   const unlisted = useUnlisted(ctx, detail.workstream, [...detail.units, ...steps].map(u => u.need?.item_id), settled)
   const { unread, unsure } = useAskState(ctx, null, unlisted)
   const rest = unoffered(detail.actions, asks.listed)
+  const inDesign = (a: ActionV2) => a.kind === 'decide' && steps.some(s => s.phase === 'design' && s.status === 'awaiting')
   const asked = asks.listed.length + asks.ends.length > 0
   const calm = !asked && !unsure && asks.quiet.length === 0 && !rest.some(a => a.enabled) && !UNSETTLED.has(detail.tone)
   return <>
@@ -551,12 +559,12 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
     {unlisted ? <Unlisted key="un" onRetry={onRetry} /> : null}
     {unread}
     {asked ? <PendingDecisions key="asks" keep={place} ctx={ctx} detail={detail} asks={asks} go={go} /> : null}
-    <OwnerGates key="gates" ctx={ctx} items={[]} actions={rest} />
+    <OwnerGates key="gates" ctx={ctx} items={[]} actions={rest.filter(a => !inDesign(a))} />
     {calm ? <p key="calm" className="fc2-insp-calm">{'Nothing needed from you'}</p> : null}
     <PauseDetails key="held" ctx={ctx} detail={detail} taxonomy={taxonomy} />
     {detail.mode === INVESTIGATE ? <Report key="report" ctx={ctx} ws={detail.workstream} /> : null}
     <WorkUnits key="units" ctx={ctx} view={view} detail={detail} go={go} clock={clock} place={place} />
-    <BeforeBuild key="before" ctx={ctx} detail={detail} steps={steps} place={place} actions={rest} />
+    <BeforeBuild key="before" ctx={ctx} detail={detail} steps={steps} place={place} actions={rest.filter(inDesign)} />
     <QuietItems key="quiet" items={asks.quiet} route={route} />
   </>
 }

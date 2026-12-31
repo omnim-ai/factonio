@@ -12,8 +12,8 @@ FIELDS = ("question", "why", "options", "recommended", "blocks")
 
 def bound_terms(data: dict[str, Any]) -> dict[str, Any]:
     """The approval pins include the exact check and revision even when the display hides details."""
-    keys = (*FIELDS, "check", "target", "live") if "check" in data else FIELDS
-    return {k: data[k] for k in keys}
+    more = ("check", "target", "live") if "check" in data else ("facts",) if data["kind"] in ("plan", "design") else ()
+    return {k: data[k] for k in (*FIELDS, *more)}
 
 
 class Conflict(ValueError):
@@ -35,6 +35,12 @@ class Question:
             if option["id"] == identity:
                 return dict(option)
         raise Conflict("Choose an option offered on this question.")
+
+    def checked_option(self, identity: str, note: str) -> dict[str, str]:
+        chosen = self.option(identity)
+        if chosen.get("needs_note") and not note.strip():
+            raise NoteNeeded(f"\"{chosen['label']}\" needs a note that says why. Nothing was recorded.")
+        return chosen
 
     def terms(self) -> dict[str, Any]:
         return {k: self.asked.data[k] for k in FIELDS}

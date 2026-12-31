@@ -50,11 +50,11 @@ SPECIALIST = {"repos": [{**REPO, "specialist_reviewers": REVIEWERS}], "workstrea
 ]}
 
 # A completed Design awaiting the owner's decision (#644) beside an approved one.
-DESIGN = {"workstreams": [
-    {"name": "badge", "cards": [{"id": "t_d1000001", "phase": "design", "status": "done", "title": "Badge colours"}]},
-    {"name": "palette", "cards": [{"id": "t_d2000001", "phase": "design", "status": "done", "title": "Palette tokens"}],
-     "trail": [{"decision": "approve_design", "phase": "design", "card_id": "t_d2000001", "result": "pass",
-                "why": "The tokens read well in both themes."}]},
+DESIGN = {"repos": [REPO], "workstreams": [
+    {"name": "badge", **REPO, "cards": [{"id": "t_d1000001", "phase": "design", "status": "done", "title": "Badge colours"}],
+     "design_review": {"card_id": "t_d1000001"}},
+    {"name": "palette", **REPO, "cards": [{"id": "t_d2000001", "phase": "design", "status": "done", "title": "Palette tokens"}],
+     "design_review": {"card_id": "t_d2000001", "approval": "The tokens read well in both themes."}},
 ]}
 
 # A registered Repository without a reviewer policy: a worker's first policy write is still refused.
@@ -80,15 +80,15 @@ EXAMPLES: dict[str, tuple[str, dict[str, Any], tuple[str, ...]]] = {
         '"$B/v2/workstreams/advisory-only"   # the advisory reject alone: specialist_review state pass, no action, '
         'no Inbox item')),
     "design": ("a completed Design awaiting a decision, with capture (#644)", DESIGN, (
-        '"$B/v2/workstreams/badge"           # framing.design awaiting; actions approve_design and '
-        'request_design_revision pinned to badge and t_d1000001',
+        '"$B/v2/workstreams/badge"           # framing.design awaiting; approve_design and change_design '
+        'answer the same question about t_d1000001',
         '"$B/v2/inbox?scope=global"          # one approve_design item, "Badge colours", with both actions',
         '"$B/v2/workstreams/palette"         # approved: framing.design done, no Design action')),
     "fresh-policy": ("the fresh-policy refusal", FRESH_POLICY, (
         '"$B/status"                         # repos_count 1, the Repository has no reviewer policy',
         '-X PATCH --json \'{"specialist_reviewers":[]}\' "$B/repos/acme-sample"   # 404: policy edits are not served',
         '-X POST --json \'{}\' "$B/countersign"                                    # 404, like Design decisions at '
-        '"$B/trail/decisions"')),
+        '"$B/v2/decide"')),
 }
 
 

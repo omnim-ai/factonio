@@ -134,8 +134,9 @@ class _Case(unittest.TestCase):
         res = self.api.post(_pins(self.api.offers()[option], **extra))
         self.assertEqual(res.status_code, 201, res.text)
         data = res.json()
-        self.assertEqual(data, {"ok": True, "workstream": WS, "decision_id": data["decision_id"],
-                                "replayed": False, "message": "Decision recorded."})
+        self.assertEqual({k: data[k] for k in ("ok", "workstream", "replayed")}, {"ok": True, "workstream": WS, "replayed": False})
+        self.assertTrue(data["message"].startswith("Decision recorded."), data)
+        self.assertIn(data["delivery"], ("done", "pending", None))
         return str(data["decision_id"])
 
     def started(self, did: str) -> str:
@@ -569,7 +570,7 @@ class TestImplicitUnitAndScrub(_Case):
 
 class TestNoTypedReasonAndWake(_Case):
     def test_an_accepted_wake_is_notified_and_any_refusal_wakes_nobody(self):
-        with self.home(), mock.patch("factonio.orchestrator.design_decision.starting_session", return_value="sess-9"):
+        with self.home(), mock.patch("factonio.orchestrator.handoffs.starting_session", return_value="sess-9"):
             self.ready(recommendation="Rethink the cache.")
             acts = self.api.offers()
             did = self.record("different_approach")
@@ -584,7 +585,7 @@ class TestNoTypedReasonAndWake(_Case):
             self.assertIn(did, wake.call_args.args[1]())
 
     def test_host_acceptance_alone_counts_as_notified(self):
-        with self.home(), mock.patch("factonio.orchestrator.design_decision.starting_session", return_value="sess-9"):
+        with self.home(), mock.patch("factonio.orchestrator.handoffs.starting_session", return_value="sess-9"):
             self.ready()
             self.record("verification_problem")
             [notice] = [r for r in _events("action.requested") if r.data["kind"] == "tell_session"]
@@ -598,16 +599,16 @@ class TestNoTypedReasonAndWake(_Case):
                     self.assertEqual(settled, ["done"] if getattr(getattr(host, "inject_message", None), "return_value", None) is True else [])
 
     def test_the_driving_session_key_is_read_from_the_starting_card(self):
-        from factonio.orchestrator import design_decision
+        from factonio.orchestrator import driver
 
         with self.home():
             cid = self.assess()
             sql("UPDATE tasks SET session_id = 'sess-9' WHERE id = 't_def'")
             sql("UPDATE tasks SET session_id = 'other' WHERE id = ?", cid)
-            with mock.patch.object(design_decision, "_starter", return_value=("t_def", None)):
-                self.assertEqual(design_decision.starting_session(WS), "sess-9")
-            with mock.patch.object(design_decision, "_starter", return_value=("t_missing", None)):
-                self.assertIsNone(design_decision.starting_session(WS))
+            with mock.patch.object(driver, "_starter", return_value=("t_def", None)):
+                self.assertEqual(driver.starting_session(WS), "sess-9")
+            with mock.patch.object(driver, "_starter", return_value=("t_missing", None)):
+                self.assertIsNone(driver.starting_session(WS))
 
     def test_a_rerun_or_stale_run_pin_is_a_conflict_and_records_nothing(self):
         with self.home():
@@ -813,7 +814,9 @@ class TestSidebarRetryWrite(_Case):
             self.ready()
             body = _pins(self.api.offers()["different_approach"], note=self.ORDER)
             with mock.patch.object(actions, "run", side_effect=RuntimeError("lost reply")):
-                self.assertEqual(self.api.post(body).status_code, 503)
+                res = self.api.post(body)
+            self.assertEqual((res.status_code, res.json()["delivery"]), (201, "pending"), "the answer is kept and the owner reads what is still owed")
+            self.assertIn("pending", res.json()["message"])
             [made] = _events("decision.made")
             self.assertEqual(self.stored(made.id)["evidence"]["note"], self.ORDER)
             res = self.api.post(body)
@@ -822,7 +825,7 @@ class TestSidebarRetryWrite(_Case):
 
     def test_storage_wakes_only_the_original_driver_with_the_owners_note(self):
         with self.home():
-            with mock.patch("factonio.orchestrator.design_decision.starting_session", return_value="sess-9"):
+            with mock.patch("factonio.orchestrator.handoffs.starting_session", return_value="sess-9"):
                 self.ready()
             did = self.record("spec_conflict", note="Keep every stored review.")
             [notice] = [r for r in _events("action.requested") if r.data["kind"] == "tell_session"]
