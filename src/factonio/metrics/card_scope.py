@@ -108,10 +108,9 @@ def accepted_streams(conn: sqlite3.Connection, histories: Mapping[str, list[Any]
              and (origin.data.get("card_id") or origin.data.get("skip_define") or any(e.type == "plan.submitted" for e in history))}
     if names:
         from ..ledger import closures
-        names = {name for name in names if not closures.archived(histories[name])}
-        archived = conn.execute(f"SELECT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE assignee=? GROUP BY {KANBAN_WORKSTREAM_COLUMN} "
-                                "HAVING min(status='archived')=1", (WORKER_PROFILE,))
-        names.difference_update(row[0] for row in archived)
+        archived = dict(conn.execute(f"SELECT {KANBAN_WORKSTREAM_COLUMN}, min(status='archived') FROM tasks WHERE assignee=? "
+                                     f"GROUP BY {KANBAN_WORKSTREAM_COLUMN}", (WORKER_PROFILE,)).fetchall())
+        names = {name for name in names if not (archived[name] if name in archived else closures.archived(histories[name]))}
     return names
 
 
@@ -311,11 +310,11 @@ def _overlay_specialists(review: Round, live: dict[str, dict[str, Any]], page: d
         page.get(check.card, {}).update(fields)
 
 
-def _visible_rounds(records: RetryRecords, stream: str) -> Iterable[Iterable[Round]]:
-    """A lost reviewer is still owed. A closed Change or an explicit archive retires the round."""
+def _visible_rounds(records: RetryRecords, stream: str, cards: Iterable[Mapping[str, Any]]) -> Iterable[Iterable[Round]]:
+    """A lost reviewer is still owed. A closed Change retires the round, and so does an archive until a Card is brought back."""
     from ..ledger.closures import archived, closure_rows
     events = list((records.handoffs or {}).get(stream, ()))
-    if archived(events):
+    if archived(events) and all(c["status"] == "archived" for c in cards):
         return
     closed = {(r["repo_slug"].lower(), r["evidence"]["change_id"]) for r in closure_rows([events])
               if r["evidence"].get("change_closed")}
@@ -331,7 +330,7 @@ def _overlay(records: RetryRecords, complete: dict[str, list[dict[str, Any]]], p
         live = {c["id"]: c for c in cards}
         groups = records.units(stream)
         parents = _review_parents(records, stream, live, page)
-        for history in _visible_rounds(records, stream):
+        for history in _visible_rounds(records, stream, cards):
             for review in history:
                 _overlay_specialists(review, live, page)
                 ev = review.opened.data

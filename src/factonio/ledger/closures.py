@@ -77,6 +77,6 @@ def receipts() -> list[Row]:
 
 
 def archived(events: list[ledger.Event]) -> bool:
-    """For good: Hermes restores no archived Card, and a Workstream that was put away takes no new one."""
+    """Was it put away? That holds while the board shows no Card of it: one that is dragged back to Ready brings it back."""
     return any(row["result"] == "archived" or (row["evidence"].get("archive_workstream") and row["evidence"]["gate"]["check"] == "closed")
                for row in closure_rows([events]))

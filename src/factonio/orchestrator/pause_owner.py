@@ -115,8 +115,8 @@ class WorkstreamArchived(CardCreationRefused):
 
 
 def archived(conn: sqlite3.Connection, workstream: str) -> bool:
-    """Whether board ``conn`` shows ``workstream`` archived, from every worker Card in any status, read afresh on
-    each call; a board that cannot be read is `CardStateUnknown`, never "not archived"."""
+    """Whether ``workstream`` is archived, from every worker Card on board ``conn`` in any status, read afresh on each call. The
+    record answers once none is left. A board that cannot be read is `CardStateUnknown`, never "not archived"."""
     try:
         rows = conn.execute(f"SELECT id, assignee, status, {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE "
                             f"{KANBAN_WORKSTREAM_COLUMN} = ? AND assignee = ?", (workstream, WORKER_PROFILE)).fetchall()
@@ -124,7 +124,8 @@ def archived(conn: sqlite3.Connection, workstream: str) -> bool:
         raise CardStateUnknown(f"the board kanban.db is {sqlite_problem(exc)} ({exc})", workstream) from None
     keys = ("id", "assignee", "status", "workstream")
     from ..trail.pause import put_away
-    return put_away(workstream) or workstream_archived(workstream, [dict(zip(keys, row, strict=True)) for row in rows])
+    cards = [dict(zip(keys, row, strict=True)) for row in rows]
+    return workstream_archived(workstream, cards) if cards else put_away(workstream)
 
 
 def archived_refusal(conn: sqlite3.Connection, workstream: str) -> Optional[dict[str, Any]]:

@@ -11,7 +11,7 @@ from typing import Any
 from unittest import mock
 
 from factonio import ledger
-from tests._promise_world import Work, World, _host, world
+from tests._promise_world import REVIEWERS, Work, World, _host, world
 from tests.test_any_finished_card import EVERY_WAY, disturb
 from tests.test_plan_record import tamper
 
@@ -103,6 +103,54 @@ class TestResuming(RecordCase):
             said = w.owner_types("resume", j.id)
             self.assertNotEqual(said["exit"], 0)
             self.assertIn("recorded no target or head", said["error"])
+
+
+class TestBringingBackFromTheArchive(RecordCase):
+    """On the Hermes board an archived Card can be dragged back. Then its Workstream goes on, however it was archived."""
+
+    def put_away(self, w: World, j: Work, how: str) -> dict[str, str]:
+        before = {c.id: c.status for c in j.cards()}
+        if how == "command":
+            self.assertEqual(w.owner_types("archive", j.id, "--why", "Not now.")["exit"], 0)
+        else:
+            j.archive()
+        w.tick()
+        self.assertEqual(w.api("GET", "/v2/workstreams")[1]["workstreams"], [])
+        self.assertIn("is archived", w.tool("factonio_spawn_build", repo=w.name, workstream=j.id, title="More", body="More.")["error"])
+        return before
+
+    def test_it_goes_on_where_it_was(self) -> None:
+        for how in ("command", "by hand"):
+            for stage in ("passed", "built", "in review"):
+                with self.subTest(how=how, stage=stage), world(hosted=True, publish_policy="auto", merge_policy="auto") as w:
+                    j = self.at(w, "passed" if stage == "passed" else "built")
+                    if stage == "in review":
+                        self.assertTrue(j.verify(unit="value")["ok"])
+                        w.tick()
+                    shown = {k: j.shown()[k] for k in ("status", "units")}
+                    before = self.put_away(w, j, how)
+
+                    def drag(kb: Any, conn: Any, before: dict[str, str] = before) -> None:
+                        with conn:
+                            conn.executemany("UPDATE tasks SET status=? WHERE id=?", [(s, c) for c, s in before.items()])
+
+                    _host(drag)
+                    w.tick()
+                    self.assertEqual({k: j.shown()[k] for k in shown}, shown)
+                    if stage == "built":
+                        self.assertTrue(j.verify(unit="value")["ok"])
+                    for role in REVIEWERS if stage != "passed" else ():
+                        self.assertTrue(j.report(role)["ok"])
+                    self.assertTrue(j.agent("land")["merged"])
+
+    def test_it_stays_away_when_its_cards_are_deleted(self) -> None:
+        with world(hosted=True, publish_policy="auto") as w:
+            j = self.at(w, "passed")
+            for card in self.put_away(w, j, "command"):
+                tamper(card, "deleted")
+            w.tick()
+            self.assertEqual(w.api("GET", "/v2/workstreams")[1]["workstreams"], [])
+            self.assertIn("is archived", w.tool("factonio_spawn_build", repo=w.name, workstream=j.id, title="More", body="More.")["error"])
 
 
 class TestMarkingDone(RecordCase):
