@@ -181,7 +181,7 @@
         "Information barrier holds across all phases: `define` handoffs (`spec.md` / `acceptance.md`), `design`, `build`, and `verify-code` never leak `holdout/`; `verify-behavior` receives `acceptance.md` (when valid), `holdout/`, and `.factonio/` without source code.",
         "`rigor=\"high\"` panels require >= 2 distinct known vendors and fail closed unless every expected lane passes.",
         "Workstream modes (`feature`, `bug`, `quick`, `refactor`, `perf`, `investigate`) and `publish_policy: ask` preserve their contracts.",
-        "Optional `unit` slugs are validated and stamped on direct and spawned Build Cards and every Verify Card; a repeat Build past the unified Retry budget or a spawn onto a closed workstream fails closed with zero cards unless explicitly overridden (logged in trail.db)."
+        "Optional `unit` slugs are validated and stamped on direct and spawned Build Cards and every Verify Card; a repeat Build past the unified Retry budget or a spawn onto a closed workstream fails closed with zero cards unless explicitly overridden (recorded in the ledger)."
       ]
     },
     {
@@ -313,7 +313,7 @@
         "PYTHONPATH=src python3 -m unittest tests.test_trail tests.test_watchdog_liveness tests.test_watchdog_metrics_api tests.test_metrics_history tests.test_recall_and_principles tests.test_mechanical_verify_gate -v"
       ],
       "scenarios": [
-        "`trail.db` records append-only decisions and metric snapshots; `trail --audit` flags unclosed escalations and gate loosening.",
+        "`ledger.db` records append-only decisions and observations; `trail --audit` flags unclosed escalations and gate loosening.",
         "Watchdog ticks flag silent/blocked cards and deterministic verify receipts bind strictly to `(repo_slug, target, head_sha)`.",
         "`thread_cards` adds per-card `unit` / `retries` and per-workstream `max_retries`, read-only `closed` / `closed_reason` and stamped-Unit `units` retry summaries (archived cards included; unreadable `kanban.db` -> `closed: false`, `units: {}`); `compute_metrics` `rework` counts repeat Build cards on one `(tenant, unit)` as Retries with additive `units_total` / `units_with_retries` / `total_retries` / `avg_retries_per_unit` / `avg_executions_per_unit`; the watchdog flags a blocked Unit-stamped Build card `fix_cap_reached` on its Unit's unified retries (tests.test_watchdog_metrics_api, tests.test_watchdog_liveness)"
       ]
@@ -375,8 +375,8 @@
         "`desktop/plugin.js` is a deterministic zero-build ESM bundle compiled from strictly typed, acyclic `src/desktop/` (`bun run build:desktop -- --check`, `desktop:typecheck`, `desktop:lint`, `desktop:arch`, `desktop:test`, `desktop:health`, `desktop:mutation` pass; the differential mutation run skips only committed, byte-identical (`R100`) `desktop-src/pure/` -> `src/desktop/pure/` relocations), importing only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`.",
         "Sidebar pipeline and `/factonio` tabs use GLOSSARY copy, host CSS theme tokens, and fail-closed state rendering.",
         "Sidebar Signal Spine: compact `All` / `Active` header, framing strip, semantic Git icons, a static spine with one contextual detail strip, and Archive confirmation stay clean from 260px to 560px.",
-        "Sidebar is strictly scoped to the focused session: one `/cards?session_id=<encoded id>` query from the pure `sidebarCardsRequest`, never an unscoped `/cards` request (no, blank or whitespace focused session, a focused session with 0 cards, a legacy `sidebar.scope = \"all\"` or a failed request), and an empty `No Factonio cards yet` state with no All sessions toggle.",
-        "Repositories table (900px minimum, right-edge scroll fade, quiet inherited text vs solid override pills, aligned Merge Gate grid), the harness `AuditDrawer` (pass strip, humanized codes, `<code>` + Copy) and the Decision Trail inspector, filters and Log decision modal render GLOSSARY copy with no `trail.db` or `trail --audit` leaks.",
+        "Sidebar reads name their scope: `This chat` sends `scope=session` with the focused chat's `session_id`, `All chats` sends `scope=global`. With no focused chat it shows `All chats`, and a chat without work shows `No workstreams in this chat yet`.",
+        "Repository cards with their policies, the `HarnessDrawer` (approved and live digests, changed commands, `Run audit`) and the Decision Ledger with its filters and its note, correction and override composer render served labels, with no `ledger.db` or `trail --audit` leaks.",
         "`bun run desktop:structure` (oxlint with `.factonio/oxlint-structure.json`: max-params 5, max-depth 4, max-lines-per-function 50) reports 0 violations over production `src/desktop/` code and writes SARIF 2.1.0 to `build/factonio/structure-js.sarif`."
       ]
     },
