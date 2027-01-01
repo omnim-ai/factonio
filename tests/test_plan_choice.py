@@ -14,6 +14,7 @@ from unittest import mock
 from factonio import ledger
 from factonio.config.config import contract_version_path
 from tests._promise_world import SESSION, Offer, Work, World, nothing_is_asked, world
+from tests._repo_fixtures import _set_repo_field
 
 NOTE = "Keep it small."
 
@@ -147,6 +148,18 @@ class TestDesigns(ChoiceCase):
                     w.tick()
                 self.assertEqual(len([m for m in told if NOTE in m["content"]]), 1)
                 self.assertTrue(j.spawn_build(unit="value")["ok"])
+
+    def test_the_judge_of_the_design_card_does_not_wait_for_the_owner(self) -> None:
+        """Hermes's goal judge reads the first 2,000 characters of a Card. Told only that approval is `ask`, it refused finished
+        designs, and the worker asked the owner a second time (trial of 1 January 2027: 5 of 32 accepted, then 32 of 32)."""
+        for policy in ("ask", "auto"):
+            with self.subTest(policy=policy), world() as w:
+                _set_repo_field("local-app", design_approval=policy)
+                j = w.start(mode="feature")
+                self.assertTrue(j.define(has_ui=True)["ok"])
+                card, _ = j.start_design()
+                [made] = [c for c in j.cards() if c.id == card]
+                self.assertEqual("answer comes later and is not part of this Card" in f"{made.title}\n\n{made.body}"[:2000], policy == "ask")
 
     def test_a_design_sent_back_starts_one_new_design_with_the_reason(self) -> None:
         w, j = self.planned(has_ui=True)

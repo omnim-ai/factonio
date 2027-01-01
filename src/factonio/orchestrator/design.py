@@ -125,6 +125,11 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
     short_title = (title or f"UI/UX design for {workstream}").strip()[:108]
     brief_block = f"\n## Design Brief\n{brief.strip()}\n" if (brief and brief.strip()) else ""
 
+    # Hermes's goal judge reads the Card. Without the rest of this line it waits for the owner before the worker may hand over.
+    approval = f"- Approval policy: `{design_info['approval']}`" + (
+        ". Completing this Card is what asks the owner. Their answer comes later and is not part of this Card."
+        if design_info["approval"] == "ask" else "")
+
     body = (
         f"## Factonio Design Card\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
@@ -132,7 +137,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
         f"- Specification: `{spec_path}`\n"
         f"- Design output directory: `{design_dir}`\n"
         f"- Design provider: `{design_info['effective']}` (configured: `{design_info['configured']}`)\n"
-        f"- Approval policy: `{design_info['approval']}`\n"
+        f"{approval}\n"
         f"{admitted.card_line if admitted else ''}"
         f"{brief_block}\n"
         f"## Information Barrier\n"
