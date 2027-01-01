@@ -72,13 +72,14 @@ class Route(unittest.TestCase):
 @contextlib.contextmanager
 def _named(case: Route) -> Iterator[Path]:
     """`_store`, and Workstreams whose titles, Unit titles, plan and Changes a search tells apart."""
-    from factonio import trail
+    from factonio.orchestrator.run_documents import record_request
 
     with _store() as home:
         _insert(home, "copper-kettle", [_build("t_c1", 70421, title="[build] Copper Finch"), _build("t_c2", 70422, title="[build] Copper Finch again")])
         _insert(home, "rates", [_build("t_r1", 31, title="[build] 100%_done. Straße")])
         _insert(home, "ratesx", [_build("t_r2", 32, title="[build] 100 and done")])
-        trail.record_transition("start_workstream", workstream="tides", phase="build", why="Rebuild the tide tables", result="spawned")
+        record_request("tides", None, mode=None, first_card=True, title="Rebuild the tide tables", request="Rebuild",
+                       repo="acme-api", repository=REPO)
         _insert(home, "tides", [_build("t_t1", 33)])
         memo.clear()
         case.client = _client()[1]
@@ -281,7 +282,7 @@ class TestUnread(Route):
                                 if restarted:
                                     _restart()
                                 self.assertEqual(self.said(q=title, **only), (False, [workstream]))
-                                self.assertEqual([r["title"] for w in self.get(q=workstream)["weeks"] for r in w["rows"]], [title])
+                                self.assertEqual([r["title"] for w in self.get(q=workstream)["weeks"] for r in w["rows"]], [workstream])
                     self.name(workstream, title := f"Lantern {status} {fault} elsewhere")
                     with self.subTest(workstream=workstream, fault=fault, excluded_by=other), self.failing(fault):
                         self.assertEqual(self.said(q=title, status=other), (False, []))
@@ -415,7 +416,7 @@ class TestPages(Route):
                 with self.subTest(url=url):
                     self.assertNotIn("nope", self.refused(url))
             self.assertNotIn(str(home), self.client.get(ALL).text)
-            for store in ("kanban.db", "plugin-data/factonio/trail.db", "plugin-data/factonio/repos.json"):
+            for store in ("kanban.db", "plugin-data/factonio/ledger.db", "plugin-data/factonio/repos.json"):
                 kept = (home / store).read_bytes()
                 (home / store).write_bytes(b"\x00garbage" * 512)
                 memo.clear()

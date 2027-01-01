@@ -35,7 +35,6 @@ from ..foundation.vocabulary import contains_holdout_reference
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..repos.retry_branch import LocalCreation, seed_reviewed_branch, withdraw_seed
 from ..summaries import enqueue_best_effort
-from ..trail import record_transition
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -327,6 +326,8 @@ def spawn_build_card(
     """
     finding_ids = None if retry_finding_ids is OMITTED else parse_finding_selection(retry_finding_ids)
     validate_workstream_slug(workstream)
+    from .pause_history import require_writable
+    require_writable(workstream, required=True)
     clean_unit = meant_unit(workstream, unit)
     allow_closed = strict_flag(allow_closed_workstream, "allow_closed_workstream")
     if base_branch is not None:
@@ -475,7 +476,9 @@ def spawn_build_locked(
             repo_path,
             created,
             facts=dict(overrides, repo=full_repo, slug=slug, forge=repo.get("forge"), host=repo.get("host"),
-                       design_key=design_dir.name if design_dir else None,
+                       design_key=design_dir.name if design_dir else None, publish_policy=publish_policy,
+                       harness_present=bool(contract_section), is_stacked=is_stacked, branch_seeded=branch_seeded,
+                       worktrees_excluded=worktrees_excluded, repro_linked=bool(repro_block),
                        title=card_title, kind="build", base=target_base,
                        seed_branch=seed_branch, worktree_branch=branch_kwargs.get("branch_name"), stack_parent_pr=stack_parent_pr,
                        parents=parents or []),
@@ -503,34 +506,6 @@ def spawn_build_locked(
         subscribed = not read_back and not start and facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
 
     if not read_back:
-        record_transition(
-            "spawn_build",
-            workstream=workstream,
-            repo_slug=slug,
-            phase="build",
-            card_id=task_id,
-            why=unit_title.strip(),
-            evidence={
-                "parents": list(parents or []),
-                "design_linked": bool(design_dir),
-                "completion_contract": contract,
-                "publish_policy": publish_policy,
-                "base_branch": target_base,
-                "is_stacked": is_stacked,
-                "stack_parent_pr": stack_parent_pr,
-                "seed_branch": seed_branch,
-                "branch_seeded": branch_seeded,
-                "branch_name": branch_kwargs.get("branch_name"),
-                "seed_reason": (seed or {}).get("reason"),
-                "harness_present": bool(contract_section),
-                "repro_linked": bool(repro_block),
-                "worktrees_excluded": worktrees_excluded,
-                **unit_field(clean_unit),
-                **({"replayed": True} if replay else {}),
-                **overrides,
-            },
-            result="spawned",
-        )
         enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "build", "work": unit_body},
                             repo_slug=slug)
         enqueue_unit_name(slug, workstream, unit=clean_unit, card_id=task_id, title=unit_title.strip(), work=unit_body)

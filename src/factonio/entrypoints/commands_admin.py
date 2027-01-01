@@ -25,6 +25,8 @@ def _rate(value: Any) -> str:
 def _print_metrics(m: dict[str, Any]) -> None:
     t, v, rw, esc = m["totals"], m["verification"], m["rework"], m["escapes"]
     print(f"Factonio metrics (range={m['range']}" + (f", workstream={m['workstream']}" if m.get("workstream") else "") + ")")
+    if m.get("unreadable_workstreams"):
+        print("  Incomplete: unreadable records for " + ", ".join(m["unreadable_workstreams"]))
     print(
         f"  Cards: total={t['cards']} done={t['done']} running={t['running']} blocked={t['blocked']}"
         f" triage={t['triage']} | workstreams={t['workstreams']}"
@@ -49,20 +51,24 @@ def _print_metrics(m: dict[str, Any]) -> None:
             f" pending={vp['pending']} disagreements={vp['disagreements']}"
         )
     h = m.get("history") or {}
-    print(f"  History: {h.get('snapshot_count', 0)} snapshot(s), latest={h.get('latest_ts') or '-'}")
+    print(f"  History: {h.get('snapshot_count', 0)} landing(s), latest={h.get('latest_ts') or '-'}")
 
 
 def _print_history(payload: dict[str, Any]) -> None:
-    from ..trail import render_metric_snapshots_text
-
+    if payload.get("unreadable_workstreams"):
+        print("Incomplete: unreadable records for " + ", ".join(payload["unreadable_workstreams"]))
     s = payload["summary"]
     by_source = " ".join(f"{k}={v}" for k, v in s["by_source"].items()) or "-"
-    print(f"Metric snapshots: total={s['total']} (showing {len(payload['snapshots'])}) sources: {by_source}")
-    print(render_metric_snapshots_text(payload["snapshots"]))
+    print(f"Landings: total={s['total']} (showing {len(payload['snapshots'])}) sources: {by_source}")
+    for row in payload["snapshots"]:
+        print(f"{row['ts']} {row['id']} [merge] {row['repo_slug']} {row['workstream']}: "
+              f"workstreams={row['workstreams_total']} code={_rate(row['code_pass_rate'])} "
+              f"behavior={_rate(row['behavior_pass_rate'])} first_pass={_rate(row['first_pass_rate'])} "
+              f"escape={_rate(row['escape_rate'])} panels={row['panels_total']} decisions={row['trail_decisions_total']}")
 
 
 def _metrics_history_or_fail(args: Any, as_json: bool) -> dict[str, Any]:
-    from ..trail import metrics_history_payload
+    from ..metrics.history import metrics_history_payload
 
     try:
         return metrics_history_payload(
@@ -74,60 +80,22 @@ def _metrics_history_or_fail(args: Any, as_json: bool) -> dict[str, Any]:
         )
     except ValueError as exc:
         emit_error_and_exit(str(exc), as_json)
-    except (sqlite3.Error, OSError) as exc:
-        emit_error_and_exit(f"trail.db metric history unavailable: {exc}", as_json)
-
-
-def _capture_manual_snapshot(args: Any, as_json: bool) -> dict[str, Any]:
-    from ..metrics import capture_metrics_snapshot
-
-    snapshot = capture_metrics_snapshot(
-        source="manual",
-        range_key=args.range_key or "all",
-        repo_slug=args.repo,
-        workstream=args.workstream,
-        extra={"trigger": "cli"},
-        lock_budget_s=None,
-    )
-    if snapshot is None:
-        emit_error_and_exit("could not capture a metrics snapshot (trail.db unavailable; see logs)", as_json)
-    return snapshot
-
-
-def _emit_metrics_history(args: Any, as_json: bool, snapshot: Optional[dict[str, Any]]) -> None:
-    payload = _metrics_history_or_fail(args, as_json)
-    if snapshot is not None:
-        payload = {"snapshot": snapshot, **payload}
-    if as_json:
-        emit_json(payload)
-        return
-    if snapshot is not None:
-        print(f"Captured metric snapshot {snapshot['id']} at {snapshot['ts']}")
-    _print_history(payload)
-
-
-def _emit_metrics_snapshot(snapshot: dict[str, Any], as_json: bool) -> None:
-    from ..trail import render_metric_snapshots_text
-
-    if as_json:
-        emit_json({"ok": True, "snapshot": snapshot})
-        return
-    print(f"Captured metric snapshot {snapshot['id']} at {snapshot['ts']} (source=manual, range={snapshot['range_key']})")
-    print(render_metric_snapshots_text([snapshot]))
+    except (sqlite3.Error, OSError, StateUnknown):
+        emit_error_and_exit("Metric history unavailable", as_json)
 
 
 def handle_metrics(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    """`hermes factonio metrics`: live KPIs, `--snapshot` capture, and/or `--history` time series."""
+    """Current measurements or the series at confirmed landings."""
     from ..metrics import compute_metrics, default_kanban_db_path
 
     if not 1 <= int(args.limit) <= 1000:
         emit_error_and_exit("--limit must be between 1 and 1000", as_json)
-    snapshot = _capture_manual_snapshot(args, as_json) if args.snapshot else None
     if args.history:
-        _emit_metrics_history(args, as_json, snapshot)
-        return
-    if snapshot is not None:
-        _emit_metrics_snapshot(snapshot, as_json)
+        payload = _metrics_history_or_fail(args, as_json)
+        if as_json:
+            emit_json(payload)
+        else:
+            _print_history(payload)
         return
     metrics = compute_metrics(default_kanban_db_path(), range_key=args.range_key or "30d", workstream=args.workstream)
     if as_json:
@@ -234,7 +202,7 @@ def print_issue_triage(res: dict[str, Any]) -> None:
         why = res.get("pr_dedup_reason") or "open pull requests exceeded the enumeration safety cap"
         print(f"WARNING: {why}; automation is blocked for every issue.")
     if res.get("trail_decision_id"):
-        print(f"Logged issue_intake_triage to trail.db ({res['trail_decision_id']}).")
+        print(f"Recorded issue triage ({res['trail_decision_id']}).")
 
 
 def build_init_parser(p: Any) -> Any:
@@ -320,7 +288,7 @@ def _print_cache_status(res: dict[str, Any]) -> None:
         for env in repo["cache_env"]:
             print(f"  {env['name']:<20} {_size_label(env):>12}  {', '.join(env['keys']) or '-'}")
         deps = repo["deps"]
-        print(f"  deps: {deps['count']} snapshot(s), {deps['human']}, last used {deps['last_used'] or '-'}")
+        print(f"  deps: {deps['count']} landing(s), {deps['human']}, last used {deps['last_used'] or '-'}")
         slots = repo["busy_slots"]
         print(f"  busy slots: cache {slots['cache'] or '-'}, mv {slots['mv'] or '-'}")
     for item in res["caches"]["orphans"]:
@@ -377,7 +345,7 @@ def build_trail_parser(p: Any) -> Any:
     p.add_argument("--out", default=None, metavar="PATH",
                    help="export-otlp: atomically write the JSONL to PATH (its parent must exist) instead of stdout.")
     p.add_argument("--send", action="store_true",
-                   help="export-otlp: POST each line to the configured otlp_endpoint (owner only).")
+                   help="export-otlp: send unacknowledged events to the configured otlp_endpoint (owner only).")
     return p
 
 
@@ -437,7 +405,7 @@ def collect_trail_export(args: Any) -> tuple[list[WorkstreamExport], Optional[st
     url = export_traces_url() if args.send else None
     exports = export_workstreams(workstream=args.workstream or None, repo=args.repo or None)
     if not exports:
-        raise ValueError("no matching Workstream in trail.db or kanban.db")
+        raise ValueError("no matching Workstream in the ledger")
     text = "".join(f"{e.line}\n" for e in exports)
     out = write_export_file(args.out, text) if args.out is not None else None
     return exports, out, url
@@ -448,7 +416,7 @@ def print_trail_export(res: dict[str, Any], exports: list[WorkstreamExport], as_
         emit_json(res)
         return
     send = res["send"]
-    sent = f"Sent {send['sent']} of {len(exports)} request(s) to the OTLP endpoint." if send else ""
+    sent = f"Sent {send['sent']} new event(s) to the OTLP endpoint." if send else ""
     if res["out"] is None:
         print("".join(f"{e.line}\n" for e in exports), end="")
         if sent:
@@ -466,15 +434,14 @@ TRAIL_ACTIONS = ("export-otlp",)
 def build_metrics_parser(p: Any) -> Any:
     p.add_argument(
         "--range", dest="range_key", choices=list(RANGE_SECONDS), default=None,
-        help="KPI window (default 30d; --snapshot defaults to all; with --history it is the --since fallback).",
+        help="KPI window (default 30d; with --history it is the --since fallback).",
     )
-    p.add_argument("--workstream", default=None, help="Filter KPIs/history by workstream; tags a --snapshot.")
-    p.add_argument("--repo", default=None, help="Filter history by Repository slug or 'owner/repo'; tags a --snapshot.")
-    p.add_argument("--history", action="store_true", help="Show long-term metric snapshots (oldest first).")
-    p.add_argument("--snapshot", action="store_true", help="Capture a factory-wide snapshot into trail.db now.")
-    p.add_argument("--source", default=None, help="history: filter by source (merge, panel_consensus, retro, manual).")
+    p.add_argument("--workstream", default=None, help="Filter KPIs/history by workstream.")
+    p.add_argument("--repo", default=None, help="Filter history by Repository slug or 'owner/repo'.")
+    p.add_argument("--history", action="store_true", help="Show measurements at each landing (oldest first).")
+    p.add_argument("--source", default=None, choices=("merge",), help="History source.")
     p.add_argument("--since", default=None, help="history: 1d, 3d, 7d, 30d, 90d, all, or an ISO-8601 timestamp.")
-    p.add_argument("--limit", type=int, default=100, help="history: latest N snapshots, 1..1000 (default: 100).")
+    p.add_argument("--limit", type=int, default=100, help="history: latest N landings, 1..1000 (default: 100).")
     return p
 
 

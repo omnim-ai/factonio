@@ -12,7 +12,7 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Never, Optional, Sequence
 
 from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, real_board_path, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
@@ -22,7 +22,6 @@ from ..metrics.workstream_closure import manual_done_decision, owed_changes
 from .. import ledger
 from ..foundation import host_bindings
 from ..foundation.validators import validate_idempotency_key
-from ..trail.store import board_claim
 from ..verification.decision_host import terms_digest
 from .change_looks import look
 from .common import digest_of
@@ -62,15 +61,17 @@ class _Settled(Exception):
 Snapshot = tuple[list[dict[str, Any]], Mapping[str, Any], Mapping[str, Any]]
 
 
-def _snapshot(workstream: str, path: Path, tconn: sqlite3.Connection) -> Optional[Snapshot]:
-    """``(live cards, meta, closure inputs)`` of ``workstream`` on the board ``path`` from ONE `thread_cards` read
-    (one `kanban.db` read transaction; every `trail.db` read on ``tconn``, the Done write transaction), else ``None`` (no live card)."""
+def _snapshot(workstream: str, path: Path) -> Optional[Snapshot]:
+    """Read Cards, metadata and closure inputs together under the board lock."""
     kconn = open_kanban_ro(path, strict=True)
     if kconn is None:
         return None
     inputs: dict[str, dict[str, Any]] = {}
     with closing(kconn):
-        res = thread_cards(path, workstream=workstream, conn=kconn, trail_conn=tconn, closure_inputs=inputs)
+        histories = ledger.store.delivery_histories(workstream)
+        with ledger.store.page_histories(tuple(ledger.TYPES), {workstream: histories.get(workstream, [])}):
+            res = thread_cards(path, workstream=workstream, conn=kconn, closure_inputs=inputs,
+                               histories=histories)
     cards = [c for c in res.get("cards") or () if isinstance(c, dict) and c.get("workstream") == workstream]
     meta = (res.get("workstreams") or {}).get(workstream)
     closure = inputs.get(workstream)
@@ -79,14 +80,14 @@ def _snapshot(workstream: str, path: Path, tconn: sqlite3.Connection) -> Optiona
 
 # What an owner's review adds, asked with the open write transaction and the Cards just decided on:
 # ``None`` while the Workstream is exactly what was reviewed, else ``(outcome, reason)``.
-Reviewed = Callable[[sqlite3.Connection, Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
+Reviewed = Callable[[Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
 
 
-def _decide(res: dict[str, Any], workstream: str, path: Path, row: dict[str, Any], reviewed: Optional[Reviewed]
-            ) -> Callable[[sqlite3.Connection], None]:
+def _decide(res: dict[str, Any], workstream: str, path: Path, key: str | None, request: str, reviewed: Optional[Reviewed]
+            ) -> Callable[[list[ledger.Event]], dict[str, Any]]:
     """Decide from the claimed board. Check a review last, so a Card added later reopens the Workstream."""
-    def existing(tconn: sqlite3.Connection) -> None:
-        read = _snapshot(workstream, path, tconn)
+    def existing() -> dict[str, Any]:
+        read = _snapshot(workstream, path)
         if read is None:
             raise _Settled({**res, "not_found": True, "error": f"No live Factonio workstream {workstream!r}"})
         cards, meta, inputs = read
@@ -98,28 +99,39 @@ def _decide(res: dict[str, Any], workstream: str, path: Path, row: dict[str, Any
         if verdict["action"] != "write":
             raise _Settled({**res, "refused": True, "error": verdict["error"],
                             "live_card_ids": verdict["live_card_ids"], "open_unit_keys": verdict["open_unit_keys"]})
-        differs = reviewed(tconn, cards) if reviewed is not None else None
+        differs = reviewed(cards) if reviewed is not None else None
         if differs is not None:
             raise _Settled({**res, "outcome": differs[0], "error": differs[1]})
-        row["repo_slug"] = str(meta.get("repo") or "")
         ended = [{k: unit[k] for k in ("key", "change_id", "state")} for unit in (*units, *inputs["delivery"].duplicates)]
-        row["evidence"].update(units=ended, planned_units=meta.get("planned_units"),
-                               card_ids=verdict["card_ids"])
-    return existing
+        return dict(units=ended, planned_units=meta.get("planned_units"), card_ids=verdict["card_ids"],
+                    repo=str(meta.get("repo") or ""), request=request)
+
+    def decide(history: list[ledger.Event]) -> dict[str, Any]:
+        # append holds BEGIN IMMEDIATE. No writer can advance this snapshot before the receipt.
+        with ledger.page_snapshot() as conn:
+            if conn is None or not history:
+                _missing_start(workstream, path, res)
+            require_archive_board(workstream, str(path), _ACTION)
+            _check_key(key, request, res, reviewed is not None)
+            return dict(existing(), after=history[-1].id)
+    return decide
 
 
-def _done_key(token: Any, request: str, res: dict[str, Any], reviewed: bool) -> str | None:
-    if token is None:
-        return None
-    clean = validate_idempotency_key(token)
-    key = "done:" + terms_digest({"key": clean})
+def _missing_start(name: str, path: Path, res: dict[str, Any]) -> Never:
+    if not _snapshot(name, path):
+        raise _Settled({**res, "not_found": True, "error": f"No live Factonio workstream {name!r}"})
+    raise ledger.LedgerUnavailable("There is no recorded start for this Workstream.")
+
+
+def _check_key(key: str | None, request: str, res: dict[str, Any], reviewed: bool) -> None:
+    if key is None:
+        return
     prior = next((e for e in ledger.commands(["done"]) if e.key == key), None)
     if prior and prior.stream == res["workstream"] and prior.data.get("request") == request:
         raise _Settled({**res, "ok": True, "done": True, "decision_id": prior.id,
                         **({"replayed": True} if reviewed else {})})
     if prior:
         raise ledger.KeyReused("That idempotency key already names another request.")
-    return key
 
 
 def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli", idempotency_key: Any = None,
@@ -147,17 +159,18 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     res["workstream"] = clean
     who = {"agent": "orchestrator", "system": "system"}.get(actor, "owner")
     request = digest_of({"actor": who, "why": clean_why})
-    row: dict[str, Any] = {"evidence": {}}
     try:
         path = real_board_path(resolve_kanban_db_path(board))
         require_archive_board(clean, str(path), _ACTION)
         unread = look(clean)
-        with board_claim(clean) as conn:
-            require_archive_board(clean, str(path), _ACTION, conn)
-            key = _done_key(idempotency_key, request, res, reviewed is not None)
-            _decide(res, clean, path, row, reviewed)(conn)
-            stored = host_bindings.record_command(clean, "done", who, {**row["evidence"], "request": request,
-                                                   "repo": row["repo_slug"]}, note=clean_why or "", key=key)
+        from ..config.config import kanban_spawn_lock
+        key = None if idempotency_key is None else "done:" + terms_digest({"key": validate_idempotency_key(idempotency_key)})
+
+        with kanban_spawn_lock(resolve_kanban_db_path(board)):
+            if not ledger.read(clean):  # Never create a ledger to check Done.
+                _missing_start(clean, path, res)
+            decide = _decide(res, clean, path, key, request, reviewed)
+            stored = host_bindings.record_command(clean, "done", who, decide, note=clean_why or "", key=key)
     except _Settled as settled:
         return {**settled.result, "error": settled.result["error"] + unread} if settled.result["open_unit_keys"] else settled.result
     except WorkstreamOnOtherBoard as exc:
@@ -179,7 +192,7 @@ class Checks(NamedTuple):
     """What the caller knows of one target. ``differs`` answers `Reviewed` for its entry; ``repeated``, of a target this
     review already closed, is its ``(outcome, reason, decision id)`` now. Both read the target again when asked."""
 
-    differs: Callable[[Mapping[str, Any], sqlite3.Connection, Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
+    differs: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
     repeated: Callable[[str], tuple[str, Optional[str], Optional[str]]]
     key: Callable[[str], str]  # its idempotency key under this review
 
@@ -197,7 +210,7 @@ def _reviewed_outcome(entry: Mapping[str, Any], checks: Checks) -> tuple[str, Op
     """``(outcome, reason, decision id)`` of one target."""
     name = entry["workstream"]
     res = mark_workstream_done(name, actor="human", idempotency_key=checks.key(name),
-                               reviewed=lambda tconn, cards: checks.differs(entry, tconn, cards))
+                               reviewed=lambda cards: checks.differs(entry, cards))
     if "outcome" in res:
         return res["outcome"], res["error"], None
     if res["not_found"]:

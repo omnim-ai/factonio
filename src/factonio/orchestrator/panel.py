@@ -11,7 +11,7 @@ from ..config.config import (
     resolve_default_merge_method,
     resolve_default_publish_policy,
 )
-from ..metrics import capture_metrics_snapshot, thread_cards
+from ..metrics import thread_cards
 from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
 from ..foundation.shared_reads import StoreChangedError
@@ -19,33 +19,7 @@ from ..foundation.store_kanban import resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
-from ..trail import query_decisions_by_name, record_transition
 from .common import facade
-
-
-TERMINAL_CONSENSUS = frozenset({"pass", "reject", "inconclusive"})
-
-
-def lane_fingerprint(lanes: list[dict[str, Any]]) -> list[list[Any]]:
-    return sorted([str(lane.get("task_id") or ""), lane.get("verdict")] for lane in lanes)
-
-
-def already_recorded(panel_id: str, workstream: Optional[str], consensus: str, fingerprint: list[list[Any]]) -> Optional[str]:
-    """Id of an active identical `verify_panel_consensus` row, so repeated evaluations do not spam trail.db."""
-    try:
-        rows = query_decisions_by_name(
-            "verify_panel_consensus", workstream=workstream or None, phase="verify", include_superseded=False
-        )
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    for row in rows:
-        ev = row.get("evidence") or {}
-        if ev.get("panel_id") != panel_id:
-            continue
-        if row.get("result") == consensus and ev.get("lane_fingerprint") == fingerprint:
-            return str(row.get("id"))
-        return None
-    return None
 
 
 def enqueue_panel_attention(summary: Mapping[str, Any], *, enabled: bool) -> None:
@@ -99,16 +73,22 @@ def _panel_candidates(
     branch_filter: Optional[str],
 ) -> list[dict[str, Any]]:
     """Every matching panel's recorded consensus, oldest first."""
-    from ..ledger import histories
+    from ..ledger import histories, read
     from ..verification.review_record import reviews
     from ..foundation.store_kanban import board_id
 
+    from ..foundation.validators import validate_workstream_slug
+    if workstream:
+        try:
+            validate_workstream_slug(workstream, "workstream")
+        except ValueError:
+            return []
     candidates = []
-    for stream, events in histories("round.opened").items():
-        if workstream and stream != workstream:
-            continue
+    streams = {workstream: read(workstream)} if workstream else histories("round.opened")
+    target = board_id(board)
+    for events in streams.values():
         mine = {e.cause for e in events if e.type == "action.requested" and e.data["kind"] == "review_cards"
-                and e.data["board"] == board_id(board)}
+                and e.data["board"] == target}
         for history in reviews(events, whole=bool(workstream)).values():
             for review in history:
                 ev = review.opened.data
@@ -116,71 +96,6 @@ def _panel_candidates(
                         pr_number is None or ev["pr_number"] == pr_number) and (not branch_filter or ev["branch"] == branch_filter):
                     candidates.append(review.panel)
     return sorted(candidates, key=lambda p: p["seq"])
-
-
-def _record_panel_consensus(
-    summary: Mapping[str, Any], workstream: Optional[str], record_trail: bool,
-) -> tuple[bool, Optional[str]]:
-    """``(recorded, decision_id)``: log a terminal consensus to `trail.db` once per identical outcome."""
-    if not (record_trail and summary["consensus"] in TERMINAL_CONSENSUS):
-        return False, None
-    fingerprint = lane_fingerprint(summary["lanes"])
-    decision_id = already_recorded(summary["panel_id"], summary.get("workstream"), summary["consensus"], fingerprint)
-    if decision_id is not None:
-        return False, decision_id
-    pr = summary.get("pr") or {}
-    local = summary.get("local_target") or {}
-    local_evidence = (
-        {k: local.get(k) for k in ("branch", "base_branch", "head_sha")} if local else {}
-    )
-    row = record_transition(
-        "verify_panel_consensus",
-        workstream=summary.get("workstream") or workstream or "",
-        repo_slug=str(pr.get("repo") or local.get("repo") or ""),
-        phase="verify",
-        why=(summary.get("disagreement_summary") or summary["reason"])[:500],
-        evidence={
-            "panel_id": summary["panel_id"],
-            "pr_number": pr.get("number"),
-            **local_evidence,
-            "vendors": summary["vendors"],
-            "lanes": [
-                {k: lane.get(k) for k in ("task_id", "phase", "vendor", "model", "status", "verdict")}
-                for lane in summary["lanes"]
-            ],
-            "lane_fingerprint": fingerprint,
-            "merge_allowed": summary["merge_allowed"],
-            "has_disagreement": summary["has_disagreement"],
-            "disagreement_summary": summary["disagreement_summary"],
-        },
-        result=summary["consensus"],
-    )
-    if row is None:
-        return False, None
-    return True, str(row.get("id"))
-
-
-def _panel_snapshot(
-    summary: Mapping[str, Any], workstream: Optional[str], board: Optional[str], decision_id: Optional[str],
-) -> Optional[str]:
-    """Id of the `panel_consensus` metrics snapshot taken after a newly recorded consensus."""
-    pr = summary.get("pr") or {}
-    local = summary.get("local_target") or {}
-    snapshot = capture_metrics_snapshot(
-        resolve_kanban_db_path(board),
-        source="panel_consensus",
-        repo_slug=str(pr.get("repo") or local.get("repo") or ""),
-        workstream=summary.get("workstream") or workstream or "",
-        extra={
-            "panel_id": summary["panel_id"],
-            "consensus": summary["consensus"],
-            "pr_number": pr.get("number"),
-            "branch": local.get("branch"),
-            "has_disagreement": summary["has_disagreement"],
-            "decision_id": decision_id,
-        },
-    )
-    return (snapshot or {}).get("id")
 
 
 def evaluate_verification_panel(
@@ -192,12 +107,7 @@ def evaluate_verification_panel(
     board: Optional[str] = None,
     record_trail: bool = True,
 ) -> dict[str, Any]:
-    """Aggregate a high-rigor panel's lanes from `kanban.db` (read-only) into a fail-closed consensus.
-
-    Selects the panel by ``panel_id`` or, failing that, the most recent panel matching ``workstream``
-    and/or ``pr_number`` (or a local ``branch`` target). When ``record_trail`` and the consensus is terminal (pass, reject,
-    inconclusive), logs ``verify_panel_consensus`` to `trail.db` (once per identical outcome).
-    """
+    """Compute consensus from the admitted panel and its reported votes. Only attention summaries are optional."""
     pid, branch_filter = _panel_selector(panel_id, workstream, pr_number, branch)
     candidates = _panel_candidates(board, pid, workstream, pr_number, branch_filter)
     if not candidates:
@@ -207,18 +117,9 @@ def evaluate_verification_panel(
     if summary is None:
         return {"ok": False, "error": f"No verification panel found for {pid}.", "panel_id": pid}
 
-    recorded, decision_id = _record_panel_consensus(summary, workstream, record_trail)
-    snapshot_id = _panel_snapshot(summary, workstream, board, decision_id) if recorded else None
     enqueue_panel_attention(summary, enabled=record_trail)
-
-    return {
-        "ok": True,
-        **summary,
-        "other_panel_ids": [p["panel_id"] for p in candidates if p["panel_id"] != summary["panel_id"]],
-        "recorded": recorded,
-        "decision_id": decision_id,
-        "metrics_snapshot_id": snapshot_id,
-    }
+    return {"ok": True, **summary,
+            "other_panel_ids": [p["panel_id"] for p in candidates if p["panel_id"] != summary["panel_id"]]}
 
 
 def settings_value(key: str, resolve_default: Callable[[], str]) -> dict[str, Any]:
@@ -238,7 +139,9 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     from .pause import governed_pause_snapshot
     from .pause_owner import pending_on_board
 
+    from .pause_history import require_writable
     try:
+        require_writable(workstream)
         summary, governing = governed_pause_snapshot(workstream, board=board)
     except (StateUnknown, ValueError, sqlite3.Error, OSError) as exc:
         return {"paused": None, "pause": None, "pause_error": str(exc)}
@@ -247,14 +150,12 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     return {"paused": summary is not None, "pause": summary}
 
 
-def listed_paused(workstreams: Sequence[str], board: Optional[str] = None,
-                  trail_conn: Optional[sqlite3.Connection] = None) -> dict[str, Optional[bool]]:
+def listed_paused(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:
     """``{workstream: paused}`` of a `/v2` list page as `pause_fields` reads each (``None`` for every one while a store
     fails its checks), from one health-checked batch read (`pause.listed_states`) whatever the number of paused
-    Workstreams: no per-Workstream read and no pause summary. Reads only; never raises.
-    ``trail_conn``: a caller's open write transaction to read in (`pause.listed_states`)."""
+    Workstreams: no per-Workstream read and no pause summary. Reads only; never raises."""
     names = list(dict.fromkeys(workstreams))
-    listed = _listed_states(names, board, trail_conn)
+    listed = _listed_states(names, board)
     return {ws: None if listed is None else listed.get(ws) for ws in names}
 
 
@@ -266,12 +167,12 @@ def detail_pause_fields(workstream: str, board: Optional[str] = None) -> dict[st
     return pause_fields(workstream, board) if paused else {"paused": paused, "pause": None}
 
 
-def _listed_states(names: list[str], board: Optional[str], trail_conn: Optional[sqlite3.Connection]) -> Optional[dict[str, Optional[bool]]]:
+def _listed_states(names: list[str], board: Optional[str]) -> Optional[dict[str, Optional[bool]]]:
     from .pause import listed_states
 
     for _ in range(2):  # a write landing under an idle store's immutable read is read again once
         try:
-            return listed_states(names, board=board, trail_conn=trail_conn) if names else {}
+            return listed_states(names, board=board) if names else {}
         except StoreChangedError:
             continue
         except (StateUnknown, ValueError, sqlite3.Error, OSError):
@@ -289,8 +190,16 @@ def workstream_status(
     ``workstream``, its read-only ``paused`` flag, ``pause`` summary and
     ``retry_explanation`` too."""
     db_path = resolve_kanban_db_path(board)
-    data = thread_cards(db_path, session_id=session_id, workstream=workstream,
-                        explain=isinstance(workstream, str) and bool(workstream.strip()))
+    try:
+        data = thread_cards(db_path, session_id=session_id, workstream=workstream,
+                            explain=isinstance(workstream, str) and bool(workstream.strip()))
+    except StateUnknown as exc:
+        if not workstream:
+            raise
+        from ..metrics.retry_explanation import unknown_explanation
+        return {"ok": False, "workstream": workstream, "paused": None, "pause": None, "pause_error": str(exc),
+                "workstreams": {workstream: {"units": {}, "retry_explanation": unknown_explanation()}},
+                "blocked_by": exc.blocked_by, "error": str(exc), "db_error": str(exc)}
     findings = status_findings(db_path, runs_root=default_runs_root())
     progress = build_progress_for_cards(db_path, data.get("cards", []))
     for card in data.get("cards", []):

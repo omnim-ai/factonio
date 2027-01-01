@@ -43,7 +43,7 @@ class EntryError(ValueError):
 
 
 class Header(NamedTuple):
-    """What an entry is valid for: the format, source digest, Python ``major.minor``, the `kanban.db` / `trail.db`
+    """What an entry is valid for: the format, source digest, Python ``major.minor``, the board and ledger
     schema cookies and file identities (every stored version already binds them: an entry of a recreated store can
     never hit, so it is refused before decoding) and the resolved root Hermes home of the process that may use it."""
 

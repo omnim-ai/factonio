@@ -239,7 +239,7 @@ class TestPanel(fresh._PanelBoard):
 
     def test_unknown_run_or_store_does_not_replace_the_question(self) -> None:
         item = self.panel_item()
-        for error in (OSError("/home/x/kanban.db"), sqlite3.OperationalError("/home/x/trail.db")):
+        for error in (OSError("/home/x/kanban.db"), sqlite3.OperationalError("/home/x/ledger.db")):
             with mock.patch.object(reviews, "_board", side_effect=error):
                 res = self.post(body(item))
                 self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
@@ -276,21 +276,28 @@ class TestSpecialist(fresh._SpecialistBoard):
         self.assertEqual(response.status_code, 201, response.text)
 
     def test_gate_unchanged_new_round_asks_again(self) -> None:
-        from factonio.trail import query_decisions
+        from factonio import ledger
         self.reject()
         item = self.current()
         self.assertIn("required specialist reviews", item["sentence"])
         self.assertIn(" · Rejected", item["intervention"]["why"])
         gate = lg._review({"pr_number": 21})
         self.assertEqual((gate["state"], gate["countersign_id"]), ("blocked", None))
-        before = query_decisions(limit=200)
+        before = ledger.histories(tuple(ledger.TYPES))
         self.leave(item)
         [held] = items(self.client)
         self.assertEqual((held["lane"], held["needs_you"]), ("handled", False))
         self.assertEqual([a["pins"]["option"] for a in held["actions"]], ["accept_review"])
         self.assertEqual(self.client.get(f"{API}/status").json()["attention"]["need_you_count"], 0)
         self.assertEqual(lg._review({"pr_number": 21}), gate)
-        self.assertEqual(query_decisions(limit=200), before)
+        after = ledger.histories(tuple(ledger.TYPES))
+        self.assertEqual({s: rows[:len(before[s])] for s, rows in after.items()}, before)
+        added = [e for s, rows in after.items() for e in rows[len(before[s]):]]
+        self.assertEqual([e.type for e in added], ["decision.made", "decision.asked"])
+        answer, question = added
+        self.assertEqual(answer.cause, body(item)["question"])
+        self.assertEqual(question.stream, answer.stream)
+        self.assertEqual((answer.type, answer.data["option"]), ("decision.made", body(item)["option"]))
         self.reject()
         new = self.current()
         self.assertEqual(new["lane"], "needs_you")

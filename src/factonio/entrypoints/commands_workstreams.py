@@ -226,6 +226,9 @@ def _panel_line(panel_summary: dict[str, Any]) -> str:
 
 
 def _print_status(res: dict[str, Any]) -> None:
+    if res.get("blocked_by") == "state_unknown":
+        print(res["error"])
+        return
     c = res["counts"]
     print(f"Factonio Cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
     lines = [*_settings_lines(res), *_pause_lines(res), *(_card_line(card) for card in res["cards"][:20]),

@@ -2,7 +2,7 @@
 
 New cards carry canonical skills, title prefixes and headers (`factonio:build` / `[build]` / `## Factonio Build
 Card`, Code Check, Behavior Check, Define, Design); `spawn_verification_pair` results and `spawn_verify` evidence
-carry only the canonical keys; `trail.db` records `spawn_build` with `phase="build"`. Every reader (`trail`,
+carry only the canonical keys; the ledger projects attempts with phase="build". Every reader (`trail`,
 `trail --audit`, `metrics`, `verification` parsers) projects historical and canonical boards identically.
 """
 
@@ -46,9 +46,12 @@ def _task(task_id: str) -> dict[str, Any]:
 
 
 def _rows(workstream: str, decision: str) -> list[dict[str, Any]]:
-    from factonio.trail import query_decisions
-
-    return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
+    from tests._recorded import recorded
+    from factonio.trail import query_decisions_by_name
+    if decision in ("start_workstream", "spawn_build"):
+        event = "request.accepted" if decision == "start_workstream" else "attempt.started"
+        return query_decisions_by_name(event, workstream=workstream)
+    return recorded(decision, workstream)
 
 
 def _complete(task_id: str, **meta: Any) -> None:
@@ -82,7 +85,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
             self.assertIn("preloaded `factonio:build` skill", task["body"])
             self.assertNotIn("factonio:implement", task["body"])
             [row] = _rows(res["workstream"], "start_workstream")
-            self.assertEqual((row["phase"], row["evidence"]["skill"]), ("build", "factonio:build"))
+            self.assertEqual((row["phase"], row["evidence"]["mode"]), ("build", "quick"))
 
     def test_define_cards_keep_the_mode_stamp_parser(self):
         from factonio.orchestrator import start_workstream
@@ -198,8 +201,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
 
 
 def _rewrite_legacy(task_ids: list[str]) -> None:
-    """Rewrite the given cards and their `trail.db` ``build`` rows to their pre-glossary spellings."""
-    from factonio.trail import trail_db_path
+    """Change the board spellings. The same immutable events must project identically."""
 
     with closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
         for tid in task_ids:
@@ -208,16 +210,6 @@ def _rewrite_legacy(task_ids: list[str]) -> None:
                 title = title.replace(canon, legacy)
             legacy_skills = [LEGACY_SKILL.get(s, s) for s in json.loads(skills)]
             conn.execute("UPDATE tasks SET title = ?, skills = ? WHERE id = ?", (title, json.dumps(legacy_skills), tid))
-    # Simulates rows written before this Unit: the append-only guard is lifted only around the fixture rewrite.
-    with closing(sqlite3.connect(trail_db_path())) as conn, conn:
-        guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'"
-                              ).fetchall()
-        for name, _ in guards:
-            conn.execute(f'DROP TRIGGER "{name}"')
-        conn.executemany("UPDATE decisions SET phase = 'implement' WHERE phase = 'build' AND card_id = ?",
-                         [(tid,) for tid in task_ids])
-        for _, sql in guards:
-            conn.execute(sql)
 
 
 class TestMixedEraParity(unittest.TestCase):
@@ -262,12 +254,13 @@ class TestMixedEraParity(unittest.TestCase):
             self.assertEqual(canonical["phases"]["build"]["count"], 2)
             self.assertEqual(canonical["phases"]["verify-code"]["count"], 1)
             self.assertEqual(canonical["trail:build"], canonical["trail:implement"])
-            self.assertEqual(canonical["trail:build"][0], 2)
+            self.assertEqual(canonical["trail:build"][0], 11)
+            self.assertEqual(canonical["trail:build"][1].count("attempt.started"), 2)
             _rewrite_legacy(ids[::2])
             self.assertEqual(sorted(r["phase"] for r in _rows("t-mix", "spawn_build")), ["build"])
             mixed = self._snapshot()
             _rewrite_legacy(ids)
-            self.assertEqual(sorted(r["phase"] for r in _rows("t-mix", "spawn_build")), ["implement"])
+            self.assertEqual(sorted(r["phase"] for r in _rows("t-mix", "spawn_build")), ["build"])
             self.assertEqual(_task(ids[2])["skills"], ["factonio:verify-diff"])
             historical = self._snapshot()
         self.assertEqual(mixed, canonical)

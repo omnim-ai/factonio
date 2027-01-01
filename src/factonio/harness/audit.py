@@ -56,7 +56,7 @@ def audit_harness(
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
 ) -> dict[str, Any]:
-    """Read-only drift audit; with ``record_trail`` append one ``harness_audit`` row to ``trail.db``.
+    """Read-only drift audit; with ``record_trail`` record one audit observation.
 
     The checkout itself is never written. Invalid input (``ValueError``) records nothing.
     """
@@ -70,7 +70,7 @@ def record_harness_audit(
     audit: dict[str, Any], *, base_ref: Optional[str],
     workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
-    from ..trail import best_effort, record_transition
+    from .. import ledger
 
     classification = audit.get("drift_classification") or {}
     evidence = {
@@ -83,20 +83,9 @@ def record_harness_audit(
         "stale_invariants": len(audit.get("stale_invariants") or []),
         "manifest_errors": len(audit.get("manifest_errors") or []),
     }
-    # Best-effort budget: a held trail.db lock skips the row instead of stalling a read-only audit.
-    # record_transition maps a registered ``owner/repo`` to its slug and keeps anything else verbatim.
-    with best_effort():
-        record_transition(
-            "harness_audit",
-            workstream=workstream or "",
-            repo_slug=str(audit.get("repo") or ""),
-            phase="harness",
-            card_id=card_id or "",
-            actor=actor or "orchestrator",
-            why=f"Harness audit: severity {audit.get('severity')}",
-            evidence=evidence,
-            result=str(audit.get("severity") or ""),
-        )
+    evidence.update(kind="harness_audit", repo=audit.get("repo"), card_id=card_id, severity=audit.get("severity"))
+    who = "owner" if actor == "human" else "worker" if actor == "worker" else "orchestrator"
+    ledger.append(workstream or "factory", lambda _: [ledger.New("observation.recorded", who, evidence)])
 
 
 def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[str, Any]:

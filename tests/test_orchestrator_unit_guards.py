@@ -58,9 +58,15 @@ def _tasks() -> dict[str, dict[str, Any]]:
 
 
 def _rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
-    from factonio import trail
-
-    return [r for r in trail.query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
+    from tests._recorded import recorded
+    if decision == "spawn_build":
+        from factonio import ledger
+        from factonio.ledger.builds import builds
+        histories = [ledger.read(workstream)] if workstream else ledger.histories("attempt.started").values()
+        attempts = [a for events in histories for group in builds(events).values() for a in group.attempts]
+        return [dict(card_id=a.card_id, why=a.start.data.get("title"), evidence=dict(a.start.data, base_branch=a.start.data["base"]))
+                for a in sorted(attempts, key=lambda a: -a.start.seq)]
+    return recorded(decision, workstream)
 
 
 def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, body: str = "") -> None:
@@ -130,7 +136,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
             res = start_workstream(REPO, "Fix it", mode="quick")
             self.assertNotIn("unit", res)
             self.assertNotIn("- Unit:", _tasks()[res["task_id"]]["body"])
-            self.assertNotIn("unit", _rows("start_workstream")[0]["evidence"])
+            self.assertIsNone(_rows("start_workstream")[0]["evidence"]["unit"])
 
     def test_define_workstream_and_invalid_slugs_fail_closed_without_cards(self):
         from factonio.orchestrator import start_workstream
@@ -144,7 +150,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     start_workstream(REPO, "Fix it", mode="quick", unit=bad)
             self.assertEqual(_tasks(), {})
-            self.assertEqual(_rows("start_workstream"), [])
+            self.assertEqual([r["workstream"] for r in _rows("start_workstream")], [WS])  # only _register's seed
 
 
 class TestWorkstreamClosureStatus(unittest.TestCase):
@@ -256,7 +262,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
                     record_start(f"acme-svc-t{i}", REPO)
                     res = spawn_build_card(REPO, f"acme-svc-t{i}", title, "Do")
                     self.assertEqual(_tasks()[res["task_id"]]["title"], expected)
-                    self.assertEqual(_rows("spawn_build", f"acme-svc-t{i}")[0]["why"], title.strip())
+                    self.assertEqual(_rows("spawn_build", f"acme-svc-t{i}")[0]["why"], expected)
 
     def test_max_retries_alias_wins_and_invalid_limit_displays_default(self):
         from factonio.orchestrator import get_repo, spawn_build_card
@@ -364,7 +370,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
                                                     r"allow_closed_workstream=True"):
                 spawn_build_card(REPO, WS, "Late", "Late unit")
             self.assertEqual(set(_tasks()), {"t_plan", "t_done"})
-            self.assertEqual(_rows("spawn_build"), [])
+            self.assertEqual([r["card_id"] for r in _rows("spawn_build")], ["t_done"])
             self.assertEqual(set(folder.rglob("*")), before)
             res = spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
             self.assertIs(_rows("spawn_build")[0]["evidence"]["closed_workstream_override"], True)
@@ -413,7 +419,7 @@ class TestSpawnDesignGuard(unittest.TestCase):
             record_start("acme-svc-fresh", REPO)
             fresh = spawn_design_card(REPO, "acme-svc-fresh", title="Design")
             ev = {r["card_id"]: r["evidence"] for r in _rows("spawn_design")}
-            self.assertNotIn("closed_workstream_override", ev[fresh["task_id"]])
+            self.assertIs(ev[fresh["task_id"]]["closed_workstream_override"], False)
 
 
 class TestSpawnVerifyUnit(unittest.TestCase):
@@ -440,7 +446,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
             plain = spawn_verification_pair(REPO, "acme-svc-plain", 6, head_sha=SHA)
             self.assertNotIn("unit", plain)
             self.assertNotIn("- Unit:", _tasks()[plain["verify_code_task_id"]]["body"])
-            self.assertNotIn("unit", _rows("spawn_verify", "acme-svc-plain")[0]["evidence"])
+            self.assertIsNone(_rows("spawn_verify", "acme-svc-plain")[0]["evidence"]["unit"])
 
     def test_high_rigor_panel_lanes(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -617,7 +623,8 @@ class TestUnitStampConflicts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "`- Unit:` stamp"):
                 start_workstream(REPO, "Fix it\n- Unit: `other`\n", mode="quick")
             self.assertEqual(_tasks(), {})
-            self.assertEqual(_rows("start_workstream") + _rows("spawn_verify"), [])
+            self.assertEqual([r["workstream"] for r in _rows("start_workstream")], [WS])
+            self.assertEqual(_rows("spawn_verify"), [])
 
     def test_generated_body_conflict_fails_before_card_or_branch(self):
         from factonio import orchestrator

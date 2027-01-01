@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Optional
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -660,7 +660,7 @@ class TestVocabularyHardening(unittest.TestCase):
 
         for host in ("/x", "~/a", "C:/x", "a/.hermes/b", "see /home/u/x", "x (/tmp/y)"):
             self.assertIs(is_host_path_value(host), True, host)
-        for safe in ("feat/x", "a...b", "GET /cards", "", None, 3, ["/x"], {"k": "/x"}):
+        for safe in ("feat/x", "a...b", "GET /status", "", None, 3, ["/x"], {"k": "/x"}):
             self.assertIs(is_host_path_value(safe), False, repr(safe))
         self.assertEqual(scrub_host_paths({"a": "/x", "b": "ok", "c": ["/y", "z", {"d": "~/e", "f": 1}]}),
                          {"b": "ok", "c": ["z", {"f": 1}]})
@@ -1230,7 +1230,6 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
-            trail = init_trail_store(home / "trail.db")
             body = _local_body()
             cards = [(f"{role}{n}", skills, vendor) for n, vendor in ((1, "openai"), (2, "google"))
                      for role, skills in (("d", DIFF), ("b", BB))]
@@ -1243,11 +1242,11 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
             res = _status()
             self.assertEqual((res["mode"], res["verified"], res["panel_id"]), ("panel", False, "vp_a"))
             self.assertIn("missing a done explicit pass for d2", res["reason"])
-            log_decision("other", workstream="ten", phase="verify", evidence={"panel_id": "vp_a"}, db_path=trail)
-            log_decision("spawn_verify", workstream="ten", phase="verify", evidence={"panel_id": "vp_zz"}, db_path=trail)
+            log_decision("other", workstream="ten", phase="verify", evidence={"panel_id": "vp_a"})
+            log_decision("spawn_verify", workstream="ten", phase="verify", evidence={"panel_id": "vp_zz"})
             pairs = [{"verify_diff_task_id": f"d{n}", "verify_blackbox_task_id": f"b{n}"} for n in (1, 2)]
             for rows in ([*pairs, "junk"], pairs):
-                log_decision("spawn_verify", workstream="ten", phase="verify", db_path=trail,
+                log_decision("spawn_verify", workstream="ten", phase="verify",
                              evidence={"panel_id": "vp_a", "panel_lanes": rows})
                 self.assertEqual(_status(), res)
             seed_check("ten", "d2", "pass")
@@ -1526,28 +1525,15 @@ class TestGlossaryAliasHardening(unittest.TestCase):
         self.assertEqual(roster.lane_ids, ("c", "b"))
         self.assertTrue(roster.problem)
 
-    def test_spawn_verify_rows_dispatches_unwindowed_or_to_the_patched_seam(self):
-        from unittest import mock
+    def test_kpi_reads_unwindowed_per_stream_or_factory(self):
+        from factonio import ledger
+        from factonio.metrics.kpi import event_histories
 
-        from factonio import metrics
-        from factonio.metrics.kpi import _spawn_verify_rows
-
-        trail_db = Path("/nonexistent/trail.db")
-        mech = {"blackbox_mode": "mechanical_only", "verify_code_task_id": "d1", "branch": "b", "base_branch": "m",
-                "head_sha": SHA, "mechanical_checks_receipt": GOOD_RECEIPT}
-        row = {"decision": "spawn_verify", "evidence": mech}
-        for stream, db, superseded in ((None, trail_db, None), ("w", None, False)):
-            query = dict(workstream=stream, since=None, db_path=db, include_superseded=superseded, phase="verify")
-            args = dict(workstream=stream, since=None, trail_db=db, include_superseded=superseded)
-            with mock.patch.object(metrics, "query_decisions_by_name", return_value=[row]) as by_name:
-                rows = _spawn_verify_rows(**args)
-                self.assertEqual(rows, [row])
-                by_name.assert_called_once_with("spawn_verify", **query)
-            with mock.patch.object(metrics, "query_decisions", return_value=[dict(row, decision="note"), row]) as seam, \
-                    mock.patch.object(metrics, "query_decisions_by_name") as by_name:
-                self.assertEqual(_spawn_verify_rows(**args), [row])
-                seam.assert_called_once_with(limit=500, **query)
-                by_name.assert_not_called()
+        with isolated_hermes_home(fresh=True):
+            first = ledger.append("w", lambda _: [ledger.New("note.recorded", "worker", {"text": "first"})])[0]
+            more = ledger.append("w", lambda _: [ledger.New("note.recorded", "worker", {"text": "next"}) for _ in range(600)])
+            for stream in (None, "w"):
+                self.assertEqual(event_histories(stream), {"w": [first, *more]})
 
 
 class TestUnitRetryClosureHardening(unittest.TestCase):

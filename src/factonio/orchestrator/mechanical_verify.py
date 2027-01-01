@@ -31,7 +31,7 @@ from ..repos.journey_acceptance import journey_acceptances
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from .. import ledger
 from ..ledger import checks
-from ..trail import LiveCheckTracker, notify_written, scrub_public
+from ..trail import LiveCheckTracker, scrub_public
 from ..foundation.validators import (
     DIFF_EVIDENCE_KEY, is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug,
 )
@@ -166,7 +166,6 @@ def mv_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional
         why=f"Mechanical Verification {receipt['status']} for {target} at {receipt['head_sha'][:12]}",
     )
     row = checks.summary(event)
-    notify_written(row)
     if receipt.get("owner_check"):
         from .command_questions import stopped
         stopped(row)
@@ -413,7 +412,7 @@ def run_mechanical_verify(
     policy / unit.
 
     While it runs, a barrier-safe live progress snapshot (`trail.LiveCheckTracker`: check_group states, per-hook status and
-    timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
+    timings) is published for live progress and always removed in a ``finally``; the receipt records the overall,
     CI pre-gate, Mechanical Checks, formal and per-hook wall ``duration_s`` (plus hook ``timeout_s``).
     """
     validate_workstream_slug(workstream)

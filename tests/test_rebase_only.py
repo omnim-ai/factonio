@@ -221,7 +221,8 @@ class TestRebaseOnlyBudget(_Case):
             fmt = "--format=%an%n%ae%n%ad%n%cn%n%cd%n%B"
             self.assertEqual(_git(fx.origin, "log", fmt, f"{base}..{new}"), _git(fx.origin, "log", fmt, f"{fx.root}..{fx.head}"))
             self.assertEqual((retries(), _git(fx.local, "status", "--porcelain"), _git(fx.local, "rev-parse", "HEAD")), before)
-            self.assertEqual((before[0], _trail_rows("spawn_build"), _trail_rows("spawn_assessment")), (4, [], []))
+            from tests._recorded import spawned_builds
+            self.assertEqual((before[0], spawned_builds(WS), _trail_rows("spawn_assessment")), (4, [], []))
             self.assertTrue(spawn_build_card(REPO, WS, "fix and rebase", "fix", unit="u1")["ok"])
             self.assertEqual(retries(), 5)
 

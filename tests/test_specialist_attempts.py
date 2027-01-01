@@ -642,7 +642,7 @@ class TestControllingAttemptGates(_Home):
         from factonio.config.config import list_repos
         from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
         from factonio.repos import specialist_gate as sg
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from factonio.ledger import page_snapshot
 
         cards = self.round()
         from tests._landing import landing
@@ -651,9 +651,9 @@ class TestControllingAttemptGates(_Home):
         rerun("sdk")
         kanban = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         assert kanban is not None
-        with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kanban) as kconn:
+        with page_snapshot(), closing(kanban) as kconn:
             request = {"repo": REPO, "target": CHANGE, "change_id": 21, "live_head": None, "target_base": None, "landed": True}
-            review = sg.specialist_reviews({"u": request}, list_repos(), trail_conn=tconn, kanban_conn=kconn)["u"]
+            review = sg.specialist_reviews({"u": request}, list_repos(), kanban_conn=kconn)["u"]
         sdk = row_of(review, "sdk")
         self.assertEqual((review["state"], sdk["card_id"], sdk["state"], sdk["controlling_attempt"]),
                          ("pass", cards["sdk"], "pass", 1))
@@ -672,7 +672,7 @@ class TestControllingAttemptGates(_Home):
                 evidence={"change_id": 21, "head_sha": SHA, **saved})
         rerun("sdk")
         req = dict(repo=REPO, target=CHANGE, change_id=21, landed=True)
-        review = sg.specialist_reviews({"change": req}, list_repos(), trail_conn=None, kanban_conn=None)["change"]
+        review = sg.specialist_reviews({"change": req}, list_repos(), kanban_conn=None)["change"]
         self.assertEqual([(r["card_id"], r["action"]) for r in review["reviewers"] if r["id"] == "sdk"],
                          [(two["sdk"], None), (one["sdk"], None)])
 
@@ -899,7 +899,7 @@ class TestStatusCli(_Home):
 
     def test_the_append_order_and_not_the_clock_picks_the_governing_round(self):
         self.round(sdk="reject", unit="one")
-        with mock.patch("factonio.trail.decisions.now_iso", return_value="2001-01-01T00:00:00Z"):
+        with mock.patch("factonio.ledger.store.now_iso", return_value="2001-01-01T00:00:00.000000Z"):
             self.round(unit="one")
         older, newer = (r["id"] for r in rounds())
         self.assertEqual(self._status("--workstream", "t-sp", "--unit", "one")["specialist_review"]["round"]["id"], newer)

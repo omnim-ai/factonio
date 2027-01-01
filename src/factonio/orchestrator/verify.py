@@ -20,7 +20,6 @@ from ..foundation.store_kanban import (
     require_reasoning_effort_support,
     resolve_calling_session_id,
 )
-from .. import trail
 from ..trail import scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
@@ -183,11 +182,6 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
     proven = bool(stamps[0]) and mapping_or_empty((gate or {}).get("receipt")).get("harness_present") is True
     hint_section, harness_section = verify_harness_hint(repo_path, local, run_hint, proven, zero)
     journeys = format_journey_section(repo_path)
-    target_why = (
-        f"Local branch {local['branch']} (base {local['base_branch']}) at {local['head_sha'][:12]}"
-        if local
-        else f"PR #{pr} opened" + (f" at {head_sha[:12]}" if head_sha else "")
-    )
     return {
         "workstream": workstream,
         "slug": str(repo["slug"]),
@@ -205,7 +199,6 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
         "harness_path": str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None,
-        "target_why": target_why,
         "unit": unit,
         "round": verify_round_inputs(workstream, board, unit),
         "mv_stamps": stamps,
@@ -233,9 +226,8 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
     }
 
 
-def record_spawn_verify(ctx: dict[str, Any], conn: Any, *, why: str, evidence: dict[str, Any]) -> dict[str, Any]:
-    """Record the round's durable receipt and return its evidence: a Trail that refuses it fails the round (an ordinary
-    round's Cards roll back). A Behavior Check without its assigned contract, or the reverse, is refused the same way."""
+def record_spawn_verify(ctx: dict[str, Any], conn: Any, *, evidence: dict[str, Any]) -> dict[str, Any]:
+    """Admit the round and its assigned checks together; failure rolls back the ordinary round's Cards."""
     contract = ctx["contract"]
     recorded = {"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("mv_evidence", {}),
                 "harness_present": ctx["harness_present"],
@@ -257,18 +249,6 @@ def record_spawn_verify(ctx: dict[str, Any], conn: Any, *, why: str, evidence: d
     board = board_id(ctx["board"])
     ctx["delivery"] = ledger.append(ctx["workstream"], lambda events: admit(
         events, data, board=board, cards=round_lane_ids(recorded), automatic=ctx.get("resume_of") is not None))[-1]
-    # Specialist reruns, Mechanical Verification and merge-only freshness still use this Trail position.
-    trail.log_decision(
-        "spawn_verify",
-        workstream=ctx["workstream"],
-        repo_slug=ctx["slug"],
-        phase="verify",
-        card_id=ctx["impl_card_id"] or "",
-        why=why,
-        evidence=recorded,
-        result="spawned",
-        row_id=ctx["provenance"]["round_id"],
-    )
     return recorded
 
 
@@ -326,7 +306,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
                 bb_id = create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']}", body=bb_body,
                                            skill="factonio:verify-behavior", model=behavior_lane_model,
                                            lane="behavior")
-            created = record_spawn_verify(ctx, conn, why=ctx["target_why"], evidence={
+            created = record_spawn_verify(ctx, conn, evidence={
                 **verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **blackbox_fields(bb_id, receipt),
                 **diff_mode, **review_key_evidence(ctx, policy), **specialist_round(ctx, conn, specialists),
             })
@@ -439,8 +419,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
             lane_ids = [lane[k] for lane in lanes for k in LANE_ID_KEYS if lane[k]]
             first, behavior = lanes[0], lanes[-1]
             behavior_id = behavior["verify_behavior_task_id"]
-            created = record_spawn_verify(ctx, conn, why=ctx["target_why"] + f"; high-rigor panel {panel_id} "
-                                          f"({', '.join(panel['vendors'])})", evidence={
+            created = record_spawn_verify(ctx, conn, evidence={
                 **verify_task_ids(first["verify_code_task_id"], behavior_id),
                 **verify_models(first["code_model"], behavior["behavior_model"]),
                 **blackbox_fields(behavior_id, None),
@@ -537,6 +516,8 @@ def spawn_verification_pair(
     Verification and the Card instructions check that commit, never the branch tip).
     """
     validate_workstream_slug(workstream)
+    from .pause_history import require_writable
+    require_writable(workstream)
     require_known_state(workstream, board)
     clean_unit = meant_unit(workstream, unit)
     require_supplied_unit_stamp(clean_unit, workstream, run_hint)
@@ -548,7 +529,7 @@ def spawn_verification_pair(
     if local is not None and resume_of is not None:  # the owner's resume verifies the recorded commit, not the tip
         local = {**local, "exact_commit": "true"}
     slug = str(repo["slug"])
-    round_id = None if mechanical_only else trail.new_decision_id()
+    round_id = None if mechanical_only else f"d_{uuid.uuid4().hex[:12]}"
     reviewers = policy_reviewers(repo)
     effective_rigor = resolve_rigor(repo_slug=slug, override=rigor)
     if fast_path is not None:

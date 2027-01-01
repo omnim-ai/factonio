@@ -33,8 +33,7 @@ from .. import ledger
 from ..ledger import checks, closures
 from ..ledger.builds import Attempt, builds
 from ..ledger.changes import standing_closes
-from ..trail.pause import require_writable
-from ..trail.store import store_errors
+from ..trail.common import store_errors
 from ..verification.review_record import assigned_check
 from ..verification.pause import (
     HOLD_RELEASED_RESULT,
@@ -66,9 +65,10 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
+from ..trail.pause import repo_slug
 from .pause_owner import (
     archived_refusal, canonical_repo, closed_changes, decision_why, landed_changes, pending_decisions, preflight, published_changes,
-    commit_hold, refused, repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
+    commit_hold, refused, reported_pending, row_evidence, sent_restacks, unknown_workstream,
 )
 
 def _pending_decisions(workstream: str, board: Optional[str]) -> int:
@@ -358,7 +358,6 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "owner",
     if refusal is not None:
         return refusal
     with board_errors(workstream), resume_lock(board, workstream):
-        require_writable(workstream)  # every branch, before any read: a Trail that takes no write is unknown
         if unread := look(workstream, lambda state: state == "closed"):  # reopened since, it needs its review after all
             raise CardStateUnknown(unread.strip(), workstream)
         return _resume(workstream, clean_why, actor, board)

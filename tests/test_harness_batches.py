@@ -100,7 +100,7 @@ class _Checkout:
 
 @contextlib.contextmanager
 def _checkout() -> Iterator[_Checkout]:
-    with isolated_hermes_home() as home:
+    with isolated_hermes_home(fresh=True) as home:
         checkout = _Checkout(home)
         with mock.patch.object(ha, "load_approval_record",
                                side_effect=lambda _key, digest, _commands: ha.select_grant(checkout.grants, digest)):

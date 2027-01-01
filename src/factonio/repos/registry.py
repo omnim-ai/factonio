@@ -87,7 +87,7 @@ class RepoNotFoundError(LookupError):
 
 
 class RegistryUnavailableError(RuntimeError):
-    """The registry or `trail.db` could not be read or written (HTTP ``503``); the registry is left unchanged."""
+    """The registry or ledger could not be read or written (HTTP ``503``); the registry is left unchanged."""
 
 
 _UNSET: Any = object()
@@ -617,8 +617,7 @@ def update_repo(
     on ``None`` / ``"inherit"`` (``""`` raises); ``generated_rebuild_command`` clears only on ``None``; the
     owner-only opt-ins ``o11y_check`` / ``flag_audit`` never clear (only ``off`` / ``on``; ``None`` raises).
 
-    Every successful write appends one immutable ``update_repo`` `trail.db` row naming the changed fields and
-    ``actor`` (``human`` Dashboard, ``cli``, ``orchestrator`` agent tool); values are never recorded.
+    The ledger records the caller and changed field names. Owner policies have their own decision receipts.
     """
     found = get_repo(slug_or_full)
     if found is None:
@@ -668,13 +667,6 @@ def update_repo(
         repos[slug] = entry
         save_settings({"repos": repos})
 
-    from ..trail import record_transition
-
-    other = sorted(validated.keys() - OWNER_ONLY_REPO_FIELDS)
-    if other:
-        record_transition("update_repo", repo_slug=slug, phase="gate", actor=actor,
-                          why=f"Updated repository settings: {', '.join(other)}",
-                          evidence={"updated_fields": other, "repo": entry.get("repo")}, result="updated")
     return {"ok": True, "repo": entry, "updated_fields": sorted(validated)}
 
 
@@ -684,6 +676,12 @@ def _record_settings(slug: str, base: dict[str, Any], entry: dict[str, Any], fie
     policies = fields.keys() & OWNER_ONLY_REPO_FIELDS
     if policies and (actor not in ("cli", "human") or in_worker_context()):
         raise ValueError("Only the owner can change Repository policy.")
+    changed = sorted(name for name in fields.keys() - policies if base.get(name) != entry.get(name))
+    if changed:
+        from .. import ledger
+        who = "worker" if in_worker_context() else "owner" if actor in ("cli", "human") else actor
+        data = dict(kind="update_repo", updated_fields=changed)
+        ledger.append(f"repo:{slug}", lambda _: [ledger.New("observation.recorded", who, data)])
     for name in sorted(policies):
         old, new = base.get(name), entry.get(name)
         if old != new:

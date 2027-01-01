@@ -838,10 +838,11 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
         run = harness_cli()
         with isolated_hermes_home() as home:
             repo, marks = self._repo(home)
-            store = home / "plugin-data" / "factonio" / "ledger.db"
+            from factonio import ledger
+            before = ledger.histories(tuple(ledger.TYPES))
             with mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": "t_worker"}):
                 code, out, err = run("harness", "approve", str(repo), "--json")
-            self.assertEqual((code, json.loads(out)["ok"], store.exists()), (1, False, False))
+            self.assertEqual((code, json.loads(out)["ok"], ledger.histories(tuple(ledger.TYPES))), (1, False, before))
             self.assertIn("owner-only", json.loads(out)["error"])
             code, out, _ = run("harness", "approve", str(repo))
             self.assertEqual(code, 0, out)
@@ -866,6 +867,8 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, marks = self._repo(home)
+            from factonio import ledger
+            before = ledger.histories(tuple(ledger.TYPES))
             ctx = _FakeCtx()
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
@@ -888,7 +891,7 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
             res = json.loads(tool["handler"]({"action": "check", "repo": str(repo), "run_hooks": True}))
             self.assertFalse(res["ok"])
             self.assertEqual((list(marks.iterdir()), list(fresh.iterdir())), ([], []))
-            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
+            self.assertEqual(ledger.histories(tuple(ledger.TYPES)), before)
 
 
 class TestHumanCliPrinters(unittest.TestCase):
@@ -977,7 +980,7 @@ class TestHumanCliPrinters(unittest.TestCase):
             "Stop-the-line issues outside --label filter (included): #7, #11",
             "WARNING: open issues exceeded the enumeration safety cap; automation is blocked for every issue.",
             "WARNING: open pull requests exceeded the enumeration safety cap; automation is blocked for every issue.",
-            "Logged issue_intake_triage to trail.db (d_123).",
+            "Recorded issue triage (d_123).",
         ])
 
     def test_issues_empty_counts_and_custom_pr_dedup_reason(self):

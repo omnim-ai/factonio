@@ -65,7 +65,7 @@ def select(b: Board, *ids: str) -> tuple[ReviewTarget, Any, list[dict[str, Any]]
     ledger = fl.build_findings_ledger(tasks, b["runs"], [], unit=b["unit"])
     return ra.select_findings(FindingFacts(
         repo=b.get("entry", ENTRY), workstream=WS, unit=b["unit"], tasks=tasks, runs=b["runs"], rounds=b["rounds"],
-        reviewers=b["reviewers"], identities=b["identities"], ledger=ledger, restricted_names=[]), ids)
+        reviewers=b["reviewers"], ledger=ledger, restricted_names=[]), ids)
 
 
 def task(b: Board, cid: str) -> dict[str, Any]:

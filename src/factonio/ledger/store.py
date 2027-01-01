@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import stat
 import time
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager, nullcontext
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,8 +21,10 @@ from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ..foundation import store_kanban as board
 from ..foundation.shared_reads import lock_store
-from ..foundation.store_kanban import get_root_hermes_home_path, sqlite_problem
+from ..foundation.store_kanban import get_root_hermes_home_path, sqlite_entry_problem, sqlite_problem
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKER_PROFILE, scrub_public
 from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, now_iso
 from .events import Cause, EVENT_VERSION, PREVIOUS, TYPES as TYPES, Event, New, check_stream, decode, encode
 
@@ -48,9 +52,13 @@ DAMAGED_RECORD = "An entry in Factonio's record (ledger.db) cannot be read. Noth
 class LedgerUnavailable(StateUnknown):
     """The ledger cannot establish or save the facts."""
 
+    damaged = False
+
 
 class _Damaged(LedgerUnavailable):
     """The contents are invalid, not merely inaccessible or from a different version."""
+
+    damaged = True
 
 
 class KeyReused(ValueError):
@@ -67,8 +75,41 @@ def _exists(path: Path) -> bool:
     except FileNotFoundError:
         return False
     if not stat.S_ISREG(info.st_mode):
-        raise LedgerUnavailable("Expected a regular ledger file.")
+        kind = "a symlink" if stat.S_ISLNK(info.st_mode) else "not a regular file"
+        raise LedgerUnavailable(f"Expected a regular ledger file. {path.name} is {kind}.")
     return True
+
+
+class NotReady(LedgerUnavailable):
+    """Nobody has switched yet, or the ledger was lost. The message says what the owner does about it."""
+
+
+def _require_switched(path: Path) -> None:
+    try:
+        path.with_name("trail.db").lstat()
+    except FileNotFoundError:
+        return
+    raise NotReady("The old Trail is still in place. Stop work and run `hermes factonio ledger switch` in the owner's terminal.")
+
+
+def _require_unused(path: Path, *, used: bool) -> None:
+    if used or _has_cards() or any(_exists(path.with_name(path.name + s)) for s in ("-wal", "-shm", "-journal")):
+        raise NotReady("The event ledger is missing. Restore the newest checked backup from plugin-data/factonio/backups "
+                                "with `hermes factonio ledger restore <file>` in the owner's terminal.")
+
+
+def require_switched() -> None:
+    """Check the installation before dispatch. Domain handlers report their own store failures."""
+    try:
+        _require_switched(ledger_path())
+    except OSError as exc:
+        raise NotReady(f"{_problem(exc)} The switch could not be checked; nothing was written.") from None
+
+
+def require_ready() -> None:
+    """Probe the store, not every Workstream: a damaged event blocks only its dependents."""
+    with page_snapshot():
+        pass
 
 
 def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
@@ -76,8 +117,15 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True, timeout=_WAIT)
 
 
+_lent: ContextVar[tuple[Path, sqlite3.Connection] | None] = ContextVar("ledger_snapshot", default=None)
+
+
 @contextmanager
 def _snapshot(path: Path, *, backup_file: bool = False) -> Iterator[sqlite3.Connection]:
+    lent = _lent.get()
+    if not backup_file and lent and lent[0] == path:
+        yield lent[1]
+        return
     # Let the last connection to the live ledger clean up the WAL, even if it was a reader.
     with closing(_connect(path, readonly=backup_file)) as db:
         db.execute("PRAGMA query_only=ON")
@@ -102,7 +150,7 @@ def _initialize(path: Path) -> None:
 
 
 @contextmanager
-def _guard(*, create: bool = False, replace: bool = False) -> Iterator[Path | None]:
+def _guard(*, create: bool = False, replace: bool = False, switching: bool = False) -> Iterator[Path | None]:
     """Hold the same inode from before open through close. Only creating it and a restore exclude other opens."""
     try:
         path = ledger_path()
@@ -112,17 +160,22 @@ def _guard(*, create: bool = False, replace: bool = False) -> Iterator[Path | No
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             flags = os.O_RDWR | os.O_CREAT
         elif not _exists(path) and not _exists(marker):
+            _require_switched(path)
+            _require_unused(path, used=False)
             yield None
             return
         with os.fdopen(os.open(marker, flags | os.O_NOFOLLOW, 0o600), "rb") as guard:
             fd = guard.fileno()
-            lock_store(fd, exclusive=replace or not os.fstat(fd).st_size, deadline=time.monotonic() + _WAIT)
-            if not os.fstat(fd).st_size:
-                if not create and not replace and not _exists(path):
-                    yield None  # An unsuccessful first restore did not create a ledger.
+            # An empty guard is a home nobody used yet, or a first write that did not finish. Only who creates needs it alone.
+            lock_store(fd, exclusive=replace or create and not os.fstat(fd).st_size, deadline=time.monotonic() + _WAIT)
+            if not switching:
+                _require_switched(path)
+            if not replace and not _exists(path):
+                _require_unused(path, used=bool(os.fstat(fd).st_size))
+                if not create:
+                    yield None
                     return
-                if create and not _exists(path):
-                    _initialize(path)
+                _initialize(path)
             if not replace:
                 _private_files(path)
             if create:
@@ -153,9 +206,22 @@ def _mark_used(fd: int) -> None:
 
 
 def _private_files(path: Path) -> None:
+    if not os.access(path.parent, os.R_OK | os.W_OK | os.X_OK):
+        raise LedgerUnavailable("Check ledger file permissions. The directory is not readable and writable.")
+    if not os.access(path, os.R_OK | os.W_OK):
+        raise LedgerUnavailable("Check ledger file permissions. ledger.db is not readable and writable.")
     for suffix in ("", "-wal", "-shm", "-journal"):
+        entry = path.with_name(path.name + suffix)
+        if suffix:
+            # SQLite may have replaced the sidecar between stat and access. Reinspect
+            # a denial, but never accept a link or relax the private mode check.
+            problem, _ = sqlite_entry_problem(entry)
+            if problem == "missing":
+                continue
+            if problem:
+                raise LedgerUnavailable(f"{path.name} is {problem}")
         try:
-            info = path.with_name(path.name + suffix).lstat()
+            info = entry.lstat()
         except FileNotFoundError:
             if not suffix:
                 raise
@@ -194,8 +260,48 @@ def _history(rows: Iterable[tuple]) -> list[Event]:
     return result
 
 
+@contextmanager
+def held_history(stream: str) -> Iterator[list[Event]]:
+    """Exclude corrections until the board has committed the release of a saved wait."""
+    check_stream(stream)
+    with _guard() as path:
+        if path is None:
+            raise LedgerUnavailable("There is no recorded start.")
+        with closing(_connect(path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            _schema(db)
+            yield _events(db, stream)
+
+
+@contextmanager
+def page_snapshot() -> Iterator[sqlite3.Connection | None]:
+    """Lend the guarded, query-only snapshot used by page watermarks."""
+    with _guard() as path:
+        if path is None:
+            yield None
+        else:
+            with _snapshot(path) as db:
+                token = _lent.set((path, db))
+                try:
+                    yield db
+                finally:
+                    _lent.reset(token)
+
+
+def containing(event_id: str) -> dict[str, list[Event]]:
+    """Resolve a deep link without opening unrelated histories."""
+    with page_snapshot() as db:
+        if db is None:
+            return {}
+        row = db.execute("SELECT stream FROM events WHERE id=?", (event_id,)).fetchone()
+        return {row[0]: _events(db, row[0])} if row else {}
+
+
 def read(stream: str) -> list[Event]:
     check_stream(stream)
+    page = _page.get()
+    if page is not None and page[0] == ledger_path() and stream in page[2]:
+        return list(page[2][stream])
     with _guard() as path:
         if path is None:
             return []
@@ -217,12 +323,22 @@ def page_histories(types: tuple[str, ...], streams: dict[str, list[Event]]) -> I
         _page.reset(token)
 
 
-def histories(event_type: str | tuple[str, ...], *, unanswered_by: str | None = None) -> dict[str, list[Event]]:
-    """One snapshot of matching streams. Skip completed streams before decoding any history on a tick."""
+def _matches(rows: list[Event], types: tuple[str, ...], unanswered_by: str | None) -> bool:
+    if unanswered_by is None:
+        return any(e.type in types for e in rows)
+    withdrawn = "decision.withdrawn" if unanswered_by == "decision.made" else None
+    answered = {e.cause for e in rows if e.type in (unanswered_by, withdrawn)}
+    return any(e.type in types and e.id not in answered for e in rows)
+
+
+def histories(event_type: str | tuple[str, ...], *, unanswered_by: str | None = None,
+              damaged: set[str] | None = None) -> dict[str, list[Event]]:
+    """One snapshot of matching streams, without decoding finished ones. Only a report that collects ``damaged`` streams
+    may leave one out."""
     types = (event_type,) if isinstance(event_type, str) else event_type
     page = _page.get()
-    if page is not None and unanswered_by is None and page[1].issuperset(types) and page[0] == ledger_path():
-        return {name: rows for name, rows in page[2].items() if any(e.type in types for e in rows)}
+    if page is not None and page[1].issuperset(types) and page[0] == ledger_path():
+        return {name: rows for name, rows in page[2].items() if _matches(rows, types, unanswered_by)}
     with _guard() as path:
         if path is None:
             return {}
@@ -233,7 +349,55 @@ def histories(event_type: str | tuple[str, ...], *, unanswered_by: str | None = 
                               f"(SELECT stream FROM events WHERE type IN ({slots}) AND id NOT IN "
                               "(SELECT cause FROM events WHERE type IN (?, ?) AND cause IS NOT NULL)) "
                               "ORDER BY stream, seq", (*types, unanswered_by, withdrawn))
-            return {name: _history(group) for name, group in groupby(rows, key=lambda row: row[2])}
+            result = {}
+            for name, group in groupby(rows, key=lambda row: row[2]):
+                try:
+                    result[name] = _history(group)
+                except _Damaged:
+                    if damaged is None:
+                        raise
+                    damaged.add(name)
+            return result
+
+
+def delivery_histories(stream: str) -> dict[str, list[Event]]:
+    """One Workstream plus the histories behind cross-Workstream Change receipts.
+
+    Other streams can publish, land or close a Change. Keep their facts but not their
+    notes. Check sequence and cause in SQLite before leaving those rows out.
+    """
+    with page_snapshot() as db:
+        if db is None:
+            return {}
+        others = _delivery_facts(db, """SELECT stream FROM events WHERE stream<>? AND (
+            (type='action.requested' AND json_extract(data,'$.kind') IN ('publish','land','close_change'))
+            OR (type='observation.recorded' AND json_extract(data,'$.kind')='absorbed'))""", (stream,))
+        return {stream: _events(db, stream), **others}
+
+
+def review_histories(db: sqlite3.Connection | None) -> dict[str, list[Event]]:
+    """Who built, reviewed or published a Change in any Workstream, without the notes of the others."""
+    return {} if db is None else _delivery_facts(db, """SELECT stream FROM events WHERE type IN ('round.opened','attempt.reported')
+        OR (type='action.requested' AND json_extract(data,'$.kind')='publish')""", ())
+
+
+def _delivery_facts(db: sqlite3.Connection, related: str, params: tuple[str, ...]) -> dict[str, list[Event]]:
+    result: dict[str, list[Event]] = {}
+    rows = db.execute(f"""WITH ordered AS (
+        SELECT e.*, row_number() OVER (PARTITION BY stream ORDER BY seq) AS position
+        FROM events e WHERE stream IN ({related})
+    ), checked AS (SELECT e.*, (e.n=e.position AND (e.cause IS NULL OR EXISTS (
+        SELECT 1 FROM events c WHERE c.id=e.cause AND c.stream=e.stream AND c.seq<e.seq))) AS valid
+        FROM ordered e) SELECT * FROM checked WHERE type<>'note.recorded' OR NOT valid ORDER BY seq""", params)
+    try:
+        for row in rows:
+            if not row[-1]:
+                raise ValueError
+            event = decode(row[:-2])
+            result.setdefault(event.stream, []).append(event)
+    except (TypeError, ValueError, RecursionError):
+        raise _Damaged(DAMAGED_RECORD) from None
+    return result
 
 
 def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
@@ -248,6 +412,11 @@ def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
                                   "(SELECT cause FROM events WHERE type='decision.withdrawn' OR "
                                   "(type='decision.made' AND json_extract(data, '$.kind') IN ('plan','design','worker_question') AND cause IS NOT NULL))"))
 
+
+
+def key_used(key: str) -> bool:
+    with page_snapshot() as db:
+        return db is not None and db.execute("SELECT 1 FROM events WHERE key=?", (key,)).fetchone() is not None
 
 
 def new_id() -> str:
@@ -273,6 +442,19 @@ def commands(kinds: Iterable[str], streams: Iterable[str] | None = None) -> list
                 raise _Damaged("The event ledger contains an unreadable command.") from None
 
 
+def streams_with(held: str, told: Mapping[str, tuple[str, tuple[str, ...]]]) -> tuple[set[str], set[str]]:
+    """In one pass and without decoding a history: those with an event ``held``, and those with one of ``told``
+    (``{type: (field, values)}``) or with an unreadable event, which only a full read can refuse."""
+    found, given = "0", list[str]()
+    for kind, (field, values) in told.items():
+        found += f" OR type = ? AND json_extract(data, ?) IN ({','.join('?' for _ in values)})"
+        given += [kind, f"$.{field}", *values]
+    with page_snapshot() as db:
+        rows = [] if db is None else db.execute("SELECT stream, max(type = ?), max(CASE WHEN json_valid(data) THEN "
+                                                f"{found} ELSE 1 END) FROM events GROUP BY stream", (held, *given)).fetchall()
+    return {name for name, yes, _ in rows if yes}, {name for name, _, yes in rows if yes}
+
+
 def view_anchors(streams: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:
     """Closing a Workstream or recording its plan changes only that view."""
     with _guard() as path:
@@ -282,12 +464,12 @@ def view_anchors(streams: Iterable[str]) -> tuple[str | None, dict[str, str | No
             # The specialist projection rechecks the exact Change across Workstreams, including
             # publication links. A review of another Change need not evict every cached view.
             shared = db.execute("SELECT id FROM events e WHERE type NOT IN ('plan.submitted','plan.adopted',"
-                                "'request.accepted','round.opened','check.reported') "
+                                "'request.accepted','round.opened','check.reported','note.recorded') "
                                 "AND NOT (type='action.requested' AND json_extract(data,'$.kind') IN ('review_cards','specialist_card')) "
                                 "AND NOT (type='action.settled' AND EXISTS (SELECT 1 FROM events a WHERE a.id=e.cause "
                                 "AND json_extract(a.data,'$.kind') IN ('review_cards','specialist_card'))) "
                                 "AND NOT (cause IS NULL AND type IN "
-                                "('decision.made','observation.recorded') AND ifnull(json_extract(data,'$.kind'),'') IN ('done','gate')) "
+                                "('decision.made','observation.recorded') AND ifnull(json_extract(data,'$.kind'),'') IN ('done','gate','transition')) "
                                 "ORDER BY seq DESC LIMIT 1").fetchone()
             local = db.execute("SELECT value, (SELECT id FROM events WHERE stream=value ORDER BY n DESC LIMIT 1) "
                                "FROM json_each(?)", (json.dumps(list(streams)),))
@@ -311,7 +493,9 @@ def latest_id(*, attention: bool = False) -> str | None:
         if path is None:
             return None
         with _snapshot(path) as db:
-            row = db.execute("SELECT id FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+            # A local note moves the stream and history cursors, not the global attention clock.
+            scope = "WHERE type!='note.recorded' OR stream='factory' OR stream LIKE 'repo:%'" if attention else ""
+            row = db.execute(f"SELECT id FROM events {scope} ORDER BY seq DESC LIMIT 1").fetchone()
             if not row or not attention:
                 return str(row[0]) if row else None
             return _attention(db, str(row[0]))
@@ -595,3 +779,201 @@ def _quiescent(path: Path, db: sqlite3.Connection) -> Iterator[None]:
         db.rollback()
         db.execute("PRAGMA journal_mode=WAL")
         raise
+
+
+# Offline change of record. Never consult Card text or read rows from the retired Trail.
+def _cards(conn: sqlite3.Connection) -> Iterator[tuple[str, str]]:
+    yield from conn.execute("SELECT id, status FROM tasks WHERE assignee=? OR created_by=?", (WORKER_PROFILE, PLUGIN_ID))
+
+
+@contextmanager
+def _boards() -> Iterator[dict[str, sqlite3.Connection]]:
+    """The ledger is home-wide. Changing the selected board must not hide work or reset the cutoff."""
+    with ExitStack() as stack:
+        result = {}
+        for slug in (None, *board.board_slugs()):
+            key = board.board_id(slug)
+            if key in result:
+                continue
+            conn = board.open_kanban_ro(board.resolve_kanban_db_path(slug), strict=True, whole_board=True)
+            if conn is not None:
+                stack.enter_context(closing(conn))
+                stack.enter_context(board.read_snapshot(conn))
+                result[key] = conn
+        yield result
+
+
+def _has_cards() -> bool:
+    with _boards() as boards:
+        return any(next(_cards(conn), None) is not None for conn in boards.values())
+
+
+def _era(first: Event) -> Event | None:
+    return first if first.type == "decision.made" and first.data["kind"] == "new_era" else None
+
+
+def current_era() -> Event | None:
+    # Never decode another stream to decide which Cards belong to this board.
+    with page_snapshot() as db:
+        if db is None:
+            return None
+        row = db.execute("SELECT * FROM events WHERE seq=1 AND stream='factory' AND type='decision.made'").fetchone()
+        return _era(_history([row])[0]) if row else None
+
+
+def _check_db(conn: sqlite3.Connection) -> None:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone() or conn.execute(
+            "PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise LedgerUnavailable("A database did not pass the switch integrity check.")
+
+
+def _save_database(conn: sqlite3.Connection, target: Path) -> None:
+    target.touch(mode=0o600, exist_ok=False)
+    with closing(_connect(target)) as dest:
+        conn.backup(dest)
+        dest.execute("PRAGMA journal_mode=DELETE")
+        _check_db(dest)
+
+
+def _checked_restore(source: Path, target: Path) -> None:
+    shutil.copyfile(source, target)
+    target.chmod(0o600)
+    if not filecmp.cmp(source, target, shallow=False):
+        raise LedgerUnavailable("The restored file differs from its backup.")
+    if target.suffix == ".db":
+        with closing(_connect(target, readonly=True)) as restored:
+            _check_db(restored)
+
+
+@dataclass
+class Cutoff:
+    live: Path
+    primary: str
+    boards: dict[str, sqlite3.Connection]
+    histories: dict[str, list[Event]]
+    first: Event | None
+
+    @property
+    def trail(self) -> Path:
+        return self.live.with_name("trail.db")
+
+    def active(self) -> list[str]:
+        """What is not finished, as the owner knows it: a paused Workstream is one Card that only holds the others."""
+        rows = [row for conn in self.boards.values() for row in conn.execute(
+            "SELECT title, id, status FROM tasks WHERE assignee=? OR created_by=?", (WORKER_PROFILE, PLUGIN_ID))]
+        return [f"{scrub_public(title)} (Card {card})" for title, card, status in rows if status not in INACTIVE_CARD_STATUSES]
+
+    def _backup(self, folder: Path) -> None:
+        folder.mkdir(mode=0o700)
+        with closing(_connect(self.trail, readonly=True)) as old:
+            _save_database(old, folder / self.trail.name)
+        for key, conn in self.boards.items():
+            _save_database(conn, folder / ("kanban.db" if key == self.primary else f"kanban-{key}.db"))
+        if _exists(self.live):
+            _copy(self.live, folder / self.live.name)
+        registry = self.live.with_name("repos.json")
+        if _exists(registry):
+            shutil.copyfile(registry, folder / registry.name)
+        with TemporaryDirectory(dir=folder.parent) as empty:
+            for source in folder.iterdir():
+                _checked_restore(source, Path(empty) / source.name)
+
+    def _prepare(self, decision: New) -> Event:
+        with TemporaryDirectory(dir=self.live.parent) as temp:
+            staged = Path(temp) / self.live.name
+            self._backup(Path(temp) / "backup")
+            _initialize(staged)
+            with closing(_connect(staged)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                [first] = _write(db, "factory", set(), [decision])
+            _no_sidecars(staged)
+            folder = self.live.parent / f"switch-{first.id}"
+            folder.mkdir(mode=0o700)
+            (Path(temp) / "backup").rename(folder / "backup")
+            with _current(self.live, replace=True) as prior:
+                if prior is None and _exists(self.live):
+                    raise LedgerUnavailable("The previous ledger cannot be read.")
+                staged.replace(self.live)
+            return first
+
+    def commit(self, decision: New) -> dict[str, str]:
+        if decision.data["option"] == "switch-back":
+            return self._switch_back(decision)
+        # Interrupted before: go on from there, or prepare again if the board or a setting has changed since.
+        first = self.first if self.first and self.first.data["digest"] == decision.data["digest"] else self._prepare(decision)
+        folder = self.live.parent / f"switch-{first.id}"
+        backup, archive = folder / "backup", folder / self.trail.name
+        if not _exists(backup / self.trail.name) or _exists(archive):
+            raise LedgerUnavailable("Check the switch backup and archive before continuing.")
+        if self.trail.stat().st_mode & 0o222:
+            with closing(_connect(self.trail)) as old:
+                old.execute("PRAGMA journal_mode=DELETE")
+                old.execute("BEGIN EXCLUSIVE")
+                _no_sidecars(self.trail)
+                self.trail.chmod(0o400)
+        self.trail.rename(archive)
+        return {"archive": str(archive), "backup": str(backup)}
+
+    def _switch_back(self, decision: New) -> dict[str, str]:
+        assert self.first
+        folder = self.live.parent / f"switch-{self.first.id}"
+        saved = self.live.with_name(f"replaced-{new_id()}.db")
+        with TemporaryDirectory(dir=self.live.parent) as temp:
+            restored = Path(temp) / self.trail.name
+            _checked_restore(folder / self.trail.name, restored)
+            _copy(self.live, saved)
+            with closing(_connect(saved)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                _write(db, "factory", {e.id for e in self.histories["factory"]}, [decision])
+            prior = folder / "backup" / self.live.name
+            staged = Path(temp) / self.live.name
+            if _exists(prior):
+                _copy(prior, staged, restore=True)
+            with _current(self.live, replace=True) as current:
+                if current is None:
+                    raise LedgerUnavailable("The current ledger cannot be read.")
+                if not _exists(self.trail):
+                    restored.rename(self.trail)
+                if staged.exists():
+                    staged.replace(self.live)
+                else:
+                    self.live.unlink()
+        return {"replaced": str(saved)}
+
+
+def _require_archive(live: Path, first: Event | None, old: bool) -> None:
+    if not first:
+        raise LedgerUnavailable("There is no completed switch to take back.")
+    archive = live.parent / f"switch-{first.id}" / "trail.db"
+    if not _exists(archive) or archive.stat().st_mode & 0o222:
+        raise LedgerUnavailable("Cannot verify the read-only Trail archive.")
+    if old:  # Interrupted between returning the Trail and retiring the ledger. Never overwrite new work.
+        trail = live.with_name("trail.db")
+        _no_sidecars(trail)
+        if not filecmp.cmp(archive, trail, shallow=False):
+            raise LedgerUnavailable("The returned Trail has changed. Check the backup before continuing.")
+
+
+@contextmanager
+def locked(action: str) -> Iterator[Cutoff]:
+    with _guard(replace=True, switching=True) as live:
+        assert live is not None
+        old = _exists(live.with_name("trail.db"))
+        histories = {}
+        if _exists(live):
+            _private_files(live)
+            with _snapshot(live) as db:
+                _check_db(db)
+                histories = {name: _events(db, name) for name, in db.execute("SELECT DISTINCT stream FROM events")}
+        else:
+            _no_sidecars(live)
+        first = _era(histories["factory"][0]) if "factory" in histories else None
+        if action == "switch" and not old:
+            raise LedgerUnavailable("Already switched." if first else "No old Trail. This installation needs no switch.")
+        if action == "switch-back":
+            _require_archive(live, first, old)
+        with _boards() as boards:
+            primary = board.board_id()
+            if primary not in boards:
+                raise LedgerUnavailable("Cannot switch without the board.")
+            yield Cutoff(live, primary, boards, histories, first)

@@ -68,10 +68,10 @@ def locations(code: Path, home: Path) -> dict[str, str]:
     from dashboard import plugin_api
     from factonio.config.config import repos_store_file
     from factonio.foundation.store_kanban import resolve_kanban_db_path
-    from factonio.trail.store import trail_db_path
+    from factonio.ledger import ledger_path
 
     found = {"factonio": (factonio.__file__, code), "dashboard": (plugin_api.__file__, code),
-             "board": (resolve_kanban_db_path(), home), "trail": (trail_db_path(), home),
+             "board": (resolve_kanban_db_path(), home), "ledger": (ledger_path(), home),
              "registry": (repos_store_file(), home), "cache": (os.environ["XDG_CACHE_HOME"], home),
              "temporary": (tempfile.gettempdir(), home)}
     for name, (path, root) in found.items():
@@ -220,6 +220,24 @@ def pages(http: Any, query: str) -> list[dict[str, Any]]:
         before = f"&before={quote(cursor, safe='')}"
 
 
+def separate_reviews(details: dict[str, Any]) -> bool:
+    """The same Change and head in two Workstreams: the one without a review must not borrow the other's."""
+    reviewed, waiting = set(), set()
+    for name, detail in details.items():
+        for unit in detail["units"]:
+            review = unit["specialist_review"]
+            if not review or not unit.get("change"):
+                continue
+            target = unit["key"], unit["change"]["head_sha"]
+            if current := review["round"]:
+                if current["workstream"] != name:
+                    return False
+                reviewed.add(target)
+            elif review["state"] == "blocked":
+                waiting.add(target)
+    return bool(reviewed & waiting)
+
+
 def control(expected: dict[str, Any]) -> dict[str, Any]:
     """Untimed, from an empty cache: both request bodies, every page, session membership, the Inbox totals, details
     of the first Workstreams (every scenario turn) and the error envelopes."""
@@ -246,7 +264,7 @@ def control(expected: dict[str, Any]) -> dict[str, Any]:
             "pages": len(names) == len(set(names)) == expected["workstreams"],
             "focus": len(focused) == expected["focus"], "session": {r["workstream"] for r in session} == focused,
             "errors": statuses == [422, 404], "attention": bool(bodies["inbox"].get("items")),
-            "cross_workstream": any(r["round"] and r["round"]["workstream"] != name for name, r in owned),
+            "cross_workstream": separate_reviews(details),
             "private_text_withheld": "/home/synthetic" not in json.dumps(details)}}
 
 

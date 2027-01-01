@@ -316,7 +316,7 @@ def scan_stuck_cards(
     try:
         with closing(conn):
             rows, activity = _load_watched_cards(conn, assignee)
-            opts["unit_retries"] = _blocked_unit_retries(db_path, rows, assignee)
+            opts["unit_retries"] = _blocked_unit_retries(rows)
             for row in rows:
                 _evaluate_card(dict(row), activity, opts, findings, ambiguous)
     except sqlite3.Error as exc:
@@ -338,7 +338,7 @@ def scan_stuck_cards(
     return [scrub_public(f) for f in findings]
 
 
-def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, Optional[int]]:
+def _blocked_unit_retries(rows: list[Any]) -> dict[Any, Optional[int]]:
     """Join blocked ids to admitted Builds. One unreadable history cannot hide another Unit's charge."""
     from .. import ledger
 
@@ -356,7 +356,7 @@ def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict
             continue
         for entry in charges.values():
             for i in ids.intersection(entry["card_ids"]):
-                out[i] = entry["retries"] if records.reruns is not None else None
+                out[i] = entry["retries"]
     return out
 
 

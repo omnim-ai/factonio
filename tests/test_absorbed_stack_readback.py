@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sqlite3
 import unittest
-from contextlib import closing
 from typing import Any, Callable, Optional
 from unittest import mock
 
@@ -157,22 +156,6 @@ def _set_card(task_id: str, column: str, value: str) -> None:
     with connect_closing() as conn:
         conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (value, task_id))
         conn.commit()
-
-
-def _rewrite(decision_id: str, columns: dict[str, str]) -> None:
-    """Simulated on-disk damage of one Trail row: the append-only guards are lifted only around the rewrite."""
-    from factonio.trail.store import resolve_db_path
-
-    assert set(columns) <= {"evidence_json", "repo_slug"}, columns
-    with closing(sqlite3.connect(resolve_db_path(None))) as conn, conn:
-        guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'"
-                              ).fetchall()
-        for name, _ in guards:
-            conn.execute(f'DROP TRIGGER "{name}"')
-        for column, value in columns.items():
-            conn.execute(f"UPDATE decisions SET {column} = ? WHERE id = ?", (value, decision_id))
-        for _, sql in guards:
-            conn.execute(sql)
 
 
 def _publication(evidence_json: Optional[str], *, decision: str = "publish_change", result: str = "published",

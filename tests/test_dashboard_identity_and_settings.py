@@ -1,4 +1,4 @@
-"""Dashboard package identity (no split `config`/`trail` locks), `_kanban_db()` resolution, and
+"""Dashboard package identity (shared config locks and Trail readers), `_kanban_db()` resolution, and
 atomic, lock-serialized `config.save_settings()` writes."""
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ class TestDashboardPackageIdentity(unittest.TestCase):
         self.assertIs(mod._config._REPOS_STORE_THREAD_LOCK, config._REPOS_STORE_THREAD_LOCK)
         self.assertIs(mod._config._REPOS_STORE_LOCK_STATE, config._REPOS_STORE_LOCK_STATE)
         self.assertIs(mod._config._SETTINGS_THREAD_LOCK, config._SETTINGS_THREAD_LOCK)
-        self.assertIs(mod._trail._INIT_LOCK, trail._INIT_LOCK)
+        self.assertIs(mod._trail.query_decisions, trail.query_decisions)
         self.assertIs(mod._repos.inspect_pr_gate, sys.modules["factonio.repos"].inspect_pr_gate)
         self.assertNotIn("factonio_dashboard_pkg", sys.modules)
 
@@ -116,7 +116,7 @@ class TestDashboardPackageIdentity(unittest.TestCase):
             mod = _load_plugin_api("factonio_test_identity_host")
             self.assertEqual(mod._PKG_NAME, f"{name}.src.factonio")
             self.assertIs(mod._config, sys.modules[f"{name}.src.factonio.config.config"])
-            self.assertIs(mod._trail._INIT_LOCK, sys.modules[f"{name}.src.factonio.trail"]._INIT_LOCK)
+            self.assertIs(mod._trail.query_decisions, sys.modules[f"{name}.src.factonio.trail"].query_decisions)
             self.assertNotIn("factonio", sys.modules)
 
     def test_path_keyed_fallback_only_for_a_different_checkout(self):
@@ -439,11 +439,10 @@ class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
                         add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False,
                                  inspect_remote=False)
                     self.assertEqual(store.read_bytes(), corrupt.encode("latin-1"))
-                    for route in ("/status", "/repos", "/repos/acme-app", "/models?repo=acme-app"):
+                    for route in ("/status", "/repos", "/repos/acme-app"):
                         res = client.get(f"/api/plugins/factonio{route}")
                         self.assertEqual(res.status_code, 503, (route, res.text))
                         self.assertNotIn(str(home), res.text)
-                    self.assertEqual(client.get("/api/plugins/factonio/models").status_code, 200)
             with mock.patch("factonio.setup.profile_setup._cmd_check", return_value={"name": "x", "ok": True, "detail": ""}):
                 res = client.get("/api/plugins/factonio/doctor")
             self.assertEqual(res.status_code, 200, res.text)
@@ -489,6 +488,7 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
             client = TestClient(app)
             base = "/api/plugins/factonio/repos/acme-svc/harness"
             store = home / "plugin-data" / "factonio" / "ledger.db"
+            before = store.read_bytes()
             status = client.get(f"{base}/approval").json()
             self.assertEqual((status["approved"], status["approval_key"], status["commands"]["hooks"]),
                              (False, "repo:acme-svc", ["true"]))
@@ -502,7 +502,7 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
                 with self.subTest(body=body):
                     self.assertEqual(client.post(f"{base}/approve", json=body).status_code, 422)
             stale = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": "b" * 64})
-            self.assertEqual((stale.status_code, stale.json()["detail"]["refused"], store.exists()), (409, True, False))
+            self.assertEqual((stale.status_code, stale.json()["detail"]["refused"], store.read_bytes()), (409, True, before))
             ok = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": live}).json()
             self.assertEqual((ok["approved"], ok["actor"], ok["digest"], ok["approved_digest"]),
                              (True, "human", live, live))
@@ -949,7 +949,7 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
 
 
 class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
-    """`GET /cards` scrubs its whole payload, `GET /metrics/history` errors are opaque, `panel_id` is strict."""
+    """The panel id is strict."""
 
     def _client(self):
         from fastapi import FastAPI
@@ -960,34 +960,6 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
         app = FastAPI()
         app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
         return plugin_api, TestClient(app)
-
-    def test_cards_scrubs_every_raw_kanban_field_and_keeps_ints(self):
-        tainted = "see /runs/x/hold-out/case.md"
-        card = {"id": "t_1", "title": tainted, "block_reason": tainted, "summary": tainted, "last_error": tainted,
-                "pr": {"repo": "o/r", "number": 7, "url": f"https://github.com/o/r/pull/7?{tainted}"},
-                "local_target": {"branch": tainted, "head_sha": "a" * 40}, "runs": 2, "duration": float("nan")}
-        payload = {"cards": [card], "counts": {"running": 1, "total": 3}, "arenas": [{"arena_id": "ar_1", "target": tainted}],
-                   "workstreams": {"ws": {"kind": "feature", "report_exists": False, "holdout_dir": "/x", "note": tainted}}}
-        with isolated_hermes_home():
-            api, client = self._client()
-            with mock.patch.object(api._metrics, "thread_cards", return_value=payload):
-                body = client.get("/api/plugins/factonio/cards").json()
-        self.assertNotIn("hold", json.dumps(body).lower())
-        self.assertEqual({k: body["cards"][0][k] for k in ("title", "block_reason", "summary", "last_error")},
-                         dict.fromkeys(("title", "block_reason", "summary", "last_error"), "[redacted]"))
-        self.assertEqual((body["cards"][0]["pr"]["url"], body["cards"][0]["local_target"]["branch"]), ("[redacted]", "[redacted]"))
-        self.assertEqual((body["counts"], body["cards"][0]["runs"], body["cards"][0]["duration"]), ({"running": 1, "total": 3}, 2, None))
-        self.assertEqual((body["arenas"][0]["target"], body["workstreams"]["ws"]), ("[redacted]", {"kind": "feature", "report_exists": False, "note": "[redacted]"}))
-
-    def test_metrics_history_failures_are_an_opaque_503(self):
-        import sqlite3
-
-        with isolated_hermes_home():
-            api, client = self._client()
-            for exc in (sqlite3.OperationalError("unable to open /home/u/.hermes/trail.db"), PermissionError("/secret/trail.db")):
-                with self.subTest(exc=type(exc).__name__), mock.patch.object(api._trail, "metrics_history_payload", side_effect=exc):
-                    r = client.get("/api/plugins/factonio/metrics/history")
-                    self.assertEqual((r.status_code, r.json()), (503, {"detail": "trail.db metric history unavailable"}))
 
     def test_panel_id_must_be_vp_and_lowercase_hex(self):
         with isolated_hermes_home():
@@ -1008,7 +980,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
 
     CAPABILITIES = ("arena_evaluate", "change_plan", "decide", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
-                    "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
+                    "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
                     "repo_settings", "rerun_specialist", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_question", "v2_recheck_blocker",
                     "v2_refresh", "v2_repos", "v2_resources", "v2_resources_write", "v2_trail", "v2_trail_decisions", "v2_work_active", "v2_work_all", "v2_work_done", "v2_work_done_review", "v2_workstreams",
@@ -1124,7 +1096,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         import sqlite3
         import time
 
-        from factonio import metrics, trail
+        from factonio import metrics
         from hermes_cli.kanban_db_connect import connect_closing
 
         with isolated_hermes_home() as home:
@@ -1146,9 +1118,9 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
             url, db = "/api/plugins/factonio/status", home / "kanban.db"
             healthy = client.get(url).json()["counts"]
             self.assertEqual((healthy["blocked"], healthy["unresolved_attention"]), (1, 0), "merged unit settles")
-            locked = mock.patch.object(trail, "landings", side_effect=sqlite3.OperationalError("database is locked"))
+            locked = mock.patch.object(metrics, "merged_prs_from_trail", side_effect=sqlite3.OperationalError("database is locked"))
             with locked:
-                self.assertEqual(metrics.status_counts(db)["unresolved_attention"], 1, "legacy read degrades")
+                self.assertIsNone(metrics.status_counts(db)["unresolved_attention"])
                 with self.assertRaises(sqlite3.OperationalError):
                     metrics.status_counts_or_raise(db)
             api._projection_memo.clear()
@@ -1156,11 +1128,12 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
             def fault_after_watermark(*args, **kwargs):
                 # Force a fresh nested read, not a count already proven by the sidebar snapshot.
-                with locked:
+                with mock.patch.object(metrics, "merged_prs_from_trail", side_effect=sqlite3.OperationalError("locked")):
                     return real(*args, **{**kwargs, "shares": None})
 
             with mock.patch.object(api._metrics, "status_counts_or_raise", side_effect=fault_after_watermark) as core:
-                self.assertEqual(client.get(url).status_code, 200)
+                with locked:
+                    self.assertEqual(client.get(url).status_code, 503)
             self.assertEqual(core.call_count, 1)
             with mock.patch.object(api._metrics, "status_counts_or_raise", wraps=real) as recovered:
                 self.assertEqual(client.get(url).json()["counts"], healthy)

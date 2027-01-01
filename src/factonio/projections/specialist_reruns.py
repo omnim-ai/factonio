@@ -80,8 +80,7 @@ def _budget_problem(facts: WorkstreamFacts, slug: str, unit: Optional[str], spen
     if inp is None or inp.repo is None or inp.decisions is None or inp.receipts is None:
         return UNKNOWN_RETRIES
     builds = unit_builds(inp.tasks, unit)
-    decision = bound_decision(inp.decisions, repo=inp.repo, workstream=facts.workstream, unit=unit, tasks=inp.tasks,
-                              runs=inp.runs) if builds else None
+    decision = bound_decision(inp.decisions, repo=inp.repo, workstream=facts.workstream, unit=unit) if builds else None
     refusal = rerun_availability(
         inp.tasks, unit, builds, inp.runs, inp.max_retries, decision, entry=spent.entries.get(unit), mode=inp.mode,
         amendment_done=amendment_done(inp.tasks, decision, facts.workstream, unit),

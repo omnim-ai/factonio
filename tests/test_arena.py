@@ -196,9 +196,9 @@ class TestDefineArena(unittest.TestCase):
             rows = _trail_rows("spawn_arena", workstream)
             self.assertEqual(len(rows), 1)
             ev = rows[0]["evidence"]
-            self.assertEqual(rows[0]["phase"], "define")
+            self.assertEqual(ev["target"], "define")
             self.assertEqual((ev["arena_id"], ev["judge_task_id"]), (arena_id, res["judge_task_id"]))
-            self.assertEqual(ev["candidate_task_ids"], res["candidate_task_ids"])
+            self.assertEqual([c["task_id"] for c in ev["candidates"]], res["candidate_task_ids"])
             self.assertTrue(ev["judge_cross_vendor"])
             # The tool result keeps `manifest_path`; the trail row never records the host path.
             self.assertNotIn("manifest_path", ev)
@@ -352,7 +352,7 @@ class TestEvaluateArena(unittest.TestCase):
             self.assertIn("Design the webhook retry policy.", _get_task(judge_id).body)
             manifest = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
             self.assertEqual(manifest["judge"]["task_id"], judge_id)
-            self.assertEqual(len(_trail_rows("spawn_arena_judge", res["workstream"])), 1)
+            self.assertEqual(len(_trail_rows("arena_judge", res["workstream"])), 1)
 
             again = evaluate_arena(arena_id=res["arena_id"], spawn_judge=True)
             self.assertFalse(again["spawned_judge"])
@@ -420,7 +420,7 @@ class TestArenaFixRound1(unittest.TestCase):
             self.assertEqual(manifest["judge"]["source"], "manifest")
             self.assertTrue(manifest["judge"]["cross_vendor"])
             self.assertTrue(manifest["strict_cross_vendor"])
-            ev_row = _trail_rows("spawn_arena_judge", res["workstream"])[0]["evidence"]
+            ev_row = _trail_rows("arena_judge", res["workstream"])[0]["evidence"]
             self.assertTrue(ev_row["strict_cross_vendor"])
             self.assertEqual(ev_row["judge_model"], GOOGLE_JUDGE)
 
@@ -433,7 +433,7 @@ class TestArenaFixRound1(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "shares vendor family anthropic"):
                 evaluate_arena(arena_id=res["arena_id"], spawn_judge=True, judge_model="anthropic/claude-haiku-4-5")
             self.assertEqual(_task_count(), 2)
-            self.assertEqual(_trail_rows("spawn_arena_judge", res["workstream"]), [])
+            self.assertEqual(_trail_rows("arena_judge", res["workstream"]), [])
             self.assertTrue(_manifest(res)["strict_cross_vendor"])
             self.assertEqual(_manifest(res)["judge"]["label"], GOOGLE_JUDGE)
 
@@ -611,7 +611,7 @@ class TestArenaFixRound2(unittest.TestCase):
     def _assert_no_deferred_judge(self, res: dict[str, Any], before: bytes) -> None:
         self.assertEqual(_task_count(), 2)
         self.assertEqual(Path(res["manifest_path"]).read_bytes(), before)
-        self.assertEqual(_trail_rows("spawn_arena_judge"), [])
+        self.assertEqual(_trail_rows("arena_judge"), [])
 
     def _assert_retry_spawns_full_judge(self, res: dict[str, Any]) -> None:
         from factonio.arena.arena import evaluate_arena
@@ -625,7 +625,7 @@ class TestArenaFixRound2(unittest.TestCase):
         self.assertEqual(manifest["judge"]["task_id"], ev["judge"]["task_id"])
         self.assertEqual(manifest["judge"]["label"], GOOGLE_JUDGE)
         self.assertTrue(manifest["strict_cross_vendor"])
-        rows = _trail_rows("spawn_arena_judge", res["workstream"])
+        rows = _trail_rows("arena_judge", res["workstream"])
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0]["evidence"]["strict_cross_vendor"])
 
@@ -823,18 +823,25 @@ class TestArenaDashboardSummaries(unittest.TestCase):
                 json.dumps({"arena_id": "ar_aaaaaaaaaa", "candidates": 5, "judge": 7}), encoding="utf-8")
             (arena_root / "not-an-arena").mkdir()
 
+            from factonio import ledger
             real_connect = sqlite_mod.connect
+            cutoff = ledger.ledger_path().as_uri() + "?mode=rw"
             calls: list[str] = []
+            statements: list[str] = []
 
             def counting(target: Any, *a: Any, **k: Any):
                 calls.append(str(target))
-                return real_connect(target, *a, **k)
+                conn = real_connect(target, *a, **k)
+                if str(target) == cutoff:
+                    conn.set_trace_callback(statements.append)
+                return conn
 
             with mock.patch.object(arena.sqlite3, "connect", counting):
                 out = list_arena_summaries(workstreams=["acme-svc-arena", "acme-svc-arena", "", "nobody"],
                                            db_path=home / "kanban.db")
-            self.assertEqual(len(calls), 1)
-            self.assertTrue(calls[0].endswith("?mode=ro"))
+            # The live ledger permits WAL cleanup, but the cutoff snapshot cannot write.
+            self.assertCountEqual(calls, [(home / "kanban.db").as_uri() + "?mode=ro", cutoff])
+            self.assertLess(statements.index("PRAGMA query_only=ON"), statements.index("BEGIN"))
             ids = [s["arena_id"] for s in out]
             self.assertEqual(ids[:2], [second["arena_id"], first["arena_id"]])
             self.assertNotIn("ar_deadbeef00", ids)
@@ -936,7 +943,7 @@ class TestArenaReasoningEffort(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "manifest judge reasoning_effort.*refusing to spawn"):
                 evaluate_arena(arena_id=res["arena_id"], spawn_judge=True)
             self.assertEqual(_task_count(), count)
-            self.assertEqual(_trail_rows("spawn_arena_judge", res["workstream"]), [])
+            self.assertEqual(_trail_rows("arena_judge", res["workstream"]), [])
 
     def test_tool_schema_accepts_member_effort(self):
         with isolated_hermes_home(stores=True):

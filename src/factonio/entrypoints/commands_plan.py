@@ -86,6 +86,25 @@ def handle_ledger(args: Any, as_json: bool, plugin_dir: Path) -> None:
         return
 
     display = sys.stderr if as_json else sys.stdout
+    if args.action in ("switch", "switch-back"):
+        from ..orchestrator.cutoff import checked, preview, describe
+        from ..orchestrator.decisions import confirmation, decide
+        from ..verification.decision_host import terms_digest
+
+        caller, _ = _require_owner("Switching the ledger", as_json)
+        switch_terms = preview(args.action)
+        fields = ("factory", "", args.action, "", terms_digest(switch_terms))
+        intent = confirmation(*fields)
+
+        def switch(typed: str) -> dict[str, Any]:
+            if not typed_prefix_verdict(typed, intent).allowed:
+                emit_error_and_exit("Only the owner can confirm with the exact code shown. Nothing changed.", as_json)
+            with checked(args.action, switch_terms) as state:
+                return decide(*fields, caller, typed=typed, command=switch_terms, cutoff=state)
+
+        result = _confirmed(intent, describe(switch_terms), switch, "hermes factonio doctor", display, as_json)
+        _emit(result, as_json, "\n".join(f"{name.title()}: {value}" for name, value in result.items()))
+        return
     _require_owner("Restoring the ledger", as_json)
     path = args.file
     shown = ledger.preview_restore(path)

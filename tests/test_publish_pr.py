@@ -678,10 +678,8 @@ class TestPublishPr(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home)
-            trail.log_decision(
-                "verify_local", workstream="t-pub", card_id="t_card", phase="verify", why="awaiting publish approval",
-                evidence={"head_sha": fx.sha}, result="needs_input",
-            )
+            from tests._repo_fixtures import seed_checks
+            seed_checks("t-pub", dict(status="fail", head_sha=fx.sha), card_id="t_card")
             self._publish(fx, PublishGh(head=fx.sha), expected_head_sha="0" * 40)
             self.assertFalse(trail.audit_trail_evidence(workstream="t-pub")["clean"])
             res, _ = self._publish(fx, PublishGh(head=fx.sha))
@@ -1298,7 +1296,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertEqual((ev["target_mode"], ev["branch"], ev["base_branch"], ev["head_sha"]),
                              ("local", "feat/x", "develop", SHA256))
             self.assertIsNone(ev["pr_number"])
-            self.assertIn("feat/x", row["why"])
+            self.assertEqual(row["workstream"], "t-loc")
 
     def test_pr_target_unchanged(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -1472,7 +1470,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
         self.assertIsNone(_extract_local_target({"body": "- Local branch target: `x` (base=`m`, head=`abc`)"}, []))
 
     def test_panel_branch_filter_consensus_trail_and_cli(self):
-        from factonio import trail
+        from factonio import ledger, trail
         from factonio.metrics import thread_cards
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair, workstream_status
 
@@ -1480,12 +1478,8 @@ class TestLocalTargetMetrics(unittest.TestCase):
             _register(home, git_repo=True)
             write_spec("t-lp")
             pr_panel = spawn_verification_pair("acme/svc", "t-lp", 9, head_sha=SHA, rigor="high", panel_models=TWO_VENDORS)
-            loc = spawn_verification_pair(
-                "acme/svc", "t-lp", branch="feat/x#12", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
-            )
-            other = spawn_verification_pair(
-                "acme/svc", "t-lp", branch="feat/other", head_sha=SHA256, rigor="high", panel_models=TWO_VENDORS,
-            )
+            loc = spawn_verification_pair("acme/svc", "t-lp", branch="feat/x#12", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS)
+            other = spawn_verification_pair("acme/svc", "t-lp", branch="feat/other", head_sha=SHA256, rigor="high", panel_models=TWO_VENDORS)
             pid = loc["panel"]["panel_id"]
             ev = evaluate_verification_panel(workstream="t-lp", branch="feat/x#12", record_trail=False)
             self.assertTrue(ev["ok"], ev)
@@ -1515,17 +1509,18 @@ class TestLocalTargetMetrics(unittest.TestCase):
             seed_check("t-lp", loc["verify_behavior_task_id"], "pass", scenarios_run=2)
             _complete(loc["verify_behavior_task_id"], "pass", scenarios_run=2)
             ev = evaluate_verification_panel(branch="feat/x#12")
-            self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["recorded"]), ("pass", True, True))
-            rows = _trail_rows("verify_panel_consensus", "t-lp")
-            self.assertEqual(len(rows), 1)
-            evidence = rows[0]["evidence"]
+            self.assertEqual((ev["consensus"], ev["merge_allowed"]), ("pass", True))
+            [round_row] = [r for r in _trail_rows("spawn_verify", "t-lp") if r["evidence"].get("panel_id") == pid]
+            evidence = round_row["evidence"]
             self.assertEqual((evidence["panel_id"], evidence["branch"], evidence["base_branch"], evidence["head_sha"]),
                              (pid, "feat/x#12", "main", SHA))
             self.assertIsNone(evidence["pr_number"])
-            self.assertEqual(rows[0]["repo_slug"], "acme-svc")
+            self.assertEqual(round_row["repo_slug"], "acme-svc")
             audit = trail.audit_trail_evidence(workstream="t-lp")
             self.assertTrue(audit["clean"], audit["findings"])
-            self.assertFalse(evaluate_verification_panel(branch="feat/x#12")["recorded"])
+            before = ledger.read("t-lp")
+            self.assertEqual(evaluate_verification_panel(branch="feat/x#12"), ev)
+            self.assertEqual(ledger.read("t-lp"), before)
 
             for lane in other["panel"]["lanes"][:-1]:
                 seed_check("t-lp", lane["verify_code_task_id"], "reject", findings=[{"rule": "bad"}])
@@ -1535,7 +1530,10 @@ class TestLocalTargetMetrics(unittest.TestCase):
             # A rejected local panel is a real open escalation, never weak evidence.
             findings = trail.audit_trail_evidence(workstream="t-lp")["findings"]
             self.assertEqual([(f["kind"], f["result"]) for f in findings], [("unclosed_escalation", "reject")])
-            self.assertEqual(_trail_rows("verify_panel_consensus", "t-lp")[0]["evidence"]["branch"], "feat/other")
+            seed_check("t-lp", other["verify_behavior_task_id"], "pass", scenarios_run=2)
+            _complete(other["verify_behavior_task_id"], "pass", scenarios_run=2)
+            self.assertEqual(trail.audit_trail_evidence(workstream="t-lp")["findings"], findings)
+            self.assertEqual(rej["local_target"]["branch"], "feat/other")
 
             tools = _tools()
             props = tools["factonio_evaluate_panel"]["schema"]["parameters"]["properties"]
@@ -1741,13 +1739,14 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
 
 class TestPublishPromotionAndGateKick(unittest.TestCase):
-    """A published local branch promotes to its Change on `GET /cards` (read-only overlay, fail closed), and a
+    """A published local branch promotes to its Change in the Card projection (read-only overlay, fail closed), and a
     successful `POST /publish-change` kicks a non-blocking Merge Gate refresh without changing its response."""
 
     def _cards(self, client: Any, ws: str) -> list[dict]:
-        r = client.get(f"/api/plugins/factonio/cards?workstream={ws}")
-        self.assertEqual(r.status_code, 200, r.text)
-        return r.json()["cards"]
+        from tests.test_watchdog_metrics_api import _cards
+        r = client.post("/api/plugins/factonio/v2/refresh", json={"workstream": ws})
+        self.assertEqual(r.status_code, 202, r.text)
+        return _cards(workstream=ws)["cards"]
 
     def test_promotion_fails_closed_then_promotes_every_lane_without_writing_kanban(self):
         import hashlib
@@ -1778,7 +1777,7 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
                 kick.assert_called_once_with([])
                 publication(workstream="", why="cli", evidence=good, result="published")
                 cards = self._cards(client, fx.WS)
-            self.assertEqual({(c["pr"]["number"], c["pr"]["published"], c["change"]["change_id"]) for c in cards},
+            self.assertEqual({(c["pr"]["number"], c["pr"]["published"], c["pr"]["change_id"]) for c in cards},
                              {(fx.CHANGE_ID, True, fx.CHANGE_ID)})
             self.assertTrue(all(c["local_target"]["branch"] == fx.BRANCH for c in cards))
             self.assertEqual([(t["change_id"], t["head_sha"], t["merged"]) for t in kick.call_args.args[0]],
@@ -1989,7 +1988,8 @@ class TestPublishMissingBase(unittest.TestCase):
             self.assertIn("redesign", result["error"])
             self.assertIn("acme/sample", result["error"])
             rows = _trail_rows("publish_change", "t-pub")
-            self.assertFalse(any(r["decision"] == "publish_change" for r in trail.query_decisions(workstream="t-pub")))
+            self.assertEqual([r["id"] for r in trail.query_decisions(workstream="t-pub")
+                              if r["decision"] == "publish_change"], [rows[0]["id"]])
             self.assertEqual([r["result"] for r in rows], ["refused"])
             self.assertEqual(rows[0]["evidence"]["gate"], {
                 "check": "base_missing", "pushed": False, "created": False, "published": False,

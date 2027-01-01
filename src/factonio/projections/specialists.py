@@ -5,7 +5,7 @@ Pure core (zero I/O): `unit_request` names the target, live head and base a Unit
 server's labels, tones and pinned `ActionV2` list, and `policy_view` / `policy_summary` serve the stored policy.
 Thin shell: `with_reviews` decides the reviews of every workstream a read projects in one batch
 (`specialist_gate.specialist_reviews`) over the request's lent read snapshots, only for a Unit whose Repository stores a
-policy or whose exact target any Workstream recorded a roster for (`rosters`, one index per `trail.db` revision, extended by appended rows; otherwise
+policy or whose exact target any Workstream recorded a roster for (`rosters`, one index per ledger revision, extended by new events; otherwise
 it reads nothing); `review_versions` keys a memoized view by the reviews it decided, re-decided per read, and by
 whether a target it left undecided gained a roster, since a target's rounds, rostered Cards and countersigns may live
 in any Workstream.
@@ -279,6 +279,9 @@ def _requests(facts: WorkstreamFacts, registry: Mapping[str, Any], repos: Sequen
         if (req := unit_request(lifecycle_unit(unit, facts), facts.meta.get("change_gates"))) is None:
             continue
         if _applies(registry, index, req["repo"], req["target"]):
+            # A reference to the Change shows its review. A recorded builder needs its own.
+            if unit["key"] in facts.meta.get("recorded_changes", {}):
+                req["builder"] = facts.workstream
             requests[str(unit["key"])] = req
         else:
             skipped.add((str(req["repo"]), json.dumps(req["target"], sort_keys=True)))
@@ -298,8 +301,7 @@ def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: M
     unreadable."""
     flat = {f"{n}\0{k}": req for n, reqs in requests.items() for k, req in reqs.items()}
     governing: dict[str, GoverningRound] = {}
-    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, governing=governing, scopes={
-        f"{n}\0{k}": n for n, reqs in requests.items() for k in reqs}) if flat else {}
+    decided = specialist_reviews(flat, registry, kanban_conn=kanban_conn, governing=governing) if flat else {}
     from ..repos.specialist_gate import published_links
     for key, evidence in specialist_rerun_evidence(governing, trail_conn=trail_conn, kanban_conn=kanban_conn,
                                         publications=published_links, code_model=_code_model).items():
@@ -359,15 +361,14 @@ class _Record(NamedTuple):
 _RECORDS: dict[str, _Record] = {}
 _RECORDS_MAX = MAX_ENTRIES  # one per memoized workstream view
 _LOCK = threading.Lock()
-_INDEX: dict[str, tuple[int, str, RosterIndex]] = {}  # trail.db identity -> (rowid, its anchor, index up to it)
+_INDEX: dict[str, tuple[int, str, RosterIndex]] = {}  # ledger identity -> (sequence, its anchor, index up to it)
 
 
 def rosters(trail_conn: Optional[sqlite3.Connection], *, identity: str, upto: int,
             anchor: Callable[[int], str]) -> RosterIndex:
-    """`specialist_gate.roster_index` of `trail.db` (identity ``identity``) up to row ``upto`` over the caller's lent
-    snapshot (``anchor(rowid)``: that row's `watermark.trail_anchor` in it), extending the index `keep_rosters` kept:
-    a read at the kept row reads nothing, a later one only the rows appended since (``decisions`` is append-only); a
-    store whose kept row changed is indexed afresh."""
+    """`specialist_gate.roster_index` of the ledger (identity ``identity``) up to event ``upto`` over the caller's lent
+    snapshot (``anchor(seq)``: that event's `watermark.ledger_anchor` in it). Reuse the index from `keep_rosters`
+    at the same sequence and read only new events for a later sequence. Rebuild if the anchor changed."""
     with _LOCK:
         hit = _INDEX.get(identity)
     if hit is not None and hit[0] == upto and anchor(upto) == hit[1]:
@@ -378,7 +379,7 @@ def rosters(trail_conn: Optional[sqlite3.Connection], *, identity: str, upto: in
 
 
 def keep_rosters(identity: str, upto: int, anchor: str, index: RosterIndex) -> None:
-    """Keep the `rosters` index of a read whose snapshots closed unchanged (one `trail.db` per process)."""
+    """Keep the `rosters` index of a read whose snapshots closed unchanged (one ledger per process)."""
     with _LOCK:
         _INDEX.clear()
         _INDEX[identity] = (upto, anchor, index)

@@ -12,7 +12,7 @@ from ..config.config import get_repo, kanban_spawn_lock
 from ..foundation.store_kanban import CardStateUnknown, forge_gate_refusal, resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..ledger.plans import governing_plan
-from ..trail.store import WorkstreamUnrecorded
+from ..trail.common import WorkstreamUnrecorded
 from ..verification.rounds import SubjectClaim
 from ..ledger.changes import CHANGE_EVENTS, claimants
 from .round_scope import read_landing_round, reviewing_streams

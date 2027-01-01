@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from factonio.trail.store import TrailUnavailable
+from factonio.ledger import LedgerUnavailable
 
 
 class TestTrailSidecarRace(unittest.TestCase):
@@ -20,15 +20,16 @@ class TestTrailSidecarRace(unittest.TestCase):
         from factonio import trail
 
         with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "trail.db"
+            db = Path(tmp) / "ledger.db"
+            self.enterContext(patch("factonio.ledger.store.ledger_path", return_value=db))
             wal = Path(f"{db}-wal")
-            trail.log_decision("seed", db_path=db)
+            trail.log_decision("seed")
             access = os.access
             observations: list[bool] = []
             with ExitStack() as peers:
                 def reader() -> sqlite3.Connection:
                     conn = peers.enter_context(closing(sqlite3.connect(db)))
-                    conn.execute("SELECT 1 FROM decisions").fetchall()
+                    conn.execute("SELECT 1 FROM events").fetchall()
                     return conn
 
                 first = reader()
@@ -45,12 +46,12 @@ class TestTrailSidecarRace(unittest.TestCase):
                     return observations[0]
 
                 with patch("os.access", at_access):
-                    row = trail.record_transition("cold", workstream="race", db_path=db)
+                    row = trail.record_transition("cold", workstream="race")
 
             self.assertEqual(observations, [False, True], "WAL recreation window not exercised")
             self.assertIsNotNone(row, "record_transition dropped the decision after WAL recreation")
             assert row is not None
-            saved = trail.query_decisions(workstream="race", db_path=db)
+            saved = trail.query_decisions(workstream="race")
             self.assertEqual([(r["id"], r["decision"]) for r in saved], [(row["id"], "cold")])
 
 
@@ -60,9 +61,10 @@ class TestSidecarRevalidation(unittest.TestCase):
     def _trail(self, tmp: str, peers: ExitStack) -> Path:
         from factonio import trail
 
-        db = Path(tmp) / "trail.db"
-        trail.log_decision("seed", db_path=db)
-        peers.enter_context(closing(sqlite3.connect(db))).execute("SELECT 1 FROM decisions").fetchall()
+        db = Path(tmp) / "ledger.db"
+        peers.enter_context(patch("factonio.ledger.store.ledger_path", return_value=db))
+        trail.log_decision("seed")
+        peers.enter_context(closing(sqlite3.connect(db))).execute("SELECT 1 FROM events").fetchall()
         self.assertTrue(Path(f"{db}-wal").is_file() and Path(f"{db}-shm").is_file())
         return db
 
@@ -80,9 +82,9 @@ class TestSidecarRevalidation(unittest.TestCase):
                 return access(path, mode, *args, **kwargs)
 
             with patch("os.access", at_access):
-                row = trail.log_decision("explicit", workstream="race", db_path=db)
+                row = trail.log_decision("explicit", workstream="race")
             self.assertEqual(denied, [shm], "transient SHM denial not exercised")
-            saved = trail.query_decisions(workstream="race", db_path=db)
+            saved = trail.query_decisions(workstream="race")
             self.assertEqual([(r["id"], r["decision"]) for r in saved], [(row["id"], "explicit")])
 
     def test_persistent_denial_refuses_after_finite_looks_without_a_write(self) -> None:
@@ -101,14 +103,14 @@ class TestSidecarRevalidation(unittest.TestCase):
                 return access(path, mode, *args, **kwargs)
 
             with patch("os.access", at_access), self.assertLogs("factonio", "WARNING") as logs:
-                row = trail.record_transition("denied", workstream="race", db_path=db)
+                row = trail.record_transition("denied", workstream="race")
             self.assertIsNone(row)
-            self.assertIn("trail.db-wal is not readable and writable", "\n".join(logs.output))
+            self.assertIn("ledger.db-wal is not readable and writable", "\n".join(logs.output))
             self.assertTrue(looks and len(looks) % _ACCESS_LOOKS == 0, looks)
-            with patch("os.access", at_access), self.assertRaises(TrailUnavailable) as raised:
-                trail.log_decision("denied", workstream="race", db_path=db)
+            with patch("os.access", at_access), self.assertRaises(LedgerUnavailable) as raised:
+                trail.log_decision("denied", workstream="race")
             self.assertIn("state_unknown", str(raised.exception))
-            self.assertEqual(trail.query_decisions(workstream="race", db_path=db), [])
+            self.assertEqual(trail.query_decisions(workstream="race"), [])
             self.assertEqual({p: os.lstat(p).st_mode for p in (db, wal)}, modes)
 
     def test_unsafe_replacement_on_reinspection_refuses(self) -> None:
@@ -134,11 +136,11 @@ class TestSidecarRevalidation(unittest.TestCase):
                 return os.stat_result(fields)
 
             with patch("os.access", at_access), patch("os.lstat", at_lstat), \
-                    self.assertRaises(TrailUnavailable) as raised:
-                trail.log_decision("swapped", workstream="race", db_path=db)
+                    self.assertRaises(LedgerUnavailable) as raised:
+                trail.log_decision("swapped", workstream="race")
             self.assertEqual(seen, [wal], "first WAL denial not exercised")
-            self.assertIn("trail.db-wal is a symlink, not a regular file", str(raised.exception))
-            self.assertEqual(trail.query_decisions(workstream="race", db_path=db), [])
+            self.assertIn("ledger.db-wal is a symlink, not a regular file", str(raised.exception))
+            self.assertEqual(trail.query_decisions(workstream="race"), [])
 
 
 if __name__ == "__main__":

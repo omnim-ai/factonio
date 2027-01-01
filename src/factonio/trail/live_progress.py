@@ -65,8 +65,7 @@ _MAX_SNAPSHOT_BYTES = 1 << 20
 _SNAPSHOT_NAME_RE = re.compile(r"[0-9a-f]{64}\.json")
 _TARGET_MODES = ("pr", "local")
 _TERMINAL_HOOK = ("pass", "fail")
-# Private gate entry key: ``[passed, total]`` required hooks except Formal, for `projections.unit_history` (`GET
-# /cards` drops it).
+# Private gate entry key: ``[passed, total]`` required hooks except Formal, for `projections.unit_history`.
 REQUIRED_HARNESS_KEY = "_required_harness"
 
 
@@ -87,7 +86,7 @@ def live_check_key(workstream: str, repo_slug: str, target_mode: str, target: An
 
 
 def iso_utc(dt: datetime) -> str:
-    """Fixed-width ISO-8601 UTC with microseconds (the `trail.db` ``ts`` format, so the two compare cleanly)."""
+    """Fixed-width ISO-8601 UTC with microseconds, matching Decision Trail timestamps."""
     utc = dt.astimezone(timezone.utc)
     return (f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}"
             f"T{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}.{utc.microsecond:06d}Z")
@@ -375,7 +374,7 @@ def _live_counts(hooks: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def live_gate_entry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
-    """The `GET /cards` ``mechanical_verifications`` entry of a normalized live snapshot (``live: true``)."""
+    """The Card projection’s ``mechanical_verifications`` entry of a normalized live snapshot (``live: true``)."""
     check_groups = {p: dict(snapshot["check_groups"][p]) for p in MECHANICAL_CHECK_GROUPS}
     hooks = [*snapshot["hooks"], *snapshot["unlisted_required"]]
     harness = _live_counts([h for h in hooks if h["kind"] != FORMAL_KIND])
@@ -680,7 +679,7 @@ def _mechanical_checks_status(local: Mapping[str, Any]) -> Optional[str]:
 
 
 # Failing non-hook Mechanical Checks sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
-# ``cqs_ok`` / ``cqs`` are historical `trail.db` names of the read-only probes flag, read only.
+# ``cqs_ok`` / ``cqs`` are historical receipt names of the read-only probes flag, read only.
 _MECHANICAL_CHECKS_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
     ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("read_only_probes_ok", "read_only_probes"),
     ("cqs_ok", "read_only_probes"), ("formal_specs_in_sync", "formal_specs_in_sync"),

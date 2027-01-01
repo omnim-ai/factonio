@@ -1,5 +1,5 @@
 """Owner acceptance of one Change's journey-contract loosening (Unit ``journey-owner-acceptance``). Pure and
-deterministic: callers do the git reads, the `trail.db` lookup and the write.
+deterministic: callers do the git reads, the ledger lookup and the write.
 
 An owner accepts the exact journey findings (`journey_findings_digest`) of one (repo, base SHA, head SHA) with
 ``hermes factonio harness approve --accept-journey-loosening``. Mechanical Verification then treats that loosening as

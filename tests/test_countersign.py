@@ -222,7 +222,10 @@ class TestCountersignLandFlow(unittest.TestCase):
         row = _accept(asked)
         with self.assertRaises(ValueError):
             trail.log_decision("note", workstream="t-m", why="Cancel", supersedes_id=row["id"])
-        self.assertEqual(self._rows("review_rejected"), [])
+        from factonio import ledger
+        events = ledger.read("t-m")
+        self.assertEqual([e.id for e in events if e.type == "decision.made"], [row["id"]])
+        self.assertEqual([e.data["text"] for e in events if e.type == "note.recorded"], ["Accept"])
         self.assertEqual(self._land()["countersign_decision_id"], row["id"])
 
     def test_land_accepts_only_a_countersign_of_the_exact_failing_set(self):
@@ -694,12 +697,13 @@ class _SpecialistFixture(unittest.TestCase):
 
     @staticmethod
     def _rejected(**kw: Any) -> tuple[dict[str, str], str]:
-        from factonio import trail
+        from factonio import ledger
         from tests.test_land_gate_wiring import POLICY, _finish, _round
 
         cards = _round(POLICY, builtins={"code": "pass", "behavior": "pass"}, reviewed_base_branch="main", **kw)
         _finish(cards["sdk"], "reject", "sdk", kw.get("head", _HEAD), findings=["removed Client.close"])
-        return cards, str(trail.query_decisions(limit=1)[0]["id"])
+        opened = [e for e in ledger.read(kw.get("workstream", "t-sp")) if e.type == "round.opened"]
+        return cards, str(opened[-1].data["round_id"])
 
     def _sign(self, stream: str = "t-sp") -> dict[str, Any]:
         [asked] = offered(stream, "specialist")

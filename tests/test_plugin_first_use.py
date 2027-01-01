@@ -25,7 +25,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 FACADES = ("harness", "metrics", "orchestrator", "repos", "summaries", "trail")
 # Discovery may load these packages, and of the others only these modules.
-EAGER_PACKAGES = ("config.", "entrypoints.", "foundation.", "summaries.", "trail.", "metrics.workstream_summary.")
+EAGER_PACKAGES = ("config.", "entrypoints.", "foundation.", "ledger.", "summaries.", "trail.", "metrics.workstream_summary.")
 EAGER_MODULES = {
     "arena", "evals", "evals.eval_args", "harness", "metrics", "metrics.observation", "metrics.observation_store",
     "metrics.worker_observation", "orchestrator", "repos", "repos.worktree_hooks", "runtime", "runtime.otlp_sinks",
@@ -162,8 +162,7 @@ for force in (False, False, True, True):
     runs.append(inventory(m))
 out["same"] = all(r == runs[0] for r in runs); out["size"] = len(runs[0])
 b = sys.modules[NS + ".foundation.host_bindings"]
-out["listeners"] = [len(b.ARENA_SPAWN_LISTENERS), len(b.ARENA_EVALUATE_LISTENERS),
-                    len(sys.modules[NS + ".trail.decisions"]._WRITTEN_LISTENERS)]
+out["listeners"] = [len(b.ARENA_SPAWN_LISTENERS), len(b.ARENA_EVALUATE_LISTENERS)]
 out["land"] = gate(m, "factonio_land_change", {"repo": "acme/x"})
 out["tool"] = call("factonio_change_gate", {"repo": "acme/x"})
 import importlib
@@ -172,7 +171,7 @@ out["wired"] = [arena._SPAWN_LISTENERS is b.ARENA_SPAWN_LISTENERS, arena._EVALUA
 ''')
         self.assertTrue(out["same"])
         self.assertGreater(out["size"], 50)
-        self.assertEqual((out["listeners"], out["wired"]), ([1, 1, 1], [True, True]))
+        self.assertEqual((out["listeners"], out["wired"]), ([1, 1], [True, True]))
         self.assertTrue(out["land"][0].startswith("block BLOCKED: factonio_land_change"), out["land"])
         self.assertEqual(out["tool"], {"ok": False, "error": "pass change_id or stack_change_ids"})
 
@@ -318,7 +317,9 @@ class TestLazyFacades(unittest.TestCase):
         with self.assertRaisesRegex(AttributeError, "has no attribute 'nope'"):
             _ = trail.nope
         self.assertFalse(hasattr(trail, "__path_hooks__"))
-        self.assertIs(trail.store, sys.modules["factonio.trail.store"])
+        from factonio.trail import decisions
+        self.assertIs(trail.decisions, sys.modules["factonio.trail.decisions"])
+        self.assertIs(trail.query_decisions, decisions.query_decisions)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "path", [tmp, *sys.path]):
             pkg = Path(tmp) / "lazy_probe"
             pkg.mkdir()
@@ -467,10 +468,6 @@ with connect_closing() as conn:
     out.update(HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(kb.claim_task(conn, card).current_run_id),
                HERMES_TENANT="acme-ws")
 load()
-from importlib import import_module as m
-trail = NS + ".trail"
-m(trail + ".store").connect(create=True).close()
-m(trail).record_transition("start_workstream", workstream="acme-ws", phase="build", why="seed", result="spawned")
 '''
     WORKER = f'''
 import importlib, subprocess
@@ -515,10 +512,11 @@ def has_b_module():
         (home / ".hermes" / "plugins").mkdir(parents=True)
         (home / ".hermes" / "plugins" / "factonio").symlink_to(home / "checkout")
         (home / ".hermes" / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
-        env = run_fresh(self.CLAIM, home=home, cold=True)
-        from unittest.mock import patch
+        from tests._env import init_ledger_store
         from tests._repo_fixtures import seed_review
-        with patch.dict(os.environ, HERMES_HOME=str(home / ".hermes"), HERMES_KANBAN_DB=str(home / ".hermes/kanban.db")):
+        with mock.patch.dict(os.environ, HERMES_HOME=str(home / ".hermes"), HERMES_KANBAN_DB=str(home / ".hermes/kanban.db")):
+            init_ledger_store(absent=True)
+            env = run_fresh(self.CLAIM, home=home, cold=True)
             seed_review("acme-ws", dict(code="t_c", behavior=env["HERMES_KANBAN_TASK"]), repository="acme/x", change=1, head="a" * 40)
         return home, env
 

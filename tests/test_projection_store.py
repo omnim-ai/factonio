@@ -623,6 +623,8 @@ def _hermes_stand_ins() -> Iterator[None]:
         out["hermes_cli"] = types.ModuleType("hermes_cli")  # no submodules: `kanban_db_path` falls back to the env
         out["hermes_cli.config"] = types.ModuleType("hermes_cli.config")
         out["hermes_cli.config"].__dict__.update(load_config_readonly=dict)  # an isolated home has no config.yaml
+        out["hermes_cli.kanban_db_boards"] = types.ModuleType("hermes_cli.kanban_db_boards")
+        out["hermes_cli.kanban_db_boards"].__dict__.update(list_boards=list)  # only the board the environment names
     sys.modules.update(out)
     try:
         yield

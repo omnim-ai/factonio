@@ -41,7 +41,7 @@ class TestLandStackedParent(unittest.TestCase):
         from factonio.foundation.git_cli import use_runner
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.repos import land_change
-        from factonio.trail.store import resolve_db_path
+        from factonio.ledger import ledger_path
 
         prs = {725: pull(725, PARENT, "main", "a" * 40),
                730: pull(730, "stack/one", PARENT, "b" * 40),
@@ -86,7 +86,7 @@ class TestLandStackedParent(unittest.TestCase):
             with patch.dict(os.environ, HOME=tmp, HERMES_HOME=str(home), HERMES_KANBAN_BOARD="default",
                             HERMES_KANBAN_DB=str(home / "kanban.db"), XDG_CACHE_HOME=str(home / "cache"),
                             HERMES_KANBAN_WORKSPACES_ROOT=str(home / "workspaces")):
-                self.assertTrue(resolve_db_path(None).is_relative_to(home))
+                self.assertTrue(ledger_path().is_relative_to(home))
                 self.assertTrue(resolve_kanban_db_path().is_relative_to(home))
                 init_land_stores()  # No Cards for either child: only the forge knows about them.
                 from tests.test_merge_method_and_ask_defaults import _register

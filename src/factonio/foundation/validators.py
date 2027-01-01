@@ -301,7 +301,7 @@ def stamp_token(value: Any, default: str) -> str:
 
 
 def require_clean_str(value: Any, field: str, *, optional: bool = False, non_empty: bool = False) -> None:
-    """The one preflight check for every caller string that can reach git, gh, a UTF-8 file or trail.db."""
+    """The one preflight check for every caller string that can reach git, gh, a UTF-8 file or the ledger."""
     if value is None and optional:
         return
     if not isinstance(value, str):

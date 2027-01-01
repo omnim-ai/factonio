@@ -1933,6 +1933,8 @@ class TestBehaviorDeferralHandoff(unittest.TestCase):
 
             import factonio
 
+            from tests._env import init_ledger_store
+            init_ledger_store()
             kb.init_db(board)
             with connect_closing(db_path=board) as conn:
                 card = kb.create_task(conn, title='[verify:behavior] sample', assignee='factonio', tenant=WS,

@@ -250,16 +250,16 @@ class StoreLossRefusal(unittest.TestCase):
     the board no longer holds its Verification cards; an untracked Change with healthy stores is never refused."""
 
     def test_any_lost_store_refuses_every_change_and_names_the_store(self):
-        self.assertEqual(LAND_STORES, ("kanban.db", "trail.db"))
+        self.assertEqual(LAND_STORES, ("kanban.db",))  # ledger failures raise before the board health check
         for store in LAND_STORES:
             for state in ("missing", "unreadable or corrupt"):
                 for tracked in (False, True):
                     with self.subTest(store=store, state=state, tracked=tracked):
                         why = store_loss_refusal({**HEALTHY, store: state}, tracked=tracked, bound_on_board=True)
                         self.assertIn(f"{store} is {state}", str(why))
-        both = store_loss_refusal({"kanban.db": "missing", "trail.db": "missing"})
+        both = store_loss_refusal({"kanban.db": "missing", "ledger.db": "missing"})
         self.assertIn("kanban.db is missing", str(both))
-        for health in ({}, {"kanban.db": None}, {"trail.db": None}):  # an unreported store is never healthy
+        for health in ({}, {"ledger.db": None}):  # an unreported store is never healthy
             with self.subTest(health=health):
                 self.assertIn("unreadable", str(store_loss_refusal(health)))
 

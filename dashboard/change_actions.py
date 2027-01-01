@@ -16,6 +16,7 @@ _decisions = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.decisio
 _verify = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.publish_verify")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.forge")
+_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.ledger")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
 _validators = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.validators")
 _vocabulary = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary")
@@ -56,8 +57,8 @@ def log_human_decision(request: Request, response: Response, payload: Any) -> An
         raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.") from exc
     except ValueError as exc:
         raise validation.unprocessable(validation.scrub_public(str(exc))) from exc
-    except (sqlite3.Error, OSError) as exc:
-        raise HTTPException(status_code=503, detail="trail.db unavailable: the decision was not recorded.") from exc
+    except (_ledger.LedgerUnavailable, sqlite3.Error, OSError) as exc:
+        raise HTTPException(status_code=503, detail="The ledger is unavailable. The note was not recorded.") from exc
     out: dict[str, Any] = {"ok": True, "decision": validation.scrub_public(row)}
     if not replayed:
         return out

@@ -1,6 +1,6 @@
 """Regression test for failing Harness display when all hooks pass (N/N) but a non-hook sub-check fails.
 
-Exercises the public GET /cards HTTP API (``mechanical_verifications``) on a failing receipt where all 19 hooks
+Exercises the shared Card projection (``mechanical_verifications``) on a failing receipt where all 19 hooks
 pass (``hooks_ok: true``) while ``read_only_probes_ok: false``, plus a historical schema-v1 receipt carrying script counts.
 The Desktop renders the served ``/v2`` projection of this state (``src/desktop/test/v2-*.test.tsx``);
 it no longer re-derives it client-side.
@@ -12,9 +12,8 @@ import unittest
 from typing import Any
 
 from tests._env import isolated_hermes_home
-from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+from tests.test_watchdog_metrics_api import _cards
 
-BASE = "/api/plugins/factonio"
 SHA = "a" * 40
 
 
@@ -85,8 +84,7 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
             }
             for evidence in (receipt, historical):
                 seed_checks("t1", evidence)
-            client = _client(_load_plugin_api("factonio_test_repro_non_hook_fail"))
-            body = client.get(f"{BASE}/cards?workstream=t1").json()
+            body = _cards(workstream="t1")
             gates = {g["pr_number"]: g for g in body["workstreams"]["t1"]["mechanical_verifications"]}
             self.assertEqual(sorted(gates), [42, 43])
             gate = gates[42]

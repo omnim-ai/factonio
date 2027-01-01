@@ -1,8 +1,7 @@
 """Producer side of owner interventions: the worker tool ``factonio_request_intervention`` and the ``pre_tool_call``
 handoff check on ``kanban_block``. Thin shell: every rule (validation, run binding, when to refuse, the refusal text)
 lives in `projections.interventions`; this module only reads the worker env, ``kanban.db`` (under a write lock it
-never writes through, see `_locked_window`) and ``trail.db`` and appends the reserved ``intervention_request`` Trail
-row.
+never writes through, see `_locked_window`) and the ledger, and records the intervention request.
 """
 
 from __future__ import annotations
@@ -18,8 +17,7 @@ from ..foundation.store_kanban import (
     board_txn, open_kanban_ro, require_board_txn, resolve_kanban_db_path, task_workstream,
 )
 from ..projections import interventions as iv
-from ..trail import query_decisions_by_name
-from ..trail.decisions import log_decision_superseding
+from ..trail.decisions import query_decisions_by_name
 from ..verification.panel_parts.stamps import classify_phase, parse_json_list
 from .agent_tools_common import ToolSpec
 
@@ -106,7 +104,7 @@ def _locked_window(card_id: str, run_id: int) -> Iterator[tuple[dict[str, Any], 
 
     Reads the Card under a ``kanban.db`` write lock (`board_txn`, no Kanban write), kept until the caller's
     Trail append commits, so an unblock, claim or close of the Card waits for it instead of slipping in between.
-    Lock order is always ``kanban.db`` then ``trail.db``. ``PermissionError``, before any open, when the board file
+    Lock order is always board then ledger. ``PermissionError``, before any open, when the board file
     is missing, and outside the Card's current worker run or its own ``needs_input`` block."""
     from hermes_cli.kanban_db_connect import connect_closing
 
@@ -153,6 +151,7 @@ def tool_request_intervention(args: dict[str, Any], **_: Any) -> dict[str, Any]:
                                       "correct before its block; nothing was written.")
             return previous[0]
 
+        from ..trail.decisions import log_decision_superseding
         written = log_decision_superseding(
             iv.REQUEST_DECISION, chain=chain, phase=_TRAIL_PHASES.get(classify_phase(row)), actor="worker",
             card_id=card_id, workstream=task_workstream(row) or None, why=request["headline"], result="recorded",

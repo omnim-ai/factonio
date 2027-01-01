@@ -312,12 +312,10 @@ def _insert(home: Path, workstream: Optional[str], rows: list[dict[str, Any]]) -
 
 def _start(*names: str) -> None:
     """A recorded start: without one a Workstream's pause state is unknown."""
-    from factonio import trail
     from factonio.orchestrator.run_documents import record_request
 
     for name in names:
         record_request(name, None, mode=None, first_card=True, title=name, request="seed", repo="acme-api", repository=REPO)
-        trail.record_transition("start_workstream", workstream=name, phase="build", why="seed", result="spawned")
 
 
 def _set(home: Path, card: str, **ages: Optional[float]) -> None:
@@ -362,7 +360,9 @@ def _store() -> Iterator[Path]:
     with inbox_fx._home() as home:
         (home / "dev" / "api").mkdir(parents=True)
         add_repo(REPO, local_path=str(home / "dev" / "api"), clone=False, inspect_remote=False)
-        _start("ws-ask", "ws-fin", "ws-left", "ws-idle", "ws-run", "ws-done")
+        _start("ws-fin", "ws-left", "ws-idle", "ws-run", "ws-done")
+        from factonio.orchestrator.run_documents import record_request
+        record_request("ws-ask", None, mode=None, first_card=True, title="ws-ask", request="seed", repo=None, repository=None)
         _insert(home, "ws-ask", [inbox_fx._blocked("t_a1", offset=1), inbox_fx._blocked("t_a2", title="[define] Scope", offset=2)])
         _insert(home, "ws-fin", [_build("t_f", 11, age_days=20)])
         _insert(home, "ws-left", [_build("t_l", 12, body="- Unit: `core`\n")])
@@ -597,7 +597,7 @@ class TestRoute(unittest.TestCase):
             self.assertNotIn(str(home), json.dumps(body))
 
     def test_an_unavailable_store_is_never_an_empty_list(self):
-        for store in ("kanban.db", "plugin-data/factonio/trail.db", "plugin-data/factonio/repos.json"):
+        for store in ("kanban.db", "plugin-data/factonio/ledger.db", "plugin-data/factonio/repos.json"):
             with self.subTest(store=store), _store() as home:
                 _, client = _client()
                 (home / store).write_bytes(b"\x00garbage" * 512)

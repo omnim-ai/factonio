@@ -273,10 +273,11 @@ class TestStartWorkstreamModes(unittest.TestCase):
             res = start_workstream("acme/sample", "Root-cause flaky CI", mode="investigate", issue_number=13)
             rows = trail.query_decisions(workstream=res["workstream"])
             self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["decision"], "start_workstream")
+            self.assertEqual(rows[0]["decision"], "request.accepted")
             self.assertEqual(rows[0]["phase"], "define")
             self.assertEqual(rows[0]["evidence"]["mode"], "investigate")
-            self.assertTrue(rows[0]["evidence"]["read_only"])
+            self.assertTrue(res["read_only"])
+            self.assertEqual(rows[0]["card_id"], res["task_id"])
 
 
 class TestStartToolSchema(unittest.TestCase):
@@ -512,7 +513,6 @@ class TestDefinePlannedUnits(unittest.TestCase):
         from hermes_cli.kanban_db_connect import connect_closing
 
         from factonio import metrics
-        from tests.test_merged_pr_unit_settlement import _client, _load_plugin_api
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
@@ -532,9 +532,8 @@ class TestDefinePlannedUnits(unittest.TestCase):
             before = db.read_bytes()
             first = metrics.thread_cards(db, workstream="ws-a")["workstreams"]["ws-a"]["planned_units"]
             self.assertEqual(first, 3)
-            client = _client(_load_plugin_api("factonio_planned_units_api"))
             for workstream, want in (("ws-a", 3), ("ws-b", None), ("ws-missing", None)):
-                body = client.get(f"/api/plugins/factonio/cards?workstream={workstream}").json()
+                body = metrics.thread_cards(db, workstream=workstream)
                 self.assertIs(type(body["workstreams"][workstream]["planned_units"]), type(want), workstream)
                 self.assertEqual(body["workstreams"][workstream]["planned_units"], want, workstream)
             self.assertEqual(db.read_bytes(), before)
@@ -564,10 +563,8 @@ class TestDefinePlannedUnits(unittest.TestCase):
                 db.read_bytes()
             result = metrics.thread_cards(db, workstream="ws-a")
             self.assertEqual((result["cards"], result["workstreams"]["ws-a"]["planned_units"]), ([], None))
-            response = client.get("/api/plugins/factonio/cards?workstream=ws-a")
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json()["cards"], [])
-            self.assertIsNone(response.json()["workstreams"]["ws-a"]["planned_units"])
+            response = client.get("/api/plugins/factonio/v2/workstreams/ws-a")
+            self.assertEqual((response.status_code, response.json()["detail"]["code"]), (503, "store_unavailable"))
             self.assertEqual(sorted(p.name for p in home.iterdir()), listing)
 
 
@@ -1412,7 +1409,7 @@ class TestRoleDriftGuard(unittest.TestCase):
         card = self._start()
         before = len(trail.query_decisions(card_id=card))
         (self.workspace / "README.md").write_text("edited\n")
-        with mock.patch.object(self.tools, "log_decision", side_effect=RuntimeError("trail.db locked")), \
+        with mock.patch.object(trail, "log_decision", side_effect=RuntimeError("ledger.db locked")), \
                 self.assertLogs("factonio.agent_tools", "WARNING"):
             self.assertTrue(self._call(card)["message"].startswith("BLOCKED: role_drift:"))
         self.assertEqual(self._rows(card), [])
@@ -1423,8 +1420,8 @@ class TestRoleDriftGuard(unittest.TestCase):
         row = rows[0]
         self.assertEqual((row["phase"], row["actor"], row["card_id"], row["result"]), ("define", "worker", card, "blocked"))
         self.assertEqual(row["workstream"], _task(card).tenant)
-        self.assertEqual(row["evidence"], {"checkouts": [{"path": str(self.workspace), "files": ["README.md"],
-                                                          "count": 1}], "total": 1})
+        self.assertEqual(row["evidence"], {"checkouts": [{"files": ["README.md"], "count": 1}], "total": 1})
+        self.assertNotIn(str(self.workspace), json.dumps(row))
         with self.assertRaisesRegex(ValueError, "reserved"):
             self.tools._tool_log_decision({"decision": "Role_Drift ", "why": "forged"})
         with self.assertRaisesRegex(ValueError, "reserved system decision"):
@@ -1439,7 +1436,8 @@ class TestRoleDriftGuard(unittest.TestCase):
 
         card, n = self._start(), 8
         (self.workspace / "README.md").write_text("edited\n")
-        real_log = self.tools.log_decision
+        from factonio import trail
+        real_log = trail.log_decision
 
         def slow_log(*args: Any, **kwargs: Any) -> Any:
             time.sleep(0.05)  # widens the check-then-append window every concurrent first detection races through
@@ -1451,7 +1449,7 @@ class TestRoleDriftGuard(unittest.TestCase):
             barrier.wait(timeout=10)
             return self.hook(tool_name="read_file", args={})  # `_call` patches os.environ, which is not thread-safe
 
-        with mock.patch.object(self.tools, "log_decision", side_effect=slow_log), \
+        with mock.patch.object(trail, "log_decision", side_effect=slow_log), \
                 mock.patch.object(self.dg, "read_task_row", wraps=self.dg.read_task_row) as opened, \
                 mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card}), ThreadPoolExecutor(n) as pool:
             results = list(pool.map(detect, range(n)))

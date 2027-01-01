@@ -216,7 +216,7 @@ START_TOOL = ToolSpec(
             "skip_define": {"type": "boolean", "default": False, "description": "Skip the Define Phase."},
             "escaped_from": {"type": "string", "description": "Prior verified Card id when recording an Escaped Regression."},
             "unit": {**UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (mode='quick' or "
-                     "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
+                     "skip_define=true only); stamped as `- Unit:` and recorded in the Decision Trail."},
         },
         "required": ["repo", "request"],
     },
@@ -436,7 +436,7 @@ EVALUATE_PANEL_TOOL = ToolSpec(
         "consensus: any reject -> reject, any inconclusive -> inconclusive, unfinished lanes -> pending, pass "
         "only when every lane passed, Behavior Check included, with Code Checks across >= 2 vendor families. "
         "Returns merge_allowed, per-Verdict lanes, "
-        "disagreement_summary and aggregated findings, and records terminal consensus in the Decision Trail (trail.db)."
+        "disagreement_summary and aggregated findings from the recorded round."
     ),
     parameters={
         "type": "object",
@@ -451,7 +451,7 @@ EVALUATE_PANEL_TOOL = ToolSpec(
             "record": {
                 "type": "boolean",
                 "default": True,
-                "description": "Record a terminal consensus as verify_panel_consensus in trail.db.",
+                "description": "Queue a summary on disagreement; false makes this a read only.",
             },
         },
     },

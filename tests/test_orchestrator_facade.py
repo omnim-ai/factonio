@@ -24,6 +24,7 @@ SUBMODULES = (
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_history", "pause_owner", "pause_resume", "workstream_done",
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "review_questions", "run_documents", "driver",
     "plan_review", "plan_checkpoint", "plan_questions", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
+    "cutoff", "question_terms",
     "delivery", "land_questions", "merge_only", "merge_admissions", "review_delivery", "mechanical_stamp", "worker_questions", "actions", "decisions", "handoffs", "publish_questions",
     "specialist_rerun", "rerun_target", "plan_submission", "build_delivery", "change_looks", "lost_starts",
 )
@@ -93,8 +94,8 @@ LEGACY_REEXPORTS = {
     ),
     "summaries": ("enqueue_best_effort", "stable_unit_key", "unit_entity_key"),
     "trail": (
-        "LiveCheckTracker", "contains_holdout_reference", "log_decision",
-        "query_decisions", "recall_decisions", "record_transition", "render_recall_markdown", "scrub_public",
+        "LiveCheckTracker", "contains_holdout_reference",
+        "query_decisions", "recall_decisions", "render_recall_markdown", "scrub_public",
     ),
     "foundation.validators": (
         "is_full_sha", "make_workstream", "require_clean_str", "safe_workstream_dirname", "stamp_token",
@@ -139,11 +140,11 @@ class TestFacadeSurface(unittest.TestCase):
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
         self.assertEqual(len(PUBLIC), 30)
-        self.assertEqual(len(reexports), 81)  # The Trail receipt lookup is gone.
+        self.assertEqual(len(reexports), 79)  # No Trail receipt lookup or duplicate writers.
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 127)
+        self.assertEqual(len(orchestrator.__all__), 125)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name
@@ -317,7 +318,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             with mock.patch.object(review_record, "summarize_panel", wraps=review_record.summarize_panel) as summarize:
                 res = orchestrator.evaluate_verification_panel(panel_id="p1", record_trail=False)
         self.assertTrue(res["ok"], res)
-        self.assertEqual((res["panel_id"], res["recorded"], res["other_panel_ids"]), ("p1", False, []))
+        self.assertEqual((res["panel_id"], res["merge_allowed"], res["other_panel_ids"]), ("p1", False, []))
         summarize.assert_called_once()
         self.assertEqual(summarize.call_args.kwargs["roster"].lane_ids, ("x", "y", "z"))
 

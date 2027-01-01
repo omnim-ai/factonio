@@ -68,8 +68,7 @@ def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any]
     rounds = [{**r, "evidence": with_controlling_cards(r["evidence"], reviewers[str(r["id"])])} for r in rounds]
     ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit, restricted_names=hidden)
     return FindingFacts(repo=repo, workstream=workstream, unit=unit, tasks=linked, runs=runs, rounds=rounds,
-                        reviewers=reviewers, ledger=ledger, restricted_names=hidden,
-                        identities={})
+                        reviewers=reviewers, ledger=ledger, restricted_names=hidden)
 
 
 def change_publication(full_repo: str, target: ReviewTarget, base_branch: Optional[str], *, pushes: bool) -> str:

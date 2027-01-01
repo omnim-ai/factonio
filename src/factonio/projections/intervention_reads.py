@@ -1,5 +1,5 @@
 """Thin shell of `interventions`: the per-card block facts of one `/v2` read, from the request's already-open
-`kanban.db` / `trail.db` connections (each inside its read snapshot). Three chunked, card-id-indexed queries per batch
+board and ledger connections (each inside its read snapshot). Three chunked, card-id-indexed queries per batch
 whatever the number of cards: the newest block event, the comments since it and the bound Trail rows. `load_detail`
 reads one card's detail facts (`GET /v2/inbox/{item_id}` only; never on a list read).
 """
@@ -15,7 +15,6 @@ from typing import Any, Optional
 
 from ..foundation.git_storage import symlink_free
 from ..foundation.store_kanban import chunked_in_query, read_snapshot, table_columns
-from ..trail.store import read_trail_snapshot
 from .interventions import (
     BOUND_DECISIONS,
     COMMENT_MAX_BYTES,
@@ -31,9 +30,8 @@ from .watermark import (
     Watermark,
     has_table,
     open_kanban,
-    open_trail,
+    open_ledger_snapshot,
     pin_kanban,
-    pin_trail,
     read_watermark,
     store_identities,
     watermark_on,
@@ -129,13 +127,25 @@ def checkout_root(path: Any, slug: str, registry: Mapping[str, Any]) -> Optional
     return _root(registry.get(slug)) if repo_of(path, registry) == slug else None
 
 
+def _reported_path(checkout: Mapping[str, Any], registry: Mapping[str, Any]) -> Optional[str]:
+    """Only a registered root or a listed worktree can match the recorded fingerprint."""
+    import hashlib
+
+    for entry in registry.values():
+        if root := _root(entry):
+            for path in (root, *listed_worktrees(root)):
+                if hashlib.sha256(path.encode()).hexdigest() == checkout.get("checkout_id"):
+                    return path
+    return None
+
+
 def _evidence(decision: str, evidence: Any, registry: Mapping[str, Any]) -> Any:
     """Row evidence with every ``role_drift`` checkout ``path`` replaced by its registered ``repo`` (or ``None``), its
     ``files`` and uncapped ``count`` kept as stored, copy paths dropped and the missed deadline kept only as a
     valid pair (`interventions.overdue_output`): no host path reaches the pure core."""
     if decision != "role_drift" or not isinstance(evidence, dict):
         return evidence
-    checkouts = [{"repo": repo_of(c.get("path"), registry), "files": c.get("files"), "count": c.get("count")}
+    checkouts = [{"repo": repo_of(_reported_path(c, registry), registry), "files": c.get("files"), "count": c.get("count")}
                  for c in evidence.get("checkouts") or () if isinstance(c, Mapping)]
     overdue = overdue_output(evidence)
     return {"run_id": evidence.get("run_id"), "checkouts": checkouts, "copies": bool(evidence.get("copies")),
@@ -144,19 +154,22 @@ def _evidence(decision: str, evidence: Any, registry: Mapping[str, Any]) -> Any:
 
 def _trail_rows(conn: Optional[sqlite3.Connection], ids: list[str], registry: Mapping[str, Any]
                 ) -> dict[str, list[dict[str, Any]]]:
-    if conn is None or not has_table(conn, "decisions"):
-        return {}
-    names = ", ".join(f"'{name}'" for name in LOADED_DECISIONS)
-    rows = chunked_in_query(
-        conn, "SELECT d.card_id, d.id, d.ts, d.decision, d.evidence_json, EXISTS (SELECT 1 FROM decisions s WHERE "
-        f"s.supersedes_id = d.id) FROM decisions d WHERE d.decision IN ({names}) AND d.card_id IN ({{placeholders}}) "
-        "ORDER BY d.rowid", ids)
+    from .. import ledger
+    wanted = set(ids)
     out: dict[str, list[dict[str, Any]]] = {}
-    for card_id, row_id, ts, decision, raw, superseded in rows:
-        out.setdefault(str(card_id), []).append({
-            "id": row_id, "ts_ms": epoch_ms(ts), "decision": decision, "superseded": bool(superseded),
-            "evidence": _evidence(decision, _json(raw), registry)})
+    for history in ledger.histories("observation.recorded").values():
+        for row in observations(history, wanted):
+            row["evidence"] = _evidence(row["decision"], row["evidence"], registry)
+            out.setdefault(row["card_id"], []).append(row)
     return out
+
+
+def observations(history: list[Any], wanted: set[str]) -> list[dict[str, Any]]:
+    rows = [e for e in history if e.type == "observation.recorded" and e.data.get("kind") in LOADED_DECISIONS
+            and e.data.get("card_id") in wanted]
+    corrected = {e.cause for e in rows if e.data.get("correction")}
+    return [dict(id=e.id, ts_ms=epoch_ms(e.at), decision=e.data["kind"], card_id=e.data["card_id"],
+                 evidence=e.data["evidence"], superseded=e.id in corrected) for e in rows]
 
 
 def load_blocks(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], cards: Sequence[Mapping[str, Any]],
@@ -180,16 +193,8 @@ def load_blocks(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], 
 
 
 def card_trail_rows(tconn: Optional[sqlite3.Connection], card_id: str) -> list[dict[str, Any]]:
-    """The card's `LOADED_DECISIONS` Trail rows on ``tconn``, oldest first, with their evidence as stored (raw
-    checkout paths: resolve each through `repo_of` before reading anything). One card-id-indexed query."""
-    if tconn is None or not has_table(tconn, "decisions"):
-        return []
-    names = ", ".join(f"'{name}'" for name in LOADED_DECISIONS)
-    rows = tconn.execute("SELECT d.id, d.ts, d.decision, d.evidence_json, EXISTS (SELECT 1 FROM decisions s WHERE "
-                         f"s.supersedes_id = d.id) FROM decisions d WHERE d.card_id = ? AND d.decision IN ({names}) "
-                         "ORDER BY d.rowid", (card_id,)).fetchall()
-    return [{"id": i, "ts_ms": epoch_ms(ts), "decision": d, "evidence": _json(raw), "superseded": bool(s)}
-            for i, ts, d, raw, s in rows]
+    from .. import ledger
+    return [r for h in ledger.histories("observation.recorded").values() for r in observations(h, {card_id})]
 
 
 def current_block(kconn: sqlite3.Connection, card_id: str) -> Optional[dict[str, Any]]:
@@ -198,15 +203,20 @@ def current_block(kconn: sqlite3.Connection, card_id: str) -> Optional[dict[str,
     return None if found is None else found["event"]
 
 
-def load_recheck(card_id: str) -> dict[str, Any]:
+def load_recheck(card_id: str, registry: Mapping[str, Any]) -> dict[str, Any]:
     """``{event, rows}`` of one card for `POST /v2/inbox/{item_id}/recheck`: its newest block event and its
     `card_trail_rows`, each store read in one snapshot that commits do not discard (`watermark.pin_kanban`). Never
     called by a read route. `StoreUnavailableError` when a store cannot be read."""
     try:
-        with pin_kanban() as kconn, pin_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
+        with pin_kanban() as kconn, open_ledger_snapshot() as tconn, read_snapshot(kconn):
             found = _events(kconn, [card_id]).get(card_id) if kconn is not None and has_table(
                 kconn, "task_events") else None
             rows = card_trail_rows(tconn, card_id)
+            for row in rows:
+                if row["decision"] == "role_drift":
+                    evidence = row["evidence"]
+                    row["evidence"] = dict(evidence, checkouts=[dict(c, path=_reported_path(c, registry))
+                                                               for c in evidence.get("checkouts") or ()])
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return {"event": (found or {}).get("event"), "rows": rows}
@@ -246,24 +256,25 @@ def _card_rows(kconn: sqlite3.Connection, card_id: str) -> dict[str, Any]:
 
 def _card_decisions(tconn: Optional[sqlite3.Connection], card_id: str, registry: Mapping[str, Any]
                     ) -> list[dict[str, Any]]:
-    """Every Trail row of the card, oldest first (one card-id-indexed query): bound rows and answers with their evidence
-    (host paths replaced by registered slugs), every other row without it."""
-    if tconn is None or not has_table(tconn, "decisions"):
-        return []
-    rows = tconn.execute("SELECT d.id, d.ts, d.decision, d.actor, d.why, d.result, d.evidence_json, EXISTS (SELECT 1 "
-                         "FROM decisions s WHERE s.supersedes_id = d.id) FROM decisions d WHERE d.card_id = ? "
-                         "ORDER BY d.rowid", (card_id,)).fetchall()
-    return [{"id": row_id, "ts_ms": epoch_ms(ts), "decision": decision, "actor": actor, "why": why,
-             "result": result, "superseded": bool(superseded),
-             "evidence": _evidence(decision, _json(raw), registry) if decision in BOUND_DECISIONS else None}
-            for row_id, ts, decision, actor, why, result, raw, superseded in rows]
+    """Card history, oldest first, excluding worker questions whose answers are joined by block in `_card_facts`."""
+    from .. import ledger
+    from ..trail.history import history_rows
+    histories = ledger.histories(tuple(ledger.TYPES))
+    rows = history_rows(histories)
+    bound = {r["id"]: _evidence(r["decision"], r["evidence"], registry)
+             for history in histories.values() for r in observations(history, {card_id}) if r["decision"] in BOUND_DECISIONS}
+    # The answer below is tied to its exact block. Neither the question nor its delivery is another decision.
+    worker = {e.id for events in histories.values() for e in events if e.data.get("kind") == "worker_question"}
+    worker.update(e.id for events in histories.values() for e in events if e.type == "action.settled" and e.cause in worker)
+    return [dict(r, ts_ms=epoch_ms(r["ts"]), superseded=r["is_superseded"], evidence=bound.get(r["id"]))
+            for r in reversed(rows) if r["card_id"] == card_id and r["id"] not in worker]
 
 
 def _card_facts(card_id: Optional[str], registry: Mapping[str, Any]) -> tuple[Optional[dict[str, Any]], Watermark]:
-    """``(facts of card_id or None, the watermark they were read at)`` through one `kanban.db` and one `trail.db`
+    """``(facts of card_id or None, the watermark they were read at)`` through one board and one ledger
     connection inside one read snapshot each; free text unredacted (the pure core's line policy withholds it)."""
     identities = store_identities()
-    with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
+    with open_kanban() as kconn, open_ledger_snapshot() as tconn, read_snapshot(kconn):
         mark = watermark_on(kconn, tconn, identities)
         if card_id is None or kconn is None or not has_table(kconn, "task_events"):
             return None, mark

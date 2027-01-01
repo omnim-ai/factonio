@@ -452,7 +452,6 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         return rc.FindingFacts(
             repo={"repo": "Acme/Svc", "slug": "acme-svc"}, workstream="w", unit="u1", tasks=[],
             runs={"t_1": [{"id": 3, "outcome": outcome, "metadata": json.dumps(meta)}]}, rounds=[], reviewers={},
-            identities={"t_1": {"repo": "acme/svc", "workstream": "w", "round_id": None, "target": target}},
             ledger={}, restricted_names=[])
 
     def card(self, *lines: str, status: str = "done") -> dict[str, Any]:

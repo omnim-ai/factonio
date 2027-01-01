@@ -72,10 +72,8 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
     if run is None or rules.assessment_handoff_failures(meta, ids):
         raise Changed("The assessment no longer has a usable result.")
     records = read_retry_records(events={stream: events}, deciding=stream)
-    if records.reruns is None:
-        raise StoreUnreadable("Cannot read the repair budget.")
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
-    mode = resolved_mode(stream, tasks, runs)
+    mode = resolved_mode(stream)
     if not mode:
         raise StoreUnreadable("Cannot read the Workstream mode.")
     facts = finding_facts(stream, None, repo, unit, tasks, runs)

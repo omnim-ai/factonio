@@ -43,7 +43,7 @@ const LAND = v2Action({
 
 // ===== v2 fixtures: status (Beacon, capability gate) =====
 export const V2_CAPABILITIES = [
-  'arena_evaluate', 'harness_approve', 'harness_audit', 'land_change', 'metrics_history', 'panel_evaluate', 'publish_change',
+  'arena_evaluate', 'harness_approve', 'harness_audit', 'land_change', 'panel_evaluate', 'publish_change',
   'record_decision', 'refresh_gate', 'repo_settings', 'trail_audit', 'workstream_archive', 'workstream_report', 'v2_events', 'v2_inbox',
   'v2_insights', 'v2_insights_detail', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_resources', 'v2_resources_write', 'v2_trail', 'v2_trail_decisions',
   'v2_work_active', 'v2_work_all', 'v2_workstreams',

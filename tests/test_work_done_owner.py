@@ -20,7 +20,7 @@ from unittest import mock
 from tests.test_v2_workstreams import API, _client
 from tests._repo_fixtures import seed_plan
 from tests.test_work_active import DAG, ONE, REPO, _build, _forge, _insert, _merge, _start, _store
-from tests.test_work_done_review import _row, rows_read
+from tests.test_work_done_review import _other_notes, rows_read
 
 from factonio import trail  # isort: skip
 from factonio.config import config  # isort: skip
@@ -41,7 +41,7 @@ def _finish(home: Path, name: str, number: int, **row: Any) -> None:
 
 
 def _trail_db(home: Path) -> Path:
-    return home / "plugin-data" / "factonio" / "trail.db"
+    return home / "plugin-data" / "factonio" / "ledger.db"
 
 
 def _dump(home: Path) -> tuple[list[str], ...]:
@@ -185,7 +185,7 @@ class TestChangedSince(Owner):
             said = self.outcomes(body)
             self.assertEqual(said.pop("fin-b"), (outcome, reason))
             self.assertEqual(set(said.values()), {("done", None)})
-            self.assertEqual(body["complete"], outcome == "already_done")
+            self.assertEqual(body["complete"], outcome in ("done", "already_done"))
             self.assertEqual(_closures(home), Counter({k: n for k, n in {"ws-done": 1, "ws-fin": 1, "fin-a": 1, "fin-c": 1, "fin-b": count}.items() if n}))
 
     def test_a_new_card(self) -> None:
@@ -245,11 +245,11 @@ class TestChangedSince(Owner):
     def test_a_new_unit_whose_change_is_open(self) -> None:
         self.after(lambda home: _insert(home, "fin-b", [_build("t_again", 977)]), "refused", "1 Unit has a Change that is neither merged nor closed.")
 
-    def test_a_rename(self) -> None:
+    def test_a_generated_name_does_not_change_the_reviewed_title(self) -> None:
         from factonio import summaries
 
         self.after(lambda _home: self.assertIsNotNone(summaries.put_ready_sync("workstream_name", "fin-b", {"title": "x"}, {"name": "Lantern census"})),
-                   "changed", f"It was renamed since the review. {STILL}")
+                   "done", None, count=1)
 
     def test_already_marked_done_by_hand(self) -> None:
         self.after(lambda _home: self.assertTrue(workstream_done.mark_workstream_done("fin-b", actor="human")["done"]), "already_done", None, count=1)
@@ -316,7 +316,7 @@ class TestStoresAndRaces(Owner):
             review = self.review()
             before = _dump(home)
             with contextlib.closing(sqlite3.connect(_trail_db(home), isolation_level=None)) as held, \
-                    mock.patch("factonio.trail.store.busy_timeout_ms", return_value=20):
+                    mock.patch("factonio.ledger.store._WAIT", 0.02):
                 held.execute("BEGIN IMMEDIATE")
                 body = self.confirm(review)
                 held.execute("ROLLBACK")
@@ -325,7 +325,7 @@ class TestStoresAndRaces(Owner):
             self.assertTrue(self.confirm(self.review())["complete"])
 
     def test_a_change_after_the_review_was_checked_and_before_the_targets_own_transaction(self) -> None:
-        real = workstream_done.board_claim
+        real = workstream_done.look
         for change, outcome in ((lambda home: _insert(home, "fin-b", [_build("t_race", None, status="todo")]), "refused"),
                                 (lambda _home: trail.log_decision("note", workstream="fin-b", why="Wait."), "changed")):
             with self.subTest(outcome=outcome), self.store() as home:
@@ -335,7 +335,7 @@ class TestStoresAndRaces(Owner):
                     return real(*args, **kw)
 
                 review = self.review()
-                with mock.patch.object(workstream_done, "board_claim", raced):
+                with mock.patch.object(workstream_done, "look", raced):
                     said = self.outcomes(self.confirm(review))
                 self.assertEqual(said.pop("fin-b")[0], outcome)
                 self.assertEqual(set(said.values()), {("done", None)})
@@ -602,8 +602,8 @@ class TestManyNames(Owner):
 
     def test_a_confirm_reads_no_more_of_a_longer_trail(self) -> None:
         def cost(finished: int, others: int) -> int:
-            with self.store(*(f"fin-{i}" for i in range(finished))) as home:
-                _row(home, "other", "ws-run", count=others)
+            with self.store(*(f"fin-{i}" for i in range(finished))):
+                _other_notes(others)
                 review = self.review()
                 with rows_read() as rows:
                     self.assertTrue(self.confirm(review)["complete"])

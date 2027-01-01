@@ -153,7 +153,7 @@ def settled_state(workstream: str, row: Optional[Mapping[str, Any]],
                   pause_of: Callable[[str], Optional[Mapping[str, Any]]], open_hold_ids: Sequence[str]
                   ) -> dict[str, Any]:
     """The shell's state read (`orchestrator.pause.read_state`) over the facts it read: the newest pause / resume
-    ``row``, its pause's ``holds`` (``(open, released)`` pause ids), the Trail row of a pause by id (``pause_of``)
+    ``row``, the recorded pause by id (``pause_of``)
     and the Workstream's open hold Cards. ``{paused, decision}`` (plus ``resuming``: that resume row, while a resume
     that recorded its row has not finished), or ``{unknown: why}`` when the state cannot be established."""
     state = pause_state([row] if row is not None else [])
@@ -271,15 +271,6 @@ def verification_key(fact: Mapping[str, Any], head: Any) -> Optional[tuple[Any, 
     return (_repo(fact), *target, fact.get("unit"), sha)
 
 
-def newest_builds(builds: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """The newest Build Card of each Unit (``builds`` in creation order), when it is ``done``: only those can owe
-    Verification (a newer Build that is queued, running or held owes none yet)."""
-    newest: dict[Any, Mapping[str, Any]] = {}
-    for build in builds:
-        newest[build.get("unit")] = build
-    return [b for b in newest.values() if b.get("status") == "done"]
-
-
 def _same_change(row: Mapping[str, Any], build: Mapping[str, Any]) -> bool:
     return _target(row) == _target(build) and _repo(row) == _repo(build)
 
@@ -288,7 +279,7 @@ def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]],
               published: Sequence[Mapping[str, Any]] = ()) -> bool:
     """Whether a ``land_change`` row with result ``merged`` (``landed``: ``repo``, ``branch`` / ``pr_number``) names
     the Build's target, or the Change its local branch was published as at exactly its head."""
-    head = _head(build.get("recorded_head")) or _head(build.get("live_head"))
+    head = _head(build.get("recorded_head"))
     links = [p for p in published if head is not None and _head(p.get("head_sha")) == head
              and _target(build) == ("branch", p.get("head_branch")) and _repo(p) == _repo(build)]
     return any(_target(own) is not None and _same_change(row, own) for own in (build, *links) for row in landed)
@@ -314,12 +305,6 @@ def recorded_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]
     return _head(newest["head_sha"]) if pr and newest is not None else _head(build.get("recorded_head"))
 
 
-def needs_live_head(build: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
-    """Whether resume may read the Build's live branch: only a Build that recorded no head and has no land record."""
-    return (recorded_head(build, facts.get("restacks") or ()) is None
-            and not is_landed(build, facts.get("landed") or (), facts.get("published") or ()))
-
-
 def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: frozenset[tuple[Any, ...]],
                  failed: frozenset[tuple[Any, ...]]) -> tuple[str, Optional[str]]:
     """``(start | skip | failed | unknown, head or reason)`` for the newest done Build of one Unit; a Build whose
@@ -329,10 +314,9 @@ def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: 
                            "its target, then resume again")
     if is_landed(build, facts.get("landed") or (), facts.get("published") or ()):
         return "skip", None
-    head = recorded_head(build, facts.get("restacks") or ()) or _head(build.get("live_head"))
+    head = recorded_head(build, facts.get("restacks") or ())
     if head is None:
-        return "unknown", (f"build {build.get('card_id')} recorded no head and its branch cannot be resolved; "
-                           "restore the branch, then resume again")
+        return "unknown", f"build {build.get('card_id')} recorded no head to verify"
     key = verification_key(build, head)
     if key in completed:
         return "skip", None
@@ -392,8 +376,8 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     ``facts``: ``pause_id``; ``verify_cards`` (ids of every unfinished Verify Card) and ``own`` (those this resume
     run created, never archived); ``verify_blocked`` (``card_id``, ``block_reason`` of the blocked ones); ``held``
     (ids of held non-Verification Cards); ``blocked`` (``card_id``, ``block_reason`` of blocked non-Verification
-    Cards); ``builds`` (`newest_builds` with ``card_id``, ``repo``, ``branch`` / ``pr_number``, ``base_branch``,
-    ``unit``, ``recorded_head``, ``completed_at`` and, only when `needs_live_head`, ``live_head``); ``completed``
+    Cards); ``builds`` (latest reported Builds with ``card_id``, ``repo``, ``branch`` / ``pr_number``, ``base_branch``,
+    ``unit``, ``recorded_head`` and ``completed_at``); ``completed``
     (``repo``, target, ``unit``, ``head_sha`` of each round whose `round_card_ids` are all ``done``); ``rounds``
     (every recorded round's identity and ``card_ids``) with ``done_verify`` (ids of the ``done`` Verify Cards);
     ``landed`` and ``published`` (`is_landed`); ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
@@ -531,7 +515,7 @@ __all__ = [
     "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "card_phase", "forge_window_start",
     "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "open_hold_pauses", "open_holds",
     "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
-    "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
+    "round_ids_of", "is_landed", "mv_failed_keys", "pause_refusal",
     "pause_state", "pending_step", "counted", "published_build", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key", "work_cards", "holdable", "unheld_cards", "pause_holds", "is_verify_card",
     "unfinished_verify_cards", "started_cards",

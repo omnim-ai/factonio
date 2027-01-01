@@ -145,7 +145,10 @@ class TestCardFacts(unittest.TestCase):
         # Two repairs have since left the board. The three runs of b3 still date just one Build.
         delivered = [t for t in tasks if t["id"] in runs]
         delivered.extend({**tasks[3], "id": cid, "created_at": at} for cid, at in (("b4", 51), ("b5", 52)))
-        facts = insights.card_facts(tasks, runs, build_records(delivered, runs))
+        from types import SimpleNamespace
+        escape = SimpleNamespace(id="start", type="request.accepted", at="1970-01-01T00:01:10+00:00", data={"escaped_from": "ws-old"})
+        records = build_records(delivered, runs)._replace(handoffs={"ws-a": [escape]})
+        facts = insights.card_facts(tasks, runs, records)
         by_kind: dict[str, list[Fact]] = {}
         for f in facts:
             by_kind.setdefault(f.kind, []).append(f)
@@ -423,12 +426,34 @@ class TestInsightsRoute(unittest.TestCase):
         self.assertEqual(sorted(body["detail"]), ["code", "message"])
         self.assertEqual(body["detail"]["code"], code)
 
+    def test_damaged_mechanical_receipt_and_misdirected_reports_never_pass(self):
+        from factonio import metrics
+        from tests._repo_fixtures import seed_check
+        from tests.test_mechanical_checks import _damage_round
+
+        with isolated_hermes_home() as home:
+            seed_review("ws", {"code": "c", "behavior": "b"}, repository="acme/api", change=1, head="a" * 40)
+            seed_check("ws", "c", "pass", pr_number=True)
+            seed_check("ws", "b", "pass", head_sha="b" * 40)
+            seed_review("ws", {"code": "fast"}, repository="acme/api", change=1, head="a" * 40,
+                        mechanical_checks_receipt={"ran": True, "ok": True})
+            _damage_round("ws", mechanical_checks_receipt={"ran": True, "ok": True, "pr_number": 2})
+            votes = metrics.compute_metrics(home / "kanban.db")["verification"]
+            response = self._get("?range=all")
+            self.assertEqual(response.status_code, 200, response.text)
+            for lane, count in (("code", 1), ("behavior", 2)):
+                self.assertEqual((votes[lane]["pass"], votes[lane]["inconclusive"]), (0, count))
+                tile = _tile(response.json(), f"{lane}_check_pass_rate")
+                self.assertEqual((tile["numerator"], tile["denominator"]), (0, count))
+
     def test_shape_defaults_and_kpi_agreement(self):
         from factonio import metrics
 
         with isolated_hermes_home() as home, _pinned_clock():
             now = time.time()
+            from tests.test_watchdog_metrics_api import _seed_escape
             _seed_kanban_db(home / "kanban.db", now)
+            _seed_escape(now)
             _seed_unit_cards(home / "kanban.db", [
                 {"id": "u1", "workstream": "acme-api-i1", "unit": "u", "runs": [{}, {}]},
                 {"id": "u2", "workstream": "acme-api-i1", "unit": "u", "runs": [{}]},
@@ -558,19 +583,17 @@ class TestInsightsRoute(unittest.TestCase):
                         self.assertNotIn(str(home), res.text)
 
     def test_trail_missing_required_columns_is_503(self):
-        """A `trail.db` whose ``decisions`` table passes watermark reads but lacks ``decision`` / ``repo_slug``."""
+        """An event table with sequence numbers but no payload cannot supply metrics."""
         import sqlite3
 
-        from factonio import trail
+        from factonio import ledger
 
-        with isolated_hermes_home(fresh=True) as home:
+        with isolated_hermes_home() as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             _seed_unit_cards(home / "kanban.db", [{"id": "a1", "workstream": "ws-one", "runs": [{}]}], time.time())
-            path = trail.trail_db_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(path) as conn:
-                conn.execute("CREATE TABLE decisions (id TEXT, ts TEXT)")
-                conn.execute("INSERT INTO decisions VALUES ('d1', '2026-12-09')")
+            ledger.append("ws-one", lambda _: [ledger.New("note.recorded", "owner", {"text": "note"})])
+            with sqlite3.connect(ledger.ledger_path()) as conn:
+                conn.execute("ALTER TABLE events DROP COLUMN data")
             conn.close()
             for query in ("?repo=acme-api", ""):
                 with self.subTest(query=query):

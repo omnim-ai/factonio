@@ -377,7 +377,7 @@ class TestConsumers(unittest.TestCase):
         from factonio.metrics.workstream_summary.holds import receipt_checks
         from tests.test_v2_retry_history import _unit
         from tests.test_v2_workstreams import _verified_pr_unit
-        from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+        from tests.test_watchdog_metrics_api import _cards
 
         stale = {**FORMAL, "status": "fail", "in_sync": False, "stale_count": 1}
         for want, over in (("pending", {}), ("fail", {"formal_spec": stale})):
@@ -385,8 +385,7 @@ class TestConsumers(unittest.TestCase):
                 receipt = _receipt(repo="acme/api", ci_gate=PENDING_CI, **over)
                 from tests._repo_fixtures import seed_checks
                 seed_checks("t1", receipt, repo_slug="acme-api")
-                client = _client(_load_plugin_api(f"factonio_test_mv_pending_ci_{want}"))
-                body = client.get("/api/plugins/factonio/cards?workstream=t1").json()
+                body = _cards(workstream="t1")
                 [gate] = body["workstreams"]["t1"]["mechanical_verifications"]
                 formal = "fail" if over else "pass"
                 self.assertEqual((gate["status"], gate["ok"], gate["live"], gate["mechanical_checks"],

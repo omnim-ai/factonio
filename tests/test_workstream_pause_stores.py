@@ -1,7 +1,6 @@
 """Workstream pause (#476 Unit 1), store boundary: one non-mutating health check of the board and the Decision Trail
 in front of every pause, resume, start, status and Card creation, one ``state_unknown`` envelope naming the
-Workstream and the store, existing-only Workstream Trail writers with start as the only Workstream creator of
-`trail.db` (a Repository-level write still creates it), archived Cards
+Workstream and the store, no replacement of a lost ledger, archived Cards
 as Workstream history, and ``paused: null`` in status whenever the state is unknown.
 
 Every case drives the public owner CLI (`handle_cli`) or the agent tools with real stores, git and Mechanical
@@ -31,6 +30,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from tests.test_workstream_pause import WS, _board, _branch, _register_repo, _rows  # noqa: E402
 
 OTHER = "acme-other-ws"
+
+
+from factonio import ledger  # noqa: E402
 
 
 def _cli(*argv: str) -> dict[str, Any]:
@@ -75,10 +77,9 @@ def _count(path: Path, table: str) -> Any:
 
 def _stores(home: Path, *, digest: bool = False) -> dict[str, Any]:
     """Each store's presence, permission bits, row count and (``digest``: a store no SQLite connection holds) bytes."""
-    from factonio import trail
 
     out: dict[str, Any] = {}
-    for path, table in ((home / "kanban.db", "tasks"), (trail.trail_db_path(), "decisions")):
+    for path, table in ((home / "kanban.db", "tasks"), (ledger.ledger_path(), "events")):
         if not path.exists():
             out[path.name] = None
             continue
@@ -90,13 +91,12 @@ def _stores(home: Path, *, digest: bool = False) -> dict[str, Any]:
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
     """Another writer holds ``path``'s write lock past both stores' (shortened) busy waits."""
-    from factonio import trail
 
     holder = sqlite3.connect(str(path))
     holder.execute("BEGIN IMMEDIATE")
     try:
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_BUSY_TIMEOUT_MS": "100"}), \
-                mock.patch.multiple(trail, _BUSY_TIMEOUT_MS=100, _RETRY_ATTEMPTS=1, _DURABLE_DEADLINE_S=0.5):
+                mock.patch("factonio.ledger.store._WAIT", 0.1):
             yield
     finally:
         holder.rollback()
@@ -193,26 +193,23 @@ class TestStoreBoundary(unittest.TestCase):
             self._assert_refused_everywhere(ctx, "board kanban.db is unreadable (database is locked)")
 
     def test_a_read_only_trail_is_refused_and_status_never_reports_not_paused(self):
-        from factonio import trail
 
-        with _workstream() as ctx, _read_only(trail.trail_db_path()):
-            self._assert_refused_everywhere(ctx, "Decision Trail trail.db is unreadable")
+        with _workstream() as ctx, _read_only(ledger.ledger_path()):
+            self._assert_refused_everywhere(ctx, "Check ledger file permissions")
 
     def test_a_write_locked_trail_is_refused(self):
-        from factonio import trail
 
-        with _workstream() as ctx, _locked(trail.trail_db_path()):
-            self._assert_refused_everywhere(ctx, "Decision Trail trail.db is unreadable")
+        with _workstream() as ctx, _locked(ledger.ledger_path()):
+            self._assert_refused_everywhere(ctx, "The event ledger is busy")
 
     def test_an_incomplete_trail_schema_is_refused_and_never_repaired(self):
-        from factonio import trail
 
-        for damage in ("DROP TABLE schema_meta", "ALTER TABLE decisions DROP COLUMN evidence_json"):
+        for damage in ("DROP TABLE events", "ALTER TABLE events DROP COLUMN data"):
             with self.subTest(damage=damage), _workstream() as ctx:
-                with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
+                with contextlib.closing(sqlite3.connect(ledger.ledger_path())) as conn:
                     conn.execute(damage)
                     conn.commit()
-                self._assert_refused_everywhere(ctx, "Decision Trail trail.db is incomplete")
+                self._assert_refused_everywhere(ctx, "does not recognize the ledger schema")
 
     def test_no_hold_without_a_committed_pause(self):
         from factonio import ledger
@@ -248,29 +245,28 @@ class TestStoreBoundary(unittest.TestCase):
                 lock.chmod(0o600)
 
 
-class TestOnlyStartCreatesTheTrail(unittest.TestCase):
-    """Review findings 7 and 8: Trail writers append only to an existing `trail.db`; Workstream start creates it on a
-    fresh install only, after establishing eligibility, and a start that records no entry leaves no store behind."""
+class TestWorkstreamLedgerCreation(unittest.TestCase):
+    """A fresh install can start work, but a lost ledger must not be recreated by a Workstream operation."""
 
     @contextlib.contextmanager
     def _fresh_install(self) -> Iterator[dict[str, Any]]:
         from hermes_cli.kanban_db_connect import connect_closing
 
-        from factonio import trail
 
         with isolated_hermes_home(fresh=True) as home:
-            repo, entry = _register_repo(home)
+            with mock.patch("tests.test_workstream_pause.write_spec"):
+                repo, entry = _register_repo(home)
             with connect_closing():
                 pass
-            self.assertFalse(trail.trail_db_path().exists())
-            yield {"home": home, "slug": entry["slug"], "trail": trail.trail_db_path()}
+            self.assertFalse(ledger.ledger_path().exists())
+            yield {"home": home, "slug": entry["slug"], "trail": ledger.ledger_path()}
 
     def test_a_fresh_start_that_records_no_entry_leaves_no_trail_behind(self):
         from hermes_cli import kanban_db as kb
 
         from tests.test_workstream_pause_state import _commit_denied
 
-        faults = {"trail_commit": _commit_denied("trail.db"),
+        faults = {"trail_commit": _commit_denied("ledger.db"),
                   "board_insert": mock.patch.object(kb, "create_task",
                                                     side_effect=sqlite3.OperationalError("disk I/O error"))}
         for name, fault in faults.items():
@@ -279,12 +275,18 @@ class TestOnlyStartCreatesTheTrail(unittest.TestCase):
                     res = _cli("start", ctx["slug"], "First request", "--mode", "quick")
                 self.assertEqual((res["rc"], res["ok"], res.get("blocked_by"), res.get("workstream")),
                                  (1, False, "state_unknown", "local-svc-first-request"), res)
-                self.assertEqual(sorted(p.name for p in ctx["trail"].parent.glob("*trail.db*")), [])
+                if name == "trail_commit":
+                    self.assertFalse(ctx["trail"].exists())
+                else:
+                    [(_, end)] = ledger.attempts(ledger.read(res["workstream"]), "build_card")
+                    self.assertEqual(end.data["outcome"], "refused")
                 self.assertEqual(_count(ctx["home"] / "kanban.db", "tasks"), 0)
                 res = _cli("start", ctx["slug"], "First request", "--mode", "quick")  # still a fresh install
                 self.assertEqual((res["rc"], res["ok"]), (0, True), res)
-                self.assertEqual([r["card_id"] for r in _rows("start_workstream", res["workstream"])],
-                                 [res["task_id"]])
+                expected = [res["task_id"], ""] if name == "board_insert" else [res["task_id"]]
+                self.assertEqual([r["card_id"] for r in _rows("start_workstream", res["workstream"])], expected)
+                ends = [end.data["outcome"] for _, end in ledger.attempts(ledger.read(res["workstream"]), "build_card") if end]
+                self.assertEqual(ends, ["done", "refused"] if name == "board_insert" else ["done"])  # newest first
 
     def test_a_missing_trail_beside_a_card_of_the_same_workstream_is_lost_state(self):
         with self._fresh_install() as ctx:
@@ -298,7 +300,7 @@ class TestOnlyStartCreatesTheTrail(unittest.TestCase):
         from factonio import trail
 
         with _workstream() as ctx:
-            path = trail.trail_db_path()
+            path = ledger.ledger_path()
             for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
                 with contextlib.suppress(FileNotFoundError):
                     path.with_name(name).unlink()
@@ -307,43 +309,47 @@ class TestOnlyStartCreatesTheTrail(unittest.TestCase):
             for res in (_tool("mark_done", workstream=WS),
                         _tool("spawn_design", repo=ctx["slug"], workstream=WS, provider="off")):
                 self.assertFalse(res["ok"], res)
-            with self.assertRaises(sqlite3.OperationalError):
+            with self.assertRaisesRegex(ledger.LedgerUnavailable, "ledger is missing"):
                 trail.log_decision("note", workstream=OTHER, why="an incidental writer")
             self.assertFalse(path.exists())
 
-    def test_a_repository_level_owner_write_creates_a_missing_trail_and_workstreams_stay_unknown(self):
-        """Owner decision d_7dfac9ffd32a: a write no Workstream scopes (the specialist policy, a Workstream-less note
-        or metric snapshot) keeps creating a missing `trail.db`; the Workstream whose history it lost stays
-        ``state_unknown``."""
+    def test_a_repository_level_owner_write_cannot_replace_the_record_of_existing_cards(self):
         from factonio import trail
         from tests.test_trail import _no_worker_env
 
-        with _workstream() as ctx, _no_worker_env():
-            path = trail.trail_db_path()
-            writes = {"note": lambda: trail.log_decision("note", why="a Repository-level note")["workstream"] == "",
-                      "snapshot": lambda: trail.record_metric_snapshot({}, source="manual")["workstream"] == "",
-                      "specialists": lambda: _cli("specialists", "set", ctx["slug"], "sdk", "--name", "SDK", "--role",
-                                                  "required", "--brief", "Flag removed methods.", "--confirm")}
-            for name, write in writes.items():
-                for part in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
-                    with contextlib.suppress(FileNotFoundError):
-                        path.with_name(part).unlink()
-                res = write()
-                if name == "specialists":
-                    from factonio import ledger
-                    self.assertTrue(res["ok"], res)
-                    self.assertEqual(ledger.commands(["policy"])[0].id, res["decision_id"])
-                    self.assertFalse(path.exists())
+        with self._fresh_install() as ctx, _no_worker_env():
+            with _board() as conn:
+                _card(conn, "[define] missing start")
+            with self.assertRaisesRegex(ledger.LedgerUnavailable, "ledger is missing"):
+                trail.log_decision("note", why="a Repository-level note")
+            res = _cli("specialists", "set", ctx["slug"], "sdk", "--name", "SDK", "--role", "required",
+                       "--brief", "Flag removed methods.", "--confirm")
+            self.assertEqual((res["rc"], res["ok"]), (1, False), res)
+            self.assertFalse(ctx["trail"].exists())
+
+    def test_a_repository_level_owner_write_creates_a_missing_trail_and_workstreams_stay_unknown(self):
+        """An unscoped owner command can initialize the ledger. It cannot replace a lost start."""
+        from factonio import trail
+        from tests.test_trail import _no_worker_env
+
+        for name in ("note", "specialists"):
+            with self.subTest(write=name), self._fresh_install() as ctx, _no_worker_env():
+                if name == "note":
+                    row = trail.log_decision("note", why="a Repository-level note")
+                    self.assertIsNone(row["workstream"])
+                    self.assertEqual([e.id for e in ledger.read("factory")], [row["id"]])
                 else:
-                    self.assertTrue(res and path.exists(), (name, res))
-            assert isinstance(res, dict)
-            self.assertEqual((res["rc"], res["ok"], res["changed"]), (0, True, True), res)
-            self.assertEqual([e.stream for e in ledger.commands(["policy"]) if e.data["field"] == "specialist_reviewers"],
-                             [f"repo:{ctx['slug']}"])
-            self.assertTrue(writes["note"]())  # the Trail is empty, the accepted request is not
-            paused = _cli("pause", WS)
-            self.assertEqual((paused["rc"], paused["paused"]), (0, True), paused)
-            self.assertEqual([r["id"] for r in _rows("pause_workstream", WS)], [paused["decision_id"]])
+                    res = _cli("specialists", "set", ctx["slug"], "sdk", "--name", "SDK", "--role", "required",
+                               "--brief", "Flag removed methods.", "--confirm")
+                    self.assertEqual((res["rc"], res["ok"], res["changed"]), (0, True, True), res)
+                    self.assertEqual([(e.stream, e.id) for e in ledger.commands(["policy"]) if e.data["field"] == "specialist_reviewers"],
+                                     [(f"repo:{ctx['slug']}", res["decision_id"])])
+                self.assertTrue(ledger.present())
+                with _board() as conn:
+                    _card(conn, "[define] missing start")
+                paused = _cli("pause", WS)
+                self.assertEqual((paused["rc"], paused["blocked_by"]), (1, "state_unknown"), paused)
+                self.assertEqual(_rows("pause_workstream", WS), [])
 
 
 class TestWorkstreamHistory(unittest.TestCase):
@@ -374,7 +380,7 @@ class TestWorkstreamHistory(unittest.TestCase):
             for res in (_tool("spawn_build", repo=ctx["slug"], workstream=WS, title="t", body="b"), _cli("pause", WS)):
                 self.assertEqual((res["ok"], res.get("blocked_by"), res.get("workstream")),
                                  (False, "state_unknown", WS), res)
-                self.assertIn("has Cards but no Decision Trail entries", res["error"])
+                self.assertIn("has Cards but no recorded start", res["error"])
             self.assertEqual(_stores(ctx["home"]), before)
             self.assertIsNone(_cli("status", "--workstream", WS)["paused"])
 

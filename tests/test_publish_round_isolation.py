@@ -24,7 +24,7 @@ class TestPublishRoundIsolation(unittest.TestCase):
                 return worker
             return None
 
-        # Run the existing GET /cards -> GET /workstreams assertions unchanged.
+        # Reuse the Card projection and gate refresh assertions.
         case = test_publish_pr.TestPublishPromotionAndGateKick(
             "test_only_the_newest_verified_round_of_a_branch_asks_to_publish"
         )

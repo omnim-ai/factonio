@@ -68,7 +68,8 @@ class TestReviewHistory(unittest.TestCase):
         from unittest.mock import patch
         from factonio import metrics
         from factonio.runtime import summary_hooks
-        from factonio.runtime.otlp_sinks import card_facts
+        from factonio.runtime.otlp_sinks import export_workstreams
+        from tests.test_trace_record import spans
         from tests.test_build_record import change_the_report
         from tests.test_plan_record import tamper
 
@@ -82,8 +83,9 @@ class TestReviewHistory(unittest.TestCase):
             summary_hooks.on_task_completed(task_id=code, assignee=metrics.WORKER_PROFILE, summary="pass")
             self.assertEqual(queue.call_args.args[2]["verdict"], "reject")
             self.assertNotIn("pass", queue.call_args.args[2]["summary"])
-        facts = card_facts({"workstream": job.id, "id": code}, [{"metadata": {"verdict": "pass"}}])
-        self.assertEqual(facts.verdict, "reject")
+        [trace] = export_workstreams(job.id)
+        self.assertEqual([s["said"]["factonio.result"] for s in spans([trace.line])
+                          if s["said"].get("factonio.card_id") == code], ["reject"])
         for deleted in (False, True):
             if deleted:
                 tamper(code, "deleted")

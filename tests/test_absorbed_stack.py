@@ -593,7 +593,7 @@ class TestAttribution(_Case):
     def test_a_recorded_closed_child_is_never_absorbed(self) -> None:
         """A child with an active close record gets no merged row though its forge later reads it merged; a refused
         close recorded nothing closed. The parent's landing stands either way."""
-        from factonio import trail
+        from factonio.ledger import closures
 
         cases = {"abandoned": ("abandoned", {"change_closed": True}, False), "closed": ("closed", {"closed": True}, False),
                  "partial close": ("error", {"change_closed": True}, False),
@@ -602,8 +602,10 @@ class TestAttribution(_Case):
             with self.subTest(name), _world() as home:
                 def close(stack: _Stack, result: str = result, flags: dict[str, Any] = flags) -> None:
                     known_workstream(WS)
-                    trail.log_decision("close_change", workstream=WS, repo_slug="acme-sample", phase="merge",
-                                       why="closed", evidence={"repo": REPO, "change_id": 7, **flags}, result=result)
+                    request = closures.request(WS, "close_change", "owner", change_id=7)
+                    closures.settle(request, dict(workstream=WS, repo_slug="acme-sample", phase="merge", why="closed",
+                                                  evidence={"repo": REPO, "change_id": 7, **flags}, result=result),
+                                    "refused" if result == "refused" else "done")
 
                 stack, rc, res = self.run_stack(home, setup=close)
                 self.assertEqual((rc, res.get("merged"), len(_merged_rows(5))), (0, True, 1), res)
@@ -712,7 +714,7 @@ class TestAttribution(_Case):
                 _stack, rc, res = self.run_stack(home)
             (parent,) = _merged_rows(5)
             merge = ChangeMerge(7, "merged", "feat/child", "feat/parent", SHA_B, "2026-12-17T10:00:00Z", SHA_C, False)
-            with self.assertRaises(trail.DecisionNotFoundError):
+            with self.assertRaisesRegex(ValueError, "Only notes can be corrected; system events are reserved"):
                 trail.log_decision("land_change_note", workstream=WS, why="supersede", supersedes_id=parent["id"])
             from tests._landing import landing
             refused = landing(workstream=WS, repo_slug="acme-sample", evidence={"change_id": 5}, result="refused")

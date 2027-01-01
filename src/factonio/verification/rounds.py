@@ -14,9 +14,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, NamedTuple, Optional
+from typing import Any, Optional
 
 from ..foundation.ports import RepoIdentity
 from ..foundation.validators import full_sha_or_none, validate_full_sha
@@ -98,41 +98,6 @@ def round_lanes(reports: Sequence[Mapping[str, Any]], round_no: Optional[int]
     own = [(r, r["panel_id"] or r["card_id"]) for r in reports if r["round"] == round_no]
     newest = {r["lane"]: panel for r, panel in own}
     return [(r, frozenset(lane for lane, governing in newest.items() if governing == panel)) for r, panel in own]
-
-
-def _instant(value: Any) -> Any:
-    """A board run id or timestamp (an int or finite float); anything else is unknown (``None``)."""
-    return value if type(value) is int or (type(value) is float and math.isfinite(value)) else None
-
-
-def run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, Any]], reader: Mapping[str, Any],
-             govern: Callable[[Sequence[Mapping[str, Any]]], Optional[Mapping[str, Any]]]
-             ) -> tuple[str, Optional[Mapping[str, Any]]]:
-    """Which recorded run of a Card a later Card ``reader`` (its ``created_at`` and its own run's ``id``) read when it
-    was created, from the board's run ids and timestamps alone: ``("bound", None)``, the ``selected`` run (in force
-    now), when there is no ``other`` run or ``selected`` ended before ``reader`` was created; ``("earlier", run)``
-    when ``reader``'s run started first or ``reader`` was created before ``selected`` ended, with the run ``govern``
-    (the Card's live run selection) picks from the ``others`` that ended before ``reader`` was created (without their
-    timestamps: the only one that started before ``reader``'s run; ``None``: unknown, also when any of ``others``
-    has a missing or tied end, or without timestamps no usable id); else ``("unknown", None)`` (missing or tied
-    timestamps). Used only for specialist histories."""
-    if not others:
-        return "bound", None
-    made, own, sel = _instant(reader.get("created_at")), _instant(reader.get("id")), _instant(selected.get("id"))
-    if own is None or sel is None or own >= sel:
-        end = _instant(selected.get("ended_at"))
-        if made is None or end is None or end == made:
-            return "unknown", None
-        if end < made:
-            return "bound", None
-    ends = [_instant(r.get("ended_at")) for r in others]
-    if made is not None and any(at is not None for at in ends):
-        seen = [r for r, at in zip(others, ends, strict=True) if at is not None and at < made]
-        return "earlier", None if not seen or any(at is None or at == made for at in ends) else govern(seen)
-    if any(_instant(r.get("id")) is None for r in others):  # a run that cannot be ordered: which one is unknown
-        return "earlier", None
-    seen = [r for r in others if own is not None and r["id"] < own]
-    return "earlier", govern(seen) if len(seen) == 1 else None
 
 
 REVIEW_KEY_VERSION = 1
@@ -757,17 +722,6 @@ def effective_roster(row: Row, roster: Row, records: Iterable[Row], *, repo: str
     return {**roster, "attempts_error": error, "reviewers": [
         {**r, "card_id": chains[rid][-1]["card_id"], "attempts": chains[rid], "attempts_error": errors.get(rid)}
         for rid, r in reviewers.items()]}
-
-
-class ReplacedReviewer(NamedTuple):
-    """One reviewer of one round after its accepted reruns: the Cards of its attempts, oldest first (``""``: the first
-    never started), when each was admitted, and what each reviewed."""
-
-    repo: str
-    head_sha: str
-    reviewer_id: str
-    card_ids: tuple[str, ...]
-    admitted_at: tuple[Optional[float], ...]
 
 
 def pinned_roster(roster: Row, cards: Mapping[Any, Any]) -> dict[str, Any]:

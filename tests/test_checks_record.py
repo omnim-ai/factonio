@@ -6,9 +6,7 @@ starts. The same commit is not checked twice, another commit is. The next builde
 
 from __future__ import annotations
 
-import sqlite3
 import unittest
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -123,16 +121,6 @@ class TestTheRecord(ChecksCase):
                        "receipt": {"repo": w.name, "pr_number": j.change if about == "change" else 999}}
                 self.append(k, bad)
                 self.assertFalse(j.land().get("merged"))
-
-    def test_the_old_trail_no_longer_holds_it(self) -> None:
-        from factonio.trail.store import resolve_db_path
-
-        w, j, _ = self.built()
-        j.review(unit="value")
-        with closing(sqlite3.connect(resolve_db_path(None))) as conn:
-            self.assertEqual(conn.execute("SELECT count(*) FROM decisions WHERE decision = 'mechanical_verify'").fetchone()[0], 0)
-        self.assertTrue(j.land()["merged"])
-
 
 class TestTheNextBuilder(ChecksCase):
     def test_it_hears_which_check_failed_whatever_happened_to_the_card(self) -> None:

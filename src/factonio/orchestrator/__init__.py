@@ -92,10 +92,8 @@ if TYPE_CHECKING:
     from ..trail import (
         LiveCheckTracker,
         contains_holdout_reference,
-        log_decision,
         query_decisions,
         recall_decisions,
-        record_transition,
         render_recall_markdown,
         scrub_public,
     )
@@ -221,8 +219,7 @@ else:
         "..foundation.store_kanban": "auto_subscribe_task find_idempotent_task query_workstream_cards "
         "resolve_calling_session_id resolve_kanban_db_path",
         "..summaries": "enqueue_best_effort stable_unit_key unit_entity_key",
-        "..trail": "LiveCheckTracker contains_holdout_reference log_decision "
-        "query_decisions recall_decisions record_transition render_recall_markdown scrub_public",
+        "..trail": "LiveCheckTracker contains_holdout_reference query_decisions recall_decisions render_recall_markdown scrub_public",
         "..foundation.validators": "is_full_sha make_workstream require_clean_str safe_workstream_dirname stamp_token "
         "validate_branch_field validate_default_branch validate_full_sha validate_git_ref_name validate_pr_number "
         "validate_unit_slug",
@@ -332,7 +329,6 @@ __all__ = [
     "kanban_spawn_lock",
     "list_repos",
     "load_settings",
-    "log_decision",
     "make_workstream",
     "normalize_setup_receipt",
     "parse_unit_slug",
@@ -341,7 +337,6 @@ __all__ = [
     "query_decisions",
     "query_workstream_cards",
     "recall_decisions",
-    "record_transition",
     "render_recall_markdown",
     "repro_dir_path",
     "require_clean_str",

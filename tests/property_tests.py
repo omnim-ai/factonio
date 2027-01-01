@@ -233,7 +233,7 @@ HOST_PATHS = st.sampled_from([
     "/home/u/x.md", "/", "~/a", "~\\a", "C:\\x", "d:/x", "/tmp/y", "see /Users/a/b", "x (/var/z)", "a=~/q",
     "plugin-data/factonio", "x/.hermes/y", "HERMES_HOME", "Hermes-Home", " /opt/a",
 ])
-PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /cards", "feat/x", "acme/api", "panel (a/b)", ".."])
+PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /status", "feat/x", "acme/api", "panel (a/b)", ".."])
 HOST_JSON = st.recursive(st.one_of(st.none(), st.integers(), SAFE_TEXT, HOST_PATHS, PROSE),
                          lambda kids: st.lists(kids, max_size=4) | st.dictionaries(SAFE_TEXT, kids, max_size=4),
                          max_leaves=12)
@@ -2634,34 +2634,31 @@ _OTLP_HOOK = st.tuples(st.one_of(st.text(max_size=8), st.none()), st.one_of(st.b
 
 
 @st.composite
-def _otlp_card(draw: Any, workstream: str) -> Any:
-    return otlp.CardFacts(draw(_OTLP_ID), workstream, phase=draw(_OTLP_TEXT), status=draw(_OTLP_TEXT),
-                          verdict=draw(_OTLP_TEXT), unit=draw(_OTLP_TEXT), provider=draw(_OTLP_TEXT),
-                          model=draw(_OTLP_TEXT), rigor=draw(st.sampled_from(["high", "standard", "x"])),
-                          change_id=draw(st.one_of(st.none(), st.integers(-3, 10**20), st.text(max_size=4))),
-                          head_sha=draw(st.sampled_from([None, "ab" * 20, "AB" * 20])), created_at=draw(_OTLP_TS),
-                          started_at=draw(_OTLP_TS), completed_at=draw(_OTLP_TS), last_run_ended_at=draw(_OTLP_TS),
-                          last_run_outcome=draw(_OTLP_TEXT))
-
-
-@st.composite
-def _otlp_decision(draw: Any, workstream: str) -> Any:
-    return otlp.DecisionFacts(draw(st.sampled_from(["d_1", "d_2", "d_3", "d_4", ""])), workstream, draw(_OTLP_TEXT),
-                              draw(_OTLP_TS), phase=draw(_OTLP_TEXT), result=draw(_OTLP_TEXT), card_id=draw(_OTLP_ID),
-                              duration_s=draw(st.one_of(st.none(), st.floats(-1, 1e5))),
-                              hook_results=tuple(draw(st.lists(_OTLP_HOOK, max_size=3))))
-
-
-@st.composite
 def _otlp_workstream(draw: Any) -> Any:
     ws = draw(_OTLP_WS)
-    return otlp.WorkstreamFacts(ws, repo=draw(st.sampled_from(["", "o/r", "bad repo", "holdout/r", "o/holdout",
-                                                                "o/hold_out"])),
-                                mode=draw(_OTLP_TEXT),
-                                repo_url=draw(st.sampled_from([None, "https://h/o/r.git", "http://u:p@h/x",
-                                                               "https://h/o/holdout.git", "https://holdout/o/r"])),
-                                cards=tuple(draw(st.lists(_otlp_card(ws), max_size=4))),
-                                decisions=tuple(draw(st.lists(_otlp_decision(ws), max_size=5))))
+    events: list[Any] = []
+
+    def add(event_type: str, cause: Any = None, **data: Any) -> Any:
+        n = len(events) + 1
+        events.append(_load("ledger.events").Event(n, f"e_{n:012x}", ws, n, event_type, 1,
+                      f"2026-12-10T07:15:{n:02d}.000001Z", "system", cause.id if cause else None, None, data))
+        return events[-1]
+
+    add("request.accepted", repository=draw(st.sampled_from(["", "o/r", "bad repo", "holdout/r", "o/holdout", "o/hold_out"])),
+        mode=draw(_OTLP_TEXT), repo_url=draw(st.sampled_from([None, "https://h/o/r.git", "http://u:***@h/x",
+                                                            "https://h/o/holdout.git", "https://holdout/o/r"])))
+    for lane in draw(st.lists(st.sampled_from(["build", "code", "behavior", "formal", "specialist"]), max_size=4)):
+        change = draw(st.one_of(st.none(), st.integers(-3, 10**20), st.text(max_size=4)))
+        head = draw(st.sampled_from([None, "ab" * 20, "AB" * 20]))
+        start = add("attempt.started" if lane == "build" else "round.opened", unit=draw(_OTLP_TEXT),
+                    rigor=draw(st.sampled_from(["high", "standard", "x"])), pr_number=change, head=head)
+        add("attempt.reported" if lane == "build" else "check.reported", start, lane=lane, card_id=draw(_OTLP_ID),
+            provider=draw(_OTLP_TEXT), model=draw(_OTLP_TEXT), verdict=draw(_OTLP_TEXT), change_id=change, head=head)
+    for hooks in draw(st.lists(st.lists(_OTLP_HOOK, max_size=3), max_size=5)):
+        receipt = dict(duration_s=draw(st.one_of(st.none(), st.floats(-1, 1e5))),
+                       hook_results=[dict(name=k, ok=v, duration_s=t) for k, v, t in hooks])
+        add("observation.recorded", result=draw(_OTLP_TEXT), card=draw(_OTLP_ID), receipt=receipt, kind="checks")
+    return events
 
 
 class TestOtlpEncoderProperties(unittest.TestCase):
@@ -2681,17 +2678,18 @@ class TestOtlpEncoderProperties(unittest.TestCase):
     @BOUNDED
     @given(facts=_otlp_workstream(), version=st.one_of(st.none(), st.text(max_size=6)))
     def test_random_facts_encode_to_parseable_orphan_free_requests(self, facts: Any, version: Any) -> None:
-        spans = otlp.project_workstream(facts)
+        groups = list(otlp.event_groups(facts, set()))
+        spans = [s for _, group in groups for s in group]
         line = otlp.encode_line(otlp.encode_export_request(spans, service_version=version))
-        self.assertEqual(line, otlp.encode_line(otlp.encode_export_request(otlp.project_workstream(facts),
-                                                                           service_version=version)))
-        self.assertEqual(sum(s.parent_span_id is None for s in spans), 1)
-        live = [otlp.live_decision_spans(d) for d in {d.decision_id: d for d in facts.decisions}.values()]
-        live += [otlp.live_card_run_spans(c, {"id": i, "started_at": c.started_at, "outcome": c.last_run_outcome}, e)
-                 for i, c in enumerate({c.card_id: c for c in facts.cards}.values())
-                 for e in otlp.LIVE_CARD_EVENTS]
+        replay = [s for _, group in otlp.event_groups(facts, set()) for s in group]
+        self.assertEqual(line, otlp.encode_line(otlp.encode_export_request(replay, service_version=version)))
+        self.assertEqual([eid for eid, _ in groups], [e.id for e in facts if e.type not in ("attempt.started", "round.opened")])
+        live = [group for _, group in groups]
+        for group in live:
+            self.assertEqual(sum(s.parent_span_id is None for s in group), 1)
         live_lines = [otlp.encode_line(otlp.encode_export_request(s, service_version=None)) for s in live if s]
-        self._check_lines([line, *live_lines], len(spans) + sum(len(s) for s in live))
+        self._check_lines([line], len(spans))
+        self._check_lines(live_lines, len(spans))
 
     @BOUNDED
     @given(traces=st.one_of(st.none(), st.text(max_size=40)), generic=st.one_of(st.none(), st.text(max_size=40)))
@@ -3156,7 +3154,6 @@ class TestStorageAdvisoryProperties(unittest.TestCase):
 stamps = _load("verification.panel_parts.stamps")
 refs = _load("verification.panel_parts.refs")
 audit = _load("trail.audit")
-trail_store = _load("trail.store")
 ledger = _load("projections.ledger")
 card_memo = _load("metrics.card_memo")
 _BASE_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
@@ -3324,11 +3321,18 @@ def _base_norm_token_text(text: str) -> str:
     return re.sub(r"[\s\-]+", "_", text.lower())
 
 
+def _base_truthy_flag(value: Any) -> bool:
+    return value.strip().lower() not in ("", "0", "false", "no", "off", "none", "null") if isinstance(value, str) else bool(value)
+
+
 def _base_gate_loosening_tokens(row: dict[str, Any], evidence: Any, decision_l: str, result_l: str) -> list[str]:
-    if audit._receipt_gate_check_exempt(evidence, decision_l, result_l):
+    decision, check = decision_l.strip(), evidence.get("gate_loosening")
+    if decision == "mechanical_verify" and isinstance(check, dict) and (check.get("loosened") is False or result_l in ("fail", "pending")):
         evidence = {k: v for k, v in evidence.items() if k != "gate_loosening"}
-    if audit._is_non_enacting(decision_l.strip(), result_l):
-        keys = {_base_norm_token_text(str(k)) for k, v in evidence.items() if audit._truthy_flag(v)}
+    if (decision in ("start", "spawn_design", "spawn_implement", "spawn_build", "spawn_verify") or result_l == "refused"
+            or decision == "verify_panel_consensus" and result_l == "reject"
+            or decision == "mechanical_verify" and result_l in ("fail", "pending")):
+        keys = {_base_norm_token_text(str(k)) for k, v in evidence.items() if _base_truthy_flag(v)}
         return [t for t in vocabulary.GATE_LOOSENING_TOKENS if _base_norm_token_text(t) in keys]
     asserted = {k: v for k, v in evidence.items() if v is not None and v is not False}
     haystack = _base_norm_token_text(" ".join([str(row["decision"] or ""), str(row["why"] or ""),
@@ -3402,67 +3406,34 @@ class TestColdReadFastPathProperties(unittest.TestCase):
                              json.dumps(_base_scrub_public(item), sort_keys=True))
 
     @BOUNDED
-    @given(decision=COLD_DECISIONS, why=COLD_TEXT, result=COLD_RESULTS, evidence=COLD_EVIDENCE,
-           ascii_only=st.booleans(), malformed=st.booleans())
-    def test_gate_loosening_tokens_match_base(self, decision: str, why: str, result: str, evidence: dict[str, Any],
-                                              ascii_only: bool, malformed: bool) -> None:
-        try:
-            raw_json = json.dumps(evidence, ensure_ascii=ascii_only)
-        except (TypeError, ValueError):
-            return
-        raw_json = raw_json[:-1] if malformed else raw_json
-        decoded = trail_store.decode_evidence(raw_json)
-        row = {"id": "d1", "decision": decision, "why": why, "result": result, "evidence": decoded}
-        decision_l, result_l = decision.lower(), result.strip().lower()
-        found = audit._gate_loosening_finding({"evidence_json": raw_json}, row, decoded, decision_l, result_l,
-                                              lambda: {"decision_id": "d1"})
-        self.assertEqual(found["tokens"] if found else [], _base_gate_loosening_tokens(row, decoded, decision_l, result_l))
+    @given(decision=COLD_DECISIONS, why=COLD_TEXT, result=COLD_RESULTS, evidence=COLD_EVIDENCE)
+    def test_gate_loosening_tokens_match_base(self, decision: str, why: str, result: str, evidence: dict[str, Any]) -> None:
+        row = {"id": "e1", "decision": decision, "why": why, "result": result, "evidence": evidence}
+        self.assertEqual(audit._loosening(row), _base_gate_loosening_tokens(row, evidence, decision.lower(), result.strip().lower()))
 
     @BOUNDED
-    @given(extra=COLD_EVIDENCE, result=COLD_RESULTS, ascii_only=st.booleans())
-    def test_receipt_key_prefilter_preserves_nested_and_escaped_tokens(self, extra: dict[str, Any], result: str,
-                                                                      ascii_only: bool) -> None:
+    @given(extra=COLD_EVIDENCE, result=COLD_RESULTS)
+    def test_an_exempt_receipt_still_reports_nested_and_escaped_tokens(self, extra: dict[str, Any], result: str) -> None:
         for extra_fields in (extra, {"nested": extra}, {"gate_loosening_text": "gate_loosening"},
                              {"nested": {"gate_loosening": True}}, {"x": "skip\\ttest"}):
             evidence = {**extra_fields, "gate_loosening": {"loosened": False}}
-            raw = json.dumps(evidence, ensure_ascii=ascii_only)
-            row = {"id": "d1", "decision": "mechanical_verify", "why": "checked", "result": result}
-            found = audit._gate_loosening_finding({"evidence_json": raw}, row, evidence,
-                                                  "mechanical_verify", result.strip().lower(), lambda: {})
-            self.assertEqual(found["tokens"] if found else [],
-                             _base_gate_loosening_tokens(row, evidence, "mechanical_verify", result.strip().lower()))
+            row = {"id": "e1", "decision": "mechanical_verify", "why": "checked", "result": result, "evidence": evidence}
+            self.assertEqual(audit._loosening(row), _base_gate_loosening_tokens(row, evidence, "mechanical_verify", result.strip().lower()))
 
     @BOUNDED
-    @given(rows=st.lists(st.tuples(st.sampled_from(["w1", "w2", "w3"]), COLD_DECISIONS,
-                                   st.sampled_from(["owner", "human", "factonio", "", "Operator"]),
-                                   st.one_of(COLD_EVIDENCE.map(json.dumps), COLD_TEXT,
-                                             st.sampled_from(['{"decision_kind": "note"}', '{"decision_kind": "x"}',
-                                                              '{"\\u0064ecision_kind": "correction"}', ""]),
-                                             ).map(lambda t: t.encode("utf-8", "replace").decode()),  # SQLite text
-                                   st.booleans()), max_size=8),
-           commands=st.lists(st.tuples(st.sampled_from(["w1", "w2", "w3"]), st.sampled_from(["owner", "orchestrator", "system"])), max_size=6))
-    def test_human_counts_on_matches_base(self, rows: list[tuple[str, str, str, str, bool]], commands: list[tuple[str, str]]) -> None:
-        import sqlite3
+    @given(st.lists(st.tuples(st.sampled_from(["w1", "w2", "w3"]), st.sampled_from(["decision.made", "decision.asked", "note.recorded"]),
+                              st.sampled_from(["owner", "orchestrator", "system"])), max_size=12))
+    def test_only_the_owners_answers_count(self, rows: list[tuple[str, str, str]]) -> None:
         from types import SimpleNamespace
         from unittest import mock
-        conn = sqlite3.connect(":memory:")
-        conn.row_factory = sqlite3.Row
-        conn.execute("CREATE TABLE decisions (id TEXT, ts TEXT, workstream TEXT, decision TEXT, actor TEXT, why TEXT, "
-                     "result TEXT, evidence_json TEXT, supersedes_id TEXT)")
-        for i, (ws, decision, actor, evidence_json, superseded) in enumerate(rows):
-            conn.execute("INSERT INTO decisions VALUES (?, ?, ?, ?, ?, '', '', ?, NULL)",
-                         (f"d{i}", str(i), ws, decision, actor, evidence_json))
-            if superseded:
-                conn.execute("INSERT INTO decisions VALUES (?, ?, 'other', 'note', 'owner', '', '', '{}', ?)",
-                             (f"s{i}", str(i), f"d{i}"))
-        base = dict.fromkeys(["w1", "w2", "w3"], 0)
-        for ws, decision, actor, evidence_json, superseded in rows:
-            category = ledger.classify_row(decision, actor, trail_store.decode_evidence(evidence_json))[1].category
-            base[ws] += not superseded and category == "human"
-        for ws, actor in commands:  # pausing, resuming and Done are in the ledger
-            base[ws] += actor == "owner"
-        with mock.patch.object(ledger.events, "commands", return_value=[SimpleNamespace(stream=ws, actor=actor) for ws, actor in commands]):
-            self.assertEqual(ledger.human_counts_on(conn, ["w1", "w2", "w3"]), base)
+
+        histories: dict[str, list[Any]] = {}
+        for ws, type_, actor in rows:
+            histories.setdefault(ws, []).append(SimpleNamespace(type=type_, actor=actor))
+        with mock.patch.object(ledger.events, "histories", return_value=histories):
+            self.assertEqual(ledger.human_counts_on(None, ["w1", "w2", "w3"]),
+                             {ws: rows.count((ws, "decision.made", "owner")) for ws in ("w1", "w2", "w3")})
+
 
 class TestBuildProgressProperties(unittest.TestCase):
     """`metrics.build_progress`: the state table is total and fail-closed, and ``key`` is deterministic."""

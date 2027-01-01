@@ -109,7 +109,7 @@ def _two_rounds(second: str = "running") -> list[dict[str, Any]]:
 class TestRetrySummary(unittest.TestCase):
     def test_build_and_review_share_one_clock_within_a_board_second(self):
         from dataclasses import replace
-        from factonio.metrics.card_scope import recorded_attempts, show_checks
+        from factonio.metrics.card_scope import read_retry_records, show_checks
         from tests._repo_fixtures import seed_build, seed_review
 
         for fraction, expected in ((.25, ("attention", "Rejected")), (.75, ("running", "Building"))):
@@ -121,7 +121,7 @@ class TestRetrySummary(unittest.TestCase):
                     else:
                         seed_review("ws-a", dict(code="t_c", behavior="t_b"), repository="acme/api", change=7, head=SHA,
                                     unit="u1", verdicts=dict(code="reject", behavior="pass"), events=events)
-                records = recorded_attempts({"ws-a": [replace(e, at=_iso(T0 + (fraction if e.type == "attempt.started" else .5)))
+                records = read_retry_records({"ws-a": [replace(e, at=_iso(T0 + (fraction if e.type == "attempt.started" else .5)))
                                                        for e in events]})
                 retry = _card("t_r", "build", "running", T0, pr=_pr(), unit="u1")
                 page = {"cards": [retry.copy()], "counts": {}}
@@ -260,14 +260,14 @@ class TestEvidenceAwareMarks(unittest.TestCase):
 
     def test_an_inconclusive_panel_round_stays_warn_once_a_new_build_starts(self):
         from dataclasses import replace
-        from factonio.metrics.card_scope import recorded_attempts, show_checks
+        from factonio.metrics.card_scope import read_retry_records, show_checks
         from tests._repo_fixtures import seed_build, seed_panel
 
         events: list[Any] = []
         seed_build("ws-a", "t_b1", None, repository="acme/api", created=int(T0), seq=1, events=events)
         seed_panel("ws-a", {"openai": "t_p1", "anthropic": "t_p2"}, "t_behavior", build="t_b1", repository="acme/api",
                    change=7, head=SHA, verdicts={"t_p1": "pass", "t_p2": "inconclusive", "t_behavior": "pass"}, events=events)
-        records = recorded_attempts({"ws-a": [replace(e, at=_iso(T0 + 10)) for e in events]})
+        records = read_retry_records({"ws-a": [replace(e, at=_iso(T0 + 10)) for e in events]})
         cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
         show_checks(records, {"cards": cards.copy(), "counts": {}}, {"ws-a": cards}, whole=True)
         failed, passed = _receipt(T0 + 30, "fail", decision="d1", passed=1), _receipt(T0 + 50, decision="d2")
@@ -538,13 +538,9 @@ class TestThinReads(unittest.TestCase):
             self.assertNotIn("error", row)
             self.assertNotIn("metadata", row)
 
-    def test_receipt_history_tolerates_a_store_without_decisions(self):
-        for conn in (None, sqlite3.connect(":memory:")):
-            try:
-                self.assertEqual(check_summaries(["ws-a"], histories={}, conn=conn, keep=lambda *_: True), {"ws-a": []})
-            finally:
-                if conn:
-                    conn.close()
+    def test_receipt_history_tolerates_an_absent_or_empty_stream(self):
+        for histories in ({}, {"ws-a": []}):
+            self.assertEqual(check_summaries(["ws-a"], histories=histories, keep=lambda *_: True), {"ws-a": []})
 
 
 class TestStoreBackedRoutes(unittest.TestCase):

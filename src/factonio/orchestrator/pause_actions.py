@@ -15,18 +15,15 @@ from typing import Any, Mapping, Optional
 from ..foundation.store_kanban import CardStateUnknown, WorkstreamOnOtherBoard, board_file, open_board, owner_action
 from ..foundation.vocabulary import PAUSE_WORKSTREAM_DECISION, StateUnknown
 from ..ledger import new_id as new_decision_id
-from ..trail.pause import require_writable
-from ..trail.store import store_errors
-from .pause_history import forge_rows
+from ..trail.common import store_errors
 from .pause import (
+    forge_rows,
     board_errors,
     board_lock,
-    claimed_board,
     ensure_hold,
     held_ids,
     hold_cards,
     on_pause_board,
-    pause_row,
     read_state,
     recorded_board,
     row_board,
@@ -37,7 +34,9 @@ from .pause import (
     workstream_tasks,
 )
 from .pause_owner import (archived_refusal, decision_why, pending_on_board, preflight, commit_hold, refused,
-                          repo_slug, unknown_workstream)
+                          unknown_workstream)
+from .pause_history import pause_row
+from ..trail.pause import repo_slug
 
 # --- pause -----------------------------------------------------------------------------------------------------------
 
@@ -54,20 +53,14 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "owner", 
     if refusal is not None:
         return refusal
     with board_errors(workstream), board_lock(board), open_board(board) as conn:
-        require_writable(workstream)  # every branch, before any read: a Trail that takes no write is unknown
         return _locked_pause(conn, workstream, clean_why, actor)
 
 
-def require_archive_board(workstream: str, here: str, action: str = "archiving it",
-                          trail: Optional[sqlite3.Connection] = None) -> None:
+def require_archive_board(workstream: str, here: str, action: str = "archiving it") -> None:
     """The board gate of Workstream Archive, Close with Archive (both through `register_archive_gate`) and manual Done:
     `WorkstreamOnOtherBoard` (naming the refused ``action``) unless ``here`` (the real path of the `kanban.db` used) is
     the board the Workstream lives on, any board while a healthy Trail names none; `StateUnknown` when the Trail cannot
-    be read. All three stay allowed while paused. ``trail``: check on this open write transaction instead of a new
-    snapshot. Reads only."""
-    if trail is not None:
-        claimed_board(trail, workstream, here, action)
-        return
+    be read. All three stay allowed while paused. Reads only, using the active ledger snapshot if present."""
     row, _, origin_board, has_origin = pause_row(workstream)
     board = recorded_board(row, origin_board, has_origin)
     if board is not None and board != here:
@@ -165,8 +158,7 @@ def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], 
         stage = "recording the pause in the ledger"
         row, written = commit_hold(
             PAUSE_WORKSTREAM_DECISION, workstream=workstream, actor=actor, repo=repo,
-            why=decision_why(f"Paused workstream {workstream}", why), evidence=report, result="paused", row_id=decision_id,
-            claim=lambda trail: claimed_board(trail, workstream, evidence["board"]))
+            why=decision_why(f"Paused workstream {workstream}", why), evidence=report, result="paused", row_id=decision_id)
     except WorkstreamOnOtherBoard as other:  # a first Card on another board claimed the Workstream meanwhile
         undo_first_hold(conn, workstream, decision_id, hold, None)
         return refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=evidence["board"],

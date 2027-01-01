@@ -261,15 +261,13 @@ def _unreadable_reads() -> list[Read]:
 
 # What native does with some of these: it queues the one summary again, records a decision, or creates a judge Card.
 QUEUED = ["sql BEGIN IMMEDIATE", "sql insert summaries", "summary job"]
-RECORDED = ["sql BEGIN IMMEDIATE", "sql insert decisions", "sql insert metric_snapshots", "sql insert summaries", "summary job",
-    "changed plugin-data/factonio/summaries.db:summaries", "changed plugin-data/factonio/trail.db:decisions",
-    "changed plugin-data/factonio/trail.db:metric_snapshots"]
-JUDGED = ["Arena listener", "sql BEGIN IMMEDIATE", "sql insert decisions", "sql insert kanban_notify_subs",
+RECORDED = [*QUEUED, "changed plugin-data/factonio/summaries.db:summaries"]
+JUDGED = ["Arena listener", "sql BEGIN IMMEDIATE", "sql insert events", "sql insert kanban_notify_subs",
     "sql insert summaries", "sql insert task_events", "sql insert task_links", "sql insert tasks",
     "sql update kanban_notify_subs", "sql update task_events", "summary job", "changed kanban.db:kanban_notify_subs",
     "changed kanban.db:task_events", "changed kanban.db:task_links", "changed kanban.db:tasks",
     "changed plugin-data/factonio/runs/ws-a/arena/<open>/manifest.json", "changed plugin-data/factonio/summaries.db:summaries",
-    "changed plugin-data/factonio/trail.db:decisions"]
+    "changed plugin-data/factonio/ledger.db:events"]
 STATUS_REFUSALS = [
     Refusal("a number as Workstream", STATUS, {"workstream": 7},
             "workstream: Input should be a valid string (Optional workstream filter.); got int 7.",
@@ -361,6 +359,15 @@ BOARD_REFUSALS = [
 
 class Sessions(test_status_native.TestNativeStatus):
     """Two sessions' Workstreams."""
+
+    def _rows(self) -> list[list[str]]:
+        import sqlite3
+        from factonio.ledger import ledger_path
+        rows = []
+        for store in (self.board, ledger_path()):
+            with contextlib.closing(sqlite3.connect(f"{store.as_uri()}?mode=ro", uri=True)) as conn:
+                rows.append(list(conn.iterdump()))
+        return rows
 
     names: dict[str, str] = {}
     settings = ""

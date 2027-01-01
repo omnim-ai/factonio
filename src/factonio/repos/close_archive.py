@@ -25,6 +25,7 @@ from ..ledger import closures
 from ..ledger.plans import governing_plan
 from ..foundation.host_bindings import require_archive_board
 from ..foundation.store_kanban import (
+    board_scope, tasks_table,
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
     WorkstreamOnOtherBoard,
@@ -269,10 +270,10 @@ def _scope_rows(
 ) -> list[Mapping[str, Any]]:
     if card_workstreams is None:
         return conn.execute(
-            f"SELECT id, status FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND assignee = ?", (workstream, WORKER_PROFILE)
+            f"SELECT id, status FROM {tasks_table(conn)} WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND assignee = ?", (workstream, WORKER_PROFILE)
         ).fetchall()
     rows = chunked_in_query(
-        conn, f"SELECT id, status, {WORKSTREAM_SELECT} FROM tasks WHERE assignee = ? AND id IN ({{placeholders}})",
+        conn, f"SELECT id, status, {WORKSTREAM_SELECT} FROM {tasks_table(conn)} WHERE assignee = ? AND id IN ({{placeholders}})",
         list(card_workstreams), prefix_params=(WORKER_PROFILE,),
     )
     return owned_scope_rows([dict(r) for r in rows], card_workstreams)
@@ -329,7 +330,7 @@ def _archive_holds(kanban_db: ModuleType, conn: sqlite3.Connection, workstream: 
     """Archive the Workstream's open pause hold Cards (unassigned, keyed `PAUSE_HOLD_KEY_PREFIX`), returning them.
     Run only after every other Card of the Workstream is archived: archiving a hold first would release the Cards it
     holds, so a dispatcher tick could start one before its own archive."""
-    rows = conn.execute(f"SELECT id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND COALESCE(assignee, '') = '' "
+    rows = conn.execute(f"SELECT id FROM {tasks_table(conn)} WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND COALESCE(assignee, '') = '' "
                         "AND substr(idempotency_key, 1, ?) = ? AND status NOT IN ('done', 'archived') ORDER BY rowid",
                         (workstream, len(PAUSE_HOLD_KEY_PREFIX), PAUSE_HOLD_KEY_PREFIX)).fetchall()
     archived: list[str] = []
@@ -356,7 +357,7 @@ def _archive_cards(
     still be archived. Closing that window (an atomic cross-card archive, or a conditional "archive only if
     not running / still owned" precondition) needs Hermes Core ``kanban_db.archive_task`` support: raw SQL
     writes to the Kanban tasks table are forbidden here and ``write_txn`` forbids nesting. The caller records reason /
-    actor in ``trail.db``. Never creates an absent ``kanban.db``.
+    actor in the ledger. Never creates an absent ``kanban.db``.
     """
     out: dict[str, Any] = {
         "archived_card_ids": [], "running_card_ids": [], "refused": False, "db_error": False, "error": "",
@@ -368,6 +369,7 @@ def _archive_cards(
 
     archived: list[str] = []
     with connect_closing(db_path=db_path) as conn:
+        board_scope(conn, True)
         rows = [{"id": str(r["id"]), "status": r["status"]} for r in _scope_rows(conn, workstream, card_workstreams)]
         running, archivable = _partition(rows)
         owners = {c: card_workstreams[c] if card_workstreams is not None else str(workstream or "") for c in archivable}
@@ -653,7 +655,10 @@ class _CloseRun:
             try:
                 self._record(outcome, check)
             except (ledger.LedgerUnavailable, ValueError) as exc:
-                return _unconfirmed(res, exc)
+                if not res["refused"] or self.action is not None:
+                    return _unconfirmed(res, exc)
+                import logging
+                logging.getLogger(__name__).warning("Could not record the close refusal: %s", type(exc).__name__)
         return res
 
     def _record(self, outcome: str, check: str) -> None:
@@ -847,6 +852,9 @@ def _plan_close(run: _CloseRun, path: Path, clean: dict[str, Any], full_repo: st
     try:
         run.path = real_board_path(path)
         cards = _read_worker_cards(run.path, workstream=None)
+    except ledger.LedgerUnavailable as exc:
+        res["workstream"] = clean["workstream"]
+        return _unconfirmed(res, exc)
     except _DB_ERRORS as exc:
         res["db_error"] = True
         return run.finish("refused", "kanban_unreadable", f"kanban.db is unreadable: {exc}")
@@ -855,6 +863,7 @@ def _plan_close(run: _CloseRun, path: Path, clean: dict[str, Any], full_repo: st
         histories = [ledger.read(stream)] if stream else ledger.histories(("attempt.started", "round.opened")).values()
         targets = [row for history in histories for row in closures.targets(history)]
     except ledger.LedgerUnavailable as exc:
+        res["workstream"] = clean["workstream"]
         return _unconfirmed(res, exc)
     plan = plan_pr_close_scope(
         full_repo, clean["pr_number"], cards or [], targets, workstream=clean["workstream"],

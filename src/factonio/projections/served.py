@@ -146,7 +146,7 @@ def serve_path(raw: Any, roots: Sequence[str] = ()) -> Optional[str]:
         return None
     text = raw.decode("utf-8", "surrogateescape")
     markers = path_markers([*roots, RUNS_MARKER])
-    if HOLDOUT_REDACTED in text or contains_holdout_reference(text) or any(
+    if "<path>" in text or HOLDOUT_REDACTED in text or contains_holdout_reference(text) or any(
             withholds_line(part, markers, host_paths=True) for part in (_CONTROL_RE.sub("", text),
                                                                          *_CONTROL_RE.split(text))):
         return None

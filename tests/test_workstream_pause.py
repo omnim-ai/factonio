@@ -37,15 +37,14 @@ PANEL = ["openai/gpt-5", "anthropic/claude-opus-4-6"]
 
 def _known(ws: str, conn=None) -> None:
     """Give the fixture a recorded origin on the board it uses."""
-    from factonio import ledger, trail
+    from factonio import ledger
     from factonio.foundation.store_kanban import board_file, board_id
     from factonio.orchestrator.pause_history import board_stamp
-    if not ledger.read(ws):
+    if not any(e.type == "request.accepted" for e in ledger.read(ws)):
         stamp = board_stamp(board_file(conn)) if conn else board_id()
         ledger.append(ws, lambda _: [ledger.New("request.accepted", "orchestrator", dict(
             board=stamp, mode=None, request="fixture", repository="", repo="", title=ws, first_card=True))])
-    if not trail.query_decisions(workstream=ws, limit=1):
-        trail.record_transition("start_workstream", workstream=ws, phase="build", why="seed", result="spawned")
+
 
 
 def _create(conn: Any, title: str, *, ws: str = WS, skill: str = "factonio:build", **kw: Any) -> str:
@@ -73,9 +72,18 @@ def _status(task_id: str) -> str:
 
 
 def _rows(decision: str, ws: str = WS) -> list[dict[str, Any]]:
-    from factonio import trail
-
+    from tests._recorded import recorded
     from factonio.orchestrator.pause_history import pauses
+
+    if decision == "start_workstream":
+        from factonio import ledger
+        from factonio.foundation.store_kanban import resolve_board
+        from factonio.ledger.plans import governing_plan
+        history = ledger.read(ws)
+        plan = governing_plan(history)
+        return [dict(row, evidence={**row["evidence"], "board": resolve_board(row["evidence"]["board"])},
+                     card_id=plan.card_id if plan.origin and row["id"] == plan.origin.id else row["card_id"])
+                for row in recorded(decision, ws) if not row["evidence"].get("first_card")]
 
     if decision in ("archive_workstream", "close_change"):
         from factonio import ledger
@@ -91,8 +99,17 @@ def _rows(decision: str, ws: str = WS) -> list[dict[str, Any]]:
         return _trail_rows(decision, ws)
     command = decision.removesuffix("_workstream")
     if command in ("pause", "resume"):
-        return [r for r in pauses([ws]) if r["decision"] == command]
-    return [r for r in trail.query_decisions(workstream=ws, limit=500) if r["decision"] == decision]
+        from factonio import ledger
+        return [r for r in pauses(ledger.read(ws)) if r["decision"] == command]
+    if decision == "spawn_build":
+        from tests._recorded import spawned_builds
+        return spawned_builds(ws)
+    if decision == "spawn_verify":
+        rows = recorded(decision, ws)
+        for row in rows:
+            row["evidence"]["head_sha"] = row["evidence"]["head"]
+        return rows
+    return recorded(decision, ws)
 
 
 def _end(task_id: str, outcome: str) -> None:
@@ -352,7 +369,7 @@ class TestPauseCore(unittest.TestCase):
 
     def test_a_landed_unit_is_never_due_and_never_reads_its_branch(self):
         """UC24: a merged ``land_change`` for the Build's target settles it, with or without a recorded head."""
-        from factonio.verification.pause import is_landed, needs_live_head, resume_plan
+        from factonio.verification.pause import is_landed, resume_plan
 
         landed = [{"repo": "Acme/Svc", "branch": "f"}, {"repo": "acme/svc", "pr_number": 9}]
         for build in ({"card_id": "t", "repo": "acme/svc", "branch": "f", "recorded_head": SHA_A},
@@ -361,7 +378,7 @@ class TestPauseCore(unittest.TestCase):
             with self.subTest(build=build):
                 facts = {"pending_decisions": 0, "builds": [build], "landed": landed}
                 self.assertTrue(is_landed(build, landed))
-                self.assertFalse(needs_live_head(build, facts))
+                self.assertEqual(resume_plan({**facts, "builds": [{**build, "live_head": SHA_B}]})["start"], [])
                 self.assertEqual((resume_plan(facts)["start"], resume_plan(facts)["state_unknown"]), ([], False))
         for other in ({"repo": "acme/web", "branch": "f"}, {"repo": "acme/svc", "branch": "g"},
                       {"repo": "acme/svc", "pr_number": 8}):
@@ -381,14 +398,6 @@ class TestPauseCore(unittest.TestCase):
         self.assertEqual(recorded_head(build, [later, newest]), "c" * 40)
         self.assertEqual(recorded_head({**build, "pr_number": None, "branch": "f"}, [later]), SHA_A)
         self.assertIsNone(recorded_head({**build, "recorded_head": "short"}, []))
-
-    def test_only_the_newest_done_build_of_each_unit_owes_verification(self):
-        from factonio.verification.pause import newest_builds
-
-        builds = [{"id": "a1", "unit": "a", "status": "done"}, {"id": "a2", "unit": "a", "status": "done"},
-                  {"id": "b1", "unit": "b", "status": "done"}, {"id": "b2", "unit": "b", "status": "todo"},
-                  {"id": "c1", "unit": "c", "status": "running"}, {"id": "n1", "unit": None, "status": "done"}]
-        self.assertEqual([b["id"] for b in newest_builds(builds)], ["a2", "n1"])
 
     def test_a_failed_mechanical_verification_at_the_head_starts_nothing(self):
         from factonio.verification.pause import resume_plan
@@ -464,7 +473,7 @@ class TestPauseCore(unittest.TestCase):
                 self.assertTrue(resume_plan(facts)["state_unknown"])
         self.assertIn("t_nohead", resume_plan({"pending_decisions": 0, "builds": [no_head]})["unknown"][0])
         fallback = resume_plan({"pending_decisions": 0, "builds": [{**no_head, "live_head": SHA_B}]})
-        self.assertEqual([s["head_sha"] for s in fallback["start"]], [SHA_B])
+        self.assertEqual((fallback["state_unknown"], fallback["start"]), (True, []))
 
     def test_forge_operations_keep_only_sent_writes_after_the_start(self):
         from factonio.verification.pause import forge_operations
@@ -494,16 +503,16 @@ class TestPauseCore(unittest.TestCase):
                          ("2026-01-03", "2026-01-01", "", ""))
 
     def test_a_local_build_landed_only_as_the_change_of_its_exact_branch_and_head(self) -> None:
-        from factonio.verification.pause import is_landed, needs_live_head, resume_plan
+        from factonio.verification.pause import is_landed, resume_plan
 
         head, other = "a" * 40, "b" * 40
         build: dict[str, Any] = {"card_id": "t", "repo": "acme/app", "branch": "f", "unit": "p", "recorded_head": head}
         link = {"repo": "Acme/App", "pr_number": 7, "head_branch": "f", "head_sha": head.upper()}
         landed = [{"repo": "acme/app", "pr_number": 7}]
         self.assertTrue(is_landed(build, landed, [link]))
-        self.assertTrue(is_landed({**build, "recorded_head": None, "live_head": head}, landed, [link]))
+        self.assertFalse(is_landed({**build, "recorded_head": None, "live_head": head}, landed, [link]))
         facts = {"pending_decisions": 0, "builds": [build], "landed": landed, "published": [link]}
-        self.assertEqual((resume_plan(facts)["start"], needs_live_head(build, facts)), ([], False))
+        self.assertEqual((resume_plan(facts)["start"], resume_plan(facts)["state_unknown"]), ([], False))
         for change in ({"repo": "acme/web"}, {"pr_number": 8}, {"pr_number": None}, {"head_branch": "g"}, {"head_sha": other},
                        {"head_sha": None}):
             with self.subTest(change):
@@ -780,7 +789,7 @@ class TestOneCardCreationPoint(unittest.TestCase):
                 create_workstream_task(conn, workstream=WS, title="[build] later", assignee="factonio")
                 kb.create_task(conn, title="[build] lost", assignee="factonio", tenant="lost-ws")  # no Trail entry
             with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board() as conn, \
-                    self.assertRaisesRegex(CardStateUnknown, "has Cards but no Decision Trail entries"):
+                    self.assertRaisesRegex(CardStateUnknown, "has Cards but no recorded start"):
                 create_workstream_task(conn, workstream="lost-ws", title="[build] after", assignee="factonio")
             self.assertEqual(_count(), 4)
 
@@ -837,23 +846,27 @@ class TestOneCardCreationPoint(unittest.TestCase):
 
     def test_only_start_creates_a_missing_trail_and_only_with_its_entry_before_its_first_card(self):
         """UC19 and its counterpart: a fresh install creates the Trail; Cards without a Trail are lost state."""
-        from factonio import trail
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A, spawn_build_card, start_workstream
         from factonio.orchestrator import pause_resume as R
 
-        with isolated_hermes_home(stores=True) as home:
-            entry = _register_repo(home)[1]
-            path = trail.trail_db_path()
-            path.unlink()  # a fresh install: an initialized board, no Factonio Card, no trail.db
+        with isolated_hermes_home(fresh=True) as home:
+            from hermes_cli.kanban_db_connect import connect_closing
+            from factonio import ledger
+            with connect_closing():
+                pass
+            with mock.patch("tests.test_workstream_pause.write_spec"):
+                entry = _register_repo(home)[1]
+            path = ledger.ledger_path()
+            self.assertFalse(path.exists())
             for refused in (A.pause_workstream, R.resume_workstream):
-                with self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is missing"):
+                with self.assertRaisesRegex(StateUnknown, "state_unknown: The event ledger is missing"):
                     refused(WS)
             with self.assertRaisesRegex(StateUnknown, "state_unknown"):
                 spawn_build_card(entry["slug"], WS, "u", "body")
             self.assertEqual((_count(), path.exists()), (0, False))
             started = start_workstream(entry["slug"], "Fresh", mode="quick")
-            rows = trail.query_decisions(limit=50)
+            rows = _rows("start_workstream", started["workstream"])
             self.assertEqual([(r["decision"], r["card_id"]) for r in rows], [("start_workstream", started["task_id"])])
             self.assertEqual(_count(), 1)
             path.unlink()  # its Cards are on the board, its Trail entries are gone: lost state, never "never paused"
@@ -862,13 +875,12 @@ class TestOneCardCreationPoint(unittest.TestCase):
                 spawn_build_card(entry["slug"], ws, "u", "body")
             with self.assertRaisesRegex(StateUnknown, "state_unknown"):
                 start_workstream(entry["slug"], "Again", mode="quick")
-            with self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is missing"):
+            with self.assertRaisesRegex(StateUnknown, "state_unknown: The event ledger is missing"):
                 A.pause_workstream(ws)
             self.assertEqual((_count(), path.exists()), (1, False))
 
     def test_a_missing_or_unreadable_trail_refuses_every_card_including_a_workstreams_first(self):
         """Regression (Behavior Check reject t_920c004a): no first-Card exception."""
-        from factonio import trail
         from factonio.config.config import kanban_spawn_lock
         from factonio.foundation import store_kanban as sk
 
@@ -876,15 +888,18 @@ class TestOneCardCreationPoint(unittest.TestCase):
             with self.subTest(damage=damage), isolated_hermes_home(stores=True):
                 with _board() as conn:
                     _create(conn, "[build] seed")
-                path = trail.trail_db_path()
-                path.unlink()
-                if damage == "directory":
-                    path.mkdir()
-                elif damage == "garbage":
-                    path.write_bytes(b"not a database" * 100)
+                from factonio import ledger
+                path = ledger.ledger_path()
+                # Damage after the board's cutoff read: creation must check again on the open connection.
                 with kanban_spawn_lock(sk.resolve_kanban_db_path(None)), sk.open_board() as conn:
+                    path.unlink()
+                    if damage == "directory":
+                        path.mkdir()
+                    elif damage == "garbage":
+                        path.write_bytes(b"not a database" * 100)
+                        path.chmod(0o600)
                     for ws in (WS, OTHER):  # OTHER has no Card on the board
-                        with self.assertRaisesRegex(sk.CardStateUnknown, "state_unknown: the Decision Trail"):
+                        with self.assertRaisesRegex(sk.CardStateUnknown, "state_unknown: .*ledger"):
                             sk.create_workstream_task(conn, workstream=ws, title="[build] late", assignee="factonio")
                 self.assertEqual(_count(), 1)
                 self.assertEqual(os.path.lexists(path), damage != "missing", "the Trail is never created")
@@ -914,6 +929,7 @@ class TestOneCardCreationPoint(unittest.TestCase):
 
     def test_a_pause_between_preflight_and_creation_creates_no_build_design_or_start_card(self):
         from factonio.foundation.validators import make_workstream
+        from tests._recorded import recorded
         from factonio.orchestrator import build, design, spawn_build_card, spawn_design_card, start, start_workstream
 
         paths = {
@@ -927,25 +943,29 @@ class TestOneCardCreationPoint(unittest.TestCase):
                 ws = make_workstream(entry["slug"], issue_number=7) if name == "start" else WS
                 with _board() as conn:
                     _create(conn, "[build] seed", ws=ws)
+                before = recorded("start_workstream", ws)
+                self.assertEqual(len(before), 1)
                 with self._paused_at_lock(module, ws):
                     self._refused_with_no_card(partial(call, entry["slug"]), ws)
                 self.assertEqual(_rows("spawn_build", ws) + _rows("spawn_design", ws), [])
-                self.assertEqual([r["why"] for r in _rows("start_workstream", ws)], ["seed"])
+                self.assertEqual(recorded("start_workstream", ws), before)
 
     def test_start_records_its_trail_entry_before_its_first_card(self):
-        from factonio import trail
+        from factonio import ledger
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home(stores=True) as home:
             entry = _register_repo(home)[1]
-            real, seen = trail.log_decision_once, []
+            real, seen = ledger.append, []
 
             def log(*args: Any, **kwargs: Any) -> Any:
-                with _board() as other:  # what any other reader of the board sees while the row is written
-                    seen.append(other.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
-                return real(*args, **kwargs)
+                written = real(*args, **kwargs)
+                if any(e.type == "request.accepted" for e in written):
+                    with _board() as other:
+                        seen.append(other.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+                return written
 
-            with mock.patch("factonio.trail.log_decision_once", side_effect=log):
+            with mock.patch.object(ledger, "append", side_effect=log):
                 started = start_workstream(entry["slug"], "Ordered", mode="quick")
             [row] = _rows("start_workstream", started["workstream"])
             self.assertEqual((seen, _count(), row["card_id"]), ([0], 1, started["task_id"]))
@@ -1407,7 +1427,6 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
 class TestResumeGrantsNoApproval(unittest.TestCase):
     def test_resume_writes_no_approval_and_reports_pending(self):
         """UC21: every pending decision stays pending, and resume reads no earlier resume's evidence."""
-        from factonio import trail
         from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         with isolated_hermes_home(stores=True):
@@ -1418,8 +1437,6 @@ class TestResumeGrantsNoApproval(unittest.TestCase):
                 res = R.resume_workstream(WS)
             self.assertEqual(res["pending_decisions"], 2)
             self.assertTrue(any("approved none" in s for s in res["next_steps"]))
-            names = {r["decision"] for r in trail.query_decisions(workstream=WS, limit=500)}
-            self.assertEqual(names, {"start_workstream"})
             from factonio import ledger
             self.assertEqual([(e.type, e.data.get("kind")) for e in ledger.read(WS)], [
                 ("request.accepted", None), ("decision.made", "pause"), ("decision.made", "resume"),
@@ -1447,6 +1464,8 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
             for ws, why in (("../x", None), ("", None), (WS, 5), (WS, "a\x00b"), (WS, "x" * 4001)):
                 with self.subTest(ws=ws, why=why):
                     self.assertFalse(A.pause_workstream(ws, why=why)["ok"])
+            from factonio import trail
+            trail.log_decision("note", why="Known empty history for no-cards")
             self.assertIn("unknown workstream", A.pause_workstream("no-cards")["error"])
 
     def test_cli_json_and_exit_codes(self):

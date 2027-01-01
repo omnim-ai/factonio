@@ -48,7 +48,6 @@ LEGACY_REEXPORTS = {
         "single_line",
     ),
     "foundation.git_cli": ("git_err", "run_gh", "run_git"),
-    "metrics": ("capture_metrics_snapshot",),
     "foundation.store_kanban": ("open_kanban_ro", "resolve_kanban_db_path"),
     "foundation.validators": (
         "OWNER_REPO_RE", "require_clean_str", "validate_branch_field", "validate_default_branch",
@@ -87,7 +86,6 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import repos
         from factonio.repos import (  # noqa: F401 - the import itself is the regression check
             MERGE_POLICIES,
-            capture_metrics_snapshot,
             get_repo,
             list_repos,
             load_settings,

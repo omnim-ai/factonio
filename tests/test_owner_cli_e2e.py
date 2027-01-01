@@ -243,7 +243,7 @@ class TestWorkerContextRefusal(unittest.TestCase):
                 self.assertEqual((code, res["ok"]), (1, False), (argv, res))
                 self.assertIn("owner-only", res["error"], argv)
             self.assertEqual((_tree(h.data), _tree(h.repo)), before)
-            self.assertFalse((h.data / "trail.db").exists())
+            self.assertFalse(list(h.data.glob("*.db")))
 
     def test_a_worker_marker_or_ancestor_refuses_specialist_policy_writes_with_zero_mutations(self) -> None:
         with _hermes() as h:
@@ -261,7 +261,7 @@ class TestWorkerContextRefusal(unittest.TestCase):
                     self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))
                     self.assertIn("owner-only", res["error"], (name, argv))
             self.assertEqual((_tree(h.data), _tree(h.repo)), before)
-            self.assertFalse((h.data / "trail.db").exists())
+            self.assertFalse(list(h.data.glob("*.db")))
 
     def test_a_worker_marker_or_ancestor_refuses_done_with_zero_mutations(self) -> None:
         with _hermes() as h:
@@ -274,7 +274,7 @@ class TestWorkerContextRefusal(unittest.TestCase):
                 self.assertEqual((code, res["ok"]), (1, False), (name, res))
                 self.assertIn("owner-only", res["error"], name)
             self.assertEqual(_tree(h.data), before)
-            self.assertFalse((h.data / "trail.db").exists())
+            self.assertFalse(list(h.data.glob("*.db")))
 
     def test_ci_never_skips_the_owner_context_flows(self) -> None:
         ci = (PLUGIN_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -296,10 +296,12 @@ class TestOwnerContextCli(unittest.TestCase):
         return git("rev-parse", "HEAD"), git("status", "--porcelain=v1", "-z", "--untracked-files=all")
 
     def test_done_marks_a_between_units_workstream_done_once(self) -> None:
-        from factonio.trail.store import bootstrap_store
+        from tests._env import record_start
         from hermes_cli.kanban_db_connect import connect_closing
 
         with _hermes() as h:
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                record_start("acme-svc-ws", h.slug)
             with connect_closing(db_path=h.home / "kanban.db") as conn:
                 conn.execute("INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at) VALUES "
                              "('t_a', '[build] A', '', 'factonio', 'done', 'acme-svc-ws', '[\"factonio:build\"]', 100)")
@@ -307,8 +309,6 @@ class TestOwnerContextCli(unittest.TestCase):
                              "VALUES ('t_a', 'factonio', 'completed', 100, 101, 'completed', ?)",
                              (json.dumps({"pr_number": 5, "repo": "acme/svc"}),))
                 conn.commit()
-            db = h.data / "trail.db"
-            bootstrap_store(db)  # the Trail this Workstream's start created; Workstream writers never create it
             from tests._landing import landing
             with mock.patch.dict(os.environ, h.env(), clear=True):
                 landing(workstream="acme-svc-ws", repo_slug="acme/svc", phase="merge", why="merged",
@@ -353,8 +353,6 @@ class TestOwnerContextCli(unittest.TestCase):
             from tests._env import write_spec
             with mock.patch.dict(os.environ, h.env(), clear=True):
                 write_spec("acme-ws", repository=h.slug)
-            from factonio.trail.store import bootstrap_store
-            bootstrap_store(h.data / "trail.db")  # as start does; a reviewer policy now writes only to the ledger
             with connect_closing(db_path=h.home / "kanban.db"):  # creates the board a first `hermes kanban init` would
                 pass
             code, res = h.run("verify", h.slug, "--workstream", "acme-ws", "--branch", "feat/x", "--head-sha", head)
@@ -476,8 +474,6 @@ class TestOwnerContextCli(unittest.TestCase):
             seed = ("from hermes_cli import kanban_db as kb\n"
                     "from hermes_cli.kanban_db_connect import connect_closing\n"
                     "from factonio.orchestrator.run_documents import record_request\n"
-                    "from factonio.trail.store import bootstrap_store\n"
-                    "bootstrap_store()\n"
                     "record_request('acme-ws', None, mode=None, first_card=True, title='q', repo='', repository='', request='q')\n"
                     "with connect_closing() as c:\n"
                     "    print(kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws',"

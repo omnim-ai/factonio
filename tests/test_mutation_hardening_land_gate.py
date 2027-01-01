@@ -503,8 +503,8 @@ class TestSpecialistGate(unittest.TestCase):
         self.assertIn("the required policy revision changed since this round", removed.reason)
 
     def test_evidence_error_blocks_first(self):
-        d = gate(evidence_error="trail.db could not be read", policy_revision=None, reviewers=(), round_=None)
-        self.assertEqual((d.state, d.reason), ("blocked", "specialist review evidence is unusable: trail.db could not "
+        d = gate(evidence_error="the ledger could not be read", policy_revision=None, reviewers=(), round_=None)
+        self.assertEqual((d.state, d.reason), ("blocked", "specialist review evidence is unusable: the ledger could not "
                                                           "be read"))
 
     def test_untracked_change_is_missing(self):

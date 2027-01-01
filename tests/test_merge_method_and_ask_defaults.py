@@ -600,22 +600,22 @@ class TestMergePrHardening(unittest.TestCase):
         res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "kanban.db is unreadable or corrupt")
 
-    def test_a_non_regular_trail_db_never_falls_back_to_older_passing_cards(self):
-        from factonio import trail
+    def test_a_non_regular_ledger_never_falls_back_to_older_passing_cards(self):
+        from factonio import ledger
         from tests._repo_fixtures import _complete
 
         _complete(_verify_card("code"), "pass")
         _complete(_verify_card("behavior"), "pass")
-        db = trail.trail_db_path()
+        db = ledger.ledger_path()
         db.unlink(missing_ok=True)
-        for make in (db.mkdir, lambda: db.symlink_to(db.with_name("missing-trail.db"))):
+        for make in (db.mkdir, lambda: db.symlink_to(db.with_name("missing-ledger.db"))):
             make()
             with self.subTest(kind="dir" if db.is_dir() else "dangling"):
-                with self.assertRaises(OSError):
-                    trail.query_decisions_in_append_order(("spawn_verify",), workstream=None)
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    ledger.histories("round.opened")
                 res, gh = self._merge(workstream="t-m")
-                self._refused(res, gh, "trail.db is unreadable or corrupt")
-                self.assertEqual(res["check"], "verify_state")
+                self._refused(res, gh, "Expected a regular ledger file.")
+                self.assertEqual((res["check"], res["recorded"]), ("record_failed", False))
             db.rmdir() if db.is_dir() else db.unlink()
 
     def test_archiving_the_newer_round_does_not_undo_its_rejection(self):
@@ -717,8 +717,9 @@ class TestMergePrHardening(unittest.TestCase):
         self.assertIsNone(verify_state_refusal(REPO, 21, head_sha=SHA))
         self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
         self._panel("vp_big002", {"openai": "reject", "google": "pass"})
-        newest = next(r for r in trail.query_decisions(limit=1000) if r["decision"] == "spawn_verify")
-        trail.log_decision("note", why="internal correction", supersedes_id=newest["id"])
+        newest = next(r for r in trail.query_decisions(limit=1000) if r["decision"] == "round.opened")
+        with self.assertRaisesRegex(ValueError, "system events are reserved"):
+            trail.log_decision("note", workstream="t-m", why="internal correction", supersedes_id=newest["id"])
         res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "Verification panel vp_big002 consensus is reject")
         self.assertEqual(res["check"], "verify_state")

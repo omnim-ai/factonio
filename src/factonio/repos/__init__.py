@@ -45,7 +45,6 @@ if TYPE_CHECKING:
         single_line,
     )
     from ..foundation.git_cli import git_err, parse_status_z, run_gh, run_git
-    from ..metrics import capture_metrics_snapshot
     from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
     from ..foundation.validators import (
         OWNER_REPO_RE,
@@ -126,7 +125,6 @@ else:
         "..config.config": "DESIGN_APPROVAL_POLICIES DESIGN_PROVIDERS MERGE_POLICIES PUBLISH_POLICIES RIGOR_LEVELS "
         "get_repo list_repos load_settings repos_store_lock resolve_publish_policy save_settings single_line",
         "..foundation.git_cli": "git_err parse_status_z run_gh run_git",
-        "..metrics": "capture_metrics_snapshot",
         "..foundation.store_kanban": "open_kanban_ro resolve_kanban_db_path",
         "..foundation.validators": "OWNER_REPO_RE normalize_repo require_clean_str validate_branch_field "
         "validate_default_branch validate_full_sha validate_git_ref_name validate_pr_number "
@@ -211,7 +209,6 @@ __all__ = [
     "OWNER_REPO_RE",
     "PUBLISH_POLICIES",
     "RIGOR_LEVELS",
-    "capture_metrics_snapshot",
     "get_repo",
     "git_err",
     "list_repos",

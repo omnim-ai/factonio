@@ -23,7 +23,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests import _review
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 from tests._repo_fixtures import _register, definition, published_bases, seed_plan
 from tests.test_v2_foundation import _design_question
 
@@ -115,17 +115,16 @@ def _schemas() -> Any:
 class TestTitlesVendorsTimers(unittest.TestCase):
     def test_title_precedence_and_whole_long_titles(self):
         define = [_card("t_d", "define", "done", T0, title="[define] [ui] Faster webhook retries for every tenant")]
-        self.assertEqual(ws.workstream_title("ws-a", "Named by summary", "Why line\nmore", define), "Named by summary")
-        self.assertEqual(ws.workstream_title("ws-a", None, "  Start reason line  \nsecond", define), "Start reason line")
-        self.assertEqual(ws.workstream_title("ws-a", None, None, define), "Faster webhook retries for every tenant")
+        self.assertEqual(ws.workstream_title("ws-a", "Named by summary", "Why line\nmore", define), "Why line more")
+        self.assertEqual(ws.workstream_title("ws-a", None, "  Start reason line  \nsecond", define), "Start reason line second")
+        self.assertEqual(ws.workstream_title("ws-a", None, None, define), "ws-a")
         self.assertEqual(ws.workstream_title("ws-a", None, None, []), "ws-a")
         for tainted in ("Hold-Out scenario names", "Fix /home/alice/.hermes/x", " ", 7):
             with self.subTest(tainted=tainted):
-                self.assertEqual(ws.workstream_title("ws-a", tainted, None, define),
-                                 "Faster webhook retries for every tenant")
+                self.assertEqual(ws.workstream_title("ws-a", tainted, None, define), "ws-a")
         long = "x" * 230
-        self.assertEqual(ws.workstream_title("ws-a", long, None, []), "x" * 199 + "…")
-        self.assertEqual(ws.workstream_title("ws-a", "y" * 200, None, []), "y" * 200)
+        self.assertEqual(ws.workstream_title("ws-a", None, long, []), "x" * 199 + "…")
+        self.assertEqual(ws.workstream_title("ws-a", None, "y" * 200, []), "y" * 200)
 
     def test_served_unit_titles_drop_every_leading_tag(self):
         from factonio.metrics.workstream_summary import workstream_projection
@@ -1309,8 +1308,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             body = api._schemas.WorkstreamListResponse.model_validate(listing.json()).model_dump(mode="json")
             names = {s["workstream"]: s for s in body["workstreams"]}
             self.assertEqual(set(names), {enrichment.WORKSTREAM, enrichment.OTHER})
-            self.assertEqual(names[enrichment.WORKSTREAM]["title"], "Reliable webhook retries")
-            self.assertEqual(names[enrichment.OTHER]["title"], "Other work")
+            self.assertEqual(names[enrichment.WORKSTREAM]["title"], enrichment.WORKSTREAM)
+            self.assertEqual(names[enrichment.OTHER]["title"], enrichment.OTHER)
             self.assertEqual(names[enrichment.OTHER]["status"], "waiting")
             for name, summary in names.items():
                 with self.subTest(name=name):
@@ -1438,7 +1437,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                 if store == "kanban":
                     (home / "kanban.db").write_bytes(b"\x00garbage" * 512)
                 elif store == "trail":
-                    path = home / "plugin-data" / "factonio" / "trail.db"
+                    path = home / "plugin-data" / "factonio" / "ledger.db"
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(b"\x00garbage" * 512)
                 else:
@@ -1447,11 +1446,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     path.write_text("{not json", encoding="utf-8")
                 for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}"):
                     res = client.get(f"{API}{route}")
-                    if store == "trail":  # no readable Decision Trail: the Workstream renders, its pause state unknown
-                        view = res.json()["workstreams"][0] if route == "/v2/workstreams" else res.json()
-                        self.assertEqual((res.status_code, view["workstream"], view["paused"]), (200, enrichment.WORKSTREAM, None))
-                    else:
-                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                     self.assertNotIn(str(home), res.text)
 
     def test_barrier_terms_and_host_paths_never_leave(self):
@@ -1518,13 +1513,13 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(_grain_read()[0], [])
             put("workstream_name", other, {"workstream": other, "v": 2}, {"name": "Other work renamed"})
             projected, views = _grain_read()
-            self.assertEqual((projected, views[other]["title"]), ([other], "Other work renamed"))
+            self.assertEqual((projected, views[other]["title"]), ([other], other))
             self.assertEqual(_grain_read(), ([], views))
             db = summaries.summaries_db_path()
             db.rename(db.with_name("saved.db"))
             db.write_bytes(b"not a sqlite database" * 64)  # unreadable: every workstream re-keys and fails closed
             projected, broken = _grain_read()
-            self.assertEqual((projected, broken[other]["title"] == "Other work renamed"), (sorted(views), False))
+            self.assertEqual((projected, broken[other]["title"]), (sorted(views), other))
             memo.clear()
             self.assertEqual(_grain_read()[1], broken)
             db.with_name("saved.db").replace(db)  # recovered: re-keys again
@@ -1601,7 +1596,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         after = self._get(client, path).json()
         self.assertNotEqual(after["version"], before["version"])
         self.assertEqual((after["status"], after["running_count"]), ("in_progress", 1))
-        self.assertEqual((opened.count("kanban.db"), opened.count("trail.db"), len(fetches)), (1, 1, 1))  # no replay
+        self.assertEqual((opened.count("kanban.db"), opened.count("ledger.db"), len(fetches)), (1, 1, 1))  # no replay
         keys = ("version", "status", "running_count")
         self.assertEqual({k: during[k] for k in keys}, {k: before[k] for k in keys})
 
@@ -1613,7 +1608,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                                                               "why": "w", "confirmed": True})
             self.assertEqual(res.status_code, 201, res.text)
             before = sorted(str(p.relative_to(home)) for p in home.rglob("*"))
-            self.assertIn("plugin-data/factonio/trail.db", before)
+            self.assertIn("plugin-data/factonio/ledger.db", before)
             for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}", "/v2/workstreams"):
                 self.assertEqual(self._get(client, route).status_code, 200)
             self.assertEqual(sorted(str(p.relative_to(home)) for p in home.rglob("*")), before)
@@ -1665,7 +1660,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
     def test_human_decision_count_matches_the_active_human_ledger_rows(self):
         from factonio import trail
 
-        with _home(fresh=True) as home:
+        with _home() as home:
             _fixtures()[1]._insert_cards(home / "kanban.db", "ws-hd", [
                 {"id": "t_d", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": 0}])
             _, client = _client()
@@ -1675,8 +1670,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                 return listed[0]["human_decision_count"], self._get(client, "/v2/workstreams/ws-hd").json()[
                     "human_decision_count"]
 
-            self.assertEqual(counts(), (None, None))  # no trail.db yet
-            init_trail_store()  # its start creates it, with the Workstream's first row (a note never stands in)
+            self.assertEqual(counts(), (0, 0))  # empty ledger, not a missing record in a used home
             trail.log_decision("start_workstream", workstream="ws-hd", actor="factonio", why="Plan")
             note = {"kind": "note", "phase": "define", "workstream": "ws-hd", "why": "checkpoint", "confirmed": True}
 
@@ -1686,7 +1680,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                 return str(res.json()["decision"]["id"])
 
             first = post(note)
-            self.assertEqual(counts(), (1, 1))
+            self.assertEqual(counts(), (0, 0))  # a note is not a decision
             post({**note, "kind": "correction", "supersedes_id": first, "why": "corrected"})
             post({**note, "kind": "override", "decision": "accept_risk", "evidence": {"reason": "known flake"}})
             post({**note, "workstream": "ws-other"})
@@ -1694,9 +1688,13 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             _design_question("ws-hd", "t_d", approve=True)
             ledger = client.get(f"{API}/v2/trail", params={"workstream": "ws-hd", "preset": "human"}).json()
             active = [i["code"] for i in ledger["items"] if not i["is_superseded"]]
-            self.assertEqual(sorted(active), ["accept_risk", "correction", "decision.made"])
-            self.assertEqual(ledger["total_count"], len(active) + 1)  # the superseded note
-            self.assertEqual(counts(), (3, 3))
+            self.assertEqual(active, ["decision.made"])
+            self.assertEqual(ledger["total_count"], 1)
+            mine = client.get(f"{API}/v2/trail", params={"workstream": "ws-hd", "preset": "mine"}).json()
+            self.assertEqual(sorted(i["code"] for i in mine["items"] if not i["is_superseded"]),
+                             ["accept_risk", "correction", "decision.made"])
+            self.assertEqual(mine["total_count"], 4)  # includes the superseded note
+            self.assertEqual(counts(), (1, 1))
 
     def test_an_unreadable_trail_column_is_503_never_a_partial_200(self):
         from factonio import trail
@@ -1704,8 +1702,9 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         with _home() as home:
             enrichment = _seed(home)
             trail.log_decision("start_workstream", workstream=enrichment.WORKSTREAM, why="Plan")
-            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
-                conn.execute("ALTER TABLE decisions DROP COLUMN evidence_json")
+            from factonio import ledger
+            with contextlib.closing(sqlite3.connect(ledger.ledger_path())) as conn:
+                conn.execute("ALTER TABLE events DROP COLUMN data")
                 conn.commit()
             _, client = _client()
             for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}"):
@@ -1713,23 +1712,6 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     res = client.get(f"{API}{route}")
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                     self.assertNotIn(str(home), res.text)
-
-    def test_a_corrected_undecodable_trail_row_keeps_every_startup_route_200(self):
-        from factonio import trail
-        from tests.test_v2_trail_ledger import DEEP_EVIDENCE, undecodable
-
-        with _home() as home, undecodable(DEEP_EVIDENCE):
-            _seed(home)
-            trail.log_decision("start_workstream", workstream="retired-ws", why="Plan")
-            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
-                conn.execute("INSERT INTO decisions(id, ts, workstream, decision, why, result, evidence_json) VALUES"
-                             " ('d_old', '2026-01-01', 'retired-ws', 'note', 'recorded', 'ok', ?)", (DEEP_EVIDENCE,))
-                conn.commit()
-            trail.log_decision("correction", workstream="retired-ws", why="corrected", result="ok",
-                               evidence={"decision_kind": "correction"}, supersedes_id="d_old")
-            _, client = _client()
-            for route in ("/v2/workstreams?scope=global", "/v2/inbox?scope=global", "/status"):
-                self.assertEqual(client.get(f"{API}{route}").status_code, 200, route)
 
     def test_a_store_recreated_at_the_same_path_never_serves_a_stale_memo(self):
         for same_identity in (False, True):  # True: the OS reused the inode, only the row anchor tells them apart
@@ -1743,7 +1725,9 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     _recreate_kanban(home / "kanban.db", "[define] Beta plan", 2)
                     second = self._get(client, "/v2/workstreams/ws-re").json()
                 self.assertEqual(first["version"], second["version"])  # the version alone collides
-                self.assertEqual((first["title"], second["title"]), ("Alpha plan", "Beta plan"))
+                self.assertEqual((first["title"], second["title"]), ("ws-re", "ws-re"))
+                self.assertEqual(tuple(view["framing_steps"][0]["latest"]["title"] for view in (first, second)),
+                                 ("Alpha plan", "Beta plan"))
 
     def test_registered_checkout_paths_never_leave_in_titles(self):
         with _home() as home:

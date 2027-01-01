@@ -99,9 +99,9 @@ def _use(path: Path) -> Any:
 @contextlib.contextmanager
 def _broken_trails() -> Iterator[Iterator[bool]]:
     """Yields the Trail corrupt, then missing (``True`` when missing); restores the healthy bytes afterwards."""
-    from factonio.trail.store import resolve_db_path
+    from factonio.ledger import ledger_path
 
-    path = resolve_db_path(None)
+    path = ledger_path()
     healthy = path.read_bytes()
 
     def states() -> Iterator[bool]:
@@ -109,9 +109,11 @@ def _broken_trails() -> Iterator[Iterator[bool]]:
             path.unlink(missing_ok=True)
             if not missing:
                 path.write_bytes(b"not sqlite" * 100)
+                path.chmod(0o600)
             yield missing
             assert path.exists() is not missing, "a refusal created or removed the Trail"
         path.write_bytes(healthy)
+        path.chmod(0o600)
 
     yield states()
 
@@ -125,13 +127,14 @@ def _break_trail(trail: Path, how: str) -> None:
     with contextlib.closing(sqlite3.connect(trail)) as conn:
         conn.execute("PRAGMA journal_mode=DELETE")
         if how == "incomplete":
-            conn.execute("DROP TABLE decision_idempotency")
+            conn.execute("DROP TRIGGER no_update")
             conn.commit()
     for path in trail.parent.glob(trail.name + "*"):
         if how != "incomplete" or path != trail:
             path.unlink()
     if how in ("empty", "corrupt"):
         trail.write_bytes(b"" if how == "empty" else b"not sqlite" * 100)
+        trail.chmod(0o600)
 
 
 class TestDoneOwningBoard(unittest.TestCase):
@@ -220,8 +223,14 @@ class TestDoneOwningBoard(unittest.TestCase):
             mine, _foreign = _add(None, status="done"), _add("other", status="done")
             self._refused(b, here=b.other, lives_on=b.default, board="other")
             self._done([mine])
-        with _boards():  # neither a pause nor an origin
-            self._done([_add("other", status="done")], board="other")
+        with _boards():  # An unowned Card cannot authorize Done on a different board.
+            from factonio.orchestrator.workstream_done import mark_workstream_done
+            card = _add("other", status="done")
+            result = mark_workstream_done(WS, board="other")
+            self.assertEqual((result["ok"], result["db_error"], result["blocked_by"]), (False, True, "state_unknown"))
+            with _board("other") as conn:
+                self.assertEqual(conn.execute("SELECT status FROM tasks WHERE id=?", (card,)).fetchone()[0], "done")
+            self.assertEqual(_rows("done"), [])
 
     def test_a_board_claimed_after_the_preflight_still_refuses(self) -> None:
         from factonio.orchestrator import workstream_done as wd
@@ -364,6 +373,7 @@ class TestCloseOwningBoard(unittest.TestCase):
 
     def test_an_unreadable_trail_refuses_before_the_forge_and_stays_as_it_was(self) -> None:
         with _boards() as b:
+            _record("start_workstream", b.default)
             card = _add(None)
             with _broken_trails() as states:
                 for missing in states:
@@ -438,13 +448,19 @@ class TestCloseOwningBoard(unittest.TestCase):
                 _record("start_workstream", b.default)
                 self.gh.states[21] = "OPEN"
                 target, sibling = _publish(_add("other"), "other"), _publish(_add("other"), "other", 22)
+                calls, cleanups = list(self.gh.calls), self.cleanup.call_count
                 with _broken_trails() if broken else contextlib.nullcontext(iter(())) as states:
                     next(states, None)
                     res = self._close(wide=False, board="other")
-                self.assertEqual((res["ok"], res["archived_card_ids"]), (True, [target]), res)
+                if broken:
+                    self.assertEqual((self.gh.calls, self.cleanup.call_count), (calls, cleanups))
+                    self.assertEqual((res["ok"], res["archived_card_ids"], res["db_error"], res["blocked_by"]),
+                                     (False, [], True, "state_unknown"), res)
+                else:
+                    self.assertEqual((res["ok"], res["archived_card_ids"]), (True, [target]), res)
                 with _board("other") as conn:
-                    left = [r[0] for r in conn.execute("SELECT id FROM tasks WHERE status = 'ready'")]
-                self.assertEqual(left, [sibling])
+                    left = [r[0] for r in conn.execute("SELECT id FROM tasks WHERE status = 'ready' ORDER BY rowid")]
+                self.assertEqual(left, [target, sibling] if broken else [sibling])
 
     def test_an_unresolved_scope_and_a_dangling_link_still_refuse(self) -> None:
         with _boards() as b:
@@ -463,7 +479,7 @@ class TestCloseOwningBoard(unittest.TestCase):
                              {k: v for k, v in before.items() if k != "trail"})
 
     def test_a_refusal_before_the_board_gate_never_creates_or_repairs_the_trail(self) -> None:
-        from factonio.trail.store import resolve_db_path
+        from factonio.ledger import ledger_path
 
         with _boards() as b:
             _record("start_workstream", b.default)
@@ -480,7 +496,7 @@ class TestCloseOwningBoard(unittest.TestCase):
                 "archive_workstream must be": {"workstream": WS, "wide": "yes"},
                 "registered slug": {"workstream": WS, "repo": "unregistered"},
             }
-            trail = resolve_db_path(None)
+            trail = ledger_path()
 
             def refuse(error: str) -> dict[str, Any]:
                 res = self._close(**{"board": "other", **refusals[error]})
@@ -497,11 +513,11 @@ class TestCloseOwningBoard(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(trail)) as conn:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.execute("PRAGMA journal_mode=DELETE")
+            before = {k: v for k, v in _state(b).items() if k != "trail"}
             whole = trail.read_bytes()
             with contextlib.closing(sqlite3.connect(trail)) as conn:
-                conn.execute("DROP TABLE decision_idempotency")
+                conn.execute("DROP TRIGGER no_update")
                 conn.commit()
-            before = {k: v for k, v in _state(b).items() if k != "trail"}
             for broken, content in (("missing", None), ("empty", b""), ("corrupt", b"not sqlite" * 100),
                                     ("incomplete", trail.read_bytes())):
                 for error in refusals:
@@ -510,27 +526,31 @@ class TestCloseOwningBoard(unittest.TestCase):
                             path.unlink()
                         if content is not None:
                             trail.write_bytes(content)
+                            trail.chmod(0o600)
                         kept = files()
-                        self.assertEqual(refuse(error), healthy[error])
+                        if error in ("2 workstreams", "needs a workstream"):
+                            # Scope is no longer inferred from Cards. Neither answer is knowable without the ledger.
+                            self._untouched(self._close(**{"board": "other", **refusals[error]}), "state_unknown")
+                        else:
+                            self.assertEqual(refuse(error), healthy[error])
                         self.assertEqual(files(), kept)
                         self._untouched(self._close(workstream=WS, board="other"), "state_unknown")
                         self.assertEqual(files(), kept)
             for path in trail.parent.glob(trail.name + "*"):
                 path.unlink()
             trail.write_bytes(whole)
+            trail.chmod(0o600)
             self.assertEqual({k: v for k, v in _state(b).items() if k != "trail"}, before)
             self._refused(b, here=b.other, lives_on=b.default, board="other", workstream=WS)
             self.gh.states[30] = "OPEN"
             res = self._close(30)
             self.assertEqual((res["ok"], res["archived_card_ids"], self.gh.states[21]), (True, [mine], "OPEN"), res)
 
-    def _change_only_closes(self, b: _Boards, **kw: Any) -> dict[str, Any]:
+    def _change_only_closes(self, b: _Boards, names: dict[str, str], **kw: Any) -> dict[str, Any]:
         """Each kind of Change-only Close once, in order, on board ``other``: its result, the forge and cleanup calls it
         made, then every Card status and event on both boards. Card ids read as the names below."""
         gh = self.gh = FakeGh({21: "OPEN", 22: "OPEN", 23: "OPEN", 24: "MERGED", 25: "OPEN"})
         self.cleanup.reset_mock()
-        names = {_publish(_add("other"), "other"): "target", _publish(_add("other"), "other", 26): "sibling",
-                 _publish(_add("other", status="running"), "other", 23): "running", _add(None): "elsewhere"}
         out: dict[str, Any] = {}
         for case, number, args in (
             ("no match", 22, {}), ("match", 21, {}), ("again", 21, {}), ("running", 23, {}), ("merged", 24, {}),
@@ -550,23 +570,23 @@ class TestCloseOwningBoard(unittest.TestCase):
             text = text.replace(card, name)
         return dict(json.loads(text))
 
-    def test_a_change_only_close_is_logged_only_to_a_healthy_trail_and_never_depends_on_it(self) -> None:
-        from factonio import trail as trail_api
-        from factonio.trail.store import resolve_db_path
+    def test_a_change_only_close_requires_a_healthy_ledger_before_any_mutation(self) -> None:
+        from factonio.ledger import ledger_path
 
         expected: dict[str, Any] = {}
         for trail in ("healthy", "missing", "empty", "corrupt", "incomplete"):
             with self.subTest(trail=trail), _boards() as b:
                 _record("start_workstream", b.default)
                 (b.home / "corrupt.db").write_bytes(b"not sqlite" * 100)
-                path = resolve_db_path(None)
+                names = {_publish(_add("other"), "other"): "target", _publish(_add("other"), "other", 26): "sibling",
+                         _publish(_add("other", status="running"), "other", 23): "running", _add(None): "elsewhere"}
+                path = ledger_path()
                 if trail != "healthy":
                     _break_trail(path, trail)
                     kept = _files(path)
-                got = self._change_only_closes(b)
-                expected = expected or got
-                self.assertEqual(got, expected)
+                got = self._change_only_closes(b, names)
                 if trail == "healthy":
+                    expected = got
                     rows = [(r["result"], r["evidence"]["change_id"], r["workstream"] or None)
                             for r in reversed(_rows("close_change", None))]
                     self.assertEqual(rows, [
@@ -574,14 +594,31 @@ class TestCloseOwningBoard(unittest.TestCase):
                         ("refused", 24, None), ("refused", 22, None), ("refused", 22, None), ("refused", 22, None),
                         ("error", 25, None)])
                     continue
+                self.assertEqual(got["forge"], [[21, "OPEN"], [22, "OPEN"], [23, "OPEN"], [24, "MERGED"], [25, "OPEN"]])
+                self.assertEqual(got["boards"], [
+                    [[["elsewhere", "ready"]], [["elsewhere", "created"]]],
+                    [[["target", "ready"], ["sibling", "ready"], ["running", "running"]],
+                     [["target", "created"], ["sibling", "created"], ["running", "created"]]]])
+                self.assertEqual(set(got), set(expected))
+                for case in got.keys() - {"forge", "boards"}:
+                    result, calls, cleanups = got[case]
+                    self.assertEqual((result["ok"], result["closed"], result["archived_card_ids"], calls, cleanups),
+                                     (False, False, [], [], 0), case)
+                    if case in ("invalid", "unregistered", "unreadable board"):
+                        self.assertEqual(result, expected[case][0])
+                    else:
+                        self.assertEqual((result["refused"], result["db_error"], result["blocked_by"]),
+                                         (False, True, "state_unknown"), case)
                 self.assertEqual(_files(path), kept)
                 self.gh, wide = FakeGh({22: "OPEN"}), {"workstream": WS, "board": "other"}
                 self.cleanup.reset_mock()
                 self._untouched(self._close(22, **wide), "state_unknown")  # nothing the closes left opens the gate
                 self.assertEqual(_files(path), kept)
-                if trail == "missing":  # other repository-level entries still create the store
-                    trail_api.record_transition("update_repo", repo_slug=REPO, result="recorded", why="seed")
-                    self.assertEqual(len(_rows("update_repo", None)), 1)
+                if trail == "missing":  # A used home cannot be mistaken for an unused one.
+                    from factonio import ledger, trail as trail_api
+                    with self.assertRaisesRegex(ledger.LedgerUnavailable, "ledger is missing"):
+                        trail_api.log_decision("note", repo_slug=REPO, why="seed")
+                    self.assertEqual(_files(path), kept)
         self.assertEqual({case: expected[case][0]["ok"] for case in expected if case not in ("forge", "boards")}, {
             "no match": True, "match": True, "again": True, "running": False, "merged": False, "invalid": False,
             "unregistered": False, "unreadable board": False, "forge error": False})

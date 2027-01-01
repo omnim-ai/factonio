@@ -10,7 +10,6 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "harness_approve": ("POST", "/repos/{slug}/harness/approve"),
     "harness_audit": ("POST", "/repos/{slug}/harness/audit"),
     "land_change": ("POST", "/land-change"),
-    "metrics_history": ("GET", "/metrics/history"),
     "panel_evaluate": ("POST", "/panels/evaluate"),
     "decide": ("POST", "/v2/decide"),
     "change_plan": ("POST", "/v2/plan/change"),

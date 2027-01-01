@@ -9,39 +9,22 @@ from typing import Any, Optional
 from ..config.config import resolve_repo_slug
 from ..foundation.store_kanban import continues_from, open_kanban_ro, resolve_kanban_db_path, table_columns
 from ..foundation.vocabulary import StateUnknown
-from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
 from ..verification.deferred_criteria import deferral_ci_status, deferred_kinds, store_loss_refusal
 from ..verification.rounds import SubjectClaim
 from .round_scope import Target, read_landing_round, round_records
 
 
-def _store_state(probe: Any) -> Optional[str]:
-    try:
-        return None if probe() else "missing"
-    except (sqlite3.Error, OSError):
-        return "unreadable or corrupt"
-
-
-def _kanban_present() -> bool:
-    conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-    if conn is None:
-        return False
-    with closing(conn):
-        table_columns(conn, "tasks", strict=True)
-    return True
-
-
-def _trail_present() -> bool:
-    path = resolve_db_path(None)
-    if not trail_db_exists(path):
-        return False
-    with closing(query_trail_ro(path)) as conn:
-        conn.execute("SELECT id FROM decisions LIMIT 1").fetchall()
-    return True
-
-
 def land_store_health() -> dict[str, Optional[str]]:
-    return {"kanban.db": _store_state(_kanban_present), "trail.db": _store_state(_trail_present)}
+    """Check the board here. The landing round reader checks the ledger itself."""
+    try:
+        conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+        if conn is None:
+            return {"kanban.db": "missing"}
+        with closing(conn):
+            table_columns(conn, "tasks", strict=True)
+        return {"kanban.db": None}
+    except (sqlite3.Error, OSError):
+        return {"kanban.db": "unreadable or corrupt"}
 
 
 def land_store_refusal(full_repo: str, target: Target, claim: Optional[SubjectClaim] = None) -> Optional[str]:

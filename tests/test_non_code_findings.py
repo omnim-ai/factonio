@@ -151,8 +151,10 @@ class TestVerifyRefusal(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             _seed(*nc_reverified("open"))
-            with mock.patch("factonio.orchestrator.verify_prior.query_decisions_in_append_order",
-                            side_effect=OSError("gone")), self.assertRaisesRegex(ValueError, "trail.db is unreadable"):
+            from factonio import ledger
+            from factonio.foundation.store_kanban import CardStateUnknown
+            with mock.patch.object(ledger, "read", side_effect=ledger.LedgerUnavailable("ledger is unreadable")), \
+                    self.assertRaisesRegex(CardStateUnknown, "state_unknown: ledger is unreadable"):
                 spawn_verification_pair(REPO, WS, 7, unit="u1", head_sha=HEAD)
             with mock.patch("factonio.orchestrator.verify_prior.query_workstream_cards",
                             return_value=("unreadable", [], {})), self.assertRaisesRegex(ValueError, "kanban.db"):
@@ -697,7 +699,6 @@ class TestFindingRetryBinding(FindingRetryCase):
 
     def test_finding_retry_binding_every_identity_field_of_every_completion_names_the_registered_target(self):
         """One round per completing Card; each case edits one field of that Card and undoes what its request wrote."""
-        from factonio.trail.store import resolve_db_path
 
         def refs(repo: Any) -> str:
             return _git(repo, "for-each-ref") if repo else ""
@@ -717,10 +718,6 @@ class TestFindingRetryBinding(FindingRetryCase):
                 self.addCleanup(saved_history.close)
                 with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
                     conn.backup(saved_history)
-                trail, saved = resolve_db_path(None), sqlite3.connect(":memory:")
-                self.addCleanup(saved.close)
-                with contextlib.closing(sqlite3.connect(trail)) as conn:
-                    conn.backup(saved)
                 with contextlib.closing(_db()) as conn:
                     meta = conn.execute("SELECT metadata FROM task_runs WHERE task_id = ?", (cards[who],)).fetchone()[0]
                 before, tips = self.state(), refs(repo)
@@ -736,8 +733,6 @@ class TestFindingRetryBinding(FindingRetryCase):
                     self.edit("UPDATE task_runs SET metadata = ? WHERE task_id = ?", meta, cards[who])
                     if out["ok"]:
                         self.edit("DELETE FROM tasks WHERE id = ?", out["task_id"])
-                        with contextlib.closing(sqlite3.connect(trail)) as conn:
-                            saved.backup(conn)
                         with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
                             saved_history.backup(conn)
                         if out.get("branch_seeded"):

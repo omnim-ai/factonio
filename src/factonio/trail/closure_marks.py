@@ -8,7 +8,7 @@ from .audit import wanted_workstreams
 
 from ..ledger import Event
 from ..ledger.plans import governing_plan
-from .store import parse_iso
+from ..foundation.vocabulary import parse_iso
 
 
 def workstream_closure_marks(names: Iterable[str], histories: Mapping[str, list[Event]]) -> dict[str, dict[str, Any]]:

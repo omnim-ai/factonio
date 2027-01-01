@@ -189,7 +189,7 @@ def _ask(row: dict[str, Any]) -> None:
     def offer(events: list[Event]) -> list[New]:
         if key in {e.key for e in events}:
             return []
-        grants = ha.grants_from(events)
+        grants = ha.grants_from(events, initial=ha.initial_grants().get(stream))
         skip = New("observation.recorded", "system", {"kind": "check_resolved"}, key=key)
         if facts.get("command_digest") in ha.grant_digests(grants) or not current:
             return [skip]
@@ -221,10 +221,11 @@ def stopped(row: dict[str, Any]) -> None:
         logging.getLogger(__name__).warning("Cannot ask about verification %s yet: %s", row["id"], exc)
 
 
-def recover() -> None:
+def recover(histories: dict[str, list[Event]] | None = None) -> None:
     from ..ledger import checks
 
-    histories = ledger.histories(("observation.recorded", "decision.asked"))
+    if histories is None:
+        histories = ledger.histories(("observation.recorded", "decision.asked"))
     seen = {e.key for events in histories.values() for e in events}  # a question about commands is in its Repository's own history
     for stream, events in histories.items():
         try:
@@ -236,7 +237,7 @@ def recover() -> None:
             stopped(checks.summary(run))
 
 
-def record(events: list[Event], q: Question | None, made: dict[str, Any], facts: dict[str, Any],
+def record(stream: str, events: list[Event], q: Question | None, made: dict[str, Any], facts: dict[str, Any],
            caller: Caller, command: dict[str, Any] | None, result: dict[str, Any]) -> list[New] | None:
     option = made["option"]
     if option == "accept_loosening":
@@ -253,7 +254,7 @@ def record(events: list[Event], q: Question | None, made: dict[str, Any], facts:
             made["grant"] = grant
         else:
             made.update(revoked=True, repository=cmd["repository"])
-        result.update(ha.grant_change(ha.grants_from(events), grant))
+        result.update(ha.grant_change(ha.grants_from(events, initial=ha.initial_grants().get(stream)), grant))
         if not q and result["approval_change"] == "unchanged":
             return None
     if not q:

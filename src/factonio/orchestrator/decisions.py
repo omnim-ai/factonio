@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
-from typing import Any
+from typing import Any, Callable
 
 from .. import ledger
 from ..foundation.store_kanban import gate_state, open_board_ro, require_known_state
@@ -14,7 +14,8 @@ from ..config.config import in_worker_context
 from ..ledger import Event, New
 from ..ledger.landings import PriorLand
 from ..ledger.events import recorded, stored_text
-from ..ledger.questions import FIELDS, Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
+from ..ledger.questions import Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
+from .question_terms import terms as _terms, text as _text
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
@@ -32,7 +33,7 @@ def finished(stream: str) -> bool:
     with open_board_ro(None) as conn:
         if pause_owner.archived(conn, stream):
             return True
-    state, cards, _ = facade()._closure_snapshot(stream, None, None)
+    state, cards, _ = facade()._closure_snapshot(stream, None)
     from ..ledger.plans import governing_plan
     if not state["ok"] or (not cards and not governing_plan(ledger.read(stream)).origin):
         raise StateUnknown("Cannot establish whether this Workstream is finished.", stream)
@@ -69,35 +70,6 @@ def _get(events: list[Event], identity: str) -> Question:
     if not isinstance(identity, str) or not (q := questions(events).get(identity)):
         raise Conflict("This question is no longer available. Review the open questions.")
     return q
-
-
-def _text(value: Any, field: str) -> str:
-    if not is_utf8_text(value) or not value.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
-        raise ValueError(f"{field} needs nonempty text without control characters.")
-    return stored_text(value.strip(), "orchestrator")
-
-
-def _terms(args: dict[str, Any]) -> dict[str, Any]:
-    if args.keys() - {"workstream", *FIELDS}:
-        raise ValueError("Give only the Workstream and the terms of the question.")
-    options = args.get("options")
-    if not isinstance(options, list) or len(options) < 2:
-        raise ValueError("Give at least two options.")
-    offered, ids = [], set()
-    for item in options:
-        if not isinstance(item, dict) or item.keys() != {"id", "label", "consequence"}:
-            raise ValueError("Options need an id, label and consequence.")
-        option = {k: _text(v, f"options: {k}") for k, v in item.items()}
-        key = option["id"]
-        if key != item["id"] or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", key) or key in ids:
-            raise ValueError("Options need distinct, short ids made of letters, digits, dots, underscores or hyphens.")
-        ids.add(key)
-        offered.append(option)
-    if not isinstance(args.get("recommended"), str) or args["recommended"] not in ids:
-        raise ValueError("Recommended must be one of the offered option ids.")
-    return {"question": _text(args.get("question"), "question"), "why": _text(args.get("why"), "why"),
-            "options": offered, "recommended": args["recommended"],
-            "blocks": _text(args["blocks"], "blocks") if "blocks" in args else ""}
 
 
 def ask_owner(args: dict[str, Any], session: str | None) -> dict[str, Any]:
@@ -526,31 +498,56 @@ def _receipt(written: list[Event], previous: list[Event], stream: str, command: 
 
 # Only the host adapters can attest a direct command, never fields in an answer.
 class _Authorized:
-    pass
+    def __init__(self, facts: Callable[[list[Event]], dict[str, Any]] | None) -> None:
+        self.facts = facts
 
 
-def record_command(stream: str, kind: str, actor: str, facts: dict[str, Any], *, note: str = "",
+def record_command(stream: str, kind: str, actor: str, facts: dict[str, Any] | Callable[[list[Event]], dict[str, Any]], *, note: str = "",
                    identity: str | None = None, key: str | None = None) -> dict[str, Any]:
     """A direct command under the board or registry lock. No question and no deferred effect."""
     if kind not in ("pause", "resume", "done", "policy"):
         raise ValueError("Unknown command.")
-    data = {**facts, "kind": kind}
+    data = {"kind": kind} if callable(facts) else {**facts, "kind": kind}
+    prepare = facts if callable(facts) else None
+    if kind == "done" and not prepare and "after" not in data:
+        history = ledger.read(stream)
+        if not history:
+            raise ledger.LedgerUnavailable("There is no recorded start for this Workstream.")
+        data["after"] = history[-1].id
     digest = digest_of(data)
     if actor == "owner":
-        return decide(stream, "", kind, note, digest, _Authorized(), command=data, identity=identity, key=key)
+        return decide(stream, "", kind, note, digest, _Authorized(prepare), command=data, identity=identity, key=key)
     if kind not in ("pause", "done") or actor == "worker":
         raise PermissionError("Only the owner can make this decision.")
     event = New("observation.recorded", actor, {**data, "note": note, "digest": digest}, key=key, identity=identity)
-    return {"decision_id": ledger.append(stream, lambda _: [event])[0].id}
+    return {"decision_id": ledger.append(stream, lambda events: _checked_command(stream, events, event, prepare))[0].id}
+
+
+def _checked_command(stream: str, events: list[Event], event: New,
+                     prepare: Callable[[list[Event]], dict[str, Any]] | None) -> list[New]:
+    """A hold cannot race a first Card on another board, even for an automatic pause."""
+    if prepare:
+        facts = {**prepare(events), "kind": event.data["kind"]}
+        event.data.update(facts, digest=digest_of(facts))
+    if event.data["kind"] == "done" and (not events or events[-1].id != event.data["after"]):
+        raise ledger.LedgerUnavailable("This Workstream changed while checking Done. Please try again.")
+    if event.data["kind"] in ("pause", "resume"):
+        from .pause_history import check_board_claim
+        check_board_claim(stream, events, event.data["board_stamp"])
+    return [event]
+
+
+def _check_note(note: str) -> None:
+    if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
+        raise ValueError("A note can have at most 4000 characters and no NUL.")
 
 
 def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller | _Authorized,
            *, typed: str | None = None, command: dict[str, Any] | None = None,
-           identity: str | None = None, key: str | None = None) -> dict[str, Any]:
+           identity: str | None = None, key: str | None = None, cutoff: ledger.store.Cutoff | None = None) -> dict[str, Any]:
     if not isinstance(caller, _Authorized) and not _owner(caller, command, typed, stream, question, option, note, digest):
         raise PermissionError("Only the owner can confirm this answer.")
-    if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
-        raise ValueError("A note can have at most 4000 characters and no NUL.")
+    _check_note(note)
     change = not question and command is None and option == "change_plan"
     result: dict[str, Any] = {}
     previous: list[Event] = []
@@ -561,9 +558,9 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
         assert data is not None
         made = {"kind": data["kind"], "option": option, "note": note if change else stored_text(note, "owner"), "digest": digest}
         decision = New("decision.made", "owner", made, cause=question or None, identity=identity, key=key)
-        if isinstance(caller, _Authorized):
+        if isinstance(caller, _Authorized) or cutoff is not None:
             made.update(data)
-            return [decision]
+            return _checked_command(stream, events, decision, caller.facts if isinstance(caller, _Authorized) else None)
         if change:
             from . import prepare_plan_change
             prepare_plan_change(stream, events, made, previous, finished)
@@ -577,7 +574,7 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
         request = prepared if q else data
         assert request is not None and caller is not None
         if data["kind"] in command_questions.KINDS:
-            effects = command_questions.record(events, q, made, request, caller, command, result)
+            effects = command_questions.record(stream, events, q, made, request, caller, command, result)
             if effects is None:
                 return []
         else:
@@ -587,6 +584,8 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
     from ..config.config import plan_approval_lock
     from contextlib import nullcontext
 
+    if cutoff is not None:
+        return cutoff.commit(answer([])[0])
     review = bool(question) and _get(ledger.read(stream), question).asked.data["kind"] == "review_rejected"
     # Serialize retirement with admission. Delivery takes these locks itself after the commit.
     with review_lock(change or review), plan_approval_lock() if change else nullcontext():

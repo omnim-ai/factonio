@@ -61,13 +61,13 @@ def _race_a_start(slug: str, ws: str, mode: str, point: str, rival: str) -> list
 
     from hermes_cli import kanban_db as kb
 
-    from factonio import trail
+    from factonio import ledger
     from factonio.foundation import store_kanban as sk
     from factonio.orchestrator import start_workstream
     from factonio.orchestrator.pause import board_lock
 
     waiting, finished = threading.Event(), threading.Event()
-    real_create, real_log, real_once = kb.create_task, trail.log_decision, trail.log_decision_once
+    real_create, append = kb.create_task, ledger.append
     errors: list[BaseException] = []
 
     def hold_a(at: str) -> None:
@@ -79,10 +79,10 @@ def _race_a_start(slug: str, ws: str, mode: str, point: str, rival: str) -> list
         hold_a("card")
         return real_create(conn, **kw)
 
-    def log(decision: str, **kw: Any) -> Any:
-        if decision == "start_workstream":
+    def log(stream: str, build: Any) -> Any:
+        if stream == ws:
             hold_a("entry")
-        return (real_once if "existing" in kw else real_log)(decision, **kw)
+        return append(stream, build)
 
     def run(board: Any) -> None:
         try:
@@ -99,8 +99,7 @@ def _race_a_start(slug: str, ws: str, mode: str, point: str, rival: str) -> list
                 finished.set()
 
     with mock.patch.object(kb, "create_task", side_effect=create), \
-            mock.patch.object(trail, "log_decision", side_effect=log), \
-            mock.patch.object(trail, "log_decision_once", side_effect=log):
+            mock.patch.object(ledger, "append", side_effect=log):
         a = threading.Thread(target=run, args=(None,), name="A")
         a.start()
         assert waiting.wait(30), "start A never passed its gate"
@@ -154,7 +153,7 @@ class TestEarlyReturnsPassTheGate(unittest.TestCase):
                 self.assertEqual(_stores(ctx["home"], digest=damage == "corrupt"), before)
 
     def test_an_existing_judge_is_no_shortcut_past_a_pause_or_a_missing_trail(self):
-        from factonio import trail
+        from factonio import ledger
         from factonio.orchestrator import pause_actions as A
 
         with self._arena() as ctx:
@@ -165,10 +164,10 @@ class TestEarlyReturnsPassTheGate(unittest.TestCase):
             self.assertEqual(res["ok"], False, res)
             self.assertIn(f"paused (decision {decision})", res["error"])
             self.assertTrue(_tool("evaluate_arena", workstream=WS)["ok"])  # reading stays allowed
-            trail.trail_db_path().unlink()
+            ledger.ledger_path().unlink()
             res = _tool("evaluate_arena", workstream=WS, spawn_judge=True)
             self.assertEqual((res["ok"], res.get("blocked_by"), res.get("workstream")), (False, "state_unknown", WS))
-            self.assertFalse(trail.trail_db_path().exists())
+            self.assertFalse(ledger.ledger_path().exists())
             self.assertEqual(_status(ctx["queued"]), "todo")
 
     def test_verify_that_stops_after_mechanical_verification_names_the_pause(self):
@@ -425,7 +424,8 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
                 with _board(board) as conn:
                     cards[board] = len(conn.execute("SELECT id FROM tasks WHERE tenant = ?", (ws,)).fetchall())
             # A direct start reserves the board before creating its Card, so A already owns it.
-            if mode == "quick":
+            reserved = mode == "quick" and point == "card"
+            if reserved:
                 self.assertEqual(cards, {None: 1, "other": 0})
                 other = home_board
             else:
@@ -433,7 +433,7 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             origins = [r["evidence"]["board"] for name in ("start_workstream", "workstream_board")
                        for r in _rows(name, ws)]
             self.assertEqual(origins, [other])
-            if mode == "quick":
+            if reserved:
                 from factonio import ledger
                 from factonio.ledger.builds import builds
                 from factonio.ledger.plans import governing_plan
@@ -444,7 +444,7 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
                 self.assertIsNotNone(plan.origin)
                 assert plan.origin
                 self.assertEqual((plan.origin.data["board"], plan.card_id), (sk.board_id(), delivery.card_id))
-            paused = pause_workstream(ws, board=None if mode == "quick" else "other")
+            paused = pause_workstream(ws, board=None if reserved else "other")
             self.assertEqual((paused["ok"], paused["paused"], len(paused["held"])), (True, True, 1), paused)
             self.assertEqual(_dispatch(3), [])
 
@@ -494,15 +494,13 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_boards import create_board
 
-        from factonio import trail
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.orchestrator import pause_actions as A
         from factonio.orchestrator.panel import workstream_status
 
         with isolated_hermes_home(stores=True):
             create_board("other")
-            trail.record_transition("start_workstream", workstream=WS, phase="define", why="seed", result="spawned",
-                                    evidence={"board": os.path.realpath(resolve_kanban_db_path("other"))})
+            self.assertTrue(resolve_kanban_db_path("other").is_file())
             with _board("other") as conn:
                 asks = _create(conn, "[define] asks", skill="factonio:define")
                 queued = _create(conn, "[define] queued", skill="factonio:define")
@@ -553,16 +551,19 @@ class TestNoPartlyRunnableRound(unittest.TestCase):
             self._assert_nothing_left(res)
 
     def test_a_round_whose_receipt_is_not_recorded_leaves_no_card(self):
-        from factonio import trail
+        from factonio import ledger
 
-        real = trail.log_decision
+        real = ledger.append
 
-        def refuse_receipt(decision: str, **kw: Any) -> Any:
-            if decision == "spawn_verify":
-                raise sqlite3.OperationalError("disk I/O error")
-            return real(decision, **kw)
+        def refuse_receipt(stream: str, build: Any) -> Any:
+            def fail(history: Any) -> Any:
+                writes = build(history)
+                if any(e.type == "round.opened" for e in writes):
+                    raise sqlite3.OperationalError("disk I/O error")
+                return writes
+            return real(stream, fail)
 
-        with _started() as ctx, mock.patch.object(trail, "log_decision", side_effect=refuse_receipt):
+        with _started() as ctx, mock.patch.object(ledger, "append", side_effect=refuse_receipt):
             res = _tool("spawn_verify", repo=ctx["slug"], workstream=WS, branch="feat", head_sha=ctx["head"])
             self.assertEqual(res["ok"], False, res)
             self.assertEqual((_verify_cards(), _rows("spawn_verify")), ([], []))

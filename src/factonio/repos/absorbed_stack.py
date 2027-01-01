@@ -17,12 +17,10 @@ from typing import Any, Callable, Mapping, Optional, Union
 
 from ..foundation.vocabulary import StateUnknown
 from ..ledger.changes import CHANGE_EVENTS, reported_changes
-from contextlib import closing
 from .. import ledger
-from ..trail import landings
+from ..ledger.landings import landings
 from ..ledger.publications import publications as active_publications
-from ..trail.change_receipts import closed_record
-from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
+from ..ledger import closures
 from .absorption import (
     ChangeMerge,
     IdentityRecord,
@@ -167,11 +165,13 @@ def record_absorbed(repo_spec: str, full_repo: str, parent_row: Mapping[str, Any
                   if str(r["evidence"].get("repo")).lower() == full_repo.lower() and _number(r["evidence"].get("change_id"))}
         if active.get(parent.change_id, {}).get("id") != parent_row["id"]:
             raise ParentNotActive(f"Change #{parent.change_id}'s landing {parent_row['id']} is not active")
-        path = resolve_db_path(None)
-        if trail_db_exists(path):
-            with closing(query_trail_ro(path)) as conn:
-                if closed := closed_record(conn, full_repo, merge.change_id):
-                    raise ChildClosed(f"Change #{merge.change_id} was recorded closed ({closed['id']})")
+        for closed in closures.receipts():
+            ev = closed["evidence"]
+            if (closed["decision"] == "close_change" and str(ev.get("repo")).lower() == full_repo.lower()
+                    and _number(ev.get("change_id")) and ev["change_id"] == merge.change_id
+                    and (closed["result"] not in ("refused", "error") or ev.get("change_closed") is True
+                         or ev.get("change_already_closed") is True)):
+                raise ChildClosed(f"Change #{merge.change_id} was recorded closed ({closed['id']})")
         if merge.change_id in active:
             prior.update(active[merge.change_id])
             return []

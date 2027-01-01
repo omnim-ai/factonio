@@ -322,6 +322,16 @@ def repos_store_file() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "repos.json"
 
 
+def gate_snapshots_dir() -> Path:
+    """The Merge Gate directory (never created by a read)."""
+    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "pr-gates"
+
+
+def remote_bases_dir() -> Path:
+    """The observation directory (never created by a read)."""
+    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "publish-bases"
+
+
 def repos_store_path() -> Path:
     """Location of the ``repos.json`` registry (never created by a read)."""
     return repos_store_file()

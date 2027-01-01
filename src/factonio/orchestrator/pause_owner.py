@@ -9,22 +9,21 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from ..config.config import in_worker_context
 from ..foundation.shared_reads import StoreChangedError, guarded_ro
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
-                                       board_file, chunked_in_query, open_kanban_ro,
+                                       board_file, chunked_in_query, open_kanban_ro, tasks_table,
                                        resolve_kanban_db_path, sqlite_problem)
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (
-    PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints, workstream_archived,
+    PAUSE_HOLD_KEY_PREFIX, StateUnknown, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints, workstream_archived,
 )
 from ..foundation import host_bindings
 from ..ledger.moves import moves
 from ..trail.pause import repo_slug as repo_slug
 from .pause_history import board_stamp, latest
-from ..trail.store import board_claim
 from ..verification.pause import FORGE_DECISIONS
 from .common import facade
 
@@ -44,7 +43,9 @@ def pending_decisions(workstream: str, board: Optional[str]) -> int:
         with scoped_current_board(board) if board else contextlib.nullcontext():
             return int(facade().needs_you_total(workstream))
     except Exception as exc:
-        raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
+        # The page hides the cause of an unreadable record. An owner action needs the rule's refusal.
+        reason = exc.__cause__ if isinstance(exc.__cause__, StateUnknown) else exc
+        raise CardStateUnknown(f"the pending decisions cannot be read ({reason})", workstream) from None
 
 
 def reported_pending(workstream: str, board: Optional[str]) -> Optional[int]:
@@ -118,7 +119,7 @@ def archived(conn: sqlite3.Connection, workstream: str) -> bool:
     """Whether ``workstream`` is archived, from every worker Card on board ``conn`` in any status, read afresh on each call. The
     record answers once none is left. A board that cannot be read is `CardStateUnknown`, never "not archived"."""
     try:
-        rows = conn.execute(f"SELECT id, assignee, status, {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE "
+        rows = conn.execute(f"SELECT id, assignee, status, {KANBAN_WORKSTREAM_COLUMN} FROM {tasks_table(conn)} WHERE "
                             f"{KANBAN_WORKSTREAM_COLUMN} = ? AND assignee = ?", (workstream, WORKER_PROFILE)).fetchall()
     except (sqlite3.Error, OSError) as exc:
         raise CardStateUnknown(f"the board kanban.db is {sqlite_problem(exc)} ({exc})", workstream) from None
@@ -152,7 +153,10 @@ def preflight(workstream: Any, why: Any, action: str) -> tuple[Optional[dict[str
         return refused(workstream, OWNER_ONLY.format(action=action)), None
     try:
         validate_workstream_slug(workstream)
-        return None, _clean_why(why)
+        cleaned = _clean_why(why)
+        from .pause_history import require_writable
+        require_writable(workstream, required=True)
+        return None, cleaned
     except ValueError as exc:
         return refused(workstream, str(exc)), None
 
@@ -163,8 +167,7 @@ def decision_why(default: str, why: Optional[str]) -> str:
 
 def commit_hold(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
                       result: str, repo: str, row_id: Optional[str] = None,
-                      idempotency_key: Optional[str] = None,
-                      claim: Optional[Callable[[sqlite3.Connection], Any]] = None
+                      idempotency_key: Optional[str] = None
                       ) -> tuple[dict[str, Any], bool]:
     """Serialize with board claims, but keep the path out of the ledger."""
     if decision not in WORKSTREAM_PAUSE_DECISIONS:
@@ -174,15 +177,12 @@ def commit_hold(decision: str, *, workstream: str, actor: str, why: str, evidenc
     slug = board_slug(board)
     if os.path.realpath(resolve_kanban_db_path(slug)) != board:
         raise CardStateUnknown("The board could not be identified. Please try again.", workstream)
-    with board_claim(workstream) as conn:
-        if claim is not None:
-            claim(conn)
-        prior = latest(workstream)
-        if prior and prior["decision"] == decision:
-            return prior, False
-        facts = {"repo": repo, "board_name": slug, "board_stamp": board_stamp(board), "result": result, "evidence": details}
-        receipt = host_bindings.record_command(workstream, decision, actor, facts, note=why, identity=row_id, key=idempotency_key)
-        return {"id": receipt["decision_id"]}, True
+    prior = latest(workstream)
+    if prior and prior["decision"] == decision:
+        return prior, False
+    facts = {"repo": repo, "board_name": slug, "board_stamp": board_stamp(board), "result": result, "evidence": details}
+    receipt = host_bindings.record_command(workstream, decision, actor, facts, note=why, identity=row_id, key=idempotency_key)
+    return {"id": receipt["decision_id"]}, True
 
 
 def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[dict[str, list[dict[str, Any]]]]]:

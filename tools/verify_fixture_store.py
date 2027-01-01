@@ -3,8 +3,8 @@ before the session serves.
 
 Every destination is first proven fresh inside the run directory this process created (`prove_fresh`), the stores are
 initialized through the product's own schema, and the plan is written as the stored facts the product itself records:
-Card rows (stamped headers, run metadata and parent links) in `kanban.db`, `start_workstream` / `spawn_verify` /
-note rows through `trail.log_decision`, Design questions and answers through the ledger, registration (`add_repo`, no clone and no
+Card rows (stamped headers, run metadata and parent links) in `kanban.db`, accepted requests, review rounds,
+notes and Design decisions in `ledger.db`, registration (`add_repo`, no clone and no
 forge call) and an open Merge Gate snapshot per numbered Change. The specialist reviewer policy is written here by a
 fixture-local writer into this run's own `repos.json`: no product writer gains a path around its owner gate. Nothing
 is projected or decided here; the Dashboard computes counts, decisions and action pins from these rows.
@@ -31,7 +31,6 @@ from factonio.orchestrator.build import stack_sections
 from factonio.orchestrator.common import unit_line
 from factonio.orchestrator.verify_cards import local_target_lines, panel_card_line
 from factonio.trail.gate_snapshots import gate_snapshots_dir
-from factonio.trail.store import trail_db_path
 from factonio.verification.panel_parts.stamps import specialist_stamp_line
 
 WORKER_PROFILE = "factonio"
@@ -65,7 +64,7 @@ class Owned(Protocol):
 
 def destinations() -> dict[str, Path]:
     """Every store a seed writes, as the product resolves it in this process."""
-    return {"board": store_kanban.resolve_kanban_db_path(), "Decision Trail": trail_db_path(),
+    return {"board": store_kanban.resolve_kanban_db_path(),
             "ledger": ledger.ledger_path(), "run files": runs_root(),
             "Repository registry": repos_store_file(), "Merge Gate snapshots": gate_snapshots_dir()}
 
@@ -119,7 +118,6 @@ def prove_seeded(owned: Owned, plan: Plan) -> None:
     """After the seeded writes: each written store is a single-link object of the run directory."""
     written = destinations()
     if not any(ws.design_review for ws in plan.workstreams):
-        written.pop("ledger")
         written.pop("run files")
     if not plan.repos:
         written.pop("Repository registry")
@@ -280,8 +278,7 @@ def accept(name: str, repo: str = "", repository: str = "", *, began: bool = Tru
 def start_workstreams(plan: Plan) -> None:
     for ws in plan.workstreams:
         accept(ws.name, ws.repo.slug if ws.repo else "", ws.repo.full if ws.repo else "", began=bool(ws.cards))
-        _log("start_workstream", ws, phase="build", result="spawned",
-             why=f"{ws.name}: seeded by the disposable Verify fixture (tools/verify_fixture.py)")
+
 
 
 def roster(ws: Workstream, rnd: Round) -> dict[str, Any]:
@@ -315,13 +312,6 @@ def spawn_evidence(ws: Workstream, rnd: Round) -> dict[str, Any]:
     if rnd.unit is not None:
         ev["unit"] = rnd.unit
     return ev
-
-
-def _round_why(ws: Workstream, rnd: Round) -> str:
-    t = rnd.target
-    why = f"Local branch {t.branch} (base {t.base_branch}) at {t.head_sha[:12]}" if t.branch \
-        else f"PR #{t.pr_number} opened at {t.head_sha[:12]}"
-    return why + (f"; high-rigor panel {rnd.panel_id} ({', '.join(rnd.vendors)})" if rnd.panel_id else "")
 
 
 def _reviewed_build(ws: Workstream, rnd: Round, board: str) -> None:
@@ -364,8 +354,7 @@ def record_rounds(plan: Plan) -> list[str]:
         by_id = {card.id: card for card in ws.cards}
         for rnd in ws.rounds:
             evidence = spawn_evidence(ws, rnd)
-            rid = _log("spawn_verify", ws, phase="verify", card_id=rnd.build_id, why=_round_why(ws, rnd),
-                       evidence=evidence, result="spawned")
+            rid = ledger.new_id()
             ids.append(rid)
             target = rnd.target
             _reviewed_build(ws, rnd, board)
@@ -469,12 +458,9 @@ def materialize(plan: Plan, owned: Owned) -> None:
     Only a directory this process created can be ``owned``: no destination is ever taken from a caller."""
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio.trail.store import connect as trail_connect
-
     prove_fresh(owned)
     with connect_closing():
         pass
-    trail_connect(create=True).close()
     register_repos(plan.repos, owned)
     start_workstreams(plan)
     insert_cards(plan, Path(store_kanban.resolve_kanban_db_path()))

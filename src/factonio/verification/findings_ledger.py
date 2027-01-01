@@ -902,13 +902,13 @@ def non_code_recurrences(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) 
 
 
 def resolved_recurrences(rows: Any, unit: Optional[str]) -> frozenset[str]:
-    """The ``F@C`` tokens resolved by ``unit``'s ``verification_fix`` rows: each row resolves exactly the string tokens
+    """The ``F@C`` tokens resolved by ``unit``'s recorded ``verification_fix``es: each one resolves exactly the string tokens
     in its evidence ``resolves`` list, only with a non-blank ``fix`` (evidence ``unit`` omitted: the implicit Unit)."""
     resolved: set[str] = set()
     for row in (r for r in (rows if isinstance(rows, (list, tuple)) else []) if isinstance(r, Mapping)):
         evidence = _receipt_evidence(row)
         tokens = evidence.get("resolves")
-        if row.get("decision") == VERIFICATION_FIX and evidence.get("unit") == unit \
+        if row.get("kind") == VERIFICATION_FIX and evidence.get("unit") == unit \
                 and _nonblank(evidence.get("fix")) and isinstance(tokens, list):
             resolved.update(t for t in tokens if isinstance(t, str))
     return frozenset(resolved)

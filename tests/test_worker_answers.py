@@ -112,7 +112,7 @@ class TestCore(_Boards):
             with self.subTest(event=changed), mock.patch.object(shell.intervention_reads, "current_block", return_value=changed):
                 self.assertIsNone(shell.worker_facts(stream, card))
         for rows in ([], [{**_block()["rows"][0], "superseded": True, "evidence": dict(REQUEST, run_id=event["run_id"])}]):
-            with mock.patch.object(shell.intervention_reads, "card_trail_rows", return_value=rows):
+            with mock.patch.object(shell.intervention_reads, "observations", return_value=rows):
                 self.assertIsNone(shell.worker_facts(stream, card))
         with contextlib.closing(sqlite3.connect(self.board)) as db, db:
             db.execute("UPDATE tasks SET status='triage' WHERE id=?", (card,))

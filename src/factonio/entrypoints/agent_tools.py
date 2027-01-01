@@ -19,7 +19,6 @@ from ..config.config import (
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
 from ..foundation.vocabulary import contains_holdout_reference, scrub_public
 from ..projections.interventions import parse_run_id
-from ..trail import log_decision
 from .agent_tools_common import (
     flag_problems, json_err, json_ok, passthrough, present, refuse_problems, strict_int, text_problems,
     slug_problems, ToolSpec,
@@ -335,6 +334,7 @@ def _log_role_drift_once(card: define_guardrails.DefineCard, drift: define_guard
         run_id = parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID"))
         if run_id is not None:  # binds the block that follows to this row (`projections.interventions.bind`)
             evidence["run_id"] = run_id
+        from ..trail import log_decision
         log_decision("role_drift", phase="define", actor="worker", card_id=card.card_id,
                      workstream=card.workstream or None, result="blocked",
                      why=define_guardrails.role_drift_why(drift), evidence=evidence)
@@ -712,21 +712,22 @@ def _refuse_reserved(args: Mapping[str, Any]) -> None:
     read as one that only lacks a reason."""
     from ..trail import get_decision, validate_user_decision
 
-    if isinstance(args.get("decision"), str):
+    if isinstance(args.get("decision"), str) and args["decision"].strip():
         try:
             validate_user_decision(args["decision"])
         except ValueError:  # its message repeats the submitted label
             raise ValueError("decision is reserved for Factonio's own system transitions") from None
     old = args.get("supersedes_id")
     row = get_decision(old.strip()) if isinstance(old, str) and old.strip() else None
+    if not row:
+        return
     try:
-        validate_user_decision(row["decision"] if row else "")
+        validate_user_decision(row["decision"])
     except ValueError:
         raise ValueError("supersedes_id references a reserved system decision and cannot be superseded") from None
 
 
 def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    from ..metrics import capture_metrics_snapshot
     from ..orchestrator.decisions import refuse_owner_decision
     if "actor" in args:
         raise ValueError("actor is derived from the runtime context ('worker' or 'orchestrator') and must not be "
@@ -742,17 +743,12 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                               "evidence": evidence, "result": args.get("result"),
                               "supersedes_id": args.get("supersedes_id"), "reject_reserved": True}
     refuse_owner_decision(decision)
-    row = log_decision(decision, **fields, **context)
-    out: dict[str, Any] = {"ok": True, "decision": row}
-    if str(row.get("phase") or "").lower() == "retro":
-        snapshot = capture_metrics_snapshot(
-            source="retro",
-            repo_slug=row.get("repo_slug") or None,
-            workstream=row.get("workstream") or None,
-            extra={"decision_id": row["id"], "decision": row["decision"]},
-        )
-        out["metrics_snapshot_id"] = (snapshot or {}).get("id")
-    return out
+    if stream := context["workstream"]:
+        from ..foundation.store_kanban import require_known_state, resolve_kanban_db_path
+        if resolve_kanban_db_path(None).exists():
+            require_known_state(stream)
+    from ..trail import log_decision
+    return {"ok": True, "decision": log_decision(decision, idempotency_key=args.get("idempotency_key"), **fields, **context)}
 
 
 _LOG_DECISION_TOOL = ToolSpec(
@@ -852,8 +848,13 @@ def _json_tool_handler(spec: ToolSpec, ctx: Any = None) -> Callable[..., str]:
         try:
             if "tenant" in args:  # retired spelling: fail closed before any side effect, even with `workstream`
                 raise ValueError("tenant is no longer accepted: pass workstream.")
+            from ..ledger.store import require_switched
+            require_switched()
             payload = spec.handler(args, **kwargs)
         except Exception as exc:
+            from ..foundation.vocabulary import StateUnknown
+            if isinstance(exc, StateUnknown) and exc.workstream is None and isinstance(args.get("workstream"), str):
+                exc.workstream = args["workstream"]
             return json_err(exc)
         return json_ok(payload)
 

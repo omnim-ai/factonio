@@ -13,11 +13,11 @@ from ..config.config import get_repo, resolve_land_method, resolve_merge_policy
 from ..config.config.settings import private_digest
 from ..foundation import host_bindings
 from ..foundation.ports import LandReq
-from ..foundation.store_kanban import query_local_build_title, resolve_kanban_db_path
+from ..foundation.store_kanban import resolve_kanban_db_path
+from .build_title import query_local_build_title
 from ..foundation.validators import is_full_sha, normalize_repo, validate_change_id, validate_full_sha, validate_pr_number
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
-from ..metrics import capture_metrics_snapshot
 from ..verification.decision_host import Caller
 from ..verification.land_gate import (
     GATE_CHECKS, UNREAD_VERIFY, VerifyOutcome as VerifyOutcome, approval_status, decision_refusal, forge_gate_facts,
@@ -336,7 +336,8 @@ def land_change(repo_spec: str, change_id: Any, *, expected_head_sha: str | None
                                   decision="land_change", result="refused", reason=r["error"])
             return host_bindings.submit_delivery({**d, "initial": r}, caller, session)
     except (StateUnknown, ValueError, PermissionError) as exc:
-        return _refusal({}, f"Could not record landing: {exc}", check="record_failed", recorded=False)
+        reason = dict(blocked_by=exc.blocked_by, workstream=exc.workstream or ws) if isinstance(exc, StateUnknown) else {}
+        return _refusal({}, f"Could not record landing: {exc}", check="record_failed", recorded=False, **reason)
 
 
 def _resume(new: Row, method: str | None, prior: tuple[Event, Row | None], caller: Caller | None, session: str | None) -> Row:
@@ -765,9 +766,7 @@ class FinishLand:
                 cwd = entry_checkout(entry)
                 synced, note = (sync_local_default_branch(cwd, r.get("merged_base_branch") or d["base"]) if cwd else
                                 (False, "skipped: local checkout not registered or missing"))
-                snapshot = capture_metrics_snapshot(source="merge", repo_slug=d["slug"], workstream=d["workstream"] or None,
-                                                    extra={"pr_number": cid, "head_sha": d["head"], "url": r.get("url")})
-                r.update(local_synced=synced, local_sync_note=note, metrics_snapshot_id=(snapshot or {}).get("id"))
+                r.update(local_synced=synced, local_sync_note=note)
         except Exception:
             logging.getLogger(__name__).exception("Landing confirmed; cleanup incomplete")
             r.update(warning="The change landed. Check the source branch and stacked changes.")

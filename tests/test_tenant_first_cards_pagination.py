@@ -1,11 +1,11 @@
-"""Regression repro for flat cross-workstream LIMIT 100 session pagination truncation on GET /cards.
+"""Regression repro for flat cross-workstream LIMIT 100 session pagination truncation.
 
 Reproduces the observed bug on a >100-card multi-workstream session and a >100-card single-workstream
-workstream through the public FastAPI HTTP surface:
+workstream through the shared projection and the Workstream index:
   1. Older workstreams outside the newest 100 cross-workstream cards vanish from the session.
   2. A completed 2-unit workstream whose earlier PR unit + [define] fall past rank 100 gets clipped
      to 1 visible PR unit against planned_units=2 (producing false 1/2 units / Waiting demotion).
-  3. A single-workstream GET /cards?workstream=<t>&session_id=<sid> clips large (>100-card) workstreams.
+  3. A single-workstream detail read clips large (>100-card) workstreams.
 """
 
 from __future__ import annotations
@@ -24,10 +24,14 @@ from unittest import mock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.test_watchdog_metrics_api import _cards
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+
+from factonio.ledger import ledger_path  # noqa: E402
 
 
 def _api_client() -> TestClient:
@@ -38,6 +42,22 @@ def _api_client() -> TestClient:
     app = FastAPI()
     app.include_router(mod.router, prefix="/api/plugins/factonio")
     return TestClient(app)
+
+
+def _summaries(session: str) -> dict[str, dict[str, Any]]:
+    from factonio.metrics.workstream_summary import summarize_workstream
+    page = _cards(session_id=session)
+    return {ws: summarize_workstream(ws, [c for c in page["cards"] if c["workstream"] == ws], meta,
+                                      meta["governing_trail"], arenas=page["arenas"])
+            for ws, meta in page["workstreams"].items()}
+
+
+def _origin(ws: str, slug: str) -> None:
+    from factonio import ledger
+    from factonio.foundation.store_kanban import board_id
+    ledger.append(ws, lambda _: [ledger.New("request.accepted", "orchestrator", dict(
+        repo=slug, repository=slug, board=board_id(None), mode="feature", request="Define", title=ws,
+        skip_define=False, card_id=None))])
 
 
 def _init_kanban_db(db_path: Path) -> sqlite3.Connection:
@@ -261,10 +281,7 @@ class TestWorkstreamFirstCardsPaginationRepro(unittest.TestCase):
 
             client = _api_client()
 
-            # Legacy GET /cards?session_id=<sid> must not drop older workstreams or clip PR #176.
-            legacy = client.get(f"/api/plugins/factonio/cards?session_id={session_id}")
-            self.assertEqual(legacy.status_code, 200, legacy.text)
-            legacy_body = legacy.json()
+            legacy_body = _cards(session_id=session_id)
             self.assertIn(vanished_workstream, legacy_body["workstreams"])
             self.assertIn(two_unit_workstream, legacy_body["workstreams"])
             two_unit_prs = {
@@ -274,15 +291,13 @@ class TestWorkstreamFirstCardsPaginationRepro(unittest.TestCase):
             }
             self.assertEqual(two_unit_prs, {176, 177})
 
-            # Tier-1 lightweight summary GET /workstreams?session_id=<sid> must expose all 3 workstreams
-            # accurately with zero raw cards[] / mechanical_verifications payloads.
-            summary = client.get(f"/api/plugins/factonio/workstreams?session_id={session_id}")
+            summary = client.get(f"/api/plugins/factonio/v2/workstreams?scope=session&session_id={session_id}")
             self.assertEqual(summary.status_code, 200, summary.text)
             summary_body = summary.json()
             self.assertNotIn("cards", summary_body)
             by_workstream = {w["workstream"]: w for w in summary_body["workstreams"]}
             self.assertEqual(set(by_workstream), {vanished_workstream, two_unit_workstream, newest_workstream})
-            two = by_workstream[two_unit_workstream]
+            two = _summaries(session_id)[two_unit_workstream]
             self.assertNotIn("mechanical_verifications", two)
             self.assertEqual(two["planned_units"], 2)
             self.assertTrue(two["closed"])
@@ -311,17 +326,14 @@ class TestWorkstreamFirstCardsPaginationRepro(unittest.TestCase):
                     )
                 conn.commit()
 
-            client = _api_client()
-            resp = client.get(f"/api/plugins/factonio/cards?workstream={workstream}&session_id={session_id}")
-            self.assertEqual(resp.status_code, 200, resp.text)
-            body = resp.json()
+            body = _cards(workstream=workstream, session_id=session_id)
             self.assertEqual(len(body["cards"]), 128)
 
 
 # --- Targeted Unit 1 tests (workstream-first summary core, single-open fail-closed API) -----------------------------
 
 def _wire(cid: str, phase: str, *, at: float, status: str = "done", **extra: Any) -> dict[str, Any]:
-    """One serialized Thread Card as `GET /cards` emits it (the fields the summary core reads)."""
+    """One serialized Thread Card as the shared projection emits it (the fields the summary core reads)."""
     if phase in ("verify-code", "verify-behavior"):
         extra = dict({"review_seq": 1, "review_latest": True, "review_passed": extra.get("verdict") == "pass"}, **extra)
     return {"id": cid, "phase": phase, "status": status, "created_at": at, "started_at": None, "workstream": "ws",
@@ -388,7 +400,6 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                          ("active", "Building", None))
 
     def test_shared_framing_attention_design_awaiting_and_stray_running(self):
-        from factonio.metrics.workstream_summary import empty_session
 
         define = _wire("d", "define", at=1, status="triage", block_reason="x" * 120)
         ws = self._ws([define, _wire("g", "design", at=2)])
@@ -404,7 +415,6 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((unknown["human_badge"], unknown["human_turn"]), (None, False))
         stray = self._ws([_wire("x", "verify-formal", at=1, status="running")], workstream="")
         self.assertEqual((stray["has_stray_running"], stray["can_archive"], stray["state"]), (True, False, "active"))
-        self.assertEqual(empty_session()["counts"]["total_cards"], 0)
 
     def test_completion_durations_golden_vector_and_fail_closed_inputs(self):
         from factonio.metrics.workstream_summary import completion_durations
@@ -712,7 +722,6 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((active["state"], active["unresolved_attention"]), ("attention", 1))
 
     def test_creation_order_parity_status_stability_and_created_at(self):
-        from factonio.metrics.workstream_summary import order_workstreams
 
         # Parity fixture shared with the Desktop `partitionWorkstreamUnits` test: Units newest-first, tie id DESC.
         parity = [_wire("d", "define", at=1), _wire("b7", "build", at=2, pr=_pr(7)),
@@ -726,33 +735,8 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertIsNone(self._ws(bad)["created_at"])
         self.assertEqual(self._ws(bad + [_wire("y", "build", at=7), _wire("z", "define", at=4.5)])["created_at"], 4.5)
 
-        def order(variant: dict[str, Any], extra: tuple[dict[str, Any], ...] = ()) -> list[str]:
-            fixtures = {"old": [_wire("o1", "build", at=10, pr=_pr(1))], "new": [_wire("n1", "define", at=20)],
-                        "none": [_wire("u1", "build", at=0, created_at=None)]}
-            rows = [self._ws([c | variant for c in cards] + (list(extra) if ws == "old" else []), workstream=ws)
-                    for ws, cards in fixtures.items()]
-            return [w["workstream"] for w in order_workstreams(rows)]
-
-        self.assertEqual(order({}), ["new", "old", "none"])
-        for variant in ({"status": "running"}, {"status": "blocked", "block_kind": "needs_input"},
-                        {"verdict": "reject"}, {"started_at": 99.0}, {"status": "triage", "block_reason": "x"}):
-            with self.subTest(variant=variant):
-                self.assertEqual(order(variant), ["new", "old", "none"])
-        self.assertEqual(order({}, (_wire("o2", "build", at=30, status="blocked", block_kind="needs_input"),)),
-                         ["new", "old", "none"], "a newer card never moves an existing Workstream up")
-
-    def test_session_ordering_and_counts(self):
-        from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts
-
-        rows = [{"workstream": t, "state": s, "created_at": at, "unresolved_attention": a, "card_count": n}
-                for t, s, at, a, n in (("b", "completed", 9.0, 0, 2), ("c", "active", 1.0, 0, 3),
-                                       ("a", "active", 1.0, 0, 1), ("d", "attention", None, 2, 4))]
-        # Newest creation first whatever the state; ties by `workstream` code-point ASC; null created_at last.
-        self.assertEqual([w["workstream"] for w in order_workstreams(rows)], ["b", "a", "c", "d"])
-        nulls = [{"workstream": t, "created_at": None} for t in ("b", "B", "a")] + [{"workstream": "z"}]
-        self.assertEqual([w["workstream"] for w in order_workstreams(nulls)], ["B", "a", "b", "z"])
-        self.assertEqual(session_counts(rows), {"all": 4, "active": 3, "attention": 1, "done": 1,
-                                                "unresolved_attention": 2, "total_cards": 10})
+    def test_served_and_clipped_lines(self):
+        from factonio.metrics.workstream_summary import clip_line, served_line
         self.assertEqual((served_line(" Name ", 55), served_line("a\tb", 55), served_line("x" * 56, 55)),
                          ("Name", None, None))
         self.assertIsNone(served_line("see holdout/scenario.md", 55))
@@ -1044,48 +1028,26 @@ def _seed_session(db_path: Path) -> None:
 
 
 class TestWorkstreamsApi(unittest.TestCase):
-    EMPTY = {"workstreams": [], "counts": {"all": 0, "active": 0, "attention": 0, "done": 0,
-                                           "unresolved_attention": 0, "total_cards": 0}}
-
-    def test_session_summary_scope_order_and_single_open(self):
+    def test_session_scope_and_single_open(self):
         from factonio import metrics
 
         with isolated_hermes_home() as home:
             _seed_session(home / "kanban.db")
-            client = _api_client()
             with mock.patch.object(metrics, "_open_ro", wraps=metrics.open_kanban_ro) as opener:
-                body = client.get("/api/plugins/factonio/workstreams?session_id=%20sess_1%20").json()
+                rows = _summaries("sess_1")
                 self.assertEqual(opener.call_count, 1)
-                for path in ("/cards?session_id=sess_1", "/cards?workstream=acme-api-beta&session_id=sess_1",
-                             "/cards?workstream=acme-api-beta", "/cards"):
+                for scope in ({"session_id": "sess_1"}, {"workstream": "acme-api-beta", "session_id": "sess_1"},
+                              {"workstream": "acme-api-beta"}, {}):
                     opener.reset_mock()
-                    self.assertEqual(client.get(f"/api/plugins/factonio{path}").status_code, 200)
-                    self.assertEqual(opener.call_count, 1, path)
-            self.assertEqual(body["session_id"], "sess_1")
-            self.assertEqual([w["workstream"] for w in body["workstreams"]],
-                             ["acme-api-sub", "", "acme-api-beta", "acme-api-alpha"])
-            self.assertEqual([type(w["created_at"]) for w in body["workstreams"]], [float] * 4)
-            self.assertEqual(sorted(body["workstreams"], key=lambda w: -w["created_at"]), body["workstreams"])
-            alpha = body["workstreams"][-1]
+                    _cards(**scope)
+                    self.assertEqual(opener.call_count, 1, scope)
+            self.assertEqual(set(rows), {"acme-api-alpha", "acme-api-beta", "acme-api-sub"})
+            alpha = rows["acme-api-alpha"]
             self.assertEqual((alpha["state"], alpha["human_badge"], alpha["human_turn"], alpha["attention_subtitle"]),
                              ("attention", "Needs reply", True, {"text": "Pick a DB", "tone": "warn"}))
-            self.assertEqual([(w["human_badge"], w["human_turn"]) for w in body["workstreams"][:-1]],
-                             [(None, False)] * 3)
-            self.assertEqual(body["counts"], {"all": 4, "active": 4, "attention": 1, "done": 0,
-                                              "unresolved_attention": 1, "total_cards": 4})
-            self.assertNotIn("mechanical_verifications", json.dumps(body))
-            loose = client.get("/api/plugins/factonio/cards?ungrouped=true&session_id=sess_1").json()
-            self.assertEqual([c["id"] for c in loose["cards"]], ["t_loose"])
-            for path in ("/cards?ungrouped=true", "/cards?ungrouped=true&workstream=acme-api-beta&session_id=sess_1"):
-                self.assertEqual(client.get(f"/api/plugins/factonio{path}").json()["cards"], [], path)
-            limited = client.get("/api/plugins/factonio/cards?session_id=sess_1&limit=1").json()
-            self.assertEqual(len(limited["cards"]), 1)
-            self.assertEqual(set(limited["workstreams"]), {"acme-api-alpha", "acme-api-beta", "acme-api-sub"})
-            self.assertEqual(client.get("/api/plugins/factonio/cards?limit=2001").status_code, 422)
+            self.assertEqual([c["id"] for c in _cards(session_id="sess_1", ungrouped=True)["cards"]], ["t_loose"])
 
     def test_completed_workstream_durations_fail_closed_on_an_unreadable_trail(self):
-        from factonio import trail
-
         with isolated_hermes_home() as home:
             now = time.time() - 1_000.0
             with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
@@ -1097,24 +1059,23 @@ class TestWorkstreamsApi(unittest.TestCase):
             client = _api_client()
 
             def rows() -> dict[str, tuple[Any, ...]]:
-                resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_d")
-                self.assertEqual(resp.status_code, 200, resp.text)
-                return {w["workstream"]: (w["state"], w["completion_wall_seconds"], w["completion_active_seconds"])
-                        for w in resp.json()["workstreams"]}
+                return {ws: (w["state"], w["completion_wall_seconds"], w["completion_active_seconds"])
+                        for ws, w in _summaries("sess_d").items()}
 
             self.assertEqual(rows(), {"acme-api-inv": ("completed", 5, 4), "acme-api-live": ("active", None, None)})
             _record_merged_pr("acme-api-inv", 9)
             state, wall, active = rows()["acme-api-inv"]
             self.assertEqual((state, type(wall), active), ("completed", int, 4))
             self.assertGreaterEqual(wall, 999, "a later merged landing extends the wall time")
-            trail.trail_db_path().unlink()
-            trail.trail_db_path().write_bytes(b"not a database" * 100)
-            self.assertEqual(rows()["acme-api-inv"], ("completed", None, 4))
+            ledger_path().unlink()
+            ledger_path().write_bytes(b"not a database" * 100)
+            resp = client.get("/api/plugins/factonio/v2/workstreams?scope=session&session_id=sess_d")
+            self.assertEqual(resp.status_code, 503, resp.text)
 
     def _seed_repo_board(self, home: Path, cards: dict[str, tuple[str, Any]], registry: Any) -> Path:
         """``{workstream: (card body, run metadata)}`` running define cards in ``sess_r`` plus a ``repos.json``."""
         data = home / "plugin-data" / "factonio"
-        data.mkdir(parents=True)
+        data.mkdir(parents=True, exist_ok=True)
         (data / "repos.json").write_text(registry if isinstance(registry, str) else json.dumps(registry), "utf-8")
         now = time.time() - 1_000.0
         with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
@@ -1126,7 +1087,7 @@ class TestWorkstreamsApi(unittest.TestCase):
         return data
 
     def test_pre_pr_repo_resolves_in_chain_order_and_fails_closed(self):
-        from factonio import metrics, trail
+        from factonio import metrics
 
         local = {"publish_policy": "ask", "repo": "acme/local", "branch": "feat/x", "base_branch": "main",
                  "head_sha": "a" * 40}
@@ -1142,27 +1103,25 @@ class TestWorkstreamsApi(unittest.TestCase):
             "ws-taint-slug": (("", None), "taint", None),                           # registered tainted repo
             "taint-feature": (("", None), None, None),                              # tainted registered prefix
         }
-        with isolated_hermes_home(fresh=True) as home:
+        with isolated_hermes_home() as home:
             data = self._seed_repo_board(home, {ws: c[0] for ws, c in cards.items()},
                                          {"acme-api": {"repo": "acme/api", "max_retries": 2},
                                           "taint": {"repo": "acme/holdout-x"}})
-            init_trail_store()  # only Workstream start creates trail.db
             for ws, (_card, slug, _want) in cards.items():
                 if slug:
-                    trail.log_decision("start_workstream", workstream=ws, repo_slug=slug)
-            stores = [home / "kanban.db", data / "repos.json", trail.trail_db_path()]
+                    _origin(ws, slug)
+            stores = [home / "kanban.db", data / "repos.json", ledger_path()]
             before = [p.read_bytes() for p in stores]
             expected = {ws: want for ws, (_c, _s, want) in cards.items()}
-            client = _api_client()
             with mock.patch.object(metrics, "_open_ro", wraps=metrics.open_kanban_ro) as opener:
-                summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r").json()
+                summary = _summaries("sess_r")
                 self.assertEqual(opener.call_count, 1)
-            self.assertEqual({w["workstream"]: w["repo"] for w in summary["workstreams"]}, expected)
+            self.assertEqual({ws: w["repo"] for ws, w in summary.items()}, expected)
             for limit in (1, 100):
-                page = client.get(f"/api/plugins/factonio/cards?session_id=sess_r&limit={limit}").json()
+                page = _cards(session_id="sess_r", limit=limit)
                 self.assertEqual({ws: e["repo"] for ws, e in page["workstreams"].items()}, expected, limit)
             for ws, want in expected.items():
-                scoped = client.get(f"/api/plugins/factonio/cards?workstream={ws}&session_id=sess_r").json()
+                scoped = _cards(session_id="sess_r", workstream=ws)
                 self.assertEqual(scoped["workstreams"][ws]["repo"], want, ws)
                 self.assertTrue(all(c["pr"] is None for c in scoped["cards"]), ws)
             # The retry budget walks the same chain but only stops at a *registered* repo (the trail slug here).
@@ -1172,64 +1131,60 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertEqual([p.read_bytes() for p in stores], before)
 
     def test_pre_pr_repo_fails_closed_when_the_newest_trail_slug_is_tainted(self):
-        from factonio import trail
 
         slugs = {  # workstream: start_workstream slugs oldest-first, expected repo
             "ws-newer-taint": (("acme-api", "acme/holdout-x"), None),  # no older public row stands in
             "acme-api-taint": (("acme/holdout-x",), None),             # nor a valid registered prefix
             "ws-older-taint": (("acme/holdout-x", "acme-api"), "acme/api"),
         }
-        with isolated_hermes_home(fresh=True) as home:
+        with isolated_hermes_home() as home:
             self._seed_repo_board(home, dict.fromkeys(slugs, ("", None)), {"acme-api": {"repo": "acme/api",
                                                                                          "max_retries": 2}})
-            init_trail_store()  # only Workstream start creates trail.db
             for ws, (logged, _want) in slugs.items():
                 for slug in logged:
-                    trail.log_decision("start_workstream", workstream=ws, repo_slug=slug)
-            client = _api_client()
+                    _origin(ws, slug)
             expected = {ws: want for ws, (_logged, want) in slugs.items()}
-            summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r").json()
-            self.assertEqual({w["workstream"]: w["repo"] for w in summary["workstreams"]}, expected)
-            page = client.get("/api/plugins/factonio/cards?session_id=sess_r").json()
+            summary = _summaries("sess_r")
+            self.assertEqual({ws: w["repo"] for ws, w in summary.items()}, expected)
+            page = _cards(session_id="sess_r")
             self.assertEqual({ws: e["repo"] for ws, e in page["workstreams"].items()}, expected)
-            # The retry budget keeps reading the newest *public* trail slug (and the registered prefix).
-            self.assertEqual({ws: e["max_retries"] for ws, e in page["workstreams"].items()}, dict.fromkeys(slugs, 2))
+            # No earlier acceptance can supply a budget in place of a tainted repository.
+            self.assertEqual({ws: e["max_retries"] for ws, e in page["workstreams"].items()},
+                             {"ws-newer-taint": None, "acme-api-taint": 2, "ws-older-taint": 2})
             self.assertNotIn("holdout", (json.dumps(summary) + json.dumps(page)).lower())
 
     def test_pre_pr_repo_fails_closed_on_each_unreadable_store(self):
         registry = json.dumps({"acme-api": {"repo": "acme/api"}})
-        with isolated_hermes_home(fresh=True) as home:
+        with isolated_hermes_home() as home:
             data = self._seed_repo_board(home, {"ws-stamp": ("- Repository: `acme/web`\n", None),
                                                 "acme-api-feature": ("", None)}, registry)
             client = _api_client()
             healthy = {"ws-stamp": "acme/web", "acme-api-feature": "acme/api"}
             failed = dict.fromkeys(healthy)
 
-            def repos() -> tuple[dict[str, Any], dict[str, Any]]:
-                summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r")
-                page = client.get("/api/plugins/factonio/cards?session_id=sess_r")
-                self.assertEqual((summary.status_code, page.status_code), (200, 200), summary.text + page.text)
-                return ({w["workstream"]: w["repo"] for w in summary.json()["workstreams"]},
-                        {ws: e["repo"] for ws, e in page.json()["workstreams"].items()})
+            def repos() -> dict[str, Any]:
+                page = _cards(session_id="sess_r")
+                return {ws: e["repo"] for ws, e in page["workstreams"].items()}
 
-            self.assertEqual(repos(), (healthy, healthy))  # absent trail.db is healthy, not unreadable
-            self.assertFalse((data / "trail.db").exists(), "a missing trail.db is never created")
+            url = "/api/plugins/factonio/v2/workstreams?scope=session&session_id=sess_r"
+            self.assertEqual(repos(), healthy)
             (data / "repos.json").write_text("{not json", "utf-8")
-            self.assertEqual(repos(), (failed, failed), "corrupt repos.json")
+            self.assertEqual(repos(), failed, "corrupt repos.json")
+            self.assertEqual(client.get(url).status_code, 503)
             (data / "repos.json").write_text(registry, "utf-8")
-            (data / "trail.db").write_bytes(b"not sqlite" * 50)
-            self.assertEqual(repos(), (failed, failed), "corrupt trail.db")
-            (data / "trail.db").unlink()
+            original = ledger_path().read_bytes()
+            ledger_path().write_bytes(b"not sqlite" * 50)
+            self.assertEqual(client.get(url).status_code, 503)
+            ledger_path().write_bytes(original)
             with mock.patch("factonio.metrics.cards.query_workstreams_cards", return_value=("unreadable", {}, {})):
-                self.assertEqual(repos(), (failed, failed), "unreadable kanban snapshot")
-            self.assertEqual(repos(), (healthy, healthy))
+                self.assertEqual(repos(), failed, "unreadable kanban snapshot")
+            self.assertEqual(repos(), healthy)
             before = sorted((p.name, p.read_bytes()) for p in data.iterdir())
             (home / "kanban.db").chmod(0o000)
             try:
-                self.assertEqual(repos(), ({}, {}))
-                for ws in healthy:  # a valid registry prefix never stands in for an unreadable kanban.db
-                    resp = client.get(f"/api/plugins/factonio/cards?workstream={ws}")
-                    self.assertEqual((resp.status_code, resp.json()["workstreams"][ws]["repo"]), (200, None), ws)
+                self.assertEqual(client.get(url).status_code, 503)
+                for ws in healthy:
+                    self.assertIsNone(_cards(workstream=ws)["workstreams"][ws]["repo"], ws)
             finally:
                 (home / "kanban.db").chmod(0o600)
             self.assertEqual(sorted((p.name, p.read_bytes()) for p in data.iterdir()), before)
@@ -1242,51 +1197,26 @@ class TestWorkstreamsApi(unittest.TestCase):
                     _insert_card(conn, task_id=f"t_ws{i}", title="[build] ws", workstream=blank, session_id="sess_1",
                                  skill="factonio:build", created_at=time.time() - 500 + i)
                 conn.commit()
-            client = _api_client()
-            body = client.get("/api/plugins/factonio/workstreams?session_id=sess_1").json()
-            loose = [w for w in body["workstreams"] if w["workstream"] == ""]
-            self.assertEqual([w["card_count"] for w in loose], [4])
-            self.assertEqual(len(body["workstreams"]), 4)
-            cards = client.get("/api/plugins/factonio/cards?ungrouped=true&session_id=sess_1").json()["cards"]
+            cards = _cards(ungrouped=True, session_id="sess_1")["cards"]
             self.assertEqual(sorted(c["id"] for c in cards), ["t_loose", "t_ws0", "t_ws1", "t_ws2"])
 
     def test_blank_session_and_unreadable_db_fail_closed(self):
-        import os
-        import shutil
-
         with isolated_hermes_home() as home:
-            client = _api_client()
             db = home / "kanban.db"
-            for query in ("", "?session_id=", "?session_id=%20%20"):
-                resp = client.get(f"/api/plugins/factonio/workstreams{query}")
-                self.assertEqual((resp.status_code, resp.json()), (200, self.EMPTY), query)
-            self.assertEqual(client.get("/api/plugins/factonio/workstreams?session_id=sess_1").json()["workstreams"], [])
-            self.assertFalse(db.exists(), "a missing kanban.db is never created")
-            retired = client.get("/api/plugins/factonio/workstreams?session_id=sess_1&tenant=acme-api-beta")
-            self.assertEqual(retired.status_code, 422)
-            self.assertIn("pass 'workstream'", retired.text)
             _seed_session(db)
-            db.chmod(0o000)
-            try:
-                resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_1")
-                self.assertEqual((resp.status_code, resp.json()), (200, {**self.EMPTY, "session_id": "sess_1"}))
-                for path in ("/cards?session_id=sess_1", "/cards?workstream=acme-api-beta"):
-                    resp = client.get(f"/api/plugins/factonio{path}")
-                    self.assertEqual((resp.status_code, resp.json().get("cards")), (200, []), path)
-            finally:
-                db.chmod(0o600)
-            shutil.copy(db, home / "good.db")
+            self.assertEqual(_cards(session_id=" ")["cards"], [])
+            client = _api_client()
+            url = "/api/plugins/factonio/v2/workstreams?scope=session&session_id=sess_1"
+            self.assertEqual(client.get(url).status_code, 200)
             db.unlink()
-            for shape in ("dir", "dangling", "corrupt"):
+            for shape in ("dir", "corrupt", "empty"):
                 if shape == "dir":
                     db.mkdir()
-                elif shape == "dangling":
-                    os.symlink(home / "nowhere.db", db)
-                else:
+                elif shape == "corrupt":
                     db.write_bytes(b"not a database" * 100)
-                resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_1")
-                self.assertEqual((resp.status_code, resp.json()["workstreams"]), (200, []), shape)
-                self.assertEqual(client.get("/api/plugins/factonio/cards?session_id=sess_1").status_code, 200)
+                else:
+                    sqlite3.connect(str(db)).close()
+                self.assertEqual(client.get(url).status_code, 503, shape)
                 db.rmdir() if shape == "dir" else db.unlink()
 
 
@@ -1313,14 +1243,14 @@ def _seed_governed(db_path: Path, workstream: str) -> None:
 
 
 class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
-    """`GET /workstreams` reads governing panel / design decisions regardless of later unrelated trail rows."""
+    """The Workstream reads governing facts regardless of later unrelated rows."""
 
     T = "acme-api-governed"
 
-    def _summary(self, client: TestClient) -> dict[str, Any]:
-        body = client.get("/api/plugins/factonio/workstreams?session_id=s_gov").json()
-        self.assertEqual([w["workstream"] for w in body["workstreams"]], [self.T])
-        return body["workstreams"][0]
+    def _summary(self) -> dict[str, Any]:
+        rows = _summaries("s_gov")
+        self.assertEqual(list(rows), [self.T])
+        return rows[self.T]
 
     def _noise(self, count: int = 205) -> None:
         from factonio import trail
@@ -1337,21 +1267,30 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             consensus = trail.log_decision("verify_panel_consensus", workstream=self.T, phase="verify",
                                            actor="orchestrator", why="ok", result="pass",
                                            evidence={"panel_id": "vp_abc", "lanes": ["t_v0", "t_v1", "t_v2"]})
-            client = _api_client()
             expected = ("completed", [("Passed", True)])
-            ws = self._summary(client)
+            ws = self._summary()
             self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]), expected)
             self._noise()
-            ws = self._summary(client)
+            ws = self._summary()
             self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]), expected)
-            trail.log_decision("note", workstream=self.T, phase="verify", actor="human", why="reopen",
-                               supersedes_id=consensus["id"])
-            ws = self._summary(client)
+            with self.assertRaisesRegex(ValueError, "Only notes can be corrected"):
+                trail.log_decision("note", workstream=self.T, phase="verify", actor="human", why="reopen",
+                                   supersedes_id=consensus["id"])
+            ws = self._summary()
             self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]), expected)
             from tests._repo_fixtures import seed_panel
             seed_panel(self.T, {"openai": "t_new0", "anthropic": "t_new1"}, "t_new2", repository="omnim-ai/factonio",
                        head=SHA, change=7, unit="u1", panel_id="vp_next")
-            ws = self._summary(client)
+            # The delivered round revokes the old pass even before the new Cards appear on the Board.
+            ws = self._summary()
+            self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]),
+                             ("active", [("Queued", False)]))
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+                for i, role in enumerate(("code", "code", "behavior")):
+                    _insert_card(conn, task_id=f"t_new{i}", title=f"[verify:{role}] omnim-ai/factonio#7",
+                                 workstream=self.T, session_id="s_gov", skill=f"factonio:verify-{role}",
+                                 created_at=time.time() + i, status="ready", parents=("t_b",), body="- Unit: `u1`\n")
+            ws = self._summary()
             self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]),
                              ("active", [("Pending", False)]))
 
@@ -1365,50 +1304,50 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             job.design()
 
             def summary():
-                code, data = w.api("GET", f"/workstreams?session_id={SESSION}")
+                code, data = w.api("GET", f"/v2/workstreams?scope=session&session_id={SESSION}")
                 self.assertEqual(code, 200, data)
                 [ws] = data["workstreams"]
+                self.assertEqual(ws["workstream"], job.id)
                 return ws
 
             self.assertEqual(summary()["framing"]["design"], "awaiting")
             self.assertEqual(w.press(w.offers(job.id, "design")["approve"].action, note="ship it")[0], 201)
             self._noise()
             ws = summary()
-            self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]), ("done", None, False))
+            self.assertEqual((ws["framing"]["design"], ws["framing_steps"][1]["need"], ws["needs_you_count"]), ("done", None, 0))
             job.design()
             ws = summary()
-            self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]),
-                             ("awaiting", "Approve design", True))
+            self.assertEqual((ws["framing"]["design"], ws["framing_steps"][1]["need"]["kind"], ws["needs_you_count"]),
+                             ("awaiting", "approve_design", 1))
 
     def test_governing_reader_is_read_only_and_fails_closed(self):
         from factonio import trail
 
-        with isolated_hermes_home() as home:
-            db = home / "trail.db"
-            self.assertEqual(trail.governing_decisions_from_trail([self.T, "", 3], db_path=db), {self.T: []})
-            self.assertFalse(db.exists(), "a missing trail.db is never created")
-            init_trail_store(db)  # only Workstream start creates trail.db
-            trail.log_decision("verify_panel_consensus", workstream=self.T, phase="design", card_id="t_g", db_path=db)
-            trail.log_decision("spawn_verify", workstream="other", phase="verify", db_path=db)
+        with isolated_hermes_home(fresh=True):
+            db = ledger_path()
+            self.assertEqual(trail.governing_decisions_from_trail([self.T, "", 3]), {self.T: []})
+            self.assertFalse(db.exists(), "a missing ledger is never created")
+            trail.log_decision("verify_panel_consensus", workstream=self.T, phase="design", card_id="t_g")
+            trail.log_decision("spawn_verify", workstream="other", phase="verify")
             from tests._landing import landing
             landing(workstream=self.T, result="merged", evidence={"change_id": 1})
             landing(workstream="other", result="merged", evidence={"change_id": 2})
-            rows = trail.governing_decisions_from_trail([self.T, "other"], db_path=db)
+            rows = trail.governing_decisions_from_trail([self.T, "other"])
             self.assertEqual({t: [r["decision"] for r in v or ()] for t, v in rows.items()},
                              {self.T: ["land_change"], "other": ["land_change"]})
-            trail.log_decision("verify_panel_consensus", workstream="other", phase="verify", db_path=db)
+            trail.log_decision("verify_panel_consensus", workstream="other", phase="verify")
             landing(workstream="other", result="merged", evidence={"change_id": 3})
             # Chunked: more workstreams than SQLite's bound-variable limit, newest first within each workstream.
             with contextlib.closing(sqlite3.connect(":memory:")) as probe:
                 many = [f"t{i:06d}" for i in range(probe.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) + 1)]
-            rows = trail.governing_decisions_from_trail([*many, self.T, "other"], db_path=db)
+            rows = trail.governing_decisions_from_trail([*many, self.T, "other"])
             self.assertEqual(len(rows), len(many) + 2)
             self.assertEqual([r["evidence"]["change_id"] for r in rows["other"] or ()], [3, 2])
             self.assertEqual([r["evidence"]["change_id"] for r in rows[self.T] or ()], [1])
             db.unlink()
             for shape in ("dir", "corrupt"):
                 db.mkdir() if shape == "dir" else db.write_bytes(b"not a database" * 100)
-                self.assertEqual(trail.governing_decisions_from_trail([self.T], db_path=db), {self.T: None}, shape)
+                self.assertEqual(trail.governing_decisions_from_trail([self.T]), {self.T: None}, shape)
                 db.rmdir() if shape == "dir" else db.unlink()
 
 
@@ -1489,8 +1428,8 @@ class TestLightweightStatusCounts(unittest.TestCase):
             self.assertIn('{"verdict": "reject"}', decoded)
             self.assertLessEqual(len(decoded), runs)  # the tally's verdict decodes are shared, never repeated
 
-    def test_clean_board_reads_kanban_once_and_never_touches_trail_summaries_or_arena(self):
-        from factonio import metrics, trail
+    def test_clean_board_reads_kanban_once_and_skips_trail_entries_summaries_and_arena(self):
+        from factonio import ledger, metrics, trail
 
         with isolated_hermes_home() as home:
             with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
@@ -1503,11 +1442,14 @@ class TestLightweightStatusCounts(unittest.TestCase):
                      "read_live_check_progress", "read_summary_details", "list_repos")
             with contextlib.ExitStack() as stack:
                 mocks = [stack.enter_context(mock.patch.object(metrics, name)) for name in seams]
-                trail_open = stack.enter_context(mock.patch("factonio.trail._open_trail_ro"))
+                # Board scope needs the switch boundary. Only retry charges need a history read.
+                histories = stack.enter_context(mock.patch.object(ledger, "histories", wraps=ledger.histories))
+                trail_rows = stack.enter_context(mock.patch("factonio.trail.decisions._rows"))
                 kanban_open = stack.enter_context(mock.patch.object(metrics, "_open_ro", wraps=metrics._open_ro))
                 counts = metrics.status_counts(home / "kanban.db", repos={})
             self.assertEqual((counts["total"], counts["attention"], counts["unresolved_attention"]), (3, 0, 0))
-            self.assertEqual([m.call_count for m in (*mocks, trail_open)], [0] * (len(seams) + 1))
+            histories.assert_called_once_with(("attempt.started", "round.opened"))
+            self.assertEqual([m.call_count for m in (*mocks, trail_rows)], [0] * (len(seams) + 1))
             self.assertEqual(kanban_open.call_count, 1)
 
     def test_status_counts_fail_closed_on_missing_or_unusable_kanban_db(self):
@@ -1525,9 +1467,9 @@ class TestLightweightStatusCounts(unittest.TestCase):
                     db.write_bytes(b"not a database" * 100)
                 else:
                     sqlite3.connect(str(db)).close()
-                self.assertEqual(metrics.status_counts(db), zero, shape)
+                self.assertEqual(metrics.status_counts(db), dict.fromkeys(zero), shape)
                 resp = _api_client().get("/api/plugins/factonio/status")
-                self.assertEqual((resp.status_code, resp.json()["counts"]), (200, zero), shape)
+                self.assertEqual(resp.status_code, 503, shape)
                 db.rmdir() if shape == "dir" else db.unlink()
 
 
@@ -1539,7 +1481,7 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
     T = "acme-api-governed"
 
     def test_cards_embed_scrubbed_unwindowed_governing_trail_and_workstreams_never_do(self):
-        from factonio import metrics, trail
+        from factonio import trail
 
         with isolated_hermes_home() as home:
             _seed_governed(home / "kanban.db", self.T)
@@ -1552,26 +1494,22 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             for _ in range(205):
                 trail.log_decision("change_gate", workstream=self.T, phase="verify", result="pending")
             client = _api_client()
-            body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
-            self.assertEqual(body.status_code, 200, body.text)
-            rows = body.json()["workstreams"][self.T]["governing_trail"]
+            body = _cards(workstream=self.T)
+            rows = body["workstreams"][self.T]["governing_trail"]
             self.assertEqual([(r["decision"], r["result"]) for r in rows][:1], [("land_change", "merged")])
             self.assertEqual({r["decision"] for r in rows}, {"land_change"})
             self.assertNotIn(consensus["id"], [r["id"] for r in rows])
             self.assertNotIn(panel["id"], [r["id"] for r in rows])
-            self.assertEqual({c["id"]: c["panel_result"]["consensus"] for c in body.json()["cards"] if c["panel_id"]},
+            self.assertEqual({c["id"]: c["panel_result"]["consensus"] for c in body["cards"] if c["panel_id"]},
                              {"t_v0": "pass", "t_v1": "pass", "t_v2": "pass"})
-            self.assertNotIn("holdout", body.text.lower())
-            with mock.patch.object(metrics, "governing_decisions_from_trail",
-                                   wraps=metrics.governing_decisions_from_trail) as gov:
-                summary = client.get("/api/plugins/factonio/workstreams?session_id=s_gov")
-            self.assertEqual(gov.call_count, 1)
+            self.assertNotIn("holdout", json.dumps(body).lower())
+            summary = client.get("/api/plugins/factonio/v2/workstreams?scope=session&session_id=s_gov")
+            self.assertEqual(summary.status_code, 200, summary.text)
             self.assertNotIn("governing_trail", summary.text)
-            self.assertEqual(summary.json()["workstreams"][0]["state"], "completed")
-            trail.trail_db_path().unlink()
-            trail.trail_db_path().write_bytes(b"not a database" * 100)
-            body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
-            self.assertEqual((body.status_code, body.json()["workstreams"][self.T]["governing_trail"]), (200, None))
+            self.assertEqual(_summaries("s_gov")[self.T]["state"], "completed")
+            ledger_path().unlink()
+            ledger_path().write_bytes(b"not a database" * 100)
+            self.assertEqual(client.get(f"/api/plugins/factonio/v2/workstreams/{self.T}").status_code, 503)
 
     def test_governing_trail_is_an_allowlisted_projection_that_never_leaks_host_paths(self):
         from factonio import trail
@@ -1595,13 +1533,12 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                result="merged", evidence={**paths, "repo": "omnim-ai/factonio", "change_id": 7,
                                                           "url": "https://github.com/omnim-ai/factonio/pull/7"})
             client = _api_client()
-            body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
-            self.assertEqual(body.status_code, 200, body.text)
-            self.assertNotIn("/srv/private", body.text)
-            rows = {r["card_id"] or r["decision"]: r for r in body.json()["workstreams"][self.T]["governing_trail"]}
+            body = _cards(workstream=self.T)
+            self.assertNotIn("/srv/private", json.dumps(body))
+            rows = {r["card_id"] or r["decision"]: r for r in body["workstreams"][self.T]["governing_trail"]}
             self.assertNotIn("spawn_verify", rows)
             self.assertNotIn("verify_panel_consensus", rows)
-            lanes = {c["id"]: c for c in body.json()["cards"] if c["panel_id"] == "vp_abc"}
+            lanes = {c["id"]: c for c in body["cards"] if c["panel_id"] == "vp_abc"}
             self.assertEqual(set(lanes), {"t_v0", "t_v1", "t_v2"})
             self.assertEqual({c["panel_vendor"] for c in lanes.values()}, {None, "openai", "anthropic"})
             for lane in lanes.values():
@@ -1616,12 +1553,13 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                                             "url": "https://github.com/omnim-ai/factonio/pull/7"})
             self.assertEqual((rows["land_change"]["result"], rows["land_change"]["repo_slug"]), ("merged", "omnim-ai-factonio"))
             self.assertFalse({"why", "actor", "evidence_json"} & {k for r in rows.values() for k in r})
-            summary = client.get("/api/plugins/factonio/workstreams?session_id=s_gov")
-            self.assertEqual(summary.json()["workstreams"][0]["state"], "completed")
+            summary = client.get("/api/plugins/factonio/v2/workstreams?scope=session&session_id=s_gov")
+            self.assertEqual(summary.status_code, 200, summary.text)
+            self.assertEqual(_summaries("s_gov")[self.T]["state"], "completed")
             self.assertNotIn("/srv/private", summary.text)
 
     def _governing(self, *decisions: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, list[dict[str, Any]]]]:
-        """Log ``decisions`` (a ``supersedes_id`` of ``"<prev>"`` links to the previous row), then project `/cards`."""
+        """Log ``decisions`` (a ``supersedes_id`` of ``"<prev>"`` links to the previous row), then project the Cards."""
         from factonio import trail
 
         with isolated_hermes_home() as home:
@@ -1635,14 +1573,13 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                     prev = landing(workstream=self.T, **kwargs)
                 else:
                     prev = trail.log_decision(decision, workstream=self.T, **kwargs)
-            body = _api_client().get(f"/api/plugins/factonio/cards?workstream={self.T}")
-        self.assertEqual(body.status_code, 200, body.text)
+            body = _cards(workstream=self.T)
         rows: dict[str, list[dict[str, Any]]] = {}
-        for row in body.json()["workstreams"][self.T]["governing_trail"]:
+        for row in body["workstreams"][self.T]["governing_trail"]:
             owner = ("actor", "why") if row["decision"] == "review_rejected" else ()
             self.assertEqual(set(row), {*_PUBLIC_GOVERNING_KEYS, *owner})
             rows.setdefault(row["decision"], []).append(row)
-        return body.text, rows
+        return json.dumps(body), rows
 
     def test_design_rows_never_expose_evidence_or_supersession_links(self):
         text, rows = self._governing(
@@ -1763,9 +1700,7 @@ class TestWorkstreamsFallbackNameRepro(unittest.TestCase):
                              session_id="sess_fb", skill="factonio:define", created_at=now + 3, status="running",
                              body=STAMP)
                 conn.commit()
-            resp = _api_client().get("/api/plugins/factonio/workstreams?session_id=sess_fb")
-            self.assertEqual(resp.status_code, 200, resp.text)
-            rows = {w["workstream"]: w for w in resp.json()["workstreams"]}
+            rows = _summaries("sess_fb")
             self.assertEqual({t: rows[t]["repo"] for t in rows}, dict.fromkeys((truncated, tagged, fits),
                                                                                "omnim-ai/factonio"))
             self.assertEqual({t: rows[t].get("fallback_name", "<missing>") for t in rows}, {
@@ -1878,16 +1813,13 @@ class TestWorkstreamFallbackName(unittest.TestCase):
                 _insert_card(conn, task_id="t_b", title="[build] x", workstream=ws, session_id="sess_ar",
                              skill="factonio:build", created_at=time.time() - 10, status="running")
                 conn.commit()
-            client = _api_client()
             arenas = [_arena(ws, "Collapsed workstream title parity", repo="omnim-ai/factonio")]
             with mock.patch.object(metrics, "list_arena_summaries", return_value=arenas) as loader:
-                row = client.get("/api/plugins/factonio/workstreams?session_id=sess_ar").json()["workstreams"][0]
+                row = _summaries("sess_ar")[ws]
             self.assertEqual(loader.call_count, 1)
             self.assertEqual(row["fallback_name"], "Collapsed workstream title parity")
-            forged = {"session_id": "s", "counts": {}, "workstreams": [{"workstream": ws, "fallback_name": "holdout/a"}]}
-            with mock.patch.object(metrics, "session_workstreams", return_value=forged):
-                body = client.get("/api/plugins/factonio/workstreams?session_id=s").json()
-            self.assertIsNone(body["workstreams"][0]["fallback_name"])
+            with mock.patch.object(metrics, "list_arena_summaries", return_value=[_arena(ws, "holdout/a")]):
+                self.assertIsNone(_summaries("sess_ar")[ws]["fallback_name"])
 
 
 if __name__ == "__main__":

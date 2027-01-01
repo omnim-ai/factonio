@@ -57,7 +57,7 @@ _DECISION_STATES = frozenset({"build_allowed", "amendment", "stopped"})
 
 class RetryInputs(NamedTuple):
     """One workstream's Retry-limit inputs, exactly what the Build guard reads (`workstream_reads.load_retry_inputs`).
-    ``decisions`` / ``receipts`` are ``None`` when `trail.db` exists but cannot be read: nothing is served then."""
+    ``decisions`` / ``receipts`` are ``None`` when the ledger cannot be read: nothing is served then."""
 
     repo: Optional[Mapping[str, Any]]  # the registered Repository entry (``slug``, ``repo``), else None
     max_retries: Optional[int]
@@ -337,8 +337,7 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
            ) -> tuple[Optional[str], Optional[Mapping[str, Any]], Optional[Card]]:
     """``(state, governing bound decision, current assessment Card)`` of §8.2 (``state`` ``None``: nothing served)."""
     inp, limit = ctx.inp, ctx.inp.max_retries
-    decision = bound_decision(inp.decisions or (), repo=inp.repo, workstream=ctx.workstream, unit=unit,
-                              tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
+    decision = bound_decision(inp.decisions or (), repo=inp.repo, workstream=ctx.workstream, unit=unit) if inp.repo is not None else None
     directed = decision is not None and decision_effect(inp.mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
                               budget=build_budget(entry, limit), runs=inp.runs, mode=inp.mode,

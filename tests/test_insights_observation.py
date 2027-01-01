@@ -1013,7 +1013,7 @@ class TestObservationRetention(unittest.TestCase):
     def setUp(self) -> None:
         stack = ExitStack()
         self.addCleanup(stack.close)
-        self.home = stack.enter_context(isolated_hermes_home(fresh=True))  # the store directory starts empty
+        self.home = stack.enter_context(isolated_hermes_home())
         self.now = time.time()
         _seed(self.home / "kanban.db", self.now)
         self.db = self.home / "plugin-data/factonio/observations.db"
@@ -1086,10 +1086,11 @@ class TestObservationRetention(unittest.TestCase):
                 self.assertEqual(store.read_run_summaries([self.ctx.key], db_path=db), ("ok", {}))
 
     def test_observation_failed_first_schema_leaves_no_poisoned_store(self):
+        before = set(self.db.parent.iterdir())
         with mock.patch.object(store, "SCHEMA_SQL", "CREATE TABLE runs(x); invalid SQL;"):
             with self.assertRaises(sqlite3.DatabaseError):
                 store.record_calls(self.ctx, [], now=self.now, db_path=self.db)
-        self.assertEqual(list(self.db.parent.iterdir()), [])
+        self.assertEqual(set(self.db.parent.iterdir()), before)
         store.record_calls(self.ctx, [self._fact("a", 10)], now=self.now, db_path=self.db)
         self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)[0], "ok")
 
@@ -1359,9 +1360,10 @@ class TestObservationRetention(unittest.TestCase):
             self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=db), ("unavailable", None, []))
 
     def test_observation_idle_reads_create_no_sidecars(self):
+        existing = set(self.db.parent.iterdir())
         store.record_calls(self.ctx, [self._fact("a", 10)], now=self.now, db_path=self.db)
         before = set(self.db.parent.iterdir())
-        self.assertEqual(before, {self.db})
+        self.assertEqual(before, existing | {self.db})
         self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)[0], "ok")
         self.assertIn(self.ctx.key, store.read_run_summaries([self.ctx.key], db_path=self.db)[1])
         self.assertEqual(set(self.db.parent.iterdir()), before)

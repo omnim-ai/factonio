@@ -474,7 +474,7 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
 
 LOG_DECISION_DESCRIPTION = (
     "Log a decision: needs decision (short label) and why (the reason). "
-    "Appends to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
+    "Adds a note to the ledger. Notes grant no permission. Record forks, pivots, "
     "verification fixes and corrections. Rows are immutable; to correct one, "
     "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (land_change, "
     "spawn_verify, mechanical_verify, ...) are reserved, and the actor comes from "
@@ -500,7 +500,8 @@ LOG_DECISION_PARAMETERS: dict[str, Any] = {
         "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
         "workstream": {"type": "string", "description": "Workstream (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id (defaults to the worker's Card)."},
-        "supersedes_id": {"type": "string", "description": "Id (d_...) of an earlier decision this row corrects."},
+        "supersedes_id": {"type": "string", "description": "Event id of an earlier note this corrects."},
+        "idempotency_key": {"type": "string", "description": "Repeat this key to retry the same note."},
     },
     "required": ["decision", "why"],
 }

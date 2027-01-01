@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
 from typing import Any
 
 from ..foundation.store_kanban import WORKSTREAM_SELECT, board_id, board_mark, continues_from, open_board_ro, read_snapshot
 from ..foundation.vocabulary import StateUnknown
-from ..ledger import Event
+from ..ledger import Event, read
 from ..ledger.events import recorded
 from ..ledger.questions import questions
 from ..projections import intervention_reads, interventions
 from ..projections.guarded_resume import SavedWait, terms_digest
-from ..trail.store import query_trail_ro, resolve_db_path
 from . import guarded_resume as guard
 from .common import facade, require_active_board
 
@@ -36,8 +34,7 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
     event = intervention_reads.current_block(conn, card)
     if not event or event["kind"] != "blocked" or event["payload"].get("kind") != "needs_input":
         return None
-    with closing(query_trail_ro(resolve_db_path(None))) as trail:
-        rows = intervention_reads.card_trail_rows(trail, card)
+    rows = intervention_reads.observations(read(stream), {card})
     row = interventions.bind(event, rows)
     if not row or row["decision"] != interventions.REQUEST_DECISION:
         return None

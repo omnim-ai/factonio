@@ -1,6 +1,6 @@
 """`factonio_spawn_verify` runs that outlast their caller, read back with `factonio_status(verify_run_id=...)`.
 
-Every case crosses the registered JSON tools. The delayed rounds use real git, Mechanical Verification, `trail.db` and
+Every case crosses the registered JSON tools. The delayed rounds use real git, Mechanical Verification, the ledger and
 `kanban.db`, held at one step; admission, retention and mapping cases use a stub operation.
 """
 

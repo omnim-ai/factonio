@@ -215,12 +215,9 @@ class RerunAllowance(NamedTuple):
 
 def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int], decision: Optional[Row], *,
                     entry: Optional[Row], amendment_done: bool, mode: Any,
-                    epoch_used: Optional[int]) -> RerunAllowance:
+                    epoch_used: int) -> RerunAllowance:
     """The Unit's allowance over its Build Cards ``builds`` (oldest first), its `unit_retries` ``entry`` and its governing
-    Retry-limit ``decision``; ``epoch_used`` is `epoch_charges` of that decision (``None``: unknown,
-    so nothing is left)."""
-    if epoch_used is None:
-        return RerunAllowance(False, "the Retries specialist reruns spent cannot be read", awaiting="none")
+    Retry-limit ``decision``; ``epoch_used`` is `epoch_charges` of that decision."""
     if type(max_retries) is not int or max_retries < 1:
         return RerunAllowance(False, f"max_retries {max_retries!r} is not a positive integer", awaiting="none")
     effect = None if decision is None else decision_effect(mode, decision["choice"])
@@ -253,7 +250,7 @@ class RerunAvailability(NamedTuple):
 
 def rerun_availability(tasks: Sequence[Row], unit: Optional[str], builds: Sequence[Row], runs: Any,
                        max_retries: Optional[int], decision: Optional[Row], *, entry: Optional[Row], amendment_done: bool,
-                       mode: Any, epoch_used: Optional[int]) -> RerunAvailability:
+                       mode: Any, epoch_used: int) -> RerunAvailability:
     """`rerun_allowance` over the Workstream's Cards ``tasks``, and the repeated blockers an assessment already recorded
     (`early_wait`; a rerun confirms none anew), whose reason comes first."""
     allowance = rerun_allowance(builds, runs, max_retries, decision, entry=entry, amendment_done=amendment_done, mode=mode,

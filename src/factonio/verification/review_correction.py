@@ -333,10 +333,7 @@ class RetryRoute(NamedTuple):
 
 
 class FindingFacts(NamedTuple):
-    """One board and Trail read of a Workstream: Cards with ``parents``, their runs (oldest first), its
-    ``spawn_verify`` rows (append order), each row's reviewers as reviewed (`repos.specialist_gate.round_reviewers`,
-    ``None``: malformed roster), each Card's trusted header identity (`repos.specialist_gate.card_identity`), the
-    Unit's findings ledger and its restricted scenario names."""
+    """The Unit's Cards, recorded rounds and reviewers, findings and restricted scenario names."""
 
     repo: Mapping[str, Any]
     workstream: str
@@ -345,7 +342,6 @@ class FindingFacts(NamedTuple):
     runs: Mapping[Any, Any]
     rounds: Sequence[Mapping[str, Any]]
     reviewers: Mapping[str, Optional[Sequence[Mapping[str, Any]]]]
-    identities: Mapping[str, Optional[Mapping[str, Any]]]
     ledger: Mapping[str, Any]
     restricted_names: Optional[Sequence[str]]
 

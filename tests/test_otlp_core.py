@@ -39,18 +39,14 @@ def _attrs(span: o.Span) -> dict[str, Any]:
     return dict(span.attributes)
 
 
-def _card(card_id: str = "t_1", **kw: Any) -> o.CardFacts:
-    return o.CardFacts(card_id, kw.pop("workstream", WS), **kw)
+def _event(n: int, event_type: str, cause=None, **data: Any):
+    from factonio.ledger import Event
+    return Event(n, f"e_{n:012x}", WS, n, event_type, 1, f"2026-12-10T07:15:{n + 3:02d}.000001Z", "system",
+                 cause.id if cause else None, None, data)
 
 
-def _decision(decision_id: str = "d_1", decision: str = "spawn_build", ts: Any = "2026-12-10T07:15:03Z",
-              **kw: Any) -> o.DecisionFacts:
-    return o.DecisionFacts(decision_id, kw.pop("workstream", WS), decision, ts, **kw)
-
-
-def _ws(*, cards: tuple[o.CardFacts, ...] = (), decisions: tuple[o.DecisionFacts, ...] = (), **kw: Any
-        ) -> list[o.Span]:
-    return o.project_workstream(o.WorkstreamFacts(WS, cards=cards, decisions=decisions, **kw))
+def _spans(*events, seen=()) -> list[o.Span]:
+    return [s for _, group in o.event_groups(events, set(seen)) for s in group]
 
 
 class TestConstantsAndIds(unittest.TestCase):
@@ -96,8 +92,7 @@ class TestConstantsAndIds(unittest.TestCase):
 
     def test_records_are_frozen(self):
         settings = o.resolve_otlp_settings({}, default_file_path="/x")
-        for record in (o.SpanEvent("e", 0), o.Span("a", "b", None, "n", 1, 0, 0), _decision(), _card(),
-                       o.WorkstreamFacts(WS), settings):
+        for record in (o.SpanEvent("e", 0), o.Span("a", "b", None, "n", 1, 0, 0), settings):
             with self.subTest(record=type(record).__name__):
                 with self.assertRaises(dataclasses.FrozenInstanceError):
                     setattr(record, dataclasses.fields(record)[0].name, "x")
@@ -205,7 +200,7 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(headers, (("ok", "1"),))
         self.assertEqual(warnings, ("dropped an OTLP header member with a missing or invalid key",))
         self.assertNotIn("s3cret", json.dumps(warnings))
-        for name in ("Content-Type", "content-encoding", "Content-Length", "HOST", "Transfer-Encoding"):
+        for name in ("Content-Type", "content-encoding", "Content-Length", "HOST", "Transfer-Encoding", "Idempotency-Key"):
             with self.subTest(name=name):
                 headers, warnings = o.parse_otlp_headers(None, f"{name}=x")
                 self.assertEqual((headers, warnings), ((), (f"dropped reserved OTLP header {name.lower()}",)))
@@ -348,20 +343,16 @@ class TestGenAiProvider(unittest.TestCase):
 
 class TestExportProjection(unittest.TestCase):
     def _fixture(self) -> list[o.Span]:
-        cards = (
-            _card("t_1", phase="build", status="done", unit="otlp-core", provider="anthropic", model="claude-opus",
-                  rigor="high", change_id=12, head_sha=SHA, created_at=T0, completed_at=T0 + 100),
-            _card("t_2", phase="verify-code", status="done", verdict="reject", created_at=T0 + 50),
-        )
-        decisions = (
-            _decision("d_1", "spawn_build", "2026-12-10T07:15:30Z", phase="build", result="ok", card_id="t_1"),
-            _decision("d_2", "mechanical_verify", "2026-12-10T07:16:00Z", phase="verify", result="fail",
-                      card_id="t_1", duration_s=30.5, head_sha=SHA, change_id=12,
-                      hook_results=(("ruff", True, 1.5), ("mypy", False, 100.0), ("../x", True, None))),
-            _decision("d_3", "start_workstream", "2026-12-10T07:14:00Z", phase="define"),
-        )
-        return _ws(cards=cards, decisions=decisions, repo="omnim-ai/factonio", mode="feature",
-                   repo_url="https://github.com/omnim-ai/factonio.git")
+        root = _event(0, "request.accepted", mode="feature", repository="omnim-ai/factonio",
+                      repo_url="https://github.com/omnim-ai/factonio.git")
+        start = _event(1, "attempt.started", unit="otlp-core", card_id="t_1", model="claude-opus", provider="anthropic", rigor="high")
+        report = _event(2, "attempt.reported", start, head=SHA, change_id=12)
+        opened = _event(3, "round.opened", head=SHA, unit="otlp-core", pr_number=12)
+        check = _event(4, "check.reported", opened, lane="code", verdict="reject", card_id="t_2")
+        run = _event(5, "observation.recorded", kind="checks", card="t_1", unit="otlp-core", head=SHA, result="fail",
+                     receipt=dict(pr_number=12, duration_s=30.5, hook_results=[dict(name="ruff", ok=True, duration_s=1.5),
+                         dict(name="mypy", ok=False, duration_s=100), dict(name="../x", ok=True)]))
+        return _spans(root, start, report, opened, check, run)
 
     def test_tree_parses_with_no_orphans_and_counts_errors(self):
         spans = self._fixture()
@@ -376,59 +367,47 @@ class TestExportProjection(unittest.TestCase):
 
     def test_root_span(self):
         root = self._fixture()[0]
-        self.assertEqual((root.name, root.kind, root.span_id), ("RUN factonio feature", 2, o.span_id_for(WS, "workstream")))
+        self.assertEqual((root.name, root.kind, root.span_id), ("RUN factonio feature", 2, o.span_id_for(WS, "e_000000000000")))
         self.assertEqual(_attrs(root), {
-            "cicd.pipeline.name": "factonio feature", "cicd.pipeline.run.id": WS, "cicd.pipeline.result": "failure",
+            "cicd.pipeline.name": "factonio feature", "cicd.pipeline.run.id": WS,
             "vcs.repository.name": "factonio", "vcs.repository.url.full": "https://github.com/omnim-ai/factonio",
-            "factonio.workstream": WS, "factonio.mode": "feature", "factonio.repo": "omnim-ai/factonio"})
-        self.assertEqual([e.name for e in root.events], ["factonio.decision.start_workstream"])
-        self.assertEqual((root.start_ns, root.end_ns), (o.unix_nanos("2026-12-10T07:14:00Z"), (T0 + 100) * 10**9))
+            "factonio.workstream": WS, "factonio.mode": "feature", "factonio.repo": "omnim-ai/factonio",
+            "factonio.event.id": "e_000000000000", "factonio.actor": "system"})
+        self.assertEqual((root.start_ns, root.end_ns), (T0 * 10**9 + 1000,) * 2)
         self.assertFalse(root.error)
 
     def test_card_spans(self):
-        spans = {s.span_id: s for s in self._fixture()}
-        build = spans[o.span_id_for(WS, "card", "t_1")]
-        self.assertEqual((build.name, build.kind, build.parent_span_id), ("build/otlp-core", 1,
-                                                                          o.span_id_for(WS, "workstream")))
+        _, build, verify, *_ = self._fixture()
+        self.assertEqual((build.name, build.kind, build.parent_span_id), ("build/otlp-core", 1, None))
         self.assertEqual(_attrs(build), {
             "cicd.pipeline.task.name": "build/otlp-core", "cicd.pipeline.task.run.id": "t_1",
             "cicd.pipeline.task.run.result": "success", "cicd.pipeline.task.type": "build",
             "gen_ai.provider.name": "anthropic", "gen_ai.request.model": "claude-opus", "vcs.change.id": "12",
             "vcs.ref.head.revision": SHA, "factonio.workstream": WS, "factonio.phase": "build",
-            "factonio.card_id": "t_1", "factonio.unit": "otlp-core", "factonio.rigor": "high"})
-        self.assertEqual([e.name for e in build.events], ["factonio.decision.spawn_build",
-                                                          "factonio.decision.mechanical_verify"])
-        self.assertEqual(dict(build.events[0].attributes), {"factonio.decision.id": "d_1",
-                                                            "factonio.decision.phase": "build",
-                                                            "factonio.decision.result": "ok"})
-        self.assertEqual((build.start_ns, build.end_ns), (T0 * 10**9, (T0 + 100) * 10**9))
-        verify = spans[o.span_id_for(WS, "card", "t_2")]
+            "factonio.card_id": "t_1", "factonio.unit": "otlp-core", "factonio.rigor": "high",
+            "factonio.event.id": "e_000000000002", "factonio.actor": "system", "factonio.result": "pass"})
+        self.assertEqual((build.start_ns, build.end_ns), ((T0 + 1) * 10**9 + 1000, (T0 + 2) * 10**9 + 1000))
         self.assertEqual((_attrs(verify)["cicd.pipeline.task.run.result"], _attrs(verify)["error.type"], verify.error),
                          ("failure", "reject", True))
         self.assertEqual(_attrs(verify)["cicd.pipeline.task.type"], "test")
         self.assertNotIn("gen_ai.provider.name", _attrs(verify))
 
     def test_mechanical_verify_and_hook_spans(self):
-        spans = {s.span_id: s for s in self._fixture()}
-        mv = spans[o.span_id_for(WS, "mv", "d_2")]
-        end = o.unix_nanos("2026-12-10T07:16:00Z")
-        assert end is not None
-        self.assertEqual((mv.parent_span_id, mv.start_ns, mv.end_ns, mv.error),
-                         (o.span_id_for(WS, "card", "t_1"), end - 30_500_000_000, end, True))
+        mv, ruff, mypy, anon = self._fixture()[3:]
+        end = (T0 + 5) * 10**9 + 1000
+        self.assertEqual((mv.parent_span_id, mv.start_ns, mv.end_ns, mv.error), (None, end - 30_500_000_000, end, True))
         self.assertEqual(_attrs(mv), {
-            "cicd.pipeline.task.name": "mechanical_verify", "cicd.pipeline.task.run.id": "d_2",
+            "cicd.pipeline.task.name": "mechanical_verify", "cicd.pipeline.task.run.id": "e_000000000005",
             "cicd.pipeline.task.run.result": "failure", "cicd.pipeline.task.type": "test", "vcs.change.id": "12",
             "vcs.ref.head.revision": SHA, "error.type": "mv_fail", "factonio.workstream": WS,
-            "factonio.phase": "verify", "factonio.card_id": "t_1"})
-        ruff = spans[o.span_id_for(WS, "hook", "d_2", 0, "ruff")]
-        mypy = spans[o.span_id_for(WS, "hook", "d_2", 1, "mypy")]
-        anon = spans[o.span_id_for(WS, "hook", "d_2", 2, "../x")]
+            "factonio.phase": "verify", "factonio.card_id": "t_1", "factonio.unit": "otlp-core",
+            "factonio.event.id": "e_000000000005", "factonio.actor": "system", "factonio.result": "fail"})
         self.assertEqual((ruff.parent_span_id, ruff.start_ns, ruff.end_ns, ruff.error),
                          (mv.span_id, mv.start_ns, mv.start_ns + 1_500_000_000, False))
         self.assertEqual((mypy.end_ns, mypy.error, _attrs(mypy)["error.type"]), (end, True, "hook_failed"))
         self.assertEqual((anon.name, anon.start_ns, anon.end_ns), ("hook", mv.start_ns, mv.start_ns))
         self.assertEqual(_attrs(ruff), {
-            "cicd.pipeline.task.name": "ruff", "cicd.pipeline.task.run.id": "d_2/0",
+            "cicd.pipeline.task.name": "ruff", "cicd.pipeline.task.run.id": "e_000000000005/0",
             "cicd.pipeline.task.run.result": "success", "cicd.pipeline.task.type": "test",
             "factonio.workstream": WS, "factonio.phase": "verify"})
 
@@ -437,110 +416,92 @@ class TestExportProjection(unittest.TestCase):
                  "pending": ("error", "mv_error"), "": ("error", "mv_error")}
         for result, (mapped, error_type) in cases.items():
             with self.subTest(result=result):
-                mv = _ws(decisions=(_decision("d_9", "mechanical_verify", "1970-01-01T00:00:01Z", result=result,
-                                              duration_s=5),))[1]
+                run = _event(1, "observation.recorded", kind="checks", result=result, receipt=dict(duration_s=5))
+                mv, = _spans(dataclasses.replace(run, at="1970-01-01T00:00:01Z"))
                 self.assertEqual((_attrs(mv)["cicd.pipeline.task.run.result"], _attrs(mv).get("error.type"),
                                   mv.error, mv.start_ns, mv.end_ns, mv.parent_span_id),
-                                 (mapped, error_type, error_type is not None, 0, 10**9, o.span_id_for(WS, "workstream")))
+                                 (mapped, error_type, error_type is not None, 0, 10**9, None))
 
     def test_card_results(self):
-        cases = [({"status": "done"}, "success", None), ({"status": "done", "verdict": " Pass "}, "success", None),
-                 ({"status": "done", "verdict": "Changes_Requested"}, "failure", "reject"),
-                 ({"status": "done", "verdict": "inconclusive"}, "error", "inconclusive"),
-                 ({"status": "archived", "last_run_outcome": "timed_out"}, "timeout", "timed_out"),
-                 ({"status": "archived", "last_run_outcome": "crashed"}, "cancellation", None),
-                 ({"status": "running"}, None, None), ({"status": "blocked"}, None, None)]
-        for kw, result, error_type in cases:
-            with self.subTest(kw=kw):
-                card = _ws(cards=(_card(created_at=T0, **kw),))[1]
-                self.assertEqual((_attrs(card).get("cicd.pipeline.task.run.result"), _attrs(card).get("error.type"),
-                                  card.error), (result, error_type, error_type is not None))
-
-    def test_root_results(self):
-        done, running = _card("t_1", status="done"), _card("t_2", status="running")
-        archived, failed = _card("t_3", status="archived"), _card("t_4", status="done", verdict="reject")
-        timeout = _card("t_5", status="archived", last_run_outcome="timed_out")
-        completed, archive = _decision("d_c", "workstream_completed"), _decision("d_a", "archive_workstream")
-        cases = [((done, running), (completed,), "success"), ((done, running), (archive,), "cancellation"),
-                 ((archived, timeout), (), "cancellation"), ((done, running), (), None), ((done, failed), (), "failure"),
-                 ((done, timeout), (), "failure"), ((done, archived), (), "success"), ((), (), "success")]
-        for cards, decisions, result in cases:
-            with self.subTest(cards=[c.card_id for c in cards], decisions=[d.decision for d in decisions]):
-                root = _ws(cards=cards, decisions=decisions)[0]
-                self.assertEqual(_attrs(root).get("cicd.pipeline.result"), result)
+        for verdict, result, error in ((" Pass ", "success", None), ("Changes_Requested", "failure", "reject"),
+                                       ("inconclusive", "error", "inconclusive"), ("", "error", "unknown")):
+            opened = _event(1, "round.opened")
+            card, = _spans(opened, _event(2, "check.reported", opened, lane="behavior", verdict=verdict))
+            self.assertEqual((_attrs(card)["cicd.pipeline.task.run.result"], _attrs(card).get("error.type"),
+                              card.error), (result, error, error is not None))
 
     def test_task_types_rigor_and_change_facts(self):
-        for phase, task_type in (("build", "build"), ("verify-code", "test"), ("verify-behavior", "test"),
-                                 ("verify-formal", "test"), ("merge", "deploy"), ("define", None), ("", None)):
-            with self.subTest(phase=phase):
-                card = _ws(cards=(_card(phase=phase, created_at=T0),))[1]
-                self.assertEqual(_attrs(card).get("cicd.pipeline.task.type"), task_type)
-                self.assertEqual(card.name, phase or "card")
+        for lane in ("code", "behavior", "formal", "specialist:privacy"):
+            opened = _event(1, "round.opened")
+            card, = _spans(opened, _event(2, "check.reported", opened, lane=lane, verdict="pass"))
+            self.assertEqual((_attrs(card)["cicd.pipeline.task.type"], card.name), ("test", "verify-" + lane.split(":")[0]))
+        start = _event(1, "attempt.started")
         good = {12: "12", "7": "7", 10**19 - 1: str(10**19 - 1)}
         for value in (0, -1, True, "012", "x", 10**19, 1.0, None, *good):
             with self.subTest(change_id=value):
-                card = _ws(cards=(_card(change_id=value, created_at=T0),))[1]
+                card, = _spans(start, _event(2, "attempt.reported", start, change_id=value))
                 self.assertEqual(_attrs(card).get("vcs.change.id"), good.get(value))
         for sha, kept in ((SHA, True), ("c" * 64, True), (SHA.upper(), False), (SHA[:39], False), (None, False)):
-            card = _ws(cards=(_card(head_sha=sha, created_at=T0),))[1]
+            card, = _spans(start, _event(2, "attempt.reported", start, head=sha))
             self.assertEqual("vcs.ref.head.revision" in _attrs(card), kept, sha)
         for rigor, kept in (("high", True), ("standard", True), ("HIGH", False), ("", False)):
-            card = _ws(cards=(_card(rigor=rigor, created_at=T0),))[1]
+            start = _event(1, "attempt.started", rigor=rigor)
+            card, = _spans(start, _event(2, "attempt.reported", start))
             self.assertEqual("factonio.rigor" in _attrs(card), kept, rigor)
 
     def test_privacy_omits_barrier_text_and_never_uses_gen_ai_system(self):
-        card = _card(phase="build", unit="holdout-peek", model="see holdout/x", provider="hold_out", created_at=T0)
-        decision = _decision(decision="read_holdouts", result="holdout/a", phase="holdout/b", card_id="t_1")
-        line = _line(_ws(cards=(card,), decisions=(decision,)))
-        self.assertNotIn("hold", line.lower())
-        self.assertNotIn("gen_ai.system", line)
-        spans = _ws(cards=(card,), decisions=(decision,))
-        self.assertEqual(spans[1].name, "build")
-        self.assertEqual(spans[1].events[0].name, "factonio.decision.custom")
-        long_text = _card(model="m" * 257, unit=" \x07bell ", created_at=T0)
-        attrs = _attrs(_ws(cards=(long_text,))[1])
-        self.assertNotIn("gen_ai.request.model", attrs)
-        self.assertNotIn("factonio.unit", attrs)
-        self.assertEqual(_attrs(_ws(cards=(_card(model="m" * 256, created_at=T0),))[1])["gen_ai.request.model"],
-                         "m" * 256)
+        for model, unit in (("see holdout/x", "holdout-peek"), ("m" * 257, " \x07bell "), ("/home/user", "/private/key")):
+            start = _event(1, "attempt.started", model=model, unit=unit, provider="hold_out")
+            spans = _spans(start, _event(2, "attempt.reported", start, why="holdout", card_id="/private/card"))
+            self.assertEqual(spans[0].name, "build")
+            for value in ("hold", "gen_ai.", "factonio.unit", "/private/", "/home/"):
+                self.assertNotIn(value, _line(spans).lower())
+        start = _event(1, "attempt.started", model="m" * 256)
+        card, = _spans(start, _event(2, "attempt.reported", start))
+        self.assertEqual(_attrs(card)["gen_ai.request.model"], "m" * 256)
 
-    def test_decision_event_names_and_filtering(self):
-        decisions = (_decision("d_b", "Land Change!!", "2026-12-10T07:15:03Z", result="  OK:Merged "),
-                     _decision("d_a", "", "2026-12-10T07:15:03Z"), _decision("d_c", "x" * 80, "2026-12-10T07:15:01Z"),
-                     _decision("d_b", "dup", "2026-12-10T07:15:00Z"), _decision("d_z", "other", workstream="ws-x"),
-                     _decision("d_y", "bad_ts", ts="2026-12-10"), _decision(" ", "blank_id"))
-        root = _ws(decisions=decisions)[0]
-        self.assertEqual([e.name for e in root.events],
-                         ["factonio.decision." + "x" * 64, "factonio.decision.custom", "factonio.decision.land_change"])
-        self.assertEqual(dict(root.events[2].attributes), {"factonio.decision.id": "d_b",
-                                                           "factonio.decision.result": "ok_merged"})
-        self.assertEqual(o._token("__a b__"), "a_b")
-        with self.assertRaises(ValueError):
-            o._decision_ns(_decision(ts="bad"))
+    def test_decisions_and_actions_use_the_named_start_not_the_latest(self):
+        ask = _event(1, "decision.asked", question="private")
+        other = _event(2, "decision.asked")
+        request = _event(3, "action.requested", kind="notify")
+        self.assertEqual(_spans(ask, other, request), [])
+        events = [ask, other, request, _event(4, "action.requested", kind="notify"),
+                  _event(5, "decision.made", ask, note="private"), _event(6, "decision.withdrawn", other),
+                  _event(7, "action.settled", request, outcome="unknown"), _event(8, "decision.made"),
+                  _event(9, "note.recorded", ask, text="private")]
+        spans = _spans(*events)
+        self.assertEqual([(s.start_ns, s.end_ns) for s in spans], [(o.unix_nanos(events[a].at), o.unix_nanos(events[b].at))
+                         for a, b in ((0, 4), (1, 5), (2, 6), (7, 7), (8, 8))])
+        self.assertTrue(spans[2].error)
+        self.assertEqual(_attrs(spans[2])["error.type"], "unknown")
+        self.assertNotIn("private", _line(spans))
 
-    def test_cards_are_unique_sorted_and_bounded(self):
-        cards = (_card("t_b", created_at=T0 + 10, started_at=T0 + 5), _card("t_a", completed_at=T0 + 20),
-                 _card("t_b", created_at=0), _card("t_x", workstream="other"), _card(" "), _card("t_c"))
-        decisions = (_decision("d_1", ts="2026-12-10T07:15:33Z", card_id="t_a"),)
-        spans = _ws(cards=cards, decisions=decisions)
-        self.assertEqual([_attrs(s)["factonio.card_id"] for s in spans[1:]], ["t_a", "t_b", "t_c"])
-        self.assertEqual([(s.start_ns, s.end_ns) for s in spans],
-                         [((T0 + 5) * 10**9, (T0 + 30) * 10**9), ((T0 + 20) * 10**9, (T0 + 30) * 10**9),
-                          ((T0 + 5) * 10**9, (T0 + 10) * 10**9), ((T0 + 5) * 10**9, (T0 + 5) * 10**9)])
-        lone = _ws(cards=(_card("t_1"),))
-        self.assertEqual([(s.start_ns, s.end_ns) for s in lone], [(0, 0), (0, 0)])
+    def test_report_uses_exact_roster_after_other_lanes_were_sent(self):
+        first = _event(1, "round.opened", unit="one", head=SHA, pr_number=7,
+                       panel_lanes=[{}, {"code_model": {"provider": "vertex"}}])
+        other = _event(2, "round.opened", unit="two")
+        sent = _event(3, "check.reported", first, lane="behavior", verdict="pass")
+        code = _event(4, "check.reported", first, lane="code", entry=1, verdict="pass", vendor="google", model="gemini-2")
+        spec = _event(5, "check.reported", first, lane="specialist:secret", verdict="reject", vendor="azure", model="gpt-4o")
+        spans = _spans(first, other, sent, code, spec, seen=(sent.id,))
+        self.assertEqual([s.name for s in spans], ["verify-code/one", "verify-specialist/one"])
+        self.assertEqual([_attrs(s)["gen_ai.provider.name"] for s in spans], ["gcp.vertex_ai", "azure.ai.openai"])
+        self.assertEqual([_attrs(s)["gen_ai.request.model"] for s in spans], ["gemini-2", "gpt-4o"])
+        self.assertTrue(all(s.start_ns == o.unix_nanos(first.at) and _attrs(s)["vcs.change.id"] == "7" and
+                            _attrs(s)["vcs.ref.head.revision"] == SHA for s in spans))
+        self.assertNotIn("secret", _line(spans))
 
     def test_root_repository_facts(self):
         cases = [({"repo_url": "https://h/o/r.git.git"}, "https://h/o/r"), ({"repo_url": "https://u:p@h/o/r"}, None),
                  ({"repo_url": None}, None), ({"repo_url": "file:///x"}, None)]
         for kw, url in cases:
-            self.assertEqual(_attrs(_ws(**kw)[0]).get("vcs.repository.url.full"), url)
-        root = _attrs(_ws(repo="not a repo", mode="weird")[0])
+            self.assertEqual(_attrs(_spans(_event(1, "request.accepted", **kw))[0]).get("vcs.repository.url.full"), url)
+        root = _attrs(_spans(_event(1, "request.accepted", repository="not a repo", mode="weird"))[0])
         self.assertEqual((root["cicd.pipeline.name"], root.get("factonio.mode"), root.get("factonio.repo"),
                           root.get("vcs.repository.name")), ("factonio", None, None, None))
-        self.assertEqual(_ws(mode="bug")[0].name, "RUN factonio bug")
+        self.assertEqual(_spans(_event(1, "request.accepted", mode="bug"))[0].name, "RUN factonio bug")
         with self.assertRaises(ValueError):
-            o.project_workstream(o.WorkstreamFacts(""))
+            _spans(dataclasses.replace(_event(1, "request.accepted"), stream=""))
 
     def test_root_repository_facts_pass_the_information_barrier(self):
         cases = [("holdout/r", "https://h/holdout/r.git", (None, "r", None)),
@@ -548,85 +509,41 @@ class TestExportProjection(unittest.TestCase):
                  ("o/r", "https://h/o/r.git", ("o/r", "r", "https://h/o/r"))]
         for repo, url, expected in cases:
             with self.subTest(repo=repo):
-                spans = _ws(repo=repo, repo_url=url)
+                spans = _spans(_event(1, "request.accepted", repository=repo, repo_url=url))
                 root = _attrs(spans[0])
                 self.assertEqual(tuple(root.get(k) for k in ("factonio.repo", "vcs.repository.name",
                                                              "vcs.repository.url.full")), expected)
                 self.assertFalse(contains_holdout_reference(_line(spans)))
 
 
-class TestLiveProjection(unittest.TestCase):
-    def test_live_decision_span_links_to_export_ids(self):
-        spans = o.live_decision_spans(_decision("d_1", "land_change", phase="merge", result="merged", card_id="t_1",
-                                                change_id=5, head_sha=SHA))
-        self.assertEqual(len(spans), 1)
-        span = spans[0]
-        trace = o.trace_id_for(WS)
-        self.assertEqual((span.span_id, span.parent_span_id, span.name, span.start_ns, span.end_ns),
-                         (o.span_id_for(WS, "live", "decision", "d_1"), None, "factonio.decision.land_change",
-                          o.unix_nanos("2026-12-10T07:15:03Z"), o.unix_nanos("2026-12-10T07:15:03Z")))
-        self.assertEqual(span.links, ((trace, o.span_id_for(WS, "workstream")), (trace, o.span_id_for(WS, "card", "t_1"))))
-        self.assertEqual(_attrs(span), {"factonio.workstream": WS, "factonio.phase": "merge", "factonio.card_id": "t_1",
-                                        "vcs.change.id": "5", "vcs.ref.head.revision": SHA})
-        self.assertEqual([e.name for e in span.events], ["factonio.decision.land_change"])
-        loose = o.live_decision_spans(_decision("d_2"))[0]
-        self.assertEqual(loose.links, ((trace, o.span_id_for(WS, "workstream")),))
+    def test_landing_needs_confirmation(self):
+        start = _event(1, "action.requested", kind="land", card_id="t_1", change_id=5, head=SHA)
+        for outcome, merged, result in (("done", True, "merged"), ("done", False, "unknown"), ("refused", False, "refused")):
+            end = _event(4, "action.settled", start, outcome=outcome, result=dict(merged=merged))
+            span, = _spans(start, end)
+            self.assertEqual((span.name, span.start_ns, span.end_ns, span.error), ("factonio.decision.land_change",
+                             o.unix_nanos(start.at), o.unix_nanos(end.at), not merged))
+            self.assertEqual([_attrs(span)[k] for k in ("factonio.phase", "factonio.card_id", "vcs.change.id",
+                             "vcs.ref.head.revision", "factonio.result")], ["merge", "t_1", "5", SHA, result])
+        span, = _spans(_event(4, "observation.recorded", kind="absorbed", evidence=dict(change_id=8, head_sha=SHA)))
+        self.assertEqual((_attrs(span)["factonio.result"], _attrs(span)["vcs.change.id"]), ("merged", "8"))
 
-    def test_live_mv_payload_holds_mv_and_hook_children(self):
-        spans = o.live_decision_spans(_decision("d_2", "mechanical_verify", result="pass", duration_s=2,
-                                                hook_results=(("ruff", True, 1),)))
-        mv, hook = spans
-        self.assertEqual((mv.span_id, mv.parent_span_id, hook.parent_span_id, hook.span_id),
-                         (o.span_id_for(WS, "live", "mv", "d_2"), None, mv.span_id,
-                          o.span_id_for(WS, "live", "hook", "d_2", 0, "ruff")))
-        self.assertEqual([e.name for e in mv.events], ["factonio.decision.mechanical_verify"])
+    def test_invalid_envelopes_and_mismatched_starts_are_refused(self):
+        start = _event(1, "attempt.started")
+        end = _event(2, "attempt.reported", start)
+        for events in ((end,), (start, dataclasses.replace(end, stream="another")), (start, dataclasses.replace(end, at="bad")),
+                       (start, dataclasses.replace(end, id="bad")), (start, dataclasses.replace(end, type="check.reported"))):
+            with self.assertRaises(ValueError):
+                _spans(*events)
+
+    def test_hidden_hooks_keep_distinct_ids_not_names(self):
+        run = _event(1, "observation.recorded", kind="checks", result="pass", receipt=dict(duration_s=2,
+                     hook_results=[dict(name=n, ok=True, duration_s=1) for n in ("holdout", "[redacted]", "/home/x")]))
+        spans = _spans(run)
+        self.assertEqual([s.name for s in spans], ["mechanical_verify", "hook", "hook", "hook"])
+        self.assertEqual(len({s.span_id for s in spans}), 4)
         self.assertEqual(_parse(_line(spans))["orphan_spans"], 0)
-
-    def test_unexportable_decisions_emit_nothing(self):
-        for d in (_decision(workstream=""), _decision(workstream="  "), _decision(ts="bad"), _decision(" ")):
-            self.assertEqual(o.live_decision_spans(d), [])
-
-    def test_live_card_runs(self):
-        card = _card("t_1", phase="build", status="done", created_at=T0, started_at=T0 + 1)
-        run = {"id": 7, "started_at": T0 + 2, "ended_at": T0 + 9, "outcome": "crashed"}
-        cases = [("completed", run, "success", None), ("blocked", run, None, None),
-                 ("exited", run, "error", "crashed"), ("exited", {**run, "outcome": "timed_out"}, "timeout", "timed_out"),
-                 ("exited", {**run, "outcome": None}, "error", "crashed")]
-        for event, r, result, error_type in cases:
-            with self.subTest(event=event, outcome=r["outcome"]):
-                (span,) = o.live_card_run_spans(card, r, event)
-                attrs = _attrs(span)
-                self.assertEqual((attrs.get("cicd.pipeline.task.run.result"), attrs.get("error.type"), span.error),
-                                 (result, error_type, error_type is not None))
-                self.assertEqual((span.span_id, span.parent_span_id, attrs["cicd.pipeline.task.run.id"]),
-                                 (o.span_id_for(WS, "live", "card", "t_1", "7", event), None, "t_1/7"))
-                self.assertEqual((span.start_ns, span.end_ns), ((T0 + 2) * 10**9, (T0 + 9) * 10**9))
-                self.assertEqual(span.links[1], (o.trace_id_for(WS), o.span_id_for(WS, "card", "t_1")))
-
-    def test_live_card_run_bounds_and_refusals(self):
-        card = _card("t_1", created_at=T0, completed_at=T0 + 4)
-        (span,) = o.live_card_run_spans(card, {"id": 0}, "completed")
-        self.assertEqual((span.start_ns, span.end_ns), (T0 * 10**9, (T0 + 4) * 10**9))
-        (late,) = o.live_card_run_spans(card, {"id": "r1", "started_at": T0 + 9}, "blocked")
-        self.assertEqual((late.start_ns, late.end_ns), ((T0 + 9) * 10**9, (T0 + 9) * 10**9))
-        for c, run, event in ((card, {"id": 1}, "finished"), (card, {"id": -1}, "completed"),
-                              (card, {"id": True}, "completed"), (card, {}, "completed"),
-                              (card, None, "completed"), (_card("t_1"), {"id": 1}, "completed"),
-                              (_card(" ", created_at=T0), {"id": 1}, "completed"),
-                              (_card(workstream=" ", created_at=T0), {"id": 1}, "completed")):
-            with self.subTest(run=run, event=event):
-                self.assertEqual(o.live_card_run_spans(c, run, event), [])
-
-    def test_live_file_and_export_parse_together(self):
-        card = _card("t_1", phase="build", status="done", created_at=T0, completed_at=T0 + 9)
-        decisions = (_decision("d_1", "spawn_build", card_id="t_1"),
-                     _decision("d_2", "mechanical_verify", result="fail", card_id="t_1",
-                               hook_results=(("ruff", False, 1),)))
-        lines = [_line(o.live_decision_spans(d)) for d in decisions]
-        lines.append(_line(o.live_card_run_spans(card, {"id": 1, "started_at": T0}, "completed")))
-        lines.append(_line(_ws(cards=(card,), decisions=decisions)))
-        metrics = _parse(*lines)
-        self.assertEqual((metrics["spans"], metrics["orphan_spans"], metrics["traces"]), (8, 0, 1))
+        self.assertNotIn("holdout", _line(spans))
 
 
 class TestEncoding(unittest.TestCase):
@@ -660,8 +577,7 @@ class TestEncoding(unittest.TestCase):
             o.encode_line({"x": float("nan")})
 
     def test_export_timestamps_are_decimal_strings(self):
-        line = _line(_ws(cards=(_card(created_at=T0, completed_at=T0 + 1.25),),
-                         decisions=(_decision(card_id="t_1"),)))
+        line = _line([o.Span("a" * 32, "b" * 16, None, "n", 1, 5, 9, events=(o.SpanEvent("e", 7),))])
         doc = json.loads(line)
         for span in doc["resourceSpans"][0]["scopeSpans"][0]["spans"]:
             self.assertRegex(span["startTimeUnixNano"], r"\A[0-9]+\Z")
@@ -721,10 +637,10 @@ class TestSelfTraceEmitter(unittest.TestCase):
         spans = resource["scopeSpans"][0]["spans"]
         attrs = [{a["key"]: a["value"]["stringValue"] for a in s["attributes"] if "stringValue" in a["value"]}
                  for s in spans]
-        self.assertEqual([a["factonio.phase"] for a in attrs], ["workstream", "define", "build", "verify", "land_gate"])
+        self.assertEqual([a["factonio.phase"] for a in attrs], ["workstream", "define", "build", "verify-code", "merge"])
         self.assertEqual({a["factonio.workstream"] for a in attrs}, {"factonio-self-trace"})
         self.assertEqual([s["status"] for s in spans], [{"code": 1}] * 5)
-        self.assertEqual([e["name"] for e in spans[-1]["events"]], ["factonio.decision.land_change"])
+        self.assertEqual((spans[-1]["name"], attrs[-1]["factonio.result"]), ("factonio.decision.land_change", "merged"))
 
     def test_symlinked_or_non_regular_out_is_refused(self):
         import os

@@ -15,7 +15,7 @@ Read their result in CI or `hermes factonio harness check <repo> --run-hooks --j
 
 ## Mechanical Verification receipt: no duplicate deterministic work (long form)
 
-Verify runs in two stages. **Mechanical Verification** is zero-LLM: before any Code Check or Behavior Check Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (plus the remote CI pre-gate when `gate_verify_on_ci` requires it) and records an immutable `mechanical_verify` receipt in `trail.db`. **AI Verification** is this Card and the Behavior Check Card; they run only after Mechanical Verification passed.
+Verify runs in two stages. **Mechanical Verification** is zero-LLM: before any Code Check or Behavior Check Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (plus the remote CI pre-gate when `gate_verify_on_ci` requires it) and records an immutable `mechanical_verify` receipt in the Decision Trail. **AI Verification** is this Card and the Behavior Check Card; they run only after Mechanical Verification passed.
 
 When your Card carries a `## Mechanical Verification Receipt` section naming a receipt `d_<id>` and the same `head_sha` you confirmed live (checklist item 1):
 

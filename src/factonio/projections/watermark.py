@@ -1,12 +1,11 @@
 """Read-only store watermark of the `/v2` read models and its opaque change-feed cursor codec.
 
-The watermark is the newest non-heartbeat `kanban.db` ``task_events`` id (``k``), the newest `trail.db` ``decisions``
-rowid (``t``), ``os.stat`` fingerprints (``f``) of `pr-gates/` with `publish-bases/`, `repos.json` and the root
-`config.yaml`, the latest ledger event id fingerprint, and the lineage (``l``) of both board and Trail. Every store is read-only (``mode=ro``, or
-``query_only`` in a pinned snapshot). Nothing is created, migrated, locked for writing or spawned.
+The watermark tracks the newest non-heartbeat board event id (``k``), latest ledger sequence (``t``),
+the lineage (``l``) of both stores and fingerprints (``f``) of the shared attention clock, `pr-gates/`,
+`publish-bases/`, `repos.json` and the root `config.yaml`. Reads never create a store or start work.
 
 Lineage: per database, ``<store>i`` digests the file's ``(st_dev, st_ino)`` and ``<store>a`` anchors the row at the
-watermark's own maximum (the ``k`` event / ``t`` decision). Both are stable across appends, WAL writes and checkpoints;
+watermark's own maximum (the ``k`` event / ``t`` ledger event). Both are stable across appends, WAL writes and checkpoints;
 a same-path recreation changes the inode or, when the OS reuses the inode, no longer holds that exact row.
 """
 
@@ -26,8 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from .. import ledger, trail
-from ..config.config import get_root_hermes_home_path, repos_store_path
+from .. import ledger
+from ..config.config import gate_snapshots_dir, get_root_hermes_home_path, remote_bases_dir, repos_store_path
 from ..foundation.shared_reads import StoreChangedError as StoreChangedError, guarded_ro, overlapping_read
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
@@ -36,19 +35,18 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.validators import no_duplicate_keys
-from ..trail.store import busy_timeout_ms, enrich as enrich, query_trail_ro, trail_db_exists as trail_db_exists
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 512
 # Fingerprinted sources: root config, latest ledger event, gates with publish bases, and repositories.
 FINGERPRINT_KEYS: tuple[str, ...] = ("c", "e", "g", "r")
-# Lineage of `kanban.db` (``k*``) and `trail.db` (``t*``): ``a`` = anchor row digest, ``i`` = file identity digest.
+# Lineage of the board (``k*``) and ledger (``t*``): ``a`` = anchor row digest, ``i`` = file identity digest.
 LINEAGE_KEYS: tuple[str, ...] = ("ka", "ki", "ta", "ti")
 ABSENT = "0"
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _MAX_ID = 2**63 - 1
-STORE_UNAVAILABLE = "a Factonio store (kanban.db, trail.db or a plugin-data file) is unreadable or corrupt"
+STORE_UNAVAILABLE = "A Factonio store (the board, ledger or a plugin-data file) is unreadable or corrupt."
 
 
 class StoreUnavailableError(RuntimeError):
@@ -111,12 +109,12 @@ def _plugin_data_dir() -> Path:
 
 def _observations_fingerprint() -> str:
     """The stored forge observations: Merge Gate snapshots and, once any exist, remote base observations."""
-    gates, bases = _dir_fingerprint(trail.gate_snapshots_dir()), _dir_fingerprint(trail.remote_bases_dir())
+    gates, bases = _dir_fingerprint(gate_snapshots_dir()), _dir_fingerprint(remote_bases_dir())
     return gates if bases == ABSENT else _digest(f"{gates}|{bases}")
 
 
 def read_fingerprints() -> tuple[tuple[str, str], ...]:
-    """File fingerprints and the latest committed ledger event, including writes still in the WAL."""
+    """File fingerprints and the shared attention clock. Local notes advance the stream and history instead."""
     try:
         latest = ledger.latest_id(attention=True)
     except ledger.LedgerUnavailable as exc:
@@ -136,29 +134,20 @@ def open_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connecti
                       lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable))
 
 
-def open_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
-    """`trail.db` opened ``mode=ro`` (`guarded_ro`; ``None`` when absent; ``OSError`` / ``sqlite3.Error`` when
-    unusable or changed under the read). ``unreadable_absent`` (the `/v2` Workstream reads, which then serve
-    ``paused: null``) also reads as absent a `trail.db` holding no readable Decision Trail: one that cannot be opened,
-    is not a SQLite database (corrupt) or has no ``decisions`` table (uninitialized or empty)."""
-    def opener(path: Path, immutable: bool) -> Optional[sqlite3.Connection]:
-        if not trail_db_exists(path):
-            return None
-        try:
-            conn = query_trail_ro(path, immutable=immutable)
-        except (sqlite3.Error, PermissionError):
-            if unreadable_absent:
-                return None
-            raise
-        try:
-            if not unreadable_absent or has_table(conn, "decisions"):
-                return conn
-        except sqlite3.Error:
-            pass
-        conn.close()
-        return None
-
-    return guarded_ro(trail.trail_db_path(), opener)
+@contextlib.contextmanager
+def open_ledger_snapshot() -> Iterator[Optional[sqlite3.Connection]]:
+    try:
+        # A board replacement must retry the whole page, not report a damaged ledger.
+        changed = None
+        with ledger.page_snapshot() as conn:
+            try:
+                yield conn
+            except StoreChangedError as err:
+                changed = err
+        if changed:
+            raise changed
+    except ledger.LedgerUnavailable as exc:
+        raise StoreUnavailableError(ledger.DAMAGED_RECORD) from exc
 
 
 def _open_wal(path: Path, table: str, timeout: float) -> Optional[sqlite3.Connection]:
@@ -175,10 +164,16 @@ def _open_wal(path: Path, table: str, timeout: float) -> Optional[sqlite3.Connec
     except (OSError, sqlite3.Error):
         return None
     try:
+        if table == "tasks":
+            from ..foundation.store_kanban import board_scope
+            board_scope(conn, False)
         conn.execute("PRAGMA query_only=ON")
         conn.row_factory = sqlite3.Row
         if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal" and has_table(conn, table):
             return conn
+    except ledger.LedgerUnavailable:
+        conn.close()
+        raise
     except sqlite3.Error:
         pass
     conn.close()
@@ -212,11 +207,6 @@ def pin_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connectio
     return _pinned(resolve_kanban_db_path(), "tasks", 3.0, open_kanban())
 
 
-def pin_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
-    """`open_trail` for one long read that Decision Trail appends must not discard (`_pinned`)."""
-    return _pinned(trail.trail_db_path(), "decisions", busy_timeout_ms() / 1000, open_trail(unreadable_absent))
-
-
 def host_roots(registry: Mapping[str, Any]) -> tuple[str, ...]:
     """Absolute host prefixes no served text may contain: the active and root `HERMES_HOME` and every registered
     checkout ``path``, each as given (``~`` expanded) and resolved, without a trailing separator."""
@@ -242,10 +232,10 @@ def kanban_max_event_id(conn: Optional[sqlite3.Connection]) -> int:
     return int(row[0]) if row is not None else 0
 
 
-def trail_max_rowid(conn: Optional[sqlite3.Connection]) -> int:
-    if conn is None or not has_table(conn, "decisions"):
+def ledger_max_seq(conn: Optional[sqlite3.Connection]) -> int:
+    if conn is None or not has_table(conn, "events"):
         return 0
-    return int(conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM decisions").fetchone()[0])
+    return int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
 
 
 def _file_identity(path: Path) -> str:
@@ -269,11 +259,11 @@ def kanban_anchor(conn: Optional[sqlite3.Connection], event_id: int) -> str:
                                     "WHERE id = ?", (event_id,)).fetchone())
 
 
-def trail_anchor(conn: Optional[sqlite3.Connection], rowid: int) -> str:
-    """Digest of the ``decisions`` row ``rowid`` (``ABSENT`` for ``0`` or a missing row)."""
-    if conn is None or rowid == 0 or not has_table(conn, "decisions"):
+def ledger_anchor(conn: Optional[sqlite3.Connection], rowid: int) -> str:
+    """Digest of the ledger event at sequence ``rowid`` (``ABSENT`` for ``0`` or a missing row)."""
+    if conn is None or rowid == 0 or not has_table(conn, "events"):
         return ABSENT
-    return _row_digest(conn.execute("SELECT rowid, id, ts FROM decisions WHERE rowid = ?", (rowid,)).fetchone())
+    return _row_digest(conn.execute("SELECT seq, id, at FROM events WHERE seq = ?", (rowid,)).fetchone())
 
 
 def _anchors(conn: Optional[sqlite3.Connection], table: str, sql: str, keys: Iterable[int]) -> dict[int, str]:
@@ -293,22 +283,22 @@ def kanban_anchors(conn: Optional[sqlite3.Connection], event_ids: Iterable[int])
                     "WHERE id IN ({placeholders})", event_ids)
 
 
-def trail_anchors(conn: Optional[sqlite3.Connection], rowids: Iterable[int]) -> dict[int, str]:
-    """`trail_anchor` of each of ``rowids``, read in one batch instead of one query per row."""
-    return _anchors(conn, "decisions", "SELECT rowid, id, ts FROM decisions WHERE rowid IN ({placeholders})", rowids)
+def ledger_anchors(conn: Optional[sqlite3.Connection], rowids: Iterable[int]) -> dict[int, str]:
+    """`ledger_anchor` of each of ``rowids``, read in one batch instead of one query per row."""
+    return _anchors(conn, "events", "SELECT seq, id, at FROM events WHERE seq IN ({placeholders})", rowids)
 
 
 def store_identities() -> tuple[str, str]:
-    """``(kanban.db, trail.db)`` file identity digests (`_file_identity`); read them before opening the stores."""
-    return _file_identity(resolve_kanban_db_path()), _file_identity(trail.trail_db_path())
+    """``(board, ledger)`` file identity digests; read them before opening the stores."""
+    return _file_identity(resolve_kanban_db_path()), ledger.cache_identity()
 
 
 def watermark_on(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection],
                  identities: tuple[str, str]) -> Watermark:
     """The watermark read over the caller's open stores (inside its read snapshots, so it versions exactly what
     the caller reads next) and their `store_identities`; ``sqlite3.Error`` / ``OSError`` propagate."""
-    k, t = kanban_max_event_id(kconn), trail_max_rowid(tconn)
-    lineage = (("ka", kanban_anchor(kconn, k)), ("ki", identities[0]), ("ta", trail_anchor(tconn, t)),
+    k, t = kanban_max_event_id(kconn), ledger_max_seq(tconn)
+    lineage = (("ka", kanban_anchor(kconn, k)), ("ki", identities[0]), ("ta", ledger_anchor(tconn, t)),
                ("ti", identities[1]))
     return Watermark(k, t, read_fingerprints(), lineage)
 
@@ -317,7 +307,7 @@ def read_watermark() -> Watermark:
     """The current watermark; `StoreUnavailableError` when any store exists but cannot be read."""
     try:
         identities = store_identities()
-        with open_kanban() as kconn, open_trail() as tconn:
+        with open_ledger_snapshot() as tconn, open_kanban() as kconn:
             return watermark_on(kconn, tconn, identities)
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
@@ -325,12 +315,12 @@ def read_watermark() -> Watermark:
 
 def same_lineage(since: Watermark, mark: Watermark, kconn: Optional[sqlite3.Connection],
                  tconn: Optional[sqlite3.Connection]) -> bool:
-    """Whether ``since`` was read from the same `kanban.db` / `trail.db` lineage as ``mark`` (its stores at ``kconn`` /
+    """Whether ``since`` was read from the same board and ledger lineage as ``mark`` (its stores at ``kconn`` /
     ``tconn``). A lineage breaks when a store's maximum went backwards, its file identity changed (a store that did not
     exist at ``since`` has no older lineage: the delta from ``0`` covers it), or the row ``since`` anchored on is
     gone or different."""
     before, after = since.lineage(), mark.lineage()
-    stores = ((since.k, mark.k, "k", kanban_anchor, kconn), (since.t, mark.t, "t", trail_anchor, tconn))
+    stores = ((since.k, mark.k, "k", kanban_anchor, kconn), (since.t, mark.t, "t", ledger_anchor, tconn))
     for old_max, new_max, key, anchor, conn in stores:
         old_ident = before[f"{key}i"]
         if old_max > new_max or (old_ident != ABSENT and old_ident != after[f"{key}i"]):
@@ -342,8 +332,8 @@ def same_lineage(since: Watermark, mark: Watermark, kconn: Optional[sqlite3.Conn
 
 def workstream_versions(conn: Optional[sqlite3.Connection], workstreams: Iterable[str], *, until_k: int,
                         until_t: int, trail_conn: Optional[sqlite3.Connection] = None) -> dict[str, str]:
-    """``{workstream: version}``: ``k<newest non-heartbeat task_events id of its cards>`` plus, given a `trail.db`
-    connection, ``.t<newest decisions rowid of the workstream or superseding one of its rows>``; ``k0`` / ``t0`` when
+    """``{workstream: version}``: ``k<newest non-heartbeat task_events id of its cards>`` plus, given a ledger
+    connection, ``.t<newest ledger sequence for this workstream>``; ``k0`` / ``t0`` when
     none. Ids above ``until_k`` / ``until_t`` (a concurrent commit past the returned cursor) are not counted."""
     maxima = workstream_maxima(conn, workstreams, until_k=until_k, until_t=until_t, trail_conn=trail_conn)
     return {n: format_version(k, t) for n, (k, t) in maxima.items()}
@@ -356,7 +346,7 @@ def format_version(k: int, t: Optional[int]) -> str:
 def workstream_maxima(conn: Optional[sqlite3.Connection], workstreams: Iterable[str], *, until_k: int,
                       until_t: int, trail_conn: Optional[sqlite3.Connection] = None
                       ) -> dict[str, tuple[int, Optional[int]]]:
-    """``{workstream: (k, t)}`` behind `workstream_versions` (``t`` ``None`` without a `trail.db` connection)."""
+    """``{workstream: (k, t)}`` behind `workstream_versions` (``t`` ``None`` without a ledger connection)."""
     names = sorted(set(workstreams))
     kmax: dict[str, int] = {}
     if conn is not None and names and has_table(conn, "task_events"):
@@ -369,15 +359,9 @@ def workstream_maxima(conn: Optional[sqlite3.Connection], workstreams: Iterable[
         )
         kmax = {str(r[0]): int(r[1]) for r in rows}
     tmax: dict[str, int] = {}
-    if trail_conn is not None and names and has_table(trail_conn, "decisions"):
-        col = trail.workstream_column(trail_conn, "decisions")
-        own = (f"SELECT {col} AS ws, MAX(rowid) AS t FROM decisions WHERE rowid <= ? AND {col} IN ({{placeholders}}) "
-               f"GROUP BY {col}")
-        superseding = (f"SELECT d.{col} AS ws, MAX(c.rowid) AS t FROM decisions c JOIN decisions d "
-                       f"ON d.id = c.supersedes_id WHERE c.rowid <= ? AND d.{col} IN ({{placeholders}}) GROUP BY d.{col}")
-        for sql in (own, superseding):
-            for r in chunked_in_query(trail_conn, sql, names, prefix_params=(until_t,)):
-                tmax[str(r[0])] = max(tmax.get(str(r[0]), 0), int(r[1]))
+    if trail_conn is not None and names:
+        sql = "SELECT stream, MAX(seq) FROM events WHERE seq <= ? AND stream IN ({placeholders}) GROUP BY stream"
+        tmax = {str(r[0]): int(r[1]) for r in chunked_in_query(trail_conn, sql, names, prefix_params=(until_t,))}
     return {n: (kmax.get(n, 0), tmax.get(n, 0) if trail_conn is not None else None) for n in names}
 
 

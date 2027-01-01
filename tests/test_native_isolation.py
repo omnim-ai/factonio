@@ -1,7 +1,7 @@
 """What Factonio's callers do through native Hermes, pinned before its internal host access moves (#770).
 
 Every case drives a registered tool, the CLI, the Dashboard or a public resolver over real disposable stores and real
-host calls. Faults and recorders sit on the host's own module attributes, `trail.db` itself or the human's answer,
+host calls. Faults and recorders sit on the host's own module attributes, the ledger itself or the human's answer,
 never on the place Factonio imports Hermes from, so the same bytes hold wherever that is; only the forge, Mechanical
 Verification and the `/proc` ancestry of this test run are stubbed inside Factonio. ``-k admission``, ``-k card_operation``,
 ``-k routing``, ``-k settings`` and ``-k authority`` select the five families."""
@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import fcntl
-import io
 import json
 import os
 import shutil
@@ -62,13 +61,27 @@ def _cards(db: Optional[Path] = None) -> list[str]:
 
 
 def _trail(*names: str) -> list[str]:
-    """Trail receipts and the ledger settlement that follows a revision's subscription."""
-    from factonio import ledger, trail
+    """Receipts visible on another connection, in append order."""
+    from factonio import ledger
 
-    rows = [row["decision"] for row in reversed(trail.query_decisions(limit=500))]
-    if not names or "action.settled" in names:
-        rows.extend(e.type for e in ledger.read(plan_suite.WS) if e.type == "action.settled")
-    return [name for name in rows if not names or name in names]
+    rows = ledger.histories(tuple(ledger.TYPES))
+    events = sorted((e for group in rows.values() for e in group), key=lambda e: e.seq)
+    return [name for e in events if (name := _receipt(e)) and (not names or name in names)]
+
+
+def _receipt(event: Any) -> str | None:
+    if event.type == "request.accepted":
+        return None if event.data.get("first_card") else "start_workstream"
+    if event.data.get("kind") in ("define_start", "start_cancelled"):
+        return str(event.data["kind"])
+    if event.type == "round.opened":
+        return "spawn_verify"
+    if event.type == "action.settled":
+        return "action.settled"
+    return {"arena_started": "spawn_arena", "arena_judge_started": "spawn_arena_judge",
+            "arena_judge": "spawn_arena_judge", "design_started": "spawn_design", "build_card": "spawn_build",
+            "specialist_card": "rerun_specialist",
+            "intervention_request": "intervention_request"}.get(event.data.get("kind", "")) if event.type != "action.requested" else None
 
 
 def _subs(card: str, db: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -139,19 +152,20 @@ class _Board:
 @contextlib.contextmanager
 def _trail_refuses(decision: str) -> Iterator[None]:
     """Refuse the receipt in its own store."""
-    from factonio import ledger, trail
+    from factonio import ledger
+    append = ledger.append
 
-    if decision == "action.settled":
-        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("injected")):
-            yield
-        return
-    path = trail.trail_db_path()
-    _query(f"CREATE TRIGGER pin_fault BEFORE INSERT ON decisions WHEN NEW.decision = '{decision}' "
-           "BEGIN SELECT RAISE(ABORT, 'injected'); END", db=path)
-    try:
+    def reject(stream: str, build: Any, **kw: Any) -> Any:
+        def checked(events: Any) -> Any:
+            rows = build(events)
+            if any(_receipt(e) == decision for e in rows):
+                raise ledger.LedgerUnavailable("injected")
+            return rows
+        return append(stream, checked, **kw)
+
+    with mock.patch.object(ledger, "append", reject), mock.patch("factonio.arena.arena.append", reject), \
+            mock.patch("factonio.ledger.observations.append", reject):
         yield
-    finally:
-        _query("DROP TRIGGER pin_fault", db=path)
 
 
 @contextlib.contextmanager
@@ -197,6 +211,7 @@ class _Admission:
     decision: str
     joined: bool = False
     by_steps: bool = False
+    direct_start: bool = False
 
     def error(self) -> str:
         """The refusal of one attempt; the plan CLI lets a host programming error escape instead of answering."""
@@ -218,7 +233,8 @@ def _tool_home(name: str, decision: str, *, known: bool = False, joined: bool = 
             from tests._env import record_start
             record_start(WS)
             trail.log_decision("start_workstream", workstream=WS, evidence={"board": os.path.realpath(_db())})
-        yield _Admission(lambda: _call(name, repo="acme/svc", **args), decision, joined)
+        yield _Admission(lambda: _call(name, repo="acme/svc", **args), decision, joined,
+                         direct_start=decision == "start_workstream" and args.get("mode") == "quick")
 
 
 @contextlib.contextmanager
@@ -228,7 +244,7 @@ def _judge_home() -> Iterator[_Admission]:
         arena = arena_suite._spawn(auto_judge=False)
         arena_suite._finish_candidates(arena)
         yield _Admission(lambda: _call("factonio_evaluate_arena", arena_id=arena["arena_id"], spawn_judge=True),
-                         "spawn_arena_judge")
+                         "spawn_arena_judge", joined=True)
 
 
 @contextlib.contextmanager
@@ -267,13 +283,13 @@ def _verify_home(*, named: bool = False, **args: Any) -> Iterator[_Admission]:
 
 ADMISSIONS: dict[str, tuple[Callable[[], Any], int]] = {  # each with the number of Cards it creates
     "arena": (lambda: _tool_home("factonio_spawn_arena", "spawn_arena", workstream=WS, request="Pick a policy.",
-                                 candidate_models=TWO_VENDORS, judge_model=arena_suite.GOOGLE_JUDGE), 3),
+                                 candidate_models=TWO_VENDORS, judge_model=arena_suite.GOOGLE_JUDGE, joined=True), 3),
     "deferred judge": (_judge_home, 1),
-    "design": (lambda: _tool_home("factonio_spawn_design", "spawn_design", known=True, workstream=WS, title="Pin"), 1),
+    "design": (lambda: _tool_home("factonio_spawn_design", "spawn_design", known=True, workstream=WS, title="Pin", joined=True), 1),
     "build": (lambda: _tool_home("factonio_spawn_build", "spawn_build", known=True, workstream=WS, title="Pin",
-                                 body="Do it."), 1),
+                                 body="Do it.", joined=True), 1),
     "plan revision": (_revision_home, 1),
-    "define start": (lambda: _tool_home("factonio_start", "start_workstream", joined=True, request="Move it."), 1),
+    "define start": (lambda: _tool_home("factonio_start", "define_start", joined=True, request="Move it."), 1),
     "direct start": (lambda: _tool_home("factonio_start", "start_workstream", joined=True, request="Move it.",
                                         mode="quick"), 1),
     "verify": (_verify_home, 4),
@@ -283,8 +299,8 @@ ADMISSIONS: dict[str, tuple[Callable[[], Any], int]] = {  # each with the number
 
 class TestAdmission(unittest.TestCase):
     def each(self) -> Iterator[tuple[_Admission, int]]:
-        for name, (fixture, count) in ADMISSIONS.items():
-            with self.subTest(admission=name), fixture() as admission:
+        for fixture, count in ADMISSIONS.values():
+            with fixture() as admission:
                 yield admission, count
 
     def assert_admitted(self, admission: _Admission, count: int) -> None:
@@ -305,7 +321,9 @@ class TestAdmission(unittest.TestCase):
         for event in subscribed:
             self.assertEqual((event["board"], event["committed"], event["free"]), (write["board"], before + new, True))
             self.assertIs(event["conn"] is write["conn"], not admission.by_steps)
-            self.assertEqual(event["trail"], write["trail"], "an entry outside the write follows the subscriptions")
+            settles = admission.decision in ("spawn_verify", "spawn_build") or admission.direct_start
+            confirms = ["start_workstream"] if admission.decision == "define_start" else []
+            self.assertEqual(event["trail"], write["trail"] + (["action.settled"] if settles else confirms))
         self.assertEqual(len(_trail(admission.decision)) - rows, 1)
         for card in new:
             self.assertEqual([(sub["platform"], sub["chat_id"]) for sub in _subs(card)], [("tui", KEY)])
@@ -347,26 +365,30 @@ class TestAdmission(unittest.TestCase):
             self.assert_nothing_new(board, before)
             left = len(_trail(admission.decision)) - rows
             self.assertEqual(left, int(admission.joined), "a committed Trail entry is a separate store's")
+            if admission.decision == "define_start":
+                self.assertEqual(_trail("define_start", "start_cancelled", "start_workstream"), ["define_start", "start_cancelled"])
             if admission.decision.startswith("spawn_arena"):
                 arenas = {k: v for k, v in _run_tree().items() if "/arena/" in k}
                 self.assertEqual(arenas, {k: v for k, v in files.items() if "/arena/" in k},
                                  "the new directory is gone and the former manifest is back")
             self.assert_admitted(admission, count)
             if admission.decision == "spawn_verify":
-                from factonio import ledger, trail
+                from factonio import ledger
                 from factonio.verification.review_record import reviews
 
                 [review] = [r for rounds in reviews(ledger.read(WS)).values() for r in rounds]
-                rows = trail.query_decisions_in_append_order(("spawn_verify",), workstream=WS)
-                self.assertEqual(review.opened.data["round_id"], rows[-1]["id"])
+                from tests._recorded import recorded
+                self.assertEqual(review.opened.id, recorded("spawn_verify", WS)[0]["id"])
 
     def test_admission_refused_trail_entry_undoes_only_the_write_it_joins(self) -> None:
         for admission, count in self.each():
             before, board = self.state(), _Board()
-            with _trail_refuses(admission.decision), board.watch(), self.quiet():
+            with _trail_refuses(admission.decision), board.watch():
                 error = admission.error()
             self.assertEqual(_trail(admission.decision), [])
             if admission.joined:
+                if admission.decision in ("spawn_design", "spawn_arena"):
+                    self.assertEqual(error, "state_unknown: injected")
                 self.assertNotEqual(error, "")
                 self.assert_nothing_new(board, before)
                 self.assert_admitted(admission, count)
@@ -380,11 +402,7 @@ class TestAdmission(unittest.TestCase):
                 for card in cards[len(before[0]):]:
                     self.assertEqual([sub["chat_id"] for sub in _subs(card)], [KEY])
             else:
-                self.assertEqual((error, len(_cards()) - len(before[0]), len(board.at("subscribe"))), ("", count, count))
-
-    def quiet(self) -> Any:
-        """The best-effort Trail warning on stderr."""
-        return contextlib.redirect_stderr(io.StringIO())
+                self.fail(f"Unclassified admission: {admission.decision}")
 
     def test_admission_inside_an_open_transaction_is_refused_not_nested(self) -> None:
         for admission, count in self.each():
@@ -392,7 +410,16 @@ class TestAdmission(unittest.TestCase):
             with board.watch(), _already_writing():
                 self.assertIn("already inside a transaction", admission.error())
             self.assert_nothing_new(board, before)
-            self.assertEqual(_trail(admission.decision), [])
+            if admission.direct_start:
+                # The request precedes the board transaction. No Build was delivered.
+                from factonio import ledger
+                [events] = ledger.histories(("request.accepted",)).values()
+                self.assertEqual([e.type for e in events], ["request.accepted", "attempt.started", "action.requested", "action.settled"])
+                [(_, end)] = ledger.attempts(events, "build_card")
+                assert end is not None
+                self.assertEqual(end.data["outcome"], "refused")
+            else:
+                self.assertEqual(_trail(admission.decision), [])
             self.assert_admitted(admission, count)
 
     def test_admission_without_the_host_write_primitive_creates_nothing(self) -> None:
@@ -1317,11 +1344,11 @@ out["first"] = surface()
 for force in (False, True):
     m = discover(force)
 out["again"] = surface()
-out["store"] = str(importlib.import_module(NS + ".trail").trail_db_path())
+out["store"] = str(importlib.import_module(NS + ".ledger").ledger_path())
 '''
 HOOK_ORDER = ["pre_tool_call", "on_kanban_dispatch_tick", "kanban_task_blocked",
-              "kanban_task_completed", "on_kanban_worker_exited", "on_kanban_dispatch_tick", "kanban_task_completed",
-              "kanban_task_blocked", "on_kanban_worker_exited", "kanban_task_completed", "on_kanban_worker_exited",
+              "kanban_task_completed", "on_kanban_worker_exited", "on_kanban_dispatch_tick",
+              "on_kanban_dispatch_tick", "kanban_task_completed", "on_kanban_worker_exited",
               "pre_llm_call", "post_compaction", "post_api_request",
               "kanban_task_blocked", "kanban_task_completed", "on_kanban_dispatch_tick"]
 WORKER_TOOLS = ["factonio_change_gate", "factonio_log_decision", "factonio_request_intervention"]
@@ -1349,7 +1376,7 @@ class TestAuthorityDiscovery(unittest.TestCase):
             with isolated_hermes_home(stores=True) as home:
                 _install(home, copy=copy)
                 out = run_fresh(_DISCOVER + _SURFACE, home=home.parent)
-                self.assertEqual(Path(out.pop("store")), home / "plugin-data" / "factonio" / "trail.db")
+                self.assertEqual(Path(out.pop("store")), home / "plugin-data" / "factonio" / "ledger.db")
                 self.assertEqual(out["first"], out["again"], "rediscovery replaces, never adds")
                 seen[copy] = out["first"]
         self.assertEqual(seen[False], seen[True])
@@ -1370,6 +1397,8 @@ out["gate"] = gate(m, "factonio_land_change", {"repo": "acme/svc", "change_id": 
         for name, worker in (("owner", False), ("factonio", True), ("run", True)):
             with self.subTest(name), isolated_hermes_home(stores=True) as home:
                 _register(home, merge_policy="auto")
+                from factonio import ledger
+                before = ledger.histories(tuple(ledger.TYPES))
                 active = home if name == "run" else home / "profiles" / name
                 active.mkdir(parents=True, exist_ok=True)
                 _install(active)
@@ -1381,7 +1410,7 @@ out["gate"] = gate(m, "factonio_land_change", {"repo": "acme/svc", "change_id": 
                     self.assertEqual([out[k]["error"] for k in ("start", "land")],
                                      ["Unknown tool: factonio_start", "Unknown tool: factonio_land_change"])
                     self.assertIn("refused in the factonio worker profile", out["gate"][0])
-                    self.assertEqual(_trail(), [])
+                    self.assertEqual(ledger.histories(tuple(ledger.TYPES)), before)
                 else:
                     self.assertNotIn("factonio_record_retry_decision", out["tools"])
                     self.assertEqual((len(out["tools"]), out["start"]["ok"], len(_cards())), (23, True, 1), out)

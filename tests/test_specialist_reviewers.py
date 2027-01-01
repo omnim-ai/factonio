@@ -14,7 +14,7 @@ import unittest
 import unittest.mock
 from typing import Any
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_ledger_store, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -290,10 +290,13 @@ class TestBuiltInReadersIgnoreSpecialistCards(unittest.TestCase):
         from factonio.projections import insights
 
         task, runs = _specialist_task(self.TITLES[0])
-        acc = kpi._tally_metric_tasks([task], {"t_spec": runs}, kpi._empty_kanban_metrics("all", None)["totals"])
-        self.assertEqual(acc["verdicts"], {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("code", "behavior")})
-        self.assertNotIn("panel_lanes", acc)  # no panel is assembled from task rows
-        self.assertTrue(all(v["count"] == 0 for v in acc["phase_counts"].values()))
+        with isolated_hermes_home() as home:
+            row = ("t_spec", self.TITLES[0], "done", "spec", '["factonio:verify-specialist"]', 5.0, 6.0, task["body"])
+            acc = kpi.compute_metrics(self._metrics_db(home / "kanban.db", (row,)), range_key="all", workstream="spec")
+        self.assertEqual(acc["verification"], {k: dict.fromkeys(("pass", "reject", "inconclusive"), 0) | {"pass_rate": None}
+                                               for k in ("code", "behavior")})
+        self.assertEqual(acc["verification_panels"]["total"], 0)
+        self.assertTrue(all(v["count"] == 0 for v in acc["phases"].values()))
         kinds = {f.kind for f in insights.card_facts([task], {"t_spec": runs})}
         self.assertFalse(kinds & {"code", "behavior"} or any(k.startswith("phase:") for k in kinds), kinds)
 
@@ -337,13 +340,13 @@ class TestBuiltInReadersIgnoreSpecialistCards(unittest.TestCase):
                 seed_review("ws", dict(code="t_code"), repository="acme/svc", change=1, head=SHA,
                             verdicts=dict(code="pass"), mechanical_checks_receipt=dict(ran=True, ok=True, hooks_ok=True))
             for ws in (None, "ws", "specialist-only-ws"):
-                base = kpi._compute_kanban_metrics(self._metrics_db(db), range_key="all", workstream=ws,
+                base = kpi.compute_metrics(self._metrics_db(db), range_key="all", workstream=ws,
                                                    assignee="factonio", now=100.0)
                 if ws != "specialist-only-ws":
                     self.assertEqual((base["totals"]["cards"], base["verification"]["code"]["pass"]), (2, 1))
                 for name, extra in cases.items():
                     with self.subTest(case=name, workstream=ws):
-                        got = kpi._compute_kanban_metrics(self._metrics_db(db, extra), range_key="all",
+                        got = kpi.compute_metrics(self._metrics_db(db, extra), range_key="all",
                                                           workstream=ws, assignee="factonio", now=100.0)
                         self.assertEqual(got, base, "existing metrics must ignore specialist Cards")
                         with closing(sqlite3.connect(db)) as con:
@@ -358,11 +361,15 @@ class TestBuiltInReadersIgnoreSpecialistCards(unittest.TestCase):
     def test_runtime_and_workstream_readers(self):
         from factonio.metrics import card_summaries
         from factonio.metrics.workstream_summary import core
+        from factonio.metrics.kpi import classify_phase
         from factonio.runtime import otlp_sinks
 
-        task, runs = _specialist_task(self.TITLES[0])
-        facts = otlp_sinks.card_facts(task, runs)
-        self.assertEqual((facts.phase, facts.verdict), ("verify-specialist", ""))
+        task, _ = _specialist_task(self.TITLES[0])
+        self.assertEqual(classify_phase(task), "verify-specialist")
+        with isolated_hermes_home() as home:
+            row = ("t_spec", self.TITLES[0], "done", "spec", '["factonio:verify-specialist"]', 5.0, 6.0, task["body"])
+            self._metrics_db(home / "kanban.db", (row,))
+            self.assertEqual(list(otlp_sinks.export_workstreams("spec")), [])
         card = {"id": "t_spec", "phase": "verify-specialist", "status": "done", "verdict": "reject",
                 "local_target": {"repo": "acme/svc", "branch": "feat/x", "head_sha": SHA}, "pr": None}
         self.assertNotIn(core.norm_phase(card), core.UNIT_PHASES)
@@ -455,7 +462,7 @@ class TestSpecialistsListCli(unittest.TestCase):
             self.assertEqual(view["reviewers"][0]["model"], {"selection": "inherit"})
             self.assertEqual(view["reviewers"][1]["resolved_model"]["model"], "gpt-5")
             self.assertEqual((home / "plugin-data" / "factonio" / "repos.json").read_bytes(), before)
-            self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
+            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
             code, text, _ = self._run("specialists", "list", "acme-svc")
             self.assertEqual(code, 0)
             self.assertIn("sdk-compat (required): SDK compatibility [model inherit: openai/gpt-5-codex", text)
@@ -662,7 +669,7 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
             for argv in (new, ("remove", "acme/svc", "sdk-compat")):
                 self.assertIn("stored specialist policy is invalid", self._set(*argv)[1]["error"])
             self.assertEqual((home / "plugin-data" / "factonio" / "repos.json").read_bytes(), invalid)
-            self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
+            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
             self.assertNotEqual(before, invalid)
 
     def test_a_worker_context_is_refused_before_any_flag_is_read(self):
@@ -684,7 +691,7 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
                 read.assert_not_called()
                 edit.assert_not_called()
             self.assertEqual((home / "plugin-data" / "factonio" / "repos.json").read_bytes(), before)
-            self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
+            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
 
     def test_unavailable_stores_fail_closed_and_roll_back(self):
         from factonio.repos import SpecialistPolicyUnavailableError, write_specialist_policy
@@ -704,7 +711,7 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
             with self.assertRaises(SpecialistPolicyUnavailableError):
                 write_specialist_policy("acme/svc", lambda cur: [], actor="cli")
             self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
-            self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
+            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
 
     def test_an_interrupt_before_the_trail_row_rolls_back_and_still_propagates(self):
         from factonio.repos import SpecialistPolicyUnavailableError, registry, write_specialist_policy
@@ -751,9 +758,9 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
                     self.assertEqual((code, res["ok"]), (1, False), res)
                     self.assertIn("nothing was written", res["error"])
                     self.assertEqual((data / "repos.json").read_bytes(), before)
-                    self.assertFalse((data / "trail.db").exists(), "a refused write appends no success row")
+                    self.assertFalse((data / "ledger.db").exists(), "a refused write appends no success row")
                     self.assertEqual([p.name for p in data.iterdir() if p.name.startswith(".repos.")], [])
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
+            init_ledger_store()
             code, res = self._set(*add)
             self.assertEqual((code, res["changed"]), (0, True), "healthy control: the same edit lands once storage is back")
             self.assertEqual(len(self._rows()), 1)

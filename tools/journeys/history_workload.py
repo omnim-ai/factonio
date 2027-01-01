@@ -275,42 +275,25 @@ def gate_changes() -> dict[str, list[int]]:
     return {ws: sorted(numbers) for ws, numbers in changes.items()}
 
 
-class KeptOpen:
-    """One connection for a whole seed: opening and checking the store again for every row took most of the time."""
-
-    def __init__(self, conn: Any) -> None:
-        self.conn = conn
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.conn, name)
-
-    def close(self) -> None:
-        """The seeder closes it, not each writer."""
-
-
 def seed_trail(names: list[str], count: int, rng: random.Random) -> None:
-    from contextlib import closing
+    from factonio.ledger import checks
     from factonio.trail import log_decision
-    from factonio.trail.store import connect
-    connect(create=True).close()  # the store a Workstream start creates; Trail writers never create it
-    previous = None
+    previous: dict[tuple[str, str], str] = {}
     changes = gate_changes()
-    with closing(connect()) as conn, patch("factonio.trail._connect", new=lambda *_, **__: KeptOpen(conn)):
-        for i in range(count):
-            phase = rng.choices(["gate", "verify", "harness", "build", "merge", "define"],
-                                [54, 22, 7, 7, 4, 6])[0]
-            numbers = changes[names[i % len(names)]]
-            change = numbers[i // len(names) % len(numbers)]
-            decision, result, evidence = trail_content(phase, i, change)
-            if phase == "gate":
-                from factonio.ledger import checks
-                checks.record(names[i % len(names)], {**evidence, "repo": "synthetic/app"}, slug="synthetic-app",
-                              card="", why="Synthetic benchmark history")
-                continue
-            row = log_decision(decision, workstream=names[i % len(names)], repo_slug="synthetic-app", phase=phase,
-                               actor="factonio", why="Synthetic benchmark history", evidence=evidence, result=result,
-                               supersedes_id=previous if i and i % 143 == 0 else None)
-            previous = row["id"]
+    for i in range(count):
+        phase = rng.choices(["gate", "verify", "harness", "build", "merge", "define"], [54, 22, 7, 7, 4, 6])[0]
+        stream = names[i % len(names)]
+        numbers = changes[stream]
+        change = numbers[i // len(names) % len(numbers)]
+        decision, result, evidence = trail_content(phase, i, change)
+        if phase == "gate":
+            checks.record(stream, {**evidence, "repo": "synthetic/app"}, slug="synthetic-app",
+                          card="", why="Synthetic benchmark history")
+            continue
+        row = log_decision(decision, workstream=stream, repo_slug="synthetic-app", phase=phase,
+                           actor="system", why="Synthetic benchmark history", evidence=evidence, result=result,
+                           supersedes_id=previous.get((stream, decision)) if i % 143 == 0 else None)
+        previous[stream, decision] = row["id"]
 
 
 def mutate(change: str) -> dict[str, Any]:
@@ -341,8 +324,8 @@ def mutate(change: str) -> dict[str, Any]:
     if change in ("trail-row", "superseding-row"):
         previous = None
         if change == "superseding-row":
-            with sqlite3.connect(f"{(home / 'plugin-data/factonio/trail.db').as_uri()}?mode=ro", uri=True) as conn:
-                previous = conn.execute("SELECT id FROM decisions ORDER BY ts, id LIMIT 1").fetchone()[0]
+            from factonio import ledger
+            previous = next(e.id for e in ledger.read(row["tenant"]) if e.type == "note.recorded")
         log_decision("Synthetic changed history", workstream=row["tenant"], phase="build", supersedes_id=previous)
     elif change in ("summary", "unrelated-summary"):
         key = row["id"] if change == "summary" else "synthetic-unrelated"
@@ -385,8 +368,12 @@ def seed_config() -> None:
 
 
 def seed(scale: str) -> dict[str, Any]:
+    from factonio import ledger
     from hermes_cli import kanban_db as kb
+    ledger.append("factory", lambda _: [])
     from factonio.config.config import save_repos_store
+    from factonio import ledger
+    ledger.append("factory", lambda _: [])
     save_repos_store({"synthetic-app": {"repo": "synthetic/app", "forge": "github"}})
     expected = dict(SCALES[scale])
     rng = random.Random(20261211)
@@ -396,7 +383,6 @@ def seed(scale: str) -> dict[str, Any]:
     with patch.object(kb, "_new_task_id", side_effect=lambda: f"t_{next(ids):08x}"), \
             patch("uuid.uuid4", side_effect=lambda: uuid.UUID(int=next(ids) << 80)), \
             patch("time.time", new=lambda: 1796990400 + next(clock)), \
-            patch("factonio.trail.decisions.now_iso", return_value=STAMP), \
             patch("factonio.ledger.store.now_iso", return_value=STAMP.replace("+00:00", ".000000Z")), \
             patch("factonio.ledger.store.new_id", side_effect=lambda: f"e_{next(ids):012x}"):
         names = seed_cards(expected, scale, rng)

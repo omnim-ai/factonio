@@ -101,7 +101,7 @@ class RevisionAction:
         repo = self.facts["repository"]
         with plan_approval_lock():
             try:
-                state = facade()._closure_snapshot(self.stream, None, None)[0]
+                state = facade()._closure_snapshot(self.stream, None)[0]
                 if not state["ok"]:
                     return "wait"
                 if state["closed"]:

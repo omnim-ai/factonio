@@ -1639,7 +1639,7 @@ class TestMergeTrailAudit(unittest.TestCase):
             audit = self._audit()
             self.assertEqual(audit["counts"]["gate_loosening"], 1, audit)
             finding = next(f for f in audit["findings"] if f["kind"] == "gate_loosening")
-            self.assertEqual(finding["tokens"], ["allow_patch_continuity"])
+            self.assertEqual((finding["actor"], finding["tokens"]), ("orchestrator", ["allow_patch_continuity"]))
             self.assertEqual(finding["result"], "merged")
 
     def test_explicit_stacked_override_is_flagged(self):
@@ -1656,6 +1656,10 @@ class TestMergeTrailAudit(unittest.TestCase):
             audit = self._audit()
             self.assertFalse(audit["clean"])
             self.assertEqual(audit["counts"]["gate_loosening"], 1, audit)
+            finding = next(f for f in audit["findings"] if f["kind"] == "gate_loosening")
+            self.assertEqual((finding["actor"], finding["tokens"]), ("orchestrator", ["allow_stacked_merge"]))
+            from factonio import trail
+            self.assertIn(finding["decision_id"], [r["id"] for r in trail.query_decisions(signal="attention")])
 
 
 def _timed(name: str, conclusion: Optional[str], status: str, started: Any, completed: Any) -> dict:

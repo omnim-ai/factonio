@@ -22,7 +22,6 @@ setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
 HEAD = "a" * 40
 DATA = ".hermes/plugin-data/factonio"
-DECISIONS, SNAPSHOTS = f"{DATA}/trail.db:decisions", f"{DATA}/trail.db:metric_snapshots"
 SUMMARIES, SUMMARIES_LOCK = f"{DATA}/summaries.db:summaries", f"{DATA}/summaries.db.lock"
 JOBS, EVENTS = "background jobs", "listener events"
 
@@ -32,8 +31,7 @@ PANEL_SCHEMA = {
         "Aggregate a rigor='high' Verification Panel's lanes (read-only from Kanban) into a fail-closed consensus: any "
         "reject -> reject, any inconclusive -> inconclusive, unfinished lanes -> pending, pass only when every lane "
         "passed, Behavior Check included, with Code Checks across >= 2 vendor families. Returns merge_allowed, "
-        "per-Verdict lanes, disagreement_summary and aggregated findings, and records terminal consensus in the "
-        "Decision Trail (trail.db)."),
+        "per-Verdict lanes, disagreement_summary and aggregated findings from the recorded round."),
     "parameters": {"type": "object", "properties": {
         "panel_id": {"type": "string", "description": "Panel id (vp_...) from factonio_spawn_verify."},
         "workstream": {"type": "string",
@@ -43,7 +41,7 @@ PANEL_SCHEMA = {
         "branch": {"type": "string", "description": "Local branch target filter (latest local-branch Verification Panel "
                                                     "when panel_id is omitted)."},
         "record": {"type": "boolean", "default": True,
-                   "description": "Record a terminal consensus as verify_panel_consensus in trail.db."}}}}
+                   "description": "Queue a summary on disagreement; false makes this a read only."}}}}
 ARENA_SCHEMA = {
     "name": "factonio_evaluate_arena",
     "description": (
@@ -77,7 +75,6 @@ DISAGREEMENT = (
     "Panel lanes disagree -- pass: verify-code/anthropic (<split-a>), verify-behavior/unknown (<split-b>); reject: "
     "verify-code/openai (<split-o>). Dissenting evidence: [verify-code/openai (<split-o>)] finding: No auth check; "
     "[verify-code/openai (<split-o>)] limit: load not run.")
-UNRECORDED = {"recorded": False, "decision_id": None, "metrics_snapshot_id": None}
 
 
 def _lanes(panel: str, seq: int, verdicts: tuple[Any, Any, Any], **shared: Any) -> list[dict[str, Any]]:
@@ -100,7 +97,7 @@ def _lanes(panel: str, seq: int, verdicts: tuple[Any, Any, Any], **shared: Any) 
 
 COMMON = {"ok": True, "workstream": "ws-p", "local_target": None, "unit": None, "lane_count": 3, "completed_count": 3,
           "vendors": ["anthropic", "openai"], "distinct_vendor_count": 2, "expected_lane_count": 3,
-          "missing_lane_ids": [], "other_panel_ids": [], **UNRECORDED}
+          "missing_lane_ids": [], "other_panel_ids": []}
 PASSED = {
     **COMMON, "panel_id": "<passed>", "pr": CHANGE_11, "created_at": 100.0, "seq": 3, "consensus": "pass",
     "merge_allowed": True, "reason": "all 3 lanes passed across 2 vendor families",
@@ -299,37 +296,22 @@ class TestPanel(_Case):
         self.same(silent[0], SPLIT)
         self.assertEqual(silent[1], {})
         reply, added = self.call(self.bound({"panel_id": "<split>"}))
-        self.assertEqual(set(added), {DECISIONS, SNAPSHOTS, SUMMARIES, SUMMARIES_LOCK, JOBS})
-        (decision,), (snapshot,), (summary,) = added[DECISIONS], added[SNAPSHOTS], added[SUMMARIES]
-        self.same(reply, {**SPLIT, "recorded": True, "decision_id": decision["id"],
-                          "metrics_snapshot_id": snapshot["id"]})
-        self._recorded(decision, snapshot)
+        self.assertEqual(set(added), {SUMMARIES, SUMMARIES_LOCK, JOBS})
+        (summary,) = added[SUMMARIES]
+        self.same(reply, SPLIT)
+        self._computed()
         self._queued(summary)
         self.assertEqual(added[JOBS], 1)
         for args in ({}, {"record": True}, {"record": "false"}):  # native reads any truthy value as true
             with self.subTest(again=args):
                 reply, added = self.call(self.bound({"panel_id": "<split>", **args}))
-                self.same(reply, {**SPLIT, "decision_id": decision["id"]})
+                self.same(reply, SPLIT)
                 self.assertEqual(added, {JOBS: 1})
         self.assertEqual(self.call(self.bound({"panel_id": "<split>", "record": False})), silent)
 
-    def _recorded(self, decision: dict[str, Any], snapshot: dict[str, Any]) -> None:
-        lanes = [{key: lane[key] for key in ("task_id", "phase", "vendor", "model", "status", "verdict")}
-                 for lane in SPLIT["lanes"]]
-        fingerprint = sorted(self.bound([["<split-a>", "pass"], ["<split-o>", "reject"], ["<split-b>", "pass"]]))
-        self.same({**decision, "evidence_json": json.loads(decision["evidence_json"])}, {
-            "id": decision["id"], "ts": decision["ts"], "workstream": "ws-p", "repo_slug": "acme-svc", "phase": "verify",
-            "card_id": "", "actor": "orchestrator", "decision": "verify_panel_consensus", "why": DISAGREEMENT,
-            "result": "reject", "supersedes_id": None, "evidence_json": {
-                "panel_id": "<split>", "pr_number": 12, "vendors": ["anthropic", "openai"], "lanes": lanes,
-                "lane_fingerprint": fingerprint, "merge_allowed": False, "has_disagreement": True,
-                "disagreement_summary": DISAGREEMENT}})
-        payload = json.loads(snapshot["payload_json"])
-        self.assertEqual([snapshot[key] for key in ("source", "range_key", "repo_slug", "workstream")],
-                         ["panel_consensus", "all", "acme-svc", "ws-p"])
-        self.same(payload["extra"], {"panel_id": "<split>", "consensus": "reject", "pr_number": 12, "branch": None,
-                                     "has_disagreement": True, "decision_id": decision["id"]})
-        self.same(payload["metrics"]["verification_panels"],
+    def _computed(self) -> None:
+        from factonio.metrics import compute_metrics
+        self.same(compute_metrics(self.home / "kanban.db", range_key="all")["verification_panels"],
                   {"total": 3, "pass": 1, "reject": 1, "inconclusive": 0, "pending": 1, "disagreements": 1})
 
     def _queued(self, summary: dict[str, Any]) -> None:
@@ -340,10 +322,9 @@ class TestPanel(_Case):
             "vendors": ["anthropic", "openai"], "pr_number": 12, "branch": None}})
 
     def test_pin_panel_default_record_follows_the_consensus(self) -> None:
-        reply, added = self.call({"change_id": 11})  # agreed: recorded, with nothing to summarize
-        self.assertEqual(set(added), {DECISIONS, SNAPSHOTS})
-        self.same(reply, {**PASSED, "recorded": True, "decision_id": added[DECISIONS][0]["id"],
-                          "metrics_snapshot_id": added[SNAPSHOTS][0]["id"]})
+        reply, added = self.call({"change_id": 11})
+        self.assertEqual(added, {})
+        self.same(reply, PASSED)
         reply, added = self.call({"branch": "feat"})  # unfinished: nothing to record
         self.same(reply, PENDING)
         self.assertEqual(added, {})

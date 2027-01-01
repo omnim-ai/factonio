@@ -49,10 +49,10 @@ class TestReportBuildCharges(unittest.TestCase):
             app = FastAPI()
             app.include_router(router, prefix="/api/plugins/factonio")
             with TestClient(app) as client:
-                cards, metrics, insights = (
-                    client.get("/api/plugins/factonio/" + path).raise_for_status().json()
-                    for path in ("cards?workstream=ws-free", "metrics?range=all", "v2/insights?range=all")
-                )
+                insights = client.get("/api/plugins/factonio/v2/insights?range=all").raise_for_status().json()
+            from factonio.metrics import compute_metrics, thread_cards
+            cards = thread_cards(home / "kanban.db", workstream="ws-free")
+            metrics = compute_metrics(home / "kanban.db", range_key="all")
             unit = cards["workstreams"]["ws-free"]["units"]["search"]
             rework = metrics["rework"]
             tile = next(t for t in insights["tiles"] if t["key"] == "avg_retries")
@@ -99,10 +99,19 @@ def _seed(home: Path, workstream: Optional[str], cards: list[dict[str, Any]]) ->
     build_history(tasks, runs, persist=True)
 
 
+def _metrics(window: str, workstream: str | None = None):
+    from factonio.metrics import compute_metrics, default_kanban_db_path
+    return compute_metrics(default_kanban_db_path(), range_key=window, workstream=workstream)
+
+
+def _units(workstream: str):
+    from factonio.metrics import default_kanban_db_path, thread_cards
+    return thread_cards(default_kanban_db_path(), workstream=workstream)["workstreams"][workstream]["units"]
+
+
 def _get(path: str) -> Any:
     from factonio.projections import memo
-
-    memo.clear()  # these fixtures write without the board events that version a memoized read
+    memo.clear()
     res = _api().get(f"{API}/{path}")
     assert res.status_code == 200, res.text
     return res.json()
@@ -172,14 +181,14 @@ class TestReportedCharges(unittest.TestCase):
             for i, name in enumerate(names):
                 with self.subTest(name):
                     want = cases(0)[name][0]
-                    self.assertEqual(_get(f"cards?workstream=ws-{i}")["workstreams"][f"ws-{i}"]["units"]["search"]["retries"], want)
-                    self.assertEqual(_get(f"metrics?range=all&workstream=ws-{i}")["rework"], _rework(want))
+                    self.assertEqual(_units(f"ws-{i}")["search"]["retries"], want)
+                    self.assertEqual(_metrics("all", f"ws-{i}")["rework"], _rework(want))
                     self.assertEqual(buckets[days[name]], {"retries": want, "units": 1})
             expected = [n for n, _ in cases(0).values()]
             tile = _tile(insights)
             self.assertEqual((tile["numerator"], tile["denominator"], tile["value"]),
                              (sum(expected), len(expected), sum(expected) / len(expected)))
-            self.assertEqual(_get("metrics?range=all")["rework"], _rework(*expected))
+            self.assertEqual(_metrics("all")["rework"], _rework(*expected))
 
     def test_repeated_runs_and_a_creation_tie_change_no_charge(self):
         t = int(time.time()) - 1000
@@ -188,7 +197,7 @@ class TestReportedCharges(unittest.TestCase):
             _seed(home, "ws", [_card("build", t, (t, {}), (t, {})), _card("verify-code", t, (t, "reject"), (t, "pass")),
                                _card("build", t, (t + 1, {}), (t + 2, {}), (t + 3, {})), _card("verify-code", t, (t, "pass")),
                                _card("build", t, (t + 4, {}), body=SELECTED)])
-            self.assertEqual(_get("metrics?range=all")["rework"], _rework(2, runs=2.0))
+            self.assertEqual(_metrics("all")["rework"], _rework(2, runs=2.0))
             tile = _tile(_get("v2/insights?range=all"))
             self.assertEqual((tile["numerator"], tile["denominator"]), (2, 1))
 
@@ -208,15 +217,15 @@ class TestReportPopulations(unittest.TestCase):
     def test_metrics_reads_the_round_before_its_window_and_not_the_spend(self):
         with isolated_hermes_home(stores=True) as home:
             self._history(home, int(time.time()))
-            self.assertEqual(_get("metrics?range=7d&workstream=on-time")["rework"], _rework(0))
-            self.assertEqual(_get("metrics?range=7d&workstream=late")["rework"], _rework(1))
+            self.assertEqual(_metrics("7d", "on-time")["rework"], _rework(0))
+            self.assertEqual(_metrics("7d", "late")["rework"], _rework(1))
             # Delivery counts even before a worker runs; no duration or run is invented.
-            self.assertEqual(_get("metrics?range=7d&workstream=queued")["rework"], _rework(0, runs=None))
-            week = _get("metrics?range=7d")
+            self.assertEqual(_metrics("7d", "queued")["rework"], _rework(0, runs=None))
+            week = _metrics("7d")
             self.assertEqual(week["rework"], _rework(0, 1, 1, 0), "a reassigned Build has its history too")
             self.assertEqual((week["totals"]["cards"], week["phases"]["build"]["count"], week["phases"]["verify-code"]["count"]),
                              (4, 4, 0), "evidence is never counted")
-            self.assertEqual(_get("metrics?range=all")["rework"], _rework(1, 2, 2, 1, runs=round(15 / 11, 2)))
+            self.assertEqual(_metrics("all")["rework"], _rework(1, 2, 2, 1, runs=round(15 / 11, 2)))
 
     def test_insights_dates_a_unit_once_by_its_first_build(self):
         with isolated_hermes_home(stores=True) as home:
@@ -244,7 +253,7 @@ class TestReportPopulations(unittest.TestCase):
             # Two delivered repairs no longer have Cards. Multiple runs alone do not cost Retries.
             for i in (1, 2):
                 seed_build("ws-b", f"removed-{i}", None, repository="acme/web", created=t + i, seq=20 + i)
-            self.assertEqual(_get("metrics?range=all")["rework"], _rework(0, 1, 2, runs=round(6 / 4, 2)))
+            self.assertEqual(_metrics("all")["rework"], _rework(0, 1, 2, runs=round(6 / 4, 2)))
             for repo, want in (("acme-api", (0, 1)), ("acme-web", (3, 2))):
                 tile = _tile(_get(f"v2/insights?range=all&repo={repo}"))
                 self.assertEqual((tile["numerator"], tile["denominator"]), want, repo)
@@ -254,7 +263,7 @@ class TestReportPopulations(unittest.TestCase):
 
         def dump(home: Path) -> list[str]:
             out = []
-            for store in ("kanban.db", "plugin-data/factonio/trail.db"):
+            for store in ("kanban.db", "plugin-data/factonio/ledger.db"):
                 with closing(sqlite3.connect(home / store)) as db:
                     out += list(db.iterdump())
             return out
@@ -276,10 +285,10 @@ class TestReportPopulations(unittest.TestCase):
             now = int(time.time())
             self._history(home, now)
             before, few = dump(home), queries(home)
-            paths = ("metrics?range=7d", "v2/insights?range=30d", "v2/insights?range=30d&performance=1")
-            first = [_get(p) for p in paths]
-            for path, was in zip(paths, first, strict=True):
-                again = _get(path)
+            reads = (lambda: _metrics("7d"), lambda: _get("v2/insights?range=30d"), lambda: _get("v2/insights?range=30d&performance=1"))
+            first = [read() for read in reads]
+            for read, was in zip(reads, first, strict=True):
+                again = read()
                 self.assertEqual([again.get(k) for k in ("rework", "tiles", "buckets")], [was.get(k) for k in ("rework", "tiles", "buckets")])
             self.assertEqual(dump(home), before)
             for n in range(12):
@@ -288,15 +297,16 @@ class TestReportPopulations(unittest.TestCase):
 
     def test_empty_and_refused_requests_answer_as_before(self):
         with isolated_hermes_home(stores=True) as home:
-            self.assertEqual(_get("metrics?range=all")["rework"], _rework(runs=None))
+            self.assertEqual(_metrics("all")["rework"], _rework(runs=None))
             self.assertIsNone(_tile(_get("v2/insights?range=all"))["value"])
-            self.assertEqual(_api().get(f"{API}/metrics?range=24h").status_code, 422)
+            with self.assertRaisesRegex(ValueError, "Unsupported range"):
+                _metrics("24h")
             refused = _api().get(f"{API}/v2/insights?range=90d")
             self.assertEqual((refused.status_code, refused.json()["detail"]["code"]), (422, "invalid_request"))
             (home / "kanban.db").write_bytes(b"not a database, not a database, not a database")
             broken = _api().get(f"{API}/v2/insights?range=all")
             self.assertEqual((broken.status_code, broken.json()["detail"]["code"]), (503, "store_unavailable"))
-            self.assertIsNone(_get("metrics?range=all")["rework"]["total_retries"])
+            self.assertIsNone(_metrics("all")["rework"]["total_retries"])
 
 
 class TestSpecialistBuildCharges(unittest.TestCase):
@@ -304,7 +314,7 @@ class TestSpecialistBuildCharges(unittest.TestCase):
 
     def _reported(self, workstream: str) -> tuple[int, int]:
         """``(Retries, Units)``, the same in both reports."""
-        rework, tile = _get(f"metrics?range=all&workstream={workstream}")["rework"], _tile(_get("v2/insights?range=all"))
+        rework, tile = _metrics("all", workstream)["rework"], _tile(_get("v2/insights?range=all"))
         counted = rework["total_retries"], rework["units_total"]
         self.assertEqual((tile["numerator"], tile["denominator"]), counted)
         self.assertEqual(rework["avg_executions_per_unit"], 1 + counted[0])
@@ -314,7 +324,7 @@ class TestSpecialistBuildCharges(unittest.TestCase):
         reruns.TestSharedRetries._reviewed(self, fx, *verdicts)  # type: ignore[arg-type]
 
     def _spent(self) -> int:
-        return int(_get(f"cards?workstream={reruns.WS}")["workstreams"][reruns.WS]["units"][reruns.UNIT]["retries"])
+        return int(_units(reruns.WS)[reruns.UNIT]["retries"])
 
     def test_a_timely_replacement_frees_the_build_but_costs_one_retry(self):
         for verdicts, charge in ((("reject",), 1), (("reject", "pass"), 0), (("reject", "reject", "pass"), 0), (("reject", "reject"), 1)):
@@ -331,16 +341,16 @@ class TestSpecialistBuildCharges(unittest.TestCase):
             reruns._archive(reruns._build()["task_id"])
             fx.settle(card=fx.tool()["card_id"])
             self.assertEqual(self._reported(reruns.WS), (2, 1))
-        for name, change in (("the round is gone", "DELETE FROM decisions WHERE decision = 'spawn_verify'"),
-                             ("the round is torn", "UPDATE decisions SET evidence_json = '[' WHERE decision = 'spawn_verify'")):
+        for name in ("missing", "torn"):
             with self.subTest(name), reruns.fixture(max_retries=5) as fx:
                 self._review(fx, "reject", "pass")
                 reruns._build()
                 self.assertEqual(self._reported(reruns.WS), (1, 1))
-                with closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as db, db:
-                    for (guard,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
-                        db.execute(f"DROP TRIGGER {guard}")
-                    self.assertEqual(db.execute(change).rowcount, 1)
+                with reruns.damaged_round(name):
+                    from factonio.projections import memo
+                    memo.clear()
+                    self.assertEqual(_api().get(f"{API}/v2/insights?range=all").status_code, 503)
+                    self.assertIsNone(_metrics("all", reruns.WS)["rework"]["total_retries"])
                 self.assertEqual(self._reported(reruns.WS), (1, 1))
 
     def test_the_recorded_answer_outlives_both_cards(self):
@@ -371,7 +381,7 @@ class TestSpecialistBuildCharges(unittest.TestCase):
             self.assertEqual((self._reported(merge_only.WS), merge_only.retries()), ((0, 1), 0))
             from factonio import ledger
             with mock.patch("factonio.verification.retry_charges.replacements", side_effect=ledger.LedgerUnavailable("gone")):
-                unavailable = _get("metrics?range=all")["rework"]
+                unavailable = _metrics("all")["rework"]
                 for field in ("units_total", "total_retries", "first_pass_rate", "avg_retries_per_unit"):
                     self.assertIsNone(unavailable[field], field)
 
@@ -390,8 +400,6 @@ class TestRecoveredEvidence(unittest.TestCase):
 
         def counted(path: str) -> tuple[int, int]:
             payload = client.get(f"{API}/{path}").raise_for_status().json()
-            if path.startswith("metrics"):
-                return payload["rework"]["total_retries"], payload["rework"]["units_total"]
             return _tile(payload)["numerator"], _tile(payload)["denominator"]
 
         for read in reads:
@@ -403,7 +411,9 @@ class TestRecoveredEvidence(unittest.TestCase):
                     with mock.patch(read, side_effect=error) as failed:
                         self.assertEqual(client.get(f"{API}/{first}").status_code, 503)
                     failed.assert_called()
-                    after = [counted(path) for path in (first, other, f"metrics?range=all&workstream={workstream}", first)]
+                    after = [counted(first), counted(other)]
+                    rework = _metrics("all", workstream)["rework"]
+                    after.extend([(rework["total_retries"], rework["units_total"]), counted(first)])
                     expected = (spent, 1)
                     self.assertEqual(after, [expected] * 4)
                     with mock.patch.object(insights, "_read_stores", side_effect=AssertionError("read again")):
@@ -416,11 +426,13 @@ class TestRecoveredEvidence(unittest.TestCase):
             self.assertTrue(reruns._build()["ok"])
             self._recovers(reruns.WS, 1, "factonio.verification.retry_charges.replacements", "factonio.verification.retry_charges.reviews")
 
-    def test_a_board_without_a_trail_is_read_once(self):
+    def test_a_board_with_an_empty_ledger_is_read_once(self):
         from factonio.projections import insights, memo
 
         with isolated_hermes_home(stores=True) as home:
-            (home / "plugin-data" / "factonio" / "trail.db").unlink()
+            from factonio import ledger
+            self.assertEqual(ledger.read("factory"), [])
+            self.assertEqual(list((home / "plugin-data/factonio").glob("*.db")), [ledger.ledger_path()])
             for mode in self.MODES:
                 memo.clear()
                 with self.subTest(mode), mock.patch.object(insights, "_read_stores", wraps=insights._read_stores) as read:

@@ -282,7 +282,7 @@ class TestGuardedResume(unittest.TestCase):
         self.assertEqual(self.mgr.failed_loads(), [])
         _register(self.home)
         self.board = Path(os.path.realpath(self.home / "kanban.db"))
-        self.trail = self.home / "plugin-data" / "factonio" / "trail.db"
+        self.trail = self.home / "plugin-data" / "factonio" / "ledger.db"
         self.cards = 0
 
     # -- fixtures: public Hermes and Factonio operations only --------------------------------------------------------
@@ -812,8 +812,6 @@ class TestGuardedResume(unittest.TestCase):
         self._releases(wait)
 
     def test_trail_locked_before_or_during_the_attempt_is_named_and_a_fresh_attempt_releases(self):
-        from factonio import trail
-
         for during in (False, True):
             with self.subTest(during=during):
                 wait, before = self._wait(), (_digest(self.board), _digest(self.trail))
@@ -824,7 +822,7 @@ class TestGuardedResume(unittest.TestCase):
 
                     if not during:
                         lock()
-                    with trail.best_effort(0), self._host(before=lock if during else None) as calls:
+                    with mock.patch("factonio.ledger.store._WAIT", 0.05), self._host(before=lock if during else None) as calls:
                         self._refuses(wait, "trail_locked")
                 self.assertEqual(calls, [wait.card_id] if during else [])  # one attempt, never retried
                 self.assertEqual((_digest(self.board), _digest(self.trail)), before)
@@ -837,8 +835,10 @@ class TestGuardedResume(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.trail)) as conn, conn:
             conn.execute("PRAGMA writable_schema=ON")
             conn.execute("INSERT INTO sqlite_master VALUES ('table', 'database is locked', 'database is locked', 0, 'CREATE x')")
-        self.assertIn("(database is locked)", str(shell.trail_health(self.trail, write_probe=False)))
-        self._refuses(wait, "trail_unsupported")
+        with contextlib.closing(sqlite3.connect(self.trail)) as conn, self.assertRaisesRegex(
+                sqlite3.DatabaseError, r"\(database is locked\)"):
+            conn.execute("SELECT * FROM events")
+        self._refuses(wait, "ledger_damaged")
 
     def test_guard_fault_unsupported_storage_is_refused_untouched(self):
         faults = {
@@ -867,11 +867,12 @@ class TestGuardedResume(unittest.TestCase):
         finally:
             self.board.write_bytes(sound)
         with contextlib.closing(sqlite3.connect(self.trail)) as conn, conn:
-            conn.execute("UPDATE schema_meta SET value = '4' WHERE key = 'schema_version'")
+            version, = conn.execute("PRAGMA user_version").fetchone()
+            conn.execute(f"PRAGMA user_version={version + 1}")
         self._refuses(wait, "trail_unsupported")
         with contextlib.closing(sqlite3.connect(self.trail)) as conn, conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone(), ("4",))
-            conn.execute("UPDATE schema_meta SET value = '6' WHERE key = 'schema_version'")
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (version + 1,))
+            conn.execute(f"PRAGMA user_version={version}")
         self._releases(wait)
 
     def test_guard_fault_another_hermes_source_is_refused(self):

@@ -40,14 +40,6 @@ EXIT_PASS, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 STATUS_CODE_OK = 1
 WORKSTREAM = "factonio-self-trace"
 REQUIRED_ATTRIBUTES = ("factonio.phase", "factonio.workstream", "service.name")
-# (card id, factonio.phase, Verify verdict) of the synthetic lifecycle, one minute apart (spans sort by card id).
-LIFECYCLE: tuple[tuple[str, str, str], ...] = (
-    ("t_self_1_define", "define", ""),
-    ("t_self_2_build", "build", ""),
-    ("t_self_3_verify", "verify", "pass"),
-    ("t_self_4_land_gate", "land_gate", ""),
-)
-START_S = 1_800_000_000  # 2027-01-15T08:00:00Z
 HEAD_SHA = "0" * 39 + "1"
 
 
@@ -71,33 +63,42 @@ def _land_decision() -> Any:
     return decision
 
 
-def _facts(otlp: types.ModuleType) -> Any:
-    cards = tuple(
-        otlp.CardFacts(card_id=card_id, workstream=WORKSTREAM, phase=phase, status="done", verdict=verdict,
-                       unit="self-trace", rigor="standard", change_id=1, head_sha=HEAD_SHA,
-                       created_at=START_S + 60 * i, started_at=START_S + 60 * i + 1,
-                       completed_at=START_S + 60 * i + 59)
-        for i, (card_id, phase, verdict) in enumerate(LIFECYCLE))
+def _events() -> list[Any]:
+    event = _load("ledger.events").Event
+    events: list[Any] = []
+
+    def add(event_type: str, actor: str, cause: Any = None, **data: Any) -> Any:
+        n = len(events) + 1
+        events.append(event(n, f"e_{n:012x}", WORKSTREAM, n, event_type, 1, f"2027-01-15T08:0{n}:00.000000Z",
+                            actor, cause.id if cause else None, None, data))
+        return events[-1]
+
+    add("request.accepted", "orchestrator", repo="omnim-ai-factonio", repository="omnim-ai/factonio",
+        mode="feature", request="Self trace", title="Self trace")
+    add("plan.submitted", "worker", version=1, units=["self-trace"], criteria=[])
+    build = add("attempt.started", "orchestrator", unit="self-trace", number=1, charge=0)
+    add("attempt.reported", "worker", build, branch="trace", head=HEAD_SHA, change_id=1, unit="self-trace")
+    review = add("round.opened", "orchestrator", head=HEAD_SHA, unit="self-trace", base="main", pr_number=1, lanes=["code"])
+    add("check.reported", "worker", review, lane="code", verdict="pass", findings=[])
     _land_decision()
-    landed = otlp.DecisionFacts(
-        decision_id="d_self_land_change", workstream=WORKSTREAM, decision="land_change",
-        ts="2027-01-15T08:03:30Z", phase="land_gate", result="merged",
-        card_id="t_self_4_land_gate", change_id=1, head_sha=HEAD_SHA)
-    return otlp.WorkstreamFacts(workstream=WORKSTREAM, repo="omnim-ai/factonio", mode="feature", cards=cards,
-                                decisions=(landed,))
+    land = add("action.requested", "orchestrator", kind="land", change_id=1, head=HEAD_SHA)
+    add("action.settled", "system", land, outcome="done", result={"merged": True})
+    return events
 
 
 def build_request() -> dict[str, Any]:
-    """The self-trace ``ExportTraceServiceRequest``: the root span is the Workstream itself (``factonio.phase`` =
-    ``workstream``) and every span is marked OK (an error span refuses)."""
+    """Mark successful spans OK and label the two instantaneous milestones."""
     otlp = _load("metrics.otlp")
     spans = []
-    for span in otlp.project_workstream(_facts(otlp)):
-        if span.error:
-            raise RuntimeError(f"synthetic span {span.name!r} is an error span")
-        if "factonio.phase" not in dict(span.attributes):
-            span = replace(span, attributes=(*span.attributes, ("factonio.phase", "workstream")))
-        spans.append(span)
+    events = _events()
+    phases = {events[0].id: "workstream", events[1].id: "define"}
+    for event_id, group in otlp.event_groups(events, set()):
+        for span in group:
+            if span.error:
+                raise RuntimeError(f"synthetic span {span.name!r} is an error span")
+            if event_id in phases:
+                span = replace(span, attributes=(*span.attributes, ("factonio.phase", phases[event_id])))
+            spans.append(span)
     request: dict[str, Any] = otlp.encode_export_request(spans, service_version=None)
     for scope in request["resourceSpans"][0]["scopeSpans"]:
         for encoded in scope["spans"]:

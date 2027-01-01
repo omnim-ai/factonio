@@ -6,11 +6,15 @@ neither what starts again nor what is still open.
 
 from __future__ import annotations
 
+import sqlite3
 import unittest
+from contextlib import closing
 from typing import Any
 from unittest import mock
 
 from factonio import ledger
+from factonio.ledger import store
+from factonio.orchestrator.pause import listed_states
 from tests._promise_world import REVIEWERS, Work, World, _host, world
 from tests.test_any_finished_card import EVERY_WAY, disturb
 from tests.test_plan_record import tamper
@@ -103,6 +107,37 @@ class TestResuming(RecordCase):
             said = w.owner_types("resume", j.id)
             self.assertNotEqual(said["exit"], 0)
             self.assertIn("recorded no target or head", said["error"])
+
+
+class TestTheListOfPauses(RecordCase):
+    """A list of Workstreams asks for the pause of each row. It reads only the histories that can hold one."""
+
+    def test_it_reads_only_what_was_ever_held(self) -> None:
+        with world() as w:
+            quiet = [w.start(mode="quick", title=f"Quiet {n}") for n in range(3)]
+            held, back = w.start(mode="quick", title="Held"), w.start(mode="quick", title="Back")
+            for j in (held, back):
+                self.assertEqual(w.owner_types("pause", j.id)["exit"], 0)
+            self.assertEqual(w.owner_types("resume", back.id)["exit"], 0)
+            names = [j.id for j in (*quiet, held, back)]
+            with mock.patch.object(store, "_history", wraps=store._history) as read:
+                shown = listed_states(names)
+            self.assertEqual(shown, {**{j.id: False for j in quiet}, held.id: True, back.id: False})
+            self.assertEqual(read.call_count, 2)
+
+    def test_what_cannot_be_read_is_unknown_and_never_running(self) -> None:
+        with world() as w:
+            held, other = w.start(mode="quick", title="Held"), w.start(mode="quick", title="Other")
+            self.assertEqual(w.owner_types("pause", held.id)["exit"], 0)
+            with closing(sqlite3.connect(ledger.ledger_path())) as db, db:
+                guards = db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+                for name, _ in guards:
+                    db.execute(f"DROP TRIGGER {name}")
+                self.assertEqual(db.execute("UPDATE events SET data='{damaged' WHERE stream=? AND json_extract(data, '$.kind')='pause'",
+                                            (held.id,)).rowcount, 1)
+                for _, sql in guards:
+                    db.execute(sql)
+            self.assertEqual(listed_states([held.id, other.id]), {held.id: None, other.id: False})
 
 
 class TestBringingBackFromTheArchive(RecordCase):

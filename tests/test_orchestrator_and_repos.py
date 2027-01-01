@@ -445,7 +445,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
         from factonio.orchestrator import acceptance_file_path, spawn_verification_pair
         from factonio.verification.definition import decode_definition, unit_acceptance_view
         from tests._repo_fixtures import definition, seed_plan
-        from factonio.trail import query_decisions
+        from tests._recorded import recorded
 
         with isolated_hermes_home(stores=True) as home:
             repo = self._repo(home)
@@ -472,7 +472,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 with self.subTest(target=label):
                     ver = spawn_verification_pair("acme/acc", workstream, unit="rows", session_id="s", **kwargs)
                     target = assigned_contract(self, ver, expected, "acceptance_document")
-                    ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
+                    ev = recorded("spawn_verify", workstream)[0]["evidence"]
                     self.assertEqual((ev.get("acceptance_contract"), "acceptance_path" in ev), (True, False))
                     diffs, bbs = self._bodies(ver)
                     self.assertEqual((len(diffs), len(bbs)), (2 if "panel" in label else 1, 1))
@@ -485,7 +485,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
 
     def test_direct_blackbox_only_receives_the_recorded_request(self):
         from factonio.orchestrator import acceptance_file_path, spawn_verification_pair
-        from factonio.trail import query_decisions
+        from tests._recorded import recorded
 
         with isolated_hermes_home(stores=True) as home:
             self._repo(home)
@@ -496,7 +496,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             real.write_text("## Goals\n- real\n", encoding="utf-8")
             baseline = spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
             self.assertNotIn("acceptance_path", baseline)
-            ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
+            ev = recorded("spawn_verify", workstream)[0]["evidence"]
             self.assertNotIn("acceptance_contract", ev)
             request = b"The fixture's change behaves."
             assigned_contract(self, baseline, request, "request")

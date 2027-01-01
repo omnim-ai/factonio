@@ -32,8 +32,8 @@ class UnitBuilds:
     def used(self) -> int:
         return sum(a.start.data["charge"] for a in self.attempts)
 
-    def left(self, limit: int | None, reruns: int | None) -> int | None:
-        return None if limit is None or reruns is None else max(0, limit - self.used - reruns)
+    def left(self, limit: int | None, reruns: int) -> int | None:
+        return None if limit is None else max(0, limit - self.used - reruns)
 
     @property
     def ordinary(self) -> tuple[Attempt, ...]:

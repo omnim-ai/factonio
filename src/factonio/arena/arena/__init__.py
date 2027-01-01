@@ -41,8 +41,8 @@ from ...foundation.store_kanban import (
     resolve_kanban_db_path,
     state_unknown_boundary,
 )
+from ...ledger import New, append
 from ...ledger.observations import assign_design
-from ...trail import record_transition
 from ...foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
 from ...foundation.validators import make_workstream, stamp_token, validate_workstream_slug
 from ...foundation.vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
@@ -375,15 +375,22 @@ def spawn_arena(
                     },
                     admitted=admitted,
                 )
+                judge_task_id = judge_info["task_id"]
+                roster = dict(kind="arena_started", arena_id=arena_id, target=canon_target, repo=slug,
+                              candidates=[{k: c.get(k) for k in ("slot", "vendor", "model", "task_id")} for c in candidates],
+                              judge_task_id=judge_task_id, judge_vendor=judge.get("vendor"), judge_model=judge.get("label"),
+                              judge_cross_vendor=judge["cross_vendor"], strict_cross_vendor=bool(strict_cross_vendor),
+                              panel_source=panel["source"], **(admitted.evidence if admitted else {}))
+                records = []
                 if canon_target == "define":
-                    from ... import ledger
                     board_key = hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
                     accepted = dict(repo=slug, repository=full_repo, title=short_title, request=request_text,
                                     mode="feature", board=board_key, kind="define_arena", arena_id=arena_id,
-                                    card_id=judge_info["task_id"])
-                    ledger.append(workstream, lambda _: [ledger.New("request.accepted", "orchestrator", accepted)])
+                                    card_id=judge_task_id)
+                    records.append(New("request.accepted", "orchestrator", accepted))
+                records.append(New("observation.recorded", "orchestrator", roster))
+                append(workstream, lambda _: records)
             committed = True
-            judge_task_id = judge_info["task_id"]
             # Notify subscriptions open their own (non-nestable) write transaction, so they run
             # after the cards are committed; a failed subscription only reports subscribed=false.
             all_subscribed = subscribe_arena_tasks(
@@ -396,28 +403,6 @@ def spawn_arena(
             shutil.rmtree(arena_dir, ignore_errors=True)
         raise
 
-    record_transition(
-        "spawn_arena",
-        workstream=workstream,
-        repo_slug=slug,
-        phase=canon_target,
-        card_id=judge_task_id or candidates[0]["task_id"],
-        why=f"Arena {arena_id} ({canon_target}) across {', '.join(panel['vendors'])}: {short_title}",
-        evidence={
-            "arena_id": arena_id,
-            "target": canon_target,
-            "candidates": [{k: c.get(k) for k in ("slot", "vendor", "model", "task_id")} for c in candidates],
-            "candidate_task_ids": [c["task_id"] for c in candidates],
-            "judge_task_id": judge_task_id,
-            "judge_vendor": judge.get("vendor"),
-            "judge_model": judge.get("label"),
-            "judge_cross_vendor": judge["cross_vendor"],
-            "strict_cross_vendor": bool(strict_cross_vendor),
-            "panel_source": panel["source"],
-            **(admitted.evidence if admitted else {}),
-        },
-        result="spawned",
-    )
     _notify_spawned({
         "repo_slug": slug, "workstream": workstream, "new_workstream": not str(workstream_arg or "").strip(),
         "target": canon_target, "title": short_title, "request": request_text,
@@ -569,7 +554,7 @@ def _judge_canonical(manifest: dict[str, Any], workstream: str, admitted: Option
     return {"canonical": canonical, "canonical_baseline": _canonical_baseline(canonical_artifact_path(workstream, "design", canonical))}
 
 
-def _bind_judge(target: str, stream: str, aid: str, judge_id: str) -> None:
+def _bind_judge(target: str, stream: str, aid: str, judge_id: str, judge: dict[str, Any], strict: bool) -> None:
     from ... import ledger
     from ...ledger.plans import governing_plan
 
@@ -577,7 +562,8 @@ def _bind_judge(target: str, stream: str, aid: str, judge_id: str) -> None:
         current = governing_plan(events).request
         if not current or current.data.get("arena_id") != aid:
             raise ValueError("A newer plan was requested.")
-        return [ledger.New("observation.recorded", "system", {"kind": "arena_judge", "card_id": judge_id}, cause=current.id)]
+        facts = dict(kind="arena_judge", card_id=judge_id, judge_model=judge["label"], strict_cross_vendor=strict)
+        return [ledger.New("observation.recorded", "system", facts, cause=current.id)]
 
     if target == "define":
         ledger.append(stream, bind)
@@ -644,7 +630,7 @@ def _spawn_judge_card_txn(
                         **(_judge_canonical(manifest, arena_workstream, admitted) if target == "design" else {}),
                     }
                     _write_json_atomic(manifest_path, updated_manifest)
-                    _bind_judge(target, arena_workstream, aid, judge_id)
+                    _bind_judge(target, arena_workstream, aid, judge_id, judge, effective_strict)
             committed = True
             created = existing is None
             if created:
@@ -712,26 +698,13 @@ def _maybe_spawn_deferred_judge(
             "spawned": False,
             "advisories": [f"Judge card {judge_id} already exists; not spawning another."],
         }
-    record_transition(
-        "spawn_arena_judge",
-        workstream=arena_workstream,
-        repo_slug=str(repo["slug"]),
-        phase=target,
-        card_id=judge_id,
-        why=f"Arena {aid} judge spawned on demand",
-        evidence={
-            "arena_id": aid,
-            "judge_task_id": judge_id,
-            "candidate_task_ids": ids,
-            "judge_vendor": judge.get("vendor"),
-            "judge_model": judge.get("label"),
-            "judge_source": judge.get("source"),
-            "judge_cross_vendor": judge["cross_vendor"],
-            "strict_cross_vendor": effective_strict,
-            **(admitted.evidence if admitted else {}),
-        },
-        result="spawned",
-    )
+    # Define already bound the judge to its accepted request inside the transaction.
+    if target != "define":
+        facts = dict(kind="arena_judge_started", arena_id=aid, repo=repo["slug"], target=target, judge_task_id=judge_id,
+                     candidate_task_ids=ids, judge_vendor=judge.get("vendor"), judge_model=judge.get("label"),
+                     judge_cross_vendor=judge["cross_vendor"], strict_cross_vendor=effective_strict,
+                     **(admitted.evidence if admitted else {}))
+        append(arena_workstream, lambda _: [New("observation.recorded", "orchestrator", facts)])
     _notify_spawned({
         "repo_slug": str(repo["slug"]), "workstream": arena_workstream, "new_workstream": False, "target": target,
         "title": str(manifest.get("title") or "arena"), "request": str(manifest.get("request") or ""),

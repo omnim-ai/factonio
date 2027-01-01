@@ -1680,7 +1680,8 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
             "`factonio:build`", "`factonio:verify-code`", "`factonio:verify-behavior`",
             "`[build]`", "`[verify:code]`", "`[verify:behavior]`", "`factonio_build`", "`factonio_spawn_build`",
             "`verify_code_task_id` / `verify_behavior_task_id` / `code_model` / `behavior_model`",
-            "historical `trail.db` rows", "Historical read compatibility (read-only)", "`default_max_fix_rounds`", "`factonio_implement`",
+            "history starts with the switch", "archived read-only, not read", "Historical read compatibility (read-only)",
+            "`default_max_fix_rounds`", "`factonio_implement`",
         ))]
         arch = "\n".join(docs[rel] for rel in docs if rel.startswith("docs/architecture/"))
         if arch:
@@ -1839,7 +1840,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             sys.path.pop(0)
         guide = self._read("docs/cli-and-tools.md")
         routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
-        self.assertEqual((len(routes), routes.count(("get", "/v2/questions/{question_id}"))), (51, 1))
+        self.assertEqual((len(routes), routes.count(("get", "/v2/questions/{question_id}"))), (45, 1))
         self.assertFalse(set(routes) & {("post", "/countersign"), ("post", "/v2/inbox/{item_id}/rejection")})
         for verb, path in routes:
             self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
@@ -1877,7 +1878,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         )
         body = readme.split(f"## {sec}", 1)[1].split("\n## ", 1)[0]
         for phrase in ("`git`", "`gh`", "`claude`", "`approvals.mode: off`", "`hermes factonio init`",
-                       "--apply-config", "<HERMES_HOME>/plugin-data/factonio/", "repos.json", "runs/", "trail.db"):
+                       "--apply-config", "<HERMES_HOME>/plugin-data/factonio/", "repos.json", "runs/", "ledger.db"):
             self.assertIn(phrase, body)
 
 

@@ -201,11 +201,14 @@ class TestStartWorkstreamBug(unittest.TestCase):
 class TestSpawnImplementationRepro(unittest.TestCase):
     def test_omitted_when_repro_dir_absent_or_empty(self):
         from factonio.config.config import repro_dir_path
+        from factonio.trail import query_decisions
 
         with isolated_hermes_home(stores=True) as home:
             _started(home)
             res = _spawn()
             self.assertEqual((res["repro_linked"], res["repro_dir"]), (False, None))
+            [attempt] = [row for row in query_decisions(card_id=res["task_id"]) if row["type"] == "attempt.started"]
+            self.assertIs(attempt["evidence"]["repro_linked"], False)
             self.assertNotIn(REPRO_HEADING, _task(res["task_id"]).body)
             repro = repro_dir_path(WORKSTREAM)
             repro.mkdir()
@@ -237,8 +240,8 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             barrier = body.split("## Information Barrier", 1)[1]
             self.assertIn(f"`{repro}`", barrier)
             self.assertIn("Do not search for or read any `holdout/` files.", barrier)
-            row = query_decisions(card_id=res["task_id"])[0]
-            self.assertTrue(row["evidence"]["repro_linked"])
+            [attempt] = [row for row in query_decisions(card_id=res["task_id"]) if row["type"] == "attempt.started"]
+            self.assertIs(attempt["evidence"]["repro_linked"], True)
 
     def test_explicit_repro_test_path_and_cap(self):
         with isolated_hermes_home(stores=True) as home:

@@ -183,10 +183,9 @@ class TestPanelRead(_Reads):
     def test_panel_read_of_a_split_is_silent_where_native_records(self) -> None:
         with attempts() as seen:
             _, added = self.call(self.bound({"panel_id": "<split>"}))
-        self.assertEqual(set(added), {pins.DECISIONS, pins.SNAPSHOTS, pins.SUMMARIES, pins.SUMMARIES_LOCK, pins.JOBS})
+        self.assertEqual(set(added), {pins.SUMMARIES, pins.SUMMARIES_LOCK, pins.JOBS})
         self.assertIn("BEGIN IMMEDIATE", seen)
-        for table in ("decisions", "metric_snapshots", "summaries"):
-            self.assertIn(f"sql {sqlite3.SQLITE_INSERT} {table} None", seen)
+        self.assertIn(f"sql {sqlite3.SQLITE_INSERT} summaries None", seen)
         self.assertTrue([attempt for attempt in seen if attempt.endswith("summaries.db.lock")], seen)
         self.assertEqual(self.compared({"panel_id": "<split>", "record": False}, pins.SPLIT), {})
 

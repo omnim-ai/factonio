@@ -56,7 +56,7 @@ def _print_panel(res: dict[str, Any]) -> None:
     for finding in (res.get("findings") or [])[:20]:
         print(f"  Finding [{finding['lane']}]: {finding['item']}")
     if res.get("recorded"):
-        print(f"  Recorded verify_panel_consensus {res.get('decision_id')} in trail.db")
+        print(f"  Recorded verify_panel_consensus {res.get('decision_id')} in the Decision Trail")
 
 
 def _panel_member_text(entry: Mapping[str, Any]) -> str:
@@ -379,7 +379,7 @@ def build_panel_parser(p: Any) -> Any:
     p.add_argument(
         "--record",
         action="store_true",
-        help="Record a terminal consensus as verify_panel_consensus in trail.db.",
+        help="Record a terminal consensus as verify_panel_consensus in the Decision Trail.",
     )
     return p
 

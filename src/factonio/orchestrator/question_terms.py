@@ -1,0 +1,39 @@
+"""Validate the question and choices offered by an orchestrator."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from ..foundation.vocabulary import is_utf8_text
+from ..ledger.events import stored_text
+from ..ledger.questions import FIELDS
+
+
+def text(value: Any, field: str) -> str:
+    if not is_utf8_text(value) or not value.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
+        raise ValueError(f"{field} needs nonempty text without control characters.")
+    return stored_text(value.strip(), "orchestrator")
+
+
+def terms(args: dict[str, Any]) -> dict[str, Any]:
+    if args.keys() - {"workstream", *FIELDS}:
+        raise ValueError("Give only the Workstream and the terms of the question.")
+    options = args.get("options")
+    if not isinstance(options, list) or len(options) < 2:
+        raise ValueError("Give at least two options.")
+    offered, ids = [], set()
+    for item in options:
+        if not isinstance(item, dict) or item.keys() != {"id", "label", "consequence"}:
+            raise ValueError("Options need an id, label and consequence.")
+        option = {k: text(v, f"options: {k}") for k, v in item.items()}
+        key = option["id"]
+        if key != item["id"] or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", key) or key in ids:
+            raise ValueError("Options need distinct, short ids made of letters, digits, dots, underscores or hyphens.")
+        ids.add(key)
+        offered.append(option)
+    if not isinstance(args.get("recommended"), str) or args["recommended"] not in ids:
+        raise ValueError("Recommended must be one of the offered option ids.")
+    return {"question": text(args.get("question"), "question"), "why": text(args.get("why"), "why"),
+            "options": offered, "recommended": args["recommended"],
+            "blocks": text(args["blocks"], "blocks") if "blocks" in args else ""}

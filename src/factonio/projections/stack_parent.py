@@ -24,10 +24,10 @@ from ..repos.forge import change_url, repo_forge_id
 from ..trail import is_gate_snapshot_due, merged_prs_from_trail
 from ..trail.live_progress import canonical_repo_key
 from ..verification.panel_parts.stamps import card_header_block, classify_phase
-from .watermark import StoreChangedError, open_trail
+from .watermark import StoreChangedError, open_ledger_snapshot
 
 SENTENCE = "Its Build passed. It's stacked on {ref}, which hasn't landed yet."
-READ_ATTEMPTS = 3  # an idle `trail.db` written under an immutable read is re-read, then unclear
+READ_ATTEMPTS = 3  # retry a changed snapshot, then report unknown
 
 _REPO_LINE_RE = re.compile(r"- Repository: `([^`]+)`(?: \(`[^`]+`\))?")
 _STACK_LINE_RE = re.compile(r"- Stack parent Change: `([^`#]+)#([1-9][0-9]*)`")
@@ -179,11 +179,11 @@ def _landed(parents: Mapping[tuple[str, int], str]) -> Optional[set[tuple[Option
     aliases = {name.lower(): path for (path, _), slug in parents.items() for name in (slug, path)}
     for _ in range(READ_ATTEMPTS):
         try:
-            with open_trail(True) as conn:
+            with open_ledger_snapshot() as conn:
                 if conn is None:
                     return None
                 found = merged_prs_from_trail([_READS], card_prs_by_workstream={_READS: list(parents)},
-                                              repo_aliases=aliases, conn=conn)
+                                              repo_aliases=aliases)
             return {(str(m["repo"]).lower() if m["repo"] else None, m["number"]) for m in found.get(_READS, ())}
         except StoreChangedError:
             continue

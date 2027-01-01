@@ -53,8 +53,8 @@ def mount(router: APIRouter, reviewed: Any, mark: Callable[..., dict[str, Any]],
         if not reviewed.is_served(review, entries):
             raise v2_error(409, "conflict", _done.CONFLICT)
 
-        def differs(entry: dict[str, Any], tconn: Any, cards: Any) -> Optional[tuple[str, str]]:
-            verdict: Optional[tuple[str, str]] = _done.judge(entry, reviewed.standing(entry["workstream"], trail_conn=tconn), _pins.cards_digest(cards))
+        def differs(entry: dict[str, Any], cards: Any) -> Optional[tuple[str, str]]:
+            verdict: Optional[tuple[str, str]] = _done.judge(entry, reviewed.standing(entry["workstream"]), _pins.cards_digest(cards))
             return verdict
 
         def repeated(name: str) -> tuple[str, Optional[str], Optional[str]]:

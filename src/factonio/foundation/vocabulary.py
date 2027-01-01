@@ -56,7 +56,7 @@ DEFERRED_CRITERIA_CONTRACT = (
     "is deferred_criteria; omit it or send [] when nothing is deferred")
 # Mechanical Verification states (overall, Mechanical Checks, formal spec and CI sub-gates).
 MECHANICAL_VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
-# Live Mechanical Verification progress (`GET /cards` wire contract): check_groups, their states and per-hook statuses.
+# Live Mechanical Verification progress (Card projection): check_groups, their states and per-hook statuses.
 MECHANICAL_CHECK_GROUPS: tuple[str, ...] = ("harness", "formal", "ci")
 MECHANICAL_CHECK_STATES: tuple[str, ...] = ("queued", "running", "pass", "fail", "pending", "skipped")
 MECHANICAL_HOOK_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "fail")
@@ -72,11 +72,11 @@ MECHANICAL_VERIFY_DECISION = "mechanical_verify"
 MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION,)
 # Evidence schema of an owner's exact acceptance of a weakened journey check.
 JOURNEY_ACCEPTANCE_SCHEMA_VERSION = 1
-# `trail.db` decision names of an owner's Workstream pause / resume (reserved); the latest of the two is authoritative.
+# Reserved Decision Trail names for an owner's Workstream pause / resume; the latest of the two is authoritative.
 PAUSE_WORKSTREAM_DECISION = "pause"
 RESUME_WORKSTREAM_DECISION = "resume"
 WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME_WORKSTREAM_DECISION)
-# `trail.db` decision name of the board a Workstream's first Card was created on, when no start entry recorded one
+# Decision Trail name for the board a Workstream's first Card was created on, when no start entry recorded one
 # (reserved); with ``start_workstream`` these are the origin rows naming the one board a Workstream lives on.
 WORKSTREAM_BOARD_DECISION = "workstream_board"
 ORIGIN_DECISIONS: tuple[str, ...] = ("start_workstream", WORKSTREAM_BOARD_DECISION)
@@ -137,13 +137,16 @@ CAPABILITY_CATEGORIES: tuple[str, ...] = (
 # Schema v1 hook kinds that schema v2 refuses on live manifests (decision d_878d99b03add).
 DEPRECATED_HOOK_KINDS: frozenset[str] = frozenset({"invariant"})
 
-# Every `trail.db` decision phase a human (or tool) may record.
+# Every Decision Trail phase a human (or tool) may record.
 TRAIL_PHASES: tuple[str, ...] = (
     "define", "design", "build", "verify", "publish", "gate", "merge", "intake", "harness", "eval",
     "escape", "watchdog", "retro",
 )
 TRAIL_SIGNALS: tuple[str, ...] = ("all", "key", "attention")
-AUDIT_FINDING_KINDS: tuple[str, ...] = ("missing_evidence", "weak_evidence", "unclosed_escalation", "gate_loosening")
+AUDIT_FINDING_KINDS: tuple[str, ...] = (
+    "missing_evidence", "weak_evidence", "unclosed_escalation", "gate_loosening",
+    "unsettled_action", "orphan_answer", "missing_report", "damaged_record",
+)
 # Evidence keys that name a verifiable artifact: one closes `weak_evidence`, and an evidence draft proposes only these.
 ARTIFACT_KEYS: tuple[str, ...] = (
     "change_id", "pr_number", "head_sha", "commit", "patch_id", "command", "proof", "proof_command", "repro",
@@ -186,8 +189,8 @@ SPECIALIST_PHASE = "verify-specialist"
 ASSESS_PHASE = "assess"
 
 # --- GLOSSARY.md read-compatibility ----------------------------------------------------------------
-# Writers emit the canonical names (`build`, `verify-code`, `verify-behavior`); historical `kanban.db` /
-# `trail.db` spellings (`implement`, `verify-diff`, `verify-blackbox`) are accepted on read and normalized.
+# Writers emit the canonical names (`build`, `verify-code`, `verify-behavior`); historical Card and receipt
+# spellings (`implement`, `verify-diff`, `verify-blackbox`) are accepted on read and normalized.
 PHASE_ALIASES: dict[str, str] = {"implement": "build"}
 # Card / eval phases: every canonical key plus legacy and separator spellings.
 CARD_PHASES: tuple[str, ...] = (
@@ -286,7 +289,7 @@ def normalize_verify_subphase_keys(subphase: Any) -> tuple[str, ...]:
 
 
 def normalize_trail_phase(phase: Any) -> str:
-    """`trail.db` decision phase (`TRAIL_PHASES`, or historical ``implement``) -> the canonical key; ``ValueError``
+    """Decision Trail phase (`TRAIL_PHASES`, or historical ``implement``) -> the canonical key; ``ValueError``
     otherwise."""
     key = _phase_key(phase, "phase")
     key = TRAIL_PHASE_ALIASES.get(key, key)
@@ -318,7 +321,7 @@ INCONCLUSIVE_VERDICTS: frozenset[str] = frozenset({"inconclusive"})
 # or the zero-LLM Mechanical Checks receipt alone.
 BEHAVIOR_CHECK_MODE_FULL = "full"
 BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY = "mechanical_only"
-# Every Mechanical-Checks-only value a reader accepts: canonical, then the historical pre-rename `trail.db` value.
+# Every Mechanical-Checks-only value a reader accepts: canonical, then the pre-rename value.
 BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY: tuple[str, ...] = (BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, "layer_a_deterministic")
 # Boolean sub-flags of a Mechanical Checks receipt (`harness.run_mechanical_checks`); any other `*_ok` key is one too.
 MECHANICAL_CHECK_BOOL_FLAGS: frozenset[str] = frozenset({
@@ -692,7 +695,7 @@ def is_public_hook_name(value: Any) -> bool:
     """A display-safe hook name: non-empty, unpadded, printable UTF-8 text that never looks like a filesystem path.
 
     Fail closed: control and format characters, unpaired surrogates, ``/``, ``\\`` and ``..`` are rejected, so a
-    POSIX or Windows filesystem path never reaches the Decision Trail or `GET /cards`."""
+    POSIX or Windows filesystem path never reaches the Decision Trail or the Card projection."""
     return (is_utf8_text(value) and value != "" and value == value.strip() and value.isprintable()
             and not any(marker in value for marker in ("/", "\\", "..")))
 
@@ -739,7 +742,7 @@ def stored_text(value: Any) -> str:
 HOST_PATH_RE = re.compile(
     r"(?:^|[\s\"'=(\[:,])(?:/[\w.~-]|~/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data", re.IGNORECASE,
 )
-# Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /cards`` survive.
+# Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /status`` survive.
 _HOST_PATH_START_RE = re.compile(r"(?:/|~/|~\\|[A-Za-z]:[\\/])")
 _HOST_PATH_MARKER_RE = re.compile(r"\.hermes|hermes_home|hermes-home|plugin-data", re.IGNORECASE)
 # The path of a URI without an authority (``sqlite:///home/...``) counts; ``https://b.example/home/x`` does not.
@@ -788,9 +791,9 @@ def is_host_path_token(token: str, *, prose: bool = False) -> bool:
 def scrub_host_paths(value: Any) -> Any:
     """``value`` with every dict entry / list element whose string value `is_host_path_value` omitted, at any depth."""
     if isinstance(value, Mapping):
-        return {k: scrub_host_paths(v) for k, v in value.items() if not is_host_path_value(v)}
+        return {k: scrub_host_paths(v) for k, v in value.items() if v != REDACTED_PATH and not is_host_path_value(v)}
     if isinstance(value, (list, tuple)):
-        return [scrub_host_paths(v) for v in value if not is_host_path_value(v)]
+        return [scrub_host_paths(v) for v in value if v != REDACTED_PATH and not is_host_path_value(v)]
     return value
 
 
@@ -927,8 +930,7 @@ def norm_token_text(text: str) -> str:
 def scrub_loosening_hints(why: str, fallback: str) -> str:
     """Drop clauses that merely *mention* a gate-loosening knob (e.g. a refusal's override hint).
 
-    `trail.audit_trail_evidence` flags `GATE_LOOSENING_TOKENS` anywhere in `why`; real overrides are
-    recorded in `evidence`, so a hint in refusal prose would be a permanent false positive.
+    Keep refusal hints out of summaries. Only structured evidence identifies a real override.
     """
     tokens = [norm_token_text(t) for t in GATE_LOOSENING_TOKENS]
     clauses = re.split(r"\s*;\s*|,\s+or\s+", why)
@@ -940,7 +942,7 @@ class StateUnknown(Exception):
     """``state_unknown``: a store (the board or the Decision Trail) or a Workstream's history cannot be established, so
     nothing was created or decided. Every surface renders it as ``{ok: false, workstream, blocked_by: "state_unknown",
     error}``; the stores raise it themselves, as their own failure type (`store_kanban.CardStateUnknown`, a refused
-    Card, and `trail.store.TrailUnavailable`, a ``sqlite3.OperationalError``)."""
+    Card, and `trail.common.TrailUnavailable`, a ``sqlite3.OperationalError``)."""
 
     blocked_by = "state_unknown"
 

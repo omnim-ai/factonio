@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -898,11 +898,8 @@ class TestMechanicalReceiptsInTrailOrder(unittest.TestCase):
 
         with isolated_hermes_home(fresh=True):
             self.assertEqual(mechanical_receipts(WS), [])
-            for bad in ((), ("",), (" ",), ("mechanical_verify", 7)):
-                with self.assertRaisesRegex(ValueError, "decisions must be non-empty strings"):
-                    trail.query_decisions_in_append_order(bad, workstream=WS)  # type: ignore[arg-type]  # bad input
-            self.assertFalse(trail.trail_db_path().exists())
-            init_trail_store()
+            from factonio.ledger import ledger_path
+            self.assertFalse(ledger_path().exists())
             from tests._repo_fixtures import seed_checks
             seed_checks("other-ws", {"status": "fail"})
             trail.log_decision("spawn_build", workstream=WS, why="x")
@@ -1198,7 +1195,7 @@ def nc_reverified(*marks: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 def nc_fix_row(*tokens: Any, unit: Optional[str] = "u1", fix: Any = "rewrote the scenario", **over: Any) -> dict[str, Any]:
     evidence = {**({"unit": unit} if unit is not None else {}), "resolves": list(tokens), "fix": fix}
-    return {"id": "d_fix", "decision": "verification_fix", "evidence": {**evidence, **over}}
+    return {"id": "e_fix", "kind": "verification_fix", "evidence": {**evidence, **over}}
 
 
 class TestNonCodeOnly(unittest.TestCase):
@@ -1325,7 +1322,7 @@ class TestFixRecords(unittest.TestCase):
                          {"t_b1#1@t_b2", "t_b1#1@t_b3 "})
         for row in (nc_fix_row("t_b1#1@t_b2", fix=" "), nc_fix_row("t_b1#1@t_b2", fix=None),
                     nc_fix_row("t_b1#1@t_b2", unit="u2"), nc_fix_row("t_b1#1@t_b2", unit=None),
-                    nc_fix_row(resolves="t_b1#1@t_b2"), {**nc_fix_row("t_b1#1@t_b2"), "decision": "note"},
+                    nc_fix_row(resolves="t_b1#1@t_b2"), {**nc_fix_row("t_b1#1@t_b2"), "kind": "note"},
                     {"decision": "verification_fix", "evidence": "{}"}, "row"):
             with self.subTest(row=row):
                 self.assertEqual(fl.resolved_recurrences([row], "u1"), frozenset())
@@ -1628,31 +1625,6 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                          f"{fl.WITHHELD_SENSITIVE} GET /cards, src/a.py:3, a..b, $PWD/src, {SHA1}")
         for long in ("a-b.://" * 30000, "tokentoken" * 30000, "x/.." * 50000, "eyJ" * 70000):  # linear, never stuck
             self.assertLessEqual(len(fl._barrier(long)), len(long))
-
-    def test_retry_evidence_run_seen_reads_only_board_run_ids_and_timestamps(self):
-        from factonio.verification.rounds import run_seen
-
-        sel, old, older, unended = {"id": 9, "ended_at": 110}, {"id": 5, "ended_at": 105}, {"id": 3, "ended_at": 103}, {}
-        cases = [((sel, [], {}), ("bound", None)), ((sel, [older, old], {"created_at": 111, "id": 12}), ("bound", None)),
-                 ((sel, [older, old], {"created_at": 106, "id": 12}), ("earlier", old)),
-                 ((sel, [older, old], {"created_at": 104, "id": 12}), ("earlier", older)),
-                 ((sel, [older, old, unended], {"created_at": 103, "id": 12}), ("earlier", None)),
-                 ((sel, [older, old], {"created_at": 120, "id": 7}), ("earlier", old)),  # its own run started first
-                 ((sel, [old], {"created_at": 110, "id": 12}), ("unknown", None)),  # a tie decides nothing
-                 ((sel, [old], {"id": 12}), ("unknown", None)), (({"id": 9}, [old], {"created_at": 120}), ("unknown", None)),
-                 (({"id": 9, "ended_at": True}, [old], {"created_at": 120}), ("unknown", None)),
-                 (({"id": 9, "ended_at": float("nan")}, [old], {"created_at": 120}), ("unknown", None)),
-                 (({"id": "9", "ended_at": 110}, [old], {"created_at": 120, "id": 7}), ("bound", None)),
-                 ((sel, [old, unended], {"created_at": 120.5, "id": None}), ("bound", None)),
-                 ((sel, [{"id": 5}], {"created_at": 120, "id": 7}), ("earlier", {"id": 5})),  # no timestamps: by id
-                 ((sel, [{"id": 4}, {"id": 5}], {"id": 7}), ("earlier", None)), ((sel, [{"id": 8}], {"id": 7}), ("earlier", None))]
-        cases += [((sel, [older, old], {"created_at": 105, "id": 12}), ("earlier", None)),  # a tied end: ambiguous
-                  ((sel, [older, unended], {"created_at": 106, "id": 12}), ("earlier", None))]  # a missing end too
-        for args, expected in cases:
-            with self.subTest(args=args):
-                self.assertEqual(run_seen(*args, lambda runs: runs[-1]), expected)
-        govern = run_seen(sel, [older, old], {"created_at": 106, "id": 12}, lambda runs: runs[0])
-        self.assertEqual(govern, ("earlier", older))  # the Card's selection rule picks among what was there
 
     def _rerun(self, lane: str, *, ended: Any = 110, reporter_run: Any = 7, hidden: tuple[str, ...] = ()
                ) -> dict[str, Any]:

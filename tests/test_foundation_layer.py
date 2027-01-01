@@ -48,6 +48,7 @@ class TestVocabulary(unittest.TestCase):
         from factonio.config import config
         from factonio.evals import eval_skills
         from factonio import harness, repos, trail
+        from factonio.trail import closure_marks
         from factonio.repos import issues
         from factonio.foundation import vocabulary
 
@@ -69,7 +70,7 @@ class TestVocabulary(unittest.TestCase):
             (trail._GATE_LOOSENING_TOKENS, vocabulary.GATE_LOOSENING_TOKENS),
             (trail.scrub_public, vocabulary.scrub_public),
             (trail.contains_holdout_reference, vocabulary.contains_holdout_reference),
-            (trail._parse_iso, vocabulary.parse_iso),
+            (closure_marks.parse_iso, vocabulary.parse_iso),
         ]
         for legacy, canonical in pairs:
             self.assertIs(legacy, canonical)
@@ -1060,7 +1061,7 @@ class TestVerificationExtract(unittest.TestCase):
             from tests._repo_fixtures import seed_build
             for i in (0, n - 1):
                 seed_build("ten", f"t{i}", "one", repository="acme/api", created=int(now - 100), seq=i + 1)
-            result = compute_metrics(db, range_key="all", trail_db=home / "trail.db", now=now)
+            result = compute_metrics(db, range_key="all", now=now)
             self.assertEqual(result["rework"]["total_retries"], 1)
             self.assertEqual(result["phases"]["build"]["median_seconds"], 30.0)
         self.assertEqual(result["phases"]["build"]["count"], n)
@@ -1195,11 +1196,12 @@ class TestNamedRowId(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            named = trail.new_decision_id()
+            from factonio import ledger
+            named = ledger.new_id()
             row, status = trail.log_decision_once("note", existing=lambda conn: None, why="named", row_id=named)
             self.assertEqual((row["id"], status), (named, "written"))
-            for bad in ("", " d_0123456789ab", "d_0123456789AB", "d_0123456789a", "d_0123456789ab\x00", 7):
-                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "row_id must be a decision id"):
+            for bad in ("", " e_0123456789ab", "e_0123456789AB", "e_0123456789a", "e_0123456789ab\x00", 7):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "row_id must be an event id"):
                     trail.log_decision_once("note", existing=lambda conn: None, row_id=bad)
             self.assertEqual([r["id"] for r in trail.query_decisions(limit=10)], [named])
 

@@ -675,7 +675,6 @@ class TestPendingDecisionsOnTheGoverningBoard(unittest.TestCase):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_boards import create_board
 
-        from factonio import trail
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.orchestrator import pause_actions as A
         from factonio.orchestrator import pause_resume as R
@@ -683,8 +682,7 @@ class TestPendingDecisionsOnTheGoverningBoard(unittest.TestCase):
         with isolated_hermes_home(stores=True):
             create_board("other")
             board = os.path.realpath(resolve_kanban_db_path("other"))
-            trail.record_transition("start_workstream", workstream=WS, phase="build", why="seed", result="spawned",
-                                    evidence={"board": board})
+            self.assertTrue(os.path.isfile(board))
             with _board("other") as conn:
                 from tests.test_workstream_pause import _known
                 _known(WS, conn)

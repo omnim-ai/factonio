@@ -22,6 +22,9 @@ def check_cli_outcome(test: unittest.TestCase, unit: str) -> None:
         parser = argparse.ArgumentParser(prog="hermes factonio")
         setup_parser(parser)
         if unit == "retry-budget":
+            from tests._env import init_ledger_store
+            with patch.dict(os.environ, HERMES_HOME=tmp, HERMES_KANBAN_DB=str(db)):
+                init_ledger_store()
             with contextlib.closing(sqlite3.connect(db)) as conn:
                 conn.executescript("""
                     CREATE TABLE tasks (id, title, status, tenant, skills, created_at, completed_at,

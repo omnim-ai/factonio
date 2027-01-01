@@ -571,27 +571,22 @@ class TestMergeOnlyAccounting(_Case):
                              [denied["request_id"]])
             self.assertEqual([e.id for e in events if e.type == "attempt.started" and e.data["kind"] == "merge_only"],
                              [r["id"] for r in _merge_rows("spawn_build")])
-            self.assertEqual((_trail_rows("spawn_build"), _trail_rows("merge_only_request")), ([], []))
+            from factonio import trail
+            self.assertEqual([r for r in trail.query_decisions(workstream=WS)
+                              if r["decision"] in ("spawn_build", "merge_only_request")], [])
 
     def test_accounting_loses_only_what_the_failed_connection_was_reading(self):
         from factonio.metrics.card_scope import read_retry_records
-        from factonio.trail import reserved_rows
+        from factonio import ledger
 
         with fixture(CONFLICT) as fx:
             fx.move_base(TRUNK)
-            from factonio import ledger
             admitted = {ask(fx)["task_id"]}
-            for unavailable in (False, True):
-                with self.subTest(trail_down=unavailable), contextlib.ExitStack() as stack:
-                    if unavailable:
-                        stack.enter_context(mock.patch.object(reserved_rows, "query_trail_ro", side_effect=sqlite3.OperationalError("gone")))
-                    got = read_retry_records()
-                    # Both merge-only and specialist charges now come from the ledger.
-                    self.assertEqual((set(got.merge_only), got.reruns, got.complete), (admitted, [], True))
-                    # No ledger means no accounting, even if the Trail still names the Card.
-                    with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("gone")):
-                        with self.assertRaises(ledger.LedgerUnavailable):
-                            read_retry_records()
+            got = read_retry_records()
+            self.assertEqual((set(got.merge_only), got.reruns), (admitted, []))
+            with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("gone")):
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    read_retry_records()
 
     def test_accounting_keeps_the_last_repairs_corrections_for_the_next_review(self):
         from factonio.orchestrator import verify_prior

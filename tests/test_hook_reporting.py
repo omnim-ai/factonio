@@ -37,12 +37,13 @@ else:
 
 class TestHookReporting(unittest.TestCase):
     def views(self, client: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-        cards = client.get(BASE + "/cards?workstream=check")
+        from tests.test_watchdog_metrics_api import _cards
+        cards = _cards(workstream="check")
         detail = client.get(BASE + "/v2/workstreams/check")
-        self.assertEqual((cards.status_code, detail.status_code), (200, 200))
+        self.assertEqual(detail.status_code, 200)
         for private in ("threshold-output", "threshold-outliers", "browser/e2e"):
-            self.assertFalse(private in cards.text + detail.text, "unsafe hook label in HTTP response")
-        gate, = cards.json()["workstreams"]["check"]["mechanical_verifications"]
+            self.assertFalse(private in json.dumps(cards) + detail.text, "unsafe hook label in public result")
+        gate, = cards["workstreams"]["check"]["mechanical_verifications"]
         return gate, detail.json()["units"][0]["rounds"][0]["mechanical"]
 
     def test_execution_is_not_a_display_label(self) -> None:
@@ -68,7 +69,8 @@ class TestHookReporting(unittest.TestCase):
                 }
                 from tests._repo_fixtures import seed_checks
                 seed_checks("old", evidence, repo_slug="acme-demo")
-                old, = client.get(BASE + "/cards?workstream=old").json()["workstreams"]["old"]["mechanical_verifications"]
+                from tests.test_watchdog_metrics_api import _cards
+                old, = _cards(workstream="old")["workstreams"]["old"]["mechanical_verifications"]
                 self.assertIsNone(old["formal_spec"])
                 self.assertFalse(any(h["kind"] and h["status"] == "pass" for h in old["hooks"]))
                 self.assertEqual((old["counts"]["harness_passed"], old["counts"]["harness_total"]), (1, 2))

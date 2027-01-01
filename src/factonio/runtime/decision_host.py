@@ -33,7 +33,7 @@ from ..config.config import ancestor_environs, in_worker_context
 from ..foundation.validators import valid_session, validate_idempotency_key
 from ..summaries import get_plugin_host, inject_session_notice
 from ..trail import decision_host as store
-from ..trail import scrub_public
+from ..trail import StateUnknown, scrub_public
 from ..verification.decision_host import (
     DESKTOP_TEST,
     HTTP_SURFACES,
@@ -160,7 +160,7 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-_UNREADABLE_STORE = (sqlite3.Error, OSError, RecursionError)  # the last: stored evidence nested too deeply to decode
+_UNREADABLE_STORE = (sqlite3.Error, OSError, RecursionError, StateUnknown)
 _UNAVAILABLE = "The Decision Trail is unavailable; nothing was recorded."
 _UNVERIFIED = "The Decision Trail could not be read, so this probe and any recorded choice could not be checked."
 _INCONSISTENT = ("The stored opening, reservation or receipt of this Desktop test is inconsistent, so the test cannot be "
@@ -186,7 +186,7 @@ def _open(driver_session: Optional[str], desktop_test: bool, actor: str, surface
     try:
         row = store.open_probe(desktop_test_evidence(expires) if desktop_test else _probe_evidence(driver_session, expires),
                                actor=actor)
-    except (sqlite3.Error, OSError):
+    except _UNREADABLE_STORE:
         raise DecisionRefused(503, "store_unavailable", _UNAVAILABLE) from None
     probe_id = str(row["id"])
     return _view(_load(probe_id, _UNREAD_OPEN.format(probe_id=probe_id)), surface, now())
@@ -390,7 +390,7 @@ def _finish(probe: _Probe, row: Mapping[str, Any], replayed: bool) -> Mapping[st
     outcome = None if replayed else _wake(probe, row)
     try:
         record = store.read_probe(probe.id)
-    except (sqlite3.Error, OSError):
+    except _UNREADABLE_STORE:
         record = None
     if record is None or record["choice"] is None:
         # The choice committed but the Trail could not be read back: answer from the commit itself, so a recorded
@@ -434,7 +434,7 @@ def reserve(probe_id: str, caller: Caller, *, version: str, digest: str, attempt
                                     still_current=_unchanged(probe))
     except store.ProbeChoiceConflict as exc:
         raise DecisionRefused(409, "conflict", str(exc)) from None
-    except (sqlite3.Error, OSError):
+    except _UNREADABLE_STORE:
         raise DecisionRefused(503, "store_unavailable", _UNRESERVED) from None
     held = _Probe({**probe.record, "reservations": [row]})
     # The snapshot of the commit itself: a later read could fail or find the test expired.

@@ -167,7 +167,7 @@ A high-Rigor Verify runs one isolated Code Check per model of a multi-vendor `ve
 - `rigor: "high"` applies per call or via `default_rigor: high`, failing closed below 2 vendor families.
 - `gate_verify_on_ci: auto` waits for green CI.
 - `factonio_evaluate_panel` (or `hermes factonio panel`) folds the lanes into a fail-closed `pass` / `reject` / `inconclusive` / `pending`, with `merge_allowed` only on unanimous `pass`.
-- It adds a `disagreement_summary` and findings, and logs `verify_panel_consensus` to `trail.db`.
+- It derives the consensus, disagreement summary and findings from the recorded checks.
 - One multi-vendor router can supply every lane (see [Configuration](configuration.md#phase-models)).
 
 ## Specialist reviewers

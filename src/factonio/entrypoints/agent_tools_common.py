@@ -153,7 +153,7 @@ def present(args: dict[str, Any], *names: str) -> dict[str, Any]:
 
 UNIT_SCHEMA: dict[str, Any] = {
     "type": "string",
-    "description": "Optional Unit slug (lowercase kebab-case) stamped as `- Unit:` on the Card(s) and recorded in trail.db.",
+    "description": "Optional Unit slug (lowercase kebab-case) stamped as `- Unit:` on the Card(s) and recorded in the Decision Trail.",
 }
 ALLOW_CLOSED_SCHEMA: dict[str, Any] = {
     "type": "boolean",

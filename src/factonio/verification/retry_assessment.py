@@ -2,7 +2,7 @@
 outcome contract, its trusted header stamps and the Markdown of the assessment Card and the `## Fix Inventory`.
 
 - **Allowance** (`retry_allowance`): with no governing decision the existing budget (`check_unit_retry_budget`)
-  decides. The governing decision is the Unit's newest valid ledger answer (`governing_decision`):
+  decides. The governing decision is the Unit's newest valid ledger answer (`bound_decision`):
   ``complete_fix`` allows exactly one Build stamped with it, ``verification_problem`` none, ``different_approach`` /
   ``spec_conflict`` none until a Card stamped ``- Amendment for decision:`` with it is ``done``, then the existing
   budget (`unit_retries` / `check_unit_retry_budget`) over only the Builds recorded under it: a fresh
@@ -62,7 +62,7 @@ from .review_correction import (
     delivered_target, header_stamp as _one, lane_cards, repaired_ids, reports_target,
     round_mismatch, round_reviewed, selection_refusal, specialist_finding,
 )
-from .retry_charges import UNKNOWN_RETRIES, fresh_budget
+from .retry_charges import fresh_budget
 from .rounds import board_order, round_lanes
 from .definition import Definition
 from .definition.model import UnitScope
@@ -168,15 +168,7 @@ def answered(events: Sequence[Any], kind: str) -> list[dict[str, Any]]:
     return out
 
 
-def governing_decision(events: Sequence[Any], unit: Optional[str], *, card_id: Optional[str] = None) -> Optional[dict[str, Any]]:
-    decisions = [d for d in answered(events, "retry_limit") if d["unit"] == unit and card_id in (None, d["card_id"])]
-    if not decisions or decisions[-1]["outcome"] == "refused":
-        return None
-    return dict(decisions[-1], assessment_card_id=decisions[-1]["card_id"])
-
-
-
-def decided_assessment(decision: Optional[Mapping[str, Any]], runs: Mapping[str, Any]) -> dict[str, Any]:
+def decided_assessment(decision: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     """Only a decision bound to an assessment carries a result."""
     return dict(decision["result"]) if decision else {}
 
@@ -196,8 +188,7 @@ def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], 
     return bool(decision and decision.get("amended") and (decision["workstream"], decision["unit"]) == (workstream, unit))
 
 
-def bound_decision(events: Sequence[Any], *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
-                   tasks: Sequence[Any], runs: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+def bound_decision(events: Sequence[Any], *, repo: Mapping[str, Any], workstream: str, unit: Optional[str]) -> Optional[dict[str, Any]]:
     """Only the newest answer for this exact assessment and Repository can govern."""
     for row in reversed(answered(events, "retry_limit")):
         if (row["repo"], row["workstream"], row["unit"]) != (repo["slug"], workstream, unit):
@@ -264,7 +255,7 @@ def _unrejected_refusal(builds: Sequence[Mapping[str, Any]], decision: Mapping[s
 
 def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
                         decision: Mapping[str, Any], amendment_done: bool, mode: Any,
-                        newest_rejected: bool, reruns: Optional[int]) -> dict[str, Any]:
+                        newest_rejected: bool, reruns: int) -> dict[str, Any]:
     choice, effect = decision["choice"], decision_effect(mode, decision["choice"])
     if effect == "none":
         return _verdict(False, "the owner chose verification_problem: the fix is in verification, not a Build",
@@ -272,8 +263,6 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
     if effect == "amendment" and not amendment_done:
         return _verdict(False, f"the owner chose {choice}: a Build waits for the done amendment Card stamped with "
                                f"decision {decision['id']}", awaiting="amendment", decision=decision)
-    if reruns is None:  # what is spent is unknown, so no choice of the owner grants capacity
-        return _verdict(False, UNKNOWN_RETRIES, limit=True, decision=decision)
     if effect == "one_build":
         stamped = _stamped(builds, decision["id"])
         allowed, why = stamped < 1, f"{stamped} of 1"
@@ -290,14 +279,13 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
 def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[int],
                     decision: Optional[Mapping[str, Any]], amendment_done: bool, *,
                     budget: tuple[bool, str], runs: Mapping[str, Any], mode: Any = None,
-                    newest_rejected: bool = False, reruns: Optional[int] = 0) -> dict[str, Any]:
+                    newest_rejected: bool = False, reruns: int = 0) -> dict[str, Any]:
     """May another Build Card of the Unit be spawned? ``{allowed, reason, awaiting, limit, decision_id}``.
 
     ``builds`` are the Unit's Build Cards, ``runs`` the ``task_runs`` by Card id, ``decision`` its
-    `governing_decision`, ``amendment_done`` whether a ``done`` Card carries that decision's amendment stamp,
+    `bound_decision`, ``amendment_done`` whether a ``done`` Card carries that decision's amendment stamp,
     ``budget`` the `check_unit_retry_budget` result, ``mode`` the Workstream's resolved mode (``None``: unknown, never
-    owner-directed), ``newest_rejected`` `newest_build_rejected` and ``reruns`` `retry_charges.epoch_charges` (``None``:
-    unknown, which allows nothing).
+    owner-directed), ``newest_rejected`` `newest_build_rejected` and ``reruns`` `retry_charges.epoch_charges`.
     ``limit`` marks a refusal the assessment flow answers; ``awaiting`` names the owner's choice that refuses.
     """
     if decision is None:

@@ -71,8 +71,8 @@ describe('v1 read-route cutover', () => {
   })
 
   test('a GET of /repos/{slug} is caught while its PATCH passes', () => {
-    const refs = routeRefs('x.ts', 'ctx.rest(`/repos/${s}`);\nctx.rest(`/repos/${s}`, { method: "PATCH" });\nctx.rest("/cards");\n')
-    expect(refs.map(r => [r.route, r.method, allowed(r)])).toEqual([['/repos/{}', null, false], ['/repos/{}', 'PATCH', true], ['/cards', null, false]])
+    const refs = routeRefs('x.ts', 'ctx.rest(`/repos/${s}`);\nctx.rest(`/repos/${s}`, { method: "PATCH" });\nctx.rest("/doctor");\n')
+    expect(refs.map(r => [r.route, r.method, allowed(r)])).toEqual([['/repos/{}', null, false], ['/repos/{}', 'PATCH', true], ['/doctor', null, false]])
   })
 
   test('no production src/desktop file names a retired v1 read route or any unlisted route', async () => {

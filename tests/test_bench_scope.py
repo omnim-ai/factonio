@@ -60,7 +60,7 @@ class TestChild(unittest.TestCase):
         self.assertEqual(self.facts["trail_rows"], SIZE * workload.TRAIL_ROWS)
         self.assertGreaterEqual(self.facts["cards"], SIZE * workload.CARDS)
         for slug in ("acme-alpha", "acme-beta"):
-            for decision in ("spawn_verify", "publish_change", "land_change", "review_rejected"):
+            for decision in ("round.opened", "publish_change", "land_change", "review_rejected"):
                 self.assertGreater(self.facts["families"][f"{slug}:{decision}"], 0, (slug, decision))
 
     def test_the_control_reads_every_scenario_completely(self) -> None:
@@ -126,7 +126,7 @@ class TestSeedOwnership(unittest.TestCase):
 
         with self._home():
             labels = list(store.destinations())
-        self.assertEqual(set(labels), {"board", "Decision Trail", "Repository registry", "Merge Gate snapshots", "ledger", "run files"})
+        self.assertEqual(set(labels), {"board", "Repository registry", "Merge Gate snapshots", "ledger", "run files"})
         for label in labels:
             with self.subTest(label), self._home() as home:
                 path = Path(store.destinations()[label])
@@ -150,7 +150,7 @@ class TestSeedOwnership(unittest.TestCase):
 
     def test_a_store_outside_the_home_is_refused(self) -> None:
         for name, stores in (("HERMES_KANBAN_DB", ("kanban.db",)),
-                             ("HERMES_HOME", ("plugin-data/factonio/trail.db", "plugin-data/factonio/repos.json"))):
+                             ("HERMES_HOME", ("plugin-data/factonio/ledger.db", "plugin-data/factonio/repos.json"))):
             with self.subTest(name), self._home() as home, tempfile.TemporaryDirectory() as other:
                 for store in stores:
                     (Path(other) / store).parent.mkdir(parents=True, exist_ok=True)

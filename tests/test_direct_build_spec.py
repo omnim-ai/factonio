@@ -103,8 +103,10 @@ class TestDirectSpecAtStart(unittest.TestCase):
             _register_repo(repo)
             before = _task_count()
             with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("unavailable")):
-                with self.assertRaises(ledger.LedgerUnavailable):
+                from factonio.foundation.store_kanban import CardStateUnknown
+                with self.assertRaises(CardStateUnknown) as refusal:
                     start_workstream("acme/svc", REQUEST, mode="quick")
+                self.assertIsInstance(refusal.exception.__cause__, ledger.LedgerUnavailable)
             self.assertEqual((_task_count(), _trail_rows("start_workstream")), (before, []))
             self.assertEqual(ledger.histories("attempt.started"), {})
             started = start_workstream("acme/svc", REQUEST, mode="quick")

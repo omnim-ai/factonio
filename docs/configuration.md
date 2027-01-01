@@ -189,7 +189,7 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - When a specialist run ends, one reserved `specialist_result` row records its attempt, Card, run, state, Verdict and findings. It is history only: the gates read the Card.
 - `history[]` keeps each recorded round with its reviewers' Verdicts, findings and reviewed `brief_sha256`, including the deciding round once a policy edit makes it stale or removes its reviewers. A shown Verdict reports the brief digest it reviewed.
 - A local-first round counts for a numbered Change only through a completed publication in the ledger linking that branch, head and base to the Change.
-- An invalid stored policy, a malformed roster or an unreadable `trail.db` or `kanban.db` blocks both gates. It is never read as "no policy".
+- An invalid stored policy, a malformed roster or an unreadable ledger or board blocks both gates. It is never read as "no policy".
 - With no policy and no roster, both gates are exactly as before. A round with an advisory-only roster is still recorded on the gate's trail row.
 - `specialists status` (JSON and text) withholds a review reason or reviewer name, reason or finding (history included) naming a host path, such as the Hermes home, as `[redacted]`, as the Dashboard API does. Ids, digests, heads and revisions are kept.
 
@@ -395,7 +395,7 @@ An owner's accepted missing gate ([Manual](https://factonio.omnim.ai/docs/learn/
 - `stateful_core` never changes `drifted`, `severity`, `drift_classification`, `manifest_errors`, `warnings` or the exit code. The scan is read-only and deterministic and never follows a symlink.
 - With `gaps`, text output prints one `stateful_core_gaps:` line per file and an `Advisory (non-blocking):` recommendation: a model from `hermes factonio harness formal-starter` and a `formal_spec` hook, or an owner-approved `formal_spec` gap waiver.
 
-`harness audit` also always carries an advisory, non-blocking `gap_report` (schema v1). Like `stateful_core`, it never changes the drift verdict, exit code or `trail.db` evidence, and it writes nothing.
+`harness audit` also always carries an advisory, non-blocking `gap_report` (schema v1). Like `stateful_core`, it never changes the drift verdict, exit code or Decision Trail evidence, and it writes nothing.
 
 - The ten categories `static_check`, `tests`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec` (its fallback status follows `stateful_core`), `visual_diff`, `o11y_check` and `flag_audit`.
 - A `gated` / `waived` / `optional_only` / `gap` / `not_applicable` / `planned` status and `adopt` / `scaffold` / `migrate` / `waive` actions.
@@ -1072,7 +1072,7 @@ Silences: `setup_without_cache_env`, `cargo_target_dir_opt_in`, `sccache_not_wir
 
 Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https://factonio.omnim.ai/docs/guides/observability-tracing/#export-factonios-own-pipeline)).
 
-- Decision Trail (`trail.db` log) decisions, Mechanical Verification hook results and Card runs, as OTLP 1.12.0 `ExportTraceServiceRequest` documents in `http/json` encoding, with no SDK.
+- Decisions in the Decision Trail, Mechanical Verification hook results and Card runs, as OTLP 1.12.0 `ExportTraceServiceRequest` documents in `http/json` encoding, with no SDK.
 - Global settings in root `config.yaml` `plugins.entries.factonio.settings`, edited in the host Agent settings or with the owner-only `hermes factonio telemetry`.
 
 | Setting | Values | Effect |
@@ -1081,7 +1081,7 @@ Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https:
 | `otlp_endpoint` | `http://` / `https://` URL with a host, optional port 1-65535 and path | Collector base URL; `/v1/traces` is appended unless the path already ends with it. User-info, query, fragment, whitespace and control characters are rejected; an invalid stored value disables the HTTP sink and is never echoed |
 | `otlp_file_path` | absolute path (default `<root HERMES_HOME>/plugin-data/factonio/traces/factory-traces.jsonl`) | JSONL file sink; an invalid stored value disables the file sink |
 
-- Each decision row actually written to `trail.db` for a Workstream (one request's run) emits one self-contained payload. An idempotent replay or an existing row emits nothing.
+- Each newly recorded Workstream decision emits one self-contained payload. An idempotent replay or an existing entry emits nothing.
 - So does each `kanban_task_completed`, `kanban_task_blocked` and non-clean `on_kanban_worker_exited` event of a `factonio` Card with a Workstream. A record of the project's checks carries one span per hook.
 - Spans carry metadata only (ids, phases, results, model/provider, Change id, head SHA), never a decision's `why`, evidence, prompts, diffs or Card titles / bodies.
 - File sink: one `\n`-terminated JSON line per payload, appended under an exclusive `flock` with `O_APPEND`. Missing parent directories are created `0700` and the file `0600`.
@@ -1093,7 +1093,7 @@ Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https:
 - The format is W3C Baggage `key=value,key2=value2`: members trimmed, `;` properties ignored, values percent-decoded as UTF-8.
 - A member with an invalid key, a bad percent-escape, a control character, or a reserved header (`content-type`, `content-encoding`, `content-length`, `host`, `transfer-encoding`) is dropped with a warning naming the key only.
 - **Compression:** `Content-Encoding: gzip` when `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION`, else `OTEL_EXPORTER_OTLP_COMPRESSION`, is `gzip`. Anything else sends uncompressed.
-- `hermes factonio trail export-otlp` works whatever `otlp_export` is, and only reads the ledger, `trail.db` and `kanban.db` (corrupt store: exit 1, nothing written or sent).
+- `hermes factonio trail export-otlp` works whatever `otlp_export` is, and only reads the ledger and board (corrupt store: exit 1, nothing written or sent).
 - Each Workstream (sorted by slug, narrowed by `--workstream` / `--repo`) becomes one byte-stable trace line, with ids matching the live export.
 - The trace has a root span per Workstream, every Card (archived included) as its child, each record of the project's checks under its Card (else the root) with hook children, and decisions as span events. Blank-Workstream decisions are skipped.
 - `--out PATH` atomically replaces `PATH` (`0600`, existing parent), refusing a directory or symlink target, a trailing `/` or a control character.
@@ -1107,7 +1107,12 @@ Where Factonio keeps state ([Manual](https://factonio.omnim.ai/docs/guides/upgra
 - `backups/` beside the ledger holds the ten newest checked snapshots, including [manual backups](cli-and-tools.md). These are local files: keep a copy elsewhere for disk loss. Restore keeps the previous ledger beside the new one as `replaced-<id>.db`, outside that rotation. It does not rewind Cards, Git or messages already sent.
 - `hermes factonio doctor` reports the latest backup age and warns if none is available or it is older than 48 hours. Both doctor and the dispatcher ignore backups dated in the future when checking freshness. An unused home needs no backup.
 
-- Registered Repositories in `<HERMES_HOME>/plugin-data/factonio/repos.json`, per-Workstream Specifications (`spec.md`), designs and reports under `<HERMES_HOME>/plugin-data/factonio/runs/`, the append-only Decision Trail in `<HERMES_HOME>/plugin-data/factonio/trail.db`.
+- Registered Repositories live in `<HERMES_HOME>/plugin-data/factonio/repos.json`. Per-Workstream Specifications (`spec.md`), designs and reports live under `<HERMES_HOME>/plugin-data/factonio/runs/`.
+- Before installing an update over a ledger installation, run `hermes factonio ledger backup` and stop if it fails. `hermes factonio init` also takes a checked backup before changing the worker installation, even if a daily backup exists.
+- A new installation needs no switch. If `trail.db` is still in place, finish or close outstanding work on the old version and stop the dispatcher and workers. In your own terminal run `hermes factonio ledger switch`. Confirm only after checking the repositories, policies and approved commands. The command tests a restore, then reports the backup and read-only archive locations. If interrupted, repeat the command. Do not move the old file yourself.
+- Work history, recall and charts start empty. The first entry is your switch decision, not an import. From then on the ledger records new requests, plans, attempts, checks, decisions and action results. Old Cards stay in Hermes but no longer count in Factonio. Restart unfinished work from the issue with a fresh plan and review.
+- Until the first landing, stop workers and use `hermes factonio ledger switch-back` to put the writable Trail back and keep the replaced ledger. Reinstall the prior version before resuming. After a landing, fix forward. These offline operations require your own terminal because they replace the record that a running Desktop uses for decisions.
+- A missing ledger with Factonio Cards is a loss, not an empty installation. Stop work and use `hermes factonio ledger restore <file>` with the newest checked backup.
 - `hermes factonio add` clones a Repository (unless `--no-clone`) to `--path` or `<repos_root>/<path>`, e.g. `<repos_root>/<owner>/<name>` or `<repos_root>/group/subgroup/repo` (default `~/dev`). Build works in git Worktrees under that checkout.
 - An existing `<repos_root>/<name>` checkout whose `origin` is the same Repository is reused. A path claimed by another registered Repository or occupied by an unrelated checkout fails closed.
 - Derived `/v2` sidebar projections in `${XDG_CACHE_HOME:-$HOME/.cache}/factonio/projections/<home digest>/` (`0700`, one `0600` strict-JSON file per Workstream view, never under `HERMES_HOME`), so a restarted dashboard reuses every unchanged Workstream's projection. Entries are used only at the exact source, Python, store schema, store files and home they were written for. Anything else is rejected, deleted and recomputed. Delete the directory to reset it.

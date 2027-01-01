@@ -132,7 +132,8 @@ class TestWitness(unittest.TestCase):
         self.assertEqual(host_witness.attempt("_thread.start_new_thread", (print,)), "thread unnamed")
 
     def test_it_records_what_leaves_no_trace_and_refuses_the_network(self) -> None:
-        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        from tests._env import isolated_hermes_home
+        home = self.enterContext(isolated_hermes_home())
         with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
             conn.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
             conn.execute("INSERT INTO tasks VALUES ('t', 'ready')")

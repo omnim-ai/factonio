@@ -17,7 +17,7 @@ from tests._env import isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _register_repo
 from factonio.config.config.settings import private_digest
 from tests._repo_fixtures import _cli, _complete, _get_task, assigned_contract, definition, seed_plan, stored_bytes, stored_digest
-from tests.test_v2_trail_ledger import API, _client, _insert, _row, _ts
+from tests.test_v2_trail_ledger import API, _client
 from tests.test_verify_identity import HEAD
 from tests.test_verify_panel import SPECIALISTS, TWO_VENDORS
 from tests.test_verify_reuse import WS, _board, _cards, _created, _Rounds, _rows, _tool
@@ -118,7 +118,8 @@ class _History:
     def __init__(self, case: unittest.TestCase) -> None:
         self.case, self.run, self.client = case, _cli(), _client()
         self.want: dict[str, tuple[str, dict[str, Any]]] = {}  # by row: what is special about it, the assignment served
-        rows = [_row("d_note", _ts(0), evidence={"behavior_assignment": "kept"}, workstream=WS)]
+        from factonio import ledger, trail
+        self.note = trail.log_decision("note", why="other", evidence={"behavior_assignment": "kept"}, workstream=WS)["id"]
         from factonio.verification.use_cases import assignment_history
         from tests._repo_fixtures import seed_panel, seed_review
         for state, receipts in _receipts().items():
@@ -128,7 +129,7 @@ class _History:
                 case.assertEqual(assignment_history(evidence, lambda sha: sha != LOST), {**known, "state": state}, name)
                 if state == "unavailable" and name not in ("lost", "null", "schema", "role", "version", "marker", "request marker"):
                     continue
-                n = len(rows)
+                n = len(self.want) + 1
                 code, behavior = f"t_c{n}", f"t_b{n}"
                 facts = dict(repository="acme/svc", head=HEAD, change=7, round_id=f"d_{n}")
                 if "behavior_assignment" in evidence:
@@ -142,16 +143,17 @@ class _History:
                     seed_review(WS, dict(code=code), mechanical_checks_receipt=dict(ran=True, ok=True, hooks_ok=True), **facts)
                 else:
                     seed_review(WS, dict(code=code, behavior=behavior), **facts)
-                self.want[f"d_{n}"] = name, {**(dict(known, card_id=behavior) if known else {}), "state": state}
-                rows.append(_row(f"d_{len(rows)}", _ts(len(rows)), "spawn_verify", evidence=evidence, workstream=WS))
-        _insert(rows)
+                opened = next(e for e in reversed(ledger.read(WS)) if e.type == "round.opened")
+                self.want[opened.id] = name, {**(dict(known, card_id=behavior) if known else {}), "state": state}
+        self.stamps = {e.id: e.at for e in ledger.read(WS)}
+        case.assertEqual(len(self.stamps), 3 * len(self.want) + 2)
 
     def _pages(self) -> list[Any]:
         rows: list[Any] = []
         cursor, more = "", True
         while more:
             page = self.client.get(f"{API}/v2/trail?workstream={WS}&limit=4{cursor}")
-            self.case.assertEqual((page.status_code, page.json()["total_count"]), (200, len(self.want) + 1), page.text)
+            self.case.assertEqual((page.status_code, page.json()["total_count"]), (200, len(self.stamps)), page.text)
             rows += page.json()["items"]
             cursor, more = f"&before={page.json()['next_cursor']}", page.json()["has_more"]
         return rows
@@ -162,16 +164,21 @@ class _History:
         return out
 
     def _reads(self) -> dict[str, list[Any]]:
-        served = self.client.get(f"{API}/trail?workstream={WS}&limit=100")
+        served = self.client.get(f"{API}/v2/trail?workstream={WS}&limit=100")
         self.case.assertEqual(served.status_code, 200, served.text)
-        return {"cli": json.loads(self._trail("--json"))["decisions"], "trail": served.json()["decisions"], "v2": self._pages(),
-                "one": [self.client.get(f"{API}/trail/{row}").json()["decision"] for row in ("d_note", *self.want)]}
+        return {"cli": json.loads(self._trail("--json"))["decisions"], "full": served.json()["items"], "v2": self._pages(),
+                "one": [self.client.get(f"{API}/trail/{row}").json()["decision"] for row in (self.note, *self.want)]}
 
     def _check_text(self, text: str, stamps: dict[str, str]) -> None:
         lines = text.replace("\n    ", " ").splitlines()
         for row, (name, found) in self.want.items():
             [line] = [line for line in lines if stamps[row] in line]
-            self.case.assertIn(f"behavior_assignment={json.dumps(found, sort_keys=True)}", line, name)
+            display = dict(found)
+            if "version" in found:
+                display["sha256"] = found["sha256"][:8]
+                display["version"] = f"sha256:{display['sha256']}"
+            self.case.assertIn(f"behavior_assignment={json.dumps(display, sort_keys=True)}", line, name)
+            self.case.assertNotRegex(line, r"[a-fA-F0-9]{40,64}")
 
     def check(self) -> None:
         """Every read serves the wanted state of each row, and none changes the store or the run's files."""
@@ -179,12 +186,13 @@ class _History:
 
         facts, files = query_decisions(workstream=WS, limit=100), sorted(_run_dir().rglob("*"))
         for read, rows in self._reads().items():
-            served = {r["id"]: r["evidence"]["behavior_assignment"] for r in rows}
-            self.case.assertEqual(served.pop("d_note"), "kept", read)  # any other decision keeps what it stores
+            served = {r["id"]: r["evidence"]["behavior_assignment"] for r in rows if "behavior_assignment" in r["evidence"]}
+            self.case.assertEqual(served.pop(self.note), "kept", read)
             self.case.assertEqual({row: (self.want[row][0], found) for row, found in served.items()}, self.want, read)
-        stamps = {row: _ts(int(row[2:])) for row in self.want}
-        self._check_text(self._trail(), stamps)
-        self._check_text(self._trail("--markdown"), stamps)
+        with self.case.subTest(surface="text"):
+            self._check_text(self._trail(), self.stamps)
+        with self.case.subTest(surface="markdown"):
+            self._check_text(self._trail("--markdown"), self.stamps)
         self.case.assertEqual(self.client.get(f"{API}/trail/d_absent").status_code, 404)
         self.case.assertEqual(query_decisions(workstream=WS, limit=100), facts)
         self.case.assertEqual(sorted(_run_dir().rglob("*")), files)
@@ -284,18 +292,19 @@ class TestBehaviorAssignment(_Rounds):
                         confined_fs.read_confined(root, good.name, 5)
             self.assertEqual(held(), before)
             (root / "pipe").unlink()
-            _insert(_row(f"d_{n}", _ts(n), "spawn_verify", workstream=WS, evidence=_receipt(
-                behavior_assignment=_assignment(sha), acceptance_contract=True)) for n, sha in enumerate((_sha(A), _sha(B), LOST)))
+            from factonio import ledger
             from tests._repo_fixtures import seed_review
             for n, sha in enumerate((_sha(A), _sha(B), LOST)):
                 seed_review(WS, dict(code=f"t_c{n}", behavior=f"t_b{n}"), repository="acme/svc", change=1, head=HEAD,
                             round_id=f"d_{n}", behavior_assignment=_assignment(sha, card_id=f"t_b{n}"), acceptance_contract=True)
+            a, b, lost = [e.id for e in ledger.read(WS) if e.type == "round.opened"]
             client, files, counts = _client(), sorted(_run_dir().rglob("*")), []
             for _ in range(7):
                 page = client.get(f"{API}/v2/trail?workstream={WS}")
                 self.assertEqual(page.status_code, 200, page.text)
-                self.assertEqual({r["id"]: r["evidence"]["behavior_assignment"]["state"] for r in page.json()["items"]},
-                                 {"d_0": "assigned", "d_1": "unavailable", "d_2": "unavailable"})
+                self.assertEqual({r["id"]: r["evidence"]["behavior_assignment"]["state"] for r in page.json()["items"]
+                                  if "behavior_assignment" in r["evidence"]},
+                                 {a: "assigned", b: "unavailable", lost: "unavailable"})
                 counts.append(held())
             self.assertEqual(counts[1:], counts[:1] * 6)
             self.assertEqual(sorted(_run_dir().rglob("*")), files)
@@ -309,7 +318,7 @@ class TestBehaviorAssignment(_Rounds):
             history = _History(self)
             history.check()
             with mock.patch.object(assignments, "intact_version", wraps=assignments.intact_version) as observed:
-                history.client.get(f"{API}/trail?workstream={WS}&limit=100")
+                history.client.get(f"{API}/v2/trail?workstream={WS}&limit=100")
             self.assertEqual(sorted(c.args[1].stem for c in observed.call_args_list), sorted([_sha(A), _sha(B), LOST]))
             _replace("acceptance.md", A)
             made[A].chmod(0o600)
@@ -327,55 +336,53 @@ class TestBehaviorAssignment(_Rounds):
             for data in (A, B):
                 store_contract(WS, data)
             bare = {"head_sha": HEAD, "pr_number": 7}
-            _insert([_row("d_bare", _ts(9), "spawn_verify", workstream=WS, evidence=bare)])
-            self.assertEqual(_client().get(f"{API}/trail/d_bare").json()["decision"]["evidence"], bare)
-            names = {"d_1": WS, "d_2": WS.upper(), "d_3": WS.replace("-", "/"), "d_4": f"{WS}/", "d_5": f" {WS}", "d_6": "", "d_7": WS}
-            _insert(_row(row, _ts(10 + n), "spawn_verify", workstream=name, evidence=_receipt(
-                behavior_assignment=_assignment(_sha(A if row != "d_7" else B)), acceptance_contract=True))
-                for n, (row, name) in enumerate(names.items()))
+            from factonio import ledger, trail
+            note = trail.log_decision("note", workstream=WS, why="bare", evidence=bare)
+            self.assertEqual(_client().get(f"{API}/trail/{note['id']}").json()["decision"]["evidence"], bare)
+            for name in (WS.upper(), WS.replace("-", "/"), f"{WS}/", f" {WS}", ""):
+                row_data = dict(id="d_invalid", decision="round.opened", workstream=name, evidence=_receipt(
+                    behavior_assignment=_assignment(_sha(A)), acceptance_contract=True))
+                self.assertNotIn("behavior_assignment", assignments.with_assignments([row_data])[0]["evidence"])
             from tests._repo_fixtures import seed_review
             for row in ("d_1", "d_7"):
                 seed_review(WS, dict(code=f"t_c{row}", behavior=f"t_b{row}"), repository="acme/svc", change=7,
                             round_id=row, head=HEAD, acceptance_contract=True,
                             behavior_assignment=_assignment(_sha(A if row == "d_1" else B), card_id=f"t_b{row}"))
-            want = {"d_1": "assigned", "d_7": "assigned"}
+            events = ledger.read(WS)
+            first, last = [e.id for e in events if e.type == "round.opened"]
+            want = {first: "assigned", last: "assigned"}
+            names = [e.id for e in events]
             client = _client()
             code, out, err = _cli()("trail", "--json")
             self.assertEqual(code, 0, err)
-            reads = {"cli": json.loads(out)["decisions"], "trail": client.get(f"{API}/trail").json()["decisions"],
+            reads = {"cli": json.loads(out)["decisions"],
                      "v2": client.get(f"{API}/v2/trail").json()["items"],
                      "one": [client.get(f"{API}/trail/{row}").json()["decision"] for row in names]}
             for read, rows in reads.items():
                 self.assertEqual({r["id"]: r["evidence"]["behavior_assignment"]["state"] for r in rows
                                   if "behavior_assignment" in r["evidence"]}, want, read)
-                self.assertEqual({r["id"] for r in rows}, set(want) if read == "v2" else
-                                 set(names) if read == "one" else set(names) | {"d_bare"})
-            for query in ("trail?limit=1", "v2/trail?limit=1", "trail/d_7"):
+                self.assertEqual({r["id"] for r in rows}, set(names), read)
+            for query in ("v2/trail?limit=3", f"trail/{last}"):
                 with mock.patch.object(assignments, "intact_version", wraps=assignments.intact_version) as observed:
                     self.assertEqual(client.get(f"{API}/{query}").status_code, 200)
                 self.assertEqual([c.args[1].stem for c in observed.call_args_list], [_sha(B)], query)
 
     def _faults(self) -> dict[str, Callable[[], Any]]:
-        from factonio import trail
+        from factonio.verification import review_record
         from factonio.orchestrator import run_documents, verify
 
-        create, write = verify.create_verify_card, trail.log_decision
+        create = verify.create_verify_card
 
         def no_behavior(*args: Any, **kw: Any) -> str:
             if kw["lane"].endswith("behavior"):
                 raise ValueError("late lane")
             return create(*args, **kw)
 
-        def refuse_round(decision: str, *args: Any, **kw: Any) -> Any:
-            if decision == "spawn_verify":
-                raise OSError(28, "No space left")
-            return write(decision, *args, **kw)
-
         return {
             "publication": lambda: mock.patch.object(run_documents, "publish_new_file", side_effect=OSError(28, "No space left")),
             "unproven publication": lambda: mock.patch.object(run_documents, "intact_version", return_value=False),
             "lane": lambda: mock.patch.object(verify, "create_verify_card", no_behavior),
-            "receipt": lambda: mock.patch.object(trail, "log_decision", refuse_round),
+            "receipt": lambda: mock.patch.object(review_record, "admit", side_effect=OSError(28, "No space left")),
             "binding": lambda: mock.patch.object(verify, "assignment_evidence", side_effect=ValueError("no match")),
         }
 
@@ -486,7 +493,7 @@ class TestBehaviorAssignment(_Rounds):
             self.assertFalse({"behavior_assignment", "acceptance_contract"} & set(row["evidence"]))
             self.assertEqual(_versions(), {})
             served = json.loads(_cli()("trail", "--workstream", WS, "--json")[1])["decisions"]
-            self.assertEqual([d["evidence"]["behavior_assignment"] for d in served if d["decision"] == "spawn_verify"],
+            self.assertEqual([d["evidence"]["behavior_assignment"] for d in served if d["decision"] == "round.opened"],
                              [{"state": "not_applicable"}])
 
         run, name = "/h/plugin-data/factonio/runs/w", "acceptance-versions/" + "0a" * 32

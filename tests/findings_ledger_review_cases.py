@@ -10,7 +10,7 @@ from typing import Any
 
 from tests._finding_builds import findings, projected
 from tests.test_findings_ledger import BLOCKER, CODE, SHA1, SHA2, SHA3, SPECIALIST, SYMPTOMS, card, panel_lane, run, status
-from factonio.verification import findings_ledger as fl, rounds
+from factonio.verification import findings_ledger as fl
 
 B = fl.WITHHELD_BARRIER
 NAME = "Secret-Login.MD"
@@ -101,14 +101,6 @@ class TestRetryEvidencePanelVotes(unittest.TestCase):
 
 
 class TestRetryEvidenceUnorderableRuns(unittest.TestCase):
-    def test_retry_evidence_run_seen_refuses_a_unique_run_beside_an_unorderable_id(self):
-        sel, reader_run = {"id": 9, "ended_at": 110}, {"id": 7}
-        for other in ({}, {"id": None}, {"id": "6"}, {"id": True}, {"id": 6.5}, {"id": float("nan")}):
-            with self.subTest(other=other):
-                self.assertEqual(rounds.run_seen(sel, [{"id": 5}, other], reader_run, lambda r: r[-1]), ("earlier", None))
-        self.assertEqual(rounds.run_seen(sel, [{"id": 5}, {"id": 8}], reader_run, lambda r: r[-1]), ("earlier", {"id": 5}))
-        self.assertEqual(rounds.run_seen(sel, [{"id": 5}, {"id": 6}], reader_run, lambda r: r[-1]), ("earlier", None))
-
     def test_retry_evidence_an_unorderable_competing_run_keeps_known_facts_and_marks_the_observation(self):
         def report(other: Any) -> dict[str, Any]:
             tasks = [card("t_b1", "build", 0), specialist("t_a", 1), specialist("t_b", 6)]

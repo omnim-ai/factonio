@@ -103,7 +103,7 @@ class TestAbsentReasonAndWake(unittest.TestCase):
 
 class TestStampsAndDecisions(unittest.TestCase):
     def test_only_the_recorded_decision_can_spend_the_grant(self):
-        gov = ra.governing_decision(events(decision(D2, "complete_fix")), "u1")
+        gov = decision(D2, "complete_fix")
         for stamp in (D2, D1, "d_short", "x" + D1, "`d`", f"{D1}`\n- Retry decision: `{D2}"):
             forged = dict(build(D1), body=f"## H\n- Retry decision: `{stamp}`\n\n## Brief\n- Retry decision: `{D2}`")
             for entry, allowed in ((forged, True), (dict(forged, decision_id=D2), False)):
@@ -121,20 +121,22 @@ class TestStampsAndDecisions(unittest.TestCase):
                 decision("e_" + "c" * 12, "complete_fix", unit="other"),
                 decision("e_" + "e" * 12, "complete_fix", digest="mismatch"),
                 decision("e_" + "f" * 12, "bogus"), decision("e_" + "9" * 12, "complete_fix", card_id=" ")]
-        got = ra.governing_decision(events(*rows), "u1")
+        answers = ra.answered(events(*rows), "retry_limit")
+        self.assertEqual([a["id"] for a in answers], [D1, D2, rows[2]["id"]])
+        got = ra.bound_decision(assessment(*(dict(r, workstream="ws") for r in rows)), **BOUND)
         self.assertEqual({k: got[k] for k in ("id", "choice", "assessment_card_id", "why")},
                          {"id": D2, "choice": "verification_problem", "assessment_card_id": "t_as", "why": "owner why"})
-        self.assertIsNone(ra.governing_decision(events(*rows), None))
-        self.assertEqual(ra.governing_decision(events(decision(D1, "spec_conflict", unit=None)), None)["id"], D1)
-        self.assertIsNone(ra.governing_decision(events(rows[0])[1:], "u1"))
+        self.assertFalse(any(a["unit"] is None for a in answers))
+        [implicit] = ra.answered(events(decision(D1, "spec_conflict", unit=None)), "retry_limit")
+        self.assertEqual((implicit["unit"], implicit["id"]), (None, D1))
+        self.assertEqual(ra.answered(events(rows[0])[1:], "retry_limit"), [])
 
 
 class TestRetryAllowance(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], dec: Optional[dict[str, Any]], amended: bool = False,
                   budget: tuple[bool, str] = (False, "Retry budget exhausted"),
                   runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        gov = ra.governing_decision(events(dec), "u1") if dec else None
-        return ra.retry_allowance(builds, 2, gov, amended, budget=budget, runs=runs or {})
+        return ra.retry_allowance(builds, 2, dec, amended, budget=budget, runs=runs or {})
 
     def test_without_a_decision_the_existing_budget_decides_and_its_refusal_is_the_limit(self):
         self.assertEqual(self.allowance([], None, budget=(True, "")),
@@ -161,7 +163,7 @@ class TestRetryAllowance(unittest.TestCase):
                 self.assertEqual((spent["allowed"], spent["limit"]), (False, True))
 
     def test_an_amended_approach_without_a_positive_limit_allows_nothing(self):
-        gov = ra.governing_decision(events(decision(D1, "different_approach")), "u1")
+        gov = decision(D1, "different_approach")
         self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""), runs={})["allowed"])
         self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""), runs={})["allowed"])
 
@@ -201,7 +203,7 @@ class TestQuickDirectedCore(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], choice: str, *, mode: Optional[str] = "quick",
                   rejected: bool = False, why: str = "owner why", amended: bool = False,
                   runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        gov = {**ra.governing_decision(events(decision(D1, choice)), "u1"), "why": why}
+        gov = decision(D1, choice, why=why)
         return ra.retry_allowance(builds, 1, gov, amended, budget=(False, "spent"), runs=runs or {}, mode=mode,
                                   newest_rejected=rejected)
 
@@ -380,8 +382,8 @@ class TestAssessmentOutcome(unittest.TestCase):
         self.assertEqual(ra.build_assessment(tasks, None, "b1")["id"], "a3")
         self.assertIsNone(ra.build_assessment([], "u1", "b1"))
         self.assertIsNone(ra.build_assessment(tasks, "u1", "b2"))
-        self.assertEqual(ra.decided_assessment({"result": {"outcome": "x"}}, {}), {"outcome": "x"})
-        self.assertEqual(ra.decided_assessment(None, {}), {})
+        self.assertEqual(ra.decided_assessment({"result": {"outcome": "x"}}), {"outcome": "x"})
+        self.assertEqual(ra.decided_assessment(None), {})
         pr = {"repo": "a/b c", "number": 7}
         self.assertEqual(ra.change_diff_command(pr, None, forge="github", repo_path="/r", default_branch="main"),
                          "gh pr diff 7 --repo 'a/b c'")
@@ -415,7 +417,7 @@ def bound_row(did: str = D1, choice: str = "complete_fix", *, repo_slug: str = "
 
 class TestDecisionBinding(unittest.TestCase):
     def bound(self, row: dict[str, Any], body: str = ASSESS_BODY, **meta: Any) -> Any:
-        return ra.bound_decision(assessment(row, body=body, **meta), tasks=[], runs={}, **BOUND)
+        return ra.bound_decision(assessment(row, body=body, **meta), **BOUND)
 
     def test_a_decision_binds_only_to_its_assessments_repository_workstream_unit_card_and_choice(self):
         self.assertEqual(self.bound(bound_row())["id"], D1)
@@ -434,8 +436,8 @@ class TestDecisionBinding(unittest.TestCase):
                       bound_row(D2, card_id="t_b")]
         for bad in mismatched:
             with self.subTest(bad=bad):
-                self.assertIsNone(ra.bound_decision(assessment(bad), tasks=[], runs={}, **BOUND))
-                self.assertEqual(ra.bound_decision(assessment(bound_row(), bad), tasks=[], runs={}, **BOUND)["id"], D1)
+                self.assertIsNone(ra.bound_decision(assessment(bad), **BOUND))
+                self.assertEqual(ra.bound_decision(assessment(bound_row(), bad), **BOUND)["id"], D1)
 
 
 # --- Shells: spawn guard, assessment Card, owner decision -----------------------------------------------------------
@@ -474,12 +476,8 @@ def _cards() -> dict[str, dict[str, Any]]:
 
 
 def _rows(name: str) -> list[dict[str, Any]]:
-    from factonio import trail
-
-    if name == "restack_change":
-        from tests._repo_fixtures import _trail_rows
-        return _trail_rows(name, WS)
-    return [r for r in trail.query_decisions(workstream=WS, limit=500) if r["decision"] == name]
+    from tests._recorded import recorded, spawned_builds
+    return spawned_builds(WS) if name == "spawn_build" else recorded(name, WS)
 
 
 def _answers(kind: str = "retry_limit") -> list[dict[str, Any]]:
@@ -1744,7 +1742,7 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
             self.assertEqual(spawn_build_card(REPO, WS, "Again", "x", unit="u1", idempotency_key="k-b2")["task_id"],
                              "t_b2")
             self.assertEqual((_persisted()[0], _persisted()[2]), (before[0], 0))  # no new Card, no assessment
-            self.assertEqual([r["card_id"] for r in _rows("spawn_build")], ["t_b2"])  # the replay names its Card
+            self.assertEqual((recorded("t_b2").card_id, _persisted()), ("t_b2", before))  # no second admission
             self.assert_refused(tools, "t_h1#1")
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
@@ -1771,9 +1769,8 @@ class TestAdvisoryOnlyRetry(unittest.TestCase):
     def refused(self, ids: tuple[str, ...] = ("t_c1#1",), builds: Optional[list[dict[str, Any]]] = None, *,
                 passed: bool = True, unfinished: tuple[str, ...] = (), dec: Optional[dict[str, Any]] = None
                 ) -> list[str]:
-        gov = ra.governing_decision(events(dec), "u1") if dec else None
         return ra.advisory_only_retry(list(ids), [build()] if builds is None else builds, round_passed=passed,
-                                      unfinished=list(unfinished), decision=gov)
+                                      unfinished=list(unfinished), decision=dec)
 
     def test_open_advisories_alone_are_refused_and_independent_reasons_keep_the_request(self):
         self.assertEqual(self.refused(("t_c1#1", "t_h1#2")), ["t_c1#1", "t_h1#2"])
@@ -1865,13 +1862,16 @@ class TestEarlyAssessment(unittest.TestCase):
         """Only the owner's decision on the finished ``assess_id`` ends its wait, with one decision-stamped Build."""
         _complete(assess_id, _full_fix(assess_id))  # an archived Card is restored to Ready and finishes
         self.assertEqual(self.assert_waits("owner_decision"), assess_id)
-        self.assertEqual((_rows("spawn_build"), len(_rows("spawn_assessment"))), ([], 1))
+        from factonio.ledger.observations import assessment_assignments
+        assignments = _rows("spawn_assessment")
+        self.assertEqual((_rows("spawn_build"), list(assessment_assignments(ledger.read(WS)))), ([], [assess_id]))
         before = set(_cards())
         decision_id = self.decide(assess_id, "complete_fix")
         archive(assess_id)
         self.assertEqual(set(_cards()) - before, {self.started["task_id"]})
         self.assertEqual(recorded(self.started["task_id"]).decision, decision_id)
-        self.assertEqual(len(_rows("spawn_assessment")), 1)
+        self.assertEqual(_rows("spawn_assessment"), assignments)
+        self.assertEqual(list(assessment_assignments(ledger.read(WS))), [assess_id])
 
     def test_early_assessment_wait_outlives_archival_of_its_assessment(self):
         for finished in (True, False):

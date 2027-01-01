@@ -669,7 +669,7 @@ describe('Work tab: the intervention card', () => {
     const ACTS = [action(), action({ kind: 'countersign', label: 'Countersign', enabled: false, disabled_reason: 'A Build retry is running.' }),
       action({ kind: 'archive', label: 'Archive', confirmation: 'confirm', inputs: [{ name: 'why', label: 'Why', type: 'text', required: true, max_length: 200 }] }),
       action({ kind: 'approve_harness', label: 'Approve harness', confirmation: 'hold_or_sha', pins: { expected_head_sha: 'abcdef0123' } })]
-    const ERROR: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'x', message: 'trail.db is unreadable.\u202E' } } } }
+    const ERROR: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'x', message: 'The ledger is unreadable.\u202E' } } } }
     const variants: [string, Rec, QueryResult][] = [
       ['decision', DECISION, ok(full(DECISION))],
       ['decision, detail failed', DECISION, ERROR],
@@ -907,15 +907,15 @@ describe('Work tab: one coherent snapshot per opened card', () => {
     const m = mountArea('page')
     openDisc(card(at(m, hash)), 'Worker message')
     // The host dropped its cached data on an events reset, then the refresh answered 500.
-    const failed: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } }
+    const failed: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'store_unavailable', message: 'The ledger is unreadable.' } } } }
     cardEnv([keyed(DECISION, 'k1')], failed)
     let c = card(again(m))
     expect([normText(get(c, byAttr('data-state', 'error'))), discs(c)[0], get(get(c, byAttr('data-disc', 'Worker message')), n => n.type === 'pre').props['children']])
-      .toEqual(['Could not refresh the rest: trail.db is unreadable. Try again', ['Worker message', 'true'], 'Should the export keep the old column order,\nor follow the new schema?'])
+      .toEqual(['Could not refresh the rest: The ledger is unreadable. Try again', ['Worker message', 'true'], 'Should the export keep the old column order,\nor follow the new schema?'])
     cardEnv([keyed(NEXT, 'k2')], failed)
     c = card(again(m))
     expect([view(c).headline, view(c).message, normText(get(c, byAttr('data-state', 'error')))])
-      .toEqual(['A guard stopped this card after it reported modified tracked files in its checkout', false, 'The rest could not be loaded: trail.db is unreadable. Try again'])
+      .toEqual(['A guard stopped this card after it reported modified tracked files in its checkout', false, 'The rest could not be loaded: The ledger is unreadable. Try again'])
   })
 
   test('a re-check result and a list refresh converge to the newest state in either order; a result for a moved snapshot is ignored', async () => {

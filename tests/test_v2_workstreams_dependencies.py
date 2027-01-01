@@ -532,6 +532,14 @@ class TestStackParent(unittest.TestCase):
         self.addCleanup(forge.stop)
 
     def _seed(self, home: Path, rows: list[dict[str, Any]], workstream: str = "ws-s", links: Any = ()) -> None:
+        from factonio.orchestrator.run_documents import record_request
+        from factonio.ledger.plans import origin_of
+        from factonio import ledger
+
+        if not origin_of(ledger.read(workstream)):
+            repo = next(r["meta"]["repo"] for r in rows if (r.get("meta") or {}).get("repo"))
+            record_request(workstream, None, mode=None, first_card=True, title=workstream, request="Stack changes",
+                           repo=repo.replace("/", "-"), repository=repo)
         _fixtures()[1]._insert_cards(home / "kanban.db", workstream, rows, links=links)
 
     def _register(self, home: Path, target: Any = GITHUB) -> None:
@@ -912,7 +920,7 @@ class TestStackParent(unittest.TestCase):
                 self.assertEqual(kid["queue_reason"], self._linked(568) if name.startswith("a Retry") else self.ORDINARY)
 
     def test_an_unreadable_trail_is_no_proof_that_nothing_landed(self):
-        from factonio.trail.store import trail_db_path
+        from factonio.ledger import ledger_path
 
         with _home() as home:
             self._pair(home)
@@ -920,9 +928,11 @@ class TestStackParent(unittest.TestCase):
             client = _client()[1]
             self.assertEqual(self._reason(client), self._linked(568))
             for suffix in ("-wal", "-shm"):
-                Path(f"{trail_db_path()}{suffix}").unlink(missing_ok=True)
-            trail_db_path().write_bytes(b"not a database" * 99)
-            self.assertEqual(self._reason(client), self.ORDINARY)
+                Path(f"{ledger_path()}{suffix}").unlink(missing_ok=True)
+            ledger_path().write_bytes(b"not a database" * 99)
+            for path in ("/v2/workstreams", "/v2/workstreams/ws-s"):
+                res = client.get(API + path)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
 
     def test_the_stamp_changes_only_the_reason(self):
         """Actions, attention, refresh targets, `/cards` and the shared Verify / landing readers ignore the stamp."""
@@ -939,7 +949,10 @@ class TestStackParent(unittest.TestCase):
                 self._observe(568)
                 client = _client()[1]
                 _, detail = _both(client, "ws-s")
-                cards = client.get(f"{API}/cards", params={"workstream": "ws-s"}).json()
+                from factonio.metrics import thread_cards
+                cards = thread_cards(home / "kanban.db", workstream="ws-s")
+                self.kick.reset_mock()
+                self.assertEqual(client.post(f"{API}/v2/refresh", json={"workstream": "ws-s"}).status_code, 202)
                 kicked = self.kick.call_args.args[0]
                 self.assertNotIn("stack", json.dumps(cards).lower())
                 inbox = client.get(f"{API}/v2/inbox").json()["items"]
@@ -1039,8 +1052,7 @@ class TestStackParent(unittest.TestCase):
             aliases = {"one": "Acme/holdout-x", "Two": "acme/HOLDOUT-x", "other": "acme/holdout-y"}
             for repo, numbers in (("acme/Holdout-X", [1, 2]), ("acme/holdout-y", [3]), ("acme/z", [])):
                 cards = {"ws-a": [(repo, n) for n in (1, 2, 3)], "ws-b": []}
-                found = trail.merged_prs_from_trail(["ws-a", "ws-b"], card_prs_by_workstream=cards, repo_aliases=aliases,
-                                                    db_path=trail.trail_db_path())
+                found = trail.merged_prs_from_trail(["ws-a", "ws-b"], card_prs_by_workstream=cards, repo_aliases=aliases)
                 self.assertEqual({ws: [(m["repo"], m["number"]) for m in rows] for ws, rows in found.items()},
                                  {"ws-a": [(None, n) for n in numbers], "ws-b": []}, repo)
 
@@ -1124,7 +1136,9 @@ class TestWarmReuse(unittest.TestCase):
                 self.assertEqual(len(body["dependency_plan"]["nodes"]), units)
                 memo.clear()
                 self._plan(home, units)
-                self.assertEqual(self._read(client), (body, 1))
+                from factonio import ledger
+                version = f"k0.t{ledger.read('ws-dag')[-1].seq}"
+                self.assertEqual(self._read(client), ({**body, "version": version}, 1))
 
     def _name(self, card: str) -> None:
         """A first `summaries.db` row for ``card``, which must move the store; ``ws-dag`` reads only ``t_docs``."""

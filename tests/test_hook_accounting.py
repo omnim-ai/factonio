@@ -632,11 +632,13 @@ class TestRecordedReads(unittest.TestCase):
             row = seed_checks("case", evidence, repo_slug="acme-demo", why="x")
             stored = _trail_rows("mechanical_verify", "case")
             self.assertEqual([d["id"] for d in stored], [row["id"]])
-            cards, detail = client.get("/cards?workstream=case"), client.get("/v2/workstreams/case")
-            self.assertEqual((cards.status_code, detail.status_code), (200, 200))
-            self.assertNotIn("private", cards.text + detail.text)
+            from tests.test_watchdog_metrics_api import _cards
+            cards = _cards(workstream="case")
+            detail = client.get("/v2/workstreams/case")
+            self.assertEqual(detail.status_code, 200)
+            self.assertNotIn("private", json.dumps(cards) + detail.text)
             self.assertEqual(_trail_rows("mechanical_verify", "case"), stored)
-        gate, = cards.json()["workstreams"]["case"]["mechanical_verifications"]
+        gate, = cards["workstreams"]["case"]["mechanical_verifications"]
         unit, = detail.json()["units"]
         run = unit["rounds"][0]["mechanical"]
         return ([(h["name"], h["kind"], h["optional"], h["status"], h["duration_s"]) for h in gate["hooks"]],
@@ -715,7 +717,7 @@ class TestRecordedReads(unittest.TestCase):
             from tests._repo_fixtures import seed_checks
             row = seed_checks("t1", evidence, why="x")
             stored = trail.get_decision(row["id"])
-            for path in ("/trail?workstream=t1", f"/trail/{row['id']}", "/v2/trail?workstream=t1"):
+            for path in (f"/trail/{row['id']}", "/v2/trail?workstream=t1"):
                 with self.subTest(path=path):
                     res = client.get(path)
                     self.assertEqual(res.status_code, 200)

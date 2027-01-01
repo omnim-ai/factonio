@@ -46,7 +46,9 @@ def _text(value: Any) -> Optional[str]:
 
 def _read(kind: str, keys: Iterable[str], unread: Optional[set[str]] = None) -> Details:
     wanted, sink = sorted({k for k in keys if k}), {} if unread is None else {"unread": unread}
-    return _facade().read_summary_details(kind, wanted, **sink) if wanted else {}
+    from ..foundation.vocabulary import contains_holdout_reference
+    details = _facade().read_summary_details(kind, wanted, **sink) if wanted else {}
+    return {key: value for key, value in details.items() if not contains_holdout_reference(value)}
 
 
 def card_phase(card: Mapping[str, Any]) -> Optional[str]:

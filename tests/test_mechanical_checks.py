@@ -755,9 +755,8 @@ def _spawn(home: Path, **kwargs: Any) -> dict[str, Any]:
 
 
 def _spawn_rows(workstream: str = "t-la") -> list[dict[str, Any]]:
-    from factonio.trail import query_decisions
-
-    return [r for r in query_decisions(workstream=workstream, phase="verify") if r["decision"] == "spawn_verify"]
+    from tests._recorded import recorded
+    return recorded("spawn_verify", workstream)
 
 
 class TestMechanicalOnlySingleCard(unittest.TestCase):
@@ -858,7 +857,8 @@ class TestDownstreamConsumers(unittest.TestCase):
         res = _spawn_local(home, verdict=verdict)
         self.assertEqual(res["blackbox_mode"], "mechanical_only")
         if receipt is not PASSING_RECEIPT:
-            _supersede_with_receipt(res, receipt)
+            _assert_valid_local(self, res)
+            _damage_round("t-loc", mechanical_checks_receipt=receipt)
         return res, home / ".hermes" / "kanban.db"
 
     def test_local_status_accepts_a_valid_deterministic_receipt(self):
@@ -930,37 +930,28 @@ def _spawn_local(home: Path, *, verdict: str) -> dict[str, Any]:
 
 
 def _assert_bad_receipt(case: unittest.TestCase, res: dict[str, Any], receipt: Any) -> None:
-    """The Trail copy feeds metrics; the admitted receipt, not a later edit to that copy, governs the gate."""
-    from dataclasses import replace
+    """The damaged admission is the record used by both the gate and metrics."""
     from factonio import ledger
     from factonio.repos.publish_verify import local_verification_refusal
     from factonio.verification.review_record import reviews
 
     target = ("acme/svc", "feat", res["sha"], "main", "t-loc")
-    case.assertIsNone(local_verification_refusal(*target)[0])
-    events = [replace(e, data={**e.data, "mechanical_checks_receipt": receipt}) if e.type == "round.opened" else e
-              for e in ledger.read("t-loc")]
+    events = ledger.read("t-loc")
+    case.assertEqual([e.data["mechanical_checks_receipt"] for e in events if e.type == "round.opened"], [receipt])
     with case.assertRaisesRegex(ledger.LedgerUnavailable, "Mechanical Checks"):
         reviews(events)
-    with mock.patch.object(ledger, "histories", return_value={"t-loc": events}):
-        reason, status = local_verification_refusal(*target)
+    reason, status = local_verification_refusal(*target)
     case.assertEqual((status["verified"], status["consensus"]), (False, "pending"))
     case.assertIn("could not be read", str(reason))
 
 
-def _supersede_with_receipt(res: dict[str, Any], receipt: Any) -> None:
-    """Re-record the row as a legacy (pre-persistence-scrub) row, so consumers' own barrier checks stay tested."""
-    from factonio.trail import log_decision, query_decisions
-
-    prior = [r for r in query_decisions(workstream="t-loc", phase="verify") if r["decision"] == "spawn_verify"][0]
-    evidence = {**prior["evidence"], "mechanical_checks_receipt": receipt}
-    with mock.patch("factonio.trail.decisions.scrub_public", side_effect=lambda value: value):
-        log_decision("spawn_verify", workstream="t-loc", phase="verify", evidence=evidence, supersedes_id=prior["id"],
-                     why="re-recorded receipt")
+def _assert_valid_local(case: unittest.TestCase, res: dict[str, Any]) -> None:
+    from factonio.repos.publish_verify import local_verification_refusal
+    case.assertIsNone(local_verification_refusal("acme/svc", "feat", res["sha"], "main", "t-loc")[0])
 
 
 class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
-    """`compute_metrics` counts a Mechanical Checks pass only when its target matches the named Diff card."""
+    """A Mechanical Checks pass belongs to the target delivered for this round."""
 
     def _local(self, home: Path) -> dict[str, Any]:
         res = _spawn_local(home, verdict="")
@@ -988,15 +979,6 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
                 make(home)
                 self._assert_counts(passed=1)
 
-    def test_historical_spawn_rows_count_identically(self):
-        legacy = {"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": dict(PASSING_RECEIPT)}
-        for label, make, workstream in (("local", self._local, "t-loc"), ("pr", self._pr, "t-la")):
-            for receipt, passed in ((PASSING_RECEIPT, 1), ({**PASSING_RECEIPT, "read_only_probes_ok": False}, 0)):
-                with self.subTest(label, passed=passed), isolated_hermes_home(stores=True) as home:
-                    make(home)
-                    _supersede(workstream, drop=("mechanical_checks_receipt",), **{**legacy, "layer_a_receipt": receipt})
-                    self._assert_counts(passed=passed)
-
     def test_any_target_mismatch_is_inconclusive(self):
         cases = {
             "local": (self._local, "t-loc", {"branch": "other", "base_branch": "dev", "head_sha": "d" * 40,
@@ -1009,8 +991,8 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
             for field, value in changes.items():
                 with self.subTest(kind=kind, field=field), isolated_hermes_home(stores=True) as home:
                     make(home)
-                    # A legacy-only row (no canonical key) is matched through `verify_diff_task_id`.
-                    _supersede(workstream, drop=_LEGACY_ONLY_DROP.get(field, ()), **{field: value})
+                    # A missing canonical Card id cannot be rescued by a historical alias.
+                    _damage_round(workstream, drop=_LEGACY_ONLY_DROP.get(field, ()), **{field: value})
                     self._assert_counts(passed=0)
 
     def test_pr_head_sha_must_match_the_diff_card_expected_head(self):
@@ -1019,15 +1001,15 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
         for label, value in cases.items():
             with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 self._pr(home)
-                _supersede("t-la", head_sha=value)
+                _damage_round("t-la", head_sha=value)
                 self._assert_counts(passed=0)
         with self.subTest("key removed"), isolated_hermes_home(stores=True) as home:
             self._pr(home)
-            _supersede("t-la", drop=("head_sha",))
+            _damage_round("t-la", drop=("head_sha",))
             self._assert_counts(passed=0)
         with self.subTest("case-insensitive exact SHA"), isolated_hermes_home(stores=True) as home:
             self._pr(home)
-            _supersede("t-la", head_sha=SHA.upper())
+            _damage_round("t-la", head_sha=SHA.upper())
             self._assert_counts(passed=1)
 
     def test_pr_fast_path_without_a_full_head_sha_refuses_before_creating_cards(self):
@@ -1063,19 +1045,19 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
         for label, changes in (("bool", {"pr_number": True}), ("str", {"pr_number": "5"})):
             with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 self._pr(home)
-                _supersede("t-la", **changes)
+                _damage_round("t-la", **changes)
                 self._assert_counts(passed=0)
         with self.subTest("workstream"), isolated_hermes_home(stores=True) as home:
             res = self._pr(home)
-            _supersede("t-la", new_workstream="t-other", verify_diff_task_id=res["verify_code_task_id"])
+            _damage_round("t-la", new_workstream="t-other", verify_code_task_id=res["verify_code_task_id"])
             from factonio.metrics import compute_metrics
 
-            bb = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), workstream="t-other")["verification"]["behavior"]
+            bb = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), workstream="t-la")["verification"]["behavior"]
             self.assertEqual((bb["pass"], bb["inconclusive"]), (0, 1))
 
 
 class TestMechanicalChecksMetricsAssigneeScope(unittest.TestCase):
-    """`compute_metrics(assignee=...)` scopes Mechanical Checks rows by the named Diff card's assignee."""
+    """Only board activity follows a reassigned Card."""
 
     def _counts(self, **kwargs: Any) -> tuple[int, int, int, int, int, int]:
         from factonio.metrics import compute_metrics
@@ -1096,7 +1078,7 @@ class TestMechanicalChecksMetricsAssigneeScope(unittest.TestCase):
             _spawn_local(home, verdict="pass")
             self.assertEqual(self._counts(assignee="does-not-exist"), (0, 0, 0, 0, 0, 0))
 
-    def test_diff_card_reassigned_elsewhere_is_out_of_scope(self):
+    def test_round_stays_with_its_reviewer_after_reassignment_or_deletion(self):
         import sqlite3
         from contextlib import closing
 
@@ -1105,14 +1087,16 @@ class TestMechanicalChecksMetricsAssigneeScope(unittest.TestCase):
             self.assertEqual(self._counts(), (1, 1, 1, 0, 1, 1))
             with closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
                 conn.execute("UPDATE tasks SET assignee = 'someone-else' WHERE id = ?", (res["verify_code_task_id"],))
-            # The Mechanical Checks row follows the Card. The reported Code Check stays with its reviewer.
-            self.assertEqual(self._counts(), (0, 1, 0, 0, 0, 1))
-            self.assertEqual(self._counts(assignee="someone-else"), (1, 0, 1, 0, 1, 1))
+            self.assertEqual(self._counts(), (0, 1, 1, 0, 1, 1))
+            self.assertEqual(self._counts(assignee="someone-else"), (1, 0, 0, 0, 0, 0))
+            with closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+                conn.execute("DELETE FROM tasks WHERE id = ?", (res["verify_code_task_id"],))
+            self.assertEqual(self._counts(), (0, 1, 1, 0, 1, 1))
 
-    def test_missing_diff_card_on_matching_assignee_stays_inconclusive(self):
+    def test_round_with_an_undelivered_id_is_inconclusive(self):
         with isolated_hermes_home(stores=True) as home:
             _spawn_local(home, verdict="pass")
-            _supersede("t-loc", verify_code_task_id="t_missing", verify_diff_task_id="t_missing")
+            _damage_round("t-loc", verify_code_task_id="t_missing", verify_diff_task_id="t_missing")
             self.assertEqual(self._counts()[2:5], (0, 1, 0))
 
 
@@ -1147,13 +1131,23 @@ def _metrics_json() -> dict[str, Any]:
 _LEGACY_ONLY_DROP: dict[str, tuple[str, ...]] = {"verify_diff_task_id": ("verify_code_task_id",)}
 
 
-def _supersede(workstream: str, *, new_workstream: str = "", drop: tuple[str, ...] = (), **changes: Any) -> None:
-    from factonio.trail import log_decision, query_decisions
+def _damage_round(workstream: str, *, new_workstream: str = "", drop: tuple[str, ...] = (), **changes: Any) -> None:
+    """Damage the admission, leaving the delivered cards and check reports untouched."""
+    import sqlite3
+    from contextlib import closing
+    from factonio import ledger
 
-    prior = [r for r in query_decisions(workstream=workstream, phase="verify") if r["decision"] == "spawn_verify"][0]
-    evidence = {k: v for k, v in {**prior["evidence"], **changes}.items() if k not in drop}
-    log_decision("spawn_verify", workstream=new_workstream or workstream, phase="verify", evidence=evidence,
-                 supersedes_id=prior["id"], why="re-recorded target")
+    prior = next(e for e in reversed(ledger.read(workstream)) if e.type == "round.opened")
+    evidence = {k: v for k, v in {**prior.data, **changes}.items() if k not in drop}
+    with closing(sqlite3.connect(ledger.ledger_path())) as conn, conn:
+        triggers = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+        for name, _ in triggers:
+            conn.execute(f'DROP TRIGGER "{name}"')
+        if new_workstream:
+            evidence["workstream"] = new_workstream
+        assert conn.execute("UPDATE events SET data=? WHERE id=?", (json.dumps(evidence), prior.id)).rowcount == 1
+        for _, sql in triggers:
+            conn.execute(sql)
 
 
 MALFORMED_FLAG_VALUES: tuple[Any, ...] = (0, 1, "yes", "true", [], {}, False, None)
@@ -1215,9 +1209,10 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
             res = _spawn_local(home, verdict="pass")
             self.assertEqual(res["blackbox_mode"], "mechanical_only")
             db = Path(os.environ["HERMES_KANBAN_DB"])
+            _assert_valid_local(self, res)
             for i, (flag, value, receipt) in enumerate(_malformed_receipts()):
                 with self.subTest(flag=flag, value=value):
-                    _supersede_with_receipt(res, receipt)
+                    _damage_round("t-loc", mechanical_checks_receipt=receipt)
                     _assert_bad_receipt(self, res, receipt)
                     bb = compute_metrics(db)["verification"]["behavior"]
                     self.assertEqual((bb["pass"], bb.get("mechanical_only", 0), bb["inconclusive"]), (0, 0, 1))

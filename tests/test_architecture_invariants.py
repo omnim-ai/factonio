@@ -367,10 +367,9 @@ class TestSingleSources(unittest.TestCase):
             self.assertFalse(any(dep.split(".")[0] == "trail" for dep in (*SCANS[mod].top, *SCANS[mod].lazy)))
 
     def test_single_kanban_read_only_opener(self):
-        # `trail/store.py` / `summaries/store.py` open their own `trail.db` / `summaries.db` read-only; every
-        # `kanban.db` opener is `store_kanban.py`.
+        # Only the board and summary readers use a literal read-only URI. The ledger selects its mode.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
-        self.assertEqual(holders, ["foundation.store_kanban", "summaries.store", "trail.store"])
+        self.assertEqual(holders, ["foundation.store_kanban", "summaries.store"])
         self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.store_kanban"))
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
@@ -1100,7 +1099,7 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
         src = ('@router.get("/v2/x")\ndef a(request):\n    return _helper()\n\n'
                'def _helper():\n    _kick_summary_drainer()\n    return _trail.log_decision_idempotent\n\n'
                '@router.get("/v2/y")\ndef b(request):\n    return _repos.refresh_change_gate(1)\n\n'
-               '@router.get("/cards")\ndef c():\n    _kick_gate_refresh()\n\n'
+               '@router.get("/status")\ndef c():\n    _kick_gate_refresh()\n\n'
                '@router.post("/v2/z")\ndef d():\n    record_transition()\n')
         self.assertEqual(_v2_route_violations(src), {"a": {"_kick_summary_drainer", "log_decision_idempotent"},
                                                      "b": {"refresh_change_gate"}})
@@ -1291,7 +1290,6 @@ class TestQualityFloor(unittest.TestCase):
         "config.config": 1,
         "harness.runtime": 1,
         "summaries.store": 1,
-        "trail.store": 1,
     }
 
     @staticmethod
@@ -1385,7 +1383,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "desktop_countersign_chromium", "desktop_countersign_dispatch", "desktop_worker_answer_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
-    **_domain("foundation", "architecture_invariants", "facts_from_the_ledger", "foundation_layer", "definition_format", "store_health_wal", "store_health_files",
+    **_domain("foundation", "architecture_invariants", "facts_from_the_ledger", "rebuild_from_events", "switch", "switch_safety", "foundation_layer", "definition_format", "store_health_wal", "store_health_files",
               "glossary_canonical_writers",
               "glossary_read_compat", "round_charge", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports",
@@ -1407,7 +1405,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("repos", "restack_record"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
-              "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
+              "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trace_record", "ledger_measurements", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
     **_domain("orchestrator", "promises", "limit_choice", "repair_questions", "repair_start", "start_repairs", "owner_questions", "question_card", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
               "build_record", "landed_record", "private_terms", "each_on_its_own", "review_record", "review_history", "checks_record", "any_finished_card", "worker_results", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",

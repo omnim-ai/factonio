@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -58,6 +58,7 @@ _projection_memo = importlib.import_module(f"{_PKG_NAME}.projections.memo")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
 _ledger = importlib.import_module(f"{_PKG_NAME}.ledger")
+_ledger_store = importlib.import_module(f"{_PKG_NAME}.ledger.store")
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
 _projection_workstream_pause = importlib.import_module(f"{_PKG_NAME}.projections.workstream_pause")
 _projection_status_shares = importlib.import_module(f"{_PKG_NAME}.projections.status_shares")
@@ -98,7 +99,13 @@ _kanban_db = _validation.kanban_db
 _serialize_repo = _repo_views.serialize_repo
 _repo_defaults = _repo_views.repo_defaults
 _safe_overlap_rebase_policy = _repo_views.safe_overlap_rebase_policy
-_kick_summary_drainer, _kick_gate_refresh = _v1_reads.kick_summary_drainer, _v1_reads.kick_gate_refresh
+_kick_summary_drainer = _v1_reads.kick_summary_drainer
+
+
+def _kick_gate_refresh(targets: Any) -> Any:
+    return _repos.kick_gate_refresh_if_due(targets)
+
+
 _HUMAN_DECISION_FIELDS = _change_actions.HUMAN_DECISION_FIELDS
 _PUBLISH_FIELDS, _LAND_FIELDS = _change_actions.PUBLISH_FIELDS, _change_actions.LAND_FIELDS
 _REFRESH_GATE_FIELDS = _change_actions.REFRESH_GATE_FIELDS
@@ -106,19 +113,37 @@ _PANEL_EVALUATE_FIELDS = _control_actions.PANEL_EVALUATE_FIELDS
 PANEL_ID_RE = _control_actions.PANEL_ID_RE
 _V2_DECISION_FIELDS = _v2_writes.V2_DECISION_FIELDS
 
-router = APIRouter(route_class=_v2_writes.DocumentedBodyRoute)
+def _require_ready(request: Request) -> None:
+    """Before the switch, or with the ledger lost, every page says what the owner does about it. Doctor stays up to explain."""
+    path = request.url.path
+    if path.endswith("/doctor"):
+        return
+    try:
+        _ledger_store.require_switched()
+    except _ledger_store.NotReady as exc:
+        said = str(exc).removeprefix("state_unknown: ")
+        raise (_v2_error(503, "store_unavailable", said) if "/v2/" in path else HTTPException(503, said)) from None
+    except _ledger.LedgerUnavailable:
+        return  # each page reports its own damage
+
+
+router = APIRouter(route_class=_v2_writes.DocumentedBodyRoute, dependencies=[Depends(_require_ready)])
 router.include_router(_owner_gates.router)
-Range = Literal["1d", "3d", "7d", "30d", "90d", "all"]
 
 
 _CAPABILITY_ROUTES = _capabilities.CAPABILITY_ROUTES  # capability -> (METHOD, route path)
 
 
 @router.get("/status")
-def status(profile: Optional[str] = Query(None)):
-    """High-level status pill and readiness summary, validated through `schemas.StatusResponse`."""
+def status(profile: Optional[str] = Query(None), workstream: Optional[str] = None):
+    """High-level status, or the pause state of a single Workstream."""
+    if workstream:
+        workstream = _validation.validate_workstream_slug(workstream)
+        return _control_actions.served_pause({"workstream": workstream, **_orchestrator.pause_fields(workstream, None)})
     attention, mark = _status_attention()  # first: joins the cold sidebar read whose shares `counts` reuses
     counts, repos = _status_counts(mark)
+    if any(n is None for n in counts.values()):
+        raise HTTPException(503, "Status counts unavailable")
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
     payload = {
@@ -135,10 +160,10 @@ def status(profile: Optional[str] = Query(None)):
     return _schemas.StatusResponse.model_validate(payload).model_dump(mode="json")
 
 
-def _status_counts(mark: Any = None) -> tuple[dict[str, int], dict[str, Any]]:
-    """``(counts, registered repos)``: `metrics.status_counts` memoized by the `kanban.db` / `trail.db` / `repos.json`
+def _status_counts(mark: Any = None) -> tuple[dict[str, int | None], dict[str, Any]]:
+    """``(counts, registered repos)``: `metrics.status_counts` memoized by the `kanban.db` / ledger / `repos.json`
     watermark (``mark``, the same request's attention read, else read now), read first so a stored value is never
-    older than its version. Any store read error (nested `trail.db`, `repos.json` and snapshot reads included) or an
+    older than its version. Any store read error (nested ledger, `repos.json` and snapshot reads included) or an
     unreadable watermark falls back to the unmemoized, fail-soft read (never memoized)."""
     try:
         mark = _projection_watermark.read_watermark() if mark is None else mark
@@ -146,7 +171,7 @@ def _status_counts(mark: Any = None) -> tuple[dict[str, int], dict[str, Any]]:
         repos = _validation.registered_repos()
         return _metrics.status_counts(_kanban_db(), repos=repos), repos
     repos, db = _validation.registered_repos(), _kanban_db()
-    key = ("status_counts", os.path.realpath(db), os.path.realpath(_trail.trail_db_path()))
+    key = ("status_counts", os.path.realpath(db), _ledger.cache_identity())
     version = _projection_status_shares.status_version(mark)
     shares = _projection_status_shares.status_shares(mark)  # decided by a read of this exact store state, if any
     def compute() -> dict[str, int]:
@@ -157,7 +182,7 @@ def _status_counts(mark: Any = None) -> tuple[dict[str, int], dict[str, Any]]:
 
     try:
         counts = _projection_memo.get_or_compute(key, version, compute)
-    except (sqlite3.Error, OSError, _projection_watermark.StoreUnavailableError):
+    except (sqlite3.Error, OSError, _ledger.LedgerUnavailable, _projection_watermark.StoreUnavailableError):
         return _metrics.status_counts(db, repos=repos), repos
     return dict(counts), repos
 
@@ -195,109 +220,6 @@ def patch_repo(
     return _repo_views.patch_repo(slug, payload)
 
 
-@router.get("/models")
-def models(repo: Optional[str] = Query(None), profile: Optional[str] = Query(None)):
-    """Resolved per-phase provider and model matrix (HTTP 503 when ``repo`` is given and repos.json is corrupt)."""
-    return _repo_views.models(repo)
-
-
-@router.get("/metrics")
-def metrics(
-    range: Range = Query("30d"),
-    workstream: Optional[str] = Query(None),
-    profile: Optional[str] = Query(None),
-    tenant: Optional[str] = Query(None, include_in_schema=False),
-):
-    """Phase durations, Code Check vs Behavior Check pass rates, rework, and escape rate."""
-    _validation.reject_retired_tenant(tenant)
-    try:
-        return _metrics.compute_metrics(_kanban_db(), range_key=range, workstream=workstream)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-
-@router.get("/metrics/history")
-def metrics_history(
-    repo: Optional[str] = Query(None),
-    workstream: Optional[str] = Query(None),
-    source: Optional[str] = Query(None),
-    since: Optional[str] = Query(None),
-    limit: int = Query(100, ge=1, le=1000),
-    profile: Optional[str] = Query(None),
-    tenant: Optional[str] = Query(None, include_in_schema=False),
-):
-    """Long-term `trail.db` metric snapshots, oldest -> newest: `{snapshots, summary, filters}`."""
-    _validation.reject_retired_tenant(tenant)
-    try:
-        return _trail.metrics_history_payload(workstream=workstream, repo=repo, source=source, since=since, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except (sqlite3.Error, OSError) as exc:
-        raise HTTPException(status_code=503, detail="trail.db metric history unavailable") from exc
-
-
-@router.get("/cards")
-def cards(
-    session_id: Optional[str] = Query(None),
-    workstream: Optional[str] = Query(None),
-    limit: Optional[int] = Query(None, ge=1, le=2000),
-    ungrouped: bool = Query(False),
-    profile: Optional[str] = Query(None),
-    tenant: Optional[str] = Query(None, include_in_schema=False),
-):
-    """Kanban cards for the focused chat session or workstream.
-
-    A ``workstream`` (and / or ``session_id``) scope returns every live card of its workstreams unless ``limit`` is
-    given; ``ungrouped=true`` with a ``session_id`` returns that session's workstream-less cards. Only the unscoped
-    view keeps the newest 100 by default.
-
-    ``workstreams[workstream].mechanical_verifications`` (read-only Mechanical Verification summaries: completed receipts with
-    timings, merged with active live Mechanical Verification progress), ``workstreams[workstream].governing_trail``
-    (unwindowed panel / design / merged-PR `trail.db` rows, projected to an allowlisted public shape; ``null`` when
-    unreadable) and ``workstreams[workstream].change_gates`` (stored remote Merge Gate snapshots) are re-scrubbed here, and the opt-in `summaries.db` fields
-    are re-checked against the barrier (tainted values are dropped); the whole payload then goes through the public
-    serializer. Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
-    An explicit ``workstream`` fetch (an expanded workstream) also kicks the bounded background Merge Gate refresher for
-    its open, unmerged remote Changes whose snapshot is missing or stale; the response never waits on the forge.
-    """
-    return _v1_reads.cards(session_id, workstream, limit, ungrouped, tenant)
-
-
-@router.get("/workstreams")
-def workstreams(
-    session_id: Optional[str] = Query(None),
-    profile: Optional[str] = Query(None),
-    tenant: Optional[str] = Query(None, include_in_schema=False),
-):
-    """Workstream-first collapsed summaries of every workstream of the focused chat session (no card payloads).
-
-    ``{session_id, workstreams: [...], counts}``; a missing or blank ``session_id`` fails closed to the empty payload. Names
-    are re-checked against the barrier (tainted: ``null``) and the payload goes through the public serializer.
-    """
-    return _v1_reads.workstreams(session_id, tenant)
-
-
-@router.get("/trail")
-def trail(
-    workstream: Optional[str] = Query(None),
-    repo: Optional[str] = Query(None),
-    phase: Optional[str] = Query(None),
-    card_id: Optional[str] = Query(None),
-    limit: int = Query(100, ge=1, le=1000),
-    actor: Optional[str] = Query(None),
-    q: Optional[str] = Query(None),
-    signal: Optional[str] = Query(None),
-    include_superseded: Optional[bool] = Query(None),
-    profile: Optional[str] = Query(None),
-    tenant: Optional[str] = Query(None, include_in_schema=False),
-):
-    """Append-only decision trail from `trail.db` (read-only): `{decisions, summary, filters, workstream_names}`.
-
-    ``q`` also matches a workstream's human name from `summaries.db` (``workstream_names``, keyed by workstream).
-    """
-    return _v1_reads.trail(workstream, repo, phase, card_id, limit, actor, q, signal, include_superseded, tenant)
-
-
 @router.get("/trail/audit")
 def trail_audit(
     workstream: Optional[str] = Query(None),
@@ -307,13 +229,13 @@ def trail_audit(
     profile: Optional[str] = Query(None),
     tenant: Optional[str] = Query(None, include_in_schema=False),
 ):
-    """Read-only `trail --audit` findings (`mode=ro`); `503` when `trail.db` is unreadable."""
+    """Read-only `trail --audit` findings; `503` when the ledger is unreadable."""
     return _v1_reads.trail_audit(workstream, repo, phase, card_id, tenant)
 
 
 @router.get("/trail/{decision_id}")
 def trail_decision(decision_id: str, profile: Optional[str] = Query(None)):
-    """One decision by id, `{decision}`, so lineage links can reach rows outside a `/trail` window."""
+    """One decision by id, `{decision}`, so lineage links can reach rows outside a page of history."""
     return _v1_reads.trail_decision(decision_id)
 
 
@@ -545,7 +467,7 @@ def v2_trail(request: Request):
     """Keyset decision ledger ``{items, next_cursor, has_more, total_count, facets}``, newest first (``ts DESC, id
     DESC``): ``limit`` 1..200, ``before=<next_cursor>``, ``preset``, ``since`` / ``until``, ``repo``, ``repo_scope``,
     ``workstream``, ``q``, ``unit`` (with ``workstream``: its rows by card or ``evidence.unit``). Page, count and
-    facets come from one `trail.db` read snapshot."""
+    facets come from one ledger read snapshot."""
     params = _v2_query(request, _projection_ledger.QUERY_PARAMS)
     try:
         query = _projection_ledger.parse_query(params)
@@ -648,7 +570,7 @@ def v2_trail_evidence_draft(request: Request, payload: Any = Depends(_v2_json_bo
 @router.post("/v2/refresh", status_code=202)
 def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
     """Kick the summary drainer and the TTL-throttled Merge Gate refresher: with ``workstream``, for its open,
-    unmerged remote Changes (v1 `GET /cards?workstream=` semantics); without, for the rejected Changes whose
+    unmerged remote Changes; without, for the rejected Changes whose
     lifecycle is unknown or due (`inbox.review_refresh_targets`; skipped while a store is unreadable); the due
     remote bases of the publishable Units in scope too. Never waits on the forge and never writes a store itself;
     ``404``: no live card, ``503``: unreadable store. ``202 {summaries_kicked, gate_refresh_kicked}``."""
@@ -665,7 +587,7 @@ def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
         except _projection_watermark.StoreUnavailableError:
             views = []
     targets = _projection_inbox.review_refresh_targets(views) if workstream is None else views[0][1]["gate_targets"]
-    gate_kicked = (workstream is not None or bool(targets)) and _repos.kick_gate_refresh_if_due(targets) is not None
+    gate_kicked = (workstream is not None or bool(targets)) and _kick_gate_refresh(targets) is not None
     _repos.kick_base_refresh([t for view in views for t in view[1]["publish_targets"]])
     return _v2_public(_schemas.V2RefreshResponse,
                       {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
@@ -736,14 +658,20 @@ def v2_workstreams(request: Request):
     ``limit`` 1..200, ``before`` cursor, ``status`` (5-state) and ``repo`` (registered slug) filters; with
     ``scope=global``, ``focus_session`` marks each summary ``in_session``. Each serves ``paused`` (``null``: unknown);
     a paused one shows ``Paused`` as its status label."""
+    def read_page() -> Any:
+        with _ledger.page_snapshot():
+            return _workstream_page(request)
+    return _v2_store(read_page)
+
+
+def _workstream_page(request: Request):
     query = _v2_query(request, _projection_workstreams.LIST_PARAMS)
     registry = _v2_registry()
     try:
         parsed = _projection_workstreams.parse_list_query(query, registry)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id, focus_session=parsed.focus_session,
-                                                                unreadable_trail_absent=True))
+    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id, focus_session=parsed.focus_session))
     roots = _projection_workstreams.host_roots(registry)
 
     def rows() -> dict[str, Any]:
@@ -825,8 +753,8 @@ def _load_item(wanted: str) -> Optional[dict[str, Any]]:
 def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) -> tuple[Any, dict[str, Any]]:
     """``(read, inbox)``: the global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or
     chat-session inbox from one global `workstreams.load_scope` read (memoized views, running counts, workstream-less
-    replies and every audit finding, all from one `trail.db` snapshot; a session is its focus) and the harness snapshot.
-    `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
+    replies and every audit finding, all from one ledger snapshot; a session is its focus) and the harness snapshot.
+    `watermark.StoreUnavailableError` (never an empty body) when the board, ledger, `config.yaml` or
     `repos.json` is unreadable or corrupt."""
     read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
     roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
@@ -949,7 +877,7 @@ def v2_workstream_detail(workstream: str, request: Request):
         _validators.validate_workstream_slug(workstream)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    found = _v2_store(lambda: _projection_workstreams.load_scope(only=workstream, unreadable_trail_absent=True).views)
+    found = _v2_store(lambda: _projection_workstreams.load_scope(only=workstream).views)
     if not found:
         raise _v2_error(404, "not_found", "No live workstream with that name.")
     roots = _projection_workstreams.host_roots(_v2_registry())

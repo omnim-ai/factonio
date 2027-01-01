@@ -183,9 +183,7 @@ _GATE_NEWS = ("result", "head", "blocker_category", "checks_failed")
 
 
 def record_gate_row(
-    decision: str,
     *,
-    phase: str,
     repo_spec: str,
     why: str,
     fallback: str,
@@ -193,7 +191,6 @@ def record_gate_row(
     result: str,
     workstream: Optional[str],
     card_id: Optional[str],
-    actor: Optional[str],
 ) -> Optional[dict[str, Any]]:
     """Record transitions only. A sighting is never evidence for a subsequent landing, so one that cannot be written
     down never stops the inspection."""
@@ -252,7 +249,7 @@ def record_change_gate(
         else ("; ".join(blockers) if blockers else str(gate.get("error") or "gate inspection failed"))
     )
     record_gate_row(
-        "change_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"PR gate {result}",
+        repo_spec=repo_spec, why=why, fallback=f"PR gate {result}",
         evidence={
             "change_id": change_id if isinstance(change_id, str) else int(change_id),
             "head_sha": gate.get("head_sha"),
@@ -262,7 +259,7 @@ def record_change_gate(
             "checks_failed": len(checks.get("failed") or []),
             "checks_pending": len(checks.get("pending") or []),
         },
-        result=result, workstream=workstream, card_id=card_id, actor=actor,
+        result=result, workstream=workstream, card_id=card_id,
     )
     if result != "ready" and not _only_waiting_on_ci(gate):
         enqueue_gate_hold(repo_spec, gate, decision="change_gate", result=result, reason=why)
@@ -359,8 +356,8 @@ def inspect_pr_gate(
     raw_conclusions: bool = False,
     repair_evidence: bool = False,
 ) -> dict[str, Any]:
-    """Inspect a numbered Change's (GitHub PR / GitLab MR) merge gate; with ``record_trail`` append one
-    ``change_gate`` row to ``trail.db``. Only ``raw_conclusions`` (a land path) keeps the internal
+    """Inspect a numbered Change's (GitHub PR / GitLab MR) merge gate; with ``record_trail`` record
+    gate transitions in the ledger. Only ``raw_conclusions`` (a land path) keeps the internal
     `CHECK_CONCLUSIONS` key (each check's verbatim forge conclusion); every other result omits it. Likewise only
     ``repair_evidence`` (Build admission) adds the internal `REPAIR_EVIDENCE` that `gate_rules.repair_state` reads.
 
@@ -795,7 +792,7 @@ def _record_stack_gate(
             str(b) for b in (next_action.get("blockers") or [])
         )
     record_gate_row(
-        "change_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"Stack gate {result}",
+        repo_spec=repo_spec, why=why, fallback=f"Stack gate {result}",
         evidence={
             "stack_change_ids": pr_numbers,
             "head_sha": [g.get("head_sha") for g in stack.get("prs", [])],
@@ -804,7 +801,7 @@ def _record_stack_gate(
             "ceiling": stack.get("ceiling"),
             "highest_blocker_category": stack.get("highest_blocker_category"),
         },
-        result=result, workstream=workstream, card_id=card_id, actor=actor,
+        result=result, workstream=workstream, card_id=card_id,
     )
 
 

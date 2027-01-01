@@ -1,4 +1,4 @@
-"""Which targets of `trail.db` may hold a specialist roster: the index a read asks before it decides any review
+"""Which ledger targets may hold a specialist roster: the index a read asks before it decides any review
 (pure; `specialist_gate.roster_index` reads its rows, and `specialist_gate` alone decides a review)."""
 
 from __future__ import annotations

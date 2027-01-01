@@ -19,7 +19,7 @@ from .workstream_units import PublishBases
 REMOTE = "origin"  # what `POST /publish-change` publishes to
 
 
-def load(registry: Mapping[str, Any]) -> PublishBases:
+def load(registry: Mapping[str, Any], only: str | None = None) -> PublishBases:
     """Every stored observation as it reads now, with the remote each registered Repository publishes to (none for a
     malformed entry: its Publish stays unconfirmed; ``forge`` ``local``: it never publishes)."""
     now_ms, remotes = int(time.time() * 1000), dict[str, Mapping[str, Any]]()
@@ -40,11 +40,12 @@ def load(registry: Mapping[str, Any]) -> PublishBases:
                       for q in all_questions() if not q.end or q.end.data.get("option") == "not_now"
                       for field in ("publication", "landing") if (d := q.asked.data.get(field)))
     return PublishBases(remotes, {key: observed_state(seen, now_ms) for key, seen in read_remote_bases().items()}, pending,
-                        asked | _held_offers(published))
+                        asked | _held_offers(published, only))
 
 
-def _held_offers(published: list[dict[str, Any]]) -> set[tuple[str, str, int | str, str]]:
-    """A per-Unit badge cannot clear a shared branch or change. Only recheck targets with multiple claimants."""
+def _held_offers(published: list[dict[str, Any]], only: str | None) -> set[tuple[str, str, int | str, str]]:
+    """A per-Unit badge cannot clear a shared branch or change. Only recheck targets with multiple claimants, and for the page of
+    one Workstream only its own."""
     from ..ledger import histories, LedgerUnavailable
     from ..repos.publish_verify import reviews_allow_offer
 
@@ -70,7 +71,7 @@ def _held_offers(published: list[dict[str, Any]]) -> set[tuple[str, str, int | s
             return False
 
     shared = {(ws, repo, change, head) for (repo, change), claims in targets.items()
-              if len({(ws, unit) for ws, unit, _ in claims}) > 1 for ws, _, head in claims}
+              if len({(ws, unit) for ws, unit, _ in claims}) > 1 for ws, _, head in claims if only in (None, ws)}
     return {offer for offer in shared if not allowed(*offer)}
 
 

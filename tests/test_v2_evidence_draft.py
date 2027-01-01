@@ -48,14 +48,14 @@ def _kanban(home: Path, card: str, runs: list[tuple[dict[str, Any], str]]) -> No
 def _seed(home: Path) -> None:
     """A weak-evidence verify row on card ``t_card`` with synonyms, a sibling on the card and a reserved row."""
     _insert([
-        _row("d_weak", _ts(1), "verify_manual", phase="verify", why="checked it", card="t_card", workstream="ws",
+        _row("e_000000000001", _ts(1), "verify_manual", phase="verify", why="checked it", card="t_card", workstream="ws",
              evidence={**WEAK, "log": f"{home}/runs/x.log"}),
-        _row("d_sib", _ts(2), "test_run", phase="build", evidence={"tests_run": "42 passed"}, card="t_card",
+        _row("e_000000000002", _ts(2), "test_run", phase="build", evidence={"tests_run": "42 passed"}, card="t_card",
              workstream="ws"),
-        _row("d_land", _ts(3), "land_change", phase="merge", evidence={"merged_pr": 9}, workstream="ws"),
-        _row("d_ok", _ts(4), "verify_manual", phase="verify", evidence={"pr_number": 3}),
-        _row("d_old", _ts(5), "verify_manual", phase="verify", evidence={"x": 1}),
-        _row("d_fix", _ts(6), "correction", actor="human", phase="verify", supersedes="d_old",
+        _row("e_000000000003", _ts(3), "land_change", phase="merge", evidence={"merged_pr": 9}, workstream="ws"),
+        _row("e_000000000004", _ts(4), "verify_manual", phase="verify", evidence={"pr_number": 3}),
+        _row("e_000000000005", _ts(5), "verify_manual", phase="verify", evidence={"x": 1}),
+        _row("e_000000000006", _ts(6), "correction", actor="human", phase="verify", supersedes="e_000000000005",
              evidence={"decision_kind": "correction", "pr_number": 4}),
     ])
     _kanban(home, "t_card", [({"phase": "build", "head_sha": SHA, "pr_number": 314, "published_pr": URL},
@@ -63,7 +63,7 @@ def _seed(home: Path) -> None:
 
 
 def _snapshot(home: Path) -> dict[str, tuple[int, int, bytes]]:
-    """Every store file (``kanban.db*``, ``state.db*`` and all plugin data: ``trail.db*``, ``repos.json``, caches):
+    """Every store file (``kanban.db*``, ``state.db*`` and all plugin data: ``ledger.db*``, ``repos.json``, caches):
     (size, mtime_ns, bytes)."""
     out = {}
     for path in sorted(home.rglob("*")):
@@ -74,10 +74,10 @@ def _snapshot(home: Path) -> dict[str, tuple[int, int, bytes]]:
 
 
 def _trail_count() -> int:
-    from factonio import trail
+    from factonio import ledger
 
-    with closing(sqlite3.connect(trail.trail_db_path())) as conn:
-        return int(conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
+    with closing(sqlite3.connect(ledger.ledger_path())) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
 
 
 class _Host:
@@ -270,9 +270,8 @@ class TestPureCore(unittest.TestCase):
 
     def test_taxonomy_serves_the_audit_artifact_keys(self):
         from factonio.projections import taxonomy
-        from factonio.trail import audit
 
-        self.assertIs(audit.ARTIFACT_KEYS, ARTIFACT_KEYS)
+        self.assertIs(taxonomy.ARTIFACT_KEYS, ARTIFACT_KEYS)
         self.assertEqual(taxonomy.taxonomy_payload()["evidence_keys"], list(ARTIFACT_KEYS))
         with isolated_hermes_home():
             body = _client().get(f"{API}/v2/meta/taxonomy").json()
@@ -336,19 +335,19 @@ class TestDraftApi(unittest.TestCase):
             _seed(home)
             client = _client()
             before, rows_before = _snapshot(home), _trail_count()
-            self.assertTrue({"kanban.db", "trail.db"} <= {Path(k).name for k in before}, before.keys())
-            res = _draft(client, {"decision_id": "d_weak"})
+            self.assertTrue({"kanban.db", "ledger.db"} <= {Path(k).name for k in before}, before.keys())
+            res = _draft(client, {"decision_id": "e_000000000001"})
             self.assertEqual(res.status_code, 200, res.text)
             body = res.json()
             self.assertEqual((_snapshot(home), _trail_count()), (before, rows_before))
         self.assertEqual((body["decision_id"], body["status"], body["closes_finding"], body["model"]),
-                         ("d_weak", "drafted", True, None))
+                         ("e_000000000001", "drafted", True, None))
         self.assertEqual((body["draft"]["kind"], body["draft"]["phase"]), ("correction", "verify"))
         got = [(r["key"], r["value"], r["source"], r["ref"]) for r in body["draft"]["evidence"]]
         self.assertEqual(got, [("pr_number", "314", "Row evidence", "merged_pr"), ("url", URL, "Row evidence", "pr_url"),
                                ("commit", SHA, "Row evidence", "live_plugin_commit"),
                                ("head_sha", SHA, "Card", "t_card run 1"),
-                               ("tests_run", "42 passed", "Trail", "d_sib")])
+                               ("tests_run", "42 passed", "Trail", "e_000000000002")])
         self.assertTrue(set(r["key"] for r in body["draft"]["evidence"]) <= set(ARTIFACT_KEYS))
         self.assertTrue(all(r["value"] in r["quote"] for r in body["draft"]["evidence"]))
         self.assertEqual(body["sources"], [{"kind": "trail", "available": True, "reason": None},
@@ -365,10 +364,10 @@ class TestDraftApi(unittest.TestCase):
             body = _get(client).json()
             with _ModelEnv(_Host(), _Llm()):
                 configured = _get(client).json()["evidence_draft"]
-            note = _draft(client, {"decision_id": "d_land"}).json()
+            note = _draft(client, {"decision_id": "e_000000000003"}).json()
         self.assertEqual({k: i["finding_resolution"] for k, i in items.items()},
-                         {"d_weak": "correction", "d_sib": None, "d_land": "note_only", "d_ok": None, "d_old": None,
-                          "d_fix": None})
+                         {"e_000000000001": "correction", "e_000000000002": None, "e_000000000003": "note_only", "e_000000000004": None, "e_000000000005": None,
+                          "e_000000000006": None})
         self.assertEqual((body["evidence_draft"], configured), ({"model_configured": False}, {"model_configured": True}))
         self.assertEqual((note["status"], note["closes_finding"], note["draft"]["kind"], note["draft"]["phase"]),
                          ("drafted", False, "note", "merge"))
@@ -379,30 +378,34 @@ class TestDraftApi(unittest.TestCase):
             _seed(home)
             client = _client()
             _assert_v2_error(self, _draft(client, {"decision_id": "d_nope"}), 404, "not_found")
-            for unflagged in ("d_ok", "d_old", "d_fix"):
+            for unflagged in ("e_000000000004", "e_000000000005", "e_000000000006"):
                 _assert_v2_error(self, _draft(client, {"decision_id": unflagged}), 409, "conflict")
-            for bad in ({}, {"decision_id": "d_weak", "x": 1}, {"decision_id": 1}, {"decision_id": " "},
-                        {"decision_id": "a\x00b"}, {"decision_id": None}, [], "d_weak"):
+            for bad in ({}, {"decision_id": "e_000000000001", "x": 1}, {"decision_id": 1}, {"decision_id": " "},
+                        {"decision_id": "a\x00b"}, {"decision_id": None}, [], "e_000000000001"):
                 with self.subTest(bad=bad):
                     _assert_v2_error(self, _draft(client, bad), 422, "invalid_request")
-            _assert_v2_error(self, client.post(f"{API}/v2/trail/evidence-draft?x=1", json={"decision_id": "d_weak"}),
+            _assert_v2_error(self, client.post(f"{API}/v2/trail/evidence-draft?x=1", json={"decision_id": "e_000000000001"}),
                              422, "invalid_request")
             (home / "kanban.db").unlink()
             (home / "kanban.db").mkdir()
-            _assert_v2_error(self, _draft(client, {"decision_id": "d_weak"}), 503, "store_unavailable")
-            from factonio import trail
+            _assert_v2_error(self, _draft(client, {"decision_id": "e_000000000001"}), 503, "store_unavailable")
 
-            trail.trail_db_path().unlink()
-            trail.trail_db_path().write_bytes(b"not a database" * 100)
-            _assert_v2_error(self, _draft(client, {"decision_id": "d_weak"}), 503, "store_unavailable")
-            status = client.get(f"{API}/status").json()
-        self.assertIn("v2_evidence_draft", status["capabilities"])
+    def test_an_unreadable_ledger_is_not_a_missing_decision(self):
+        from factonio import ledger
+
+        with isolated_hermes_home() as home:
+            client = _client()
+            self.assertIn("v2_evidence_draft", client.get(f"{API}/status").json()["capabilities"])
+            _seed(home)
+            ledger.ledger_path().write_bytes(b"not a database" * 100)
+            _assert_v2_error(self, _draft(client, {"decision_id": "e_000000000001"}), 503, "store_unavailable")
+            self.assertEqual(client.get(f"{API}/status").status_code, 503)
 
     def _model_draft(self, host: Any, llm: Any, *, worker: bool = False) -> tuple[dict[str, Any], Path]:
         with isolated_hermes_home() as home, _ModelEnv(host, llm, worker=worker):
             _seed(home)
             before = _snapshot(home)
-            res = _draft(_client(), {"decision_id": "d_weak"})
+            res = _draft(_client(), {"decision_id": "e_000000000001"})
             self.assertEqual(res.status_code, 200, res.text)
             self.assertEqual(_snapshot(home), before)
             return res.json(), home
@@ -480,10 +483,10 @@ class TestDraftApi(unittest.TestCase):
         with isolated_hermes_home() as home, _ModelEnv(_Host(SESSION), llm), \
                 mock.patch.object(drafter, "_Flight", _WatchedFlight):
             _seed(home)
-            _insert([_row("d_weak2", _ts(9), "verify_manual", phase="verify", evidence={"merged_pr": 5})])
+            _insert([_row("e_000000000009", _ts(9), "verify_manual", phase="verify", evidence={"merged_pr": 5})])
             client = _client()
             results: list[Any] = []
-            threads = [threading.Thread(target=lambda: results.append(_draft(client, {"decision_id": "d_weak"})))
+            threads = [threading.Thread(target=lambda: results.append(_draft(client, {"decision_id": "e_000000000001"})))
                        for _ in range(2)]
             threads[0].start()
             self.assertTrue(llm.started.wait(10))
@@ -491,7 +494,7 @@ class TestDraftApi(unittest.TestCase):
             # Open the gate only once the second request is parked on the leader's flight; otherwise it can
             # arrive after the flight ends and (correctly) lead a second one.
             self.assertTrue(joined.wait(10))
-            busy = _draft(client, {"decision_id": "d_weak2"})
+            busy = _draft(client, {"decision_id": "e_000000000009"})
             gate.set()
             for t in threads:
                 t.join(10)

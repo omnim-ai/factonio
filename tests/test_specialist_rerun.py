@@ -56,7 +56,8 @@ def _task(cid: str, at: int, unit: Optional[str] = UNIT, *, body: str = "", phas
             "workstream": WS, "skills": json.dumps([f"factonio:{phase}"]), "assignee": "factonio", "parents": ()}
 
 
-def _history(tasks: list[dict[str, Any]], runs: dict[str, Any], records: rc.RetryRecords) -> Any:
+def _history(tasks: list[dict[str, Any]], runs: dict[str, Any], records: rc.RetryRecords,
+             attempts: tuple[str, ...] = ()) -> Any:
     """Place the fixture's delivered attempts and valid handoffs before the next Build."""
     from factonio.verification.review_record import specialist_errors
     from factonio.verification.panel import parse_unit_slug
@@ -65,8 +66,7 @@ def _history(tasks: list[dict[str, Any]], runs: dict[str, Any], records: rc.Retr
     if not cards or not any(t["title"].startswith("[verify-code]") for t in tasks):
         return build_records(tasks, runs, records=records)
     build, code = tasks[:2]
-    chain = records.replaced[0] if records.replaced else None
-    ids = chain.card_ids if chain and chain.repo == "acme/svc" else (next(iter(cards)),)
+    ids = attempts or (next(iter(cards)),)
     head = "a" * 40
     at = next(t["created_at"] for t in reversed(tasks) if t["title"].startswith("[build]")) or 0
     reports: list[tuple[str, dict[str, Any] | None]] = []
@@ -99,14 +99,13 @@ def _budget(tasks: list[dict[str, Any]], runs: dict[str, Any], records: rc.Retry
 class TestRerunCore(unittest.TestCase):
     """The request, the pins, the charge and the allowance, without I/O."""
 
-    def test_a_units_rerun_rows_are_the_ones_charged_to_it_and_unreadable_rows_stay_unknown(self):
+    def test_a_units_rerun_rows_are_the_ones_charged_to_it(self):
         from factonio.verification.retry_charges import RetryRecords, unit_reruns
 
         rows = [{"id": i, "workstream": ws, "evidence": {"round": {"unit": unit}}}
                 for i, ws, unit in (("d_1", WS, UNIT), ("d_2", WS, "u9"), ("d_3", "other", UNIT), ("d_4", WS, UNIT))]
-        self.assertEqual([r["id"] for r in unit_reruns(RetryRecords(reruns=rows), WS, UNIT) or ()], ["d_1", "d_4"])
+        self.assertEqual([r["id"] for r in unit_reruns(RetryRecords(reruns=rows), WS, UNIT)], ["d_1", "d_4"])
         self.assertEqual(unit_reruns(RetryRecords(reruns=()), WS, UNIT), [])
-        self.assertIsNone(unit_reruns(RetryRecords(reruns=None), WS, UNIT))
 
     def test_a_request_is_strict_and_never_coerced(self):
         ok = sr.parse_request({**REQUEST, "why": "  look again \n", "idempotency_key": "k" * 128})
@@ -248,20 +247,12 @@ class TestRerunCore(unittest.TestCase):
                                    implicit_unit=True)["by_unit"][None]
         self.assertEqual(implicit["retries"], 1)
 
-    def test_a_trail_with_nothing_to_say_is_complete(self):
-        self.assertIs(rc.NO_RECORDS.complete, True)
-
-    def test_unreadable_reruns_never_grant_capacity(self):
-        entry = _budget([_task("t_b1", 1)], {}, rc.RetryRecords(reruns=None), max_retries=3)["by_unit"][UNIT]
-        self.assertEqual((entry["retries_remaining"], entry["budget_exhausted"]), (None, None))
-        self.assertIs(rc.build_budget(entry, 3)[0], False)
-
-    def test_an_owner_decision_grants_nothing_while_its_reruns_are_unreadable(self):
+    def test_an_owner_decision_counts_reruns_only_in_its_own_epoch(self):
         did = "e_0123456789ab"
         decision = {"id": did, "choice": "different_approach", "why": "owner direction", "assessment_card_id": "t_as"}
         plain, build = _task("t_b0", 1), dict(_task("t_b1", 2), decision_id=did, charge=1)
         known_empty, spent = rc.RetryRecords(reruns=[_row()]), rc.RetryRecords(reruns=[_row(epoch=did)])  # one of another epoch
-        for records, charges, want in ((known_empty, 0, True), (spent, 1, False), (rc.RetryRecords(reruns=None), None, False)):
+        for records, charges, want in ((known_empty, 0, True), (spent, 1, False)):
             charged = rc.epoch_charges(records, WS, UNIT, did)
             self.assertEqual(charged, charges)
             budget = rc.build_budget(_budget([build], {}, records, max_retries=1)["by_unit"][UNIT], 1)
@@ -270,14 +261,13 @@ class TestRerunCore(unittest.TestCase):
                 with self.subTest(charges=charges, mode=mode, choice=choice):
                     got = ra.retry_allowance(builds, 1, {**decision, "choice": choice}, True, budget=budget, runs={}, mode=mode,
                                              reruns=charged, newest_rejected=True)
-                    allowed = want or (choice == "complete_fix" and charges is not None)  # its one Build is not a rerun's
+                    allowed = want or choice == "complete_fix"  # its one Build is not a rerun's
                     self.assertEqual((got["allowed"], got["limit"], got["decision_id"]), (allowed, not allowed, did))
-                    self.assertEqual(got["reason"] == rc.UNKNOWN_RETRIES, charges is None)
+                    self.assertNotEqual(got["reason"], rc.UNKNOWN_RETRIES)
             rerun = sr.rerun_allowance([build], {}, 1, decision, entry={"retries": 0}, amendment_done=True, mode="feature",
                                        epoch_used=charged)
             self.assertEqual((rerun.allowed, rerun.assess), (want, charges == 1))
             self.assertIs(ra.retry_allowance([build], 1, None, False, budget=budget, runs={}, reruns=charged)["allowed"], False)
-        self.assertIsNone(rc.epoch_charges(rc.RetryRecords(reruns=None), WS, UNIT, None))
         self.assertEqual(rc.epoch_charges(known_empty, WS, UNIT, None), 1)
 
     def test_a_fresh_limit_counts_stamped_builds_and_reruns_together(self):
@@ -389,8 +379,9 @@ class TestRerunCore(unittest.TestCase):
             before = order[:order.index("t_2")]
             ids = tuple(cid for cid, date in zip(ids, admitted, strict=False) if cid in before or
                         (cid not in order and (not date or date <= at)))
-            chain = [rn.ReplacedReviewer(repo, head, "sdk", ids, admitted[:len(ids)])] if replaced else []
-            out = _budget(tasks, {k: v for k, v in runs.items() if v is not None}, rc.RetryRecords(replaced=chain), max_retries=3)
+            attempts = ids if replaced and repo == "acme/svc" else ()
+            reported = {k: v for k, v in runs.items() if v is not None}
+            out = rc.unit_retries(tasks, reported, _history(tasks, reported, rc.NO_RECORDS, attempts), max_retries=3)
             self.assertEqual(set(out["by_card"]), {t["id"] for t in tasks}, "an answered Card is still counted")
             return out["by_card"]["t_2"]
 
@@ -432,9 +423,9 @@ class TestRerunCore(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(got, want)
 
-    def _explained(self, tasks: Any, runs: Any, records: rc.RetryRecords) -> Any:
+    def _explained(self, tasks: Any, runs: Any, records: rc.RetryRecords, attempts: tuple[str, ...] = ()) -> Any:
         """``{unit: [(state, reason, card or decision, runs, checks)]}``, its charges checked against the totals."""
-        records = _history(tasks, runs, records)
+        records = _history(tasks, runs, records, attempts)
         totals = rc.unit_retries(tasks, runs, records, max_retries=3)
         self.assertEqual(totals, rc.unit_retries(tasks, {k: [{} for _ in v] for k, v in runs.items()}, records, max_retries=3))
         told = explain_retries(totals["by_unit"], runs, records)
@@ -466,7 +457,6 @@ class TestRerunCore(unittest.TestCase):
     def test_an_explanation_is_unknown_when_a_charge_could_not_be_shown(self):
         unknown = {"state": "unknown", "reason": "history_unavailable", "units": None}
         tasks = [_task("t_00000001", 1)]
-        self.assertEqual(self._explained(tasks, {}, rc.RetryRecords(reruns=None)), unknown)
         for unit in ("../etc", "Demo", "holdout", ""):
             with self.subTest(unit=unit):
                 self.assertEqual(self._explained(tasks, {}, rc.RetryRecords(reruns=[_row(unit)])), unknown)
@@ -487,14 +477,13 @@ class TestRerunCore(unittest.TestCase):
         tasks = [_task(b1, 1), _task(code, 2, phase="verify-code"), _task(first, 3, body=header, phase="verify-specialist"),
                  _task(second, 4, body=header, phase="verify-specialist"), _task(b2, 9)]
         meta = {"reviewer_id": "sdk", "head_sha": "a" * 40, "reason": "r", "findings": []}
-        records = rc.RetryRecords(reruns=[{**_row(card=second), "id": "d_00000000000a"}],
-                                  replaced=[rn.ReplacedReviewer("acme/svc", "a" * 40, "sdk", (first, second), (3, 4))])
+        records = rc.RetryRecords(reruns=[{**_row(card=second), "id": "d_00000000000a"}])
         for ended, want in ((9, ("exempt", "round_passed", b2, 0, [code])), (10, ("charged", "no_pass", b2, 0, [second]))):
             with self.subTest(ended=ended):
                 runs = {code: [{"metadata": {"verdict": "pass"}}],
                         first: [{"outcome": "completed", "started_at": 3, "ended_at": 3, "metadata": {**meta, "verdict": "reject"}}],
                         second: [{"outcome": "completed", "started_at": 4, "ended_at": ended, "metadata": {**meta, "verdict": "pass"}}]}
-                self.assertEqual(self._explained(tasks, runs, records)[UNIT][1:],
+                self.assertEqual(self._explained(tasks, runs, records, (first, second))[UNIT][1:],
                                  [want, ("charged", "specialist_rerun", "d_00000000000a", None, [])])
 
     def test_a_full_verify_waits_only_for_an_active_rerun_of_its_own_subject_and_head(self):
@@ -522,16 +511,16 @@ class TestRerunCore(unittest.TestCase):
         runs = {"t_v": [{"outcome": "completed", "metadata": {"verdict": "pass"}}],
                 "t_a": [{"outcome": "completed", "started_at": 3, "ended_at": 3, "metadata": {**meta, "verdict": "reject"}}],
                 "t_b": [{"outcome": "completed", "started_at": 4, "ended_at": 5, "metadata": meta}]}
-        records = rc.RetryRecords(replaced=[rn.ReplacedReviewer("acme/svc", "a" * 40, "sdk", ("t_a", "t_b"), (3, 4))])
+        chain = ("t_a", "t_b")
 
         for name, now, checks, proof, want in (
-                ("answered", 5, attempts, records, 0), ("not yet passed", 4, attempts, records, 1),
-                ("the pass is gone", 9, attempts[:1], records, 1), ("no rerun", 9, attempts, rc.NO_RECORDS, 1),
-                ("another Unit", 9, [attempts[0], dict(attempts[1], unit="u2")], records, 1),
-                ("a newer Build came between", 9, [*attempts, _task("t_x", 8)], records, 1)):
+                ("answered", 5, attempts, chain, 0), ("not yet passed", 4, attempts, chain, 1),
+                ("the pass is gone", 9, attempts[:1], chain, 1), ("no rerun", 9, attempts, (), 1),
+                ("another Unit", 9, [attempts[0], dict(attempts[1], unit="u2")], chain, 1),
+                ("a newer Build came between", 9, [*attempts, _task("t_x", 8)], chain, 1)):
             with self.subTest(name):
                 tasks = [_task("t_1", 1), _task("t_v", 2, phase="verify-code"), *checks, _task("t_2", now)]
-                history = _history(tasks, runs, proof)
+                history = _history(tasks, runs, rc.NO_RECORDS, proof)
                 for later in (tasks, tasks[:2] + [dict(tasks[-1], body="All rejections answered.")], [tasks[-1]]):
                     for results in (runs, {}):
                         self.assertEqual(rc.unit_retries(later, results, history)["by_card"]["t_2"], want)
@@ -617,6 +606,47 @@ def _opened() -> list[dict[str, Any]]:
     from factonio import ledger
     from factonio.verification.review_record import reviews
     return sorted((r.row for group in reviews(ledger.read(WS)).values() for r in group), key=lambda r: -r["seq"])
+
+
+@contextlib.contextmanager
+def damaged_round(damage: str) -> Iterator[None]:
+    """Lose the real round, or mislabel a stray replacement note. Restore the exact row for a second read."""
+    from factonio import ledger, trail
+
+    if damage in ("missing", "torn"):
+        [target] = [e.id for e in ledger.read(WS) if e.type == "round.opened"]
+    else:
+        target = trail.log_decision("rerun_specialist", workstream=WS, repo_slug="acme-svc", phase="verify",
+                                    why="a stray copy", result="spawned", evidence=_rows()[0]["evidence"])["id"]
+    changes = {"missing": "DELETE FROM events", "torn": "UPDATE events SET data='['",
+               "foreign": "UPDATE events SET data=json_set(data,'$.repo','other')",
+               "refused": "UPDATE events SET data=json_set(data,'$.result','refused')"}
+    with contextlib.closing(sqlite3.connect(ledger.ledger_path())) as db:
+        [row] = db.execute("SELECT * FROM events WHERE id=?", (target,))
+        triggers = db.execute("SELECT name,sql FROM sqlite_master WHERE name IN ('no_update','no_delete')").fetchall()
+        with db:
+            for guard, _ in triggers:
+                db.execute(f"DROP TRIGGER {guard}")
+            if db.execute(changes[damage] + " WHERE id=?", (target,)).rowcount != 1:
+                raise AssertionError("the record was not changed")
+            for _, sql in triggers:
+                db.execute(sql)
+        try:
+            # Even while unreadable the two admitted Builds are free and the delivered replacement costs one.
+            assert db.execute("SELECT json_extract(data,'$.charge') FROM events WHERE stream=? AND type='attempt.started' ORDER BY seq",
+                              (WS,)).fetchall() == [(0,), (0,)]
+            assert db.execute("SELECT json_extract(s.data,'$.outcome') FROM events a JOIN events s ON s.cause=a.id "
+                              "WHERE a.stream=? AND a.type='action.requested' AND json_extract(a.data,'$.kind')='specialist_card' "
+                              "AND s.type='action.settled'", (WS,)).fetchall() == [("done",)]
+            yield
+        finally:
+            with db:
+                db.execute("DROP TRIGGER no_update")
+                db.execute("DROP TRIGGER no_delete")
+                db.execute("DELETE FROM events WHERE id=?", (target,))
+                db.execute(f"INSERT INTO events VALUES ({','.join('?' for _ in row)})", row)
+                for _, sql in triggers:
+                    db.execute(sql)
 
 
 def _rows() -> list[dict[str, Any]]:
@@ -1170,7 +1200,7 @@ class TestStaging(_Case):
             before = _task_count(), 1
             for other in (why.replace("one", "two"), why.replace("/me/", "/you/"), "A different plain reason"):
                 self.assert_refused(fx.tool(why=other, idempotency_key="k1"), "idempotency_key", before)
-            with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as conn:
+            with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "ledger.db")) as conn:
                 stored = "\n".join(conn.iterdump())
             self.assertIn("CI failed, see ", _rows()[0]["why"])
             for text in ("ci.test", "/home/me/log", hashlib.sha256(why.encode()).hexdigest()):
@@ -1311,7 +1341,7 @@ class TestSharedRetries(_Case):
         blocked = [{**t, "status": "blocked", "title": "", "body": "- Unit: `other`", "skills": "[]"}
                    for t in tasks if t["id"] == build]
         self.assertEqual(workstream_status(workstream=WS)["workstreams"][WS]["units"][UNIT]["retries"], used)
-        self.assertEqual(_blocked_unit_retries(db, blocked, "factonio"), {build: used})
+        self.assertEqual(_blocked_unit_retries(blocked), {build: used})
         for card in thread_cards(db, workstream=WS)["cards"]:
             if card["id"] == build:
                 self.assertEqual(card["retries"], charge)
@@ -1471,22 +1501,18 @@ class TestSharedRetries(_Case):
             self.assertEqual(self._counted(fx, build), (0, 1))
 
     def test_losing_the_round_after_admission_cannot_change_the_charge(self):
-        for name, sql in (("the round is gone", "DELETE FROM decisions WHERE decision = 'spawn_verify'"),
-                          ("the round is torn", "UPDATE decisions SET evidence_json = '[' WHERE decision = 'spawn_verify'"),
-                          ("a foreign record", "UPDATE decisions SET repo_slug = 'other' WHERE decision = 'rerun_specialist'"),
-                          ("a refused record", "UPDATE decisions SET result = 'refused' WHERE decision = 'rerun_specialist'")):
+        for name in ("missing", "torn", "foreign", "refused"):
             with self.subTest(name), fixture() as fx:
                 self._reviewed(fx, "reject", "pass")
                 build = _build()["task_id"]
                 self.assertEqual(self._counted(fx, build), (0, 1))
-                if "rerun_specialist" in sql:
-                    from factonio import trail
-                    trail.log_decision("rerun_specialist", workstream=WS, repo_slug="acme-svc", phase="verify",
-                                       why="a stray Trail copy", result="spawned", evidence=_rows()[0]["evidence"])
-                with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
-                    for (guard,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
-                        conn.execute(f"DROP TRIGGER {guard}")
-                    self.assertEqual(conn.execute(sql).rowcount, 1)
+                from factonio import ledger
+                with damaged_round(name):
+                    if name in ("missing", "torn"):
+                        with self.assertRaisesRegex(ledger.LedgerUnavailable, "unreadable event"):
+                            self._counted(fx, build)
+                    else:
+                        self.assertEqual(self._counted(fx, build), (0, 1))
                 self.assertEqual(self._counted(fx, build), (0, 1))
 
     def test_below_the_limit_only_a_repeated_blocker_assessment_holds_a_rerun(self):
@@ -1591,7 +1617,7 @@ class TestSharedRetries(_Case):
             rows = [dict(id=i, workstream=stream, status="blocked", body="", title="")
                     for i, stream in (("other", "broken"), (build, WS), ("unrelated", WS))]
             with mock.patch.object(ledger, "read", side_effect=[ledger.LedgerUnavailable("broken"), ledger.read(WS)]) as read:
-                self.assertEqual(_blocked_unit_retries(resolve_kanban_db_path(), rows, ""), {"other": None, build: 1})
+                self.assertEqual(_blocked_unit_retries(rows), {"other": None, build: 1})
                 self.assertEqual(read.call_args_list, [mock.call("broken"), mock.call(WS)])
             with mock.patch("factonio.runtime.watchdog.read_retry_records", side_effect=ledger.LedgerUnavailable("malformed")):
                 self.assertEqual(alerts(build), [("retry_cap_reached",

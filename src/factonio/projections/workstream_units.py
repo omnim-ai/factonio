@@ -91,16 +91,8 @@ def safe_card_id(value: Any) -> Optional[str]:
 
 def workstream_title(workstream: str, name: Any, start_why: Any, cards: Sequence[Card],
                      roots: Sequence[str] = ()) -> str:
-    """Never a truncated slug: the ready `summaries.db` name, else the ``start_workstream`` ``why`` first line, else
-    the earliest Define card title without its ``[tag]`` prefix, else the slug (served whole up to 200 chars)."""
-    why = start_why.strip().splitlines()[0] if isinstance(start_why, str) and start_why.strip() else None
-    defines = sorted((c for c in cards if norm_phase(c) == "define"), key=chrono_key)
-    define = strip_tags(defines[0].get("title")) if defines else None
-    for candidate in (name, why, define):
-        title = served_text(candidate, TITLE_MAX_CHARS, roots)
-        if title:
-            return title
-    return workstream
+    """Use the accepted title. A summary or a Card cannot name a Workstream."""
+    return served_text(start_why, TITLE_MAX_CHARS, roots) or workstream
 
 
 def vendor_of(card: Card, roots: Sequence[str] = ()) -> dict[str, Optional[str]]:
@@ -237,7 +229,7 @@ class WorkstreamFacts:
     block_reasons: Mapping[str, Any] = field(default_factory=dict)  # card id -> `intervention_reads.load_blocks` fact
     audit: Sequence[Mapping[str, Any]] = ()  # this workstream's open `trail --audit` rows (`ledger.flagged_on`)
     gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
-    human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
+    human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no ledger snapshot)
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
     spec_text: list[dict[str, Any]] | None = None  # recorded Units; absent before submission
     spec_readable: bool = True  # False when the ledger or one of its public documents is unreadable

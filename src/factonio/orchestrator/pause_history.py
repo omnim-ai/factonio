@@ -7,35 +7,46 @@ import os
 from typing import Any
 
 from .. import ledger
-from ..foundation.store_kanban import resolve_kanban_db_path
-from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, WORKSTREAM_PAUSE_DECISIONS
-from ..ledger.moves import moves
-from ..verification.pause import forge_operations, forge_window_start
+from ..foundation.store_kanban import WorkstreamOnOtherBoard, resolve_board, resolve_kanban_db_path
+from ..ledger.plans import origin_of
+from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS
 
 
-def forge_rows(workstream: str, active_pause: str | None) -> list[dict[str, Any]]:
-    """Writes already sent since the last finished resume: what a pause cannot recall."""
-    from ..ledger.publications import publications
+def require_writable(workstream: str, *, required: bool = False) -> None:
+    """WAL readers can see an old hold while another writer changes it. Probe before side effects, never inside append."""
+    from ..foundation.store_kanban import CardStateUnknown
+    try:
+        if ledger.present():
+            with ledger.held_history(workstream):
+                pass
+        elif required:
+            raise CardStateUnknown("The event ledger is missing.", workstream)
+    except ledger.LedgerUnavailable as exc:
+        raise CardStateUnknown(str(exc), workstream) from exc
 
-    resumes = [row for row in pauses([workstream]) if row["decision"] == RESUME_WORKSTREAM_DECISION]
-    since = forge_window_start(resumes, active_pause)
-    rows = moves([ledger.read(workstream)])
-    from ..ledger.landings import landings
-    rows.extend(r for r in [*publications(complete=True), *landings()] if r["workstream"] == workstream)
-    return forge_operations(rows, since)
+
+def pause_row(workstream: str) -> tuple[dict[str, Any] | None, bool, str | None, bool]:
+    history = ledger.read(workstream)
+    origin = origin_of(history)
+    row = next(iter(pauses(history)), None)
+    board = resolve_board(origin.data["board"]) if origin else None
+    return row, bool(origin), board, bool(origin)
 
 
 def board_stamp(path: str) -> str:
     return hashlib.sha256(os.fsencode(path)).hexdigest()
 
 
-def pauses(names: list[str]) -> list[dict[str, Any]]:
+def pauses(history: list[ledger.Event]) -> list[dict[str, Any]]:
     """Resolve board slugs locally; a relocated board never acquires an old hold."""
     result = []
-    for event in ledger.commands(WORKSTREAM_PAUSE_DECISIONS, names):
-        released = event.data["kind"] == RESUME_WORKSTREAM_DECISION and any(
-            action.cause == event.id and end and end.data["outcome"] == "done"
-            for action, end in ledger.attempts(ledger.read(event.stream), "release_hold"))
+    releases = {a.cause for a, end in ledger.attempts(history, "release_hold") if end and end.data["outcome"] == "done"}
+    for event in reversed(history):
+        if event.cause or event.type not in ("decision.made", "observation.recorded") or event.data.get("kind") not in WORKSTREAM_PAUSE_DECISIONS:
+            continue
+        if event.type == "observation.recorded" and event.data["kind"] != "pause":
+            continue
+        released = event.id in releases
         data = event.data
         board = os.path.realpath(resolve_kanban_db_path(data.get("board_name")))
         if board_stamp(board) != data.get("board_stamp"):
@@ -46,9 +57,19 @@ def pauses(names: list[str]) -> list[dict[str, Any]]:
     return result
 
 
+def check_board_claim(workstream: str, history: list[ledger.Event], stamp: str) -> None:
+    """Check both ways of claiming a board inside the ledger append."""
+    origin = origin_of(history)
+    if origin and origin.data["board"] != stamp:
+        raise WorkstreamOnOtherBoard(workstream, resolve_board(origin.data["board"]), resolve_board(stamp), "starting work")
+    row = next(iter(pauses(history)), None)
+    if row and board_stamp(row["evidence"]["board"]) != stamp:
+        raise WorkstreamOnOtherBoard(workstream, row["evidence"]["board"], resolve_board(stamp), "starting work")
+
+
 def latest(workstream: str) -> dict[str, Any] | None:
-    return next(iter(pauses([workstream])), None)
+    return next(iter(pauses(ledger.read(workstream))), None)
 
 
 def decision_row(decision_id: str, workstream: str) -> dict[str, Any] | None:
-    return next((row for row in pauses([workstream]) if row["id"] == decision_id), None)
+    return next((row for row in pauses(ledger.read(workstream)) if row["id"] == decision_id), None)

@@ -137,14 +137,8 @@ def _gates() -> list[dict[str, Any]]:
 
 
 def _rows(decision: str) -> list[dict[str, Any]]:
-    from factonio import trail
-
-    if decision == "restack_change":
-        from tests._repo_fixtures import _trail_rows
-        return list(reversed(_trail_rows(decision)))
-    if decision == "land_change":
-        return list(reversed(trail.landings()))
-    return list(reversed([r for r in trail.query_decisions(limit=500) if r["decision"] == decision]))
+    from tests._recorded import recorded
+    return recorded(decision)[::-1]
 
 
 def _git_repo(path: Path) -> Path:
@@ -157,7 +151,7 @@ def _git_repo(path: Path) -> Path:
 
 
 class _Base(unittest.TestCase):
-    STORES = False  # landing suites need Factonio's kanban.db and trail.db
+    STORES = False  # landing suites need the board and ledger
 
     def setUp(self) -> None:
         stack = contextlib.ExitStack()
@@ -309,7 +303,7 @@ class TestMergeParity(_Base):
                                   "specialist_state": "not_applicable", "verify_state": "pass"},
                 "forge": "github", "head_branch": "feat/a", "head_repository": None, "base_branch": "main",
                 "default_branch": "main", "is_cross_repository": None, "is_stacked": False, "local_synced": False,
-                "local_sync_note": result["local_sync_note"], "metrics_snapshot_id": result["metrics_snapshot_id"],
+                "local_sync_note": result["local_sync_note"],
                 "merged_at": "2026-11-28T12:00:00Z", "merged_base_branch": "main", "merge_commit_sha": None,
                 "ok": True, "queued": False, "refused": False, "state": "MERGED", "workstream": WORKSTREAM,
                 "pr_number": 21, "verified_head_sha": SHA_A,
@@ -392,17 +386,17 @@ class TestHarnessAuditParity(_Base):
         rows = _rows("harness_audit")
         self.assertEqual(len(rows), 4)
         for row in rows:
-            self.assertEqual((row["phase"], row["result"], row["repo_slug"]), ("harness", "missing", "acme-sample"))
-            self.assertEqual(row["why"], "Harness audit: severity missing")
-            self.assertEqual(row["evidence"], {**rows[0]["evidence"]})
+            facts = row["evidence"]
+            self.assertEqual((facts["kind"], facts["severity"], facts["repo"]), ("harness_audit", "missing", REPO))
+            self.assertEqual(facts, {**rows[0]["evidence"], "card_id": facts["card_id"]})
             self.assertEqual(
                 set(row["evidence"]),
                 {"drifted", "severity", "drift_classification", "base_ref", "base_commit", "head_commit",
-                 "stale_invariants", "manifest_errors"},
+                 "stale_invariants", "manifest_errors", "repo", "kind", "card_id"},
             )
         self.assertEqual(
             [(row["actor"], row["workstream"], row["card_id"]) for row in rows],
-            [("orchestrator", WORKSTREAM, "t_h"), ("orchestrator", "", ""), ("worker", WORKSTREAM, "t_w"), ("human", "", "")],
+            [("orchestrator", WORKSTREAM, "t_h"), ("orchestrator", "factory", ""), ("worker", WORKSTREAM, "t_w"), ("owner", "factory", "")],
         )
         self.assert_audit_has_no_gate_loosening()
 
@@ -457,16 +451,14 @@ class TestUpdateRepoTrail(_Base):
         self.assertEqual(r.status_code, 200, r.text)
         rows = _rows("update_repo")
         self.assertEqual([(row["actor"], row["evidence"]) for row in rows], [
-            ("orchestrator", {"updated_fields": ["design_provider"], "repo": REPO}),
+            ("orchestrator", {"updated_fields": ["design_provider"], "kind": "update_repo"}),
         ])
         events = ledger.commands(["policy"], ["repo:acme-sample"])
         self.assertEqual([(e.actor, e.data["field"]) for e in reversed(events)], [
             ("owner", "max_retries"), ("owner", "merge_policy"), ("owner", "merge_policy"),
             ("owner", "generated_rebuild_command")])
         self.assertEqual([e.data["new"] for e in reversed(events) if e.data["field"] == "merge_policy"], ["auto", "ask"])
-        for row in rows:
-            self.assertEqual((row["phase"], row["result"], row["repo_slug"], row["workstream"]), ("gate", "updated", "acme-sample", ""))
-        self.assertEqual(rows[0]["why"], "Updated repository settings: design_provider")
+        self.assertEqual([row["workstream"] for row in rows], ["repo:acme-sample"])
         self.assertNotIn("secret-gen", json.dumps([rows, [e.data for e in events]]))
         self.assert_audit_has_no_gate_loosening()
 
@@ -503,14 +495,13 @@ class TestMergeWorkstreamInference(_Base):
     WS = "acme-sample-workstream"
     PR21 = {"repo": REPO, "pr_number": 21}
 
-    def _merge(self, **kw: Any) -> tuple[dict[str, Any], dict[str, Any], mock.MagicMock]:
-        from factonio.repos import merge_pr, publish_merge
+    def _merge(self, **kw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        from factonio.repos import merge_pr
 
-        snap = mock.MagicMock(wraps=publish_merge.capture_metrics_snapshot)
-        with mock.patch("factonio.repos._run_gh", FakeGh()), mock.patch.object(publish_merge, "capture_metrics_snapshot", snap), \
+        with mock.patch("factonio.repos._run_gh", FakeGh()), \
                 mock.patch("factonio.ledger.landings.previous", return_value=None):  # a new forge for each spelling
             res = merge_pr(REPO, 21, expected_head_sha=SHA_A, **kw)
-        return res, _rows("land_change")[-1], snap
+        return res, _rows("land_change")[-1]
 
     def _board(self) -> Path:
         return Path(os.environ["HERMES_KANBAN_DB"])
@@ -526,15 +517,12 @@ class TestMergeWorkstreamInference(_Base):
         ])
         from tests._repo_fixtures import seed_build, seed_review
         seed_build(self.WS, "t_imp69", None, repository=REPO, created=100, seq=1, handoff=dict(pr_number=21, head_sha=SHA_A))
-        row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream=self.WS, phase="verify",
-                                 why="review", result="spawned", evidence=dict(pr_number=21, head_sha=SHA_A))
         seed_review(self.WS, dict(code="t_vd69", behavior="t_vb69"), repository=REPO, build="t_imp69", change=21,
-                    round_id=row["id"], head=SHA_A, verdicts=dict(code="pass", behavior="pass"))
+                    head=SHA_A, verdicts=dict(code="pass", behavior="pass"))
         for blank in (None, "", "   "):
-            res, row, snap = self._merge(workstream=blank)
+            res, row = self._merge(workstream=blank)
             self.assertTrue(res["merged"], res)
             self.assertEqual((row["workstream"], row["card_id"]), (self.WS, "t_imp69"), repr(blank))
-            self.assertEqual(snap.call_args.kwargs["workstream"], self.WS, "the merge metrics snapshot gets it too")
         visible = [r for r in trail.landings() if r["workstream"] == self.WS]
         self.assertEqual(len(visible), 3, "rows are visible to /trail?workstream=<ws>")
 
@@ -543,44 +531,39 @@ class TestMergeWorkstreamInference(_Base):
         from tests._repo_fixtures import seed_review
         seed_review(self.WS, dict(code="t_mine", behavior="t_b"), repository=REPO, change=21,
                     head=SHA_A, verdicts=dict(code="pass", behavior="pass"))
-        _res, row, _snap = self._merge(workstream=None, card_id="t_mine")
+        _res, row = self._merge(workstream=None, card_id="t_mine")
         self.assertEqual((row["workstream"], row["card_id"]), (self.WS, "t_mine"))
 
     def test_explicit_workstream_is_never_overridden(self):
         _seed_board(self._board(), [("t_imp69", "[implement] sample", self.WS, 100, self.PR21)])
         from tests._repo_fixtures import seed_review
-        from factonio import trail
-        row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream="explicit-ws", phase="verify",
-                                 why="review", result="spawned", evidence=dict(pr_number=21, head_sha=SHA_A))
         seed_review("explicit-ws", dict(code="t_c", behavior="t_b"), repository=REPO, change=21,
-                    round_id=row["id"], head=SHA_A, verdicts=dict(code="pass", behavior="pass"))
-        _res, row, snap = self._merge(workstream="explicit-ws", card_id=None)
+                    head=SHA_A, verdicts=dict(code="pass", behavior="pass"))
+        _res, row = self._merge(workstream="explicit-ws", card_id=None)
         self.assertEqual((row["workstream"], row["card_id"]), ("explicit-ws", ""))
-        self.assertEqual(snap.call_args.kwargs["workstream"], "explicit-ws")
 
     def test_ambiguous_zero_and_absent_board_fail_closed_without_creating_kanban_db(self):
         board = self._board()
         board.unlink()
-        res, row, snap = self._merge(workstream=None)
+        res, row = self._merge(workstream=None)
         self.assertEqual((res["merged"], res["check"], row["workstream"], row["card_id"]), (False, "verify_state", "", ""))
         self.assertIn("kanban.db is missing", res["error"])
-        snap.assert_not_called()
         self.assertFalse(board.exists(), "neither inference nor the land gate creates kanban.db")
 
         _seed_board(board, [("t_x", "[implement] other", self.WS, 100, {"repo": REPO, "pr_number": 99})])
-        _res, row, _snap = self._merge(workstream=None)
+        _res, row = self._merge(workstream=None)
         self.assertEqual((row["workstream"], row["card_id"]), ("", ""), "zero matches")
 
         _seed_board(board, [
             ("t_a", "[implement] a", self.WS, 100, self.PR21),
             ("t_b", "[implement] b", "acme-sample-rival", 200, self.PR21),
         ])
-        _res, row, _snap = self._merge(workstream=None)
+        _res, row = self._merge(workstream=None)
         self.assertEqual((row["workstream"], row["card_id"]), ("", ""), "ambiguous multi-workstream match")
 
     def test_unreadable_board_fails_closed(self):
         self._board().write_bytes(b"not a sqlite database at all" * 64)
-        _res, row, _snap = self._merge(workstream=None)
+        _res, row = self._merge(workstream=None)
         self.assertEqual((row["workstream"], row["card_id"]), ("", ""))
 
 

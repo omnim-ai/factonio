@@ -1,4 +1,4 @@
-"""Read-only Workstream closure projection and Unit Retry budget guards (kanban.db + trail.db); only `keep_wait` writes."""
+"""Workstream closure projection and Unit Retry budget guards over board and ledger; only `keep_wait` writes."""
 
 from __future__ import annotations
 
@@ -8,15 +8,13 @@ from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, holdout_dir_path, list_repos
-from ..metrics import card_scope, merged_prs_from_trail
+from ..metrics import card_scope
 from .. import ledger
 from ..ledger.changes import CHANGE_EVENTS, deliveries
 from ..foundation.host_bindings import CardFence
 from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_calling_session_id, resolve_kanban_db_path
 from ..ledger import checks
-from ..trail import (
-    contains_holdout_reference,
-)
+from ..trail import contains_holdout_reference, merged_prs_from_trail
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
 from ..metrics.workstream_closure import workstream_closure
@@ -34,11 +32,11 @@ from .common import facade
 
 
 class StoreUnreadable(ValueError):
-    """`kanban.db` or `trail.db` cannot be read, so what a Unit may still spend is unknown; nothing was started."""
+    """The board or ledger cannot be read, so what a Unit may still spend is unknown; nothing was started."""
 
 
 # ---------------------------------------------------------------------------
-# Read-only Workstream closure and Unit Retry guards (no new state: kanban.db + trail.db projections)
+# Read-only Workstream closure and Unit Retry guards (no new state: board and ledger projections)
 # ---------------------------------------------------------------------------
 
 
@@ -56,19 +54,12 @@ def registry_repo_aliases() -> dict[str, str]:
     return aliases
 
 
-def workstream_mode(workstream: str, cards: list[dict[str, Any]], runs_by_task: Mapping[str, Any],
-                    trail_db: Optional[Path]) -> tuple[Optional[str], Optional[str]]:
-    from ..ledger.plans import governing_plan
-    origin = governing_plan(ledger.read(workstream)).origin
-    return (origin.data["mode"] if origin else None), None
-
-
 def _run_dir(workstream: str) -> Path:
     """The Workstream's run directory, never created (unlike `run_data_dir`)."""
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream)
 
 
-def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[Path]
+def closure_snapshot(workstream: str, board: Optional[str]
                      ) -> tuple[dict[str, Any], list[dict[str, Any]], Mapping[str, Any]]:
     """``(closure status, workstream tasks, runs_by_task)`` strictly read-only; ``ok: False`` on an unreadable DB."""
     db_path = resolve_kanban_db_path(board)
@@ -90,7 +81,7 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
     keys = {(r["evidence"].get("repo") or r["repo_slug"], r["evidence"]["change_id"]) for r in delivery.units.values()
             if r and type(r["evidence"].get("change_id")) is int}
     merged = merged_prs_from_trail([workstream], card_prs_by_workstream={workstream: keys},
-                                   repo_aliases=registry_repo_aliases(), db_path=trail_db).get(workstream, [])
+                                   repo_aliases=registry_repo_aliases()).get(workstream, [])
     report = investigation(events)
     if report:
         tasks = report_inputs(report, tasks)
@@ -106,16 +97,15 @@ def workstream_closure_status(
     workstream: str,
     *,
     board: Optional[str] = None,
-    trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Read-only `Workstream` closure: ``{ok, workstream, mode, closed, reason, closed_reason, units_total,
     merged_units, active_cards, merged_prs, report_exists}``.
 
     Projects recorded delivery, scheduling state and owner marks through `workstream_closure`
-    (the rule `/v2` status uses); never creates `kanban.db`, `trail.db` or run directories. An unreadable
+    (the rule `/v2` status uses); never creates the board, ledger or run directories. An unreadable
     `kanban.db` fails closed (``ok: False``, ``closed: False``, ``error``).
     """
-    return facade()._closure_snapshot(workstream, board, trail_db)[0]
+    return facade()._closure_snapshot(workstream, board)[0]
 
 
 class WorkstreamClosed(ValueError):
@@ -129,7 +119,7 @@ def guard_closed_workstream(workstream: str, board: Optional[str], allow: Option
 
     Returns ``(override_used, workstream tasks, runs_by_task)``.
     """
-    closure, tasks, runs = facade()._closure_snapshot(workstream, board, None)
+    closure, tasks, runs = facade()._closure_snapshot(workstream, board)
     if not closure["ok"]:
         raise ValueError(f"Refusing to spawn onto workstream {workstream!r}: {closure['error']}.")
     if closure["closed"] and not allow:
@@ -269,7 +259,7 @@ class RetryContext(NamedTuple):
     """What one more Retry of a Unit is judged on. ``limit`` / ``entry``: `unit_retry_entry`; ``tasks`` / ``builds``: the
     Workstream's Cards and the Unit's Builds without merge-only ones; ``budget``: `build_budget` of ``entry``;
     ``decision``: the owner's governing Retry-limit decision, ``amended``: its amendment is done; ``mode``:
-    `resolved_mode`; ``reruns``: what specialist reruns spent from that decision's fresh limit (``None``: unreadable);
+    `resolved_mode`; ``reruns``: what specialist reruns spent from that decision's fresh limit;
     ``records``: specialist replacements to consider if a Build is admitted."""
 
     limit: Optional[int]
@@ -280,25 +270,26 @@ class RetryContext(NamedTuple):
     decision: Optional[dict[str, Any]]
     amended: bool
     mode: Optional[str]
-    reruns: Optional[int]
+    reruns: int
     records: Any
 
 
-def decision_section(decision: Mapping[str, Any], runs: Mapping[str, Any], mode: Optional[str]) -> str:
+def decision_section(decision: Mapping[str, Any], mode: Optional[str]) -> str:
     """The generated section a Build under ``decision`` carries: a ``complete_fix`` ``## Fix Inventory`` or a
     ``directed_build`` ``## Owner Direction``, else ``""``."""
     if decision_effect(mode, decision["choice"]) not in ("one_build", "directed_build"):
         return ""  # An amendment's direction belongs to Define. Builds follow the amended plan.
-    meta = decided_assessment(decision, runs)
+    meta = decided_assessment(decision)
     direction = render_owner_direction(decision, meta.get("recommendation"))
     if decision_effect(mode, decision["choice"]) == "one_build":
         direction += render_fix_inventory(meta.get("inventory") or [], decision)
     return direction
 
 
-def resolved_mode(workstream: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> Optional[str]:
-    """The Workstream's resolved mode, as its closure reads it (`workstream_mode`: start evidence first)."""
-    return workstream_mode(workstream, tasks, runs, None)[0]
+def resolved_mode(workstream: str) -> Optional[str]:
+    from ..ledger.plans import governing_plan
+    origin = governing_plan(ledger.read(workstream)).origin
+    return origin.data["mode"] if origin else None
 
 
 def keep_wait(stream: str, board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:

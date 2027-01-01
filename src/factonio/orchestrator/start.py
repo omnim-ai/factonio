@@ -18,7 +18,6 @@ from ..config.config import (
     spec_file_path,
 )
 from ..foundation.store_kanban import (
-    board_file,
     board_txn,
     create_workstream_task,
     open_board,
@@ -27,14 +26,13 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..summaries import enqueue_best_effort
-from .. import trail
-from ..trail import contains_holdout_reference, recall_decisions, record_transition
+from ..trail import contains_holdout_reference, recall_decisions
 from ..foundation.worker_execution import definition_command
 from ..foundation.validators import canonical_workstream_mode, make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
 from .plan_checkpoint import define_start_fields, direct_start_gate, refuse_direct_start
 from .run_documents import publish_direct_spec
-from .pause import board_errors, start_board_claim, start_bootstrap
+from .pause import board_errors, start_bootstrap
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -341,15 +339,7 @@ def start_workstream(
                                unit=clean_unit, publish_policy=publish_policy)
         if go_direct:  # the Specification Verify links exists before the Build Card does (a failed write: no Card)
             publish_direct_spec(plan["spec_path"], request, title=short_title, mode=canon_mode, workstream=workstream)
-        evidence = {"mode": canon_mode, "skill": plan["skill"], "issue_number": issue_number,
-                    "skip_define": bool(go_direct), "read_only": read_only, "escaped_from": escaped_from,
-                    "completion_contract": plan["contract"], "publish_policy": publish_policy,
-                    "board": board_file(conn), **unit_field(clean_unit)}
-        # The start row commits before the first Card does: the Card is created inside an open board transaction,
-        # the row is written, then the Card commits. A Trail write that fails rolls the Card back, so a Workstream's
-        # Cards always follow its Trail entry and a Trail missing later is lost state, never "never paused". The row
-        # claims this board inside its own append transaction (`start_board_claim`): of two starts that passed the
-        # gate on different boards, the loser raises `WorkstreamOnOtherBoard` and its Card rolls back.
+        # accept_request checks the board under the ledger write lock. A refusal rolls the Card back.
         def create() -> str:
             task_id = create_workstream_task(
                 conn,
@@ -370,9 +360,6 @@ def start_workstream(
                 board=board,
                 completion_contract=plan["contract"],
             )
-            trail.log_decision_once("start_workstream", existing=start_board_claim(conn, workstream),
-                                    workstream=workstream, repo_slug=slug, phase=phase, card_id=task_id,
-                                    why=short_title, evidence=evidence, result="spawned")
             return task_id
 
         accepted = dict(repo=slug, repository=full_repo, mode=canon_mode, title=short_title, session=effective_session_id,
@@ -381,7 +368,7 @@ def start_workstream(
         if go_direct:
             from .build_delivery import start_direct
             from .run_documents import request_record
-            accepted["identity"] = request_record(request)
+            accepted.update(identity=request_record(request), publish_policy=publish_policy, completion_contract=plan["contract"])
             task_id, replay = start_direct(conn, workstream, clean_unit, board, accepted, plan["title"],
                                            repo.get("default_branch") or "main", create)
         else:
@@ -403,17 +390,6 @@ def start_workstream(
     report_path, acceptance_path, repro_dir = plan["report_path"], plan["acceptance_path"], plan["repro_dir"]
     skill_name, contract, recall_count = plan["skill"], plan["contract"], plan["recall_count"]
 
-    if escaped_from and not replay:
-        record_transition(
-            "escaped_regression",
-            workstream=workstream,
-            repo_slug=slug,
-            phase="escape",
-            card_id=task_id,
-            why=f"Regression escaped verification card {escaped_from}",
-            evidence={"escaped_from": str(escaped_from), "fix_card_id": task_id},
-            result="recorded",
-        )
     if not replay:
         enqueue_start_summaries(ctx, task_id, card_title, phase=phase, go_direct=go_direct)
 

@@ -395,9 +395,21 @@ def display_commands(commands: dict[str, Any]) -> dict[str, Any]:
     return {k: readable(v) for k, v in commands.items()}
 
 
-def grants_from(events: list[ledger.Event]) -> list[dict[str, Any]]:
-    """Only a command decision grants execution. A note or journey decision never does."""
-    grants: list[dict[str, Any]] = []
+def _verified(grant: Any, digest: Any) -> dict[str, Any]:
+    if (not isinstance(grant, dict) or not isinstance(grant.get("commands"), dict) or not isinstance(grant.get("digest"), str)
+            or not _DIGEST_RE.fullmatch(grant["digest"]) or grant["digest"] != digest
+            or not all(k in grant and isinstance(grant[k], (str, type(None))) for k in _GRANT_TEXT_FIELDS)
+            or grant["actor"] not in _ACTORS or not grant["approved_at"]
+            or grant.get("display_digest") != commands_digest(grant["commands"])):
+        raise ledger.LedgerUnavailable("Cannot verify the recorded command approval.")
+    return grant
+
+
+def grants_from(events: list[ledger.Event], *, initial: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """A revocation also clears grants carried over in the owner's switch decision."""
+    if initial is not None and (not isinstance(initial, list) or not all(isinstance(g, dict) for g in initial)):
+        raise ledger.LedgerUnavailable("Cannot verify the command approvals at the switch.")
+    grants = [_verified(g, g.get("digest")) for g in initial or []]
     for event in events:
         data = event.data
         if event.type != "decision.made" or data.get("kind") != "commands":
@@ -407,14 +419,9 @@ def grants_from(events: list[ledger.Event]) -> list[dict[str, Any]]:
         if data.get("revoked"):
             grants.clear()
             continue
-        grant = data.get("grant")
-        if (event.actor != "owner" or data.get("option") != "approve_commands" or not isinstance(grant, dict)
-                or not isinstance(grant.get("commands"), dict) or not isinstance(grant.get("digest"), str)
-                or not _DIGEST_RE.fullmatch(grant["digest"]) or grant["digest"] != data.get("command_digest")
-                or not all(k in grant and isinstance(grant[k], (str, type(None))) for k in _GRANT_TEXT_FIELDS)
-                or grant["actor"] not in _ACTORS or not grant["approved_at"]
-                or grant.get("display_digest") != commands_digest(grant["commands"])):
+        if event.actor != "owner" or data.get("option") != "approve_commands":
             raise ledger.LedgerUnavailable("Cannot verify the recorded command approval.")
+        grant = _verified(data.get("grant"), data.get("command_digest"))
         if plan_grant(grants, grant)[0] != "unchanged":  # the same approval twice, from two places at once, is one
             grants.append(grant)
     return grants
@@ -510,9 +517,21 @@ def approval_stream(key: str) -> str:
     return key if key.startswith("repo:") else "repo:local-" + hashlib.sha256(key.encode()).hexdigest()
 
 
+def initial_grants() -> dict[str, list[dict[str, Any]]]:
+    from ..ledger.store import current_era
+    first = current_era()
+    if not first:
+        return {}
+    commands = first.data.get("commands")
+    if not isinstance(commands, dict):
+        raise ledger.LedgerUnavailable("Cannot verify the command approvals at the switch.")
+    return commands
+
+
 def load_approval_grants(approval_key: str) -> list[dict[str, Any]]:
     ledger.check_location(require_outside_git)
-    return grants_from(ledger.read(approval_stream(approval_key)))
+    stream = approval_stream(approval_key)
+    return grants_from(ledger.read(stream), initial=initial_grants().get(stream))
 
 
 def load_approval_record(approval_key: str, digest: str, commands: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -527,8 +546,10 @@ def load_approval_record(approval_key: str, digest: str, commands: dict[str, Any
 
 def load_approval_snapshot() -> dict[str, list[dict[str, Any]]]:
     ledger.check_location(require_outside_git)
-    return {key: grants for key, events in ledger.histories("decision.made").items()
-            if key.startswith("repo:") and (grants := grants_from(events))}
+    histories = ledger.histories("decision.made")
+    initial = initial_grants()
+    return {key: grants for key in histories.keys() | initial.keys()
+            if key.startswith("repo:") and (grants := grants_from(histories.get(key, []), initial=initial.get(key)))}
 
 
 def _registered(spec: str) -> Optional[dict[str, Any]]:

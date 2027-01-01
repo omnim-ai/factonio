@@ -60,8 +60,8 @@ def _explained(row: ChargeRow) -> ExplainedCharge:
 
 
 def explain_retries(entries: Mapping[Any, Any], runs: Mapping[Any, Any], records: RetryRecords) -> RetryExplanation:
-    """Unreadable reruns or a Unit whose name cannot be shown make the whole explanation unknown."""
-    if records.reruns is None or any(_valid(validate_unit_slug, unit) is None for unit in entries):
+    """A Unit whose name cannot be shown makes the whole explanation unknown."""
+    if any(_valid(validate_unit_slug, unit) is None for unit in entries):
         return unknown_explanation()
     return {"state": "known", "reason": None, "units": {
         unit: [_explained(row) for row in rows] for unit, rows in charge_rows(entries, runs, records).items()}}

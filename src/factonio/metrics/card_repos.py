@@ -8,9 +8,7 @@ looked up on the `metrics` facade at call time, so ``mock.patch("factonio.metric
 from __future__ import annotations
 
 import re
-import sqlite3
 import sys
-from pathlib import Path
 from types import ModuleType
 from collections.abc import Mapping
 from typing import Any, Iterable, Optional, Sequence
@@ -257,19 +255,9 @@ def promote_published_cards(
                           "head_sha": entry["head_sha"], "published": True}
 
 
-def lent_trail_conn(trail_conn: Optional[sqlite3.Connection]) -> dict[str, Any]:
-    """``conn=`` for a `trail` reader only when the caller lends its open `trail.db` (patched seams keep their
-    historical signature otherwise)."""
-    return {"conn": trail_conn} if trail_conn is not None else {}
-
-
-def promote_published_groups(
-    workstream_ids: Sequence[str], trail_db: Optional[Path], *card_groups: Iterable[dict[str, Any]],
-    trail_conn: Optional[sqlite3.Connection] = None,
-) -> None:
+def promote_published_groups(workstream_ids: Sequence[str], *card_groups: Iterable[dict[str, Any]]) -> None:
     """`promote_published_cards` over every card group against the workstreams' published Changes (read-only)."""
-    published = _facade().published_changes_from_trail(
-        workstream_ids, db_path=trail_db, **lent_trail_conn(trail_conn)) if workstream_ids else {}
+    published = _facade().published_changes_from_trail(workstream_ids) if workstream_ids else {}
     if published:
         for group in card_groups:
             promote_published_cards(group, published)
@@ -342,7 +330,7 @@ def registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
     try:
         repos = _facade().list_repos()
         default_max = _facade().resolve_default_max_retries()
-    except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
+    except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades
         _facade().logger.debug("factonio metrics: repo registry unavailable: %s", exc)
         return None, None
     return (repos if isinstance(repos, dict) else None), default_max

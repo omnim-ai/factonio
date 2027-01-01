@@ -103,9 +103,10 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             res = metrics.thread_cards(home / "kanban.db", workstream="ws-pr152")
             self.assertEqual(res["counts"]["unresolved_attention"], 0)
             client = _client(_load_plugin_api("factonio_repro_merged_t1"))
-            r_cards = client.get("/api/plugins/factonio/cards?workstream=ws-pr152")
+            r_cards = client.get("/api/plugins/factonio/v2/workstreams/ws-pr152")
             self.assertEqual(r_cards.status_code, 200, r_cards.text)
-            self.assertEqual(r_cards.json()["counts"]["unresolved_attention"], 0)
+            self.assertEqual(r_cards.json()["needs_you_count"], 0)
+            self.assertNotEqual(r_cards.json()["status"], "attention")
             r_status = client.get("/api/plugins/factonio/status")
             self.assertEqual(r_status.status_code, 200, r_status.text)
             self.assertEqual(r_status.json()["counts"]["unresolved_attention"], 0)
@@ -155,9 +156,7 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             landing(workstream="ws-reverify-155", repo_slug="omnim-ai/factonio",
                                evidence={"repo": "omnim-ai/factonio", "change_id": 155}, result="merged")
             client = _client(_load_plugin_api("factonio_repro_merged_t2"))
-            r_cards = client.get("/api/plugins/factonio/cards?workstream=ws-feat-155")
-            self.assertEqual(r_cards.status_code, 200, r_cards.text)
-            payload = r_cards.json()
+            payload = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155")
             (landed,) = payload["workstreams"]["ws-feat-155"]["merged_prs"]
             self.assertEqual(landed, {"repo": "omnim-ai/factonio", "number": 155, "ts": landed["ts"]})
             self.assertEqual(payload["counts"]["unresolved_attention"], 0)
@@ -172,9 +171,10 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             # Only a readable ledger can establish a merge. A corrupt Trail cannot undo one.
             from unittest import mock
             from factonio import ledger
-            corrupt = home / "corrupt.db"
+            corrupt = ledger_path().parent / "archive" / "trail.db"
+            corrupt.parent.mkdir()
             corrupt.write_bytes(b"not sqlite" * 32)
-            independent = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155", trail_db=corrupt)
+            independent = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155")
             self.assertEqual(independent["counts"]["unresolved_attention"], 0)
             with mock.patch("factonio.ledger.store.ledger_path", return_value=unmerged):
                 degraded = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155")

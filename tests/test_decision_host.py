@@ -65,13 +65,14 @@ def owner_home(host: Optional[FakeHost] = None, facts: core.HostFacts = FULL) ->
 
 
 def trail_rows(home: Path) -> list[tuple[str, str]]:
-    db = home / "plugin-data" / "factonio" / "trail.db"
+    db = home / "plugin-data" / "factonio" / "ledger.db"
     if not db.exists():
         return []
     with contextlib.closing(sqlite3.connect(db)) as conn:
         marks = ",".join("?" * len(TRAIL_DECISIONS))
-        return conn.execute(f"SELECT decision, actor FROM decisions WHERE decision IN ({marks}) ORDER BY rowid",
-                            TRAIL_DECISIONS).fetchall()
+        return conn.execute("SELECT json_extract(data, '$.code'), json_extract(data, '$.evidence.recorded_by') "
+                            "FROM events WHERE type='observation.recorded' AND actor='owner' "
+                            f"AND json_extract(data, '$.code') IN ({marks}) ORDER BY seq", TRAIL_DECISIONS).fetchall()
 
 
 # The generic writers of a previous Factonio sharing the Trail, which did not reserve the probe names: the human

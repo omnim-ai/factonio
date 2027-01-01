@@ -8,13 +8,14 @@ import io
 import json
 import os
 import sqlite3
+from factonio import ledger
 import sys
 import unittest
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -111,17 +112,15 @@ class TestRecallReadOnly(unittest.TestCase):
     def test_absent_store_is_empty_and_never_created(self):
         from factonio import trail
 
-        with isolated_hermes_home(fresh=True) as home:
+        with isolated_hermes_home(fresh=True):
             res = trail.recall_decisions(repo="acme/sample", query="caching")
             self.assertEqual(set(res), self.KEYS)
             self.assertTrue(res["ok"])
             self.assertEqual((res["count"], res["items"], res["scanned"]), (0, [], 0))
             self.assertEqual(res["counts"], {c: 0 for c in trail.RECALL_CATEGORIES})
-            self.assertFalse(os.path.lexists(trail.trail_db_path()))
-            self.assertFalse(trail.trail_db_path().parent.exists())
-            other = home / "elsewhere" / "trail.db"
-            self.assertTrue(trail.recall_decisions(db_path=other)["ok"])
-            self.assertFalse(other.parent.exists())
+            from factonio.ledger import ledger_path
+            self.assertFalse(os.path.lexists(ledger_path()))
+            self.assertFalse(ledger_path().parent.exists())
 
     def test_unreadable_store_fails_closed(self):
         from factonio import trail
@@ -139,44 +138,30 @@ class TestRecallReadOnly(unittest.TestCase):
 
         for label, make in (("directory", make_dir), ("dangling symlink", make_dangling), ("garbage", make_garbage)):
             with self.subTest(label), isolated_hermes_home(fresh=True):
-                db = trail.trail_db_path()
+                db = ledger.ledger_path()
                 make(db)
                 res = trail.recall_decisions(repo="acme-sample", query="caching")
                 self.assertFalse(res["ok"], res)
                 self.assertEqual(res["items"], [])
                 self.assertEqual(res["count"], 0)
-                self.assertIn("trail.db unreadable", res["error"])
+                self.assertIn("The ledger could not be read.", res["error"])
                 self.assertIn("ERROR", trail.render_recall_text(res))
                 self.assertIn("Recall unavailable", trail.render_recall_markdown(res))
                 self.assertTrue(os.path.lexists(db))
                 if label != "garbage":
                     self.assertFalse(db.is_file())
 
-    def test_never_migrates_an_unversioned_store(self):
-        from factonio import trail
+    def test_escaped_request_needs_no_duplicate_note(self):
+        from factonio import ledger, trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = home / "legacy" / "trail.db"
-            db.parent.mkdir()
-            with contextlib.closing(sqlite3.connect(db)) as conn:
-                conn.execute(
-                    "CREATE TABLE decisions (id TEXT PRIMARY KEY, ts TEXT, tenant TEXT, repo_slug TEXT, phase TEXT,"
-                    " card_id TEXT, actor TEXT, decision TEXT, why TEXT, evidence_json TEXT, result TEXT,"
-                    " supersedes_id TEXT)"
-                )
-                conn.execute(
-                    "INSERT INTO decisions VALUES ('d_1', '2026-01-01T00:00:00Z', 'old', 'acme-sample', 'verify',"
-                    " '', 'orchestrator', 'verify_diff', 'missed null check', '{}', 'reject', NULL)"
-                )
-                conn.commit()
-            before = db.read_bytes()
-            res = trail.recall_decisions(repo="acme-sample", db_path=db)
-            self.assertTrue(res["ok"], res)
-            self.assertEqual([i["id"] for i in res["items"]], ["d_1"])
-            self.assertEqual(db.read_bytes(), before)
-            with contextlib.closing(sqlite3.connect(db)) as conn:
-                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertEqual(tables, {"decisions"})
+        with isolated_hermes_home(fresh=True):
+            [request] = ledger.append("prior", lambda _: [ledger.New("request.accepted", "orchestrator", dict(
+                repo="acme-sample", repository="acme/sample", board=None, request="Fix it", title="Cache", mode="bug", escaped_from="t_vbb"))])
+            before = ledger.ledger_path().read_bytes()
+            res = trail.recall_decisions(repo="acme-sample")
+            self.assertEqual([(i["id"], i["category"], i["evidence"]["escaped_from"]) for i in res["items"]],
+                             [(request.id, "escapes", "t_vbb")])
+            self.assertEqual(ledger.ledger_path().read_bytes(), before)
 
 
 class TestRecallSelection(unittest.TestCase):
@@ -371,7 +356,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
     def test_a_failed_recall_never_blocks_start_but_an_unreadable_trail_refuses_it(self):
         from unittest import mock
 
-        from factonio import orchestrator, trail
+        from factonio import orchestrator
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import start_workstream
 
@@ -382,8 +367,8 @@ class TestStartWorkstreamRecall(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["recall_count"], 0)
             self.assertNotIn("Prior Institutional Memory", _task(res["task_id"]).body)
-            trail.trail_db_path().unlink()
-            trail.trail_db_path().mkdir()  # #476: no Card, not even a Workstream's first, without a readable Trail
+            ledger.ledger_path().unlink()
+            ledger.ledger_path().mkdir()  # #476: no Card, not even a Workstream's first, without a readable Trail
             with self.assertRaisesRegex(StateUnknown, "state_unknown"):
                 start_workstream("acme/sample", "Add more caching", mode="feature")
 
@@ -397,9 +382,8 @@ class TestTrailRecallCli(unittest.TestCase):
             code, out = run("trail", "--recall", "--repo", "acme-sample", "--json")
             self.assertEqual(code, 0, out)
             self.assertEqual(json.loads(out)["items"], [])
-            self.assertFalse(os.path.lexists(trail.trail_db_path()))
+            self.assertFalse(os.path.lexists(ledger.ledger_path()))
 
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
             rows = _seed()
             code, out = run("trail", "--recall", "--repo", "acme-sample", "--query", "write-through caching", "--json")
             self.assertEqual(code, 0, out)
@@ -429,7 +413,7 @@ class TestTrailRecallCli(unittest.TestCase):
             self.assertEqual(json.loads(out)["filters"]["limit"], 50)
 
         with isolated_hermes_home(fresh=True):
-            trail.trail_db_path().mkdir(parents=True)
+            ledger.ledger_path().mkdir(parents=True)
             code, out = run("trail", "--recall", "--json")
             self.assertEqual(code, 1, out)
             self.assertFalse(json.loads(out)["ok"])
@@ -494,21 +478,19 @@ class TestRecallSupersessionChains(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True):
-            trail.log_decision("seed", workstream="old", repo_slug="acme-sample", why="schema", result="recorded")
-            cols = "id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, result, supersedes_id"
-            with closing(sqlite3.connect(trail.trail_db_path())) as conn:
-                for rid, ts, sup in (("d_cyc_x", "2026-01-01T00:00:00Z", "d_cyc_y"),
-                                     ("d_cyc_y", "2026-01-02T00:00:00Z", "d_cyc_x"),
-                                     ("d_cyc_z", "2026-01-03T00:00:00Z", "d_cyc_y")):
-                    conn.execute(f"INSERT INTO decisions({cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                                 (rid, ts, "old", "acme-sample", "define", "", "orchestrator", "loop",
-                                  f"why {rid}", "{}", "adopted", sup))
+            a = trail.log_decision("loop", workstream="old", repo_slug="acme-sample", why="alpha")
+            b = trail.log_decision("loop", workstream="old", repo_slug="acme-sample", supersedes_id=a["id"])
+            trail.log_decision("loop", workstream="old", repo_slug="acme-sample", supersedes_id=b["id"])
+            with closing(sqlite3.connect(ledger.ledger_path())) as conn:
+                triggers = conn.execute("SELECT sql FROM sqlite_master WHERE name IN ('no_update','no_delete')").fetchall()
+                for name in ("no_update", "no_delete"):
+                    conn.execute(f"DROP TRIGGER {name}")
+                conn.execute("UPDATE events SET cause=? WHERE id=?", (b["id"], a["id"]))
+                for sql, in triggers:
+                    conn.execute(sql)
                 conn.commit()
             res = trail.recall_decisions(repo="acme-sample")
-            self.assertTrue(res["ok"])
-            cyc = [i for i in res["items"] if i["id"].startswith("d_cyc")]
-            self.assertEqual([i["id"] for i in cyc], ["d_cyc_x"])
-            self.assertEqual(sorted(x["id"] for x in cyc[0]["corrections"]), ["d_cyc_z"])
+            self.assertEqual((res["ok"], res["items"], res["count"]), (False, [], 0))
 
 
 class TestRecallCorrectionScope(unittest.TestCase):
@@ -517,16 +499,18 @@ class TestRecallCorrectionScope(unittest.TestCase):
 
         with isolated_hermes_home(stores=True):
             a = trail.log_decision("pick_auth", workstream="old", repo_slug="probe/repo", phase="define",
-                                   why="use sessions", result="adopted")
+                                   why="use sessions", result="blocked")
+            with self.assertRaises(trail.DecisionNotFoundError):
+                trail.log_decision("pick_auth", workstream="excluded", supersedes_id=a["id"])
             b = trail.log_decision("pick_auth", workstream="excluded", repo_slug="probe/repo", phase="define",
-                                   why="SECRET-EXCLUDED rationale", result="EXCLUDED-RESULT", supersedes_id=a["id"])
+                                   why="SECRET-EXCLUDED rationale", result="EXCLUDED-RESULT")
             res = trail.recall_decisions(repo="probe/repo", exclude_workstream="excluded")
             self.assertEqual([i["id"] for i in res["items"]], [a["id"]])
             item = res["items"][0]
-            self.assertEqual(item["category"], "superseded")
+            self.assertEqual(item["category"], "rejects_and_blocks")
             self.assertIsNone(item["correction"])
             self.assertEqual(item["corrections"], [])
-            self.assertTrue(item["correction_out_of_scope"])
+            self.assertFalse(item["correction_out_of_scope"])
             for needle in (b["id"], "excluded", "SECRET-EXCLUDED", "EXCLUDED-RESULT"):
                 self.assertNotIn(needle, _blob(res))
 
@@ -547,10 +531,13 @@ class TestRecallCorrectionScope(unittest.TestCase):
 
         with isolated_hermes_home(stores=True):
             a = trail.log_decision("pick_auth", workstream="old", repo_slug="probe/repo", why="alpha", result="adopted")
-            b = trail.log_decision("pick_auth", workstream="excluded", repo_slug="probe/repo", why="beta-excluded",
+            with self.assertRaises(trail.DecisionNotFoundError):
+                trail.log_decision("pick_auth", workstream="excluded", repo_slug="probe/repo", supersedes_id=a["id"])
+            b = trail.log_decision("pick_auth", workstream="excluded", repo_slug="probe/repo", why="beta-excluded")
+            with self.assertRaises(trail.DecisionNotFoundError):
+                trail.log_decision("pick_auth", workstream="old", repo_slug="probe/repo", supersedes_id=b["id"])
+            c = trail.log_decision("pick_auth", workstream="old", repo_slug="probe/repo", why="gamma",
                                    result="adopted", supersedes_id=a["id"])
-            c = trail.log_decision("pick_auth", workstream="older", repo_slug="probe/repo", why="gamma",
-                                   result="adopted", supersedes_id=b["id"])
             res = trail.recall_decisions(repo="probe/repo", exclude_workstream="excluded")
             self.assertEqual([i["id"] for i in res["items"]], [a["id"]])
             self.assertEqual(res["items"][0]["correction"]["id"], c["id"])
@@ -563,7 +550,7 @@ class TestRecallCorrectionScope(unittest.TestCase):
         with isolated_hermes_home(stores=True):
             a = trail.log_decision("pick_cache", workstream="one-i1", repo_slug="scope/one", phase="define",
                                    why="use memcached", result="adopted")
-            b = trail.log_decision("pick_cache", workstream="two-i1", repo_slug="scope/two", phase="define",
+            b = trail.log_decision("pick_cache", workstream="one-i1", repo_slug="scope/two", phase="define",
                                    why="SCOPE-TWO rationale", result="SCOPE-TWO-RESULT", supersedes_id=a["id"])
             res = trail.recall_decisions(repo="scope/one")
             self.assertEqual([i["id"] for i in res["items"]], [a["id"]])
@@ -589,15 +576,17 @@ class TestRecallHoldoutBarrier(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            with self.assertRaisesRegex(ValueError, "Invalid history name"):
+                trail.log_decision("verify_blackbox", workstream="repo-old\n/runs/old/holdout/secret-case.md")
             trail.log_decision(
-                "verify_blackbox", workstream="repo-old\n/runs/old/holdout/secret-case.md",
+                "verify_blackbox", workstream="repo-old",
                 phase="verify\nholdout/phase-case.md", card_id="t_1 HOLDOUT/card-case.md", repo_slug="acme-sample",
                 why="caching broke", result="reject", evidence={"note": "see hold\u200bout/zw-case.md"},
             )
             a = trail.log_decision("pick_cache", workstream="old", repo_slug="acme-sample", phase="define",
                                    why="caching via memcached", result="adopted")
             trail.log_decision(
-                "pick_cache", workstream="old\r\n\uff48\uff4f\uff4c\uff44\uff4f\uff55\uff54/fw-case.md",
+                "pick_cache", workstream="old",
                 phase="define", card_id="hold-out/dash-case.md", repo_slug="acme-sample",
                 why="caching via sqlite, not holdout/why-case.md", result="adopted", supersedes_id=a["id"],
             )
@@ -665,15 +654,17 @@ class TestRecallControlObfuscation(unittest.TestCase):
             self.assertTrue(trail.contains_holdout_reference(f"see {path}"), repr(path))
             with self.subTest(path=repr(path)), isolated_hermes_home(stores=True) as home:
                 _register(home)
+                with self.assertRaisesRegex(ValueError, "Invalid history name"):
+                    trail.log_decision("escaped_regression", workstream=f"acme-old {path}")
                 trail.log_decision(
-                    "escaped_regression", workstream=f"acme-old {path}", repo_slug="acme-sample", phase="escape",
+                    "escaped_regression", workstream="acme-old", repo_slug="acme-sample", phase="escape",
                     card_id=f"t_esc {path}", why=f"caching escaped via {path}", result="recorded",
                     evidence={"note": path, path: "key"},
                 )
                 a = trail.log_decision("pick_cache", workstream="acme-old", repo_slug="acme-sample", phase="define",
                                        why="caching via memcached", result="adopted")
                 trail.log_decision(
-                    "pick_cache", workstream=f"acme-old\t{path}", repo_slug="acme-sample", phase="define",
+                    "pick_cache", workstream="acme-old", repo_slug="acme-sample", phase="define",
                     card_id=path, why=f"caching via sqlite, see {path}", result=f"adopted {path}",
                     supersedes_id=a["id"], evidence={"nested": {"why": path}},
                 )
@@ -874,10 +865,10 @@ class TestRecallRepoAliases(unittest.TestCase):
         return rows
 
     def _stored_repo_slugs(self, home: Path) -> set[str]:
-        from factonio import trail
+        from factonio import ledger
 
-        with closing(sqlite3.connect(trail.trail_db_path())) as conn:
-            return {r[0] for r in conn.execute("SELECT repo_slug FROM decisions")}
+        return {event.data["repo"] for history in ledger.histories(tuple(ledger.TYPES)).values() for event in history
+                if event.type in ("note.recorded", "observation.recorded") and event.data.get("repo")}
 
     def test_start_recalls_history_logged_under_owner_repo_or_slug(self):
         from factonio import trail
@@ -914,7 +905,7 @@ class TestRecallRepoAliases(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             one = self._history("scope/one", "one-i1")
             two = self._history("scope/two", "two-i1")
-            trail.log_decision("pick_arena_store", workstream="two-i2", repo_slug="scope-two", phase="define",
+            trail.log_decision("pick_arena_store", workstream="one-i1", repo_slug="scope-two", phase="define",
                                why="SCOPE-TWO correction", result="adopted", supersedes_id=one["dead_end"]["id"])
             _register(home, "scope/one")
             for spec in ("scope/one", "scope-one", ["scope/one", "scope-one"]):

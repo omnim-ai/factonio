@@ -93,12 +93,12 @@ describe('ActionV2 executor', () => {
 
   test('idempotency key: sent only when accepted, reused on retry of an unchanged body, rotated on edit, fresh after success', async () => {
     let failNext = true
-    const { ctx, calls } = fakeCtx(() => { if (failNext) throw new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable."}}'); return { ok: true } })
+    const { ctx, calls } = fakeCtx(() => { if (failNext) throw new Error('503: {"detail":{"code":"store_unavailable","message":"The ledger is unavailable."}}'); return { ok: true } })
     let n = 0
     const ex = new ActionExecutor(ctx, () => `k${++n}`)
     const a = action({ kind: 'add_evidence', endpoint: '/v2/trail/decisions', inputs: NOTE_INPUTS, accepts_idempotency_key: true })
     const first = await ex.run(a, { why: 'one' }, null)
-    expect(first).toEqual({ ok: false, error: { status: 503, code: 'store_unavailable', message: 'trail.db is unavailable.' } })
+    expect(first).toEqual({ ok: false, error: { status: 503, code: 'store_unavailable', message: 'The ledger is unavailable.' } })
     await ex.run(a, { why: 'one' }, null)
     await ex.run(a, { why: 'two' }, null)
     failNext = false

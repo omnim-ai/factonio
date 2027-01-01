@@ -201,9 +201,8 @@ class TestDecideRound(unittest.TestCase):
 
 
 def _rows() -> list[dict[str, Any]]:
-    from factonio.trail import query_decisions_in_append_order
-
-    return query_decisions_in_append_order(("spawn_verify",), workstream=WS)
+    from factonio import ledger
+    return [dict(id=e.data["round_id"], evidence=e.data) for e in ledger.read(WS) if e.type == "round.opened"]
 
 
 def _board() -> dict[str, str]:
@@ -313,8 +312,7 @@ class TestVerifyReuseProgress(_Rounds):
             self.assertEqual(_get_task(lanes[0]["verify_code_task_id"]).status, "done")
 
     def test_verify_reuse_progress_an_outstanding_specialist_holds_the_round_beyond_a_history_window(self):
-        from factonio import trail
-        from tests.test_trail import bulk_trail_rows
+        from factonio import ledger
 
         with self._home(specialists=SPECIALISTS):
             first = _tool()
@@ -323,7 +321,7 @@ class TestVerifyReuseProgress(_Rounds):
             _complete(first["specialist_cards"][0], "pass", head_sha=HEAD, reason="ok")
             other = _tool(unit="u1")
             self.assertFalse(set(_cards(other)) & set(_cards(first)))
-            bulk_trail_rows(trail.trail_db_path(), 600, workstream=WS)
+            ledger.append(WS, lambda _: [ledger.New("observation.recorded", "system", {"kind": "poll"}) for _ in range(600)])
             for status in ("blocked", "running", "ready"):
                 _sql("UPDATE tasks SET status = ? WHERE id = ?", status, first["specialist_cards"][1])
                 self.assertEqual(_created(_cli_json()), _created(first), status)
@@ -355,7 +353,7 @@ class TestVerifyReuseProgress(_Rounds):
 
 class TestVerifyReuseFailure(_Rounds):
     def test_verify_reuse_failure_a_rolled_back_attempt_is_retried(self):
-        from factonio import trail
+        from factonio.verification import review_record
         from factonio.orchestrator import verify
 
         real = verify.create_verify_card
@@ -366,7 +364,7 @@ class TestVerifyReuseFailure(_Rounds):
             return real(*args, **kw)
 
         with self._home():
-            for target, name, effect in ((verify, "create_verify_card", failing), (trail, "log_decision", ValueError("no receipt"))):
+            for target, name, effect in ((verify, "create_verify_card", failing), (review_record, "admit", ValueError("no receipt"))):
                 with mock.patch.object(target, name, side_effect=effect):
                     self.assertFalse(_tool()["ok"])
                 self.assertEqual((_board(), _rows()), ({}, []), name)
@@ -618,7 +616,8 @@ class TestVerifyReuseRestart(_Rounds):
             self.assertIs(replacement["round_reused"], True)
             self.assertFalse(set(replacement["spawned_cards"]) & set(first["spawned_cards"]))
             self.assertEqual(sorted(replacement["spawned_cards"]), sorted(c["id"] for c in P._verify_cards()))
-            self.assertEqual(len(P._rows("spawn_verify")), 2)
+            from tests._recorded import recorded
+            self.assertEqual(len(recorded("spawn_verify", P.WS)), 2)
 
 
 # One caller in its own process: it reports when it is about to take the board's creation lock, then waits for it.

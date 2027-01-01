@@ -123,7 +123,7 @@ class TestDesktopBundle(unittest.TestCase):
         for retired in ("pr_gate", "merge_pr", "publish_pr", "close_pr", "restack_pr"):
             self.assertNotIn(f"/{retired.replace('_', '-')}", source)
             self.assertNotIn(f"factonio_{retired}", source)
-            # Historical `trail.db` codes are read-only: a quoted code appears only in the routine-tick set or a
+            # Historical Decision Trail codes are read-only: a quoted code appears only in the routine-tick set or a
             # read-side `decision === ...` comparison (display titles use bare object keys), never as a written value.
             for line in source.splitlines():
                 if re.search(rf"[\"']{retired}[\"']", line):
@@ -164,7 +164,7 @@ class TestCaptureStaticTargets(unittest.TestCase):
         self.assertIn("regs['your-turn'].data.render", mod.SIDEBAR_HTML)
         for scene in (mod.SIDEBAR_HTML, mod.WORKFLOW_DEMO_HTML, mod.SHARED_MOCK_DATA_JS):
             self.assertIn("__fcV2Scene", scene)
-            self.assertNotIn("/cards", scene)
+            self.assertNotRegex(scene, r"/(?:cards|metrics|models)")
 
     def test_unrequested_targets_are_skipped_and_qa_dir_adds_architecture_preview(self):
         self.assertEqual(self._run(["repo-editor"]), [])

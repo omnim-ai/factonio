@@ -1,15 +1,4 @@
-"""Read-only SQLite metrics and Thread Cards queries over Hermes kanban.db.
-
-Public facade for the ``metrics/`` subpackage: `kpi` (factory KPIs, Mechanical Checks tallies, `metric_snapshots`
-capture) and `cards` (Thread Cards and their workstream / arena enrichment). Every public name, re-export and
-legacy private alias of the former monolithic ``metrics.py`` is importable from here, and this module is the
-single home of every patchable seam: the submodules look ``record_metric_snapshot``, ``compute_metrics``,
-``default_kanban_db_path``, ``query_decisions``, ``query_decisions_by_name``, ``summarize_trail``, ``summarize_metric_snapshots``,
-``best_effort``, ``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
-``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``check_summaries``,
-``merged_prs_from_trail``, ``published_changes_from_trail``, ``governing_decisions_from_trail``, ``read_gate_snapshots_for_targets``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
-``mock.patch("factonio.metrics.<name>")`` reaches every caller.
-"""
+"""Read-only factory measurements, landing history and Thread Cards."""
 
 from __future__ import annotations
 
@@ -44,8 +33,6 @@ if TYPE_CHECKING:
     from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, table_columns
     from ..summaries import read_ready_details
     from ..trail import (
-        BEST_EFFORT_BUDGET_S,
-        best_effort,
         contains_holdout_reference,
         governing_decisions_from_trail,
         check_summaries,
@@ -55,8 +42,6 @@ if TYPE_CHECKING:
         query_decisions_by_name,
         read_gate_snapshots_for_targets,
         read_live_check_progress,
-        record_metric_snapshot,
-        summarize_metric_snapshots,
         summarize_trail,
         workstream_modes_from_trail,
         workstream_repos_from_trail,
@@ -82,16 +67,16 @@ if TYPE_CHECKING:
     from .card_memo import build_stamps as build_stamps
     from .card_summaries import summary_read_set as summary_read_set
     from .card_scope import StatusShare as StatusShare
-    from .cards import change_gate_targets, session_workstreams, status_counts, thread_cards
+    from .cards import change_gate_targets, status_counts, thread_cards
     from ..foundation.store_kanban import load_card_parents as load_card_parents
     from .cards import open_gate_targets as open_gate_targets
     from .cards import scope_loose_held_cards as scope_loose_held_cards
     from .cards import scope_running_count as scope_running_count
     from .cards import scope_workstream_ids as scope_workstream_ids
     from .cards import status_counts_or_raise as status_counts_or_raise
+    from .history import metrics_history_payload as metrics_history_payload
     from .kpi import (
         RANGE_SECONDS,
-        capture_metrics_snapshot,
         card_expected_head,
         compute_metrics,
         default_kanban_db_path,
@@ -116,10 +101,10 @@ else:
         "..foundation.store_kanban": "chunked_in_query load_card_parents load_runs_by_task open_kanban_ro resolve_kanban_db_path table_columns "
         "_open_ro=open_kanban_ro _table_columns=table_columns",
         "..summaries": "read_ready_details read_summary_details=read_ready_details",
-        "..trail": "BEST_EFFORT_BUDGET_S best_effort contains_holdout_reference governing_decisions_from_trail "
+        "..trail": "contains_holdout_reference governing_decisions_from_trail "
         "check_summaries merged_prs_from_trail published_changes_from_trail query_decisions "
-        "query_decisions_by_name read_gate_snapshots_for_targets read_live_check_progress record_metric_snapshot "
-        "summarize_metric_snapshots summarize_trail workstream_modes_from_trail workstream_repos_from_trail",
+        "query_decisions_by_name read_gate_snapshots_for_targets read_live_check_progress "
+        "summarize_trail workstream_modes_from_trail workstream_repos_from_trail",
         "..foundation.validators": "OWNER_REPO_RE SLUG_RE is_full_sha safe_workstream_dirname",
         "..verification.panel": "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY aggregate_panel_verdicts card_targets "
         "classify_phase extract_local_target local_target_from_metadata parse_arena_tag parse_panel_tag "
@@ -130,10 +115,11 @@ else:
         ".card_memo": "build_stamps",
         ".card_summaries": "summary_read_set",
         ".card_scope": "StatusShare",
-        ".cards": "change_gate_targets session_workstreams status_counts thread_cards "
+        ".cards": "change_gate_targets status_counts thread_cards "
         "open_gate_targets scope_loose_held_cards scope_running_count scope_workstream_ids "
         "status_counts_or_raise",
-        ".kpi": "RANGE_SECONDS capture_metrics_snapshot card_expected_head compute_metrics default_kanban_db_path "
+        ".history": "metrics_history_payload",
+        ".kpi": "RANGE_SECONDS card_expected_head compute_metrics default_kanban_db_path "
         "_card_expected_head=card_expected_head",
     })
 
@@ -142,7 +128,6 @@ logger = logging.getLogger("factonio.metrics")
 
 
 __all__ = [
-    "BEST_EFFORT_BUDGET_S",
     "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY",
     "INCONCLUSIVE_VERDICTS",
     "OWNER_REPO_RE",
@@ -153,8 +138,6 @@ __all__ = [
     "VERIFY_PHASES",
     "WORKER_PROFILE",
     "aggregate_panel_verdicts",
-    "best_effort",
-    "capture_metrics_snapshot",
     "card_expected_head",
     "card_targets",
     "change_gate_targets",
@@ -183,13 +166,11 @@ __all__ = [
     "query_decisions_by_name",
     "read_gate_snapshots_for_targets",
     "read_live_check_progress",
-    "record_metric_snapshot",
     "resolve_default_max_retries",
     "resolve_kanban_db_path",
     "safe_workstream_dirname",
-    "session_workstreams",
     "status_counts",
-    "summarize_metric_snapshots",
+    "metrics_history_payload",
     "summarize_panel",
     "summarize_trail",
     "table_columns",

@@ -482,16 +482,17 @@ class TestStoreUnavailable(_Case):
         with self.home():
             self.ready()
             act = self.api.offers()["complete_fix"]
-            trail.trail_db_path().write_bytes(b"not a database" * 64)
+            ledger.ledger_path().write_bytes(b"not a database" * 64)
             memo.clear()
             res = self.api.client.get(f"{API}/v2/inbox")
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
-            unit = self.api.unit()
-            self.assertEqual((unit["retry_limit"], unit["need"], self.api.summary_unit()["retry_limit"]), (None, None, None))
-            self.assertNotIn("decide", {a["kind"] for a in unit["actions"]})
+            for path in ("workstreams", f"workstreams/{WS}"):
+                res = self.api.client.get(f"{API}/v2/{path}")
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                self.assertEqual(set(res.json()), {"detail"})  # no step, need or actions without a readable history
             res = self.api.post(_pins(act))
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
-            self.assertNotIn(str(trail.trail_db_path().parent), res.text)
+            self.assertNotIn(str(ledger.ledger_path().parent), res.text)
 
 
 class TestDecidedStates(_Case):
@@ -824,7 +825,7 @@ class TestSidebarRetryWrite(_Case):
                 row = self.stored(did)
                 [asked] = _events("decision.asked")
                 self.assertEqual((row["actor_kind"], row["code"]), ("human", "decision.made"))
-                self.assertEqual(row["evidence"], {"question": asked.id, "answer": label, "note": self.ORDER})
+                self.assertEqual(row["evidence"], {"question": asked.id, "answer": label, "note": self.ORDER, "unit": "u1", "option": option})
                 f = asked.data["facts"]
                 self.assertEqual((f["unit"], f["card_id"], f["run_id"], f["build"], f["reviewed"]), ("u1", cid, _run_id(cid), "t_b2", SHA2))
                 self.assertEqual(f["target"], {"pr_number": 7, "branch": None, "base_branch": "main", "head_sha": SHA2})
@@ -1180,7 +1181,7 @@ class TestSidebarRetryWrite(_Case):
 
                     with mock.patch.object(decisions, "_prepare_answer", intervene):
                         result = self.api.post(body)
-                    if name in {"newer Build", "check running", "newer Verdict"}:
+                    if name in {"newer Build", "check running", "newer Verdict", "recorded round", "mode"}:
                         self.assertEqual(result.status_code, 409)
                         self.assertEqual(_events("decision.made"), [])
                     else:
@@ -1296,7 +1297,7 @@ class TestSidebarRetryWrite(_Case):
             body = _pins(self.api.offers()["different_approach"])
             with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("disk full")):
                 self.refused(body, 503)
-            with mock.patch.object(repair_questions, "read_retry_records", return_value=mock.Mock(reruns=None)):
+            with mock.patch.object(repair_questions, "read_retry_records", side_effect=ledger.LedgerUnavailable("unreadable")):
                 self.refused(body, 503)
             spec = kept_spec(WS)
             saved = spec.rename(spec.with_suffix(".saved"))

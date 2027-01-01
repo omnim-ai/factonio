@@ -809,16 +809,6 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
             self._get("?performance=1&range=24h&repo=acme-web")
         self.assertEqual({c.args[0]["repo_slug"] for c in parse.call_args_list}, {"acme-web"})  # scoped before parsing
 
-    def test_performance_summary_reads_receipts_from_a_pre_v4_trail_store(self):
-        from factonio import trail
-
-        with sqlite3.connect(trail.trail_db_path()) as conn:
-            conn.execute("ALTER TABLE decisions RENAME COLUMN workstream TO tenant")
-        conn.close()
-        memo.clear()
-        mech = _series(self._perf()["performance"], "mechanical_seconds")
-        self.assertEqual((mech["state"], mech["count"], mech["median"]), ("ok", 1, 20.0))
-
     def test_performance_summary_receipt_naming_an_unassigned_card_is_a_gap(self):
         with _kanban_conn(self.db) as conn:
             conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, created_at) VALUES "

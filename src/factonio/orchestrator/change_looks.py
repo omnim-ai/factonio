@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Callable
 
 from .. import ledger
-from ..ledger.changes import CHANGE_EVENTS, SEEN, deliveries
+from ..ledger.changes import SEEN, deliveries
 from .common import facade
 
 
@@ -15,7 +15,7 @@ def look(workstream: str, at: Callable[[str], bool] = lambda state: True) -> str
     from ..repos.forge import FORGE_ERRORS, inspect_forge_change_identity
 
     unread, looks = [], []
-    for change in deliveries(ledger.histories(CHANGE_EVENTS), [workstream])[workstream].changes:
+    for change in deliveries(ledger.store.delivery_histories(workstream), [workstream])[workstream].changes:
         repo = change["key"].removeprefix("pr:").rpartition("#")[0]
         if (change.get("receipt") is not False or not at(change["state"]) or type(change["change_id"]) is not int
                 or not (entry := facade().get_repo(repo))):

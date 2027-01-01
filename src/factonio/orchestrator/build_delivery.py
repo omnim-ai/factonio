@@ -50,13 +50,11 @@ class BuildCard:
 
 def accept_request(stream: str, events: list[ledger.Event], data: dict[str, Any]) -> ledger.New:
     """Check inside the append transaction, even if a rival passed preflight at the same time."""
-    from ..foundation.store_kanban import WorkstreamOnOtherBoard, resolve_board
-    from ..ledger.plans import origin_of, pending_start
+    from ..ledger.plans import pending_start
+    from .pause_history import check_board_claim
     if pending_start(events):
         raise ledger.LedgerUnavailable("An earlier start still needs confirmation. Try again after the next board check.")
-    origin = origin_of(events)
-    if origin and origin.data.get("board") != data["board"]:
-        raise WorkstreamOnOtherBoard(stream, resolve_board(origin.data["board"]), resolve_board(data["board"]), "starting work")
+    check_board_claim(stream, events, data["board"])
     return ledger.New("request.accepted", "orchestrator", data)
 
 
@@ -103,7 +101,7 @@ def start_direct(conn: Any, stream: str, unit: str | None, board: str | None, ac
                              "started. Continue in its Workstream, or start it again under another title.")
         return plan.card_id, True
     facts = dict(repo=accepted["repository"], slug=accepted["repo"], kind="build", decision_id=None, charge=0,
-                 reason="first_build", title=title, base=base, mandatory=[], direct=True)
+                 reason="first_build", title=title, base=base, mandatory=[], direct=True, repro_linked=False)
     return deliver(conn, stream, unit, board, facts, create, direct=direct), False
 
 

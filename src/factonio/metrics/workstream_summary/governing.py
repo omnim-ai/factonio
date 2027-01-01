@@ -1,4 +1,4 @@
-"""Public governing-trail projection (`GET /cards` ``workstreams[ws].governing_trail``). Zero I/O.
+"""Public governing-trail projection (``workstreams[ws].governing_trail``). Zero I/O.
 """
 
 from __future__ import annotations
@@ -10,10 +10,9 @@ from typing import Any, Optional
 
 from ...foundation.validators import FULL_SHA_RE, validate_change_id, validate_default_branch
 from ...foundation.vocabulary import contains_holdout_reference
-from .core import EMPTY_COUNTS
 
 
-# --- Public governing-trail projection (`GET /cards` ``workstreams[ws].governing_trail``) ---------------------
+# --- Public governing-trail projection (``workstreams[ws].governing_trail``) ---------------------
 
 # Exactly the row keys and the per-decision ``evidence`` keys the panel (`compute_panels`, Desktop `panels.ts`),
 # design-approval (`design_awaiting`, `designApprovalState`) and merged-PR (`isUnitMerged`) readers use. Every value
@@ -115,7 +114,7 @@ def _pub_row_value(value: Any) -> Any:
 
 
 def public_governing_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """The allowlisted public shape of one governing `trail.db` row: `_GOVERNING_ROW_KEYS` path-free scalars,
+    """The allowlisted public shape of one governing Decision Trail entry: `_GOVERNING_ROW_KEYS` path-free scalars,
     (``None`` when missing or unsafe), ``is_superseded`` and the decision-specific ``evidence``; a
     review acceptance row also carries its owner ``actor`` (``owner``) and path-free ``why``."""
     out = {k: _pub_row_value(row.get(k)) for k in _GOVERNING_ROW_KEYS}
@@ -126,7 +125,3 @@ def public_governing_row(row: Mapping[str, Any]) -> dict[str, Any]:
         out["actor"] = actor if actor == "owner" else None
         out["why"] = why if why is not None and not contains_holdout_reference(why) else None
     return out
-
-
-def empty_session() -> dict[str, Any]:
-    return {"workstreams": [], "counts": dict(EMPTY_COUNTS)}

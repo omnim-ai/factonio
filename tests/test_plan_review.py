@@ -1644,7 +1644,10 @@ class TestRevision(unittest.TestCase):
             sent = fx.request()
             self.assertTrue(sent["ok"], sent)
             self.assertEqual(retries(), before)
-            self.assertEqual(trail.query_decisions(workstream=WS, limit=200), rows)
+            after = trail.query_decisions(workstream=WS, limit=200)
+            self.assertEqual(after[-len(rows):], rows)
+            self.assertEqual([r["type"] for r in reversed(after[:-len(rows)])],
+                             ["decision.asked", "decision.made", "action.requested", "action.settled"])
             self.assertEqual([r["option"] for r in fx.decisions()], ["change_plan"])
             fx.revised(sent["revision_card_id"])
             self.assertEqual(retries(), before)
@@ -1680,7 +1683,7 @@ class TestIndependentDesign(_Refusals):
         built = fx.build(**args)
         self.assertTrue(built["ok"], built)
         linked = re.findall(r"^- Approved Design directory: `(.+?)`", _get_task(built["task_id"]).body, re.MULTILINE)
-        self.assertEqual(_trail_rows("spawn_build")[0]["evidence"]["design_linked"], bool(linked))
+        self.assertEqual(_trail_rows("spawn_build")[0]["evidence"]["design_key"], Path(linked[0]).name if linked else None)
         return (Path(linked[0]) / "DESIGN.md").read_text(encoding="utf-8").strip("# \n") if linked else None
 
     def test_no_design_starts_or_queues_before_the_plan_is_approved(self) -> None:

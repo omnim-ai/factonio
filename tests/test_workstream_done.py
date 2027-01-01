@@ -25,7 +25,8 @@ from factonio.metrics.workstream_closure import (  # noqa: E402
     workstream_closure,
 )
 from tests._repo_fixtures import definition, delivery_history, seed_plan  # noqa: E402
-from tests.test_orchestrator_unit_guards import REPO, WS, _board, _merged, _register, _rows, _seed  # noqa: E402
+from tests.test_orchestrator_unit_guards import REPO, WS, _board, _merged, _register, _seed  # noqa: E402
+from tests._recorded import spawned_builds  # noqa: E402
 from factonio import ledger  # noqa: E402
 
 
@@ -255,7 +256,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual(_status(client), ("waiting", "Between units"))
             self.assertFalse(workstream_closure_status(WS)["closed"])
             res = spawn_build_card(REPO, WS, "B", "Unit B", unit="b")  # the next planned unit needs no override
-            self.assertNotIn("closed_workstream_override", _rows("spawn_build", WS)[0]["evidence"])
+            self.assertNotIn("closed_workstream_override", spawned_builds(WS)[0]["evidence"])
             _finish(res["task_id"], 6)
             _merged(6)
             self.assertEqual(_status(client), ("done", None))
@@ -291,7 +292,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"is closed \(marked_done\)"):
                 spawn_build_card(REPO, WS, "Late", "Late unit")
             spawn_build_card(REPO, WS, "Late", "Late unit", unit="b", allow_closed_workstream=True)
-            self.assertIs(_rows("spawn_build", WS)[0]["evidence"]["closed_workstream_override"], True)
+            self.assertIs(spawned_builds(WS)[0]["evidence"]["closed_workstream_override"], True)
             self.assertNotEqual(_status(client)[0], "done")  # the new unit reopened it
 
     def test_an_unconfirmed_build_holds_only_its_own_done(self):
@@ -336,7 +337,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual(_status(client)[0], "attention")  # a new card reopens: today's precedence decides again
 
     def test_done_in_the_second_an_existing_card_was_created_holds_until_a_new_card(self):
-        with _home(), mock.patch("factonio.trail.decisions.now_iso", return_value="1970-01-01T00:03:20.700000+00:00"):
+        with _home(), mock.patch("factonio.ledger.store.now_iso", return_value="1970-01-01T00:03:20.700000Z"):
             _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
             _merged(5)
             with contextlib.closing(sqlite3.connect(_board())) as conn:
@@ -385,7 +386,9 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
 
         def late_card(*args: Any) -> Any:
             read = original(*args)
-            _seed([("t_late", "[define] Next", WS, "todo", None)])
+            with contextlib.closing(sqlite3.connect(_board())) as db, db:
+                db.execute("INSERT INTO tasks (id,title,body,assignee,status,tenant,skills,created_at) "
+                           "VALUES ('t_late','[define] Next','','factonio','todo',?,'[\"factonio:define\"]',100)", (WS,))
             return read
 
         with _home():

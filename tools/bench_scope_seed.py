@@ -106,7 +106,7 @@ class Seeder:
         from verify_fixture_store import accept
 
         accept(self.ws, self.repos[repo_of(index)].slug, self.repos[repo_of(index)].full)
-        self.log("start_workstream", repo_of(index), result="spawned")
+        self.rows += 1
 
     def log(self, decision: str, repo: str, *, evidence: Optional[dict[str, Any]] = None, result: Optional[str] = None,
             workstream: Optional[str] = None) -> str:
@@ -242,7 +242,13 @@ def numbered_unit(seed: Seeder, repo: str, number: int, turn: int, focused: Opti
         specialist_question(seed, repo, current, done, accept=turn == 4)
     if focused is not None:
         own, seed.ws, seed.session = (seed.ws, seed.session, seed.cards), focused, FOCUS
-        seed.card("build", repo, target=current)
+        from factonio.foundation import store_kanban
+        from verify_fixture_seed import Round
+        from verify_fixture_store import _reviewed_build
+        built = seed.card("build", repo, target=current)
+        # The board alone no longer establishes that a second Workstream built this Change.
+        ws = replace(seed.workstream(repo), cards=tuple(seed.created))
+        _reviewed_build(ws, Round(built.id, None, current, (), (), (), None, ()), store_kanban.board_id(None))
         seed.ws, seed.session, seed.cards = own
     gate(seed, repo, current, base="release" if turn == 3 else "main")
 
@@ -295,20 +301,24 @@ def seed_workstreams(seed: Seeder, count: int) -> None:
 def facts(count: int) -> dict[str, Any]:
     """The seeded sizes, counted in the stores themselves."""
     from factonio.foundation.store_kanban import resolve_kanban_db_path
-    from factonio.trail.store import trail_db_path
+    from collections import Counter
+    from factonio.ledger.reviews import review_rows
+    from factonio import ledger
 
     with closing(sqlite3.connect(f"file:{resolve_kanban_db_path()}?mode=ro", uri=True)) as conn:
         cards = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         focus = conn.execute("SELECT COUNT(DISTINCT tenant) FROM tasks WHERE session_id = ?", (FOCUS,)).fetchone()[0]
-    with closing(sqlite3.connect(f"file:{trail_db_path()}?mode=ro", uri=True)) as conn:
-        families = {f"{slug}:{decision}": n for slug, decision, n in conn.execute(
-            "SELECT repo_slug, decision, COUNT(*) FROM decisions GROUP BY 1, 2 ORDER BY 1, 2")}
-    from collections import Counter
-    from factonio.ledger.reviews import review_rows
-    from factonio import ledger
-    deliveries = (event.data for history in ledger.histories("action.requested").values() for event in history
-                  if event.type == "action.requested" and event.data["kind"] in ("land", "publish"))
-    families.update(Counter(f"{data['slug']}:{data['kind']}_change" for data in deliveries))
+    families: Counter[str] = Counter()
+    for history in ledger.histories(tuple(ledger.TYPES)).values():
+        for event in history:
+            data = event.data
+            name = data.get("code")
+            if event.type == "action.requested" and data["kind"] in ("land", "publish"):
+                name = data["kind"] + "_change"
+            elif event.type in ("round.opened", "request.accepted"):
+                name = event.type
+            if name:
+                families[f"{data.get('slug') or data['repo']}:{name}"] += 1
     accepted = Counter(f"{row['repo_slug']}:review_rejected" for row in review_rows(specialists=True))
     return {"workstreams": count, "cards": cards, "trail_rows": sum(families.values()), "focus": focus,
             "families": {**families, **accepted}}
@@ -317,11 +327,10 @@ def facts(count: int) -> dict[str, Any]:
 def checkpoint() -> None:
     """Fold each WAL into its database, so the image is two plain files."""
     from factonio.foundation.store_kanban import resolve_kanban_db_path
-    from factonio.trail.store import trail_db_path
 
-    for path in (resolve_kanban_db_path(), trail_db_path()):
-        with closing(sqlite3.connect(path)) as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    # The ledger closes its last connection after each append, checkpointing the WAL.
+    with closing(sqlite3.connect(resolve_kanban_db_path())) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def seed_home(count: int, seed: int) -> dict[str, Any]:
@@ -329,18 +338,15 @@ def seed_home(count: int, seed: int) -> dict[str, Any]:
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio.config.config import save_repos_store
-    from factonio.trail.store import connect
 
     claim_home()
     rng = random.Random(seed)
     save_repos_store({slug: {"repo": repo, "forge": "github", "default_branch": "main",
                              **({} if repo == PLAIN else {"specialist_reviewers": POLICY})}
                       for repo, slug in REPOS.items()})
-    connect(create=True).close()  # the store a Workstream start creates; Trail writers never create it
     with connect_closing() as conn:
         seeder = Seeder(conn, rng)
         with patch("uuid.uuid4", side_effect=lambda: uuid.UUID(int=rng.getrandbits(128))), \
-                patch("factonio.trail.decisions.now_iso", side_effect=seeder.now_iso), \
                 patch("factonio.ledger.store.now_iso", side_effect=seeder.now_iso), \
                 patch("factonio.ledger.store.secrets.token_hex", side_effect=lambda n: rng.randbytes(n).hex()):
             seed_workstreams(seeder, count)

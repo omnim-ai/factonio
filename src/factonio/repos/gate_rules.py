@@ -35,7 +35,7 @@ BLOCKER_CATEGORIES: tuple[str, ...] = (
     "human_approval",
     "ci_pending",
 )
-# Read-only mapping for historical `trail.db` rows written before the category rename.
+# Read-only mapping for receipts using pre-rename categories.
 _LEGACY_TIER_TO_CATEGORY: dict[Any, str] = {
     1: "conflicts", "tier_1": "conflicts",
     2: "review_threads", "tier_2": "review_threads",

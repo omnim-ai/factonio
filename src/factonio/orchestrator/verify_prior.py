@@ -1,19 +1,17 @@
 """Read-only inputs of a new Code Check / Behavior Check Card: its lane's ``## Prior Findings`` and, apart from them,
 its ``## Prior Review History``, the repeat-Build public-surface rule and the recurring non-code findings that refuse
-Verify (kanban.db and trail.db reads only; the rules live in `verification.findings_ledger` and
+Verify (board and ledger reads only; the rules live in `verification.findings_ledger` and
 `verification.review_correction`)."""
 
 from __future__ import annotations
 
-import sqlite3
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..trail.decisions import query_decisions_in_append_order
 from ..verification.findings_ledger import (
-    REPRO_CONTRACT_STAMP, VERIFICATION_FIX, build_findings_ledger,
-    non_code_recurrences, prior_findings, recorded_findings, render_prior_findings,
-    requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section,
+    REPRO_CONTRACT_STAMP, build_findings_ledger,
+    non_code_recurrences, resolved_recurrences, prior_findings, recorded_findings, render_prior_findings,
+    requires_repro_detail, review_reports, surface_rule_section,
     verdict_report_section,
 )
 from ..verification.review_correction import (
@@ -80,8 +78,8 @@ def lane_body(inputs: dict[str, Any], lane: str, header_body: Callable[[str], st
 
 def guard_recurrences(workstream: str, board: Optional[str], unit: Optional[str]) -> None:
     """Refuse Verify (``ValueError``) while a non-code finding of ``unit`` recurred (`non_code_recurrences`) with no
-    ``verification_fix`` row resolving that exact ``F@C`` token. Read-only, so it runs before Mechanical
-    Verification: a refusal leaves no receipt, Card or trail row. Unreadable stores refuse too (fail closed)."""
+    recorded ``verification_fix`` resolving that exact ``F@C`` token. Read-only, so it runs before Mechanical
+    Verification: a refusal leaves no receipt, Card or event. Unreadable stores refuse too (fail closed)."""
     status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
     if status == "unreadable":
         raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; recurring findings cannot be checked.")
@@ -91,15 +89,8 @@ def guard_recurrences(workstream: str, board: Optional[str], unit: Optional[str]
     events = read(workstream)
     groups = builds(events)
     tasks = check_inputs(reviews(events), groups, review_inputs(groups, tasks))
-    tokens = non_code_recurrences(tasks, runs, unit=unit)
-    if not tokens:
-        return
-    try:
-        rows = query_decisions_in_append_order((VERIFICATION_FIX,), workstream=workstream)
-    except (sqlite3.Error, OSError, ValueError):
-        raise ValueError(f"{unit_label(unit)}: trail.db is unreadable; recurring findings cannot be checked.") from None
-    resolved = resolved_recurrences(rows, unit)
-    unresolved = [t for t in tokens if t not in resolved]
+    resolved = resolved_recurrences([e.data for e in events if e.type == "observation.recorded"], unit)
+    unresolved = [t for t in non_code_recurrences(tasks, runs, unit=unit) if t not in resolved]
     if unresolved:
         raise ValueError(
             f"{unit_label(unit)}: non-code findings recurred with no fix record: {', '.join(unresolved)}. Fix the "

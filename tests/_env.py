@@ -138,7 +138,7 @@ def _adapter_gh(args: list[str], **kwargs: Any) -> Any:
 @contextlib.contextmanager
 def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fresh: bool = False) -> Iterator[Path]:
     """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given) with isolated Kanban env vars: a home
-    whose empty `trail.db` exists (Trail writers append only to an existing one; only Workstream start creates it),
+    whose empty `ledger.db` exists and no old `trail.db`, as after the switch,
     with ``stores`` an installed one whose empty `kanban.db` exists too (Factonio creates a Card only on both), or with
     ``fresh`` a fresh install with neither store."""
     with tempfile.TemporaryDirectory(prefix="factonio-test-home-", dir=root) as tmp:
@@ -198,7 +198,7 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
                 if stores:
                     init_land_stores()
                 elif not fresh:
-                    init_trail_store()
+                    init_ledger_store()
                 yield home
         finally:
             for turn in [t for t in threading.enumerate() if t.name == "factonio-actions"]:
@@ -213,26 +213,26 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
                     os.environ[k] = v
 
 
-def init_trail_store(db_path: Path | None = None, *, absent: bool = False) -> Path:
-    """Create the active home's (or ``db_path``'s) empty `trail.db` (schema only), as Workstream start does on a
-    fresh install, and return its path; an existing store is left as it is, unless ``absent`` (nothing before created
-    one) makes it an ``AssertionError``."""
-    from factonio.trail.store import connect, resolve_db_path
+def init_ledger_store(*, absent: bool = False) -> Path:
+    """Create the active home's empty `ledger.db`, as Workstream start does on a fresh install, and return its path; an
+    existing one is left as it is, unless ``absent`` (nothing before created one) makes it an ``AssertionError``."""
+    from factonio import ledger
+    from factonio.ledger.store import ledger_path
 
-    path = resolve_db_path(db_path)
+    path = ledger_path()
     if absent and os.path.lexists(path):
         raise AssertionError(f"{path.name} already exists: a read or refused write created it")
-    connect(db_path, create=True).close()
+    ledger.append("factory", lambda _: [])
     return path
 
 
 def init_land_stores() -> None:
-    """Create the active home's empty `kanban.db` and `trail.db` (schemas only)."""
+    """Create the active home's empty `kanban.db` and `ledger.db` (schemas only)."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     with connect_closing():
         pass
-    init_trail_store()
+    init_ledger_store()
 
 
 def record_start(stream: str, repository: str | None = None, *, define: str | None = None) -> None:

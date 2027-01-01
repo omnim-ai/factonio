@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -48,7 +48,7 @@ GREEN_GATE: dict[str, Any] = {
     "ok": True, "head_sha": SHA, "checks": {"passed": ["lint", "test"], "failed": [], "pending": []},
     "head_rollup_state": "SUCCESS", "approval_gates": [], "review_automation_running": False,
 }
-# Legacy script/cleanliness fields a historical schema-v1 `trail.db` receipt may still carry.
+# Legacy script/cleanliness fields a historical schema-v1 receipt may still carry.
 LEGACY_MECHANICAL_CHECKS = {"scripts_ok": True, "repo_clean": True, "scripts_run": 2, "scripts_passed": 2}
 SKIPPED_MECHANICAL_CHECKS = {"status": "skipped", "ran": False, "ok": True}
 
@@ -477,9 +477,8 @@ class TestHistoricalReceiptReadCompat(unittest.TestCase):
         self.assertEqual(fv.mechanical_verify_blocking_reasons(r), ([], []))
         mode = fv.derive_fast_path_from_receipt(r, rigor="standard")
         self.assertEqual((mode["diff_mode"], mode["exploratory_checks_required"]), ("fast_path", False))
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            _log(trail, db, r)
+        with isolated_hermes_home(stores=True):
+            _log(r)
             from factonio import ledger
             [gate] = trail.check_summaries(["t1"], histories=ledger.histories("observation.recorded"))["t1"]
         self.assertEqual((gate["status"], gate["ok"], gate["mechanical_checks"], gate["scenario_symptom_error_count"]),
@@ -506,14 +505,11 @@ class TestHistoricalReceiptReadCompat(unittest.TestCase):
 
 
 class TestMechanicalChecksFailClosedPersisted(unittest.TestCase):
-    """The same invariants after a real SQLite `trail.db` round trip (log -> find -> validate / derive)."""
+    """The same invariants after a real `ledger.db` round trip (log -> find -> validate / derive)."""
 
     def _reuse(self, receipt: dict[str, Any], pr_number: int = 7) -> tuple[bool, dict[str, Any]]:
-        from factonio import trail
-
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            _log(trail, db, receipt)
+        with isolated_hermes_home(stores=True):
+            _log(receipt)
             from factonio.ledger import checks
             found = checks.latest(checks.all_runs(), "acme/sample", pr_number, SHA).get(("t1", None))
         self.assertIsNotNone(found)
@@ -556,11 +552,8 @@ class TestMechanicalChecksFailClosedPersisted(unittest.TestCase):
 
     def test_boolean_pr_number_is_not_reusable(self):
         forged = {**copy.deepcopy(_receipt(pr_number=1)), "pr_number": True}
-        from factonio import trail
-
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            _log(trail, db, forged)
+        with isolated_hermes_home(stores=True):
+            _log(forged)
             from factonio.ledger import checks
             self.assertFalse(checks.latest(checks.all_runs(), "acme/sample", 1, SHA))
             self.assertFalse(fv.validate_mechanical_verify_receipt(checks.all_runs()[0].data["receipt"], target_mode="pr",
@@ -694,7 +687,7 @@ class TestGateVerifyOnCiRegistry(unittest.TestCase):
             self.assertNotIn("gate_verify_on_ci", _store(home)["acme-sample"])
 
 
-def _log(trail: Any, db: Path, receipt: dict[str, Any], **kw: Any) -> dict[str, Any]:
+def _log(receipt: dict[str, Any], **kw: Any) -> dict[str, Any]:
     from tests._repo_fixtures import seed_checks
     return seed_checks(kw.get("workstream", "t1"), receipt, repo_slug=kw.get("repo_slug", "acme-sample"),
                        card_id=kw.get("card_id", ""), why=kw.get("why", "Mechanical Verification on the exact head"))
@@ -707,7 +700,7 @@ class TestRecordedChecks(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             self.assertEqual(checks.all_runs(), [])
-            self.assertFalse((home / "trail.db").exists())
+            self.assertEqual([p.name for p in (home / "plugin-data/factonio").glob("*.db")], ["ledger.db"])
             older = seed_checks("t1", _receipt())
             newest = seed_checks("t1", _receipt(public_errors=["lint failed"]))
             seed_checks("t1", _receipt(pr_number=8))
@@ -732,7 +725,7 @@ class TestRecordedChecks(unittest.TestCase):
         from tests._repo_fixtures import seed_checks
 
         facts = FindingFacts(repo={"repo": "acme/sample", "slug": "acme-sample"}, workstream="t2", unit=None, tasks=[], runs={}, rounds=[],
-                             reviewers={}, identities={}, ledger={}, restricted_names=[])
+                             reviewers={}, ledger={}, restricted_names=[])
         with isolated_hermes_home(stores=True):
             run = seed_checks("t1", _receipt())
             self.assertEqual([(r["id"], r["evidence"]["pr_number"], r["evidence"]["base_branch"]) for r in base_records(facts)],
@@ -776,16 +769,17 @@ class TestRecordedChecks(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
             from factonio import ledger
+            before = ledger.ledger_path().read_bytes()
             self.assertEqual(trail.check_summaries(["t1"], histories={}), {"t1": []})
-            self.assertFalse(db.exists())
-            _log(trail, db, _receipt(public_errors=["lint"]))
-            newest_pr = _log(trail, db, _receipt())
+            self.assertEqual(ledger.ledger_path().read_bytes(), before)
+            self.assertEqual(list((home / "plugin-data/factonio").glob("*.db")), [ledger.ledger_path()])
+            _log(_receipt(public_errors=["lint"]))
+            newest_pr = _log(_receipt())
             local = _receipt(target_mode="local", pr_number=None, branch="holdout-branch", base_branch="main",
                              ci_gate=_ci(mode="local"))
-            _log(trail, db, local)
-            _log(trail, db, {"status": "pass", "target_mode": "pr", "pr_number": 9})
+            _log(local)
+            _log({"status": "pass", "target_mode": "pr", "pr_number": 9})
             histories = ledger.histories("observation.recorded")
             histories["holdout-workstream"] = histories["t1"]
             out = trail.check_summaries(["t1", "t2", "holdout-workstream", "", None], histories=histories)
@@ -825,22 +819,21 @@ class TestTrailAuditSemantics(unittest.TestCase):
     def test_blocking_receipt_is_not_enacting_loosening_and_escalates_until_pass(self):
         from factonio import trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            blocked = _log(trail, db, _receipt(gate_loosening={"checked": True, "loosened": True,
+        with isolated_hermes_home(stores=True):
+            blocked = _log(_receipt(gate_loosening={"checked": True, "loosened": True,
                                                                "findings": ["skip_test added"]}),
                            why="Mechanical Verification blocked the PR: gate_loosening / skip_test detected")
-            pending = _log(trail, db, _receipt(ci_gate=_ci("always", pr_gate_result=_gate(
+            pending = _log(_receipt(ci_gate=_ci("always", pr_gate_result=_gate(
                 review_automation_running=True))), why="CI pending; skip_gate")
             self.assertEqual((blocked["result"], pending["result"]), ("fail", "pending"))
-            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
+            audit = trail.audit_trail_evidence(workstream="t1")
             self.assertEqual(self._kinds(audit, blocked["id"]), ["unclosed_escalation"])
             self.assertEqual(self._kinds(audit, pending["id"]), [])
             attention = trail.trail_payload(workstream="t1", signal="attention")["decisions"]
             self.assertIn(blocked["id"], [r["id"] for r in attention])
 
-            passed = _log(trail, db, _receipt())
-            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
+            passed = _log(_receipt())
+            audit = trail.audit_trail_evidence(workstream="t1")
             self.assertEqual(self._kinds(audit, blocked["id"]), [])
             self.assertEqual(self._kinds(audit, passed["id"]), [])
             attention = [r["id"] for r in trail.trail_payload(workstream="t1", signal="attention")["decisions"]]
@@ -850,36 +843,33 @@ class TestTrailAuditSemantics(unittest.TestCase):
     def test_truthy_override_key_is_still_flagged(self):
         from factonio import trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            row = _log(trail, db, {**_receipt(public_errors=["x"]), "skip_gate": True})
-            self.assertIn("gate_loosening", self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]))
+        with isolated_hermes_home(stores=True):
+            row = _log({**_receipt(public_errors=["x"]), "skip_gate": True})
+            self.assertIn("gate_loosening", self._kinds(trail.audit_trail_evidence(workstream="t1"), row["id"]))
 
     def test_fail_result_escalates_for_any_decision(self):
         from factonio import trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            row = trail.log_decision("verify_diff", workstream="t1", phase="verify", why="diff rejected",
-                                     evidence={"pr_number": 5}, result="fail", db_path=db)
+        from tests._landing import landing
+        from tests._repo_fixtures import seed_checks
+        with isolated_hermes_home(stores=True):
+            row = seed_checks("t1", {"pr_number": 5, "status": "fail"})
             self.assertIn("unclosed_escalation",
-                          self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]))
-            trail.log_decision("land_change", workstream="t1", phase="merge", why="merged", evidence={"change_id": 5},
-                               result="merged", db_path=db)
-            self.assertEqual(self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]), [])
+                          self._kinds(trail.audit_trail_evidence(workstream="t1"), row["id"]))
+            landing(workstream="t1", repo_slug="acme-sample", evidence={"change_id": 5}, result="merged")
+            self.assertEqual(self._kinds(trail.audit_trail_evidence(workstream="t1"), row["id"]), [])
 
 
 class TestTrailAuditGateLooseningOverrides(unittest.TestCase):
-    """Only a receipt's structured, non-enacting `gate_loosening` check result is exempt (persisted trail.db)."""
+    """Only a receipt's structured, non-enacting `gate_loosening` check result is exempt (persisted ledger.db)."""
 
     def _audit_kinds(self, receipt: dict[str, Any], result: str) -> list[str]:
         from factonio import trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            _log(trail, db, {**receipt, "status": result})
+        with isolated_hermes_home(stores=True):
+            _log({**receipt, "status": result})
             row = _receipt_rows("t1")[0]
-            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
+            audit = trail.audit_trail_evidence(workstream="t1")
         return [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]]
 
     def test_scalar_truthy_override_is_flagged_on_every_result(self):
@@ -915,17 +905,19 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
     def _unclosed(self, failing: dict[str, Any], resolving: dict[str, Any], **resolve_kw: Any) -> bool:
         from factonio import trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            row = _log(trail, db, failing)
+        with isolated_hermes_home(stores=True):
+            row = _log(failing)
             self.assertEqual(row["result"], "fail")
             kw: dict[str, Any] = {"workstream": "t1", "repo_slug": "acme-sample", "phase": "verify", "why": "resolved"}
             kw.update(resolve_kw)
-            if "decision" in kw:
-                trail.log_decision(kw.pop("decision"), evidence=resolving, result=kw.pop("result"), db_path=db, **kw)
+            if kw.get("decision") == "land_change":
+                from tests._landing import landing
+                landing(workstream=kw["workstream"], repo_slug=kw["repo_slug"], evidence=resolving, result=kw["result"])
+            elif "decision" in kw:
+                trail.log_decision(kw.pop("decision"), evidence=resolving, result=kw.pop("result"), **kw)
             else:
-                _log(trail, db, {"status": "pass", **resolving}, **kw)
-            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
+                _log({"status": "pass", **resolving}, **kw)
+            audit = trail.audit_trail_evidence(workstream="t1")
         return "unclosed_escalation" in [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]]
 
     def _local(self, branch: str, base: str = "main", **over: Any) -> dict[str, Any]:
@@ -947,11 +939,10 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
         failing = _receipt(public_errors=["lint failed"])
         from factonio import trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            row = _log(trail, db, failing, card_id="c1")
-            _log(trail, db, _receipt(pr_number=8), card_id="c1")
-            kinds = [f["kind"] for f in trail.audit_trail_evidence(workstream="t1", db_path=db)["findings"]
+        with isolated_hermes_home(stores=True):
+            row = _log(failing, card_id="c1")
+            _log(_receipt(pr_number=8), card_id="c1")
+            kinds = [f["kind"] for f in trail.audit_trail_evidence(workstream="t1")["findings"]
                      if f["decision_id"] == row["id"]]
         self.assertIn("unclosed_escalation", kinds)
 
@@ -967,17 +958,14 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
         self.assertTrue(self._unclosed(failing | {"status": "fail"}, {"pr_number": 8}))
         from factonio import trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            row = trail.log_decision("verify_diff", workstream="t1", repo_slug="acme-sample", phase="verify", why="x",
-                                     evidence=failing, result="fail", card_id="c1", db_path=db)
-            trail.log_decision("verify_diff", workstream="t1", repo_slug="acme-sample", phase="verify", why="y",
-                               evidence={"verdict": "pass"}, result="pass", card_id="c2", db_path=db)
-            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
+        from tests._repo_fixtures import seed_checks
+        with isolated_hermes_home(stores=True):
+            row = seed_checks("t1", {**failing, "status": "fail"}, card_id="c1")
+            seed_checks("t1", {"status": "pass"}, card_id="c2")
+            audit = trail.audit_trail_evidence(workstream="t1")
             self.assertIn(row["id"], [f["decision_id"] for f in audit["findings"]])
-            trail.log_decision("verify_diff", workstream="t1", repo_slug="acme-sample", phase="verify", why="z",
-                               evidence={"verdict": "pass"}, result="pass", card_id="c1", db_path=db)
-            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
+            seed_checks("t1", {"status": "pass"}, card_id="c1")
+            audit = trail.audit_trail_evidence(workstream="t1")
             self.assertNotIn("unclosed_escalation",
                              [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]])
 

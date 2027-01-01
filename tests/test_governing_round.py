@@ -64,8 +64,8 @@ def _clock(step: int) -> Iterator[None]:
     """The system clock set ``step`` seconds off, for the board and the Decision Trail."""
     real = time.time
     with mock.patch("time.time", lambda: real() + step), mock.patch(
-            "factonio.trail.decisions.now_iso", lambda: datetime.fromtimestamp(time.time(), timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ")):
+            "factonio.ledger.store.now_iso", lambda: datetime.fromtimestamp(time.time(), timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.000000Z")):
         yield
 
 
@@ -94,15 +94,18 @@ def _pair(workstream: str, unit: Optional[str], code: Optional[str] = "pass", be
 
 
 def _rows() -> list[dict[str, Any]]:
-    from factonio.trail import query_decisions_in_append_order
-
-    return query_decisions_in_append_order(("spawn_verify",), workstream=None)
+    from factonio import ledger
+    return sorted((dict(id=e.data["round_id"], event=e.id, workstream=e.stream, evidence=e.data, seq=e.seq)
+                   for events in ledger.histories("round.opened").values() for e in events if e.type == "round.opened"),
+                  key=lambda r: r["seq"])
 
 
 def _supersede(decision_id: str) -> None:
     from factonio import trail
 
-    trail.log_decision("note", why="correction", supersedes_id=decision_id)
+    row = next(r for r in _rows() if r["id"] == decision_id)
+    with unittest.TestCase().assertRaisesRegex(ValueError, "system events are reserved"):
+        trail.log_decision("note", workstream=row["workstream"], why="correction", supersedes_id=row["event"])
 
 
 def _cli_help(command: str) -> str:

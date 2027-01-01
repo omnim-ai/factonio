@@ -19,7 +19,7 @@ from ..foundation.registries import FORGE_REGISTRY
 from .forge import repo_forge_id, repo_identity
 from .git_ops import gh_api_args, gh_call_kwargs, is_local_only_repo, local_only_error, repo_host
 from ..foundation.git_cli import run_gh
-from ..trail import record_transition
+from .. import ledger
 from ..foundation.validators import normalize_repo
 from ..foundation.vocabulary import FIX_VERDICTS as FIX_VERDICTS  # public re-export
 from ..foundation.vocabulary import TRIAGE_ACTIONS as TRIAGE_ACTIONS  # public re-export
@@ -581,7 +581,7 @@ def triage_repo_issues(
     `issues_truncated` / `pr_dedup_truncated` are set and no issue is automated.
 
     Never mutates GitHub, Kanban, or the repository; the only write is one `issue_intake_triage` row in
-    `trail.db` (issue numbers and counts only, never issue text) when `record_trail` is true.
+    the ledger (issue numbers and counts only, never issue text) when `record_trail` is true.
     """
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("limit must be a positive integer")
@@ -676,18 +676,8 @@ def triage_repo_issues(
         "trail_decision_id": None,
     }
     if record_trail:
-        row = record_transition(
-            "issue_intake_triage",
-            workstream=workstream or "",
-            repo_slug=slug,
-            phase="intake",
-            card_id=card_id,
-            actor=actor,
-            why=(
-                f"Read-only issue intake triage of {len(results)} issue(s): "
-                f"{len(summary['stop_the_line'])} stop-the-line, {len(summary['actionable'])} actionable."
-            ),
-            evidence={
+        facts = {
+                "kind": "issue_intake_triage", "card_id": card_id,
                 "repo": full,
                 "issue_numbers": [r["number"] for r in results],
                 "counts": summary["counts"],
@@ -696,11 +686,9 @@ def triage_repo_issues(
                 "verify_existing_fix": by_disposition["verify_existing_fix"],
                 "issues_truncated": issues_truncated,
                 "pr_dedup_truncated": pr_dedup_truncated,
-                "command": "hermes factonio issues " + full + (f" --issue {issue_number}" if issue_number else ""),
-            },
-            result="stop_the_line" if summary["stop_the_line"] else ("actionable" if summary["actionable"] else "no_action"),
-        )
-        payload["trail_decision_id"] = (row or {}).get("id")
+        }
+        payload["trail_decision_id"] = ledger.append(workstream or "factory", lambda _: [
+            ledger.New("observation.recorded", "system", facts)])[0].id
     return payload
 
 
@@ -732,25 +720,10 @@ def verify_existing_fix(
                 slug = normalize_repo(str(repo))[1]
             except ValueError:
                 slug = None  # never record an unvalidated repository name
-        row = record_transition(
-            "issue_intake_verify_fix",
-            workstream=workstream or "",
-            repo_slug=slug,
-            phase="intake",
-            card_id=card_id,
-            actor=actor,
-            why=f"verify-existing-fix on PR #{res['pr_number']} at {res['head_sha'][:12]}: {res['verdict']}.",
-            evidence={
-                "pr_number": res["pr_number"],
-                "head_sha": res["head_sha"],
-                "base_sha": res["base_sha"],
-                "base_sha_source": res["base_sha_source"],
-                "issue_number": issue_number,
-                "verdict": res["verdict"],
-                "before": {k: res["before"][k] for k in ("reproduced_count", "not_reproduced_count", "independent_runs")},
-                "after": {k: res["after"][k] for k in ("reproduced_count", "not_reproduced_count", "independent_runs")},
-            },
-            result=res["verdict"],
-        )
-        out["trail_decision_id"] = (row or {}).get("id")
+        facts = dict(kind="issue_intake_verify_fix", repo=slug, card_id=card_id, issue_number=issue_number,
+                     **{k: res[k] for k in ("pr_number", "head_sha", "base_sha", "base_sha_source", "verdict")})
+        for side in ("before", "after"):
+            facts[side] = {k: res[side][k] for k in ("reproduced_count", "not_reproduced_count", "independent_runs")}
+        out["trail_decision_id"] = ledger.append(workstream or "factory", lambda _: [
+            ledger.New("observation.recorded", "system", facts)])[0].id
     return out

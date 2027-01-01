@@ -96,8 +96,7 @@ def _failing(skill: str, exc: BaseException) -> Any:
 
 @contextlib.contextmanager
 def _unwritable_trail(path: Path, damage: str) -> Iterator[None]:
-    """`trail.db` readable but taking no write: mode 0444, or another writer's lock held past a short busy wait."""
-    from factonio import trail
+    """`ledger.db` readable but taking no write: mode 0444, or another writer's lock held past a short busy wait."""
 
     if damage == "mode0444":
         path.chmod(0o444)
@@ -111,7 +110,7 @@ def _unwritable_trail(path: Path, damage: str) -> Iterator[None]:
     holder = sqlite3.connect(str(path))
     holder.execute("BEGIN IMMEDIATE")
     try:
-        with mock.patch.multiple(trail, _BUSY_TIMEOUT_MS=50, _RETRY_ATTEMPTS=1, _DURABLE_DEADLINE_S=0.5):
+        with mock.patch("factonio.ledger.store._WAIT", 0.05):
             yield
     finally:
         holder.rollback()
@@ -137,6 +136,7 @@ def _commit_denied(store: str = "ledger.db") -> Iterator[None]:
         yield
 
 
+from factonio import ledger  # noqa: E402
 from tests._repo_fixtures import owner_terminal as _owner_cli  # noqa: E402
 
 
@@ -174,7 +174,6 @@ class TestPauseStateUnknown(unittest.TestCase):
 
     def test_a_missing_unreadable_or_corrupt_trail(self):
         """UC9, UC10, UC11: the Trail is never created and its mode and bytes stay as they were."""
-        from factonio import trail
         from factonio.orchestrator import pause_actions as A
 
         damages = ["missing", "garbage", "truncated"] + ([] if os.geteuid() == 0 else ["mode000"])
@@ -184,7 +183,7 @@ class TestPauseStateUnknown(unittest.TestCase):
                 with _board() as conn:
                     _create(conn, "[build] queued")
                 A.pause_workstream(WS)
-                path = trail.trail_db_path()
+                path = ledger.ledger_path()
                 if damage == "missing":
                     path.unlink()
                 elif damage == "mode000":
@@ -211,7 +210,7 @@ class TestPauseStateUnknown(unittest.TestCase):
             with _board() as conn:
                 _create(conn, "[build] other workstream", ws=OTHER)
                 kb.create_task(conn, title="[build] lost history", assignee="factonio", tenant=WS)
-            self._assert_unknown_everywhere(entry, WS, trail.trail_db_path(), start=False)
+            self._assert_unknown_everywhere(entry, WS, ledger.ledger_path(), start=False)
             self.assertEqual(trail.query_decisions(workstream=WS, limit=10), [])
             self.assertTrue(A.pause_workstream(OTHER)["ok"])
 
@@ -221,7 +220,6 @@ class TestPauseStateUnknown(unittest.TestCase):
         owner repairs it: their own pause finishes the interrupted one, an agent's does not."""
         from hermes_cli import kanban_db as kb
 
-        from factonio import trail
         from factonio.foundation.store_kanban import CardStateUnknown
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A, spawn_build_card
@@ -237,7 +235,7 @@ class TestPauseStateUnknown(unittest.TestCase):
             [hold] = _open_holds()
             self.assertIn(hold, str(refused.exception))
             self.assertEqual((refused.exception.workstream, _rows("pause_workstream")), (WS, []))
-            self._assert_unknown_everywhere(entry, WS, trail.trail_db_path(), start=False, pauser="orchestrator")
+            self._assert_unknown_everywhere(entry, WS, ledger.ledger_path(), start=False, pauser="orchestrator")
             with self.assertRaisesRegex(CardStateUnknown, "open pause hold Card"):
                 spawn_build_card(entry["slug"], WS, "u", "body")
             self.assertTrue(A.pause_workstream(WS)["paused"])
@@ -281,25 +279,25 @@ class TestPauseStateUnknown(unittest.TestCase):
         owner = not in_worker_context()
         with _hermes() as h:
             seed = ("from hermes_cli import kanban_db as kb\nfrom hermes_cli.kanban_db_connect import connect_closing\n"
-                    "from factonio import trail\nfrom factonio.trail.store import connect\n"
-                    "connect(create=True).close()\n"
-                    "trail.log_decision('start_workstream', workstream='acme-ws', phase='build', result='spawned')\n"
+                    "from factonio import ledger\n"
+                    "ledger.append('acme-ws', lambda _: [ledger.New('note.recorded','owner',{'text':'seed'})])\n"
                     "with connect_closing() as c:\n"
                     "    kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws')\n")
             subprocess.run([sys.executable, "-c", seed], env=h.env(), check=True, timeout=CLI_TIMEOUT)
             argvs: list[tuple[str, ...]] = [
                 ("verify", h.slug, "--workstream", "acme-ws", "--branch", "feat", "--head-sha", "a" * 40),
                 *([("pause", "acme-ws"), ("resume", "acme-ws")] if owner else [])]
-            trail_db = h.data / "trail.db"
+            trail_db = h.data / "ledger.db"
             trail_db.unlink()
-            self._cli_refuses(h, argvs, "trail.db is missing")
+            self._cli_refuses(h, argvs, "ledger is missing")
             self.assertFalse(os.path.lexists(trail_db))
             trail_db.write_bytes(b"not a database" * 100)
-            self._cli_refuses(h, argvs, "trail.db is corrupt")
+            trail_db.chmod(0o600)
+            self._cli_refuses(h, argvs, "The event ledger is corrupt")
             self.assertEqual(trail_db.read_bytes(), b"not a database" * 100)
 
     def test_every_pause_and_resume_branch_refuses_an_unwritable_trail_before_touching_the_board(self):
-        """Regression (Code Check rejects t_dfbc4565, t_b89e602d): pause and resume check that `trail.db` takes a
+        """Regression (Code Check rejects t_dfbc4565, t_b89e602d): pause and resume check that `ledger.db` takes a
         write before reading any state, so a readable Trail that takes no write (mode 0444, or a write lock that
         does not clear) refuses every branch through the real command dispatch with the structured ``state_unknown``
         result and exit 1; the board, its holds and the Trail stay exactly as they were."""
@@ -343,7 +341,7 @@ class TestPauseStateUnknown(unittest.TestCase):
                     with _board() as conn:
                         before = (list(conn.iterdump()), _open_holds(), trail.query_decisions(limit=500))
                     out = io.StringIO()
-                    with _unwritable_trail(trail.trail_db_path(), damage), \
+                    with _unwritable_trail(ledger.ledger_path(), damage), \
                             mock.patch("factonio.orchestrator.pause_owner.in_worker_context", return_value=False), \
                             contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), _owner_cli(), \
                             self.assertRaises(SystemExit) as caught:
@@ -351,7 +349,8 @@ class TestPauseStateUnknown(unittest.TestCase):
                     res = json.loads(out.getvalue())
                     self.assertEqual((caught.exception.code, res["ok"], res["blocked_by"], res["workstream"]),
                                      (1, False, "state_unknown", ws), res)
-                    self.assertIn("state_unknown: the Decision Trail trail.db is unreadable", res["error"])
+                    self.assertIn("state_unknown: Check ledger file permissions" if damage == "mode0444"
+                                  else "state_unknown: The event ledger is busy", res["error"])
                     with _board() as conn:
                         after = (list(conn.iterdump()), _open_holds(), trail.query_decisions(limit=500))
                     self.assertEqual(after, before)
@@ -363,7 +362,6 @@ class TestPauseStateUnknown(unittest.TestCase):
         import argparse
         import io
 
-        from factonio import trail
         from factonio.entrypoints.commands import handle_cli, setup_parser
 
         if os.geteuid() == 0:
@@ -373,7 +371,7 @@ class TestPauseStateUnknown(unittest.TestCase):
         with _paused_finished_feature():
             with _board() as conn:
                 _create(conn, "[build] other queued", ws=OTHER)
-            with _unwritable_trail(trail.trail_db_path(), "mode0444"), \
+            with _unwritable_trail(ledger.ledger_path(), "mode0444"), \
                     mock.patch("factonio.orchestrator.pause_owner.in_worker_context", return_value=False):
                 for argv in (("pause", OTHER), ("resume", WS)):
                     for fmt in (("--json",), ()):
@@ -383,7 +381,7 @@ class TestPauseStateUnknown(unittest.TestCase):
                                     self.assertRaises(SystemExit) as caught:
                                 handle_cli(parser.parse_args([*argv, *fmt]), PLUGIN_ROOT)
                             self.assertEqual(caught.exception.code, 1)
-                            self.assertIn("state_unknown: the Decision Trail trail.db is unreadable",
+                            self.assertIn("state_unknown: Check ledger file permissions",
                                           (out if fmt else err).getvalue())
                             if fmt:
                                 res = json.loads(out.getvalue())
@@ -411,7 +409,7 @@ class TestPauseStateUnknown(unittest.TestCase):
 
 @contextlib.contextmanager
 def _damaged_trail(path: Path, damage: str) -> Iterator[None]:
-    """`_unwritable_trail`, or ``corrupt``: non-SQLite bytes in place of `trail.db`, restored afterwards."""
+    """`_unwritable_trail`, or ``corrupt``: non-SQLite bytes in place of `ledger.db`, restored afterwards."""
     if damage != "corrupt":
         with _unwritable_trail(path, damage):
             yield
@@ -425,14 +423,13 @@ def _damaged_trail(path: Path, damage: str) -> Iterator[None]:
 
 
 class TestTrailFaultsRefuseEveryCardCreatingCommand(unittest.TestCase):
-    """Regression (Code Check reject t_65922269): a read-only, locked or corrupt `trail.db` refuses every
+    """Regression (Code Check reject t_65922269): a read-only, locked or corrupt `ledger.db` refuses every
     Card-creating command through its real entry point (CLI dispatch, or the agent tool wrapper) with the structured
     ``state_unknown`` refusal naming the Trail, exit 1, no escaped exception and no Card."""
 
     def test_every_card_creating_command_refuses_on_a_damaged_trail(self):
         import argparse
 
-        from factonio import trail
         from factonio.entrypoints.agent_tools import TOOL_SPECS, _json_tool_handler
         from factonio.entrypoints.commands import handle_cli, setup_parser
 
@@ -456,7 +453,7 @@ class TestTrailFaultsRefuseEveryCardCreatingCommand(unittest.TestCase):
             tool_args = {"build": ("factonio_spawn_build", {"repo": slug, "workstream": OTHER, "title": "u",
                                                              "body": "b"}),
                          "design": ("factonio_spawn_design", {"repo": slug, "workstream": OTHER})}
-            path = trail.trail_db_path()
+            path = ledger.ledger_path()
             for damage in ("mode0444", "locked", "corrupt"):
                 before = _count()
                 with _damaged_trail(path, damage):
@@ -468,7 +465,7 @@ class TestTrailFaultsRefuseEveryCardCreatingCommand(unittest.TestCase):
                         with self.subTest(damage=damage, command=name):
                             res = json.loads(tools[tool](args))
                             self.assertEqual((res["ok"], res.get("blocked_by")), (False, "state_unknown"), res)
-                            self.assertIn("trail.db", res["error"])
+                            self.assertIn("ledger", res["error"])
                     self.assertEqual(_count(), before, damage)
 
     def _assert_cli_refusal(self, handle_cli: Any, parser: Any, argv: list[str], as_json: bool) -> None:
@@ -482,7 +479,7 @@ class TestTrailFaultsRefuseEveryCardCreatingCommand(unittest.TestCase):
         self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
         text = (out if as_json else err).getvalue()
         self.assertIn("state_unknown", text)
-        self.assertIn("trail.db", text)
+        self.assertIn("ledger", text)
         if as_json:
             res = json.loads(out.getvalue())
             self.assertEqual((res["ok"], res.get("blocked_by")), (False, "state_unknown"), res)
@@ -567,23 +564,22 @@ class TestResumeIncomplete(unittest.TestCase):
         """Regression (Behavior Check reject t_494c8c36, owner decision d_a94f36af5537): resume commits its row
         before it creates or releases anything. A Trail that denies the row's commit, is locked or read-only at the
         append refuses ``state_unknown`` with the hold open, no Card created and no row; the next resume finishes."""
-        from factonio import trail
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_resume as R
         from factonio.orchestrator import pause_owner as O
 
         for damage in ("commit", "locked") + (() if os.geteuid() == 0 else ("mode0444",)):
             with self.subTest(damage=damage), _paused_finished_feature() as ctx, contextlib.ExitStack() as faults:
-                real, holds = O.board_claim, _open_holds()
+                real, holds = O.host_bindings.record_command, _open_holds()
 
                 def append(*args: Any, _damage: str = damage, _faults: Any = faults, _real: Any = real,
                            **kw: Any) -> Any:
                     _faults.enter_context(_commit_denied() if _damage == "commit"
-                                          else _unwritable_trail(trail.trail_db_path(), _damage))
+                                          else _unwritable_trail(ledger.ledger_path(), _damage))
                     return _real(*args, **kw)
 
-                with mock.patch("factonio.orchestrator.pause_owner.board_claim", side_effect=append), \
-                        self.assertRaisesRegex(StateUnknown, "ledger" if damage == "commit" else "state_unknown: .*trail.db"):
+                with mock.patch("factonio.orchestrator.pause_owner.host_bindings.record_command", side_effect=append), \
+                        self.assertRaisesRegex(StateUnknown, "ledger" if damage == "commit" else "state_unknown: .*ledger"):
                     R.resume_workstream(WS)
                 faults.close()
                 self.assertEqual((_open_holds(), _verify_cards(), _rows("resume_workstream")), (holds, [], []))
@@ -939,16 +935,13 @@ class TestNoAutomaticRecovery(unittest.TestCase):
 
 
 def _trail_refuses() -> Any:
-    from factonio.trail.store import TrailUnavailable
-
-    return TrailUnavailable("the Decision Trail trail.db is unreadable (locked)", WS)
+    return ledger.LedgerUnavailable("The event ledger is busy.", WS)
 
 
 def _move_trail(aside: Path, *, back: bool = False) -> None:
-    """Move `trail.db` with its WAL files into ``aside`` (``back``: return them)."""
-    from factonio import trail
+    """Move `ledger.db` with its WAL files into ``aside`` (``back``: return them)."""
 
-    path = trail.trail_db_path()
+    path = ledger.ledger_path()
     aside.mkdir(exist_ok=True)
     for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
         src, dst = (aside / name, path.with_name(name)) if back else (path.with_name(name), aside / name)
@@ -1029,7 +1022,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                 blocked = _create(conn, "[define] blocked", skill="factonio:define")
                 kb.block_task(conn, blocked, reason="ask", kind="needs_input")
             before = _work_board()
-            for failure, message in ((_trail_refuses(), "the Decision Trail trail.db is unreadable"),
+            for failure, message in ((_trail_refuses(), "The event ledger is busy"),
                                      (ValueError("bad row"), "recording the pause in the ledger failed \\(bad row\\)")):
                 with self.subTest(failure=failure), mock.patch.object(A, "commit_hold", side_effect=failure), \
                         self.assertRaisesRegex(StateUnknown, f"state_unknown: {message}") as refused:
@@ -1057,11 +1050,10 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
         it and names the store that failed; once the store is restored, pause and resume both work."""
         from hermes_cli import kanban_db as kb
 
-        from factonio import trail
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A, pause_resume as R
 
-        for store, other in (("trail.db", "kanban.db"), ("kanban.db", "trail.db")):
+        for store, other in (("ledger", "kanban.db"), ("kanban.db", "ledger")):
             with self.subTest(store=store), isolated_hermes_home(stores=True) as home, \
                     contextlib.ExitStack() as faults:
                 with _board() as conn:
@@ -1072,9 +1064,9 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                 def hold_then_fail(*args: Any, _store: str = store, _faults: Any = faults, _aside: Path = aside,
                                    _real: Any = real) -> Any:
                     held = _real(*args)
-                    if _store == "trail.db":
+                    if _store == "ledger":
                         _move_trail(_aside)
-                        trail.trail_db_path().write_bytes(b"not a database" * 512)
+                        ledger.ledger_path().write_bytes(b"not a database" * 512)
                     else:
                         _faults.enter_context(mock.patch.object(
                             A, "held_ids", side_effect=sqlite3.OperationalError("disk I/O error")))
@@ -1085,8 +1077,8 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                     A.pause_workstream(WS)
                 faults.close()
                 self.assertNotIn(other, str(refused.exception))
-                if store == "trail.db":
-                    trail.trail_db_path().unlink()
+                if store == "ledger":
+                    ledger.ledger_path().unlink()
                     _move_trail(aside, back=True)
                 self.assertEqual((_work_board(), _open_holds(), _rows("pause_workstream")), (before, [], []))
                 self.assertEqual((A.pause_workstream(WS)["already_paused"], _status(queued)), (False, "todo"))
@@ -1193,7 +1185,6 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
         """Regression (Code Check reject at 070423bd): pause and resume append only to an initialized Trail; an
         empty file or a schema-less SQLite file in its place is state_unknown, gets no schema, and pause's hold
         is undone (resume's stays open, so the Workstream stays paused)."""
-        from factonio import trail
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A
         from factonio.orchestrator import pause_owner as O
@@ -1213,18 +1204,20 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                     _create(conn, "[build] queued")
                 if action == "resume":
                     A.pause_workstream(WS)
-                before, aside, real = _work_board(), home / "aside", O.board_claim
+                before, aside, real = _work_board(), home / "aside", O.host_bindings.record_command
 
                 def swap_then_append(*args: Any, _aside: Path = aside, _real: Any = real, _plant: Any = plant,
                                      **kw: Any) -> Any:
                     _move_trail(_aside)
-                    _plant(trail.trail_db_path())
+                    _plant(ledger.ledger_path())
+                    ledger.ledger_path().chmod(0o600)
                     return _real(*args, **kw)
 
-                with mock.patch("factonio.orchestrator.pause_owner.board_claim", side_effect=swap_then_append), \
-                        self.assertRaisesRegex(StateUnknown, "state_unknown: .*trail.db is uninitialized"):
+                with mock.patch("factonio.orchestrator.pause_owner.host_bindings.record_command", side_effect=swap_then_append), \
+                        self.assertRaisesRegex(StateUnknown, "state_unknown: .*ledger is empty" if plant is empty
+                                               else "state_unknown: .*does not recognize the ledger schema"):
                     {"pause": A.pause_workstream, "resume": R.resume_workstream}[action](WS)
-                planted = trail.trail_db_path()
+                planted = ledger.ledger_path()
                 with contextlib.closing(sqlite3.connect(f"{planted.as_uri()}?mode=ro", uri=True)) as conn:
                     tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
                 self.assertEqual(tables, [] if plant is empty else ["unrelated"])
@@ -1237,8 +1230,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
 
     def test_a_trail_deleted_right_before_the_append_is_refused_and_never_recreated(self):
         """Regression (Code Check reject t_dfcd92b7): pause and resume append their row on the existing Trail
-        only; only Workstream start creates trail.db."""
-        from factonio import trail
+        only; only Workstream start creates ledger.db."""
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A
         from factonio.orchestrator import pause_owner as O
@@ -1250,16 +1242,16 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                     _create(conn, "[build] queued")
                 if action == "resume":
                     A.pause_workstream(WS)
-                before, aside, real = _work_board(), home / "aside", O.board_claim
+                before, aside, real = _work_board(), home / "aside", O.host_bindings.record_command
 
                 def vanish_then_append(*args: Any, _aside: Path = aside, _real: Any = real, **kw: Any) -> Any:
                     _move_trail(_aside)
                     return _real(*args, **kw)
 
-                with mock.patch("factonio.orchestrator.pause_owner.board_claim", side_effect=vanish_then_append), \
-                        self.assertRaisesRegex(StateUnknown, "state_unknown: .*trail.db is missing"):
+                with mock.patch("factonio.orchestrator.pause_owner.host_bindings.record_command", side_effect=vanish_then_append), \
+                        self.assertRaisesRegex(StateUnknown, "state_unknown: .*ledger is missing"):
                     {"pause": A.pause_workstream, "resume": R.resume_workstream}[action](WS)
-                self.assertFalse(os.path.lexists(trail.trail_db_path()))
+                self.assertFalse(os.path.lexists(ledger.ledger_path()))
                 _move_trail(aside, back=True)
                 self.assertEqual((_work_board(), _rows("pause_workstream" if action == "pause" else
                                                        "resume_workstream")), (before, []))

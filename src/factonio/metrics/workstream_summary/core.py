@@ -30,7 +30,6 @@ REVIEW_PHASES = frozenset({"verify-code", "verify-behavior", SPECIALIST_PHASE})
 FRAMING_PHASES = frozenset({"define", "design"})
 ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
-EMPTY_COUNTS = {"all": 0, "active": 0, "attention": 0, "done": 0, "unresolved_attention": 0, "total_cards": 0}
 MAX_NAME_CHARS = 55
 MAX_HEADLINE_CHARS = 80
 

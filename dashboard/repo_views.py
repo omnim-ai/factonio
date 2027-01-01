@@ -1,4 +1,4 @@
-"""Registered repository settings, explicit and effective: `GET /repos`, `GET|PATCH /repos/{slug}` and `GET /models`."""
+"""Registered repository settings, explicit and effective."""
 
 from __future__ import annotations
 
@@ -235,14 +235,3 @@ def patch_repo(slug: str, payload: Any) -> Any:
     entry = res["repo"]
     settings = _config.load_settings(use_root=True)
     return {"ok": True, "repo": serialize_repo(str(entry["slug"]), entry, settings)}
-
-
-def models(repo: Optional[str]) -> Any:
-    if repo is not None:
-        validation.registered_repo(repo)
-    return {
-        "models": _config.resolve_all_phase_models(repo_slug=repo),
-        "cross_model_warning": _config.check_cross_model_warning(repo_slug=repo),
-        "verify_panel": _config.resolve_verify_panel(repo_slug=repo),
-        "default_rigor": _safe_rigor(repo),
-    }

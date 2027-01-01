@@ -451,7 +451,7 @@ describe('session watch rail', () => {
       [409, { code: 'conflict', message: 'A card is running.' }, 'A card is running.', true],
       [409, { ok: false, refused: true, error: 'The workstream has running cards.' }, 'The workstream has running cards.', true],
       [404, 'Unknown workstream.', 'Unknown workstream.', true],
-      [503, { code: 'unavailable', message: 'trail.db is unreadable.' }, 'trail.db is unreadable.', false],
+      [503, { code: 'unavailable', message: 'The ledger is unreadable.' }, 'The ledger is unreadable.', false],
     ] as const) {
       env.notifications.length = 0
       const m = refuse(status, detail)

@@ -99,7 +99,9 @@ These files hold the reference. The [Manual](https://factonio.omnim.ai/docs/#how
 
 ## Security, permissions, and local storage
 
-Factonio runs with your OS user's permissions and calls `git`, `gh` or `glab`, your Repositories' own commands, and `claude` only for opt-in Claude Design. `hermes factonio init` creates a separate `factonio` worker profile with `approvals.mode: off`, only `--apply-config` writes the root Kanban settings, and state lives in `<HERMES_HOME>/plugin-data/factonio/` (`repos.json`, `runs/`, `trail.db`). [SECURITY.md](SECURITY.md) holds the trust model, the hook reports and how to report a vulnerability, and the [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/) explains each gate.
+Factonio runs with your OS user's permissions and calls `git`, `gh` or `glab`, your Repositories' own commands, and `claude` only for opt-in Claude Design. `hermes factonio init` creates a separate `factonio` worker profile with `approvals.mode: off`. Only `--apply-config` writes the root Kanban settings.
+
+Protect the state in `<HERMES_HOME>/plugin-data/factonio/` (`repos.json`, `runs/`, `ledger.db`). The Decision Trail shows history from the event ledger. [SECURITY.md](SECURITY.md) holds the trust model, the hook reports and how to report a vulnerability, and the [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/) explains each gate.
 
 ## Developing and contributing
 

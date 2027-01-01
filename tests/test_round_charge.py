@@ -160,7 +160,7 @@ class TestRoundCharge(unittest.TestCase):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
-        from tests.test_watchdog_metrics_api import _api, _seed_unit_cards
+        from tests.test_watchdog_metrics_api import _cards, _seed_unit_cards
 
         source = Path(hermes_cli.__file__).parents[1] / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
         spec = importlib.util.spec_from_file_location("round_charge_kanban_api", source)
@@ -183,7 +183,7 @@ class TestRoundCharge(unittest.TestCase):
                 ], now)
 
                 def charges() -> tuple[int, int]:
-                    body = _api().get("/api/plugins/factonio/cards?workstream=ws-u").json()
+                    body = _cards(workstream="ws-u")
                     return (next(c["retries"] for c in body["cards"] if c["id"] == "t_b2"),
                             body["workstreams"]["ws-u"]["units"]["u"]["retries"])
 
@@ -199,7 +199,7 @@ class TestRoundCharge(unittest.TestCase):
                 self.assertEqual(charges(), (charge, charge), "passed again")
 
     def test_round_charge_cards_api_agrees_with_the_unit(self):
-        from tests.test_watchdog_metrics_api import _api, _seed_unit_cards
+        from tests.test_watchdog_metrics_api import _cards, _seed_unit_cards
 
         for verdict, charge in (("reject", 1), ("inconclusive", 1), ("pass", 0)):
             with self.subTest(verdict=verdict), isolated_hermes_home(stores=True) as home:
@@ -211,10 +211,9 @@ class TestRoundCharge(unittest.TestCase):
                      "runs": [{"verdict": "pass"}]},
                     {"id": "t_b2", "unit": "u", "status": "running", "created": 1_700_000_000, "runs": [{}, {}]},
                 ], 1_700_000_000)
-                client = _api()
                 # A clipped page still charges from the complete Workstream.
-                for query, ids in (("", {"t_b1", "t_c1", "t_h1", "t_b2"}), ("&limit=1", {"t_b2"})):
-                    body = client.get(f"/api/plugins/factonio/cards?workstream=ws-u{query}").json()
+                for limit, ids in ((None, {"t_b1", "t_c1", "t_h1", "t_b2"}), (1, {"t_b2"})):
+                    body = _cards(workstream="ws-u", limit=limit)
                     self.assertEqual({c["id"]: c["retries"] for c in body["cards"]},
                                      {cid: charge if cid == "t_b2" else 0 for cid in ids})
                     self.assertEqual(body["workstreams"]["ws-u"]["units"]["u"]["retries"], charge)
@@ -458,7 +457,8 @@ class TestStatusExplanation(unittest.TestCase):
         unknown = {"state": "unknown", "reason": "history_unavailable", "units": None}
         empty = {"state": "known", "reason": None, "units": {}}
         with isolated_hermes_home(stores=True) as home:
-            db, trail = home / "kanban.db", home / "plugin-data" / "factonio" / "trail.db"
+            data = home / "plugin-data" / "factonio"
+            db, trail = home / "kanban.db", data / "archive" / "trail.db"
             self.assertEqual(self._status("--workstream", "ws-u")["ws-u"]["retry_explanation"], empty)
             self._seed(home)
             trail.unlink(missing_ok=True)
@@ -471,10 +471,14 @@ class TestStatusExplanation(unittest.TestCase):
             self.assertEqual(entry["units"]["demo"]["retries"], 2)
             self.assertEqual(entry["units"]["demo"]["retries_remaining"], known["units"]["demo"]["retries_remaining"])
             trail.unlink()
-            for damage in (lambda: db.write_bytes(b"not a database" * 100), db.unlink):
-                damage()
-                entry = self._status("--workstream", "ws-u")["ws-u"]
-                self.assertEqual((entry["retry_explanation"], entry["units"]), (unknown, {}))
+            for store in (data / "ledger.db", db):
+                saved = store.read_bytes()
+                for damage in (lambda store=store: store.write_bytes(b"not a database" * 100), store.unlink):
+                    damage()
+                    entry = self._status("--workstream", "ws-u")["ws-u"]
+                    self.assertEqual((entry["retry_explanation"], entry["units"]), (unknown, {}))
+                store.write_bytes(saved)
+                store.chmod(0o600)
 
     def test_round_charge_only_a_named_workstream_is_explained(self):
         from factonio import metrics
@@ -483,11 +487,14 @@ class TestStatusExplanation(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             self._seed(home)
+            dashboard = _api().get("/api/plugins/factonio/v2/workstreams/ws-u")
+            self.assertEqual(dashboard.status_code, 200, dashboard.text)
+            self.assertEqual(dashboard.json()["workstream"], "ws-u")
             for name, workstreams in (
                 ("blank", workstream_status(workstream=" ")["workstreams"]),
                 ("session", workstream_status(session_id="sess_u")["workstreams"]),
                 ("reader default", metrics.thread_cards(home / "kanban.db", workstream="ws-u")["workstreams"]),
-                ("Dashboard", _api().get("/api/plugins/factonio/cards?workstream=ws-u").json()["workstreams"]),
+                ("Dashboard", {"ws-u": dashboard.json()}),
             ):
                 with self.subTest(name):
                     self.assertTrue(workstreams)

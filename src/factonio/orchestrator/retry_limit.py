@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from contextlib import nullcontext
 from typing import Any, Callable, Mapping, Optional
 
@@ -19,7 +18,6 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..metrics.card_scope import read_retry_records
-from ..trail import record_transition
 from ..verification.plan_review import Plan
 from ..verification.findings_ledger import (
     GROUP_OPEN_CODE, GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
@@ -70,10 +68,10 @@ def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Opti
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     tasks = repair_cards(tasks, records.merge_only)
     builds = unit_builds(tasks, unit)
-    decision = bound_decision(rows, repo=repo, workstream=workstream, unit=unit, tasks=tasks, runs=runs) if builds else None
+    decision = bound_decision(rows, repo=repo, workstream=workstream, unit=unit) if builds else None
     reruns = epoch_charges(records, workstream, unit, None if decision is None else str(decision["id"]))
     return RetryContext(limit, entry, tasks, builds, build_budget(entry, limit), decision,
-                        amendment_done(tasks, decision, workstream, unit), resolved_mode(workstream, tasks, runs), reruns,
+                        amendment_done(tasks, decision, workstream, unit), resolved_mode(workstream), reruns,
                         records)
 
 
@@ -110,9 +108,9 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
         from ..ledger.builds import UnitBuilds
         earlier = records.units(workstream).get(unit, UnitBuilds()).ordinary
         previous = builds[-1] if earlier else None
-        charge = admission_charge(tasks, runs, records, unit, previous, int(time.time()), selected)
+        charge = admission_charge(tasks, unit, previous, selected)
         return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason, "charge": charge,
-                "decision_section": decision_section(decision, runs, mode) if decision else ""}
+                "decision_section": decision_section(decision, mode) if decision else ""}
     payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"]}
     if verdict["limit"] or repeats:
@@ -196,7 +194,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
     from contextlib import contextmanager
     from ..ledger import New, append
 
-    slug, newest = str(repo["slug"]), builds[-1]
+    newest = builds[-1]
     if "handoff" not in newest:
         raise ValueError("Cannot confirm the Build to assess.")
     pr, local = card_targets(newest, [])
@@ -205,7 +203,8 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
     def assignment() -> Any:
         def commit(conn: Any, card_id: str) -> None:
             data = dict(kind="assessment_assigned", repository=repo["repo"], card_id=card_id, unit=unit,
-                        builds=[b["id"] for b in builds], open_ids=ids, repeated=repeats)
+                        builds=[b["id"] for b in builds], open_ids=ids, repeated=repeats,
+                        retries_used=payload["retries_used"], max_retries=payload["max_retries"])
             append(workstream, lambda _: [New("observation.recorded", "system", data, cause=newest["report_id"])])
         yield commit
 
@@ -224,12 +223,6 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
     task_id = _create_worker_card(repo, workstream, board, title=f"[assess] {cause}: {unit or workstream}",
                                   body=body, key=key, skill=ASSESS_SKILL, session_id=None, workspace_kind="scratch",
                                   goal_mode=False, fence=assignment)
-    record_transition("spawn_assessment", workstream=workstream, repo_slug=slug, phase="build", card_id=task_id,
-                      why=f"{cause} reached at {payload['retries_used']} of {payload['max_retries']} retries",
-                      evidence={"idempotency_key": key, "newest_build_id": str(newest["id"]),
-                                "retries_used": payload["retries_used"], "max_retries": payload["max_retries"],
-                                **unit_field(unit)},
-                      result="spawned")
     return task_id
 
 
@@ -297,7 +290,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
                     decision: Optional[Mapping[str, Any]], tasks: list[dict[str, Any]], runs: Mapping[str, Any],
                     ledger: Mapping[str, Any], plan: Plan) -> tuple[str, Optional[str]]:
     """``(Card body, promise digest)``; ``ValueError`` before any Card when the Workstream has nothing to amend."""
-    mode = resolved_mode(workstream, tasks, runs)
+    mode = resolved_mode(workstream)
     if mode not in SPEC_MODES:
         raise ValueError(f"Workstream mode {mode!r} has no Specification to amend (only {', '.join(SPEC_MODES)})")
     digest = _spec_promise(plan, reason)
@@ -321,7 +314,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
     }
     body = render_amendment_card(
         header={**header, "contract_rule": definition_command(spec_file_path(workstream).parent)},
-        decision=decision, brief=brief, assessment=decided_assessment(decision, runs),
+        decision=decision, brief=brief, assessment=decided_assessment(decision),
         ledger=render_findings_ledger(ledger, retry_number=int((entry or {}).get("retries") or 0), max_retries=limit))
     require_unit_stamp(body, unit, "Generated amendment Card body")
     return body, digest
@@ -332,7 +325,7 @@ def _amendment_target(workstream: str, board: Optional[str], repo: Mapping[str, 
                       ) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
     """``(the decision the amendment answers, the Unit's ledger)``; ``ValueError`` when ``reason`` is not allowed."""
     rows = history(workstream)
-    decision = bound_decision(rows, repo=repo, workstream=workstream, unit=unit, tasks=tasks, runs=runs) \
+    decision = bound_decision(rows, repo=repo, workstream=workstream, unit=unit) \
         if unit_builds(tasks, unit) else None
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))

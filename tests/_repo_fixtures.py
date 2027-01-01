@@ -764,7 +764,7 @@ def build_records(tasks: list[dict[str, Any]], runs: dict[str, Any], *, charges:
                 continue
             merge = card["id"] in records.merge_only
             cost = BuildCharge("merge_only") if merge else admission_charge(
-                check_inputs(reviews(events), builds(events), before), runs, records, unit, previous, card.get("created_at", 2**31) or 0,
+                check_inputs(reviews(events), builds(events), before), unit, previous,
                 bool(selected_finding_ids(card.get("body"))))
             if charges is not None:
                 charges[card["id"]] = cost
@@ -926,13 +926,6 @@ def seed_review(stream: str, cards: dict[str, str], *, repository: str, head: st
         return [*writes, ledger.New("action.settled", "system", {"outcome": "done"}, cause=ledger.PREVIOUS)]
 
     _record(stream, events, start)
-    from factonio import trail
-    from factonio.trail.store import resolve_db_path
-    if events is None and resolve_db_path(None).is_file() and re.fullmatch(r"d_[0-9a-f]{12}", data["round_id"]):
-        # Merge-only freshness still compares Trail positions.
-        known_workstream(stream)
-        trail.log_decision("spawn_verify", workstream=stream, repo_slug=data["slug"], phase="verify",
-                           card_id=build or "", why="review", evidence=data, result="spawned", row_id=data["round_id"])
     for lane, verdict in (verdicts or {}).items():
         if verdict is not None:
             seed_check(stream, cards[lane], verdict, findings=(findings or {}).get(lane, []), events=events)
@@ -1019,21 +1012,8 @@ def seed_move(result: dict[str, Any], *, repo_slug: str, workstream: str | None,
 
 
 def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
-    from factonio.trail import query_decisions
-
-    if decision in ("restack_change", "rebase_change"):
-        from factonio.ledger.moves import moves
-        return [r for r in moves() if r["decision"] == decision and (workstream is None or r["workstream"] == workstream)]
-    if decision == "mechanical_verify":
-        from factonio.ledger import checks
-        return [checks.summary(e) for e in reversed(checks.all_runs()) if workstream is None or e.stream == workstream]
-    if decision == "land_change":
-        from factonio.ledger.landings import landings
-        return [r for r in landings() if workstream is None or r["workstream"] == workstream]
-    if decision == "publish_change":
-        from factonio.ledger.publications import publications
-        return [r for r in publications() if workstream is None or r["workstream"] == workstream]
-    return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
+    from tests._recorded import recorded
+    return recorded(decision, workstream)
 
 
 def stored_bytes(data: bytes) -> bytes:

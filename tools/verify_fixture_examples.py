@@ -65,11 +65,8 @@ FRESH_POLICY = {"repos": [REPO], "workstreams": [
 # name -> (heading, seed, expected reads, each `<request>  # <what it shows>`)
 EXAMPLES: dict[str, tuple[str, dict[str, Any], tuple[str, ...]]] = {
     "rosters": ("standard and panel Verify, two Workstreams on one head (#634)", ROSTERS, (
-        '"$B/cards?workstream=verify-a"      # only t_a1000001..3: the Build, its Code and Behavior Check',
-        '"$B/trail?workstream=verify-a"      # start_workstream, then one spawn_verify (rigor standard) naming '
-        't_a1000002 and t_a1000003',
-        '"$B/trail?workstream=verify-b"      # one spawn_verify (rigor high): panel_id and panel_lanes bind all four '
-        'lanes',
+        '"$B/v2/trail?workstream=verify-a"   # one round.opened (standard) naming t_a1000002 and t_a1000003',
+        '"$B/v2/trail?workstream=verify-b"   # one round.opened (high): panel_id and panel_lanes bind all four lanes',
         '"$B/v2/workstreams/verify-b"        # units[0].panel: expected_lanes 4, decided_lanes 3 (t_b1000005 is '
         'running)')),
     "specialist": ("a required specialist rejecting an open Change (#642)", SPECIALIST, (

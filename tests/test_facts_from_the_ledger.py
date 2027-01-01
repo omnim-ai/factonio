@@ -29,26 +29,16 @@ READERS = CARD_TEXT | RUN_RESULTS | OLD_RECORD
 
 # Module: how often it uses a reader. Only ever lower a number or remove a line.
 LEFT: dict[str, int] = {
-    "arena.arena": 2,
     "dashboard.evidence_drafter": 1,
     "entrypoints.agent_tools_intervention": 1,
     "entrypoints.agent_tools_verify_handoff": 1,
     "foundation.store_kanban": 1,
-    "harness.audit": 1,
-    "harness.prove_parts.bootstrap_steps": 3,
-    "orchestrator.build": 2,
+    "orchestrator.build": 1,
     "orchestrator.common": 1,
     "orchestrator.define_guardrails": 1,
-    "orchestrator.design": 2,
-    "orchestrator.panel": 1,
     "orchestrator.pause": 1,  # running Card display only
-    "orchestrator.retry_limit": 1,
     "orchestrator.specialists": 2,
-    "orchestrator.start": 1,
-    "repos.issues": 2,
-    "repos.registry": 1,
     "repos.worktree_hooks": 1,
-    "runtime.otlp_sinks": 4,
     "runtime.summary_hooks": 1,
     "runtime.watchdog": 1,
     "verification.define_outputs": 6,

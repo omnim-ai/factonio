@@ -306,7 +306,7 @@ class _SyntheticStore:
     """Workstream ``ws-ci`` with two completed remote Changes (#7, #8) of registered ``acme/sample`` from synthetic
     persistence inputs only: Cards and normalized gate snapshots built in memory (`build_gate_snapshot`, never a
     file), projected by the real `project_view` and served as the store read (`load_scope`) of the real `/v2` routes.
-    No `kanban.db`, `trail.db` or snapshot file is opened or created. An unchanged store serves the same memoized view
+    No `kanban.db`, `ledger.db` or snapshot file is opened or created. An unchanged store serves the same memoized view
     (a warm read); `capture` replaces a Change's snapshot, as a refresh would."""
 
     REGISTRY = {"acme-sample": {"repo": "acme/sample", "forge": "github", "local_path": "/nonexistent/sample"}}
@@ -386,12 +386,12 @@ class _SyntheticStore:
     @staticmethod
     def stores(home: Path) -> set[Path]:
         """The active home's canonical store locations, each inside ``home``: its `kanban.db`, the board Factonio
-        resolves (Hermes ``kanban_db_path``), `trail.db` and the gate snapshot directory."""
+        resolves (Hermes ``kanban_db_path``), `ledger.db` and the gate snapshot directory."""
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.trail.gate_snapshots import gate_snapshots_dir
-        from factonio.trail.store import trail_db_path
+        from factonio.ledger import ledger_path
 
-        paths = {home / "kanban.db", resolve_kanban_db_path(), trail_db_path(), gate_snapshots_dir()}
+        paths = {home / "kanban.db", resolve_kanban_db_path(), ledger_path(), gate_snapshots_dir()}
         outside = [str(path) for path in paths if not path.resolve().is_relative_to(home.resolve())]
         assert not outside, f"store locations outside the isolated home: {outside}"
         return paths
@@ -426,7 +426,7 @@ class TestTwoChangeSyntheticReads(TestTwoChangeWarmReads):
                              ["/changes/acme-sample/8/refresh-gate"])
 
     def test_a_store_written_during_the_exercise_fails_it(self) -> None:
-        """Negative controls: the board, `trail.db` or a gate snapshot written during an otherwise clean exercise
+        """Negative controls: the board, `ledger.db` or a gate snapshot written during an otherwise clean exercise
         fails `_seeded` and is reported alone; it is created with plain I/O and Factonio's own writers, never a
         fenced Kanban connection."""
         import sqlite3
@@ -435,14 +435,14 @@ class TestTwoChangeSyntheticReads(TestTwoChangeWarmReads):
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.trail.gate_snapshots import write_gate_snapshot
 
-        from tests._env import init_trail_store
+        from tests._env import init_ledger_store
 
         def board() -> Path:
             with closing(sqlite3.connect(resolve_kanban_db_path())) as conn:
                 conn.execute("CREATE TABLE tasks (id TEXT)")
             return resolve_kanban_db_path()
 
-        writers = {"kanban.db": board, "plugin-data/factonio/trail.db": init_trail_store,
+        writers = {"kanban.db": board, "plugin-data/factonio/ledger.db": init_ledger_store,
                    "plugin-data/factonio/pr-gates": lambda: write_gate_snapshot(self.store.snapshots[7]).parent}
         for name, write in writers.items():
             with self.subTest(store=name):

@@ -475,7 +475,7 @@ class TestCrossWorkstreamRoster(_Home):
         lg._finish(lg._round(POLICY, workstream=self.OTHER_WS, reviewed_base_branch="main")["sdk"], "pass", "sdk")
         with mock.patch.object(specialists, "roster_index", wraps=sg.roster_index) as index:
             projected, views = fx._grain_read()
-            fx._grain_read()  # same trail.db state: the kept index reads nothing
+            fx._grain_read()  # same ledger state: the kept index reads nothing
         self.assertIn(WS, projected)
         self.assertEqual(index.call_count, 1)
         self.assertEqual(index.call_args.kwargs["after"], 0)  # another ledger snapshot invalidates the kept index
@@ -740,11 +740,9 @@ class TestColdBatch(_Home):
             self.assertEqual(read()[0], healthy)
 
     def test_spellings_share_one_read_only_when_they_name_the_same_rows(self):
-        from contextlib import closing
-
         from factonio.config.config import list_repos
         from factonio.repos import specialist_gate as sg
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from factonio import ledger
 
         lg._round(POLICY, pr=7, slug="Other/Repo", repo="Other/Repo", ids={})
         lg._round(POLICY, pr=8, slug="other/repo", repo="other/repo", ids={})
@@ -754,9 +752,8 @@ class TestColdBatch(_Home):
         alone = {k: sg.specialist_review(r["repo"], r["target"], live_head=SHA, target_base="main")
                  for k, r in requests.items()}
         for order in (list(requests), list(reversed(requests))):
-            with closing(query_trail_ro(resolve_db_path(None))) as conn, self._work() as work:
-                batch = sg.specialist_reviews({k: requests[k] for k in order}, list_repos(), trail_conn=conn,
-                                              kanban_conn=None)
+            with ledger.page_snapshot(), self._work() as work:
+                batch = sg.specialist_reviews({k: requests[k] for k in order}, list_repos(), kanban_conn=None)
             self.assertEqual(batch, alone)
             self.assertEqual(work["rounds"], [["Other/Repo", "other/repo"]])
         self.assertEqual(batch["other/repo 7"]["round"]["pr_number"], 7)
@@ -1249,7 +1246,7 @@ class TestRetryHistorySpecialist(_Home):
         from factonio.config.config import list_repos
         from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
         from factonio.repos import specialist_gate as sg
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from factonio import ledger
 
         lg._finish(_review.specialist_round(POLICY, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         self._sign()
@@ -1267,10 +1264,10 @@ class TestRetryHistorySpecialist(_Home):
         self.assertIn("stale", live["reason"])  # a malformed Trail copy cannot replace the last recorded round
         self.assertEqual(unit["retry_summary"]["rounds"][0], "warn")
         kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-        with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):  # lists the earlier round only
+        with ledger.page_snapshot(), closing(kconn):  # lists the earlier round only
             [review] = sg.specialist_reviews({"k": {"repo": lg.REPO, "target": {"pr_number": 21}, "live_head": OTHER,
                                                     "target_base": "main"}}, list_repos(),
-                                             trail_conn=tconn, kanban_conn=kconn).values()
+                                             kanban_conn=kconn).values()
         self.assertEqual(len(review[sg.SIGNED_ROUNDS]), 1)
         self.assertNotIn(bad["id"], review[sg.SIGNED_ROUNDS])
         self.assertEqual((review["state"], review["countersign_id"]), ("blocked", None))

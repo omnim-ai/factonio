@@ -531,7 +531,12 @@ def worker_board() -> Iterator[Any]:
     with tempfile.TemporaryDirectory(prefix="factonio-observers-") as tmp:
         home = Path(tmp).resolve() / ".hermes"
         (home / "profiles" / "factonio").mkdir(parents=True)
-        pins._seed(home / "kanban.db", CLOCK, runs=((1, MAIN, None), (2, SECOND, None)))
+        from tests._env import init_ledger_store
+        from unittest.mock import patch
+        import os
+        with patch.dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_DB=str(home / "kanban.db")):
+            init_ledger_store(absent=True)
+            pins._seed(home / "kanban.db", CLOCK, runs=((1, MAIN, None), (2, SECOND, None)))
         yield SimpleNamespace(home=home, names={}, settings="")
 
 

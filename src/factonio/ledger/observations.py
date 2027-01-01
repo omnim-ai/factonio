@@ -110,11 +110,14 @@ _DESIGN_FIELDS = {"kind", "card_id", "repository", "version", "key", "role", "ar
 
 
 def assign_design(stream: str, repository: str, role: str, *, version: str | None, key: str | None,
-                  arena: str | None = None) -> Callable[[Any, str], None]:
+                  arena: str | None = None, started: dict[str, Any] | None = None) -> Callable[[Any, str], None]:
     """The fence that commits a Design Card together with what it was asked. A replayed Card keeps its assignment."""
     def commit(conn: Any, card_id: str) -> None:
         data = dict(kind="design_assigned", card_id=card_id, repository=repository, version=version, key=key, role=role, arena=arena)
-        append(stream, lambda events: [] if card_id in design_assignments(events) else [New("observation.recorded", "system", data)])
+        records = [New("observation.recorded", "system", data)]
+        if started is not None:
+            records.append(New("observation.recorded", "orchestrator", dict(started, kind="design_started", card_id=card_id)))
+        append(stream, lambda events: [] if card_id in design_assignments(events) else records)
     return commit
 
 

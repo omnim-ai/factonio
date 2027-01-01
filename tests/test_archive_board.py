@@ -207,11 +207,13 @@ class TestArchiveOwningBoard(unittest.TestCase):
 
     def test_a_readable_trail_naming_no_board_archives_but_an_unreadable_one_refuses(self) -> None:
         from factonio.repos import archive_workstream
-        from factonio.trail.store import resolve_db_path
+        from factonio.ledger import ledger_path
 
         with _boards() as b:
             card = _add("other")
-            trail_db = resolve_db_path(None)
+            from factonio import ledger
+            ledger.append("factory", lambda _: [])
+            trail_db = ledger_path()
             healthy = trail_db.read_bytes()
             for broken in (b"not sqlite" * 100, None):
                 with self.subTest(broken=broken is not None):
@@ -228,6 +230,7 @@ class TestArchiveOwningBoard(unittest.TestCase):
                     if broken is None:
                         self.assertFalse(trail_db.exists())
                     trail_db.write_bytes(healthy)
+                    trail_db.chmod(0o600)
             with mock.patch("factonio.foundation.host_bindings._ARCHIVE_GATE", []):
                 self.assertEqual(archive_workstream(WS, board="other")["blocked_by"], "state_unknown")
             self._archives([card], board="other")
@@ -236,7 +239,7 @@ class TestArchiveOwningBoard(unittest.TestCase):
     def test_http_archive_conflicts_without_host_paths(self) -> None:
         from tests.test_watchdog_metrics_api import _api
 
-        from factonio.trail.store import resolve_db_path
+        from factonio.ledger import ledger_path
 
         with _boards() as b:
             client = _api()
@@ -253,7 +256,7 @@ class TestArchiveOwningBoard(unittest.TestCase):
                 "ok": False, "archived": False, "refused": True, "running_card_ids": [], "code": "conflict",
                 "error": error, "message": error}))
             self.assertEqual(_state(b), before)
-            resolve_db_path(None).write_bytes(b"not sqlite" * 100)
+            ledger_path().write_bytes(b"not sqlite" * 100)
             reply = client.post(url, json={"confirmed": True})
             self.assertEqual((reply.status_code, reply.json()["detail"]), (503, "a Factonio store is unreadable"))
 

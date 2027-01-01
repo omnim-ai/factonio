@@ -10,16 +10,14 @@ from ..ledger import Event
 from ..ledger.builds import UnitBuilds, builds, review_inputs
 from .review_record import Round, check_inputs, replacements, reviews
 from .panel import (BuildCharge, check_unit_retry_budget)
-from .rounds import RERUN_CHARGE, ReplacedReviewer
+from .rounds import RERUN_CHARGE
 
 Row = Mapping[str, Any]
 
 
 class RetryRecords(NamedTuple):
     merge_only: Collection[str] = frozenset()
-    reruns: Optional[Sequence[Row]] = ()
-    replaced: Sequence[ReplacedReviewer] = ()
-    complete: bool = True
+    reruns: Sequence[Row] = ()
     histories: Mapping[str, Mapping[str | None, UnitBuilds]] | None = None
 
     rounds: Mapping[str, dict[str | None, tuple[Round, ...]]] | None = None
@@ -64,8 +62,8 @@ def _charges(record: Row, workstream: str, unit: Optional[str]) -> bool:
     return record.get("workstream") == workstream and _unit_of(record) in (unit, _UNKNOWN)
 
 
-def unit_reruns(records: RetryRecords, workstream: str, unit: Optional[str]) -> Optional[list[Row]]:
-    return None if records.reruns is None else [r for r in records.reruns if _charges(r, workstream, unit)]
+def unit_reruns(records: RetryRecords, workstream: str, unit: Optional[str]) -> list[Row]:
+    return [r for r in records.reruns if _charges(r, workstream, unit)]
 
 
 def _epoch_of(record: Row) -> Any:
@@ -74,13 +72,13 @@ def _epoch_of(record: Row) -> Any:
     return epoch if epoch is None or isinstance(epoch, str) else _UNKNOWN
 
 
-def epoch_charges(records: RetryRecords, workstream: str, unit: Optional[str], decision_id: Optional[str]) -> Optional[int]:
+def epoch_charges(records: RetryRecords, workstream: str, unit: Optional[str], decision_id: Optional[str]) -> int:
     rows = unit_reruns(records, workstream, unit)
-    return None if rows is None else RERUN_CHARGE * sum(_epoch_of(r) in (decision_id, _UNKNOWN) for r in rows)
+    return RERUN_CHARGE * sum(_epoch_of(r) in (decision_id, _UNKNOWN) for r in rows)
 
 
-def admission_charge(cards: Sequence[Row], runs: Mapping[Any, Any], records: RetryRecords,
-                     unit: Optional[str], previous: Optional[Row], now: int, selected: bool) -> BuildCharge:
+def admission_charge(cards: Sequence[Row], unit: Optional[str], previous: Optional[Row],
+                     selected: bool) -> BuildCharge:
     """The only read of reviews for a new charge. Earlier charges are never recalculated."""
     if previous is None:
         return BuildCharge("first_build")
@@ -108,10 +106,10 @@ def unit_retries(tasks: Sequence[Row], runs: Mapping[Any, Any], records: RetryRe
     by_card = {str(c["id"]): 0 for c in tasks if str(c.get("status")).lower() != "cancelled" or runs.get(c["id"])}
     by_unit: dict[Any, Any] = {}
     limit = max_retries if type(max_retries) is int and max_retries > 0 else None
-    streams = {stream for stream in streams if records.units(stream) or any(r.get("workstream") == stream for r in records.reruns or ())}
+    streams = {stream for stream in streams if records.units(stream) or any(r.get("workstream") == stream for r in records.reruns)}
     for stream in streams:
         groups = records.units(stream)
-        units = set(groups) | {_unit_of(r) for r in records.reruns or () if r.get("workstream") == stream} - {_UNKNOWN}
+        units = set(groups) | {_unit_of(r) for r in records.reruns if r.get("workstream") == stream} - {_UNKNOWN}
         for unit in sorted(units, key=str):
             if unit is None and implicit_unit is not True:
                 continue
@@ -123,15 +121,15 @@ def unit_retries(tasks: Sequence[Row], runs: Mapping[Any, Any], records: RetryRe
             ids = [a.card_id for a in ordinary]
             for a in ordinary:
                 by_card[a.card_id] = a.start.data["charge"]
-            for r in reruns or ():
+            for r in reruns:
                 if r.get("card_id"):
                     by_card[str(r["card_id"])] = RERUN_CHARGE
-            spent = None if reruns is None else RERUN_CHARGE * len(reruns)
+            spent = RERUN_CHARGE * len(reruns)
             left = history.left(limit, spent)
             by_unit[unit if len(streams) == 1 else (stream, unit)] = {
                 "workstream": stream, "unit": unit, "card_ids": ids, "card_count": len(ids),
                 "run_count": sum(len(runs.get(i) or ()) for i in ids), "executions": int(bool(ids)) + history.used,
-                "retries": history.used + (spent or 0), "max_retries": limit, "retries_remaining": left,
+                "retries": history.used + spent, "max_retries": limit, "retries_remaining": left,
                 "budget_exhausted": None if left is None else left == 0}
     entries = list(by_unit.values())
     return {"by_unit": by_unit, "by_card": by_card, "max_retries": limit, "units_total": len(entries),
@@ -156,7 +154,7 @@ def charge_rows(entries: Mapping[Any, Row], runs: Mapping[Any, Any], records: Re
         for a in records.units(stream).get(unit, UnitBuilds()).attempts:
             d = a.start.data
             rows.append(ChargeRow(d["reason"], d["charge"], a.card_id, None, len(runs.get(a.card_id) or ()), tuple(d.get("check_ids", ()))))
-        for r in unit_reruns(records, stream, unit) or ():
+        for r in unit_reruns(records, stream, unit):
             reason = "rerun_scope_unknown" if _unit_of(r) is _UNKNOWN else "specialist_rerun"
             rows.append(ChargeRow(reason, RERUN_CHARGE, decision_id=r.get("id")))
     return out

@@ -27,7 +27,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Iterable, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..config.config import gate_snapshots_dir as gate_snapshots_dir
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import (
     HOST_PATH_RE,
@@ -52,7 +52,6 @@ from .live_progress import (
 logger = logging.getLogger(__name__)
 
 GATE_SNAPSHOT_SCHEMA_VERSION = 1
-PR_GATES_DIRNAME = "pr-gates"
 MAX_GATE_CHECKS = 200
 MAX_APPROVAL_GATES = 50
 PENDING_TTL_S = 25
@@ -415,11 +414,6 @@ def _public_normalized(clean: Optional[dict[str, Any]]) -> Optional[dict[str, An
 # ---------------------------------------------------------------------------------------------------------------
 # Shell: atomic file I/O
 # ---------------------------------------------------------------------------------------------------------------
-
-
-def gate_snapshots_dir() -> Path:
-    """``<root HERMES_HOME>/plugin-data/factonio/pr-gates`` (never created by a read)."""
-    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / PR_GATES_DIRNAME
 
 
 def write_gate_snapshot(snapshot: Mapping[str, Any]) -> Path:

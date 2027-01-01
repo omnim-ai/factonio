@@ -11,7 +11,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .. import trail
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, load_card_parents, query_workstreams_cards, table_columns,
 )
@@ -71,14 +70,9 @@ def load_stop_events(conn: sqlite3.Connection, cards: Sequence[Mapping[str, Any]
     return out
 
 
-def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict[str, str]:
-    if conn is None or not names or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = "
-                                                 "'decisions'").fetchone() is None:
-        return {}
-    col = trail.workstream_column(conn, "decisions")
-    rows = chunked_in_query(conn, f"SELECT {col}, why FROM decisions WHERE decision = 'start_workstream' AND {col} "
-                            "IN ({placeholders}) ORDER BY ts DESC, rowid DESC", list(names))
-    return {str(r[0]): r[1] for r in rows if isinstance(r[1], str)}  # newest first, so the earliest row wins
+def start_whys(histories: Mapping[str, list[ledger.Event]], names: Sequence[str]) -> dict[str, str]:
+    from ..ledger.plans import origin_of
+    return {n: start.data["title"] for n in names if (start := origin_of(histories.get(n, [])))}
 
 
 
@@ -94,15 +88,15 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
     (``reviewed``): the very rows `guard_retry_limit` reads (every Card, archived too, with its body, Kanban parents and
     idempotency key; full runs; the Trail rows), in one batch over the lent connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
     (the snapshot's, start evidence first; ``None``: unknown).
-    ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). A `trail.db` these reads take as absent
-    (`watermark.open_trail`) serves no step and no choice: unknown evidence authorizes nothing.
+    ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). An absent ledger snapshot
+    (`watermark.open_ledger_snapshot`) serves no step and no choice: unknown evidence authorizes nothing.
 
     shortcut: a workstream at its limit re-parses its Card headers here (the Thread Card read already cut them once);
     share that read's header memo if limit-reaching workstreams ever dominate a scope."""
     from ..ledger import checks
     rows = {n: checks.summaries(histories.get(n, [])) for n in names}
     bound = {n: sum(len(g.ordinary) for g in records.units(n).values()) for n in names}
-    for rerun in records.reruns or ():
+    for rerun in records.reruns:
         bound[str(rerun["workstream"])] = bound.get(str(rerun["workstream"]), 0) + 1
 
     def over(name: str) -> bool:

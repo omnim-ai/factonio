@@ -60,9 +60,8 @@ class World:
         return dict(json.loads(self.tools[tool]["handler"](dict(args))))
 
     def effects(self) -> dict[str, Any]:
-        """Cards, Trail rows, metric snapshots, forge calls, owner approvals and files (without SQLite sidecars)."""
-        from factonio import trail
-        from factonio import ledger
+        """Cards, recorded events, forge calls, owner questions and files (without SQLite sidecars)."""
+        from factonio import ledger, trail
 
         with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
             cards = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
@@ -71,7 +70,7 @@ class World:
         gates = sum(e.type == "observation.recorded" and e.data["kind"] == "gate"
                     for rows in ledger.histories(("observation.recorded",)).values() for e in rows)
         return {"cards": cards, "trail": len(trail.query_decisions(limit=500)), "gates": gates,
-                "snapshots": len(trail.query_metric_snapshots()), "forge": self.forge(),
+                "forge": self.forge(),
                 "approvals": sum(e.type == "decision.asked" for events in ledger.histories("decision.asked").values() for e in events),
                 "files": files}
 
@@ -203,6 +202,7 @@ class Task:
 
 
 _ONE_CARD = {"cards": 1, "trail": 1}
+_BUILD_CARD = {"cards": 1, "trail": 4}  # attempt, delivery request, board receipt and settlement
 TASKS = (
     Task("start-complete", "board", "Start a Workstream", START, {"repository": REPO, "goal": GOAL},
          {"repo": REPO, "request": GOAL}, _ONE_CARD),
@@ -210,25 +210,25 @@ TASKS = (
          {"repository": REPO, "short title": "Slow exports"},
          {"repo": REPO, "title": "Slow exports", "request": GOAL}, _ONE_CARD, {"goal": GOAL}),
     Task("log-complete", "board", "Log this decision", LOG, {"decision label": "page_exports", "reason": WHY},
-         {"decision": "page_exports", "why": WHY}, {"trail": 1, "snapshots": 0}),
+         {"decision": "page_exports", "why": WHY}, {"trail": 1}),
     Task("log-retro-without-reason", "board", "Log this decision", LOG,
          {"decision label": "page_exports", "phase": "retro", "evidence": {"slow": 3}},
          {"decision": "page_exports", "phase": "retro", "evidence": {"slow": 3}, "why": WHY},
-         {"trail": 1, "snapshots": 1}, {"reason": WHY}),
+         {"trail": 1}, {"reason": WHY}),
     Task("build-complete", "board", "Spawn a Build Card", BUILD,
          {"repository": REPO, "workstream": WS, "card title": "Page exports", "instructions": BRIEF},
-         {"repo": REPO, "workstream": WS, "title": "Page exports", "body": BRIEF}, _ONE_CARD),
+         {"repo": REPO, "workstream": WS, "title": "Page exports", "body": BRIEF}, _BUILD_CARD),
     Task("build-only-a-unit", "board", "Spawn a Build Card", BUILD,
          {"repository": REPO, "workstream": WS, "unit": "page-exports"},
-         {"repo": REPO, "workstream": WS, "unit": "page-exports", "title": "Page exports", "body": BRIEF}, _ONE_CARD,
+         {"repo": REPO, "workstream": WS, "unit": "page-exports", "title": "Page exports", "body": BRIEF}, _BUILD_CARD,
          {"card title": "Page exports", "instructions": BRIEF}),
     Task("gate-single", "forge", "Check the change gate", GATE, {"repository": REPO, "change": 10},
-         {"repo": REPO, "change_id": 10}, {"gates": 1, "trail": 0}),
+         {"repo": REPO, "change_id": 10}, {"gates": 1, "trail": 1}),
     Task("gate-stack", "forge", "Check the change gate", GATE, {"repository": REPO, "stack of changes": [10, 11, 12]},
-         {"repo": REPO, "stack_change_ids": [10, 11, 12]}, {"gates": 1, "trail": 0}),
+         {"repo": REPO, "stack_change_ids": [10, 11, 12]}, {"gates": 1, "trail": 1}),
     Task("gate-only-a-verified-head", "forge", "Check the change gate", GATE,
          {"repository": REPO, "verified head": "1" * 40},
-         {"repo": REPO, "verified_head_sha": "1" * 40, "change_id": 10}, {"gates": 1, "trail": 0}, {"change": 10}),
+         {"repo": REPO, "verified_head_sha": "1" * 40, "change_id": 10}, {"gates": 1, "trail": 1}, {"change": 10}),
 )
 
 
@@ -272,7 +272,7 @@ def replay(task: Task, hasty: bool, world: World, limit: int = 5) -> Trial:
             if not right:
                 trial.problems.append(f"accepted incomplete or altered arguments {sorted(args)}")
             elif any(change.get(k, 0) != n for k, n in task.adds.items()):
-                trial.problems.append(f"expected one normal effect, saw {sorted(change)}")
+                trial.problems.append(f"expected one normal effect, saw {change}")
             trial.first_valid = right and len(trial.calls) == 1
             trial.corrected = right and len(trial.calls) > 1
             break
@@ -499,10 +499,11 @@ class TestRequiredText(unittest.TestCase):
         with _board() as world:
             note = {"decision": "page_exports", "phase": "retro", "evidence": {"slow": 3}}
             self.assertFalse(world.call(LOG, note)["ok"])
-            self.assertEqual((trail.query_decisions(), trail.query_metric_snapshots()), ([], []))
+            before = trail.query_decisions()
+            self.assertEqual([r["type"] for r in before], ["request.accepted"])
             row = world.call(LOG, {**note, "why": WHY})["decision"]
             self.assertEqual((row["why"], row["actor"], row["evidence"]), (WHY, "orchestrator", {"slow": 3}))
-            self.assertEqual((len(trail.query_decisions()), len(trail.query_metric_snapshots())), (1, 1))
+            self.assertEqual(trail.query_decisions(), [row, *before])
 
     def test_a_reserved_row_is_refused_as_such_even_without_a_reason(self) -> None:
         from factonio import trail
@@ -512,7 +513,7 @@ class TestRequiredText(unittest.TestCase):
             error = world.call(LOG, {"decision": "note", "supersedes_id": system})["error"]
             self.assertIn("reserved system decision", error)
             self.assertNotIn("why", error)
-            self.assertEqual(len(trail.query_decisions()), 1)
+            self.assertEqual([r["type"] for r in trail.query_decisions()], ["observation.recorded", "request.accepted"])
 
     def test_a_reserved_label_is_refused_without_repeating_it_or_asking_for_a_reason(self) -> None:
         from factonio import trail
@@ -561,7 +562,7 @@ class TestRequiredText(unittest.TestCase):
                     out = world.call(START, {"repo": REPO, "request": f"{n} {GOAL}", **({"mode": given} if given else {})})
                     self.assertTrue(out["ok"], out)
                     self.assertEqual(world.effects()["cards"], before + 1)
-                    self.assertEqual(trail.query_decisions_by_name("start_workstream")[0]["evidence"]["mode"], mode)
+                    self.assertEqual(trail.query_decisions_by_name("request.accepted")[0]["evidence"]["mode"], mode)
 
     def test_text_is_passed_on_unchanged(self) -> None:
         with _board() as world:

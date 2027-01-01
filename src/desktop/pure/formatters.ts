@@ -37,7 +37,7 @@ export function fmtPct(ratio: number | null | undefined) {
 
 export const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
-// trail.db stores microsecond ISO timestamps; Date.parse needs milliseconds.
+// Ledger timestamps have microsecond precision; Date.parse needs milliseconds.
 export function trailMs(ts: unknown) {
   const ms = Date.parse(String(ts || '').replace(/(\.\d{3})\d+/, '$1'))
   return Number.isNaN(ms) ? null : ms

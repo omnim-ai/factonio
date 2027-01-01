@@ -469,7 +469,7 @@ def _handle_resources(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_trail(sub: Any) -> Any:
-    p = sub.add_parser("trail", help="Show the append-only Factonio Decision Trail (trail.db).")
+    p = sub.add_parser("trail", help="Show the history recorded in the ledger.")
     return build_trail_parser(p)
 
 
@@ -485,7 +485,7 @@ def _handle_trail_export(args: Any, as_json: bool) -> None:
         _refuse_in_worker("trail export-otlp --send", as_json)
     try:
         exports, out, url = collect_trail_export(args)
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except (ValueError, OSError, sqlite3.Error, StateUnknown) as exc:
         emit_error_and_exit(exc, as_json)
     send = send_lines(url, [e.line for e in exports]) if url else None
     res: dict[str, Any] = {
@@ -494,7 +494,7 @@ def _handle_trail_export(args: Any, as_json: bool) -> None:
         "requests": None if out is not None else [e.request for e in exports],
     }
     if send and send["failed"]:
-        res["error"] = f"{send['failed']} of {len(exports)} OTLP request(s) failed"
+        res["error"] = f"{send['failed']} OTLP event delivery attempt(s) failed"
     print_trail_export(res, exports, as_json)
     exit_unless(res["ok"])
 
@@ -525,37 +525,15 @@ def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
         limit=args.limit if args.limit is not None else 50,
     )
     payload["decisions"] = with_assignments(payload["decisions"])
-    _include_specialist_requests(payload, args)
     emit_rendered(
         payload, as_json, args.markdown, lambda p: render_trail_markdown(p["decisions"]), render_trail_summary_text
     )
 
 
-def _include_specialist_requests(payload: dict[str, Any], args: Any) -> None:
-    if args.phase in (None, "verify"):
-        from .. import ledger
-        from ..verification.review_record import replacements
-
-        histories = [ledger.read(args.workstream)] if args.workstream else ledger.histories("action.requested").values()
-        for events in histories:
-            slugs = {e.id: e.data["slug"] for e in events if e.type == "round.opened"}
-            for row in replacements(events, whole=False):
-                evidence = row["evidence"]
-                slug = slugs.get(row["cause"])
-                if args.repo and args.repo not in (slug, evidence["round"]["repo"]) or args.card_id and args.card_id != row["card_id"]:
-                    continue
-                payload["decisions"].append(dict(row, decision="Specialist requested again", phase="verify", repo_slug=slug,
-                                                 evidence=dict(reviewer=evidence["reviewer"]["id"], attempt=evidence["next"]["attempt"])))
-                for key in ("total", "active"):
-                    payload["summary"][key] += 1
-        payload["decisions"].sort(key=lambda row: row["ts"], reverse=True)
-        del payload["decisions"][payload["filters"]["limit"]:]
-
-
 def _parser_metrics(sub: Any) -> Any:
     p = sub.add_parser(
         "metrics",
-        help="Show factory KPIs, capture a long-term trail.db snapshot, or show snapshot history.",
+        help="Show factory KPIs now or at confirmed landings.",
     )
     return build_metrics_parser(p)
 
@@ -786,8 +764,8 @@ def _parser_decision_host(sub: Any) -> Any:
 
 
 def _parser_ledger(sub: Any) -> Any:
-    p = sub.add_parser("ledger", help="Back up or restore the event ledger (owner only).")
-    p.add_argument("action", choices=("backup", "restore"))
+    p = sub.add_parser("ledger", help="Switch, switch back, back up or restore the event ledger (owner only).")
+    p.add_argument("action", choices=("backup", "restore", "switch", "switch-back"))
     p.add_argument("file", nargs="?", type=Path, help="Backup to put back (restore only).")
     return p
 
@@ -928,8 +906,13 @@ def handle_cli(args: Any, plugin_dir: Path) -> None:
         return
     as_json = bool(getattr(args, "json", False))
     try:
+        if args.factonio_cmd not in ("ledger", "doctor", "list"):  # a list of Repositories reads no record
+            from ..ledger.store import require_switched
+            require_switched()
         spec.handler(args, as_json, plugin_dir)
     except StateUnknown as exc:  # every command's state_unknown refusal: ok false, blocked_by, exit 1
+        if exc.workstream is None:
+            exc.workstream = getattr(args, "workstream", None)
         emit_error_and_exit(exc, as_json)
 
 

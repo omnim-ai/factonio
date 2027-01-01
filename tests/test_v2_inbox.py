@@ -753,7 +753,7 @@ class TestProjectionCacheGrain(unittest.TestCase):
 
     def test_a_gate_write_before_the_projection_read_never_outlives_its_deletion(self):
         from factonio.repos.pr_gate import capture_change_gate_snapshot
-        from factonio.trail.gate_snapshots import gate_snapshot_key
+        from factonio.trail.gate_snapshots import gate_snapshot_key, gate_snapshots_dir
 
         real = ws._project_batch
 
@@ -773,7 +773,7 @@ class TestProjectionCacheGrain(unittest.TestCase):
                 with mock.patch.object(ws, "_project_batch", side_effect=racing):
                     raced = {d["workstream"]: d for d, _ in ws.load_scope(None).views}["ws-r"]
                 self.assertEqual(raced["units"][0]["change"]["state"], "open")
-                (ws.trail.gate_snapshots_dir() / f"{gate_snapshot_key('acme/sample', 7)}.json").unlink()
+                (gate_snapshots_dir() / f"{gate_snapshot_key('acme/sample', 7)}.json").unlink()
                 self.assertEqual(fx._grain_read()[1]["ws-r"], absent)  # the pr-gates/ listing is back to before
 
     def test_each_batch_reads_a_repositorys_policy_once(self):
@@ -971,13 +971,20 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertNotIn(str(home), json.dumps(body))
             self.assertNotIn("holdout", json.dumps(body).lower())
 
+    def _pending(self, stream: str, **facts: Any) -> str:
+        from factonio import ledger
+        return ledger.append(stream, lambda _: [ledger.New("action.requested", "system", dict(kind="audit_test", **facts))])[0].id
+
+    def _settle(self, stream: str, request: str) -> None:
+        from factonio import ledger
+        ledger.append(stream, lambda _: [ledger.New("action.settled", "system", {"outcome": "done", "result": {}}, cause=request)])
+
     def test_a_workstream_audit_finding_is_only_an_audit_count_until_corrected(self):
-        from factonio import trail
 
         with _home() as home:
             _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                     "offset": 0}])
-            row = trail.log_decision("note", workstream="ws-a", phase="design", why="", evidence={})
+            pending = self._pending("ws-a", phase="design")
             _, client = fx._client()
 
             def counts() -> tuple[Any, ...]:
@@ -991,28 +998,23 @@ class TestV2InboxRoutes(unittest.TestCase):
                         body["summary"]["audit_count"])
 
             self.assertEqual(counts(), (0, "waiting", 1, [], 1))
-            fix = actions.add_evidence_action(supersedes_id=row["id"], phase="design", workstream="ws-a")
-            res = client.post(f"{API}{fix['endpoint']}", json={**fix["pins"], "why": "Approved in review #7",
-                                                                "evidence": {"change_id": 7}, "confirmed": True})
-            self.assertEqual(res.status_code, 201, res.text)
+            self._settle("ws-a", pending)
             self.assertEqual(counts(), (0, "waiting", 0, [], 0))
 
     def test_one_response_reads_every_audit_finding_from_one_trail_snapshot(self):
-        from factonio import trail
         from factonio.projections import workstreams
 
         with _home() as home:
             _insert(home, "ws-in", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                      "offset": 0}])
-            row = trail.log_decision("note", workstream="ws-in", phase="design", why="", evidence={})
+            pending = self._pending("ws-in", phase="design")
             real = workstreams.load_scope
 
             def then_write(*args: Any, **kwargs: Any) -> Any:
                 read = real(*args, **kwargs)  # a writer commits right after the projection's read
-                trail.log_decision("note", workstream="ws-in", phase="design", why="Approved in #7",
-                                   evidence={"decision_kind": "correction", "change_id": 7}, supersedes_id=row["id"])
+                self._settle("ws-in", pending)
                 for _ in range(2):
-                    trail.log_decision("note", workstream="ws-out", phase="design", why="", evidence={})
+                    self._pending("ws-out", phase="design")
                 return read
 
             _, client = fx._client()
@@ -1023,12 +1025,10 @@ class TestV2InboxRoutes(unittest.TestCase):
                               for b in (body, after)], [(1, 0, []), (2, 0, [])])
 
     def test_audit_rows_are_read_once_per_trail_state_and_unshared_once_the_file_moved(self):
-        from factonio import trail
-
         with _home() as home:
             _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                     "offset": 0}])
-            trail.log_decision("note", workstream="ws-a", phase="design", why="", evidence={})
+            self._pending("ws-a", phase="design")
             real, calls = ws.ledger.flagged_on, []
 
             def flagged_on(*args: Any) -> Any:
@@ -1040,19 +1040,19 @@ class TestV2InboxRoutes(unittest.TestCase):
 
             with mock.patch.object(ws.ledger, "flagged_on", side_effect=flagged_on):
                 self.assertEqual([audits(), audits(), len(calls)], [1, 1, 1])
-                trail.log_decision("note", workstream="ws-a", phase="design", why="", evidence={})
+                self._pending("ws-a", phase="design")
                 self.assertEqual([audits(), len(calls)], [2, 2])
                 tokens = iter(range(10**6))
-                with mock.patch.object(ws, "_stat_token", side_effect=lambda _p: str(next(tokens))):
+                with mock.patch.object(ws, "latest_id", side_effect=lambda: str(next(tokens))):
                     self.assertEqual([audits(), audits(), len(calls)], [2, 2, 4])
             self.assertEqual(len([k for k in memo._ENTRIES if k[0] == "v2_flagged"]), 1)
 
     def test_scope_sql_is_read_once_per_exact_store_state_and_unshared_once_a_file_moved(self):
-        from factonio import trail
-
         with _home() as home:
             _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                     "offset": 0}])
+            # Start with a ledger: creating it changes the cache identity as well as the version.
+            self._pending("ws-a", phase="build")
             real, calls = ws._scope_reads, []
 
             def scope_reads(*args: Any) -> Any:
@@ -1068,7 +1068,7 @@ class TestV2InboxRoutes(unittest.TestCase):
                 _insert(home, "ws-b", [{"id": "t_c", "title": "[build] Done", "status": "done",
                                         "skill": "factonio:build", "offset": 1}])
                 self.assertEqual([names(), len(calls)], [["ws-a", "ws-b"], 2])
-                trail.log_decision("note", workstream="ws-a", phase="design", why="", evidence={})
+                self._pending("ws-a", phase="design")
                 self.assertEqual([names(), len(calls)], [["ws-a", "ws-b"], 3])
                 ws.load_scope("sess_none"), ws.load_scope(None, only="ws-a")  # session / detail scopes: never stored
                 self.assertEqual(len(calls), 5)
@@ -1232,17 +1232,16 @@ class TestV2InboxRoutes(unittest.TestCase):
                 if store == "kanban":
                     (home / "kanban.db").write_bytes(b"\x00garbage" * 512)
                 elif store == "trail":
-                    (data / "trail.db").write_bytes(b"\x00garbage" * 512)
+                    (data / "ledger.db").write_bytes(b"\x00garbage" * 512)
                 else:
                     (data / "repos.json").write_text("{not json", encoding="utf-8")
                 res = self._get(client)
                 self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                 self.assertNotIn(str(home), res.text)
                 status = self._get(client, "/status")
-                if store == "repos":  # the v1 /status already refuses a corrupt registry
-                    self.assertEqual(status.status_code, 503)
-                else:
-                    self.assertEqual((status.status_code, status.json()["attention"]), (200, None))
+                self.assertEqual(status.status_code, 503)
+                self.assertNotIn("attention", status.json())
+                self.assertNotIn(str(home), status.text)
 
     def test_harness_item_and_audit_count_until_the_finding_is_corrected(self):
         from factonio import trail
@@ -1252,7 +1251,8 @@ class TestV2InboxRoutes(unittest.TestCase):
             _insert(home, "ws-in", [_blocked(title="[build] Svc", reason="q")])
             row = trail.log_decision("note", workstream="ws-in", repo_slug="acme-svc", phase="design",
                                      card_id="t_q", why="", evidence={})
-            trail.log_decision("land_change", workstream="ws-in", why="", evidence={})  # reserved: not correctable
+            pending = self._pending("ws-in", card_id="t_q", repo="acme-svc")
+            self._pending("ws-in")
             api, client = fx._client()
             body = self._get(client).json()
             kinds = _kinds(body["items"])
@@ -1260,14 +1260,16 @@ class TestV2InboxRoutes(unittest.TestCase):
             [harness] = kinds["approve_harness"]
             self.assertEqual(harness["actions"][0]["pins"], {"expected_digest": live})
             self.assertEqual((sorted(kinds), body["summary"]["audit_count"]),
-                             (["approve_harness", "reply_blocked"], 2))  # the finding and the reserved row
-            self.assertEqual(self._get(client, "/v2/workstreams/ws-in").json()["audit_count"], 2)
+                             (["approve_harness", "reply_blocked"], 3))  # missing evidence and both unsettled actions
+            self.assertEqual(self._get(client, "/v2/workstreams/ws-in").json()["audit_count"], 3)
             self.assertNotIn(str(repo), json.dumps(body))
             fix = actions.add_evidence_action(supersedes_id=row["id"], phase="design", workstream="ws-in",
                                               repo="acme-svc", card_id="t_q")
             res = client.post(f"{API}{fix['endpoint']}", json={**fix["pins"], "why": "Merged via #7: CI green",
                                                                 "evidence": {"change_id": 7}, "confirmed": True})
             self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual(self._get(client).json()["summary"]["audit_count"], 2)  # prose cannot settle an action
+            self._settle("ws-in", pending)
             after = self._get(client).json()
             self.assertEqual((sorted(_kinds(after["items"])), after["summary"]["audit_count"]),
                              (["approve_harness", "reply_blocked"], 1))
@@ -1297,13 +1299,11 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertEqual(leaked_threads(threads), [])
 
     def test_barrier_terms_and_host_paths_never_leave(self):
-        from factonio import trail
-
         with _home() as home:
             _insert(home, "ws-bar", [_blocked("t_a", f"[build] Read {home}/notes", f"see {home}/x"),
                                      _blocked("t_b", "[build] HOLDOUT scenario cheat", "holdout answer", 1),
                                      _blocked("t_c", "[build] ~/secret/path", "/home/alice/key", 2)])
-            trail.log_decision("land_change", workstream="ws-bar", why=f"holdout {home}/trail", evidence={})
+            self._pending("ws-bar", why=f"holdout {home}/trail")
             _, client = fx._client()
             texts = [self._get(client).text, json.dumps(self._get(client, "/status").json()["attention"])]
             body = json.loads(texts[0])

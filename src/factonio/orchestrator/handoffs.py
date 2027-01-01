@@ -115,11 +115,12 @@ def _missed_plans(current: _Stamps) -> None:
 
 
 def _missed_handoffs(current: _Stamps) -> None:
-    """Recover a lost hook without rereading completed Workstreams or polling the forge."""
+    """Recover lost hooks from one snapshot of observations and questions, without polling the forge."""
     from ..foundation.store_kanban import open_board_ro
 
+    histories = ledger.histories(("observation.recorded", "decision.asked"))
     with _apart("stopped verifications"):
-        command_questions.recover()
+        command_questions.recover(histories)
     with _apart("reviews"), open_board_ro() as conn:
         missed_reviews(conn, decisions.finished)
     with _apart("plans"):
@@ -129,7 +130,7 @@ def _missed_handoffs(current: _Stamps) -> None:
         if stream and (stream, card, run, block) not in asked:
             with _apart(card):
                 handoff_question(task_id=card)
-    for stream, history in ledger.histories("observation.recorded").items():
+    for stream, history in histories.items():
         with _apart(stream):
             history = _with_lost_starts(stream, history)
             reported = observations(history, "design") + observations(history, "assessment")

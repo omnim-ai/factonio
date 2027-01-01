@@ -289,8 +289,8 @@ def _landing_index(rows: Iterable[Row]) -> dict[tuple[str, int | str], Row]:
     return index
 
 
-def specialist_reviews(requests: Mapping[str, Row], registry: Row, *, trail_conn: Any, kanban_conn: Any,
-                       scopes: Mapping[str, str] | None = None, governing: dict[str, GoverningRound] | None = None) -> dict[str, dict[str, Any]]:
+def specialist_reviews(requests: Mapping[str, Row], registry: Row, *, kanban_conn: Any,
+                       governing: dict[str, GoverningRound] | None = None) -> dict[str, dict[str, Any]]:
     from ..ledger.landings import landings
     if not requests:
         return {}
@@ -330,6 +330,7 @@ def specialist_reviews(requests: Mapping[str, Row], registry: Row, *, trail_conn
                                      for r in pinned for row in reviewers_of(r)]
             view["reviewers"] = [dict(reviewer, action=None) for reviewer in view["reviewers"]]
         else:
+            rounds = [r for r in rounds if r.opened.stream == req["builder"]] if "builder" in req else rounds
             try:
                 view = _decide(entry, target, rounds, records.answers, req["live_head"], req["target_base"], board=kanban_conn)
             except ValueError as exc:

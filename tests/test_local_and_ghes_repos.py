@@ -1265,7 +1265,8 @@ class TestForgeRouting(unittest.TestCase):
             main = _git(repo, "rev-parse", "main").strip()
             from factonio import ledger
             from factonio.ledger.store import ledger_path
-            self.assertTrue(trail.trail_writable())
+            with ledger.held_history("t-pub"):
+                self.assertTrue(ledger.present())
             ledger.append("t-pub", lambda _: [ledger.New("observation.recorded", "system", {"kind": "fixture"})])
             with closing(sqlite3.connect(ledger_path())) as holder:
                 holder.execute("BEGIN IMMEDIATE")  # no landing without a durable request

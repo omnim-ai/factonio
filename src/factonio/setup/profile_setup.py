@@ -261,6 +261,9 @@ def init_factonio_profile(
     if workers < 1:
         raise ValueError("max_concurrent_workers must be >= 1")
 
+    from .. import ledger
+    if ledger.present():
+        ledger.back_up()
     created = False
     if not profile_exists(WORKER_PROFILE):
         profile_dir = create_profile(
@@ -423,9 +426,8 @@ def _ledger_check(warnings: list[str]) -> dict[str, Any]:
     try:
         if not ledger.present():
             return {"name": "ledger", "ok": True, "detail": "not created yet"}
-    except ledger.LedgerUnavailable:
-        ok = False
-        detail = "unavailable — check permissions and retry; if damaged, restore a checked backup"
+    except ledger.LedgerUnavailable as exc:
+        return {"name": "ledger", "ok": False, "detail": f"{exc} Check permissions; if damaged, restore a checked backup."}
     else:
         ok, detail = True, "present and readable"
     age = ledger.backup_age()

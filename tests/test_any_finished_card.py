@@ -259,7 +259,7 @@ class TestAnyFinishedCard(unittest.TestCase):
             for card in j.cards():
                 disturb(card.id, "archived")
             w.tick()
-            for shown in (w.api("GET", "/v2/workstreams")[1], w.api("GET", "/cards")[1], w.owner("status")):
+            for shown in (w.api("GET", "/v2/workstreams")[1], w.owner("status")):
                 self.assertNotIn(j.id, str(shown))
                 self.assertIn(k.id, str(shown))
 

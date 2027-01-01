@@ -69,7 +69,7 @@ def _assessed_build(facts: RetryFacts, card: Mapping[str, Any]) -> tuple[Mapping
 
 
 def _known(facts: RetryFacts) -> FindingFacts:
-    return FindingFacts(facts.repo, facts.workstream, facts.unit, facts.cards, facts.runs, facts.rounds, {}, {}, {}, None)
+    return FindingFacts(facts.repo, facts.workstream, facts.unit, facts.cards, facts.runs, facts.rounds, {}, {}, None)
 
 
 def _delivery(facts: RetryFacts, build: Mapping[str, Any]) -> tuple[ReviewTarget, Optional[str], list[str]]:

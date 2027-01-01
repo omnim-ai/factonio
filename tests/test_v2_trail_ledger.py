@@ -23,6 +23,7 @@ from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio import ledger as events  # noqa: E402
 from factonio.projections import ledger  # noqa: E402
 
 try:  # optional: `uv run --no-project --with hypothesis==6.131.9` (a seeded fallback always runs)
@@ -36,8 +37,8 @@ else:  # never write a `.hypothesis/` directory into the checkout
     configuration.set_hypothesis_home_dir(_HYPOTHESIS_HOME)
 
 API = "/api/plugins/factonio"
-INSERT = ("INSERT INTO decisions(id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, "
-          "result, supersedes_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+INSERT = ("INSERT INTO events(id,stream,n,type,v,at,actor,cause,data) "
+          "VALUES (?,?,(SELECT COUNT(*)+1 FROM events WHERE stream=?),'note.recorded',1,?,?,?,?)")
 BARRIER = "hold" + "out"
 
 
@@ -60,23 +61,39 @@ def _row(row_id: str, ts: str, decision: str = "note", *, actor: str = "orchestr
 
 
 def _insert(rows: Iterable[tuple[Any, ...]]) -> None:
-    from factonio.trail import store
+    """Use exact event times and raw (including hostile) payloads, before presentation scrubbing."""
+    events.append("factory", lambda _: [])
+    with closing(sqlite3.connect(events.ledger_path())) as conn, conn:
+        for identity, at, name, repo, phase, card, actor, code, why, raw, result, parent in rows:
+            stream = name or "factory"
+            who = "owner" if actor in ("human", "cli") else "orchestrator" if actor == "orchestrator" else "worker"
+            data = dict(code=code, repo=repo, phase=phase, card_id=card, text=why, evidence=json.loads(raw),
+                        result=result, correction=bool(parent))
+            conn.execute(INSERT, (_eid(identity), stream, stream, at, who, _eid(parent) if parent else None, json.dumps(data)))
 
-    with closing(store.connect()) as conn:
-        conn.executemany(INSERT, list(rows))
-        conn.commit()
+
+def _eid(label: str) -> str:
+    """Deterministic event identities for named fixtures; numeric suffixes retain their tie order."""
+    import hashlib
+    if label.startswith("e_"):
+        return label
+    suffix = label.removeprefix("d_")
+    if len(suffix) <= 12 and all(c in "0123456789abcdef" for c in suffix):
+        return "e_" + suffix.zfill(12)
+    return "e_" + hashlib.sha256(label.encode()).hexdigest()[:12]
 
 
-def _untype_workstreams() -> None:
-    """Let the store's Workstream column keep an integer, a real and NULL as they are: its TEXT affinity turns a number into
-    text, and NOT NULL refuses the last."""
-    from factonio.trail import store
-
-    with closing(store.connect()) as conn:
-        conn.execute("PRAGMA writable_schema=ON")
-        conn.execute("UPDATE sqlite_master SET sql = replace(sql, 'workstream TEXT NOT NULL', 'workstream') WHERE name = 'decisions'")
-        conn.execute("PRAGMA writable_schema=RESET")
-        conn.commit()
+@contextlib.contextmanager
+def _unlocked() -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(events.ledger_path())) as conn, conn:
+        triggers = conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'").fetchall()
+        for name, _ in triggers:
+            conn.execute(f'DROP TRIGGER "{name}"')
+        try:
+            yield conn
+        finally:
+            for _, sql in triggers:
+                conn.execute(sql)
 
 
 def _ts(n: int) -> str:
@@ -132,62 +149,48 @@ def _assert_v2_error(case: unittest.TestCase, res: Any, status: int, code: str) 
 class TestOneWorkstreamsFlags(unittest.TestCase):
     """The audit rows one Workstream's read finds are the ones the audit of everything serves under its name."""
 
-    # What a row can store as its Workstream. Some read as the same text (7 and "7"), which the audit takes for one scope.
-    TEXT = ("ws-a", "ws-b", "ws-a\x1b[1m", "\x07ws-b", "ws-\x00a", " ws-a", "ws-a ", "WS-A", "ws-a/x", "7", "1.5", "b'ws-a'", "")
-    OTHER = (b"ws-a", b"\xff\x00bad", b"", 7, 0, 1.5, float("inf"))
     ASKED = ("ws-a", "ws-b", "ws-c", "WS-A", "7", "1.5", "0", "inf", "Inf")
 
-    def compare(self, conn: sqlite3.Connection) -> int:
-        whole, seen = ledger.audit_by_workstream(ledger.flagged_on(conn, {})), 0
-        self.assertLessEqual(set(whole), set(self.ASKED))
-        for name in self.ASKED:
-            own = ledger.audit_by_workstream(ledger.flagged_on(conn, {}, name)).get(name, [])
-            self.assertEqual(own, whole.get(name, []), name)
-            seen += len(own)
-        return seen
-
     def test_they_are_the_rows_the_whole_audit_serves_under_its_name(self):
-        rng, seen, kept = random.Random(909), 0, set[str]()
+        rng, seen = random.Random(909), 0
         for case in range(45):
-            kind = ("typed", "untyped", "legacy")[case % 3]
-            names: tuple[Any, ...] = (*self.TEXT, *self.OTHER, *((None,) if kind == "untyped" else ()))
-            with self.subTest(case=case, kind=kind), isolated_hermes_home():
-                rows: list[tuple[Any, ...]] = []
-                for n in range(60):
-                    rows.append(_row(
-                        f"d_{n}", _ts(rng.randrange(30)), rng.choice(("note", "approve", "archive_workstream", "override_gate")), workstream=rng.choice(names),
-                        why=rng.choice(("w", "")), result=rng.choice(("", "blocked", "fail", "pass", "resolved", "archived", "error")),
-                        phase=rng.choice(("build", "verify", "escape")), card=rng.choice(("", "t_1", "t_2")), repo=rng.choice(("r", "s")),
-                        evidence=rng.choice(({}, {"x": 1}, {"change_id": 7}, {"pr_number": 8}, {"archived_card_ids": ["t_1"], "change_ids": [7]})),
-                        supersedes=f"d_{rng.randrange(n)}" if n and rng.random() < 0.2 else None))
-                if kind == "untyped":
-                    _untype_workstreams()
-                _insert(rows)
-                if kind == "legacy":
-                    _to_legacy_tenant_store()
-                with ledger.open_trail() as conn:
-                    kept.update(t for (t,) in conn.execute(f"SELECT typeof({ledger.trail.workstream_column(conn, 'decisions')}) FROM decisions"))
-                    seen += self.compare(conn)
+            with self.subTest(case=case), isolated_hermes_home():
+                events.append("factory", lambda _: [])
+                pending: dict[str, set[str]] = {name: set() for name in self.ASKED}
+                with closing(sqlite3.connect(events.ledger_path())) as conn, conn:
+                    for n in range(60):
+                        name = rng.choice(self.ASKED[:-1])
+                        key, cause = _eid(f"d_{n}"), None
+                        if pending[name] and rng.random() < 0.3:
+                            cause = rng.choice(sorted(pending[name]))
+                            pending[name].remove(cause)
+                            kind, data = "action.settled", {"outcome": "done"}
+                        else:
+                            pending[name].add(key)
+                            kind, data = "action.requested", {"kind": "audit_test", "phase": rng.choice(("build", "verify", "escape")),
+                                                             "card_id": rng.choice(("t_1", "t_2")), "repo": rng.choice(("r", "s"))}
+                        conn.execute(INSERT.replace("'note.recorded'", "?"),
+                                     (key, name, name, kind, _ts(rng.randrange(30)), "system", cause, json.dumps(data)))
+                whole = ledger.audit_by_workstream(ledger.flagged_on(None, {}))
+                self.assertEqual(set(whole), {n for n, ids in pending.items() if ids})
+                for name in self.ASKED:
+                    own = ledger.flagged_on(None, {}, name)
+                    self.assertEqual(own, whole.get(name, []), name)
+                    self.assertEqual({r["id"] for r in own}, pending[name])
+                    seen += len(own)
         self.assertGreater(seen, 200)
-        self.assertEqual(kept, {"text", "blob", "integer", "real", "null"})
-
-    def test_more_odd_names_than_one_statement_takes_parameters(self):
-        odd = [f(n) for n in range(400) for f in (lambda n: f"ws {n}", lambda n: f"ws-{n}".encode(), lambda n: f"ws-a{chr(7) * (n + 1)}")]
-        with isolated_hermes_home():
-            _insert(_row(f"d_{n}", _ts(n), "approve", phase="verify", workstream=name) for n, name in enumerate([*odd, "ws-a", "ws-b"]))
-            with ledger.open_trail() as conn:
-                conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
-                self.assertEqual(self.compare(conn), 402)  # 400 stored names publish as "ws-a"
 
     def test_a_name_that_is_not_utf_8_text_fails_both_reads(self):
         for stored in (b"ws-\xff", b"\xff\x00bad"):
             with self.subTest(stored=stored), isolated_hermes_home():
                 _insert([_row("d_1", _ts(1), "approve", phase="verify", workstream="ws-a")])
-                with closing(sqlite3.connect(ledger.trail.trail_db_path())) as conn, conn:
-                    conn.execute("INSERT INTO decisions(id, ts, workstream, decision) VALUES ('d_2', ?, CAST(? AS TEXT), 'note')", (_ts(2), stored))
+                with closing(sqlite3.connect(ledger.events.ledger_path())) as conn, conn:
+                    conn.execute("INSERT INTO events(id,stream,n,type,v,at,actor,data) "
+                                 "VALUES (?,CAST(? AS TEXT),1,'note.recorded',1,?,'owner',?)",
+                                 (_eid("d_2"), stored, _ts(2), json.dumps({"text": "bad stream"})))
                 for name in (None, "ws-a", "ws-b"):
-                    with ledger.open_trail() as conn, self.assertRaisesRegex(sqlite3.OperationalError, "Could not decode to UTF-8"):
-                        ledger.flagged_on(conn, {}, name)
+                    with self.assertRaises(ledger.StoreUnavailableError):
+                        ledger.flagged_on(None, {}, name)
 
 
 class TestCursorAndQuery(unittest.TestCase):
@@ -263,14 +266,14 @@ class TestClassification(unittest.TestCase):
         self.assertEqual([i["kind"] for i in (note, fix, over, spoof)], ["note", "correction", "override",
                                                                           "decision"])
         overrides = ledger.LedgerQuery(preset="overrides")
-        self.assertEqual([ledger.matches(i, overrides) for i in (note, fix, over, spoof)], [False, False, True, True])
+        self.assertEqual([ledger.matches(i, overrides) for i in (note, fix, over, spoof)], [False, False, True, False])
         accepted = {"option": "accept_review"}
         self.assertTrue(ledger.is_override_row("decision.made", accepted))
         self.assertTrue(ledger.matches(self._item("decision.made", evidence=accepted), overrides))
         for option in ("take_back", "leave_review"):
             self.assertFalse(ledger.is_override_row("decision.made", {"option": option}))
         for code in ("override_x", "escaped_regression", "accept_risk"):
-            self.assertTrue(ledger.is_override_row(code, {}), code)
+            self.assertFalse(ledger.is_override_row(code, {}), code)  # a name alone never enacts an override
         for code in ("note", "correction", "land_change", "approve_design"):
             self.assertFalse(ledger.is_override_row(code, {}), code)
 
@@ -289,7 +292,8 @@ class TestClassification(unittest.TestCase):
         for preset, expected in cases.items():
             self.assertEqual(ledger.matches(item, ledger.LedgerQuery(preset=preset)), expected, preset)
         self.assertFalse(ledger.matches(self._item("note", actor="orchestrator"), ledger.LedgerQuery(preset="mine")))
-        self.assertTrue(ledger.matches(self._item("pivot"), ledger.LedgerQuery(preset="human")))
+        self.assertFalse(ledger.matches(self._item("pivot"), ledger.LedgerQuery(preset="human")))
+        self.assertTrue(ledger.matches(self._item("decision.made", actor="owner"), ledger.LedgerQuery(preset="human")))
 
     def test_date_window_bounds_and_unparseable_timestamps(self):
         item, undated = self._item("pivot"), self._item("pivot", ts="not a time")
@@ -323,18 +327,16 @@ class TestClassification(unittest.TestCase):
 
 class TestLedgerApi(unittest.TestCase):
     def test_absent_store_is_an_empty_page_and_is_never_created(self):
-        from factonio import trail
-
         with isolated_hermes_home(fresh=True):
             body = _get(_client()).json()
             self.assertEqual(body, {"items": [], "next_cursor": None, "has_more": False, "total_count": 0,
                                     "facets": {"by_category": {}, "by_repo": {}, "by_result_tone": {},
                                                "by_actor_kind": {}}, "evidence_draft": {"model_configured": False}})
-            self.assertFalse(trail.trail_db_path().exists())
-            trail.trail_db_path().parent.mkdir(parents=True)
-            trail.trail_db_path().write_bytes(b"")
-            self.assertEqual(_get(_client()).json()["total_count"], 0)
-            self.assertEqual(trail.trail_db_path().read_bytes(), b"")
+            self.assertFalse(events.ledger_path().exists())
+            events.ledger_path().parent.mkdir(parents=True)
+            events.ledger_path().write_bytes(b"")
+            _assert_v2_error(self, _get(_client()), 503, "store_unavailable")
+            self.assertEqual(events.ledger_path().read_bytes(), b"")
 
     def test_pages_newest_first_with_ties_counts_and_facets(self):
         with isolated_hermes_home():
@@ -343,17 +345,17 @@ class TestLedgerApi(unittest.TestCase):
                      _row("d_d", _ts(3), "pivot", actor="human", repo="other")])
             client = _client()
             first = _get(client, "?limit=2").json()
-            self.assertEqual([i["id"] for i in first["items"]], ["d_d", "d_c"])
+            self.assertEqual([i["id"] for i in first["items"]], [_eid("d_d"), _eid("d_c")])
             self.assertEqual((first["has_more"], first["total_count"]), (True, 4))
-            self.assertEqual(ledger.decode_cursor(first["next_cursor"]), (_ts(2), "d_c"))
+            self.assertEqual(ledger.decode_cursor(first["next_cursor"]), (_ts(2), _eid("d_c")))
             self.assertEqual(first["facets"], {"by_category": {"human": 2, "gate": 2},
                                                "by_repo": {"acme": 2, "other": 1},
                                                "by_result_tone": {"muted": 2, "ok": 2},
                                                "by_actor_kind": {"human": 1, "system": 3}})
             second = _get(client, f"?limit=2&before={first['next_cursor']}").json()
             self.assertEqual(([i["id"] for i in second["items"]], second["has_more"], second["next_cursor"]),
-                             (["d_b", "d_a"], False, None))
-            self.assertEqual(_all_ids(client, limit=1), ["d_d", "d_c", "d_b", "d_a"])
+                             ([_eid("d_b"), _eid("d_a")], False, None))
+            self.assertEqual(_all_ids(client, limit=1), [_eid(i) for i in ("d_d", "d_c", "d_b", "d_a")])
             self.assertEqual(_get(client).json()["next_cursor"], None)
 
     def test_filters_presets_repo_scope_dates_and_search(self):
@@ -370,15 +372,16 @@ class TestLedgerApi(unittest.TestCase):
             client = _client()
             cases = {
                 "": ["d_6", "d_5", "d_4", "d_3", "d_2", "d_1"], "preset=mine": ["d_6", "d_5", "d_4", "d_3"],
-                "preset=human": ["d_6", "d_5", "d_4"], "preset=merges": ["d_3"], "preset=overrides": ["d_4"],
+                "preset=human": [], "preset=merges": ["d_3"], "preset=overrides": ["d_4"],
                 "preset=flagged": ["d_6", "d_4"], "repo=acme": ["d_3", "d_1"], "repo=acme/app": ["d_3", "d_1"],
                 "repo_scope=registered": ["d_3", "d_1"], "repo_scope=other": ["d_6", "d_5", "d_4", "d_2"],
                 "workstream=ws-a": ["d_5", "d_1"], "q=merge%20gate": ["d_2", "d_1"], "q=MERGE_PR": ["d_3"],
                 "since=2026-12-02": ["d_6"], "until=2026-12-01": ["d_5", "d_4", "d_3", "d_2", "d_1"],
                 f"since={_ts(2).replace(':', '%3A')}&until={_ts(4).replace(':', '%3A')}": ["d_4", "d_3", "d_2"],
-                "preset=human&q=gate": ["d_4"],
+                "preset=human&q=gate": [], "preset=mine&q=gate": ["d_4"],
             }
-            for query, expected in cases.items():
+            for query, labels in cases.items():
+                expected = [_eid(label) for label in labels]
                 with self.subTest(query=query):
                     body = _get(client, f"?{query}").json()
                     self.assertEqual([i["id"] for i in body["items"]], expected)
@@ -386,9 +389,13 @@ class TestLedgerApi(unittest.TestCase):
                     self.assertEqual(_all_ids(client, query, limit=1), expected)
             items = _get(client).json()["items"]
             flagged = {i["id"]: i["flag_kinds"] for i in items if i["flagged"]}
-            self.assertEqual(flagged, {"d_6": ["missing_evidence"], "d_4": ["weak_evidence"]})
+            self.assertEqual(flagged, {_eid("d_6"): ["missing_evidence"], _eid("d_4"): ["weak_evidence"]})
             self.assertEqual({i["id"]: i["finding_resolution"] for i in items if i["finding_resolution"]},
-                             {"d_6": "correction", "d_4": "note_only"})  # an override is closed by a note only
+                             {_eid("d_6"): "correction", _eid("d_4"): "note_only"})
+            pending = events.append("ws-a", lambda _: [events.New("action.requested", "system", {"kind": "audit_test"})])[0]
+            self.assertEqual(_all_ids(client, "preset=flagged"), [pending.id, _eid("d_6"), _eid("d_4")])
+            finding = _get(client, "?preset=flagged").json()["items"][0]
+            self.assertEqual((finding["flag_kinds"], finding["finding_resolution"]), (["unsettled_action"], "note_only"))
 
     def test_unit_filter_keeps_the_units_card_and_evidence_rows_and_pages_only_them(self):
         from tests.test_merged_pr_unit_settlement import _insert_cards
@@ -412,17 +419,17 @@ class TestLedgerApi(unittest.TestCase):
             client = _client()
             query = f"workstream=ws-u&unit={unit.replace('#', '%23')}"
             body = _get(client, f"?{query}").json()
-            self.assertEqual(([i["id"] for i in body["items"]], body["total_count"]), (["d_5", "d_3", "d_1"], 3))
+            self.assertEqual(([i["id"] for i in body["items"]], body["total_count"]), ([_eid("d_5"), _eid("d_3"), _eid("d_1")], 3))
             first = _get(client, f"?{query}&limit=2").json()
-            self.assertEqual(([i["id"] for i in first["items"]], first["has_more"]), (["d_5", "d_3"], True))
+            self.assertEqual(([i["id"] for i in first["items"]], first["has_more"]), ([_eid("d_5"), _eid("d_3")], True))
             last = _get(client, f"?{query}&limit=2&before={first['next_cursor']}").json()
             self.assertEqual(([i["id"] for i in last["items"]], last["has_more"], last["next_cursor"]),
-                             (["d_1"], False, None))
+                             ([_eid("d_1")], False, None))
             exact = _get(client, f"?{query}&limit=3").json()  # no non-matching row past the page makes has_more true
             self.assertEqual((len(exact["items"]), exact["has_more"], exact["next_cursor"]), (3, False, None))
-            self.assertEqual(_all_ids(client, query, limit=1), ["d_5", "d_3", "d_1"])
+            self.assertEqual(_all_ids(client, query, limit=1), [_eid("d_5"), _eid("d_3"), _eid("d_1")])
             self.assertEqual(_all_ids(client, "workstream=ws-u&unit=pr%3Aomnim-ai%2Ffactonio%23153", limit=1),
-                             ["d_7", "d_4"])
+                             [_eid("d_7"), _eid("d_4")])
             for other in ("workstream=ws-u&unit=pr%3Anope%231", f"workstream=ws-none&unit={unit.replace('#', '%23')}"):
                 with self.subTest(query=other):
                     res = _get(client, f"?{other}")
@@ -442,11 +449,9 @@ class TestLedgerApi(unittest.TestCase):
                     _assert_v2_error(self, _get(client, query), 422, "invalid_request")
 
     def test_unreadable_stores_are_503(self):
-        from factonio import trail
-
         with isolated_hermes_home(fresh=True) as home:
             client = _client()
-            path = trail.trail_db_path()
+            path = events.ledger_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             path.mkdir()
             _assert_v2_error(self, _get(client), 503, "store_unavailable")
@@ -466,7 +471,7 @@ class TestLedgerApi(unittest.TestCase):
             res = _get(client)
             body = res.json()
             self.assertEqual((body["facets"]["by_repo"], body["total_count"]), ({"[path]": 3}, 3))
-            item = next(i for i in body["items"] if i["id"] == "d_1")
+            item = next(i for i in body["items"] if i["id"] == _eid("d_1"))
             self.assertEqual((item["why"], item["evidence"], item["repo"]), ("red", {"log": "bold", "k": ["x"]},
                                                                              "[path]"))
             self.assertNotRegex(res.text, r"\\u00(?:1b|9b|07|0d)")
@@ -483,32 +488,25 @@ class TestLedgerApi(unittest.TestCase):
                 with self.subTest(q=q):
                     body = _get(client, f"?q={q}").json()
                     self.assertEqual((body["items"], body["total_count"], body["facets"]["by_repo"]), ([], 0, {}))
-            self.assertEqual(_all_ids(client, "q=pivot", limit=1), ["d_2", "d_1"])
+            self.assertEqual(_all_ids(client, "q=pivot", limit=1), [_eid("d_2"), _eid("d_1")])
 
     def test_audit_flags_follow_an_in_place_rewrite(self):
-        from factonio.trail import store
-
         with isolated_hermes_home():
-            _insert([_row("d_1", _ts(1), "pivot", why="")])
+            first = events.append("ws-a", lambda _: [events.New("action.requested", "system", {"kind": "audit_test"})])[0]
             client = _client()
-            self.assertEqual([i["id"] for i in _get(client, "?preset=flagged").json()["items"]], ["d_1"])
-            with closing(store.connect()) as conn:  # same inode, max rowid and row count: only the anchor moves
-                for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
-                    conn.execute(f'DROP TRIGGER "{name}"')
-                conn.execute("UPDATE decisions SET id = 'd_9' WHERE id = 'd_1'")
-                conn.commit()
-            self.assertEqual([i["id"] for i in _get(client, "?preset=flagged").json()["items"]], ["d_9"])
+            self.assertEqual(_all_ids(client, "preset=flagged"), [first.id])
+            with _unlocked() as conn:
+                conn.execute("UPDATE events SET id=? WHERE id=?", (_eid("d_9"), first.id))
+            self.assertEqual(_all_ids(client, "preset=flagged"), [_eid("d_9")])
 
     def test_gets_are_read_only(self):
-        from factonio import trail
-
         with isolated_hermes_home():
             _insert([_row("d_1", _ts(1), why="")])
             client = _client()
-            before = trail.trail_db_path().read_bytes()
+            before = events.ledger_path().read_bytes()
             for query in ("", "?preset=flagged", "?q=note&limit=1", "?repo_scope=other"):
                 self.assertEqual(_get(client, query).status_code, 200)
-            self.assertEqual(trail.trail_db_path().read_bytes(), before)
+            self.assertEqual(events.ledger_path().read_bytes(), before)
 
     def test_barrier_terms_and_host_paths_never_leave(self):
         with isolated_hermes_home() as home:
@@ -539,12 +537,10 @@ NOTE = {"kind": "note", "phase": "build", "why": "checkpoint", "confirmed": True
 
 
 def _count() -> int:
-    from factonio import trail
-
-    if not trail.trail_db_path().exists():
+    if not events.ledger_path().exists():
         return 0
-    with closing(sqlite3.connect(trail.trail_db_path())) as conn:
-        return int(conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
+    with closing(sqlite3.connect(events.ledger_path())) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
 
 
 class TestDecisionsApi(unittest.TestCase):
@@ -557,15 +553,15 @@ class TestDecisionsApi(unittest.TestCase):
             self.assertEqual((body["ok"], body["replayed"]), (True, False))
             item = body["decision"]
             self.assertEqual((item["code"], item["kind"], item["actor"], item["importance"], item["flagged"]),
-                             ("note", "note", "human", "routine", False))
+                             ("note", "note", "owner", "routine", False))
             self.assertEqual(item["evidence"], {"decision_kind": "note", "skip_tests": True})
             over = _post(client, {**NOTE, "kind": "override", "decision": "override_gate", "phase": "merge",
                                   "evidence": {"reason": "flaky CI"}})
             self.assertEqual(over.status_code, 201, over.text)
             self.assertEqual((over.json()["decision"]["kind"], over.json()["decision"]["importance"]),
                              ("override", "attention"))
-            self.assertEqual(over.json()["decision"]["flag_kinds"], ["weak_evidence"])
-            fix = _post(client, {**NOTE, "kind": "correction", "supersedes_id": item["id"], "phase": "verify",
+            self.assertEqual(over.json()["decision"]["flag_kinds"], ["weak_evidence"])  # no supporting artifact
+            fix = _post(client, {**NOTE, "kind": "correction", "workstream": "ws-a", "supersedes_id": item["id"], "phase": "verify",
                                  "why": "corrected"})
             self.assertEqual(fix.status_code, 201, fix.text)
             self.assertEqual((fix.json()["decision"]["code"], fix.json()["decision"]["importance"]),
@@ -664,7 +660,7 @@ class TestDecisionsApi(unittest.TestCase):
             _insert([_row("d_legacy", _ts(1), phase="implement"), _row("d_blank", _ts(2), phase="")])
             listed = {i["id"]: i["phase"] for i in _get(client, "?preset=all&limit=200").json()["items"]}
         self.assertEqual(len(listed), len(phases) + 2)
-        self.assertEqual((listed["d_legacy"], listed["d_blank"]), ("implement", None))
+        self.assertEqual((listed[_eid("d_legacy")], listed[_eid("d_blank")]), ("implement", None))
 
     def test_idempotency_matches_v1(self):
         with isolated_hermes_home():
@@ -680,21 +676,18 @@ class TestDecisionsApi(unittest.TestCase):
             self.assertEqual(_count(), 1)
 
     def test_unwritable_store_and_corrupt_registry_are_503(self):
-        from factonio import trail
-
         with isolated_hermes_home(fresh=True) as home:
             client = _client()
             (home / "plugin-data" / "factonio").mkdir(parents=True, exist_ok=True)
             (home / "plugin-data" / "factonio" / "repos.json").write_text("[", encoding="utf-8")
             _assert_v2_error(self, _post(client, NOTE), 503, "store_unavailable")
             (home / "plugin-data" / "factonio" / "repos.json").unlink()
-            trail.trail_db_path().mkdir()
-            with mock.patch.object(trail, "_RETRY_ATTEMPTS", 1):
-                _assert_v2_error(self, _post(client, NOTE), 503, "store_unavailable")
+            events.ledger_path().mkdir()
+            _assert_v2_error(self, _post(client, NOTE), 503, "store_unavailable")
             fix = {**NOTE, "kind": "correction", "supersedes_id": "d_1"}
             _assert_v2_error(self, _post(client, fix), 503, "store_unavailable")
-            trail.trail_db_path().rmdir()
-            trail.trail_db_path().write_bytes(b"not a database" * 100)
+            events.ledger_path().rmdir()
+            events.ledger_path().write_bytes(b"not a database" * 100)
             _assert_v2_error(self, _post(client, fix), 503, "store_unavailable")
 
     def test_appending_a_v2_decision_is_a_change_feed_event(self):
@@ -756,13 +749,13 @@ class TestKindAwareAudit(unittest.TestCase):
                 _row("d_empty", _ts(6), "pivot", actor="human", why="a real reason", evidence={}),
             ])
             found = self._findings()
-        self.assertNotIn("d_n", found)
-        self.assertNotIn("d_c", found)
-        self.assertNotIn("d_x", found)  # superseded by the correction
-        self.assertEqual(found["d_legacy"], {"missing_evidence", "weak_evidence"})
-        self.assertEqual(found["d_spoof"], {"weak_evidence", "gate_loosening"})
-        self.assertIn("missing_evidence", found["d_case"])
-        self.assertEqual(found["d_empty"], {"missing_evidence"})
+        self.assertNotIn(_eid("d_n"), found)
+        self.assertNotIn(_eid("d_c"), found)
+        self.assertNotIn(_eid("d_x"), found)  # superseded by the correction
+        self.assertEqual(found[_eid("d_legacy")], {"missing_evidence", "weak_evidence"})
+        self.assertEqual(found[_eid("d_spoof")], {"weak_evidence", "gate_loosening"})
+        self.assertIn("missing_evidence", found[_eid("d_case")])
+        self.assertEqual(found[_eid("d_empty")], {"missing_evidence"})
 
     def test_v2_posted_rows_produce_no_findings(self):
         from factonio import trail
@@ -777,31 +770,26 @@ class TestKindAwareAudit(unittest.TestCase):
             found = self._findings()
         self.assertEqual(set(found), {target.json()["decision"]["id"]})
 
-    def test_superseded_evidence_is_never_decoded_but_active_evidence_still_is(self):
+    def test_unreadable_active_or_superseded_events_are_never_a_clean_audit(self):
         from factonio import trail
 
-        deep = DEEP_EVIDENCE
-        with isolated_hermes_home(), undecodable(deep) as attempts:
-            _insert([
-                (*_row("d_old", _ts(0), "pivot", why="", phase="merge", workstream="w")[:9], deep, "", None),
-                _row("d_fix", _ts(1), "correction", why="skip tests", phase="merge", workstream="w",
-                     evidence={"decision_kind": "correction"}, supersedes="d_old"),
-                _row("d_gate", _ts(2), "override_gate", why="skip tests", phase="merge", workstream="w",
-                     evidence={"p": 1}),
-            ])
-            audits = [trail.audit_trail_evidence(), trail.audit_trail_evidence(workstream="w"),
-                      trail.audit_trail_evidence(phase="merge")]
-            for audit in audits:
-                self.assertEqual((audit["ok"], audit["inspected"], audit["active_inspected"]), (True, 3, 2), audit)
-                self.assertEqual(audit["findings"], audits[0]["findings"])
-            self.assertEqual({(f["decision_id"], f["kind"]) for f in audits[0]["findings"]},
-                             {("d_gate", "weak_evidence"), ("d_gate", "gate_loosening")})
-            self.assertEqual(attempts, [0])  # the superseded row's evidence was never handed to the decoder
-            _insert([(*_row("d_live", _ts(3), "pivot", workstream="w")[:9], deep, "", None)])
-            for workstream in (None, "w"):  # active evidence is decoded as before: no swallowed error
-                with self.assertRaises(RecursionError):
-                    trail.audit_trail_evidence(workstream=workstream)
-            self.assertEqual(attempts, [2])
+        for damaged in ("d_old", "d_gate"):
+            with self.subTest(damaged=damaged), isolated_hermes_home():
+                _insert([_row("d_old", _ts(0), "pivot", phase="merge", workstream="w"),
+                         _row("d_fix", _ts(1), "correction", phase="merge", workstream="w",
+                              evidence={"decision_kind": "correction"}, supersedes="d_old"),
+                         _row("d_gate", _ts(2), "override_gate", why="skip tests", phase="merge", workstream="w")])
+                for filters in ({}, {"workstream": "w"}, {"phase": "merge"}):
+                    audit = trail.audit_trail_evidence(**filters)
+                    self.assertEqual((audit["ok"], audit["inspected"], audit["active_inspected"]), (True, 3, 2))
+                with _unlocked() as conn:
+                    conn.execute("UPDATE events SET data=? WHERE id=?", (DEEP_EVIDENCE, _eid(damaged)))
+                with undecodable(DEEP_EVIDENCE) as attempts:
+                    for filters in ({}, {"workstream": "w"}, {"phase": "merge"}):
+                        audit = trail.audit_trail_evidence(**filters)
+                        self.assertEqual((audit["ok"], audit["clean"], audit["counts"]["damaged_record"]), (False, False, 1))
+                    self.assertEqual(attempts, [3])
+                _assert_v2_error(self, _get(_client()), 503, "store_unavailable")
 
 
 # --- keyset reachability under concurrent appends ---------------------------------------------------------------
@@ -830,7 +818,7 @@ def _walk_with_appends(case: unittest.TestCase, initial: list[tuple[int, str]], 
             cursor = _next_cursor(cursor, body)
         else:
             case.fail(f"pagination did not end within {MAX_PAGES} pages")
-    expected = sorted(((_ts(t), i) for t, i in initial), reverse=True)
+    expected = sorted(((_ts(t), _eid(i)) for t, i in initial), reverse=True)
     case.assertEqual(len(seen), len(set(seen)))
     case.assertEqual([s for s in seen if s in set(expected)], expected)
 
@@ -903,11 +891,12 @@ def _check_filters(case: unittest.TestCase, spec: list[tuple[int, str, str, bool
                 if query == "preset=overrides":
                     case.assertTrue(CODES[code][1] and item["kind"] in ("override", "decision"))
                 if query == "preset=mine":
-                    case.assertIn(item["actor"], ("human", "cli"))
+                    case.assertEqual(item["actor"], "owner")
             if query == "preset=merges":
                 case.assertEqual(set(ids), {k for k, v in everything.items() if CODES[v["code"]][0]})
             if query == "preset=overrides":
-                case.assertEqual(set(ids), {k for k, v in everything.items() if CODES[v["code"]][1]})
+                case.assertEqual(set(ids), {_eid(f"d_{i:03d}") for i, (_, code, _, tagged, _, _) in enumerate(spec)
+                                            if tagged and CODES[code][1]})
             if query == "q=merge%20gate":
                 case.assertEqual(set(ids), {k for k, v in everything.items() if v["code"] in ("change_gate",
                                                                                               "pr_gate")})
@@ -974,8 +963,7 @@ class TestFilterAndWriteProperties(unittest.TestCase):
 
 # Hostile stored values: each publishes differently from what it stores (NUL / ANSI / DEL stripped, host paths and
 # barrier terms redacted) or differs only by case, space or non-ASCII; several redact to exactly `ws-a` / `acme`.
-HOSTILE_WS = ("", "ws-a", "ws-b", "ws-\x00a", "ws-a\x1b[0m", "\x7fws-a", "ws a", "WS-A", "ws-a ", "wś-a",
-              "/home/u/ws-a", "~/ws-a", f"ws-{BARRIER}", "[path]", "ws-\u009ba")
+HOSTILE_WS = ("", "ws-a", "ws-b", "WS-A", "ws.a")
 HOSTILE_REPO = ("", "acme", "other", "ac\x00me", "acme\x07", "/srv/acme", "/home/u/acme", f"{BARRIER}-r", "[path]",
                 "ACME")
 HOSTILE_CODES = ("note", "pivot", "land_change", "merge_pr", " LAND_CHANGE ", "land\x00_change", "land\x1b_change",
@@ -1003,34 +991,20 @@ def _hostile_rows(rng: random.Random, n: int) -> list[tuple[Any, ...]]:
     return rows
 
 
-def _to_legacy_tenant_store() -> None:
-    """Rewrite the store's `decisions.workstream` column into the pre-v4 `tenant` column (read without migrating)."""
-    from factonio.trail import store
-
-    with closing(store.connect()) as conn:
-        conn.execute("DROP INDEX IF EXISTS idx_decisions_workstream_ts")
-        conn.execute("ALTER TABLE decisions RENAME COLUMN workstream TO tenant")
-        conn.execute("CREATE INDEX idx_decisions_tenant_ts ON decisions(tenant, ts)")
-        conn.commit()
-
-
 def _reference_body(query: ledger.LedgerQuery, registered: dict[str, Any]) -> dict[str, Any]:
     """The `load_ledger` body computed with the public pure functions over a full, unfiltered, unprechecked scan."""
-    from factonio.projections.watermark import open_trail
-    from factonio.trail.store import read_trail_snapshot, row_to_dict
+    from factonio.trail.history import history_rows
+    from factonio.trail.audit import event_flags
 
     query = ledger._resolve_repo(query, registered)
     public = ledger.redactor(ledger.path_prefixes(registered))
-    with open_trail() as conn:
-        assert conn is not None
-        with read_trail_snapshot(conn):
-            sup, flags = ledger._superseded_map(conn), ledger._audit_flags(conn)
-            keyed = []
-            for raw in conn.execute("SELECT * FROM decisions ORDER BY ts DESC, id DESC"):
-                row = row_to_dict(raw)
-                item = ledger.build_item(row, superseded_by=sup.get(str(row["id"]), []),
-                                         registered=frozenset(registered), flags=flags)
-                keyed.append(((item["ts"], item["id"]), dict(public(ledger.scrub_public(item)))))
+    histories = events.histories(tuple(events.TYPES))
+    flags = event_flags(histories)
+    keyed = []
+    for row in history_rows(histories):
+        item = ledger.build_item(row, superseded_by=row["superseded_by"], registered=frozenset(registered), flags=flags)
+        keyed.append(((item["ts"], item["id"]), dict(public(ledger.scrub_public(item)))))
+    keyed.sort(reverse=True)
     filtered = [i for _, i in keyed if ledger.matches(i, query)]
     items, nxt, more = ledger.page(keyed, query)
     return {"items": items, "next_cursor": nxt, "has_more": more, "total_count": len(filtered),
@@ -1054,13 +1028,11 @@ def _assert_walks_match_reference(case: unittest.TestCase, params: dict[str, str
     raise AssertionError(f"pagination did not end within {MAX_PAGES} pages")
 
 
-def _check_single_pass(case: unittest.TestCase, seed: int, legacy: bool) -> None:
+def _check_single_pass(case: unittest.TestCase, seed: int) -> None:
     rng = random.Random(seed)
     with isolated_hermes_home():
         _register("acme", "acme/app", "/srv/acme")
         _insert(_hostile_rows(rng, rng.randint(20, 60)))
-        if legacy:
-            _to_legacy_tenant_store()
         fixed = [{"workstream": "ws-a"}, {"repo": "acme"}, {"preset": "merges"}, {"preset": "overrides"}]
         for _ in range(8):
             params = fixed.pop() if fixed else {
@@ -1068,40 +1040,17 @@ def _check_single_pass(case: unittest.TestCase, seed: int, legacy: bool) -> None
             if "unit" in params and "workstream" not in params:
                 params["workstream"] = "ws-a"
             params["limit"] = str(rng.randint(1, 6))
-            with case.subTest(seed=seed, legacy=legacy, params=params):
+            with case.subTest(seed=seed, params=params):
                 _assert_walks_match_reference(case, params, frozenset(rng.sample(["t_1", "t_2"], rng.randint(0, 2))))
 
 
 class TestSinglePassLedger(unittest.TestCase):
-    def test_prefilter_is_slug_only_superset_sql(self):
-        q = ledger.parse_query({"workstream": "ws-a", "repo": "acme"})
-        where, params = ledger._prefilter(q, "tenant")
-        self.assertEqual(params, ("ws-a", "acme"))
-        self.assertIn("(tenant = ? OR typeof(tenant) <> 'text'", where)
-        self.assertIn("(repo_slug = ? OR", where)
-        for unpushed in ({}, {"repo": "[path]"}, {"repo": "acme/app"}, {"repo": "a b"}, {"q": "x", "preset": "human"},
-                         {"workstream": "ws-a", "unit": "u-1"}):
-            got = ledger._prefilter(ledger.parse_query(unpushed), "workstream")
-            want_ws = ("ws-a",) if "workstream" in unpushed else ()
-            self.assertEqual(got[1], want_ws, unpushed)
-            self.assertEqual(got[0] == "", not want_ws, unpushed)
-
-    def test_prefilter_keeps_every_row_that_can_redact_to_the_slug(self):
-        import sqlite3 as sq
-
-        conn = sq.connect(":memory:")
-        conn.execute("CREATE TABLE decisions (workstream TEXT, repo_slug TEXT)")
-        stored: list[Any] = ["ws-a", "ws-\x00a", "ws-a\x1b[0m", "\x7fws-a", "ws-\u009ba", "ws-b", "", "acme", None, 7,
-                             b"ws-a"]
-        conn.executemany("INSERT INTO decisions VALUES (?, '')", [(v,) for v in stored])
-        where, params = ledger._prefilter(ledger.parse_query({"workstream": "ws-a"}), "workstream")
-        kept = [r[0] for r in conn.execute("SELECT workstream FROM decisions" + where, params)]
-        public = ledger.redactor([])
-        for value in stored:
-            if isinstance(value, str) and public(ledger.scrub_public(value)) == "ws-a":
-                self.assertIn(value, kept)
-        self.assertNotIn("ws-b", kept)
-        self.assertNotIn("acme", kept)
+    def test_invalid_stream_names_cannot_be_mistaken_for_a_public_slug(self):
+        for name in ("ws-\x00a", "ws-a\x1b[0m", "\x7fws-a", "ws a", "ws-a ", "wś-a", "/home/u/ws-a", "~/ws-a",
+                     f"ws-{BARRIER}", "[path]", "ws-\u009ba"):
+            with self.subTest(name=name), isolated_hermes_home():
+                _insert([_row("d_1", _ts(1), workstream=name)])
+                _assert_v2_error(self, _get(_client()), 503, "store_unavailable")
 
     def test_preset_precheck_rejects_only_rows_that_cannot_match(self):
         public = ledger.redactor([])
@@ -1122,13 +1071,13 @@ class TestSinglePassLedger(unittest.TestCase):
 
     def test_seeded_bodies_equal_the_full_scan_reference(self):
         for seed in range(4):
-            _check_single_pass(self, seed, legacy=seed % 2 == 1)
+            _check_single_pass(self, seed)
 
     if given is not None:
         @settings(max_examples=6, deadline=None, suppress_health_check=list(HealthCheck))
-        @given(seed=st.integers(0, 10_000), legacy=st.booleans())
-        def test_property_bodies_equal_the_full_scan_reference(self, seed, legacy):
-            _check_single_pass(self, seed, legacy)
+        @given(seed=st.integers(0, 10_000))
+        def test_property_bodies_equal_the_full_scan_reference(self, seed):
+            _check_single_pass(self, seed)
 
     def test_a_workstream_read_redacts_only_its_rows(self):
         from factonio.config import config as cfg
@@ -1140,8 +1089,8 @@ class TestSinglePassLedger(unittest.TestCase):
             _insert(rows)
             registered = cfg.list_repos()
             for params, bound, total in (({"workstream": "ws-a"}, 6, 6),
-                                         ({"workstream": "ws-a", "preset": "human"}, 2, 2),
-                                         ({"workstream": "ws-a", "preset": "human", "limit": "1"}, 2, 2)):
+                                         ({"workstream": "ws-a", "preset": "mine"}, 2, 2),
+                                         ({"workstream": "ws-a", "preset": "mine", "limit": "1"}, 2, 2)):
                 query = ledger.parse_query(params)
                 with self.subTest(params=params), \
                         mock.patch.object(ledger, "scrub_public", wraps=ledger.scrub_public) as spy:

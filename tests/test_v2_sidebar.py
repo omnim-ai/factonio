@@ -9,7 +9,6 @@ import collections
 import itertools
 import json
 import random
-import sqlite3
 import subprocess
 import sys
 import time
@@ -453,11 +452,6 @@ class TestRounds(unittest.TestCase):
                 with self.subTest(name, verdict=verdict):
                     self.assertEqual(_boxes(side(verdict, _decided("blocked", reviewers)))[0], ("round", 1, want))
         self.assertEqual(_boxes(side("pass", _decided("blocked", [_reviewer("ux", "required", "missing")])))[0][2], "warn")  # still owed
-
-    def test_unreadable_reruns_leave_the_count_unknown(self):
-        rounds = _side(self._rejected(1), retries=RetryRecords(reruns=None))["rounds"]
-        self.assertEqual((rounds["current"], rounds["label"]), (None, "Rounds unknown"))
-        self.assertNotIn("remaining", [b["kind"] for b in rounds["boxes"]])
 
 
 class TestReviewers(unittest.TestCase):
@@ -961,35 +955,32 @@ class TestRecordedRuns(unittest.TestCase):
                 self.assertEqual((after["reviewers"]["items"] is None, _boxes(after)), (how == "merged", [("round", 1, "unknown" if how == "merged" else settled)]))
 
     def test_every_lane_of_a_panel_names_the_receipt_of_its_own_workstream_and_unit_its_round_was_started_on(self):
-        from factonio import trail
+        from factonio import ledger
         from factonio.trail.reserved_rows import round_links_on
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from tests._repo_fixtures import seed_checks
 
-        def log(decision: str, name: str = sr.WS, card: str = "t_b1", **evidence: Any) -> dict[str, Any]:
-            return trail.log_decision(decision, workstream=name, repo_slug="acme-svc", phase="verify", card_id=card, why="w", result="recorded", evidence=evidence)
-
-        def verify(receipt: Any, card: str, name: str = sr.WS, **evidence: Any) -> str:
-            return str(log("spawn_verify", name, unit="u1", verify_code_task_id=card, mechanical_verify_decision_id=receipt, **evidence)["id"])
+        def verify(rid: str, receipt: Any, cards: dict[str, str], name: str = sr.WS) -> str:
+            ledger.append(name, lambda _: [
+                ledger.New("round.opened", "orchestrator", dict(round_id=rid, parent="t_b1", mechanical_verify_decision_id=receipt,
+                                                                unit="u1", head="a" * 40, base="main", lanes=list(cards))),
+                ledger.New("action.requested", "orchestrator", dict(kind="review_cards", cards=list(cards.values())), cause=ledger.PREVIOUS)])
+            return rid
 
         self.enterContext(isolated_hermes_home(stores=True))
-        from factonio import ledger
-        from tests._repo_fixtures import seed_checks
         run, foreign, elsewhere = (seed_checks(name, {"unit": unit, "status": "pass"}, repo_slug="acme-svc")["id"]
                                   for name, unit in ((sr.WS, "u1"), (sr.WS, "u2"), ("other", "u1")))
-        histories = ledger.histories("observation.recorded")
-        lanes = [{"verify_code_task_id": "t_c1", "verify_behavior_task_id": None}, {"verify_code_task_id": "t_c2"}, "x", {"verify_behavior_task_id": "t_b"}]
-        rounds = [verify(run, "t_c1", panel_lanes=lanes), *(verify(receipt, "t_no", panel_lanes=1) for receipt in (foreign, elsewhere, "d_gone", None))]
-        other = verify(elsewhere, "t_o", "other")
-        asked = {"t_b1": log("spawn_build")["ts"]}
-        log("spawn_build", replayed=True)
-        conn = query_trail_ro(resolve_db_path(None))
-        empty = sqlite3.connect(":memory:")
-        self.addCleanup(conn.close)
-        self.addCleanup(empty.close)
+        build = ledger.append(sr.WS, lambda _: [ledger.New("action.requested", "orchestrator", {"kind": "build_card"}),
+                                               ledger.New("action.settled", "system", {"outcome": "done", "result": {"build_card_id": "t_b1"}},
+                                                          cause=ledger.PREVIOUS)])
+        asked = {"t_b1": build[0].at}
+        rounds = [verify("d_000000000001", run, {"code": "t_c1", "maint": "t_c2", "behavior": "t_b"})]
+        rounds.extend(verify(f"d_{i:012d}", receipt, {"code": "t_no"}) for i, receipt in enumerate((foreign, elsewhere, "d_gone", None), 2))
+        other = verify("d_000000000006", elsewhere, {"code": "t_o"}, "other")
+        histories = ledger.histories("round.opened")
         mine = dict.fromkeys(("t_c1", "t_c2", "t_b"), run)
-        self.assertEqual(round_links_on(conn, [sr.WS], histories), (dict.fromkeys(rounds, "t_b1"), mine, asked))
-        self.assertEqual(round_links_on(conn, [sr.WS, "other"], histories)[:2], (dict.fromkeys((*rounds, other), "t_b1"), {**mine, "t_o": elsewhere}))
-        self.assertEqual((round_links_on(None, [sr.WS], histories), round_links_on(empty, [sr.WS], histories)), (NO_LINKS, NO_LINKS))
+        self.assertEqual(round_links_on([sr.WS], histories), (dict.fromkeys(rounds, "t_b1"), mine, asked))
+        self.assertEqual(round_links_on([sr.WS, "other"], histories)[:2], (dict.fromkeys((*rounds, other), "t_b1"), {**mine, "t_o": elsewhere}))
+        self.assertEqual((round_links_on([sr.WS], {}), round_links_on([sr.WS], {sr.WS: []})), (NO_LINKS, NO_LINKS))
 
     def test_nothing_that_ends_after_a_reviewer_rerun_puts_a_result_in_the_past_box(self):
         for late, wait in (("checks", 0.0), ("checks", 1.1), ("sdk", 0.0), ("sdk", 1.1)):

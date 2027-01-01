@@ -226,15 +226,8 @@ def linked_cards(db_path: Path, tasks: list[dict[str, Any]]) -> list[dict[str, A
     return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
 
 
-def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None,
-                       events: Mapping[str, list[Any]] | None = None, deciding: str | None = None) -> RetryRecords:
+def read_retry_records(events: Mapping[str, list[Any]] | None = None, deciding: str | None = None) -> RetryRecords:
     """Build and reviewer charges come from the same ledger snapshot."""
-    return recorded_attempts(events, deciding)
-
-
-def recorded_attempts(events: Mapping[str, list[Any]] | None = None, deciding: str | None = None) -> RetryRecords:
-    """The board totals need Builds and checks but never specialist reruns from the Trail. An unconfirmed start of a review is
-    left out, except for the Workstream that the caller is ``deciding`` about: it stops that decision."""
     from .. import ledger
     return RetryRecords.from_events(events if events is not None else ledger.histories(("attempt.started", "round.opened")), deciding)
 

@@ -83,10 +83,8 @@ class TestReviewKeyCore(unittest.TestCase):
 
 
 def _rows() -> list[dict[str, Any]]:
-    """This Workstream's `spawn_verify` rows, newest first, as `hermes factonio trail --json` prints them."""
-    code, out, err = _cli()("--json", "trail", "--workstream", WS)
-    assert code == 0, err
-    return [row for row in json.loads(out)["decisions"] if row["decision"] == "spawn_verify"]
+    from tests._recorded import recorded
+    return recorded("spawn_verify", WS)
 
 
 def _key() -> Optional[str]:

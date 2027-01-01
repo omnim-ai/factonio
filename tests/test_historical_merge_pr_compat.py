@@ -1,9 +1,4 @@
-"""Regression repro for pre-Wave-1 historical `merge_pr` / `pr_gate` / `close_pr` read-only compatibility.
-
-Exercises the public FastAPI HTTP surface (`/cards`, `/workstreams`, `/status`, `/trail`,
-`/trail/audit`, `/trail/decisions`) against an isolated HERMES_HOME seeded with pre-Wave-1
-append-only `trail.db` rows (`merge_pr`, `pr_gate`, `close_pr`, and legacy `pr_numbers` evidence).
-"""
+"""Read-only HTTP projections of recorded landings, gate checks and close and archive receipts."""
 
 from __future__ import annotations
 
@@ -175,18 +170,18 @@ class TestHistoricalMergePrReadOnlyCompat(unittest.TestCase):
                     "repo_path": "/srv/private/checkout",
                 },
             )
-            db = trail.trail_db_path()
-            before_bytes = db.read_bytes()
-
+            from factonio import ledger
             self.assertEqual(trail.merged_prs_from_trail([self.WS]).get(self.WS, []), [])
             from tests._landing import landing
             landing(workstream=self.WS, repo_slug="omnim-ai/factonio", evidence={
                 "change_id": 203, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/203",
                 "repo_path": "/srv/private/checkout"})
+            before_bytes = ledger.ledger_path().read_bytes()
             client = _api_client()
-            cards_resp = client.get(f"/api/plugins/factonio/cards?workstream={self.WS}")
-            self.assertEqual(cards_resp.status_code, 200, cards_resp.text)
-            ws_meta = cards_resp.json()["workstreams"][self.WS]
+            from tests.test_watchdog_metrics_api import _cards
+            from tests.test_tenant_first_cards_pagination import _summaries
+            cards = _cards(workstream=self.WS)
+            ws_meta = cards["workstreams"][self.WS]
             self.assertEqual(ws_meta["merged_prs"], [{"repo": "omnim-ai/factonio", "number": 203, "ts": unittest.mock.ANY}])
             gov_merge = [r for r in ws_meta["governing_trail"] if r["decision"] == "land_change"]
             self.assertEqual(len(gov_merge), 1, ws_meta["governing_trail"])
@@ -194,11 +189,8 @@ class TestHistoricalMergePrReadOnlyCompat(unittest.TestCase):
                 gov_merge[0]["evidence"],
                 {"change_id": 203, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/203"},
             )
-            self.assertNotIn("/srv/private", cards_resp.text)
-
-            ws_resp = client.get(f"/api/plugins/factonio/workstreams?session_id={self.SID}")
-            self.assertEqual(ws_resp.status_code, 200, ws_resp.text)
-            ws_summary = ws_resp.json()["workstreams"][0]
+            self.assertNotIn("/srv/private", json.dumps(cards))
+            ws_summary = _summaries(self.SID)[self.WS]
             self.assertEqual(ws_summary["state"], "completed")
             self.assertEqual(ws_summary["unresolved_attention"], 0)
             self.assertTrue(ws_summary["units"][0]["merged"])
@@ -206,75 +198,50 @@ class TestHistoricalMergePrReadOnlyCompat(unittest.TestCase):
             status_resp = client.get("/api/plugins/factonio/status")
             self.assertEqual(status_resp.status_code, 200, status_resp.text)
             self.assertEqual(status_resp.json()["counts"]["unresolved_attention"], 0)
-            self.assertEqual(db.read_bytes(), before_bytes, "read-only queries must never mutate trail.db")
+            self.assertEqual(ledger.ledger_path().read_bytes(), before_bytes, "reads must never mutate ledger.db")
 
-    def test_historical_pr_gate_folds_under_key_signal_and_stays_in_all(self) -> None:
+    def test_change_gate_folds_under_key_signal_and_stays_in_all(self) -> None:
         from factonio import trail
 
         with isolated_hermes_home():
             trail.log_decision(
-                "pr_gate",
+                "change_gate",
                 workstream=self.WS,
                 repo_slug="omnim-ai-factonio",
                 phase="gate",
                 actor="orchestrator",
-                why="Routine pre-Wave-1 gate check.",
+                why="Routine gate check.",
                 result="pass",
                 evidence={"pr_number": 203, "head_sha": "a" * 40},
             )
             client = _api_client()
 
-            key_resp = client.get(f"/api/plugins/factonio/trail?workstream={self.WS}&signal=key")
-            self.assertEqual(key_resp.status_code, 200, key_resp.text)
-            self.assertEqual(key_resp.json()["decisions"], [])
+            self.assertEqual(trail.query_decisions(workstream=self.WS, signal="key"), [])
+            row, = trail.query_decisions(workstream=self.WS, signal="all")
+            self.assertEqual(row["decision"], "change_gate")
+            response = client.get(f"/api/plugins/factonio/v2/trail?workstream={self.WS}&q=pr_gate")
+            self.assertEqual(response.status_code, 200, response.text)
+            item, = response.json()["items"]
+            self.assertEqual((item["id"], item["code"], item["importance"]), (row["id"], "change_gate", "routine"))
 
-            all_resp = client.get(f"/api/plugins/factonio/trail?workstream={self.WS}&signal=all")
-            self.assertEqual(all_resp.status_code, 200, all_resp.text)
-            self.assertEqual([r["decision"] for r in all_resp.json()["decisions"]], ["pr_gate"])
-
-    def test_historical_close_pr_and_pr_numbers_close_audit_escalations(self) -> None:
-        from factonio import trail
+    def test_close_and_archive_receipts_close_audit_escalations(self) -> None:
+        from factonio.ledger import closures
+        from tests._repo_fixtures import seed_review
 
         with isolated_hermes_home():
-            trail.log_decision(
-                "verify_diff_verdict",
-                workstream=self.WS,
-                repo_slug="omnim-ai-factonio",
-                phase="verify",
-                card_id="t_esc_217",
-                why="Historical reject on PR #217.",
-                result="reject",
-                evidence={"pr_number": 217, "head_sha": "b" * 40},
-            )
-            trail.log_decision(
-                "close_pr",
-                workstream=self.WS,
-                repo_slug="omnim-ai-factonio",
-                phase="merge",
-                why="Partial close archived the card for PR #217 before Wave 1.",
-                result="refused",
-                evidence={"pr_number": 217, "archived_card_ids": ["t_esc_217"], "pr_numbers": [217]},
-            )
-            trail.log_decision(
-                "verify_diff_verdict",
-                workstream=self.WS,
-                repo_slug="omnim-ai-factonio",
-                phase="verify",
-                card_id="t_esc_218",
-                why="Historical reject on PR #218.",
-                result="reject",
-                evidence={"pr_number": 218, "head_sha": "c" * 40},
-            )
-            trail.log_decision(
-                "archive_workstream",
-                workstream=self.WS,
-                repo_slug="omnim-ai-factonio",
-                phase="gate",
-                why="Archived workstream with pre-Wave-1 pr_numbers evidence.",
-                result="archived",
-                evidence={"archived_card_ids": [], "pr_numbers": [218]},
-            )
             client = _api_client()
+            for change in (217, 218):
+                seed_review(self.WS, {"code": f"t_esc_{change}", "behavior": f"t_b_{change}"},
+                            repository="omnim-ai/factonio", head="b" * 40, change=change, unit=str(change),
+                            verdicts={"code": "reject"})
+            url = f"/api/plugins/factonio/trail/audit?workstream={self.WS}"
+            self.assertEqual(client.get(url).json()["counts"]["unclosed_escalation"], 2)
+            row = dict(repo_slug="omnim-ai-factonio", why="Partial close", phase="merge", result="refused",
+                       evidence={"change_id": 217, "archived_card_ids": ["t_esc_217"], "change_ids": [217, 218]})
+            closures.settle(closures.request(self.WS, "close_change", "owner"), row, "refused")
+            self.assertEqual([r["card_id"] for r in client.get(url).json()["findings"]], ["t_esc_218"])
+            closures.settle(closures.request(self.WS, "archive_workstream", "owner"),
+                            dict(row, result="archived", why="Archived", evidence={"archived_card_ids": [], "change_ids": [218]}))
             audit_resp = client.get(f"/api/plugins/factonio/trail/audit?workstream={self.WS}")
             self.assertEqual(audit_resp.status_code, 200, audit_resp.text)
             self.assertTrue(audit_resp.json()["clean"], audit_resp.json()["findings"])
@@ -304,7 +271,7 @@ class TestHistoricalMergePrReadOnlyCompat(unittest.TestCase):
                 json={
                     "decision": "note",
                     "phase": "merge",
-                    "why": "try to hide historical merge",
+                    "why": "try to hide historical merge", "workstream": self.WS,
                     "supersedes_id": hist["id"],
                     "confirmed": True,
                 },

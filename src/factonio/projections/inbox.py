@@ -30,7 +30,7 @@ LANES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_LANES)  # `ord
 QUERY_PARAMS: tuple[str, ...] = ("scope", "session_id", "focus_session")
 PREVIEW_MAX = 5
 NEEDS_MAX = 3  # `GET /v2/workstreams` ``needs``: a bounded preview; ``needs_you_count`` is the total
-LOOSE_LINK = "/cards"  # shortcut: a workstream-less card has no /v2 detail; link a /v2 card view once one exists
+LOOSE_LINK = "/v2/inbox"  # Cards without a Workstream have no Workstream detail.
 SENTENCES: dict[str, str] = {
     "reply_blocked": interventions.SENTENCES["message"],  # by intervention type: `interventions.sentence`
     "approve_design": "A design waits for your approval before Build starts.",

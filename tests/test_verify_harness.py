@@ -355,7 +355,7 @@ class TestDetectRepoProfile(unittest.TestCase):
 class TestBootstrap(unittest.TestCase):
     def test_init_refuse_force_dry_run_and_trail(self):
         from factonio import harness
-        from factonio.trail import query_decisions
+        from tests._recorded import recorded
 
         with isolated_hermes_home(stores=True) as home:
             repo = _make_repo(home)
@@ -390,7 +390,7 @@ class TestBootstrap(unittest.TestCase):
             self.assertEqual(ids["svc"]["surface"], "CLI")
             self.assertEqual([h["name"] for h in manifest["hooks"]], ["integrity", "screens"])
 
-            rows = query_decisions(phase="harness")
+            rows = recorded("bootstrap_verify")
             self.assertEqual(len(rows), 1)
             self.assertEqual(
                 (rows[0]["decision"], rows[0]["result"], rows[0]["workstream"], rows[0]["card_id"]),
@@ -402,14 +402,14 @@ class TestBootstrap(unittest.TestCase):
             self.assertFalse(refused["ok"])
             self.assertTrue(refused["refused"])
             self.assertEqual((repo / ".factonio" / "verify.md").read_text(encoding="utf-8"), "# custom\n")
-            self.assertEqual(len(query_decisions(phase="harness")), 1)
+            self.assertEqual(len(recorded("bootstrap_verify")), 1)
 
             forced = harness.bootstrap_verify_harness(str(repo), force=True)
             self.assertTrue(forced["written"] and forced["overwritten"] and forced["preserved_hooks"])
             self.assertIn("## Doctor", (repo / ".factonio" / "verify.md").read_text(encoding="utf-8"))
             again = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
             self.assertEqual([h["name"] for h in again["hooks"]], ["integrity", "screens"])
-            self.assertEqual(query_decisions(phase="harness")[0]["result"], "overwritten")
+            self.assertEqual(recorded("bootstrap_verify")[0]["result"], "overwritten")
             self.assertEqual(list((repo / ".factonio").glob("*.tmp")), [])
 
     def test_invalid_hooks_and_unknown_repo_raise(self):
@@ -1530,13 +1530,13 @@ class TestImplementationVerificationContract(unittest.TestCase):
 
     def test_contract_trail_evidence_records_harness_presence(self):
         from factonio.orchestrator import spawn_build_card
-        from factonio.trail import query_decisions
+        from tests._recorded import recorded
 
         with isolated_hermes_home(stores=True) as home:
             self._formal_repo(home)
             record_start("acme-svc-c2")
             impl = spawn_build_card("acme/svc", "acme-svc-c2", "Unit", "Do it.", session_id="s")
-            rows = [r for r in query_decisions(workstream="acme-svc-c2") if r["decision"] == "spawn_build"]
+            rows = recorded("spawn_build", "acme-svc-c2")
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["card_id"], impl["task_id"])
             self.assertIs(rows[0]["evidence"]["harness_present"], True)

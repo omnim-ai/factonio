@@ -8,7 +8,7 @@ A Card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `
 
 ## Exploratory Checks only when a Mechanical Verification receipt is present (long form)
 
-Verify runs in two stages. **Mechanical Verification** is zero-LLM: before this Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (Mechanical Checks: Repository checks only; nothing under `holdout/` is ever executed), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `mechanical_verify` receipt in `trail.db` (opaque `scenario-NN` Holdout counts only). **AI Verification** is this Card and the Code Check Card; they are spawned only after Mechanical Verification passed.
+Verify runs in two stages. **Mechanical Verification** is zero-LLM: before this Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (Mechanical Checks: Repository checks only; nothing under `holdout/` is ever executed), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `mechanical_verify` receipt in the Decision Trail (opaque `scenario-NN` Holdout counts only). **AI Verification** is this Card and the Code Check Card; they are spawned only after Mechanical Verification passed.
 
 When the Card carries a `## Mechanical Verification Receipt` section naming a receipt `d_<id>` and the same `head_sha` you checked out:
 

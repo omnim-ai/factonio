@@ -1,14 +1,7 @@
-"""Pure OTLP 1.12.0 ``http/json`` encoder core for Factonio's own delivery pipeline (zero I/O, Foundation-only).
+"""Pure OTLP 1.12.0 http/json projection of committed ledger events. Metadata only.
 
-Deterministic trace / span ids, endpoint / header / settings validation, and the OTel CI/CD, VCS and GenAI semantic
-convention mapping of Workstream, Card, Mechanical Verification and `trail.db` decision facts into
-``ExportTraceServiceRequest`` documents. Metadata only: no decision ``why``, evidence, prompt, diff, card title / body,
-header value or Information Barrier-restricted text ever reaches a span. File / HTTP / store shells live in
-``runtime/``.
-
-Export ids: root ``("workstream",)``, Card ``("card", card_id)``, MV ``("mv", decision_id)``, hook ``("hook",
-decision_id, index, name)``. Live payloads are self-contained (no ``parentSpanId`` across payloads) and use the
-``"live"`` id namespace, linking back to the export root / Card spans through ``links``.
+An end owns its interval and delivery identity; a check receipt owns all its hook children.
+No Card, board, clock or Trail reads. File and HTTP shells live in runtime/otlp_sinks.py.
 """
 
 from __future__ import annotations
@@ -19,20 +12,23 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, Iterator, Mapping, Optional, Protocol, Sequence, Union
 
-from ..foundation.validators import FULL_SHA_LOWER_PATTERN, OWNER_REPO_RE
+from ..foundation.hook_accounting import hook_label
+from ..foundation.validators import FULL_SHA_LOWER_PATTERN, OWNER_REPO_RE, UNIT_SLUG_RE
 from ..foundation.vocabulary import (
+    HOLDOUT_REDACTED,
     INCONCLUSIVE_VERDICTS,
-    MECHANICAL_VERIFY_DECISIONS,
     OTLP_EXPORT_MODES,
+    PASS_VERDICTS,
     REJECT_VERDICTS,
     RIGOR_LEVELS,
     VENDOR_ALIASES,
+    WITHHELD_BARRIER,
+    WITHHELD_SENSITIVE,
     WORKSTREAM_MODES,
     contains_holdout_reference,
     duration_or_none,
-    is_public_hook_name,
     is_utf8_text,
 )
 
@@ -49,13 +45,10 @@ DEFAULT_TRACES_RELPATH: tuple[str, ...] = ("traces", "factory-traces.jsonl")
 SERVICE_NAME = "factonio"
 # Headers the HTTP sink owns: an env member naming one is dropped (key-only warning).
 RESERVED_HEADERS: frozenset[str] = frozenset(
-    {"content-type", "content-encoding", "content-length", "host", "transfer-encoding"})
-# `live_card_run_spans` events: `kanban_task_completed`, `kanban_task_blocked`, non-clean `on_kanban_worker_exited`.
-LIVE_CARD_EVENTS: tuple[str, ...] = ("completed", "blocked", "exited")
+    {"content-type", "content-encoding", "content-length", "host", "transfer-encoding", "idempotency-key"})
 MAX_UNIX_NANO = 2**64 - 1
 MAX_ENDPOINT_LEN = 2048
 MAX_TEXT_LEN = 256
-_ERROR_RESULTS = frozenset({"failure", "error", "timeout"})
 
 AttrValue = Union[str, int, bool]
 Attrs = tuple[tuple[str, AttrValue], ...]
@@ -72,7 +65,6 @@ _HEADER_KEY_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _PERCENT_RE = re.compile(rb"%([0-9A-Fa-f]{2})")
 _BAD_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_TOKEN_JUNK_RE = re.compile(r"[^a-z0-9_.-]+")
 _PROVIDER_JUNK_RE = re.compile(r"[^a-z0-9._-]+")
 _MODEL_SPLIT_RE = re.compile(r"[/.:\s]+")
 _STEM_SPLIT_RE = re.compile(r"[-_]")
@@ -88,7 +80,8 @@ _PROVIDER_NAMES: dict[str, str] = {
     "aws-bedrock": "aws.bedrock", "xai": "x_ai", "x-ai": "x_ai", "mistral": "mistral_ai", "mistralai": "mistral_ai",
 }
 _TASK_TYPES: dict[str, str] = {
-    "build": "build", "verify-code": "test", "verify-behavior": "test", "verify-formal": "test", "merge": "deploy",
+    "build": "build", "verify-code": "test", "verify-behavior": "test", "verify-formal": "test",
+    "verify-specialist": "test", "verify": "test", "merge": "deploy",
 }
 _MV_RESULTS: dict[str, tuple[str, Optional[str]]] = {
     "pass": ("success", None), "fail": ("failure", "mv_fail"), "skipped": ("skip", None),
@@ -118,56 +111,6 @@ class Span:
     events: tuple[SpanEvent, ...] = ()
     links: tuple[tuple[str, str], ...] = ()
     error: bool = False
-
-
-@dataclass(frozen=True)
-class DecisionFacts:
-    """One `trail.db` decision's metadata; ``ts`` is ISO-8601 ``...Z`` text, ``hook_results`` the MV receipt's
-    ``(name, ok, duration_s)`` tuples."""
-
-    decision_id: str
-    workstream: str
-    decision: str
-    ts: Any
-    phase: str = ""
-    result: str = ""
-    card_id: str = ""
-    change_id: Any = None
-    head_sha: Any = None
-    duration_s: Any = None
-    hook_results: tuple[tuple[Any, Any, Any], ...] = ()
-
-
-@dataclass(frozen=True)
-class CardFacts:
-    """One Factonio Kanban Card's metadata; timestamps are epoch seconds."""
-
-    card_id: str
-    workstream: str
-    phase: str = ""
-    status: str = ""
-    verdict: str = ""
-    unit: str = ""
-    provider: str = ""
-    model: str = ""
-    rigor: str = ""
-    change_id: Any = None
-    head_sha: Any = None
-    created_at: Any = None
-    started_at: Any = None
-    completed_at: Any = None
-    last_run_ended_at: Any = None
-    last_run_outcome: str = ""
-
-
-@dataclass(frozen=True)
-class WorkstreamFacts:
-    workstream: str
-    repo: str = ""
-    mode: str = ""
-    repo_url: Optional[str] = None
-    cards: tuple[CardFacts, ...] = ()
-    decisions: tuple[DecisionFacts, ...] = ()
 
 
 # --- ids and time --------------------------------------------------------------------------------------------------
@@ -447,12 +390,6 @@ def _text(value: Any) -> Optional[str]:
     return text
 
 
-def _token(value: Any) -> str:
-    """Lowercased, runs outside ``[a-z0-9_.-]`` -> ``_``, edge ``_`` stripped, cut to 64 chars ('' when unsafe)."""
-    token = _TOKEN_JUNK_RE.sub("_", value.lower()).strip("_")[:64] if isinstance(value, str) else ""
-    return "" if contains_holdout_reference(token) else token
-
-
 def _attrs(*pairs: tuple[str, Optional[AttrValue]]) -> Attrs:
     return tuple((key, value) for key, value in pairs if value is not None)
 
@@ -473,138 +410,7 @@ def _verdict_result(verdict: Any) -> tuple[str, Optional[str]]:
         return "failure", "reject"
     if token in INCONCLUSIVE_VERDICTS:
         return "error", "inconclusive"
-    return "success", None
-
-
-def _card_result(card: CardFacts) -> tuple[Optional[str], Optional[str]]:
-    """``(cicd.pipeline.task.run.result, error.type)`` of a Card; ``(None, None)`` while it is not terminal."""
-    if card.status == "done":
-        return _verdict_result(card.verdict)
-    if card.status == "archived":
-        return ("timeout", "timed_out") if card.last_run_outcome == "timed_out" else ("cancellation", None)
-    return None, None
-
-
-def _exit_result(outcome: Any) -> tuple[str, str]:
-    token = _token(outcome) or "crashed"
-    return ("timeout", token) if token == "timed_out" else ("error", token)
-
-
-def _task_name(phase: Optional[str], unit: Optional[str]) -> str:
-    base = phase or "card"
-    return f"{base}/{unit}" if unit else base
-
-
-def _card_attrs(card: CardFacts, run_id: str, result: Optional[str], error_type: Optional[str]) -> Attrs:
-    phase, unit = _text(card.phase), _text(card.unit)
-    return _attrs(
-        ("cicd.pipeline.task.name", _task_name(phase, unit)), ("cicd.pipeline.task.run.id", run_id),
-        ("cicd.pipeline.task.run.result", result), ("cicd.pipeline.task.type", _TASK_TYPES.get(phase or "")),
-        ("gen_ai.provider.name", _text(gen_ai_provider_name(card.provider, card.model))),
-        ("gen_ai.request.model", _text(card.model)), ("vcs.change.id", _change_id(card.change_id)),
-        ("vcs.ref.head.revision", _head_sha(card.head_sha)), ("error.type", error_type),
-        ("factonio.workstream", _text(card.workstream)), ("factonio.phase", phase),
-        ("factonio.card_id", _text(card.card_id)), ("factonio.unit", unit),
-        ("factonio.rigor", card.rigor if card.rigor in RIGOR_LEVELS else None),
-    )
-
-
-def _decision_event(decision: DecisionFacts, time_ns: int) -> SpanEvent:
-    return SpanEvent(f"factonio.decision.{_token(decision.decision) or 'custom'}", time_ns, _attrs(
-        ("factonio.decision.id", _text(decision.decision_id)), ("factonio.decision.phase", _text(decision.phase)),
-        ("factonio.decision.result", _token(decision.result) or None)))
-
-
-def _is_mv(decision: DecisionFacts) -> bool:
-    return decision.decision in MECHANICAL_VERIFY_DECISIONS
-
-
-def _decision_ns(decision: DecisionFacts) -> int:
-    nanos = unix_nanos(decision.ts)
-    if nanos is None:
-        raise ValueError("decision ts must be ISO-8601 UTC text")
-    return nanos
-
-
-def _valid_decisions(decisions: Sequence[DecisionFacts], workstream: str) -> list[DecisionFacts]:
-    """The Workstream's decisions with a usable id and timestamp, first row per id, ordered by ``(ts, id)``."""
-    unique: dict[str, DecisionFacts] = {}
-    for decision in decisions:
-        if decision.workstream == workstream and _text(decision.decision_id) and unix_nanos(decision.ts) is not None:
-            unique.setdefault(decision.decision_id, decision)
-    return sorted(unique.values(), key=lambda d: (_decision_ns(d), d.decision_id))
-
-
-# --- spans ----------------------------------------------------------------------------------------------------------
-
-
-def _hook_span(decision: DecisionFacts, index: int, hook: tuple[Any, Any, Any], parent: str, bounds: tuple[int, int],
-               prefix: tuple[str, ...]) -> Span:
-    name, ok, duration_s = hook
-    label = name if is_public_hook_name(name) and _text(name) else "hook"
-    result, error_type = ("success", None) if ok is True else ("failure", "hook_failed")
-    workstream = decision.workstream
-    attrs = _attrs(
-        ("cicd.pipeline.task.name", label), ("cicd.pipeline.task.run.id", f"{decision.decision_id}/{index}"),
-        ("cicd.pipeline.task.run.result", result), ("cicd.pipeline.task.type", "test"), ("error.type", error_type),
-        ("factonio.workstream", _text(workstream)), ("factonio.phase", "verify"))
-    return Span(trace_id_for(workstream), span_id_for(workstream, *prefix, "hook", decision.decision_id, index, str(name)),
-                parent, label, SPAN_KIND_INTERNAL, bounds[0], min(bounds[0] + _duration_ns(duration_s), bounds[1]),
-                attrs, error=error_type is not None)
-
-
-def _mv_spans(decision: DecisionFacts, *, prefix: tuple[str, ...], parent: Optional[str],
-              events: tuple[SpanEvent, ...] = (), links: tuple[tuple[str, str], ...] = ()) -> list[Span]:
-    """One Mechanical Verification span (ending at the decision ``ts``, lasting ``duration_s``) plus one child span
-    per ``hook_results`` entry (starting with it, clipped to its end)."""
-    workstream, end = decision.workstream, _decision_ns(decision)
-    start = max(0, end - _duration_ns(decision.duration_s))
-    mv_id = span_id_for(workstream, *prefix, "mv", decision.decision_id)
-    result, error_type = _MV_RESULTS.get(decision.result, ("error", "mv_error"))
-    attrs = _attrs(
-        ("cicd.pipeline.task.name", "mechanical_verify"), ("cicd.pipeline.task.run.id", decision.decision_id),
-        ("cicd.pipeline.task.run.result", result), ("cicd.pipeline.task.type", "test"),
-        ("vcs.change.id", _change_id(decision.change_id)), ("vcs.ref.head.revision", _head_sha(decision.head_sha)),
-        ("error.type", error_type), ("factonio.workstream", _text(workstream)), ("factonio.phase", "verify"),
-        ("factonio.card_id", _text(decision.card_id)))
-    mv = Span(trace_id_for(workstream), mv_id, parent, "mechanical_verify", SPAN_KIND_INTERNAL, start, end, attrs,
-              events, links, error_type is not None)
-    return [mv, *(_hook_span(decision, i, hook, mv_id, (start, end), prefix)
-                  for i, hook in enumerate(decision.hook_results))]
-
-
-def _card_bounds(card: CardFacts, extra_ns: list[int], floor: int) -> tuple[int, int]:
-    """A Card span covers its creation / start up to its latest observed timestamp (``floor`` when it has none)."""
-    starts = [n for n in map(unix_nanos, (card.created_at, card.started_at)) if n is not None]
-    ends = [n for n in map(unix_nanos, (card.completed_at, card.last_run_ended_at)) if n is not None]
-    ends += extra_ns + starts
-    start = min(starts) if starts else min(ends, default=floor)
-    return start, max(ends, default=start)
-
-
-def _card_tree(card: CardFacts, decisions: list[DecisionFacts], root_id: str, floor: int) -> list[Span]:
-    workstream = card.workstream
-    card_id = span_id_for(workstream, "card", card.card_id)
-    mvs = [span for d in decisions if _is_mv(d) for span in _mv_spans(d, prefix=(), parent=card_id)]
-    events = tuple(_decision_event(d, _decision_ns(d)) for d in decisions)
-    start, end = _card_bounds(card, [e.time_ns for e in events] + [s.end_ns for s in mvs], floor)
-    result, error_type = _card_result(card)
-    span = Span(trace_id_for(workstream), card_id, root_id, _task_name(_text(card.phase), _text(card.unit)),
-                SPAN_KIND_INTERNAL, start, end, _card_attrs(card, card.card_id, result, error_type), events,
-                error=error_type is not None)
-    return [span, *mvs]
-
-
-def _root_result(cards: list[CardFacts], decisions: list[DecisionFacts]) -> Optional[str]:
-    names = {d.decision for d in decisions}
-    if "workstream_completed" in names:
-        return "success"
-    if "archive_workstream" in names or (cards and all(c.status == "archived" for c in cards)):
-        return "cancellation"
-    results = [_card_result(c)[0] for c in cards]
-    if None in results:
-        return None
-    return "failure" if any(r in _ERROR_RESULTS for r in results) else "success"
+    return ("success", None) if token in PASS_VERDICTS else ("error", "unknown")
 
 
 def _repo_url(value: Any) -> Optional[str]:
@@ -616,97 +422,195 @@ def _repo_url(value: Any) -> Optional[str]:
     return None if contains_holdout_reference(url) else url
 
 
-def _root_attrs(facts: WorkstreamFacts, pipeline: str, mode: Optional[str], result: Optional[str]) -> Attrs:
-    repo = OWNER_REPO_RE.fullmatch(facts.repo) if isinstance(facts.repo, str) else None
-    return _attrs(
-        ("cicd.pipeline.name", pipeline), ("cicd.pipeline.run.id", _text(facts.workstream)),
-        ("cicd.pipeline.result", result), ("vcs.repository.name", _text(repo.group(2)) if repo else None),
-        ("vcs.repository.url.full", _repo_url(facts.repo_url)), ("factonio.workstream", _text(facts.workstream)),
-        ("factonio.mode", mode), ("factonio.repo", _text(repo.group(0)) if repo else None))
+class Record(Protocol):
+    """The immutable fields of a ledger event that a trace can use."""
+
+    @property
+    def id(self) -> str: ...
+    @property
+    def stream(self) -> str: ...
+    @property
+    def type(self) -> str: ...
+    @property
+    def at(self) -> str: ...
+    @property
+    def actor(self) -> str: ...
+    @property
+    def cause(self) -> str | None: ...
+    @property
+    def data(self) -> Mapping[str, Any]: ...
 
 
-def _unique_cards(cards: Sequence[CardFacts], workstream: str) -> list[CardFacts]:
-    unique: dict[str, CardFacts] = {}
-    for card in cards:
-        if card.workstream == workstream and _text(card.card_id):
-            unique.setdefault(card.card_id, card)
-    return [unique[key] for key in sorted(unique)]
+_START = {"attempt.reported": "attempt.started", "check.reported": "round.opened",
+          "decision.made": "decision.asked", "decision.withdrawn": "decision.asked", "action.settled": "action.requested"}
 
 
-def project_workstream(facts: WorkstreamFacts) -> list[Span]:
-    """The export tree of one Workstream: a root SERVER span, every Card a child of it, each MV decision a child of
-    its Card's span (else the root) with hook children, decisions as events on their Card's span (else the root)."""
-    workstream = facts.workstream
-    trace, root_id = trace_id_for(workstream), span_id_for(workstream, "workstream")
-    decisions, cards = _valid_decisions(facts.decisions, workstream), _unique_cards(facts.cards, workstream)
-    card_ids = {card.card_id for card in cards}
-    observed = [n for c in cards for n in map(unix_nanos, (c.created_at, c.started_at)) if n is not None]
-    floor = min(observed + [_decision_ns(d) for d in decisions], default=0)
-    children = [span for card in cards
-                for span in _card_tree(card, [d for d in decisions if d.card_id == card.card_id], root_id, floor)]
-    loose = [d for d in decisions if d.card_id not in card_ids]
-    children += [span for d in loose if _is_mv(d) for span in _mv_spans(d, prefix=(), parent=root_id)]
-    events = tuple(_decision_event(d, _decision_ns(d)) for d in loose)
-    times = [s.start_ns for s in children] + [s.end_ns for s in children] + [e.time_ns for e in events]
-    mode = facts.mode if facts.mode in WORKSTREAM_MODES else None
+def _stamp(event: Record) -> int:
+    stamp = unix_nanos(event.at)
+    if stamp is None or not re.fullmatch(r"e_[0-9a-f]{12}", event.id):
+        raise ValueError("Cannot export an event without a valid id and time")
+    return stamp
+
+
+def _event_attrs(event: Record, result: Any = None) -> Attrs:
+    return _attrs(("factonio.event.id", event.id), ("factonio.actor", event.actor), ("factonio.result", result))
+
+
+def _root(event: Record, at: int) -> Span:
+    data = event.data
+    mode = data.get("mode") if data.get("mode") in WORKSTREAM_MODES else None
     pipeline = f"factonio {mode}" if mode else "factonio"
-    root = Span(trace, root_id, None, f"RUN {pipeline}", SPAN_KIND_SERVER, min(times, default=0), max(times, default=0),
-                _root_attrs(facts, pipeline, mode, _root_result(cards, decisions)), events)
-    return [root, *children]
+    repo = OWNER_REPO_RE.fullmatch(data.get("repository") or "")
+    attrs = _attrs(("cicd.pipeline.name", pipeline), ("cicd.pipeline.run.id", _text(event.stream)),
+                   ("vcs.repository.name", _text(repo.group(2)) if repo else None),
+                   ("vcs.repository.url.full", _repo_url(data.get("repo_url"))), ("factonio.workstream", _text(event.stream)),
+                   ("factonio.mode", mode), ("factonio.repo", _text(repo.group(0)) if repo else None))
+    return Span(trace_id_for(event.stream), span_id_for(event.stream, event.id), None, f"RUN {pipeline}",
+                SPAN_KIND_SERVER, at, at, _event_attrs(event) + attrs)
 
 
-def _live_links(workstream: str, card_id: Any) -> tuple[tuple[str, str], ...]:
-    trace = trace_id_for(workstream)
-    root = ((trace, span_id_for(workstream, "workstream")),)
-    return root + ((trace, span_id_for(workstream, "card", card_id)),) if _text(card_id) else root
+def _task(name: str, run_id: str, phase: str, result: str, error: str | None, stream: str) -> Attrs:
+    return _attrs(("cicd.pipeline.task.name", name), ("cicd.pipeline.task.run.id", run_id),
+                  ("cicd.pipeline.task.run.result", result), ("cicd.pipeline.task.type", _TASK_TYPES.get(phase)),
+                  ("error.type", error), ("factonio.workstream", _text(stream)), ("factonio.phase", phase))
 
 
-def live_decision_spans(facts: DecisionFacts) -> list[Span]:
-    """One self-contained live payload for a written decision: an MV span with its hook children, else one decision
-    span; both carry the decision event and link to the export root (and Card) spans. ``[]`` when not exportable."""
-    if _text(facts.workstream) is None or not _valid_decisions((facts,), facts.workstream):
-        return []
-    workstream, time_ns = facts.workstream, _decision_ns(facts)
-    event, links = _decision_event(facts, time_ns), _live_links(facts.workstream, facts.card_id)
-    if _is_mv(facts):
-        return _mv_spans(facts, prefix=("live",), parent=None, events=(event,), links=links)
-    attrs = _attrs(
-        ("factonio.workstream", _text(workstream)), ("factonio.phase", _text(facts.phase)),
-        ("factonio.card_id", _text(facts.card_id)), ("vcs.change.id", _change_id(facts.change_id)),
-        ("vcs.ref.head.revision", _head_sha(facts.head_sha)))
-    return [Span(trace_id_for(workstream), span_id_for(workstream, "live", "decision", facts.decision_id), None,
-                 event.name, SPAN_KIND_INTERNAL, time_ns, time_ns, attrs, (event,), links)]
+def _card_id(card: Any) -> str | None:
+    return _text(card) if isinstance(card, str) and re.fullmatch(r"t_[\w-]+", card) else None
 
 
-def _run_id(value: Any) -> Optional[str]:
-    if type(value) is int and value >= 0:
-        return str(value)
-    return _text(value)
+def _target(unit: str | None, card: Any, change: Any, head: Any) -> Attrs:
+    return _attrs(("factonio.unit", unit), ("factonio.card_id", _card_id(card)),
+                  ("vcs.change.id", _change_id(change)), ("vcs.ref.head.revision", _head_sha(head)))
 
 
-def _run_bounds(card: CardFacts, run: Mapping[str, Any]) -> Optional[tuple[int, int]]:
-    starts = [n for n in map(unix_nanos, (run.get("started_at"), card.started_at, card.created_at)) if n is not None]
-    ends = [n for n in map(unix_nanos, (run.get("ended_at"), card.completed_at)) if n is not None]
-    if not starts:
-        return None
-    return starts[0], max(ends + starts[:1])
+def _unit(value: Any) -> str | None:
+    return _text(value) if isinstance(value, str) and UNIT_SLUG_RE.fullmatch(value) else None
 
 
-def live_card_run_spans(card: CardFacts, run: Mapping[str, Any], event: str) -> list[Span]:
-    """One self-contained live card-run span for a `LIVE_CARD_EVENTS` event (``completed`` -> the Card result,
-    ``exited`` -> ``error`` / ``timeout`` from the run outcome, ``blocked`` -> none). ``[]`` when not exportable."""
-    run = run if isinstance(run, Mapping) else {}
-    run_id, bounds = _run_id(run.get("id")), _run_bounds(card, run)
-    if event not in LIVE_CARD_EVENTS or _text(card.workstream) is None or not _text(card.card_id) or run_id is None \
-            or bounds is None:
-        return []
-    result, error_type = (_card_result(card) if event == "completed"
-                          else _exit_result(run.get("outcome")) if event == "exited" else (None, None))
-    workstream = card.workstream
-    return [Span(trace_id_for(workstream), span_id_for(workstream, "live", "card", card.card_id, run_id, event), None,
-                 _task_name(_text(card.phase), _text(card.unit)), SPAN_KIND_INTERNAL, bounds[0], bounds[1],
-                 _card_attrs(card, f"{card.card_id}/{run_id}", result, error_type), (),
-                 _live_links(workstream, card.card_id), error_type is not None)]
+def _model(data: Mapping[str, Any], opening: Mapping[str, Any]) -> Attrs:
+    lane = data.get("lane")
+    entry = data.get("entry")
+    member = opening["panel_lanes"][entry] if type(entry) is int and opening.get("panel_lanes") else opening
+    spec = member.get(f"{lane}_model") or {}
+    model = _text(data.get("model") or spec.get("model") or opening.get("model"))
+    if model and not re.fullmatch(r"[\w-][\w.:+-]*(?:/[\w-][\w.:+-]*)?", model):
+        model = None
+    provider = _text(data.get("provider") or spec.get("provider") or opening.get("provider") or data.get("vendor"))
+    if provider and _PROVIDER_JUNK_RE.search(provider.lower()):
+        provider = None
+    return _attrs(("gen_ai.provider.name", _text(gen_ai_provider_name(provider, model))), ("gen_ai.request.model", model),
+                  ("factonio.rigor", opening.get("rigor") if opening.get("rigor") in RIGOR_LEVELS else None))
+
+
+def _work(event: Record, opening: Record, card: Any) -> Span:
+    data, facts = event.data, opening.data
+    unit = _unit(facts.get("unit"))
+    if event.type == "attempt.reported":
+        phase = "build"
+        card = card or facts.get("card_id") or data.get("card_id")
+        change, head = data.get("change_id"), data.get("head")
+        verdict = "pass"
+    else:
+        lane = data["lane"].partition(":")[0]
+        if lane not in ("code", "behavior", "formal", "specialist"):
+            raise ValueError("Unknown review lane")
+        phase = f"verify-{lane}"
+        card = data.get("card_id")
+        change, head = facts.get("pr_number"), facts.get("head")
+        verdict = data["verdict"]
+    result, error = _verdict_result(verdict)
+    name = f"{phase}/{unit}" if unit else phase
+    attrs = _event_attrs(event, verdict if verdict in ("pass", "reject", "inconclusive") else None)
+    attrs += _target(unit, card, change, head) + _model(data, facts)
+    attrs += _task(name, _card_id(card) or event.id, phase, result, error, event.stream)
+    return Span(trace_id_for(event.stream), span_id_for(event.stream, event.id), None, name, SPAN_KIND_INTERNAL,
+                _stamp(opening), _stamp(event), attrs, error=error is not None)
+
+
+def _mv_spans(event: Record, end: int) -> list[Span]:
+    data = event.data
+    receipt = data["receipt"]
+    start = max(0, end - _duration_ns(receipt.get("duration_s")))
+    status = data["result"]
+    result, error = _MV_RESULTS.get(status, ("error", "mv_error"))
+    attrs = _event_attrs(event, status if status in (*_MV_RESULTS, "pending") else None)
+    attrs += _target(_unit(data.get("unit")), data.get("card"), receipt.get("pr_number"), data.get("head"))
+    attrs += _task("mechanical_verify", event.id, "verify", result, error, event.stream)
+    parent = Span(trace_id_for(event.stream), span_id_for(event.stream, event.id), None, "mechanical_verify",
+                  SPAN_KIND_INTERNAL, start, end, attrs, error=error is not None)
+    spans = [parent]
+    for i, hook in enumerate(receipt.get("hook_results") or ()):
+        label = _text(hook_label(hook.get("name")))
+        if not label or label in (HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE):
+            label = "hook"
+        result, error = ("success", None) if hook.get("ok") is True else ("failure", "hook_failed")
+        attrs = _task(label, f"{event.id}/{i}", "verify", result, error, event.stream)
+        spans.append(Span(parent.trace_id, span_id_for(event.stream, "hook", event.id, i), parent.span_id, label,
+                          SPAN_KIND_INTERNAL, start, min(end, start + _duration_ns(hook.get("duration_s"))), attrs,
+                          error=error is not None))
+    return spans
+
+
+def _action(event: Record, opening: Record) -> Span:
+    data, request = event.data, opening.data
+    absorbed = event.type == "observation.recorded"
+    outcome = "done" if absorbed else data["outcome"]
+    result, error = {"done": ("success", None), "refused": ("failure", "refused"), "unknown": ("error", "unknown")}[outcome]
+    name, phase = "factonio.action.settled", "gate"
+    attrs: Attrs = ()
+    if absorbed or request["kind"] == "land":
+        name, phase = "factonio.decision.land_change", "merge"
+        receipt = data.get("evidence" if absorbed else "result") or {}
+        if absorbed or outcome == "done" and receipt.get("merged") is True:
+            outcome = "merged"
+        elif outcome == "done":
+            outcome, result, error = "unknown", "error", "unknown"
+        attrs = _target(_unit(request.get("unit")), request.get("card_id"), receipt.get("change_id", request.get("change_id")),
+                        receipt.get("head_sha") or request.get("head") or request.get("expected"))
+    attrs += _event_attrs(event, outcome) + _task(name, event.id, phase, result, error, event.stream)
+    return Span(trace_id_for(event.stream), span_id_for(event.stream, event.id), None, name, SPAN_KIND_INTERNAL,
+                _stamp(opening), _stamp(event), attrs, error=error is not None)
+
+
+def _project(event: Record, opening: Record | None, card: Any) -> list[Span]:
+    end = _stamp(event)
+    if event.type == "request.accepted":
+        return [_root(event, end)]
+    if event.type == "observation.recorded":
+        if event.data.get("kind") == "checks":
+            return _mv_spans(event, end)
+        if event.data.get("kind") == "absorbed":
+            return [_action(event, event)]
+    if opening and event.type in ("attempt.reported", "check.reported"):
+        return [_work(event, opening, card)]
+    if opening and event.type == "action.settled":
+        return [_action(event, opening)]
+    attrs = _event_attrs(event)
+    # Notes can belong to a private stream without a public Workstream request.
+    if event.type != "note.recorded":
+        attrs += _attrs(("factonio.workstream", _text(event.stream)))
+    return [Span(trace_id_for(event.stream), span_id_for(event.stream, event.id), None, f"factonio.{event.type}",
+                 SPAN_KIND_INTERNAL, _stamp(opening) if opening else end, end, attrs)]
+
+
+def event_groups(events: Sequence[Record], seen: set[str]) -> Iterator[tuple[str, list[Span]]]:
+    """One stream in ledger order. Keep the start even after one lane has already been sent."""
+    starts: dict[str, Record] = {}
+    cards: dict[str, str] = {}
+    for event in events:
+        if event.type in _START.values():
+            starts[event.id] = event
+            continue
+        opening = starts.get(event.cause or "") if event.type in _START else None
+        if event.type in _START and not (event.type == "decision.made" and not event.cause):
+            if not opening or opening.type != _START[event.type] or opening.stream != event.stream:
+                raise ValueError("Missing or mismatched start of trace interval")
+        if opening and opening.type == "action.requested" and opening.data.get("kind") == "build_card" and opening.cause:
+            if event.data.get("outcome") == "done":
+                cards[opening.cause] = event.data["result"]["build_card_id"]
+        if event.id not in seen:
+            yield event.id, _project(event, opening, cards.get(event.cause or ""))
 
 
 # --- encoding -------------------------------------------------------------------------------------------------------

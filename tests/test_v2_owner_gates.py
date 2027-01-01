@@ -599,7 +599,7 @@ class TestPlanGate(_Case):
                 def lost(*args: Any, landed: bool = landed, error: Any = error, **kwargs: Any) -> Any:
                     if landed:
                         write(*args, **kwargs)
-                    raise error("/home/x/trail.db")
+                    raise error("/home/x/ledger.db")
                 with self.subTest(landed=landed, error=error), mock.patch.object(ledger, "append", lost):
                     message = self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
                     self.assertIn("could not be confirmed", message)

@@ -127,7 +127,7 @@ def _members(data: dict[str, Any]) -> list[tuple[str, str, int | None, str | Non
 
 
 def _delivered(events: Sequence[Event], whole: bool) -> tuple[dict[str | None, list[Event]], dict[str, Event]]:
-    actions = {e.cause: e.id for e in events if e.type == "action.requested" and e.data["kind"] == "review_cards"}
+    actions = {e.cause: e for e in events if e.type == "action.requested" and e.data["kind"] == "review_cards"}
     ends = {e.cause: e.data["outcome"] for e in events if e.type == "action.settled"}
     reports: dict[str, Event] = {}
     grouped: dict[str | None, list[Event]] = {}
@@ -138,11 +138,14 @@ def _delivered(events: Sequence[Event], whole: bool) -> tuple[dict[str | None, l
                 raise LedgerUnavailable("Contradictory review handoffs.")
             reports[card] = e
         elif e.type == "round.opened":
-            delivery = ends.get(actions.get(e.id, ""))
+            action = actions.get(e.id)
+            delivery = ends.get(action.id) if action else None
             if delivery == "refused" or delivery is None and not whole:
                 continue
             if delivery != "done" or e.actor not in ("orchestrator", "system"):
                 raise LedgerUnavailable("Cannot confirm delivery of the review Cards.")
+            if e.data.get("blackbox_mode") == "mechanical_only" and (not action or not mechanical_matches(e, action)):
+                raise LedgerUnavailable("The Mechanical Checks do not match the delivered review.")
             unit, change = e.data["unit"], e.data["pr_number"]
             if unit is not None and (not isinstance(unit, str) or not unit.strip()):
                 raise LedgerUnavailable("Cannot confirm the Unit of the review.")
@@ -222,7 +225,8 @@ def reviews(events: Sequence[Event], *, whole: bool = True) -> dict[str | None, 
                 model = reviewer["model"]
                 members.extend((a["card_id"], lane, None, model.get("provider"), model.get("model"))
                                for a in reviewer["attempts"] if a["card_id"])
-            if data["lanes"] != lanes or not is_full_sha(data["head"]) or data["head_sha"] != data["head"]:
+            if (data["lanes"] != lanes or not is_full_sha(data["head"]) or not is_full_sha(data["head_sha"])
+                    or data["head_sha"].lower() != data["head"].lower()):
                 raise LedgerUnavailable("The review's lanes or commit cannot be confirmed.")
             checks: list[Check] = []
             specialists: list[Check] = []
@@ -304,8 +308,49 @@ def admit(events: list[Event], data: dict[str, Any], *, board: str, cards: list[
         raise ValueError("The review Cards do not match the roster.")
     facts = dict(data, request=plan.origin.id, attempt=attempt.start.id if attempt else None,
                  lanes=[r[1] for r in roster] + [f"specialist:{r['id']}" for r in reviewers])
+    delivery = dict(kind="review_cards", board=board, cards=cards, unit=unit)
+    if data["blackbox_mode"] == "mechanical_only":
+        delivery["target"] = mechanical_target(plan.origin.stream, data)
     return [New("round.opened", "system" if automatic else "orchestrator", facts),
-            New("action.requested", "system", dict(kind="review_cards", board=board, cards=cards, unit=unit), cause=PREVIOUS)]
+            New("action.requested", "system", delivery, cause=PREVIOUS)]
+
+
+def matches_target(opened: Event, report: dict[str, Any]) -> bool:
+    """Only compare the target fields actually carried by the report. Booleans are not Change numbers."""
+    data = opened.data
+    target = {k: data.get(k) for k in ("repo", "pr_number", "branch", "unit", "target_mode", "round_id", "base")}
+    target.update(change_id=data.get("pr_number"), workstream=opened.stream, base_branch=data.get("base"), repo_slug=data.get("slug"))
+    for key, expected in target.items():
+        value = report.get(key, expected)
+        if type(value) is not type(expected) or value != expected:
+            return False
+    for key in ("head", "head_sha"):
+        if key in report and (not is_full_sha(report[key]) or report[key].lower() != data["head"].lower()):
+            return False
+    return True
+
+
+def mechanical_target(stream: str, data: dict[str, Any]) -> dict[str, Any]:
+    """The target delivered for the Code Check when no Behavior Card is dispatched."""
+    return dict(workstream=stream, repo=data["repo"], target_mode=data["target_mode"], pr_number=data["pr_number"],
+                head=data["head"], branch=data["branch"], base_branch=data["base_branch"], base=data["base"])
+
+
+def mechanical_matches(opened: Event, action: Event) -> bool:
+    data = opened.data
+    try:
+        _roster(data)
+        card = data["verify_code_task_id"]
+        number = data["pr_number"]
+        return (data["blackbox_mode"] == "mechanical_only" and matches_target(opened, data["mechanical_checks_receipt"])
+                and card in action.data["cards"] and action.data["unit"] == data["unit"]
+                and (number is None or type(number) is int and number > 0)
+                and action.data["target"] == mechanical_target(opened.stream, data)
+                and type(action.data["target"]["pr_number"]) is type(number)
+                and data.get("workstream", opened.stream) == opened.stream
+                and is_full_sha(data["head_sha"]) and data["head_sha"].lower() == data["head"].lower())
+    except (KeyError, TypeError, ValueError, AttributeError, LedgerUnavailable):
+        return False
 
 
 def handoff(round_: Round, check: Check, facts: dict[str, Any], *, closed: bool) -> list[New]:

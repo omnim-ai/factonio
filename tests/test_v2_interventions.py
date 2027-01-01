@@ -25,6 +25,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.projections import inbox, interventions as iv, taxonomy  # noqa: E402
 from factonio.projections.served import path_bytes, serve_path  # noqa: E402
+from factonio.ledger import ledger_path  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
 given, settings, st = fx.given, fx.settings, fx.st
@@ -524,9 +525,8 @@ class TestInterventionRoutes(unittest.TestCase):
             trail.log_decision("intervention_request", card_id="t_red", workstream="ws-iv", actor="worker",
                                why="ask", result="recorded", evidence=_request(run, attempts=[
                                    {"what": "Read the holdout scenario first", "result": "Not used"}]))
-            with sqlite3.connect(trail.trail_db_path()) as tc:
-                stored = json.loads(tc.execute("SELECT evidence_json FROM decisions WHERE card_id = 't_red'")
-                                    .fetchone()[0])
+            from tests._recorded import recorded
+            [stored] = [r["evidence"] for r in recorded("intervention_request", "ws-iv") if r["card_id"] == "t_red"]
             self.assertEqual(stored["attempts"][0]["what"], "[redacted]")
             self.assertTrue(kanban_db.block_task(conn, "t_red", reason="Which cases?", kind="needs_input"))
             item = _items()["t_red"]
@@ -815,7 +815,7 @@ class TestInterventionDetail(unittest.TestCase):
             self.assertIn("v2_interventions", status["capabilities"])
             for store in ("kanban", "trail"):
                 with self.subTest(store=store):
-                    path = home / "kanban.db" if store == "kanban" else trail.trail_db_path()
+                    path = home / "kanban.db" if store == "kanban" else ledger_path()
                     saved = path.read_bytes()
                     path.write_bytes(b"\x00garbage" * 512)
                     res = fx._client()[1].get(f"{fx.API}/v2/inbox/{items['t_ds']['id']}")
@@ -1595,7 +1595,7 @@ class TestRecheckRoute(unittest.TestCase):
             self.assertIn("out of date", done["intervention"]["why"])
             rows = _rows("t_rc")
             self.assertEqual([(r["actor"], r["result"], r["evidence"]["check"]) for r in rows],
-                             [("human", "recorded", "cleared"), ("human", "recorded", "present")])
+                             [("owner", "recorded", "cleared"), ("owner", "recorded", "present")])
             self.assertNotIn(str(home), json.dumps(rows))
             after = (conn.execute("SELECT status, current_run_id FROM tasks WHERE id='t_rc'").fetchone(),
                      conn.execute("SELECT COUNT(*) FROM task_events").fetchone(), _git_state(local))
@@ -1640,7 +1640,7 @@ class TestRecheckRoute(unittest.TestCase):
             self.assertEqual(_rows("t_rc"), [])
             status = fx._client()[1].get(f"{fx.API}/status").json()
             self.assertIn("v2_recheck_blocker", status["capabilities"])
-            path = trail.trail_db_path()
+            path = ledger_path()
             saved = path.read_bytes()
             path.write_bytes(b"\x00garbage" * 512)
             status, res = _recheck(rc, {})
@@ -1965,7 +1965,7 @@ class TestRecheckRoute(unittest.TestCase):
                 with mock.patch.object(sqlite3, "connect", _traced(statements)):
                     items = _items()
                 self.assertEqual({i["intervention"]["condition"]["check"] for i in items.values()}, {"present"})
-                counts.append(len([s for s in statements if "blocker_recheck" in s]))
+                counts.append(len([s for s in statements if "from events" in s.lower()]))
         self.assertEqual(counts[0], counts[1])
         self.assertGreater(counts[0], 0)
 

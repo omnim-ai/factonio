@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
+from tests._env import PLUGIN_ROOT, init_ledger_store, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -292,7 +292,7 @@ class TestActions(unittest.TestCase):
             from factonio import trail
 
             stored = trail.get_decision(fix["id"])
-        self.assertEqual((stored["decision"], stored["phase"], stored["actor"]), ("correction", "design", "human"))
+        self.assertEqual((stored["decision"], stored["phase"], stored["actor"]), ("correction", "design", "owner"))
         self.assertEqual((fix["code"], fix["kind"], fix["supersedes_id"], fix["workstream"]),
                          ("correction", "correction", design["id"], "ws-a"))
         self.assertEqual(fix["evidence"], {"decision_kind": "correction"})
@@ -751,7 +751,7 @@ class TestWatermark(unittest.TestCase):
             _card(home, "t_1", "ws-a")
             _card(home, "t_2", "ws-b")
             _event(home, "t_1", "heartbeat")
-            with watermark.open_kanban() as kconn, watermark.open_trail() as tconn:
+            with watermark.open_kanban() as kconn, watermark.open_ledger_snapshot() as tconn:
                 both = {"until_k": 99, "until_t": 99}
                 self.assertEqual(watermark.workstream_versions(kconn, ["ws-a", "ws-b", "ws-z", "ws-a"], **both),
                                  {"ws-a": "k1", "ws-b": "k2", "ws-z": "k0"})
@@ -829,7 +829,7 @@ class TestWatermark(unittest.TestCase):
                 watermark.read_watermark()
             self.assertNotIn(str(home), str(ctx.exception))
         with isolated_hermes_home(fresh=True) as home:
-            (home / "plugin-data" / "factonio" / "trail.db").mkdir(parents=True)
+            (home / "plugin-data" / "factonio" / "ledger.db").mkdir(parents=True)
             with self.assertRaises(watermark.StoreUnavailableError):
                 watermark.read_watermark()
 
@@ -932,20 +932,20 @@ class TestV2Routes(unittest.TestCase):
                                      (policy, False))
                     cursor = body["cursor"]
 
-    def test_a_correction_also_changes_the_superseded_rows_workstream(self):
+    def test_a_correction_can_only_change_its_own_workstream(self):
         with isolated_hermes_home():
             _, client = _client()
             original = _decision_id(client, "ws-a")
             cursor = self._get(client, "/v2/events").json()["cursor"]
-            _decision_id(client, None, decision="correction", supersedes_id=original)
+            for name in (None, "ws-b"):
+                body = dict(decision="correction", phase="build", why="fix", confirmed=True, supersedes_id=original)
+                res = client.post(f"{API}/trail/decisions", json={**body, **({"workstream": name} if name else {})})
+                self.assertEqual(res.status_code, 404, res.text)
+            self.assertEqual(self._get(client, "/v2/events").json()["cursor"], cursor)
+            _decision_id(client, "ws-a", decision="correction", supersedes_id=original)
             res = self._get(client, "/v2/events", params={"since": cursor})
             self.assertEqual([(e["id"], e["version"]) for e in res.json()["events"] if e["entity"] == "workstream"],
                              [("ws-a", "k0.t2")])
-            cursor = res.json()["cursor"]
-            _decision_id(client, "ws-b", decision="correction", supersedes_id=original)
-            res = self._get(client, "/v2/events", params={"since": cursor})
-        self.assertEqual([(e["id"], e["version"]) for e in res.json()["events"] if e["entity"] == "workstream"],
-                         [("ws-a", "k0.t3"), ("ws-b", "k0.t3")])
 
     def test_versions_never_run_past_the_returned_cursor(self):
         with isolated_hermes_home():
@@ -1039,11 +1039,13 @@ class TestV2Routes(unittest.TestCase):
                     _, client = _client()
                     self._rows(store, home, client, "old", 2)
                     old = self._get(client, "/v2/events").json()["cursor"]
-                    path = home / "kanban.db" if store == "kanban" else home / "plugin-data/factonio/trail.db"
+                    path = home / "kanban.db" if store == "kanban" else home / "plugin-data/factonio/ledger.db"
                     for suffix in ("", "-wal", "-shm"):
                         Path(f"{path}{suffix}").unlink(missing_ok=True)
+                    if store != "kanban":
+                        path.with_suffix(".lock").unlink()  # replace the store, not just its required data file
                     if store == "trail":
-                        init_trail_store()  # Trail writers never recreate a lost store
+                        init_ledger_store()  # Trail writers never recreate a lost store
                     self._rows(store, home, client, "new", new_rows)
                     current = self._get(client, "/v2/events").json()["cursor"]
                     self.assertNotEqual(current, old)
@@ -1062,7 +1064,7 @@ class TestV2Routes(unittest.TestCase):
         with isolated_hermes_home() as home:
             _, client = _client()
             with _kanban(home):
-                pass  # existing, empty kanban.db and trail.db (k == 0)
+                pass  # existing, empty kanban.db and ledger.db (k == 0)
             cursor = self._get(client, "/v2/events").json()["cursor"]
             for i in (1, 2, 3):
                 _decide(client, f"ws-{i}")  # its history first: a note never stands in for a lost one
@@ -1121,7 +1123,7 @@ class TestV2Routes(unittest.TestCase):
             # SQLite's own -wal / -shm sidecars may be reclaimed on close; every data file stays byte-identical.
             self.assertEqual({k for k in set(before) | set(after) if before.get(k) != after.get(k)
                               and not k.endswith(("-wal", "-shm"))}, set())
-            self.assertIn("plugin-data/factonio/trail.db", after)
+            self.assertIn("plugin-data/factonio/ledger.db", after)
             self.assertEqual(leaked_threads(threads), [])
             boom.assert_not_called()
 

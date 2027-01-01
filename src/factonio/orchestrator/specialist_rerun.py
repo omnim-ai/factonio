@@ -32,6 +32,7 @@ from .rerun_target import ProvenTarget, governing_receipt, prove_target, same_re
 from .retry_limit import RetryLimitReached as RetryLimitReached
 from .retry_limit import assessment_state, load_unit_retry_context
 from .review_delivery import confirm_round
+from ..verification.decision_host import terms_digest
 from .run_documents import review_input_digests
 from .specialists import create_specialist_card, policy_reviewers, specialist_plan
 from .verify import create_verify_card, staged_round, verify_context
@@ -74,7 +75,7 @@ def rerun_locked(request: RerunRequest, actor: str, session_id: str | None, boar
                 data = event.data
                 binding = data["attempt"]["round"]
                 unit = request.unit if request.unit is not None else binding["unit"]
-                if data["terms"] != request.terms(unit, str(repo["slug"])) or actor != data["origin"] or offer_problem(offered, binding):
+                if data["terms"] != terms_digest(request.terms(unit, str(repo["slug"]))) or actor != data["origin"] or offer_problem(offered, binding):
                     raise IdempotencyConflictError("idempotency_key was already used for a different request")
                 if event.id not in refused:
                     reviews(events)  # unresolved delivery cannot yield a receipt
@@ -136,8 +137,6 @@ def _plan(repo: Row, request: RerunRequest, row: Row, roster: Row, binding: Row,
 def _guard_limit(workstream: str, board: str | None, repo: Row, unit: str | None,
                  tasks: list[dict[str, Any]], runs: Row) -> tuple[dict[str, Any], str | None]:
     limit, entry, tasks, builds, _, decision, amended, mode, reruns, _ = load_unit_retry_context(workstream, repo, unit, tasks, runs)
-    if reruns is None:
-        raise StoreUnreadable("The Retries this Unit used are unknown.")
     used = int((entry or {}).get("retries") or 0)
     allowance, repeats, refusal = rerun_availability(tasks, unit, builds, runs, limit, decision, entry=entry,
                                                      amendment_done=amended, mode=mode, epoch_used=reruns)
@@ -190,7 +189,7 @@ def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: 
                                            prior_attempt=request.expected_attempt, prior_card_id=reviewer["card_id"],
                                            budget_epoch=epoch, budget=budget)
             data = dict(kind="specialist_card", unit=binding["unit"], board=board_id(board), cards=[card], origin=actor,
-                        why=request.why, key=key, terms=request.terms(binding["unit"], repo["slug"]), attempt=attempt)
+                        why=request.why, key=key, terms=terms_digest(request.terms(binding["unit"], repo["slug"])), attempt=attempt)
 
             def start(events: list[ledger.Event]) -> list[ledger.New]:
                 current = reviews(events)[binding["unit"]][-1]

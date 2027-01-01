@@ -357,7 +357,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertIn("proves red against `origin/main` (`prove-red`)", task.body)
             self.assertIn("`base_branch` (`main`)", task.body)
             ev = {r["card_id"]: r for r in _trail_rows("spawn_build")}[res["task_id"]]["evidence"]
-            self.assertEqual((ev["seed_branch"], ev["is_stacked"], ev["base_branch"], ev["branch_name"]),
+            self.assertEqual((ev["seed_branch"], ev["is_stacked"], ev["base_branch"], ev["worktree_branch"]),
                              ("feat/child", False, "main", branch))
 
     def test_seeded_stacked_retry_seeds_from_seed_branch_not_parent_tip(self):
@@ -490,7 +490,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertTrue(exclude.read_text(encoding="utf-8").endswith("/.worktrees/\n"))
             self.assertFalse((fx.local / ".gitignore").exists())
             rows = [r for r in _trail_rows("spawn_build") if r["card_id"] == first["task_id"]]
-            self.assertEqual(sorted(r["evidence"]["worktrees_excluded"] for r in rows), [False, True])
+            self.assertEqual([r["evidence"]["worktrees_excluded"] for r in rows], [True])  # replay starts no second attempt
             again = spawn_build_card("acme/sample", "acme-sample-t1", "Unit B", "Do B")
             self.assertEqual(again["worktrees_excluded"], True)
             self.assertEqual(exclude.read_text(encoding="utf-8").count("/.worktrees/"), 1)

@@ -167,11 +167,6 @@ def registered_repo(slug: str) -> Optional[dict[str, Any]]:
         raise HTTPException(status_code=503, detail=REGISTRY_UNAVAILABLE) from exc
 
 
-def barrier_clean(value: Any) -> bool:
-    """True when the public serializer would leave ``value`` unchanged (no holdout text, no non-finite floats)."""
-    return bool(scrub_public(value) == value)
-
-
 def scrub_public(value: Any) -> Any:
     """Public serializer (`trail.scrub_public`): drop holdout-named keys, redact holdout strings, and null
     non-finite floats so every payload stays JSON-safe. Other strings pass through byte-for-byte.

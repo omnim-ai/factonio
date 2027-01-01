@@ -53,7 +53,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("evaluate_arena", "Arena evaluated", "verification", "key"),
     DecisionType("issue_intake_verify_fix", "Issue fix verified", "verification", "key"),
     DecisionType("skill_eval", "Skill evaluation", "verification", "routine"),
-    DecisionType("start_workstream", "Workstream started", "lifecycle", "key"),
+    DecisionType("start_workstream", "Workstream started", "lifecycle", "key", ("request.accepted",)),
     DecisionType("workstream_board", "Workstream board recorded", "lifecycle", "routine"),
     DecisionType("workstream_completed", "Workstream completed", "lifecycle", "key"),
     DecisionType("archive_workstream", "Workstream archived", "lifecycle", "key"),

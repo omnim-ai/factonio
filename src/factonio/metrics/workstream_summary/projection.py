@@ -216,7 +216,7 @@ def attention_subtitle(scope: Scope, state: str, units: Sequence[Mapping[str, An
 
 # --- Public projection ----------------------------------------------------------------------------------------
 
-# Opt-in meta fields copied verbatim from `GET /cards` ``workstreams[workstream]`` (``mode`` is projected explicitly).
+# Opt-in meta fields copied verbatim from ``workstreams[workstream]`` (``mode`` is projected explicitly).
 _META_FIELDS = ("read_only", "report_exists", "planned_units", "max_retries", "closed", "closed_reason",
                 "waiting_reason", "merged_prs")
 
@@ -305,7 +305,7 @@ def _kebab(text: str) -> str:
 
 
 def _ws_repo(workstream: str, meta: Mapping[str, Any], repos: Iterable[str]) -> Optional[str]:
-    """`GET /cards` ``workstreams[workstream].repo`` when served (authoritative: ``null``, invalid or tainted fail
+    """``workstreams[workstream].repo`` when served (authoritative: ``null``, invalid or tainted fail
     closed), else the longest public repo whose kebab ``owner-name-`` prefix names ``workstream`` (desktop `wsName`)."""
     if "repo" in meta:
         resolved = meta["repo"]
@@ -465,21 +465,3 @@ def workstream_projection(workstream: str, cards: Sequence[Card], meta: Optional
                   for u in units],
     }
     return summary, units, panels
-
-
-def order_workstreams(workstreams: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """Newest first by ``created_at`` (``None`` last), then ``workstream`` ASC; status never affects position."""
-    return sorted(workstreams, key=lambda w: (-(w.get("created_at") or 0), w["workstream"]))
-
-
-def session_counts(workstreams: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-    """Session ``{all, active, attention, done, unresolved_attention, total_cards}`` over workstream summaries."""
-    states = [w["state"] for w in workstreams]
-    return {
-        "all": len(states),
-        "active": sum(1 for s in states if s != "completed"),
-        "attention": states.count("attention"),
-        "done": states.count("completed"),
-        "unresolved_attention": sum(int(w["unresolved_attention"]) for w in workstreams),
-        "total_cards": sum(int(w["card_count"]) for w in workstreams),
-    }

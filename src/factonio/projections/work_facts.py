@@ -81,6 +81,8 @@ def search_text(detail: Mapping[str, Any], work: Mapping[str, Any], public: Call
     ``unread``: its plan or its name could not be read, so these may lack one. ``work``: its `work_facts`."""
     units = detail["units"]
     titles = [detail["title"], detail["workstream"], *(u["title"] for u in units), *(p["title"] for p in work["planned"])]
+    if work.get("alias"):
+        titles.append(work["alias"])  # A generated display name is searchable but cannot rename the request.
     ids = [(u["change"] or {}).get("change_id") for u in units]
     return {"texts": tuple(public(t).casefold() for t in titles), "numbers": tuple(str(n) for n in ids if type(n) is int),
             "unread": work["plan"] == "unreadable" or not work["name_readable"]}

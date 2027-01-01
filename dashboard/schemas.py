@@ -340,7 +340,7 @@ class PolicyResponse(_Wire):
 
 
 class LedgerItem(_Wire):
-    """One `trail.db` decision as the `/v2` ledger renders it: taxonomy-classified, flagged, host paths removed."""
+    """One Decision Trail entry as `/v2` renders it: taxonomy-classified, flagged, host paths removed."""
 
     id: str; ts: str
     ts_ms: Optional[int]

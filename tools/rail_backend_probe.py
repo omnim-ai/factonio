@@ -90,15 +90,14 @@ def seed_panel(home: Path) -> dict[str, Any]:
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio.repos import add_repo
-    from factonio.trail import capture_gate_snapshot, log_decision
-    from factonio.trail.store import connect
+    from factonio.trail import capture_gate_snapshot
     from verify_fixture_store import accept
 
+    from tests._env import init_ledger_store
+    init_ledger_store()
     (home / "dev" / "sample" / ".git").mkdir(parents=True)
     add_repo(REPO, local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False, merge_policy="ask")
-    connect(create=True).close()  # the store a Workstream start creates, and its entry, before any Card
     accept("ws-panel", "acme-sample", REPO)
-    log_decision("start_workstream", workstream="ws-panel", repo_slug="acme-sample", phase="build", result="spawned")
     pr = {"repo": REPO, "pr_number": 7, "head_sha": HEAD}
     ids: dict[str, str] = {}
     with connect_closing() as conn:

@@ -924,7 +924,8 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                              (sha, "SECRET=1\n"))
 
     def test_build_title_lookup_validates_and_never_raises(self):
-        from factonio.foundation.store_kanban import query_local_build_title, resolve_kanban_db_path
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.repos.build_title import query_local_build_title
 
         with isolated_hermes_home() as home:
             db = resolve_kanban_db_path()

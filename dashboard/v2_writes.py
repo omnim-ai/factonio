@@ -13,10 +13,11 @@ from fastapi.routing import APIRoute
 from . import bootstrap, validation
 
 _projection_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.ledger")
+_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.ledger")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
 _watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
-STORE_DOWN = "trail.db or kanban.db is unavailable: the decision was not recorded."
+STORE_DOWN = "the ledger or kanban.db is unavailable: the decision was not recorded."
 
 
 V2_DECISION_FIELDS = (
@@ -88,11 +89,11 @@ def evidence_draft_decision_id(body: dict[str, Any]) -> str:
 
 def reject_override_target(supersedes_id: str, error: Callable[[int, str, str], Exception]) -> None:
     """``409 conflict`` when a correction targets an override row; ``404`` when it targets no row; ``503`` when
-    `trail.db` exists but is unreadable."""
+    `the ledger` exists but is unreadable."""
     try:
         is_override = _projection_ledger.load_override_target(supersedes_id)
     except _watermark.StoreUnavailableError:
-        raise error(503, "store_unavailable", "trail.db is unreadable: the decision was not recorded.") from None
+        raise error(503, "store_unavailable", "the ledger is unreadable: the decision was not recorded.") from None
     if is_override is None:
         raise error(404, "not_found", "supersedes_id does not reference an existing decision.")
     if is_override:
@@ -166,16 +167,16 @@ def log_human_decision(decision: str, fields: dict[str, Any], key: Optional[str]
         raise error(404, "not_found", "supersedes_id does not reference an existing decision.") from None
     except ValueError as exc:
         raise error(422, "invalid_request", str(exc)) from None
-    except (sqlite3.Error, OSError):
-        raise error(503, "store_unavailable", "trail.db is unavailable: the decision was not recorded.") from None
+    except (_ledger.LedgerUnavailable, sqlite3.Error, OSError):
+        raise error(503, "store_unavailable", "the ledger is unavailable: the decision was not recorded.") from None
 
 
 def recorded_item(decision_id: str, registered: Any, error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
-    """The just-recorded row as its `LedgerItemV2` (``503`` when `trail.db` cannot serve it back)."""
+    """The just-recorded row as its `LedgerItemV2` (``503`` when `the ledger` cannot serve it back)."""
     try:
         item = _projection_ledger.load_item(decision_id, registered)
     except _watermark.StoreUnavailableError as exc:
         raise error(503, "store_unavailable", str(exc)) from None
     if item is None:
-        raise error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
+        raise error(503, "store_unavailable", "the ledger is unavailable: the recorded decision cannot be read.")
     return dict(item)

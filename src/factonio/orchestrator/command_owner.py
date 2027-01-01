@@ -30,7 +30,7 @@ def approve_harness(repo_spec: str, *, caller: Caller, ref: str | None = None, r
     stream = ha.approval_stream(out["approval_key"])
     events = ledger.read(stream)
     if dry_run:
-        return {**out, **ha.grant_change(ha.grants_from(events), None if revoke else {**out, "approved_at": ha.approval_time()})}
+        return {**out, **ha.grant_change(ha.grants_from(events, initial=ha.initial_grants().get(stream)), None if revoke else {**out, "approved_at": ha.approval_time()})}
     data = {"kind": "commands", "revoked": revoke, "repository": out["repo"], "command_digest": out["approved_digest"],
             "commands": ha.display_commands(out.get("commands", {})), "commit": out.get("commit"), "ref": ref}
     identity, digest = "", digest_of(data)

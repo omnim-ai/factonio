@@ -241,12 +241,12 @@ def paused_commit() -> Iterator[tuple[threading.Event, threading.Event]]:
 @contextlib.contextmanager
 def write_lock(home: Path) -> Iterator[None]:
     """Another Trail writer holds the write lock past the retry budget (WAL readers still read)."""
-    from factonio import trail
+    from factonio.ledger import store
 
-    conn = sqlite3.connect(str(home / "plugin-data" / "factonio" / "trail.db"), isolation_level=None)
+    conn = sqlite3.connect(str(home / "plugin-data" / "factonio" / "ledger.db"), isolation_level=None)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        with mock.patch.object(trail, "_BUSY_TIMEOUT_MS", 5), mock.patch.object(trail, "_DURABLE_DEADLINE_S", 0.2):
+        with mock.patch.object(store, "_WAIT", 0.005):
             yield
     finally:
         conn.rollback()

@@ -550,7 +550,7 @@ def _review(target: dict[str, Any], head: str = SHA, base: str = "main", **kw: A
 
 
 class TestSpecialistReviewEvidence(unittest.TestCase):
-    """`repos.specialist_gate.specialist_review` over real `trail.db` / `kanban.db` rows: the newest round of the
+    """`repos.specialist_gate.specialist_review` over real ledger events and board rows: the newest round of the
     exact target decides, bound to the current required revision, the live head and the target base."""
 
     def setUp(self) -> None:
@@ -644,7 +644,7 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         from factonio.config.config import list_repos
         from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
         from factonio.repos import specialist_gate as sg
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from factonio.ledger import page_snapshot
 
         _round(POLICY)
         requests: dict[str, dict[str, Any]] = {
@@ -653,8 +653,8 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         assert kconn is not None
         with mock.patch("factonio.foundation.store_kanban.continues_from", side_effect=sqlite3.DatabaseError("malformed")), \
-                closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):
-            batch = sg.specialist_reviews(requests, list_repos(), trail_conn=tconn, kanban_conn=kconn)
+                page_snapshot(), closing(kconn):
+            batch = sg.specialist_reviews(requests, list_repos(), kanban_conn=kconn)
             alone = {k: sg.specialist_review(r["repo"], r["target"], live_head=SHA, target_base="main")
                      for k, r in requests.items()}
         self.assertEqual(batch, alone)
@@ -667,7 +667,7 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         from factonio.config.config import list_repos
         from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
         from factonio.repos import specialist_gate as sg
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from factonio.ledger import page_snapshot
 
         limit, rounds = 500, 140  # per target 2 * 140 = 280 ids fit the limit; both targets (560) exceed it
         for pr in (21, 22):
@@ -680,8 +680,8 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         assert kconn is not None
         kconn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
-        with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):
-            batch = sg.specialist_reviews(requests, list_repos(), trail_conn=tconn, kanban_conn=kconn)
+        with page_snapshot(), closing(kconn):
+            batch = sg.specialist_reviews(requests, list_repos(), kanban_conn=kconn)
         alone = {k: sg.specialist_review(REPO, r["target"], live_head=SHA, target_base="main")
                  for k, r in requests.items()}
         self.assertEqual([(r["state"], len(r["history"])) for r in batch.values()], [("pass", rounds - 1)] * 2)
@@ -1146,22 +1146,49 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
                 res, gh, _ = self._merge(contexts)
                 self.assertEqual((res["merged"], len(_merges(gh))), (True, 1), res)
 
-    def test_a_lost_store_refuses_every_change_before_any_merge_and_creates_nothing(self):
-        from factonio import trail
+    def test_corrupt_ledger_refuses_both_land_paths_without_replacing_the_record(self):
+        from factonio import ledger
 
-        board, db = Path(os.environ["HERMES_KANBAN_DB"]), trail.trail_db_path()
-        for name, lose in (("kanban.db", board.unlink), ("trail.db", db.unlink),
-                           ("both", lambda: (board.unlink(), db.unlink()))):
+        db = ledger.ledger_path()
+        original = db.read_bytes()
+        broken = b"not a database" * 100
+        db.write_bytes(broken)
+        try:
+            for path, land in (("merge_pr", lambda: self._merge()[:2]), ("land_change", self._land_tool)):
+                with self.subTest(path=path):
+                    res, gh = land()
+                    self._refused(res, gh, "corrupt")
+                    self.assertEqual((res["check"], res["recorded"]), ("record_failed", False), res)
+                    self.assertEqual(db.read_bytes(), broken)
+        finally:
+            db.write_bytes(original)
+        self.assertTrue(self._merge()[0]["merged"])
+
+    def test_a_lost_store_refuses_every_change_before_any_merge_and_creates_nothing(self):
+        from factonio import ledger
+
+        board, db = Path(os.environ["HERMES_KANBAN_DB"]), ledger.ledger_path()
+        saved = db.with_suffix(".saved")
+        for name in ("kanban.db", "ledger.db", "both"):
             for path, land in (("merge_pr", lambda: self._merge()[:2]), ("land_change", self._land_tool)):
                 with self.subTest(store=name, path=path):
-                    lose()
-                    res, gh = land()
-                    self._refused(res, gh, "is missing; refusing to land any Change")
-                    self.assertEqual(res.get("check"), "verify_state", res)
-                    self.assertEqual((board.exists(), db.exists()), (name == "trail.db", name == "kanban.db"))
-                    for store in (board, db):
-                        store.unlink(missing_ok=True)
-                    init_land_stores()
+                    if name != "ledger.db":
+                        board.unlink()
+                    if name != "kanban.db":
+                        db.rename(saved)
+                    try:
+                        res, gh = land()
+                        if name == "kanban.db":
+                            self._refused(res, gh, "kanban.db is missing; refusing to land any Change")
+                            self.assertEqual(res.get("check"), "verify_state", res)
+                        else:
+                            self._refused(res, gh, "The event ledger is missing.")
+                            self.assertEqual((res["check"], res["recorded"]), ("record_failed", False), res)
+                        self.assertEqual((board.exists(), db.exists()), (name == "ledger.db", name == "kanban.db"))
+                    finally:
+                        if saved.exists():
+                            saved.replace(db)
+                        init_land_stores()
         # Reinitializing the files cannot restore an earlier review's stores.
         self._refused(*self._merge()[:2], "lost or recreated board")
         self.setUp()  # control: a fresh review with intact stores

@@ -16,7 +16,7 @@ from unittest import mock
 from tests import test_specialist_rerun as rr
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, worker_origin
 from tests._mechanical_verify import _feature_repo, _git, approve_test_repo
-from tests._repo_fixtures import _complete, _set_repo_field, _task_count, _trail_rows
+from tests._repo_fixtures import _complete, _set_repo_field, _task_count
 from tests.test_v2_workstreams import API, _client
 from tests.test_verify_panel import _cli
 
@@ -151,7 +151,10 @@ def _verify_again(fx: rr.Fx, build: str, branch: str = "feat", unit: Optional[st
     out = spawn_verification_pair("acme/svc", rr.WS, branch=branch, base_branch="main", head_sha=fx.head, unit=unit,
                                   impl_card_id=build, gate_verify_on_ci="never")
     assert out["ok"], out
-    fx.row = next(r for r in _trail_rows("spawn_verify") if r["card_id"] == build)
+    from factonio import ledger
+    from factonio.verification.review_record import reviews
+    fx.row = reviews(ledger.read(rr.WS))[unit][-1].row
+    assert fx.row["card_id"] == build
     fx.cards = {r["id"]: r["card_id"] for r in fx.row["evidence"]["specialists"]["reviewers"]}
 
 
