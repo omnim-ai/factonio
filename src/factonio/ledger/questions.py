@@ -15,7 +15,7 @@ def bound_terms(data: dict[str, Any]) -> dict[str, Any]:
     more = ("check", "target", "live") if "check" in data else ("facts",) if data["kind"] in ("plan", "design", "worker_question", "merge_only", "review_rejected") else ()
     if data["kind"] == "land":
         more = ("landing",)
-    return {k: data[k] for k in (*FIELDS, *more)}
+    return {k: data[k] for k in (*FIELDS, *more, *(k for k in ("original",) if k in data))}
 
 
 class Conflict(ValueError):

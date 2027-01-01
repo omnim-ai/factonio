@@ -64,6 +64,29 @@ class TestAsking(QuestionCase):
         self.assertEqual(len(self.items()), 1)
         self.assertNotEqual(self.ask(question="May it add two?")["question_id"], first["question_id"])
 
+    def test_questions_that_differ_only_in_what_the_record_withholds_are_two(self) -> None:
+        """A yes to deleting one folder was a yes to deleting another: both read "May I delete <path>?"."""
+        other = [{**OPTIONS[0], "consequence": "Deletes /home/ann/old."}, OPTIONS[1]]
+        pairs = (({"question": "May I delete /home/ann/old?"}, {"question": "May I delete /home/ann/photos?"}),
+                 ({"why": "password=alpha1234secret is old."}, {"why": "password=beta9876secret is old."}),
+                 ({"options": other}, {"options": [{**other[0], "consequence": "Deletes /home/ann/photos."}, OPTIONS[1]]}))
+        for first, second in pairs:
+            with self.subTest(first=first):
+                one, again, two = self.ask(**first), self.ask(**first), self.ask(**second)
+                self.assertEqual(one["question_id"], again["question_id"], "the same question is still asked once")
+                self.assertNotEqual(one["question_id"], two["question_id"])
+                answer = [a for i in self.items() for a in i["actions"] if a.get("kind") == "decide"
+                          and two["question_id"] in json.dumps(a) and "refuse" in json.dumps(a)]
+                self.assertEqual(self.w.press(answer[0])[0], 201)
+                self.assertEqual(self.ask_state(one), "open")
+                self.assertEqual(self.ask_state(two), "answered")
+        record = json.dumps([e.data for e in ledger.read(self.j.id)])
+        for private in ("/home/ann", "alpha1234secret", "beta9876secret"):
+            self.assertNotIn(private, record)
+
+    def ask_state(self, asked: dict[str, Any]) -> str:
+        return str(self.w.tool("factonio_ask_owner", workstream=self.j.id, status=asked["question_id"])["state"])
+
     def test_a_question_that_could_not_be_answered_is_not_asked(self) -> None:
         for bad in ({"options": []}, {"options": OPTIONS[:1]}, {"options": [OPTIONS[0], OPTIONS[0]]}, {"recommended": "maybe"},
                     {"question": " "}, {"why": ""}, {"workstream": "nobody"}, {"options": [{**OPTIONS[0], "label": ""}, OPTIONS[1]]}):

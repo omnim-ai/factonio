@@ -11,6 +11,7 @@ from ..foundation.store_kanban import gate_state, open_board_ro, require_known_s
 from ..foundation.validators import valid_session, validate_workstream_slug
 from ..foundation.vocabulary import StateUnknown, is_utf8_text
 from ..config.config import in_worker_context
+from ..config.config.settings import private_digest
 from ..ledger import Event, New
 from ..ledger.landings import PriorLand
 from ..ledger.events import recorded, stored_text
@@ -152,10 +153,15 @@ def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: lis
     return writes
 
 
+def _mark(kind: str, given: dict[str, Any], stored: dict[str, Any]) -> dict[str, str]:
+    """Two questions can differ only in what the record withholds. The other kinds pin their original in their facts."""
+    return {"original": private_digest(given)} if kind == "question" and given != stored else {}
+
+
 def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> dict[str, Any]:
     """Ask once per kind and set of terms. A duplicate cannot redirect the answer."""
     prepare, _ = _KINDS[kind]
-    args = recorded(args)  # before its wording: to withhold part of a sentence is not the same as part of a fact in it
+    given, args = args, recorded(args)  # before its wording: to withhold part of a sentence is not the same as part of a fact in it
     fields = prepare(args)
     publishing = kind in delivery_same
     automatic = kind in ("retry_limit", "promise_change", "plan", "design", "worker_question", "merge_only")
@@ -165,7 +171,7 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
     repo = args["slug"] if publishing or automatic else pause_owner.repo_slug(stream)
     if not repo:
         raise ValueError("Unknown Workstream. Ask about a Workstream that has started.")
-    data = {**fields, "kind": kind, "session": session or "", "repo": repo}
+    data = {**fields, **_mark(kind, given, args), "kind": kind, "session": session or "", "repo": repo}
     if publishing:
         data[delivery_field[kind]] = args
     if automatic:
