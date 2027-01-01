@@ -61,11 +61,17 @@ class TestTheList(SwitchCase):
             return card
         return str(_host(make))
 
-    def job(self, name: str, steps: list[tuple[str, Step]], planned: int | None = 2, status: str = "done", skill: str = "factonio:define") -> None:
-        """One old Workstream with its first Card; every Workstream has change numbers of its own."""
-        first = self.card(name, status, **({"planned_units": planned} if planned else {}))
-        offset = 1000 * (len({r[1] for r in self.rows}) + 1)
-        for owner, (kind, result, card, data) in [("", ("start_workstream", "spawned", first, {"skill": skill})), *steps]:
+    def job(self, name: str, steps: list[tuple[str, Step]], planned: int | None = 2, status: str = "done", skill: str = "factonio:define",
+            built: int | None = 81) -> None:
+        """One old Workstream with its first Card and the Build of PR ``built``; each has change numbers of its own."""
+        self.offset = offset = 1000 * (len({r[1] for r in self.rows}) + 1)
+        pr = {"pr_number": built + offset, "head_sha": "a" * 40} if built else {}
+        quick = skill == "factonio:build"
+        first = self.card(name, status, **(pr if quick else {"planned_units": planned} if planned else {}))
+        start: list[tuple[str, Step]] = [("", ("start_workstream", "spawned", first, {"skill": skill}))]
+        if built and not quick:
+            start.append(("", ("spawn_build", "spawned", self.card(name, status, **pr), {"unit": "one"})))
+        for owner, (kind, result, card, data) in [*start, *steps]:
             if card == "BUILT":
                 card = self.card(name, status, branch=f"{name}-second", head_sha="a" * 40)
             data = {k: v + offset if k in ("change_id", "pr_number") else v for k, v in data.items()}
@@ -131,6 +137,58 @@ class TestTheList(SwitchCase):
         named, _ = self.switch()
         for planned in (None, 1, 2):
             self.assertEqual(named.get(f"second-{planned}"), {"unfinished"}, planned)
+
+    def test_units_are_counted_and_not_changes(self) -> None:
+        def landed(pr: int, **data: Any) -> list[tuple[str, Step]]:
+            return [("", ("publish_change", "published", "", {"change_id": pr, **data})), ("", ("land_change", "merged", "", {"change_id": pr, **data}))]
+
+        def build(name: str, unit: str, status: str = "done", **run: Any) -> tuple[str, Step]:
+            return "", ("spawn_build", "spawned", self.card(name, status, **run), {"unit": unit})
+
+        review: tuple[str, Step] = ("", ("spawn_verify", "spawned", "", {"change_id": 82, "unit": "one"}))
+        other: tuple[str, Step] = ("", ("spawn_verify", "spawned", "", {"change_id": 82, "unit": "two"}))
+        for planned in (2, 3):
+            self.job(f"one-twice-of-{planned}", [*landed(81), review, *landed(82)], planned)
+        self.job("both", [*landed(81), other, *landed(82)], 2)
+        self.job("repaired", [build("repaired", "one"), *landed(81)], 1)
+        self.job("not-its-own", landed(81), 1, built=None)
+        self.job("second-before", [build("second-before", "two"), *landed(81)], skill="factonio:build")
+        self.job("second-put-away", [build("second-put-away", "two", "archived"), *landed(81)], skill="factonio:build")
+        self.job("odd-unit", [("", ("spawn_verify", "spawned", "", {"change_id": 82, "unit": ["two"]})), *landed(81), *landed(82)], 3)
+        question: tuple[str, Step] = ("", ("intervention_request", "recorded", "t_x", {}))
+        self.job("asks-too", [build("asks-too", "two"), question, *landed(81)], skill="factonio:build")
+        self.job("again", [*landed(81), ("", ("archive_workstream", "archived", "", {})),
+                           ("", ("start_workstream", "spawned", self.card("again", planned_units=1), {"skill": "factonio:define"}))], 1)
+        self.job("planned-anew", [*landed(81), ("", ("start_workstream", "spawned", self.card("planned-anew", planned_units=2), {"skill": "factonio:define"})),
+                                  ("", ("spawn_verify", "spawned", "", {"change_id": 83, "unit": "three"})), *landed(83)], 1)
+        self.job("no-name", [("gone", ("merge_pr", "merged", "", {"pr_number": 81}))], 1)
+        named, _ = self.switch()
+        self.assertEqual({n: named.get(n) for n in ("one-twice-of-2", "one-twice-of-3", "not-its-own", "second-before", "again")},
+                         {"one-twice-of-2": {"between_units"}, "one-twice-of-3": {"between_units"}, "not-its-own": {"between_units"},
+                          "second-before": {"unfinished"}, "again": {"unfinished"}})
+        self.assertFalse(named.keys() & {"both", "repaired", "second-put-away", "no-name", "gone"}, named)
+        self.assertEqual(named.get("planned-anew"), {"between_units"}, "what landed before belongs to the old plan")
+        self.assertEqual(named.get("odd-unit"), {"between_units"}, "a malformed record stops nothing")
+        self.assertEqual(named.get("asks-too"), {"worker_question"}, "it can belong to the Build that is open")
+
+    def test_a_landing_on_a_fork_is_no_delivery(self) -> None:
+        """Until 2027 a Unit could land on an integration fork first. Its PRs have numbers of their own."""
+        for name, number in (("released", 9), ("same-number", 7), ("on-the-fork", 0)):
+            fork = {"target": "integration", "change_id": 7, "branch": name}
+            steps: list[tuple[str, Step]] = [
+                ("", ("spawn_build", "spawned", self.card(name, branch=name, head_sha="a" * 40), {"unit": "one"})),
+                ("", ("publish_change", "published", "", fork)), ("", ("land_change", "merged", "", fork))]
+            if number:
+                steps += [("", ("publish_change", "published", "", {"target": "upstream", "change_id": number, "branch": "release"})),
+                          ("", ("land_change", "merged", "", {"change_id": number}))]
+            self.job(name, steps, 1, built=None)
+        named, screen = self.switch()
+        self.assertEqual({n: named.get(n) for n in ("released", "same-number", "on-the-fork")},
+                         {"released": None, "same-number": None, "on-the-fork": {"fork"}})
+        self.assertIn("on-the-fork: It landed only on an integration fork", screen)
+
+    def test_the_owner_is_told_how_to_be_sure(self) -> None:
+        self.assertIn("Old records can miss open work.", self.switch()[1])
 
     def test_a_revised_plan_counts_its_own_units(self) -> None:
         for name, units in (("more", {"planned_units": 3}), ("unsaid", {})):

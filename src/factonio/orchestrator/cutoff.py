@@ -36,6 +36,7 @@ def _repository(slug: str, repo: dict[str, Any]) -> dict[str, Any]:
                 **{k: repo[k] for k in ("merge_method", "ci_contract", "default_branch", "rigor") if k in repo})
 
 
+_OLD_RECORDS = "Old records can miss open work. To be sure, cancel, go back to the old version and run `hermes factonio status`."
 _UNKNOWN = "The old Trail could not be read well enough to tell what is waiting."
 _REASONS = {
     "plan": "A plan needs approval.", "design": "A design needs approval.",
@@ -49,7 +50,8 @@ _REASONS = {
     "land": "A reviewed change has no recorded landing.", "published": "A published change has no recorded landing.",
     "publish": "A change is waiting for publication.", "publication": "Publication is unconfirmed. Check the forge before retrying.",
     "checks": "Project checks did not pass.", "blocked": "The last landing check was blocked.",
-    "between_units": "Fewer changes landed than Units were planned.",
+    "fork": "It landed only on an integration fork, which this version cannot deliver from.",
+    "between_units": "The record does not show that every planned Unit landed.",
     "maybe_more": "A change landed. It is not recorded whether that was all.",
     "unfinished": "This Workstream is not recorded as finished.",
 }  # in the order in which the owner reads them
@@ -170,45 +172,78 @@ def _review_result(state: store.Cutoff, data: Row) -> str:
 
 
 Pending = dict[tuple[str, int | str], str]
+_RELEASE = "*"  # the combined change of an integration fork, which covers every Unit that landed there
+Change = tuple[str, int | str]
 
 
-_STARTS = ("spawn_", "start_")
+def _builds(kind: str, data: Row) -> bool:
+    return kind in ("spawn_build", "spawn_implement") or kind == "start_workstream" and data.get("skill") == "factonio:build"
+
+
+def _changes(slug: str, *facts: Row) -> set[Change]:
+    """Every PR and branch that these facts name."""
+    named = {_target({"change_id": data.get(k)}) for data in facts for k in ("change_id", "pr_number", "branch", "branch_name", "head_branch")}
+    links = [re.search(r"[#/](\d+)$", str(data.get(k) or "")) for data in facts for k in ("published_pr", "pr_url")]
+    return {(slug, key) for key in {*named, *(int(m[1]) for m in links if m)} if key}
 
 
 class _TrailWork:
-    """What an old Trail leaves open. Every name stays until the record shows its end: it was put away or marked done, or
-    nothing waits and all its planned Units landed. A landing settles its own change. The last planned one also settles the
-    questions about building and reviewing them, which the old versions often left without an answer."""
+    """What an old Trail leaves open. A name stays until the record shows its end: it was put away or marked done, or nothing
+    waits, no Build is open and all its planned Units landed. A landing settles its change and Unit. The last one also settles
+    the questions about building and reviewing, which the old versions often left without an answer."""
 
     def __init__(self, state: store.Cutoff, ask: set[str]) -> None:
         self.state, self.ask = state, ask
+        cards = [c for conn in state.boards.values() for c in store.cards(conn)]
+        self.on_board = {name for _, _, status, name in cards if name and status != "archived"}
+        self.put_away = {card for _, card, status, _ in cards if status == "archived"}  # the old versions counted no such Build
         self.pending: dict[str, Pending] = {}
         self.known: set[str] = set()
-        self.settled: set[tuple[str, int | str]] = set()
-        self.owners: dict[tuple[str, int | str], set[str]] = {}
-        self.landed: dict[str, set[tuple[str, int | str]]] = {}
+        self.settled: set[Change] = set()
+        self.owners: dict[Change, set[str]] = {}
+        self.units: dict[str, dict[Change, str]] = {}  # the Unit of each change; "" for a Build without a name
+        self.builds: dict[str, dict[str, tuple[str, set[Change]]]] = {}  # Builds that no landing covers, with Unit and changes
+        self.landed: dict[str, set[str | None]] = {}  # the Units that landed; None where the record does not say which
         self.planned: dict[str, int] = {}
-        self.fresh: set[str] = set()  # work that started after the last landing
+        self.fresh: set[str] = set()  # other work that started after the last landing
 
     def add(self, name: str, slug: str, kind: str, result: str, card: str, data: Row) -> None:
         change = slug, _target(data)
-        starts = kind.startswith(_STARTS)
+        starts = kind.startswith(("spawn_", "start_"))
         ended = name in self.known and name not in self.pending
         self.known.add(name)
         items = self.pending.pop(name, {})
         if _ended(kind, result, data):
+            self.builds[name] = {}
             return
         if starts or change not in self.settled:  # a check can run again after the merge
             _trail_change(self.state, items, kind, result, card, data)
         _framing(items, kind, result, card, data, slug in self.ask)
         _choice(items, kind, card, data)
-        if starts:
+        self._link(name, slug, kind, result, card, data)
+        self._plan(name, kind, card, data)
+        if starts and not _builds(kind, data):
             self.fresh.add(name)
-            self._plan(name, kind, card, data)
         if items or starts or not ended:
             self.pending[name] = items
         if ("change", change[1]) in items:
             self.owners.setdefault(change, set()).add(name)
+
+    def _link(self, name: str, slug: str, kind: str, result: str, card: str, data: Row) -> None:
+        """Remember the Build, and which Unit its changes belong to."""
+        units, run = self.units.setdefault(name, {}), _run(self.state, card) if _builds(kind, data) else {}
+        changes = _changes(slug, data, run)
+        unit = _RELEASE if data.get("target") == "upstream" else str(data.get("unit") or run.get("unit") or "") or None
+        if _builds(kind, data):
+            for change in changes:
+                self.owners.setdefault(change, set()).add(name)
+            if card not in self.put_away:
+                self.builds.setdefault(name, {})[card] = unit or "", changes
+        elif not (kind == "spawn_verify" and result == "spawned" or kind in ("publish_change", "publish_pr")):
+            return
+        unit = unit or next((units[c] for c in changes if c in units), "" if _builds(kind, data) else None)
+        if unit is not None:
+            units.update(dict.fromkeys(changes, unit))
 
     def _plan(self, name: str, kind: str, card: str, data: Row) -> None:
         """How many Units are planned: one for work without Define, else what the newest Define Card said."""
@@ -216,46 +251,57 @@ class _TrailWork:
             self.planned[name] = 1
         elif kind in ("start_workstream", "spawn_revision", "spawn_amendment"):
             self.planned.pop(name, None)
+            if kind == "start_workstream":
+                self.landed.pop(name, None)
             units = _run(self.state, card).get("planned_units")
             if type(units) is int and units > 0:
                 self.planned[name] = units
 
     def deliver(self, name: str, slug: str, merged: bool, key: int | str) -> None:
-        for stream in self.owners.pop((slug, key), set()) or {name}:
-            items = self.pending.get(stream, {})
+        change = slug, key
+        for stream in self.owners.pop(change, set()) or {name}:
+            items, units = self.pending.get(stream, {}), self.units.get(stream, {})
             for group in ("change", "limit"):
                 items.pop((group, key), None)
+            ended = {units.get(change)} if merged else set()  # None: the record does not say which Unit it was
+            for fork in [k for k, why in items.items() if why == "fork" and _RELEASE in ended]:
+                ended.add(units.get((slug, fork[1])))
+                del items[fork]
+            self.builds[stream] = {card: (unit, changes) for card, (unit, changes) in self.builds.get(stream, {}).items()
+                                   if change not in changes and not (unit and unit in ended)}
             if merged:
-                self.landed.setdefault(stream, set()).add((slug, key))
+                self.landed.setdefault(stream, set()).update(ended)
                 self.fresh.discard(stream)
-                if stream in self.pending and len(self.landed[stream]) >= self.planned.get(stream, sys.maxsize):
+                if stream in self.pending and self._complete(stream):
                     self.pending[stream] = {k: v for k, v in items.items() if type(k[1]) is int or k[0] in ("change", "design", "plan", "pause")
                                             or v == "promise_change"}
-        self.settled.add((slug, key))
+        self.settled.add(change)
 
-    def waits(self, on_board: set[str]) -> list[Row]:
-        """The newest first. ``on_board``: the names that still have a Card outside the board's archive."""
-        for name in self.landed.keys() - self.planned.keys() - self.fresh - on_board:  # the old versions showed it no longer
-            if name in self.pending:
+    def _complete(self, name: str) -> bool:
+        units = self.landed.get(name, set()) - {None, _RELEASE}
+        return len(units) >= self.planned.get(name, sys.maxsize) and not self.builds.get(name)
+
+    def waits(self) -> list[Row]:
+        for name in self.landed.keys() - self.planned.keys() - self.fresh - self.on_board:  # the old versions showed it no longer
+            if name in self.pending and not self.builds.get(name):
                 self.pending[name] = {k: v for k, v in self.pending[name].items() if type(k[1]) is int}
         rows = [_wait(name, reason, target) for name, items in reversed(self.pending.items())
-                for (_, target), reason in (items or {("", ""): self._rest(name, on_board)}).items() if reason]
-        return [*rows, *(_wait(name, "unfinished") for name in sorted(on_board - self.known))]
+                for (_, target), reason in (items or {("", ""): self._rest(name)}).items() if reason]
+        return [*rows, *(_wait(name, "unfinished") for name in sorted(self.on_board - self.known))]
 
-    def _rest(self, name: str, on_board: set[str]) -> str:
+    def _rest(self, name: str) -> str:
         """Why a name with nothing in particular waiting is still open, or nothing when the record shows that it ended."""
-        landed, planned = len(self.landed.get(name, ())), self.planned.get(name)
-        if not landed or name in self.fresh:
+        if name not in self.landed or name in self.fresh or self.builds.get(name):
             return "unfinished"
-        if planned is None:  # the old versions listed it as long as it had a Card
-            return "maybe_more" if name in on_board else ""
-        return "between_units" if landed < planned else ""
+        if name not in self.planned:  # the old versions listed it as long as it had a Card
+            return "maybe_more" if name in self.on_board else ""
+        return "" if self._complete(name) else "between_units"
 
 
 def _delivery(kind: str, result: str, data: Row) -> bool | None:
     """Whether this row says that a change landed (true) or was closed without landing (false)."""
     if kind in ("land_change", "merge_pr") and result == "merged":
-        return True
+        return True if data.get("target") != "integration" else None
     if kind in ("close_change", "close_pr") and (
             result == "closed" or data.get("change_closed") is True or data.get("pr_closed") is True):
         return False
@@ -266,6 +312,8 @@ def _trail_waits(state: store.Cutoff, rows: list[tuple[Any, ...]], ask: set[str]
     work = _TrailWork(state, ask)
     for _, name, slug, kind, result, card, raw in rows:
         data = json.loads(raw)
+        if data.get("target") == "integration":  # a fork counts its PRs by itself
+            data = {**data, "change_id": f"fork {_target(data)}"}
         merged, key = _delivery(kind, result, data), _target(data)
         others = work.owners.get((slug, key), set()) if merged is not None and key else set()
         if name:
@@ -278,8 +326,7 @@ def _trail_waits(state: store.Cutoff, rows: list[tuple[Any, ...]], ask: set[str]
         if merged is not None and key:
             # Old merge receipts sometimes have no Workstream, or name the one that did the merge.
             work.deliver(name, slug, merged, key)
-    return work.waits({stream for conn in state.boards.values() for _, _, status, stream in store.cards(conn)
-                       if stream and status != "archived"})
+    return work.waits()
 
 
 def _ended(kind: str, result: str, data: Row) -> bool:
@@ -292,7 +339,7 @@ def _ended(kind: str, result: str, data: Row) -> bool:
 
 def _trail_change(state: store.Cutoff, items: Pending, kind: str, result: str, card: str, data: Row) -> None:
     key = _target(data)
-    if kind in ("spawn_build", "spawn_implement") or kind == "start_workstream" and data.get("skill") == "factonio:build":
+    if _builds(kind, data):
         run = _run(state, card)
         target = _target(run) or key
         if target or run.get("head_sha"):
@@ -304,6 +351,8 @@ def _trail_change(state: store.Cutoff, items: Pending, kind: str, result: str, c
         if isinstance(branch := data.get("branch"), str):
             items.pop(("change", branch), None)
         items["change", key] = "published"
+    elif kind == "land_change" and data.get("target") == "integration":
+        items["change", key] = "fork"
     else:
         _check_result(items, kind, result, key)
 
@@ -511,7 +560,7 @@ def describe(data: Row) -> str:
         if data["trail"] != "read":
             lines.append({"missing": "The Trail is missing. Nothing can be returned.", "empty": "The Trail is empty.",
                           "damaged": "The old history is damaged. Its files are kept as they are."}[data["trail"]] + " " + _UNKNOWN)
-        lines.extend(_waiting(data["waiting"]))
+        lines.extend([*_waiting(data["waiting"]), _OLD_RECORDS])
         if data["repositories"]:
             lines.append("These projects and their settings stay:")
         lines.extend(map(_settings, data["repositories"]))

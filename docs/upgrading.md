@@ -9,7 +9,7 @@ Scope: moving an existing installation from the old Decision Trail (`trail.db`) 
 - **Who is affected:** every installation that has used Factonio v0.5.2 or earlier, or a version of `main` that still wrote `trail.db`. A new installation needs nothing.
 - **What you do:** run `hermes factonio ledger switch` once, in your own terminal. Until then the new version starts no work.
 - **History starts empty.** Your old history is kept as a read-only file, but Factonio can no longer show it.
-- **Open work does not carry over.** Finish it before you update. The switch lists every Workstream that the old history and its Cards do not show as finished, with the reason, and asks before it leaves it behind. When the old history does not say whether a Workstream ended, it is on the list too.
+- **Open work does not carry over.** Finish it before you update. `hermes factonio status` in the old version is the sure way to see what is open. The switch lists what the old history and its Cards do not show as finished, with the reason, and asks before it leaves it behind. Old records can miss something, so do not rely on that list alone.
 - **You approve every project's commands again.** Repositories and their policies stay.
 - **You can go back until the first change lands.** After that, going back would lose the record of it.
 
