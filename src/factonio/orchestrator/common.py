@@ -315,9 +315,11 @@ def digest_of(data: dict[str, Any]) -> str:
     return terms_digest(ledger.events.recorded(data))
 
 
-def pinned(question: dict[str, Any]) -> dict[str, Any]:
-    """A question as the ledger will hold it, with the digest of exactly those terms."""
+def pinned(question: dict[str, Any], original: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A question as the ledger will hold it, with the digest of exactly those terms. Two questions can differ only in what
+    the ledger withholds: then ``original`` tells them apart."""
+    from ..config.config.settings import private_digest
     from ..ledger.questions import bound_terms
 
-    data = ledger.events.recorded(question)
+    data = ledger.events.recorded(question if original is None else {**question, "original": private_digest(original)})
     return {**data, "digest": digest_of(bound_terms(data))}
