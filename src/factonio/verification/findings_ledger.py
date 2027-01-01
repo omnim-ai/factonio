@@ -648,7 +648,7 @@ VERIFY_LANES = ("code", "behavior")
 LANE_VERDICTS = {"code": ("pass", "reject"), "behavior": ("pass", "reject", "inconclusive")}
 LANE_KINDS = {"code": ("code",), "behavior": FINDING_KINDS}
 SEVERITIES = ("blocking", "non-blocking")
-_FINDING_ID = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
+_FINDING_ID = r"[te]_[A-Za-z0-9_]+#[1-9][0-9]*"
 _FINDING_ID_RE = re.compile(_FINDING_ID)
 _PRIOR_STAMP_RE = re.compile(rf"`({_FINDING_ID})`=({'|'.join(FINDING_KINDS)})/({'|'.join(SEVERITIES)})")
 

@@ -3343,7 +3343,7 @@ COLD_EVIDENCE_VALUES = st.one_of(st.none(), st.booleans(), st.integers(-2, 3), C
                                  st.just({"loosened": False}), st.just({"loosened": True}),
                                  st.lists(COLD_TEXT, max_size=2), st.dictionaries(COLD_TEXT, COLD_TEXT, max_size=2))
 COLD_EVIDENCE = st.dictionaries(st.one_of(COLD_PIECES, COLD_TEXT), COLD_EVIDENCE_VALUES, max_size=5)
-COLD_DECISIONS = st.sampled_from(["mechanical_verify", "deterministic_verify", "note", "correction", "spawn_build",
+COLD_DECISIONS = st.sampled_from(["mechanical_verify", "note", "correction", "spawn_build",
                                   "verify_panel_consensus", "merge_pr", "skip_design_phase", "Force-Merge", ""])
 COLD_RESULTS = st.sampled_from(["pass", "fail", "pending", "refused", "reject", "", " Escalate "])
 

@@ -85,7 +85,7 @@ def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None)
         return value
 
     facts: dict[str, Any] = {k: safe(meta[k]) for k in ("coverage", "disclosed_limits", "deferred_criteria", "inconclusive_cause",
-             "mechanical_verify_decision_id", "phase_3a_decision_id", "mechanical_verify_receipt") if k in meta}
+             "mechanical_verify_decision_id", "mechanical_verify_receipt") if k in meta}
     facts["verdict"] = meta["verdict"]
     symptoms = {"kind", "severity", "rule", "input", "observed", "expected"}
     facts["findings"] = [dict(safe({k: v for k, v in f.items() if k in symptoms} if lane == "behavior" else f),

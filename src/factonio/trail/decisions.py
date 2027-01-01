@@ -29,7 +29,6 @@ from ..foundation.vocabulary import (
     TRAIL_SIGNALS,
     WORKSTREAM_BOARD_DECISION,
 
-    canonical_or_legacy,
     contains_holdout_reference,
     scrub_public,
     stored_text as _public,
@@ -37,11 +36,9 @@ from ..foundation.vocabulary import (
 from .audit import (
     ACTIVE_DV_SQL,
     GateKey,
-    active_receipt_rows,
     audit_trail_evidence,
     audit_trail_on_conn,
     extract_merged_pr,
-    find_mechanical_verify_receipt as find_mechanical_verify_receipt,
     merged_prs_from_trail as merged_prs_from_trail,
     published_changes_from_trail as published_changes_from_trail,
     read_rows_ro,
@@ -285,7 +282,7 @@ def _append_decision(
 
     row, status = with_retry(_append, workstream=workstream or None)
     if status == "written":
-        _notify_written(row)
+        notify_written(row)
     return row, status
 
 
@@ -301,7 +298,7 @@ def add_written_listener(listener: WrittenListener) -> None:
         _WRITTEN_LISTENERS.append(listener)
 
 
-def _notify_written(row: Mapping[str, Any]) -> None:
+def notify_written(row: Mapping[str, Any]) -> None:
     for listener in list(_WRITTEN_LISTENERS):
         try:
             listener(copy.deepcopy(dict(row)))
@@ -648,19 +645,12 @@ def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: O
         return [*enrich(conn, rows), *receipts]
 
 
-def verification_stops() -> list[str]:
-    if not trail_db_exists(path := resolve_db_path(None)):
-        return []
-    sql = "SELECT id FROM decisions WHERE decision='mechanical_verify' AND result='fail' AND instr(evidence_json, '\"owner_check\"') > 0 ORDER BY rowid"
-    with closing(query_trail_ro(path)) as conn:
-        return [r[0] for r in conn.execute(sql)]
-
-
 def get_decision(decision_id: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """One decision by id (enriched like `query_decisions`), or ``None`` when absent. Read-only."""
     key = str(decision_id or "").strip()
     if db_path is None and key.startswith("e_"):
-        return next((row for row in facade().landings() if row["id"] == key), None)
+        return (next((facade()._check_summary(e) for e in facade()._all_check_runs() if e.id == key), None)
+                or next((row for row in facade().landings() if row["id"] == key), None))
     if not key or not (path := resolve_db_path(db_path)).is_file():
         return None
     with closing(query_trail_ro(path)) as conn:
@@ -905,26 +895,17 @@ def _governing_by_workstream(out: dict[str, Optional[list[dict[str, Any]]]], ite
     return out
 
 
-def mechanical_verify_from_trail(
-    workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None,
+def check_summaries(
+    workstreams: Iterable[str], *, histories: Mapping[str, list[Any]], db_path: Optional[Path] = None,
+    conn: Optional[sqlite3.Connection] = None,
     keep: Optional[Callable[[str, Mapping[str, Any], Any], bool]] = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{workstream: [gate summary, ...]}``: the newest active Mechanical Verification receipt per repository and target
-    (``keep``: instead each active one ``keep(workstream, evidence, ts)`` admits, oldest first by ``ts`` then trail
-    order, each with its own earned fast path; no other receipt is summarized).
-
-    Same-number PRs (or same-name branches) in distinct repositories keep separate receipts and fast-path
-    spawns, keyed by the canonical ``owner-repo`` slug (``repo_slug`` on each summary).
-
-    Summaries are path-free and strictly typed (statuses, counts and booleans; no files, errors or scenario
-    names) and `scrub_public`-cleaned; barrier-tainted workstreams are omitted and tainted values redacted.
-    Strictly read-only (``mode=ro``): an absent or unreadable `trail.db` yields ``{}`` and is never created.
-    """
-    path = resolve_db_path(db_path)
-    wanted, rows = active_receipt_rows(workstreams, path, conn)
-    if not wanted or not rows:
-        return {} if not wanted or rows is None else {t: [] for t in wanted}
-    spawns = _fast_path_spawns(path, wanted, conn)
+    """Latest public gates per target, or all attributable gates in recording order."""
+    wanted = [t for t in wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
+    rows = [facade()._check_summary(run) for name in wanted for run in reversed(facade()._check_runs(histories.get(name, [])))]
+    if not rows:
+        return {t: [] for t in wanted}
+    spawns = _fast_path_spawns(resolve_db_path(db_path), wanted, conn)
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     seen: set[GateKey] = set()
     for row in rows:
@@ -933,7 +914,7 @@ def mechanical_verify_from_trail(
             continue
         # Dedupe before scrubbing; `seen` grows only on acceptance, so a newer rejected receipt falls through.
         repo = repo_key(row["repo_slug"])
-        ev = row_to_dict(row)["evidence"]
+        ev = row["evidence"]
         if (workstream, repo, gate_target(ev)) in seen if keep is None else not keep(workstream, ev, row["ts"]):
             continue
         gate = public_gate(row, ev)
@@ -965,8 +946,7 @@ def _fast_path_spawns(path: Path, workstreams: list[str],
         if key is None or key in out:
             continue
         out[key] = {"ts": str(row["ts"]), "blackbox_mode": ev.get("blackbox_mode"), "head_sha": ev.get("head_sha"),
-                    "mechanical_verify_decision_id": canonical_or_legacy(
-                        ev, "mechanical_verify_decision_id", "phase_3a_decision_id")}
+                    "mechanical_verify_decision_id": ev.get("mechanical_verify_decision_id")}
     return out
 
 
@@ -980,10 +960,3 @@ def _earned_fast_path(gate: Mapping[str, Any], spawn: Optional[Mapping[str, Any]
         return bool(spawn["mechanical_verify_decision_id"] == gate["decision_id"])
     sha = spawn["head_sha"]
     return is_full_sha(sha) and str(sha).lower() == gate["head_sha"] and spawn["ts"] >= gate["ts"]
-
-
-def receipt_history_from_trail(workstreams: Iterable[str], *, conn: Optional[sqlite3.Connection],
-                               keep: Callable[[str, Mapping[str, Any], Any], bool]) -> dict[str, list[dict[str, Any]]]:
-    """Active public receipts `keep(ws, ev, ts)` admits on lent ``conn``, oldest first (read-only)."""
-    has = conn is not None and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone()
-    return mechanical_verify_from_trail(workstreams, conn=conn, keep=keep) if has else {}

@@ -569,7 +569,6 @@ def _spawn_rows() -> list[dict[str, Any]]:
 
 class TestRetryBuildCards(unittest.TestCase):
     def test_first_build_has_no_ledger_and_each_retry_gets_the_full_generated_ledger(self):
-        from factonio import trail
         from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home() as home:
@@ -578,9 +577,9 @@ class TestRetryBuildCards(unittest.TestCase):
             first = spawn_build_card(REPO, f"{WS}-new", "Unit", "Do it", unit="u1")
             self.assertNotIn(fl.LEDGER_HEADING, _bodies()[first["task_id"]])
             _seed(*round_two())
-            trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
-                               evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": "u1",
-                                         "head_sha": SHA2}, result="fail", why="mv")
+            from tests._repo_fixtures import seed_checks
+            seed_checks(WS, {"status": "fail", "public_errors": ["ruff failed"], "unit": "u1", "head_sha": SHA2},
+                        repo_slug=REPO, card_id="t_b2")
             res = spawn_build_card(REPO, WS, "Unit", "Fix the rest", unit="u1")
             body = _bodies()[res["task_id"]]
             ledger = body[body.index(fl.LEDGER_HEADING):]
@@ -850,13 +849,12 @@ class TestMechanicalReceiptsInTrailOrder(unittest.TestCase):
     """`mechanical_receipts` orders legacy and current receipts by Decision Trail append order (rowid), never `ts`."""
 
     def _append(self, rows: list[tuple[str, str, list[str]]], stamps: list[str]) -> list[str]:
-        from factonio import trail
+        from tests._repo_fixtures import seed_checks
 
-        with mock.patch("factonio.trail.decisions.now_iso", side_effect=stamps):  # the trail's own clock
-            return [trail.log_decision(name, workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b1", why="mv",
-                                       evidence={"status": status, "public_errors": errors, "unit": "u1",
-                                                 "head_sha": SHA1}, result=status)["id"]
-                    for name, status, errors in rows]
+        from factonio.foundation.vocabulary import iso, parse_iso
+        with mock.patch("factonio.ledger.store.now_iso", side_effect=[iso(parse_iso(s)) for s in stamps]):
+            return [seed_checks(WS, {"status": status, "public_errors": errors, "unit": "u1", "head_sha": SHA1},
+                                repo_slug=REPO, card_id="t_b1", why="mv")["id"] for _, status, errors in rows]
 
     def _ledger(self) -> tuple[list[str], dict[str, dict[str, Any]]]:
         from factonio.orchestrator.guards import mechanical_receipts
@@ -869,7 +867,7 @@ class TestMechanicalReceiptsInTrailOrder(unittest.TestCase):
     def test_a_tied_legacy_pass_appended_first_never_fixes_a_newer_current_failure(self):
         tie = "2026-01-01T00:00:00+00:00"
         with isolated_hermes_home():
-            ids = self._append([("deterministic_verify", "pass", []), ("mechanical_verify", "fail", ["ruff"])],
+            ids = self._append([("mechanical_verify", "pass", []), ("mechanical_verify", "fail", ["ruff"])],
                                [tie, tie])
             order, entries = self._ledger()
             self.assertEqual(order, ids)
@@ -877,7 +875,7 @@ class TestMechanicalReceiptsInTrailOrder(unittest.TestCase):
 
     def test_append_order_wins_over_a_skewed_timestamp(self):
         with isolated_hermes_home():
-            ids = self._append([("mechanical_verify", "fail", ["ruff"]), ("deterministic_verify", "pass", []),
+            ids = self._append([("mechanical_verify", "fail", ["ruff"]), ("mechanical_verify", "pass", []),
                                 ("mechanical_verify", "fail", ["types"])],
                                ["2026-01-01T00:00:03+00:00", "2026-01-01T00:00:01+00:00",
                                 "2026-01-01T00:00:02+00:00"])
@@ -896,12 +894,14 @@ class TestMechanicalReceiptsInTrailOrder(unittest.TestCase):
                     trail.query_decisions_in_append_order(bad, workstream=WS)  # type: ignore[arg-type]  # bad input
             self.assertFalse(trail.trail_db_path().exists())
             init_trail_store()
-            trail.log_decision("mechanical_verify", workstream="other-ws", why="x", evidence={"status": "fail"})
+            from tests._repo_fixtures import seed_checks
+            seed_checks("other-ws", {"status": "fail"})
             trail.log_decision("spawn_build", workstream=WS, why="x")
             ids = self._append([("mechanical_verify", "fail", ["ruff"])], ["2026-01-01T00:00:00+00:00"])
             self.assertEqual([r["id"] for r in mechanical_receipts(WS)], ids)
-            trail.trail_db_path().write_bytes(b"not a database" * 100)
-            with self.assertRaisesRegex(ValueError, "trail.db is unreadable"):
+            from factonio.ledger.store import ledger_path
+            ledger_path().write_bytes(b"not a database" * 100)
+            with self.assertRaisesRegex(ValueError, "checks could not be read"):
                 mechanical_receipts(WS)
 
 

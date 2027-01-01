@@ -11,7 +11,6 @@ from typing import Any, Optional, Sequence
 
 from ...foundation.ports import CHANGE_STATES
 from ...foundation.validators import FULL_SHA_RE
-from ...foundation.vocabulary import canonical_or_legacy
 from .core import (
     Card,
     is_str_in,
@@ -59,7 +58,7 @@ def _harness_status(mc: Any) -> Any:
 def _gate_status(gate: Mapping[str, Any], live: bool) -> str:
     if live:
         return "running"
-    harness = _harness_status(canonical_or_legacy(gate, "mechanical_checks", "local_layer_a"))
+    harness = _harness_status(gate.get("mechanical_checks"))
     status = _check_status(gate.get("status"), "pending")
     if gate.get("harness_present") is False:
         if status not in ("pass", "skipped"):

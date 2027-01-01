@@ -211,15 +211,6 @@ def histories(event_type: str | tuple[str, ...], *, unanswered_by: str | None = 
             return {name: _history(group) for name, group in groupby(rows, key=lambda row: row[2])}
 
 
-def handled_checks() -> set[str]:
-    """Verification stops already reconciled, without decoding historic streams on a tick."""
-    with _guard() as path:
-        if path is None:
-            return set()
-        with _snapshot(path) as db:
-            return {key for key, in db.execute("SELECT key FROM events WHERE key GLOB 'check:*'")}
-
-
 def asked_limits() -> set[str]:
     with _guard() as path:
         if path is None:

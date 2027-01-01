@@ -16,8 +16,7 @@ Row = Mapping[str, Any]
 
 
 def receipt_problem(did: Optional[str], row: Optional[Row], binding: Row) -> Optional[str]:
-    """Why the Decision Trail ``row`` of the round's Mechanical Verification receipt ``did`` no longer proves its exact
-    target (``None``: it does)."""
+    """Why the recorded run named by the round no longer proves its target (``None``: it does)."""
     if did is None or row is None or row["is_superseded"] or row["decision"] != MECHANICAL_VERIFY_DECISION:
         return f"this round's Mechanical Verification receipt is missing or superseded; {FULL_VERIFY}"
     target, receipt = binding["target"], row["evidence"]

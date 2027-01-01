@@ -1041,8 +1041,12 @@ class TestSidebarRetryWrite(_Case):
                     if kind == "mechanical_verify":
                         sql("DELETE FROM task_runs WHERE task_id = 't_c2'")
                         sql("DELETE FROM tasks WHERE id = 't_c2'")
-                    trail.log_decision(kind, workstream=WS, repo_slug=SLUG, phase="verify", card_id="t_b2", why="x", result="fail",
-                                       evidence={"status": "fail", "unit": "u1", "pr_number": number, "head_sha": SHA2})
+                        from tests._repo_fixtures import seed_checks
+                        seed_checks(WS, {"status": "fail", "unit": "u1", "pr_number": number, "head_sha": SHA2},
+                                    repo_slug=SLUG, card_id="t_b2")
+                    else:
+                        trail.log_decision(kind, workstream=WS, repo_slug=SLUG, phase="verify", card_id="t_b2", why="x", result="fail",
+                                           evidence={"status": "fail", "unit": "u1", "pr_number": number, "head_sha": SHA2})
                     _complete(cid, _full_fix(cid))
                     self.assertEqual(question(WS, cid).asked.data["facts"]["target"]["pr_number"], 7)
 
@@ -1052,8 +1056,8 @@ class TestSidebarRetryWrite(_Case):
             cid = self.assess(delivery={"branch": "feat/x", "base_branch": "main", "head_sha": SHA2, "repo": REPO})
             sql("DELETE FROM task_runs WHERE task_id = 't_c2'")
             sql("DELETE FROM tasks WHERE id = 't_c2'")
-            trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
-                               result="fail", why="mv", evidence={"status": "fail", "unit": "u1", "head_sha": SHA2})
+            from tests._repo_fixtures import seed_checks
+            seed_checks(WS, {"status": "fail", "unit": "u1", "head_sha": SHA2}, repo_slug=REPO, card_id="t_b2")
             _complete(cid, _full_fix(cid))
             facts = question(WS, cid).asked.data["facts"]
             self.assertEqual(facts["reviewed"], SHA2)
@@ -1066,6 +1070,7 @@ class TestSidebarRetryWrite(_Case):
 
     def changes(self, cid: str) -> dict[str, Any]:
         from factonio.repos import update_repo
+        from tests._repo_fixtures import seed_checks
 
         def later(kind: str, status: str) -> None:
             _seed([{**card("t_new", kind, 30, status=status), "parents": ("t_b2",) if kind != "build" else ()}],
@@ -1081,8 +1086,8 @@ class TestSidebarRetryWrite(_Case):
             "delivered head": lambda: self.rewrite("t_b2", dict(DELIVERY, head_sha="9" * 40)),
             "other Change": lambda: self.rewrite("t_b2", dict(DELIVERY, pr_number=8)),
             "target no longer provable": lambda: self.rewrite("t_b2", {}),
-            "receipt": lambda: trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify",
-                                                  card_id="t_b2", result="fail", why="mv", evidence={"status": "fail", "unit": "u1", "head_sha": SHA2}),
+            "receipt": lambda: seed_checks(WS, {"status": "fail", "unit": "u1", "head_sha": SHA2},
+                                           repo_slug=REPO, card_id="t_b2", why="mv"),
             "recorded round": lambda: trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify",
                                                          card_id="t_b2", evidence={"unit": "u1", "head_sha": SHA2}),
             "restack": self.restack, "rebase": self.rebase, "parent landing": self.parent_landing,
@@ -1149,22 +1154,27 @@ class TestSidebarRetryWrite(_Case):
                     else:
                         self.assertEqual(result.status_code, 201)
                         self.assertIn(self.started(result.json()["decision_id"]), _cards())
-                elif name == "Specification":
-                    # A submitted plan changes the ledger itself. The conditional append
-                    # must now refuse the answer, not commit it and refuse delivery later.
+                elif name in {"Specification", "receipt"}:
+                    # Either change now advances the ledger. The conditional append
+                    # must refuse the answer before committing it or starting delivery.
                     from factonio.orchestrator.handoffs import check_questions
                     before = kept_spec(WS)
                     replaced: list[ledger.Event] = []
+                    edit = self.changes(cid)[name]
 
-                    def move(*args: Any, prepare: Any = decisions._prepare_answer, snapshot: list[ledger.Event] = replaced) -> Any:
+                    def move(*args: Any, prepare: Any = decisions._prepare_answer, snapshot: list[ledger.Event] = replaced,
+                             change: Any = edit) -> Any:
                         prepared = prepare(*args)
-                        replace_plan(WS)
+                        change()
                         snapshot.extend(ledger.read(WS))
                         return prepared
 
                     with mock.patch.object(decisions, "_prepare_answer", move):
                         self.refused(body, 409)
-                    self.assertNotEqual(kept_spec(WS), before)
+                    if name == "Specification":
+                        self.assertNotEqual(kept_spec(WS), before)
+                    else:
+                        self.assertEqual(replaced[-1].data["kind"], "checks")
                     self.assertEqual(ledger.read(WS), replaced)
                     # No answer was committed. The next turn, not the refused
                     # press or an Inbox read, must replace the stale question.

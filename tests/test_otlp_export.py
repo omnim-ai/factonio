@@ -248,8 +248,10 @@ class TestSettingsAndListeners(unittest.TestCase):
             _write_settings(home, otlp_export="file")
             hooks = [{"name": "compileall", "kind": "static_check", "ok": True, "duration_s": 1.5},
                      {"name": "ruff", "kind": "static_check", "ok": False, "duration_s": 0.5}]
-            trail.log_decision("mechanical_verify", workstream=WS, phase="verify", card_id="t_1", result="fail",
-                               evidence={"hook_results": hooks, "duration_s": 3.0, "head_sha": SHA, "pr_number": 7})
+            from factonio.orchestrator.mechanical_verify import mv_log
+            mv_log({"workstream": WS, "local": False, "pr": 7, "unit": None, "slug": "acme-sample"},
+                   {"status": "fail", "hook_results": hooks, "duration_s": 3.0, "head_sha": SHA, "pr_number": 7},
+                   impl_card_id="t_1", actor="system")
             (line,) = _lines(home)
             spans = _spans(line)
             self.assertEqual([s["name"] for s in spans], ["mechanical_verify", "compileall", "ruff"])
@@ -553,9 +555,9 @@ def _seed(home: Path) -> dict[str, str]:
         assert kb.archive_task(conn, verify)
     trail.log_decision("spawn_build", workstream=WS, card_id=build, why=SECRET, evidence={"prompt": SECRET})
     hooks = [{"name": "compileall", "ok": True, "duration_s": 1.0}, {"name": "ruff", "ok": False, "duration_s": 0.5}]
-    trail.log_decision("mechanical_verify", workstream=WS, phase="verify", card_id=build, result="fail",
-                       evidence={"hook_results": hooks, "duration_s": 3.0, "head_sha": SHA, "pr_number": 7,
-                                 "diff": SECRET})
+    from tests._repo_fixtures import seed_checks
+    seed_checks(WS, {"status": "fail", "hook_results": hooks, "duration_s": 3.0, "head_sha": SHA, "pr_number": 7,
+                     "diff": SECRET}, card_id=build)
     trail.log_decision("note", workstream=WS, why=SECRET)
     trail.log_decision("note", why="blank workstream")
     return {"build": build, "verify": verify}

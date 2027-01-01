@@ -74,6 +74,7 @@ if TYPE_CHECKING:
         scrub_loosening_hints as scrub_loosening_hints,
         scrub_public as scrub_public,
     )
+    from ..ledger.checks import all_runs, checked_streams, runs, summary
     from ..ledger.publications import publications as publications
     from ..ledger.landings import landings as landings
     from .audit import audit_trail_evidence as audit_trail_evidence, evidence_object as evidence_object
@@ -83,11 +84,11 @@ if TYPE_CHECKING:
         IdempotencyConflictError as IdempotencyConflictError,
         RESERVED_SYSTEM_DECISIONS as RESERVED_SYSTEM_DECISIONS,
         add_written_listener as add_written_listener,
-        mechanical_verify_from_trail as mechanical_verify_from_trail,
-        find_mechanical_verify_receipt as find_mechanical_verify_receipt,
+        check_summaries as check_summaries,
         get_decision as get_decision,
         governing_decisions_from_trail as governing_decisions_from_trail,
         log_decision as log_decision,
+        notify_written as notify_written,
         log_decision_idempotent as log_decision_idempotent,
         log_decision_once as log_decision_once,
         logger as logger,
@@ -99,13 +100,13 @@ if TYPE_CHECKING:
         query_decisions_by_name_safe as query_decisions_by_name_safe,
         query_decisions_in_append_order as query_decisions_in_append_order,
         query_decisions_safe as query_decisions_safe,
-        receipt_history_from_trail as receipt_history_from_trail,
         record_transition as record_transition,
         summarize_trail as summarize_trail,
         trail_payload as trail_payload,
         validate_user_decision as validate_user_decision,
         workstream_modes_from_trail as workstream_modes_from_trail,
         workstream_repos_from_trail as workstream_repos_from_trail,
+        workstream_repos_on_conn as workstream_repos_on_conn,
     )
     from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
     from .reserved_rows import (
@@ -182,6 +183,10 @@ if TYPE_CHECKING:
 
     from . import store as _store
 
+    _all_check_runs = all_runs
+    _checked_streams = checked_streams
+    _check_runs = runs
+    _check_summary = summary
     fcntl = _store.fcntl
 
     # Patchable seams and legacy private names (tests and older callers reach them through `trail`).
@@ -215,15 +220,17 @@ else:
         "_GATE_LOOSENING_TOKENS=GATE_LOOSENING_TOKENS _norm_token_text=norm_token_text _HOLDOUT_RE=HOLDOUT_RE "
         "_HOLDOUT_REDACTED=HOLDOUT_REDACTED _recall_fold=fold_text _recall_fold_plain=fold_text_plain "
         "_recall_has_holdout=has_holdout_reference _recall_redact_text=redact_holdout_text",
+        "..ledger.checks": "all_runs checked_streams runs summary _checked_streams=checked_streams _check_runs=runs _all_check_runs=all_runs "
+        "_check_summary=summary",
         "..ledger.publications": "publications _publications=publications",
         "..ledger.landings": "landings",
         ".audit": "audit_trail_evidence evidence_object",
         ".decisions": "MAX_QUERY_CHARS DecisionNotFoundError IdempotencyConflictError RESERVED_SYSTEM_DECISIONS "
-        "add_written_listener mechanical_verify_from_trail find_mechanical_verify_receipt "
-        "get_decision governing_decisions_from_trail log_decision log_decision_idempotent log_decision_once logger "
+        "add_written_listener check_summaries "
+        "get_decision governing_decisions_from_trail log_decision log_decision_idempotent log_decision_once logger notify_written "
         "merged_prs_from_trail new_decision_id published_changes_from_trail query_decisions query_decisions_by_name "
-        "query_decisions_by_name_safe query_decisions_in_append_order query_decisions_safe receipt_history_from_trail "
-        "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail "
+        "query_decisions_by_name_safe query_decisions_in_append_order query_decisions_safe "
+        "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail workstream_repos_on_conn "
         "workstream_repos_from_trail",
         ".closure_marks": "workstream_closure_marks_from_trail",
         ".reserved_rows": "decision_seq keyed_decision merge_only_card_ids merge_only_rows merge_only_rows_on "
@@ -284,8 +291,7 @@ __all__ = [
     "audit_trail_evidence",
     "best_effort",
     "contains_holdout_reference",
-    "mechanical_verify_from_trail",
-    "find_mechanical_verify_receipt",
+    "check_summaries",
     "flatten_metrics",
     "fold_text",
     "fold_text_plain",
@@ -310,7 +316,6 @@ __all__ = [
     "read_live_check_progress",
     "read_trail_snapshot",
     "recall_decisions",
-    "receipt_history_from_trail",
     "record_metric_snapshot",
     "record_transition",
     "redact_holdout_text",

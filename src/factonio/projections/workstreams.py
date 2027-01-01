@@ -47,7 +47,7 @@ from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
-from ..trail import receipt_history_from_trail
+from ..trail import check_summaries
 from ..trail.reserved_rows import round_links_on
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
@@ -703,13 +703,13 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     by_ws: dict[Any, list[dict[str, Any]]] = {}
     for card in cards:
         by_ws.setdefault(card.get("workstream"), []).append(card)
-    receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
+    receipts = check_summaries(names, histories=histories, conn=tconn, keep=attributable(by_ws, runs))
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans, remotes = ledger.human_counts_on(tconn, names), stack_parent.registered(registry)
     metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, records, histories, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
-    links = round_links_on(tconn, names)
+    links = round_links_on(tconn, names, histories)
     batch: dict[str, WorkstreamFacts] = {}
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -837,7 +837,7 @@ def _scope_extras(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.C
 
 
 def _flagged(tconn: Optional[sqlite3.Connection], registry: Mapping[str, Any], mark: Watermark, path: str,
-             token: str, fresh: Optional[list[Entry]] = None) -> list[dict[str, Any]]:
+             token: str, histories: Mapping[str, list[Any]], fresh: Optional[list[Entry]] = None) -> list[dict[str, Any]]:
     """`ledger.flagged_on`, shared by every read of the same `trail.db` file state and registry (concurrent cold reads
     compute it once). ``token`` is the store's `_stat_token` taken before it was opened; it is in the version, so a
     value an immutable read computed while the file changed under it is only ever shared with readers that opened
@@ -846,14 +846,15 @@ def _flagged(tconn: Optional[sqlite3.Connection], registry: Mapping[str, Any], m
     below the newest row), the redaction prefixes and the registered slugs. A value this call computed is appended
     to ``fresh`` (persisted once the read publishes)."""
     if tconn is None or not has_table(tconn, "decisions") or _stat_token(Path(path)) != token:
-        return ledger.flagged_on(tconn, registry)
+        return ledger.flagged_on(tconn, registry, None, histories)
     count = int(tconn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
     lin = mark.lineage()
-    version = (token, mark.t, lin["ta"], count, tuple(ledger.path_prefixes(registry)), tuple(sorted(registry)))
+    version = (token, mark.t, lin["ta"], count, tuple(ledger.path_prefixes(registry)), tuple(sorted(registry)),
+               mark.fingerprints()["e"])
     key = (FLAGGED, path, lin["ti"])
 
     def compute() -> list[dict[str, Any]]:
-        value = ledger.flagged_on(tconn, registry)
+        value = ledger.flagged_on(tconn, registry, None, histories)
         if fresh is not None:
             fresh.append(Entry(key, version, None, value))
         return value
@@ -923,11 +924,11 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
                 roots = host_roots(registry)
                 grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
-                flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra) if only is None else None
-                audited = ledger.flagged_on(tconn, registry, only) if flagged is None else flagged  # one Workstream's: never shared
                 # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
                 names, focused, names_all, versions, anchors, plans, histories = _scope(kconn, tconn, mark, scope_key, tokens)
+                flagged = _flagged(tconn, registry, mark, paths[1], token, histories, fresh_extra) if only is None else None
+                audited = ledger.flagged_on(tconn, registry, only, histories) if flagged is None else flagged
                 fp, lin = mark.fingerprints(), mark.lineage()
                 shared, local = ledger.view_anchors(names_all) if fp["e"] != ABSENT else (None, {})
                 extra = (fp["c"], fp["r"], shared, lin["ki"], lin["ti"], paths, roots)

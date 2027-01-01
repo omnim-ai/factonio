@@ -398,10 +398,10 @@ class TestFailingHookDiagnostics(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertFalse(fv._valid_hook_result(bad))
 
-    def test_canonical_receipt_persists_failing_required_hook_diagnostics(self):
+    def test_receipt_persists_failing_required_hook_diagnostics(self):
         from factonio.orchestrator.mechanical_verify import mv_log, mv_receipt
         from factonio.verification.formal import mechanical_verify_blocking_reasons
-        from factonio.trail import find_mechanical_verify_receipt
+        from factonio.ledger import checks, read
 
         plain = {"exit_code": 127, "timed_out": False, "output_excerpt": "sh: golangci-lint: command not found"}
         report = {"exit_code": None, "timed_out": True, "output_excerpt": "", "report_error_code": "stale",
@@ -417,9 +417,8 @@ class TestFailingHookDiagnostics(unittest.TestCase):
         ci = {"status": "skipped", "ok": True, "reasons": []}
         with isolated_hermes_home(stores=True):
             mv_log(t, mv_receipt(t, ci, fields), impl_card_id=None, actor="test")
-            row = find_mechanical_verify_receipt(workstream="ws-diag", repo_slug="acme-svc", target_mode="pr",
-                                                 head_sha=SHA, pr_number=7, branch=None, base_branch="main", unit=None)
-        stored = (row or {})["evidence"]
+            run = checks.latest(read("ws-diag"), t["full_repo"], 7, SHA, base="main")["ws-diag", None]
+            stored = run.data["receipt"]
         for receipt in (stored, mv_receipt(t, ci, json.loads(json.dumps(stored)))):
             self.assertEqual(json.dumps(receipt["hook_results"][0], sort_keys=True), json.dumps(passing, sort_keys=True))
             self.assertEqual(receipt["hook_results"][1:], [{"name": "lint", "ok": False, **plain},

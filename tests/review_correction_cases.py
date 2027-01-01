@@ -123,7 +123,7 @@ class TestReviewCorrectionSharedCause(unittest.TestCase):
 
 
 class TestReviewCorrectionCorrections(unittest.TestCase):
-    MANDATORY = ["t_c1#1", "t_c1#2", "d_0123456789ab#1"]
+    MANDATORY = ["t_c1#1", "t_c1#2", "e_0123456789ab#1"]
 
     def test_review_correction_the_mandatory_stamp_round_trips_and_fails_closed(self):
         stamp = rc.mandatory_findings_stamp(self.MANDATORY)
@@ -140,7 +140,7 @@ class TestReviewCorrectionCorrections(unittest.TestCase):
 
     def test_review_correction_corrections_cover_every_mandatory_id_and_name_only_those(self):
         one = {"finding_ids": ["t_c1#1", "t_c1#2"], "scope": "shared parser and the CLI path", "proof": "9 passed"}
-        two = {"finding_ids": ["d_0123456789ab#1"], "scope": "lint", "proof": "ruff clean"}
+        two = {"finding_ids": ["e_0123456789ab#1"], "scope": "lint", "proof": "ruff clean"}
         self.assertEqual(rc.correction_failures({"corrections": [one, two]}, self.MANDATORY), [])
         self.assertEqual(rc.correction_failures({}, []), [])  # nothing owed, nothing required
         self.assertEqual(rc.correction_failures({"corrections": []}, []), [])
@@ -149,18 +149,18 @@ class TestReviewCorrectionCorrections(unittest.TestCase):
         for meta, want in (
             ({}, [shape]), ({"corrections": []}, [shape]), ({"corrections": "all fixed"}, [shape]),
             ("not an object", ["metadata must be a JSON object", shape]),
-            ({"corrections": [one]}, ["corrections miss `d_0123456789ab#1`: give each a scope and a proof"]),
-            ({"corrections": [one, {**two, "finding_ids": ["d_0123456789ab#1", "t_c1#9", "../SENTINEL"]}]},
+            ({"corrections": [one]}, ["corrections miss `e_0123456789ab#1`: give each a scope and a proof"]),
+            ({"corrections": [one, {**two, "finding_ids": ["e_0123456789ab#1", "t_c1#9", "../SENTINEL"]}]},
              ["corrections[2].finding_ids lists `t_c1#9`, an id that is not a finding id, not in the Card's Mandatory "
               "findings (state earlier fixes and advisories in scope or proof)"]),
             ({"corrections": [one, {**two, "scope": " ", "proof": None}]},
              ["corrections[2].scope must be a non-blank string", "corrections[2].proof must be a non-blank string"]),
             ({"corrections": [one, {**two, "finding_ids": []}]},
              ["corrections[2].finding_ids must be a non-empty list of finding ids",
-              "corrections miss `d_0123456789ab#1`: give each a scope and a proof"]),
+              "corrections miss `e_0123456789ab#1`: give each a scope and a proof"]),
             ({"corrections": [one, "SENTINEL"]},
              ["corrections[2] must be an object with finding_ids, scope and proof",
-              "corrections miss `d_0123456789ab#1`: give each a scope and a proof"]),
+              "corrections miss `e_0123456789ab#1`: give each a scope and a proof"]),
         ):
             with self.subTest(meta=meta):
                 got = rc.correction_failures(meta, self.MANDATORY)

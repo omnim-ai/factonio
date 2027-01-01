@@ -371,26 +371,24 @@ class TestCountersignLandFlow(unittest.TestCase):
     def _receipt_row(*, failing: bool = False, workstream: str = "t-m", repo_slug: str = "acme-sample",
                      extra: Any = None, **over: Any) -> dict[str, Any]:
         """One logged ``mechanical_verify`` receipt for PR #21 at ``_HEAD`` (``failing``: its required hooks failed)."""
-        from factonio import trail
         from tests._mechanical_verify import MECHANICAL_CHECKS, _receipt
 
         checks = {**MECHANICAL_CHECKS, "status": "fail", "ok": False, "hooks_ok": False} if failing else MECHANICAL_CHECKS
         receipt = {**_receipt(**{"pr_number": _PR, "mechanical_checks": checks, "scenarios": [], **over}), **(extra or {})}
-        return trail.log_decision("mechanical_verify", workstream=workstream, repo_slug=repo_slug, phase="verify",
-                                  why="Mechanical Verification", evidence=receipt, result=str(receipt["status"]))
+        from tests._repo_fixtures import seed_checks
+        return seed_checks(workstream, receipt, repo_slug=repo_slug)
 
     def test_a_failed_latest_mechanical_verification_overrides_an_earlier_countersign(self):
         from unittest import mock
 
-        from factonio import trail
-
+        from factonio import ledger
         variants = {
             "failed rerun": lambda: self._receipt_row(failing=True),
             "other workstream": lambda: self._receipt_row(failing=True, workstream="t-other"),
             "other unit": lambda: self._receipt_row(failing=True, extra={"unit": "u-1"}),
             "mismatched base": lambda: self._receipt_row(base_branch="release"),
             "malformed": lambda: self._receipt_row(extra={"schema_version": 99}),
-            "superseded": lambda: trail.log_decision("note", why="retracted", supersedes_id=self._receipt_row()["id"]),
+            "contradictory status": lambda: self._receipt_row(extra={"ok": False}),
         }
         for name, fail in variants.items():
             with self.subTest(variant=name):
@@ -408,7 +406,7 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.setUp()
         _code, behavior = self._round()
         row = self._accept_cards([behavior])
-        with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts", return_value=None):
+        with mock.patch("factonio.ledger.checks.all_runs", side_effect=ledger.LedgerUnavailable("unavailable")):
             self.assertIn("could not be read", self._land()["error"], "unreadable receipts fail closed")
         self._receipt_row(failing=True)
         self._receipt_row(base_branch="release", pr_number=_PR + 1)  # another Change's receipt never decides
@@ -455,7 +453,7 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
 
     @staticmethod
-    def _corrupt(decision_id: str, evidence_json: Any = "{not json") -> None:
+    def _corrupt_row(decision_id: str, evidence_json: Any = "{not json") -> None:
         import sqlite3
         from contextlib import closing
 
@@ -471,8 +469,36 @@ class TestCountersignLandFlow(unittest.TestCase):
             for _, sql in guards:
                 conn.execute(sql)
 
+    @staticmethod
+    def _corrupt(decision_id: str, evidence_json: Any = "{not json") -> None:
+        import sqlite3
+        from contextlib import closing
+
+        from factonio.ledger import ledger_path
+
+        # Simulate damaged storage without changing the schema seen by the reader.
+        with closing(sqlite3.connect(ledger_path())) as conn, conn:
+            guard = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'no_update'").fetchone()[0]
+            conn.execute("DROP TRIGGER no_update")
+            assert conn.execute("UPDATE events SET data = ? WHERE id = ?", (evidence_json, decision_id)).rowcount == 1
+            conn.execute(guard)
+
+    def _unreadable_checks(self, *, malformed: bool) -> None:
+        from factonio.foundation.vocabulary import StateUnknown
+
+        refused = self._land()
+        self.assertEqual((refused["merged"], refused.get("countersign_decision_id")), (False, None), refused)
+        if malformed:
+            self.assertIn("Mechanical Verification", refused["error"])
+            self.assertEqual({r["result"] for r in self._rows("land_change")}, {"refused"})
+        else:
+            # Corrupt JSON prevents appending even the refused landing in this stream.
+            self.assertIn("unreadable event", refused["error"])
+            self.assertFalse(refused["recorded"])
+        with self.assertRaises(StateUnknown):
+            offered("t-m")
+
     def test_an_unreadable_or_unusable_referenced_mechanical_verify_receipt_fails_closed(self):
-        from factonio import trail
         from tests._repo_fixtures import _complete, seed_check, seed_review
         from tests.test_merge_method_and_ask_defaults import _verify_card
 
@@ -500,7 +526,7 @@ class TestCountersignLandFlow(unittest.TestCase):
             "invalid JSON": lambda rid: self._corrupt(rid),
             "non-object JSON": lambda rid: self._corrupt(rid, "[1, 2]"),
             "empty evidence": lambda rid: self._corrupt(rid, ""),
-            "superseded": lambda rid: trail.log_decision("note", why="retracted", supersedes_id=rid),
+            "missing receipt": lambda rid: self._corrupt(rid, '{"kind":"checks"}'),
         }
         for seed in (round_on_round, round_on_card):
             for name, fault in faults.items():
@@ -512,9 +538,11 @@ class TestCountersignLandFlow(unittest.TestCase):
                         if prior:
                             self._accept_cards(self.cards)
                         fault(rid)
-                        self._refused_both_ways("Mechanical Verification")
-                        self.assertEqual({r["result"] for r in self._rows("land_change")}, {"refused"})
-        for name, ref in (("missing", lambda: "d_missing"), ("another head", other_head)):
+                        self._unreadable_checks(malformed=name == "missing receipt")
+        def other_unit() -> str:
+            return str(self._receipt_row(extra={"unit": "another"})["id"])
+
+        for name, ref in (("missing", lambda: "d_missing"), ("another head", other_head), ("another Unit", other_unit)):
             with self.subTest(reference=name):
                 self.setUp()
                 round_on_round(ref())
@@ -524,7 +552,7 @@ class TestCountersignLandFlow(unittest.TestCase):
             round_on_round(str(self._receipt_row()["id"]))
             self._accept_cards(self.cards)
             self._corrupt(str(self._receipt_row(workstream="t-m", pr_number=_PR + 1)["id"]))
-            self._refused_both_ways("unreadable evidence")
+            self._unreadable_checks(malformed=False)
         with self.subTest(control="referenced passing receipt"):
             self.setUp()
             round_on_card(str(self._receipt_row()["id"]))

@@ -72,10 +72,9 @@ WORK_ROOT_WARNING = "throwaway checkout root unusable; using the system temp dir
 # A receipt's optional `failure_log_ref` when a failed hook's private log could not be captured or stored (else
 # the log's opaque name: 32 lowercase hex characters).
 FAILURE_LOG_UNAVAILABLE = "unavailable"
-# `trail.db` decision name of the immutable, `head_sha`-pinned Mechanical Verification receipt.
+# Public display and export label for a run of the project's checks, never a stored decision.
 MECHANICAL_VERIFY_DECISION = "mechanical_verify"
-# Every decision name a reader accepts: the canonical one, then the historical pre-rename `trail.db` name.
-MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "deterministic_verify")
+MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION,)
 # Evidence schema of an owner's exact acceptance of a weakened journey check.
 JOURNEY_ACCEPTANCE_SCHEMA_VERSION = 1
 # `trail.db` decision names of an owner's Workstream pause / resume (reserved); the latest of the two is authoritative.

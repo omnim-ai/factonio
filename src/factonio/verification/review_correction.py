@@ -62,7 +62,7 @@ REVIEW_RULE = ("- every blocking finding also needs non-blank `cause` (the mecha
                "with one mechanism the same `cause`, each keeping its own location and proof) and `regression` (the "
                "behavior a test or probe shows once it is fixed); `coverage.checked` names at least one guarantee you "
                "checked, how and with what result, on pass and reject alike, and no `coverage` entry is blank;\n")
-_FINDING_ID = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
+_FINDING_ID = r"[te]_[A-Za-z0-9_]+#[1-9][0-9]*"
 _FINDING_ID_RE = re.compile(_FINDING_ID)
 _STAMP_TOKEN_RE = re.compile(rf"`({_FINDING_ID})`")
 SELECTED_FINDINGS_HEADING = "## Selected Findings"
@@ -505,7 +505,7 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
 
 
 # Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
-BASE_DECISIONS = ("spawn_build", "mechanical_verify", "publish_change", "restack_change", "rebase_change",
+BASE_DECISIONS = ("spawn_build", "publish_change", "restack_change", "rebase_change",
                   "land_change", "rerun_specialist",
                   "merge_only_request")
 _BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch", REVIEWED_BASE)

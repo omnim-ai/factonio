@@ -22,12 +22,9 @@ from ..config.config import resolve_repo_slug
 from ..foundation.validators import (
     OWNER_REPO_RE,
     parse_forge_repo_spec,
-    require_clean_str,
     validate_default_branch,
     validate_full_sha,
-    validate_pr_number,
     validate_repo_path,
-    validate_unit_slug,
 )
 from ..foundation.vocabulary import (
     ARTIFACT_KEYS as ARTIFACT_KEYS,
@@ -578,6 +575,13 @@ def _streamed_findings(conn: sqlite3.Connection, superseded: set[Any], active: l
     return findings
 
 
+def check_records(histories: Mapping[str, list[Any]] | None = None) -> list[dict[str, Any]]:
+    """Public check records for the audit and its screens. Reuse an open page's snapshot."""
+    trail = facade()
+    found = trail._all_check_runs() if histories is None else [run for history in histories.values() for run in trail._check_runs(history)]
+    return [trail._check_summary(run) for run in found]
+
+
 def audit_trail_on_conn(
     conn: sqlite3.Connection,
     *,
@@ -585,6 +589,7 @@ def audit_trail_on_conn(
     repo: Optional[str] = None,
     phase: Optional[str] = None,
     card_id: Optional[str] = None,
+    runs: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """`audit_trail_evidence` over the caller's open read-only ``conn``: its rows, supersession set and resolvers
     are read inside one `read_trail_snapshot` (joining the caller's snapshot when one is already open).
@@ -612,17 +617,25 @@ def audit_trail_on_conn(
 
     active = [raw for raw in rows if raw["id"] not in superseded]
     findings: list[dict[str, Any]] = []
+    if runs is None:
+        runs = check_records()
+    if runs and resolvers is None:
+        resolvers = _active_resolvers(conn, superseded)
     if resolvers is not None:
+        for run in runs:
+            if run["result"] in _RESOLVING_RESULTS:
+                resolver = _resolver(dict(run, _seq=run["seq"]), run)
+                stream = resolver.scope[0]
+                resolvers[stream] = _ordered(sorted([*resolvers.get(stream, []), resolver], key=lambda r: (r.ts, r.seq)))
         for raw in active:
             findings.extend(_row_findings(raw, resolvers))
     else:
         findings = _streamed_findings(conn, superseded, active, picked or set())
-
-    for receipt in (*facade()._publications(complete=True), *facade().landings(complete=True)):
+    for receipt in (*facade()._publications(complete=True), *facade().landings(complete=True), *runs):
         if all(not value or receipt.get(key) == value for key, value in
                (("workstream", workstream), ("repo_slug", resolve_repo_slug(repo)), ("phase", phase), ("card_id", card_id))):
             projected: Any = dict(receipt, _seq=receipt["seq"], evidence_json=None)
-            findings.extend(_row_findings(projected, {}, receipt))
+            findings.extend(_row_findings(projected, resolvers or {}, receipt))
             rows.append(receipt)
             active.append(receipt)
     counts = {kind: sum(1 for f in findings if f["kind"] == kind) for kind in AUDIT_FINDING_KINDS}
@@ -785,10 +798,11 @@ def with_landings(rows: list[dict[str, Any]], summary: dict[str, Any], filters: 
     scope = {k: str(filters[k]).strip() for k in ("workstream", "card_id", "phase", "actor") if filters.get(k)}
     repos = {repo, resolve_repo_slug(repo)} if repo else None
     extra = []
-    for row in facade().landings(repos):
+    runs = [r for r in reversed(check_records()) if not repos or r["repo_slug"] in repos]
+    for row in (*facade().landings(repos), *runs):
         if any(row[key] != value for key, value in scope.items()):
             continue
-        if filters.get("signal") == "attention" and row["result"] != "refused":
+        if filters.get("signal") == "attention" and row["result"] not in ("refused", "fail"):
             continue
         if not matches(dict(row, evidence_json=json.dumps(row["evidence"]))):
             continue
@@ -897,38 +911,7 @@ ACTIVE_DV_SQL = (
     "SELECT d.* FROM decisions d WHERE d.decision IN ({decisions}) {where} "
     "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY d.ts DESC, d.rowid DESC"
 )
-RECEIPT_DECISIONS = ",".join("?" for _ in MECHANICAL_VERIFY_DECISIONS)
-_ACTIVE_RECEIPT_IDS_SQL = ACTIVE_DV_SQL.replace("SELECT d.*", "SELECT d.rowid, d.evidence_json", 1)
 GateKey = tuple[str, str, tuple[str, Any]]  # (workstream, canonical repo slug, (target_mode, pr_number | branch))
-
-
-def active_receipt_rows(workstreams: Iterable[Any], path: Path, conn: Optional[sqlite3.Connection] = None
-                        ) -> tuple[list[str], Optional[list[sqlite3.Row]]]:
-    """The barrier-clean wanted ``workstreams`` and their active receipt rows, newest first (`read_rows_ro`)."""
-    wanted = [t for t in wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
-    sql = ACTIVE_DV_SQL.format(decisions=RECEIPT_DECISIONS, where=f"AND d.{{ws}} IN ({','.join('?' for _ in wanted)})")
-    return wanted, read_rows_ro(path, sql, [*MECHANICAL_VERIFY_DECISIONS, *wanted], conn) if wanted else []
-
-
-def _receipt_lookup_target(
-    target_mode: Any, head_sha: Any, pr_number: Any, branch: Any, base_branch: Any, unit: Any = None
-) -> dict[str, Any]:
-    """Validated exact-target filter for a receipt lookup; ``ValueError`` on any malformed input.
-
-    ``unit`` always filters: a scoped receipt matches only its own unit and ``None`` only unscoped (legacy) receipts."""
-    if target_mode not in ("pr", "local"):
-        raise ValueError(f"target_mode must be 'pr' or 'local'; got {target_mode!r}")
-    target: dict[str, Any] = {"target_mode": target_mode, "head_sha": validate_full_sha(head_sha, "head_sha")}
-    if target_mode == "pr":
-        target["pr_number"] = validate_pr_number(pr_number)
-    else:
-        require_clean_str(branch, "branch", non_empty=True)
-        target["branch"] = branch
-    require_clean_str(base_branch, "base_branch", optional=True, non_empty=True)
-    if base_branch is not None:
-        target["base_branch"] = base_branch
-    target["unit"] = None if unit is None else validate_unit_slug(unit)
-    return target
 
 
 def evidence_object(raw: Any) -> Optional[dict[str, Any]]:
@@ -951,42 +934,3 @@ def evidence_rowids(conn: sqlite3.Connection, sql: str, params: Sequence[Any],
     finally:
         conn.text_factory = str
     return [rowid for rowid, raw in stored if keep(evidence_object(raw))]
-
-
-def find_mechanical_verify_receipt(
-    *,
-    workstream: str,
-    repo_slug: str,
-    target_mode: str,
-    head_sha: str,
-    pr_number: Optional[int] = None,
-    branch: Optional[str] = None,
-    base_branch: Optional[str] = None,
-    db_path: Optional[Path] = None,
-    unit: Optional[str] = None,
-) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``mechanical_verify`` row for exactly ``(workstream, repo, target, head_sha, unit)``.
-
-    Its ``evidence`` is the Mechanical Verification receipt; whether it *passes* is for
-    `formal_verification.validate_mechanical_verify_receipt`. Strictly read-only (``mode=ro``): an absent or
-    unreadable `trail.db` yields ``None`` and is never created. ``unit`` matches strictly: a ``unit="a"`` lookup never
-    returns a ``"b"`` or unscoped receipt, and ``unit=None`` only an unscoped one. ``ValueError`` on a malformed
-    workstream / repo / target / unit.
-    """
-    require_clean_str(workstream, "workstream", non_empty=True)
-    require_clean_str(repo_slug, "repo_slug", non_empty=True)
-    target = _receipt_lookup_target(target_mode, head_sha, pr_number, branch, base_branch, unit)
-    raw_slug = repo_slug.strip()
-    params = [*MECHANICAL_VERIFY_DECISIONS, workstream.strip(), raw_slug, resolve_repo_slug(raw_slug)]
-    sql = _ACTIVE_RECEIPT_IDS_SQL.format(decisions=RECEIPT_DECISIONS, where="AND d.{ws} = ? AND d.repo_slug IN (?, ?)")
-    path = resolve_db_path(db_path)
-    if not path.is_file():
-        return None
-    try:
-        with closing(facade()._open_trail_ro(path)) as conn, read_trail_snapshot(conn):
-            ids = evidence_rowids(conn, sql.format(ws=workstream_column(conn, "decisions")), params, lambda ev: (
-                ev is not None and all(ev.get(k) == v for k, v in target.items())))
-            row = conn.execute("SELECT * FROM decisions WHERE rowid = ?", ids[:1]).fetchone() if ids else None
-    except (sqlite3.Error, OSError):
-        return None
-    return None if row is None else {**row_to_dict(row), "superseded_by": [], "is_superseded": False}

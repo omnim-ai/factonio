@@ -270,10 +270,10 @@ class TestOffer(_Case):
         from factonio.orchestrator import pause_workstream
 
         def receipt(fx: rr.Fx) -> None:
-            from factonio.trail import log_decision
-
-            log_decision("mechanical_verify", workstream=rr.WS, repo_slug="acme-svc", phase="verify", result="fail", evidence={},
-                         supersedes_id=fx.row["evidence"]["mechanical_verify_decision_id"])
+            from factonio.ledger import checks
+            rid = fx.row["evidence"]["mechanical_verify_decision_id"]
+            available = checks.all_runs
+            self.enterContext(mock.patch.object(checks, "all_runs", side_effect=lambda: [e for e in available() if e.id != rid]))
 
         def build(status: str) -> Any:
             def run(_: rr.Fx) -> None:
@@ -287,7 +287,7 @@ class TestOffer(_Case):
             rr._delete(fx.build)
 
         cases: tuple[tuple[str, Any, str], ...] = (
-            ("the receipt is superseded", receipt, "Mechanical Verification receipt"),
+            ("the receipt is unavailable", receipt, "Mechanical Verification receipt"),
             ("the head landed", lambda fx: _log("land_change", "merged", change_id="feat", head_sha=fx.head), "read-only"),
             ("the head is queued", lambda fx: _log("land_change", "queued", change_id="feat", head_sha=fx.head), "queued to merge"),
             ("the brief changed", lambda _: _policy(brief="Other."), "full Verify"),
@@ -319,7 +319,8 @@ class TestOffer(_Case):
                 self.assertEqual((row["rerun_action"], row["rerun_disabled_reason"]), (None, specialist_reruns.PAUSE_UNKNOWN))
             self.offer()  # the held view was a copy: nothing withdrew the memoized offer
             memo.clear()
-            with mock.patch.object(rerun_evidence, "_receipts", side_effect=sqlite3.DatabaseError("SECRET")):
+            from factonio.ledger import LedgerUnavailable
+            with mock.patch.object(rerun_evidence.checks, "all_runs", side_effect=LedgerUnavailable("SECRET")):
                 unit = self.get(f"/v2/workstreams/{rr.WS}")["units"][0]
             review = unit["specialist_review"]
             self.assertEqual((review["state"], review["failing_reviewer_ids"]), ("blocked", ["sdk"]))

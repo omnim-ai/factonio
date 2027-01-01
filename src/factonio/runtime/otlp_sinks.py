@@ -555,14 +555,17 @@ def _read_trail(workstream: Optional[str]) -> tuple[list[DecisionFacts], dict[st
     from ..trail.decisions import workstream_modes_from_trail, workstream_repos_on_conn
     from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
 
+    from ..ledger import checks
+    runs = [decision_facts(checks.summary(e)) for e in checks.all_runs() if not workstream or e.stream == workstream]
     path = resolve_db_path(None)
     if not trail_db_exists(path):
-        return [], {}, {}
+        return runs, {}, {}
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         ws = workstream_column(conn, "decisions")
         where, params = (f"{ws} = ?", [workstream]) if workstream else (f"{ws} != ''", [])
         rows = conn.execute(_DECISION_SQL.format(ws=ws, where=where), params).fetchall()
         facts = [f for f in (decision_facts(_decision_row(r)) for r in rows) if f.workstream]
+        facts.extend(runs)
         names = sorted({f.workstream for f in facts})
         repos = workstream_repos_on_conn(conn, names, any_decision=True)
         modes = workstream_modes_from_trail(names, conn=conn)

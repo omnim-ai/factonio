@@ -437,7 +437,7 @@ class TestExportProjection(unittest.TestCase):
                  "pending": ("error", "mv_error"), "": ("error", "mv_error")}
         for result, (mapped, error_type) in cases.items():
             with self.subTest(result=result):
-                mv = _ws(decisions=(_decision("d_9", "deterministic_verify", "1970-01-01T00:00:01Z", result=result,
+                mv = _ws(decisions=(_decision("d_9", "mechanical_verify", "1970-01-01T00:00:01Z", result=result,
                                               duration_s=5),))[1]
                 self.assertEqual((_attrs(mv)["cicd.pipeline.task.run.result"], _attrs(mv).get("error.type"),
                                   mv.error, mv.start_ns, mv.end_ns, mv.parent_span_id),

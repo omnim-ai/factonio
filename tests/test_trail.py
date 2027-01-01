@@ -393,7 +393,7 @@ class TestAutomaticTransitions(unittest.TestCase):
                                               pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
             spawn_design_card("acme/sample", workstream, provider="off")
 
-            rows = list(reversed(trail.query_decisions(workstream=workstream)))
+            rows = list(reversed(trail.trail_payload(workstream=workstream)["decisions"]))
             self.assertEqual([(r["decision"], r["phase"]) for r in rows], [
                 ("start_workstream", "define"), ("escaped_regression", "escape"), ("spawn_design", "design"),
                 ("spawn_build", "build"), ("mechanical_verify", "verify"), ("spawn_verify", "verify"), ("skip_design", "design")])
@@ -553,7 +553,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
 
         self.assertEqual(trail.RESERVED_SYSTEM_DECISIONS, frozenset({
             "decision.asked", "decision.withdrawn", "decision.made", "observation.recorded", "harness_approval",
-            "deterministic_verify", "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel", "pause_workstream",
+            "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel", "pause_workstream",
             "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "rebase_change", "close_change",
             "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "intervention_request", "blocker_recheck",
             "close_workstream", "archive_workstream", "start_workstream", "resume_workstream", "escaped_regression", "spawn_implement",
@@ -590,7 +590,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
         with isolated_hermes_home(stores=True), _no_worker_env():
             handler = _tools()["factonio_log_decision"]["handler"]
             self.assertNotIn("actor", _tools()["factonio_log_decision"]["schema"]["parameters"]["properties"])
-            for args in ({"decision": "Land_Change", "why": "x"}, {"decision": "deterministic_verify", "why": "x"},
+            for args in ({"decision": "Land_Change", "why": "x"}, {"decision": "mechanical_verify", "why": "x"},
                          {"decision": " Decision.Made ", "why": "x"},
                          {"decision": "note", "why": "x", "actor": "human"},
                          {"decision": "note", "why": "x", "actor": "orchestrator"}):
@@ -1657,7 +1657,7 @@ class TestHumanDecisionsApi(unittest.TestCase):
                 {**self.OK, "evidence": "{}"},
                 {**self.OK, "evidence": {"blob": "x" * (17 * 1024)}},
                 {**self.OK, "spawn": True},
-                *({**self.OK, "decision": d} for d in ("land_change", "Spawn_Verify", "DETERMINISTIC_VERIFY", "skill_eval",
+                *({**self.OK, "decision": d} for d in ("land_change", "Spawn_Verify", "MECHANICAL_VERIFY", "skill_eval",
                                                        " Decision.Made ", "approve_design", "request_design_revision", "plan_decision")),
             ]
             for payload in bad:

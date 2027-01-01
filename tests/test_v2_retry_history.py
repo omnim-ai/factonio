@@ -25,7 +25,7 @@ from factonio.projections import memo  # noqa: E402
 from factonio.projections import unit_history as uh  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 from factonio.projections.workstream_reads import load_runs, load_stop_events  # noqa: E402
-from factonio.trail import receipt_history_from_trail  # noqa: E402
+from factonio.trail import check_summaries  # noqa: E402
 from tests.test_v2_workstreams import (  # noqa: E402
     API, OTHER_SHA, SHA, T0, _card, _client, _facts as _board_facts, _gate, _home, _kinds, _pr, _schemas, _verified_pr_unit,
 )
@@ -538,10 +538,13 @@ class TestThinReads(unittest.TestCase):
             self.assertNotIn("error", row)
             self.assertNotIn("metadata", row)
 
-    def test_receipt_history_needs_a_lent_connection_and_tolerates_a_store_without_decisions(self):
-        keep = lambda *_: True  # noqa: E731
-        self.assertEqual(receipt_history_from_trail(["ws-a"], conn=None, keep=keep), {})
-        self.assertEqual(receipt_history_from_trail(["ws-a"], conn=sqlite3.connect(":memory:"), keep=keep), {})
+    def test_receipt_history_tolerates_a_store_without_decisions(self):
+        for conn in (None, sqlite3.connect(":memory:")):
+            try:
+                self.assertEqual(check_summaries(["ws-a"], histories={}, conn=conn, keep=lambda *_: True), {"ws-a": []})
+            finally:
+                if conn:
+                    conn.close()
 
 
 class TestStoreBackedRoutes(unittest.TestCase):
@@ -573,7 +576,7 @@ class TestStoreBackedRoutes(unittest.TestCase):
             _, client = _client()
             memo.clear()
             with mock.patch.object(ws, "_runs", wraps=ws._runs) as runs, \
-                    mock.patch.object(ws, "receipt_history_from_trail", wraps=receipt_history_from_trail) as history:
+                    mock.patch.object(ws, "check_summaries", wraps=check_summaries) as history:
                 self.assertEqual(client.get(f"{API}/v2/workstreams").status_code, 200)
             # One batched read each for every Workstream of the cold projection: never per Unit or per Workstream.
             self.assertEqual((runs.call_count, history.call_count), (1, 1))
@@ -1104,7 +1107,7 @@ class TestRetryGrouping(unittest.TestCase):
 
         for want, header in (
             (["t_a"], "- Mandatory findings: `t_b#1`\n- Selected findings: `t_a#1` `t_a#2`\n"),
-            (["t_a", "t_b"], "- Mandatory findings: `t_b#1` `t_a#2` `d_c#1`\n"),
+            (["t_a", "t_b"], "- Mandatory findings: `t_b#1` `t_a#2` `e_c#1`\n"),
             (None, "- Mandatory findings: none\n"), (None, "- Mandatory findings: `t_b#1` see also\n"),
             (None, "- Unit: `u1`\n"),
         ):

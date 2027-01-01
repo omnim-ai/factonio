@@ -480,7 +480,8 @@ class TestHistoricalReceiptReadCompat(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             db = init_trail_store(home / "trail.db")
             _log(trail, db, r)
-            [gate] = trail.mechanical_verify_from_trail(["t1"], db_path=db)["t1"]
+            from factonio import ledger
+            [gate] = trail.check_summaries(["t1"], histories=ledger.histories("observation.recorded"))["t1"]
         self.assertEqual((gate["status"], gate["ok"], gate["mechanical_checks"], gate["scenario_symptom_error_count"]),
                          ("pass", True, "pass", 0))
 
@@ -513,10 +514,10 @@ class TestMechanicalChecksFailClosedPersisted(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             db = init_trail_store(home / "trail.db")
             _log(trail, db, receipt)
-            found = trail.find_mechanical_verify_receipt(workstream="t1", repo_slug="acme-sample", target_mode="pr",
-                                                            head_sha=SHA, pr_number=pr_number, db_path=db)
+            from factonio.ledger import checks
+            found = checks.latest(checks.all_runs(), "acme/sample", pr_number, SHA).get(("t1", None))
         self.assertIsNotNone(found)
-        evidence = found["evidence"]
+        evidence = found.data["receipt"]
         ok = fv.validate_mechanical_verify_receipt(evidence, target_mode="pr", head_sha=SHA, pr_number=pr_number)[0]
         return ok, fv.derive_fast_path_from_receipt(evidence, rigor="standard")
 
@@ -560,11 +561,10 @@ class TestMechanicalChecksFailClosedPersisted(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             db = init_trail_store(home / "trail.db")
             _log(trail, db, forged)
-            found = trail.find_mechanical_verify_receipt(workstream="t1", repo_slug="acme-sample", target_mode="pr",
-                                                            head_sha=SHA, pr_number=1, db_path=db)
-        if found is not None:
-            self.assertFalse(fv.validate_mechanical_verify_receipt(found["evidence"], target_mode="pr",
-                                                                      head_sha=SHA, pr_number=1)[0])
+            from factonio.ledger import checks
+            self.assertFalse(checks.latest(checks.all_runs(), "acme/sample", 1, SHA))
+            self.assertFalse(fv.validate_mechanical_verify_receipt(checks.all_runs()[0].data["receipt"], target_mode="pr",
+                                                                  head_sha=SHA, pr_number=1)[0])
 
 
 def _write_root_config(home: Path, text: str) -> None:
@@ -695,119 +695,96 @@ class TestGateVerifyOnCiRegistry(unittest.TestCase):
 
 
 def _log(trail: Any, db: Path, receipt: dict[str, Any], **kw: Any) -> dict[str, Any]:
-    kw.setdefault("workstream", "t1")
-    kw.setdefault("repo_slug", "acme-sample")
-    kw.setdefault("phase", "verify")
-    kw.setdefault("why", "Mechanical Verification on the exact head")
-    return trail.log_decision("mechanical_verify", evidence=receipt, result=receipt["status"], db_path=init_trail_store(db),
-                              **kw)
+    from tests._repo_fixtures import seed_checks
+    return seed_checks(kw.get("workstream", "t1"), receipt, repo_slug=kw.get("repo_slug", "acme-sample"),
+                       card_id=kw.get("card_id", ""), why=kw.get("why", "Mechanical Verification on the exact head"))
 
 
-class TestTrailReceipts(unittest.TestCase):
-    def test_find_is_read_only_and_exact(self):
-        from factonio import trail
+class TestRecordedChecks(unittest.TestCase):
+    def test_latest_is_read_only_and_exact(self):
+        from factonio.ledger import checks
+        from tests._repo_fixtures import seed_checks
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
-            find = dict(workstream="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db)
-            self.assertIsNone(trail.find_mechanical_verify_receipt(**find))
-            self.assertFalse(db.exists())
-
-            older = _log(trail, db, _receipt())
-            newest = _log(trail, db, _receipt(public_errors=["lint failed"]))
-            _log(trail, db, _receipt(pr_number=8))
-            _log(trail, db, _receipt(head_sha=OTHER_SHA))
-            _log(trail, db, _receipt(), workstream="t2")
-            _log(trail, db, _receipt(), repo_slug="other-repo")
-            found = trail.find_mechanical_verify_receipt(**find)
-            self.assertEqual(found["id"], newest["id"])
-            self.assertEqual(found["evidence"]["status"], "fail")
-
-            fix = trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify",
-                                     why="correction", evidence=_receipt(), result="pass", supersedes_id=newest["id"],
-                                     db_path=db)
-            self.assertEqual(trail.find_mechanical_verify_receipt(**find)["id"], fix["id"])
+            self.assertEqual(checks.all_runs(), [])
+            self.assertFalse((home / "trail.db").exists())
+            older = seed_checks("t1", _receipt())
+            newest = seed_checks("t1", _receipt(public_errors=["lint failed"]))
+            seed_checks("t1", _receipt(pr_number=8))
+            seed_checks("t1", _receipt(head_sha=OTHER_SHA))
+            second = seed_checks("t2", _receipt())
+            seed_checks("t1", _receipt(repo="other/repo"), repo_slug="other-repo")
+            found = checks.latest(checks.all_runs(), "acme/sample", 7, SHA)
+            self.assertEqual(found["t1", None].id, newest["id"])
+            self.assertEqual(found["t1", None].data["result"], "fail")
+            self.assertEqual(found["t2", None].id, second["id"])
+            fix = seed_checks("t1", _receipt())
             self.assertNotEqual(older["id"], fix["id"])
-            self.assertIsNone(trail.find_mechanical_verify_receipt(**{**find, "base_branch": "dev"}))
-            self.assertEqual(trail.find_mechanical_verify_receipt(**{**find, "head_sha": SHA.upper(),
-                                                                        "base_branch": "main"})["id"], fix["id"])
+            events = checks.all_runs()
+            self.assertFalse(checks.latest(events, "acme/sample", 7, SHA, base="dev"))
+            self.assertEqual(checks.latest(reversed(events), "ACME/sample", 7, SHA.upper(), base="main")["t1", None].id,
+                             fix["id"])
 
-    def test_find_matches_the_unit_strictly(self):
-        from factonio import trail
+    def test_a_run_says_which_branch_its_change_targets(self):
+        """A change whose checks failed has no review yet, and the forge may be out of reach."""
+        from factonio.orchestrator.finding_retry import base_records
+        from tests._repo_fixtures import seed_checks
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            find = dict(workstream="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db)
-            legacy = _log(trail, db, _receipt())
-            api = _log(trail, db, {**_receipt(), "unit": "api"})
-            unscoped = _log(trail, db, {**_receipt(), "unit": None})
-            self.assertEqual(trail.find_mechanical_verify_receipt(**find, unit="api")["id"], api["id"])
-            self.assertEqual(trail.find_mechanical_verify_receipt(**find, unit="API")["id"], api["id"])
-            self.assertEqual(trail.find_mechanical_verify_receipt(**find)["id"], unscoped["id"])
-            self.assertIsNone(trail.find_mechanical_verify_receipt(**find, unit="web"))
-            only_api = home / "only-api.db"
-            _log(trail, only_api, {**_receipt(), "unit": "api"})
-            self.assertIsNone(trail.find_mechanical_verify_receipt(**{**find, "db_path": only_api}))
-            self.assertNotEqual(legacy["id"], unscoped["id"])
-            only_legacy = home / "only-legacy.db"
-            old = _log(trail, only_legacy, _receipt())
-            self.assertEqual(trail.find_mechanical_verify_receipt(**{**find, "db_path": only_legacy})["id"], old["id"])
-            self.assertIsNone(trail.find_mechanical_verify_receipt(**{**find, "db_path": only_legacy}, unit="api"))
-            for bad in ("", "a/b", "../api", "holdout-x", 3, True):
-                with self.subTest(bad=bad), self.assertRaises(ValueError):
-                    trail.find_mechanical_verify_receipt(**find, unit=bad)
+        with isolated_hermes_home(stores=True):
+            run = seed_checks("t1", _receipt())
+            self.assertEqual([(r["id"], r["evidence"]["pr_number"], r["evidence"]["base_branch"]) for r in base_records()], [(run["id"], 7, "main")])
 
-    def test_find_local_target_and_validation(self):
-        from factonio import trail
+    def test_a_hidden_name_is_not_even_kept_as_a_field(self):
+        from tests._repo_fixtures import seed_checks
 
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
+        with isolated_hermes_home(stores=True):
+            row = seed_checks("t1", {**_receipt(), "counts": {"holdout/test_secret.py": 1, "src/app.py": 2}})
+            self.assertEqual(row["evidence"]["counts"], {"src/app.py": 2})
+
+    def test_latest_matches_the_unit_strictly(self):
+        from factonio.ledger import checks
+        from tests._repo_fixtures import seed_checks
+
+        with isolated_hermes_home(stores=True):
+            seed_checks("t1", _receipt())
+            api = seed_checks("t1", {**_receipt(), "unit": "api"})
+            unscoped = seed_checks("t1", {**_receipt(), "unit": None})
+            events = checks.all_runs()
+            found = checks.latest(events, "acme/sample", 7, SHA)
+            self.assertEqual({key: e.id for key, e in found.items()}, {("t1", "api"): api["id"], ("t1", None): unscoped["id"]})
+            self.assertNotIn(("t1", None), checks.latest(events[1:2], "acme/sample", 7, SHA))
+            self.assertNotIn(("t1", "api"), checks.latest(events[:1], "acme/sample", 7, SHA))
+
+    def test_local_target(self):
+        from factonio.ledger import checks
+        from tests._repo_fixtures import seed_checks
+
+        with isolated_hermes_home(stores=True):
             local = _receipt(target_mode="local", pr_number=None, branch="feat/x", base_branch="main",
                              ci_gate=_ci(mode="local"))
-            row = _log(trail, db, local)
-            kw = dict(workstream="t1", repo_slug="acme-sample", target_mode="local", head_sha=SHA, db_path=db)
-            self.assertEqual(trail.find_mechanical_verify_receipt(branch="feat/x", **kw)["id"], row["id"])
-            self.assertIsNone(trail.find_mechanical_verify_receipt(branch="feat/y", **kw))
-            self.assertIsNone(trail.find_mechanical_verify_receipt(
-                workstream="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db))
-            bad = ({"target_mode": "x"}, {"head_sha": "abc"}, {"branch": ""}, {"branch": None}, {"workstream": ""},
-                   {"repo_slug": " "}, {"branch": "feat/x", "base_branch": ""}, {"branch": "a\x00b"})
-            for over in bad:
-                with self.subTest(over=over), self.assertRaises(ValueError):
-                    trail.find_mechanical_verify_receipt(**{**kw, "branch": "feat/x", **over})
-            with self.assertRaises(ValueError):
-                trail.find_mechanical_verify_receipt(**{**kw, "target_mode": "pr", "pr_number": 0})
-
-    def test_find_resolves_registered_repo_slug(self):
-        from factonio import trail
-
-        with isolated_hermes_home(stores=True) as home:
-            _register(home)
-            db = init_trail_store(home / "trail.db")
-            row = _log(trail, db, _receipt(), repo_slug="acme/sample")
-            self.assertEqual(row["repo_slug"], "acme-sample")
-            for slug in ("acme-sample", "acme/sample"):
-                found = trail.find_mechanical_verify_receipt(workstream="t1", repo_slug=slug, target_mode="pr",
-                                                                head_sha=SHA, pr_number=7, db_path=db)
-                self.assertEqual(found["id"], row["id"], slug)
+            row = seed_checks("t1", local)
+            events = checks.all_runs()
+            self.assertEqual(checks.latest(events, "acme/sample", "feat/x", SHA)["t1", None].id, row["id"])
+            for other in ("feat/y", 7, "", 0, "a\x00b"):
+                self.assertFalse(checks.latest(events, "acme/sample", other, SHA))
 
     def test_gate_summaries_are_public_typed_and_newest_per_target(self):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "trail.db"
-            self.assertEqual(trail.mechanical_verify_from_trail(["t1"], db_path=db), {})
+            from factonio import ledger
+            self.assertEqual(trail.check_summaries(["t1"], histories={}), {"t1": []})
             self.assertFalse(db.exists())
             _log(trail, db, _receipt(public_errors=["lint"]))
             newest_pr = _log(trail, db, _receipt())
             local = _receipt(target_mode="local", pr_number=None, branch="holdout-branch", base_branch="main",
                              ci_gate=_ci(mode="local"))
             _log(trail, db, local)
-            _log(trail, db, _receipt(), workstream="holdout-workstream")
-            trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify", why="x",
-                               evidence={"status": "pass", "target_mode": "pr", "pr_number": 9}, result="pass",
-                               db_path=db)
-            out = trail.mechanical_verify_from_trail(["t1", "t2", "holdout-workstream", "", None], db_path=db)
+            _log(trail, db, {"status": "pass", "target_mode": "pr", "pr_number": 9})
+            histories = ledger.histories("observation.recorded")
+            histories["holdout-workstream"] = histories["t1"]
+            out = trail.check_summaries(["t1", "t2", "holdout-workstream", "", None], histories=histories)
             self.assertEqual(set(out), {"t1", "t2"})
             self.assertEqual(out["t2"], [])
             by_target = {(g["target_mode"], g["pr_number"] or g["branch"]): g for g in out["t1"]}
@@ -825,15 +802,16 @@ class TestTrailReceipts(unittest.TestCase):
             for leaked in ("changed_files", "validators.py", "public_errors", "scenario-01"):
                 self.assertNotIn(leaked, text)
 
-    def test_unreadable_trail_yields_empty(self):
-        from factonio import trail
+    def test_unreadable_ledger_is_not_a_pass(self):
+        from factonio.ledger import checks, LedgerUnavailable
+        from factonio.ledger.store import ledger_path
+        from tests._repo_fixtures import seed_checks
 
-        with isolated_hermes_home(stores=True) as home:
-            bad = home / "trail.db"
-            bad.mkdir()
-            self.assertEqual(trail.mechanical_verify_from_trail(["t1"], db_path=bad), {})
-            self.assertIsNone(trail.find_mechanical_verify_receipt(
-                workstream="t1", repo_slug="r", target_mode="pr", head_sha=SHA, pr_number=1, db_path=bad))
+        with isolated_hermes_home(stores=True):
+            seed_checks("t1", _receipt())
+            ledger_path().write_bytes(b"not a database" * 100)
+            with self.assertRaises(LedgerUnavailable):
+                checks.all_runs()
 
 
 class TestTrailAuditSemantics(unittest.TestCase):
@@ -854,14 +832,14 @@ class TestTrailAuditSemantics(unittest.TestCase):
             audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
             self.assertEqual(self._kinds(audit, blocked["id"]), ["unclosed_escalation"])
             self.assertEqual(self._kinds(audit, pending["id"]), [])
-            attention = trail.query_decisions(workstream="t1", signal="attention", db_path=db)
+            attention = trail.trail_payload(workstream="t1", signal="attention")["decisions"]
             self.assertIn(blocked["id"], [r["id"] for r in attention])
 
             passed = _log(trail, db, _receipt())
             audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
             self.assertEqual(self._kinds(audit, blocked["id"]), [])
             self.assertEqual(self._kinds(audit, passed["id"]), [])
-            attention = [r["id"] for r in trail.query_decisions(workstream="t1", signal="attention", db_path=db)]
+            attention = [r["id"] for r in trail.trail_payload(workstream="t1", signal="attention")["decisions"]]
             self.assertIn(blocked["id"], attention)
             self.assertNotIn(passed["id"], attention)
 
@@ -895,8 +873,8 @@ class TestTrailAuditGateLooseningOverrides(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = init_trail_store(home / "trail.db")
-            row = trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify",
-                                     why="Mechanical Verification", evidence=receipt, result=result, db_path=db)
+            _log(trail, db, {**receipt, "status": result})
+            row = _receipt_rows("t1")[0]
             audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
         return [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]]
 
@@ -939,8 +917,10 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
             self.assertEqual(row["result"], "fail")
             kw: dict[str, Any] = {"workstream": "t1", "repo_slug": "acme-sample", "phase": "verify", "why": "resolved"}
             kw.update(resolve_kw)
-            trail.log_decision(kw.pop("decision", "mechanical_verify"), evidence=resolving,
-                               result=kw.pop("result", "pass"), db_path=db, **kw)
+            if "decision" in kw:
+                trail.log_decision(kw.pop("decision"), evidence=resolving, result=kw.pop("result"), db_path=db, **kw)
+            else:
+                _log(trail, db, {"status": "pass", **resolving}, **kw)
             audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
         return "unclosed_escalation" in [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]]
 
@@ -1074,7 +1054,9 @@ class _RunnerSpy:
 
 
 def _receipt_rows(workstream: str = WORKSTREAM) -> list[dict[str, Any]]:
-    return _trail_rows("mechanical_verify", workstream)
+    from factonio import ledger
+    from factonio.ledger import checks
+    return checks.summaries(ledger.read(workstream))[::-1]
 
 
 def _offline() -> Any:
@@ -1875,8 +1857,6 @@ class TestStackedPrBase(unittest.TestCase):
     def test_a_pr_receipt_without_a_base_branch_is_never_reused(self):
         from factonio.verification.formal import build_mechanical_verify_evidence, evaluate_ci_pre_gate
         from factonio.orchestrator import run_mechanical_verify
-        from factonio.trail import log_decision
-        from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 
         with isolated_hermes_home(stores=True) as home:
             repo, head = _stacked_removal_repo(home)
@@ -1888,8 +1868,8 @@ class TestStackedPrBase(unittest.TestCase):
                                                                         "scripts_ok": True, "repo_clean": True},
                                                          gate_loosening={"checked": True, "loosened": False})
             self.assertEqual((legacy["status"], legacy["base_branch"]), ("pass", None))
-            log_decision(MECHANICAL_VERIFY_DECISION, workstream=WORKSTREAM, repo_slug="acme/svc", phase="verify",
-                         card_id="", actor="test", evidence=legacy, result="pass", why="legacy receipt")
+            from tests._repo_fixtures import seed_checks
+            seed_checks(WORKSTREAM, legacy, repo_slug="acme-svc")
             spy = _RunnerSpy()
             res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, run_mechanical_checks_fn=spy,
                                            pr_gate_fn=_GateStub(_green(head, base_branch="stack-base")))
@@ -2041,7 +2021,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
 
     def test_receipts_are_reused_only_for_the_same_unit(self):
         from factonio.orchestrator import run_mechanical_verify
-        from factonio.trail import find_mechanical_verify_receipt
+        from factonio.ledger import checks
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home)
@@ -2069,18 +2049,16 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
                              (True, True, True, 3))
             self.assertEqual({r["evidence"]["unit"] for r in _receipt_rows()}, {"api", "web", None})
             self.assertIn("(unit api)", next(r["why"] for r in _receipt_rows() if r["evidence"]["unit"] == "api"))
-            look = {"workstream": WORKSTREAM, "repo_slug": "acme/svc", "target_mode": "local", "head_sha": head,
-                    "branch": "feat"}
+            found = checks.latest(checks.all_runs(), "acme/svc", "feat", head)
             for unit, decision in (("api", api["decision_id"]), ("web", web["decision_id"]),
                                    (None, unscoped["decision_id"])):
-                self.assertEqual(find_mechanical_verify_receipt(**look, unit=unit)["id"], decision)
-            self.assertIsNone(find_mechanical_verify_receipt(**look, unit="cli"))
-            with self.assertRaises(ValueError):
-                find_mechanical_verify_receipt(**look, unit="../api")
+                self.assertEqual(found[WORKSTREAM, unit].id, decision)
+            self.assertNotIn((WORKSTREAM, "cli"), found)
+            self.assertNotIn((WORKSTREAM, "../api"), found)
 
     def test_unit_scoped_receipt_is_never_reused_for_another_unit_or_unscoped(self):
         from factonio.orchestrator import run_mechanical_verify
-        from factonio.trail import find_mechanical_verify_receipt
+        from factonio.ledger import checks
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home)
@@ -2088,10 +2066,9 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             _holdout(_UNIT_LAYOUT)
             spy = _RunnerSpy()
             run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy, unit="api")
-            look = {"workstream": WORKSTREAM, "repo_slug": "acme/svc", "target_mode": "local", "head_sha": head,
-                    "branch": "feat"}
-            self.assertIsNone(find_mechanical_verify_receipt(**look))
-            self.assertIsNone(find_mechanical_verify_receipt(**look, unit="web"))
+            found = checks.latest(checks.all_runs(), "acme/svc", "feat", head)
+            self.assertNotIn((WORKSTREAM, None), found)
+            self.assertNotIn((WORKSTREAM, "web"), found)
             missing = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
                                                unit="cli")
             self.assertEqual((missing["status"], missing["ok"], missing["unit"], spy.calls), ("pass", True, "cli", 2))

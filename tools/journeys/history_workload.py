@@ -247,7 +247,7 @@ def trail_content(phase: str, index: int, gate_change: int) -> tuple[str, str, d
     result = {"build": "published", "merge": "merged"}.get(phase, "pass")
     if phase == "gate":
         change = gate_change
-        decision = "mechanical_verify"
+        decision = "checks"
         evidence = {"target_mode": "pr", "pr_number": change, "status": "pass", "head_sha": f"{change:040x}",
                     "ok": True, "harness_present": False, "mechanical_checks": {"status": "skipped"}}
         if index % 10 >= 8:
@@ -302,6 +302,11 @@ def seed_trail(names: list[str], count: int, rng: random.Random) -> None:
             numbers = changes[names[i % len(names)]]
             change = numbers[i // len(names) % len(numbers)]
             decision, result, evidence = trail_content(phase, i, change)
+            if phase == "gate":
+                from factonio.ledger import checks
+                checks.record(names[i % len(names)], {**evidence, "repo": "synthetic/app"}, slug="synthetic-app",
+                              card="", why="Synthetic benchmark history")
+                continue
             row = log_decision(decision, workstream=names[i % len(names)], repo_slug="synthetic-app", phase=phase,
                                actor="factonio", why="Synthetic benchmark history", evidence=evidence, result=result,
                                supersedes_id=previous if i and i % 143 == 0 else None)
@@ -391,7 +396,9 @@ def seed(scale: str) -> dict[str, Any]:
     with patch.object(kb, "_new_task_id", side_effect=lambda: f"t_{next(ids):08x}"), \
             patch("uuid.uuid4", side_effect=lambda: uuid.UUID(int=next(ids) << 80)), \
             patch("time.time", new=lambda: 1796990400 + next(clock)), \
-            patch("factonio.trail.decisions.now_iso", return_value=STAMP):
+            patch("factonio.trail.decisions.now_iso", return_value=STAMP), \
+            patch("factonio.ledger.store.now_iso", return_value=STAMP.replace("+00:00", ".000000Z")), \
+            patch("factonio.ledger.store.new_id", side_effect=lambda: f"e_{next(ids):012x}"):
         names = seed_cards(expected, scale, rng)
         seed_event_history(expected["cards"])
         fill_snapshots(expected["cards"])

@@ -611,6 +611,10 @@ def check_pinned_scale(case: _HistoryProbeCase, scale: str, counts: tuple[int, i
                 case.assertEqual((statistics.median(sizes), sizes[(9 * len(sizes) + 9) // 10 - 1], max(sizes)), (15, 58, 238))
         with sqlite3.connect(f"{(home / 'plugin-data/factonio/trail.db').as_uri()}?mode=ro", uri=True) as conn:
             trail_rows = conn.execute("SELECT count(*) FROM decisions").fetchone()[0]
+        with sqlite3.connect(f"{(home / 'plugin-data/factonio/ledger.db').as_uri()}?mode=ro", uri=True) as conn:
+            runs = conn.execute("SELECT count(*) FROM events WHERE type = 'observation.recorded'").fetchone()[0]
+        case.assertGreater(min(runs, trail_rows), 0)
+        trail_rows += runs  # a run of the project's checks is kept in the ledger, everything else still in the Trail
         case.assertEqual((*physical, trail_rows), counts)
         case.assertEqual(tuple(result[k] for k in ("workstreams", "listed", "cards", "trail_rows")), counts)
         read = untraced("read", "--dir", str(directory))

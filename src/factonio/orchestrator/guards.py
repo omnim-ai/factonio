@@ -13,9 +13,9 @@ from .. import ledger
 from ..ledger.changes import CHANGE_EVENTS, deliveries
 from ..foundation.host_bindings import CardFence
 from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_calling_session_id, resolve_kanban_db_path
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
+from ..ledger import checks
 from ..trail import (
-    contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
+    contains_holdout_reference, workstream_closure_marks_from_trail,
 )
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
@@ -154,12 +154,11 @@ def unit_label(unit: Optional[str]) -> str:
 
 
 def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's Mechanical Verification receipts in Decision Trail append order (oldest first, whatever their
-    ``ts``); ``ValueError`` when `trail.db` is unreadable."""
+    """Findings follow the order the checks were recorded in, even on clock rollback."""
     try:
-        return query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
-    except (sqlite3.Error, OSError, ValueError):
-        raise StoreUnreadable("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
+        return checks.summaries(ledger.read(workstream))
+    except ledger.LedgerUnavailable:
+        raise StoreUnreadable("The project's checks could not be read; cannot assemble the Retry findings.") from None
 
 
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -57,6 +57,7 @@ _projection_insights = importlib.import_module(f"{_PKG_NAME}.projections.insight
 _projection_memo = importlib.import_module(f"{_PKG_NAME}.projections.memo")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
+_ledger = importlib.import_module(f"{_PKG_NAME}.ledger")
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
 _projection_workstream_pause = importlib.import_module(f"{_PKG_NAME}.projections.workstream_pause")
 _projection_status_shares = importlib.import_module(f"{_PKG_NAME}.projections.status_shares")
@@ -481,12 +482,17 @@ def v2_events(request: Request):
     return JSONResponse(body, headers=headers)
 
 
+_DAMAGED_RECORD = "An entry in Factonio's ledger cannot be read. Nothing was changed."
+
+
 def _v2_store(load: Callable[[], Any]) -> Any:
     """``load()``, or a ``503 store_unavailable`` (path-free) when a store it reads is unreadable or corrupt."""
     try:
         return load()
     except _projection_watermark.StoreUnavailableError as exc:
         raise _v2_error(503, "store_unavailable", str(exc)) from None
+    except _ledger.LedgerUnavailable:
+        raise _v2_error(503, "store_unavailable", _DAMAGED_RECORD) from None
 
 
 @router.get("/v2/repos")

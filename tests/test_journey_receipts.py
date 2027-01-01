@@ -369,23 +369,10 @@ class _RunnerSpy:
 
 
 def _corrupt_receipt_rows(repo_slug: str, workstream: str) -> None:
-    """Newest-first receipt rows written out of band whose evidence names no Change: invalid JSON, nesting deeper
-    than the decoder allows, invalid UTF-8 and a JSON non-object."""
-    import sqlite3
-    from contextlib import closing
-
-    from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
-    from factonio.trail import trail_db_path
-
-    bad: tuple[Any, ...] = ("{not-json", "[" * 200_000, b'{"repo": "\xff"}', '"text"')
-    with closing(sqlite3.connect(trail_db_path())) as conn:
-        for i, raw in enumerate(bad):
-            value = "CAST(? AS TEXT)" if isinstance(raw, bytes) else "?"
-            conn.execute("INSERT INTO decisions (id, ts, workstream, repo_slug, decision, evidence_json) "
-                         f"VALUES (?, ?, ?, ?, ?, {value})",
-                         (f"d_corrupt{i}", f"2999-01-01T00:00:0{i}Z", workstream, repo_slug,
-                          MECHANICAL_VERIFY_DECISION, raw))
-        conn.commit()
+    """Valid records whose receipt cannot identify a Change. A corrupt ledger is tested separately."""
+    from tests._repo_fixtures import seed_checks
+    for field in ("repo", "head_sha", "pr_number"):
+        seed_checks(workstream, {**_journey_receipt(), field: None}, repo_slug=repo_slug)
 
 
 def _today() -> date:
@@ -470,9 +457,9 @@ class TestJourneyReceiptReuse(unittest.TestCase):
             def reused(base_sha: str) -> bool:
                 receipt = {**_journey_receipt(_fields(_hook_result(_journey("app.cold"), as_of=_today().isoformat()),
                                                       base=base_sha)), "unit": None}
-                with mock.patch.object(omv, "find_mechanical_verify_receipt",
-                                       return_value={"id": "d_1", "evidence": receipt}):
-                    return omv.mv_reuse(t, None) is not None
+                from tests._repo_fixtures import seed_checks
+                seed_checks(WORKSTREAM, receipt)
+                return omv.mv_reuse({**t, "full_repo": receipt["repo"]}, None) is not None
 
             self.assertEqual((reused(first), reused(moved)), (False, True))
             self.assertEqual(_git(clone, "rev-parse", "origin/main"), first)  # read-only: no ref was updated
@@ -519,11 +506,8 @@ class TestJourneyReceiptLanding(unittest.TestCase):
     """`land_change` (local path) and `merge_pr` (forge path) refuse a stale journey receipt at the landed head."""
 
     def _log(self, receipt: dict[str, Any]) -> None:
-        from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
-        from factonio.trail import log_decision
-
-        log_decision(MECHANICAL_VERIFY_DECISION, workstream="t-pub", repo_slug="local/app", phase="verify",
-                     card_id="", actor="test", evidence=receipt, result=receipt["status"], why="receipt")
+        from tests._repo_fixtures import seed_checks
+        seed_checks("t-pub", receipt, repo_slug="local-app")
 
     def _local_receipt(self, sha: str, base_sha: str, **fields_over: Any) -> dict[str, Any]:
         fields = {**_fields(_hook_result(_journey("app.cold", **fields_over), as_of=_today().isoformat()),
@@ -570,13 +554,10 @@ class TestJourneyReceiptLanding(unittest.TestCase):
         from factonio.repos import publish_verify as pv
         from factonio.repos import round_scope
 
-        other, seen = "c" * 40, []
-
-        def rows(_repo: str, _change: Any, head: str, **_kw: Any) -> list[dict[str, Any]]:
-            seen.append(head)
-            return [{"id": "d_round", "evidence": _journey_receipt()}] if head == other else []
-
-        from tests._repo_fixtures import seed_review
+        other = "c" * 40
+        from tests._repo_fixtures import seed_review, seed_checks
+        self.enterContext(isolated_hermes_home())
+        rid = seed_checks("t-pr", _journey_receipt(head_sha=other))["id"]
         from factonio.verification.review_record import reviews
 
         events: list[Any] = []
@@ -584,40 +565,40 @@ class TestJourneyReceiptLanding(unittest.TestCase):
                     head=other.upper(), verdicts={"code": "reject", "behavior": "pass"}, events=events)
         governing = round_scope.LandingRound(review=reviews(events)[None][0])
         with mock.patch.object(pv, "read_landing_round", return_value=governing), \
-                mock.patch.object(pv, "latest_mechanical_verify_receipts", side_effect=rows), \
+                mock.patch.object(pv.checks, "latest", wraps=pv.checks.latest) as selected, \
                 mock.patch.object(pv, "verify_state_outcome") as state:
             accepted, outcome = pv.verify_gate("acme/sample", 7, live_head=SHA, allow_patch_continuity=True, cwd=None,
                                                base_branch="main")
+        seen = [call.args[3] for call in selected.call_args_list]
         self.assertEqual((seen, accepted, outcome.countersignable), ([SHA, other], None, False))
-        with mock.patch.object(pv, "read_landing_round", return_value=round_scope.LandingRound()) as spawn, \
-                mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[]):
+        with mock.patch.object(pv, "read_landing_round", return_value=round_scope.LandingRound()) as spawn:
             pv.verify_gate("acme/sample", 7, live_head=SHA, allow_patch_continuity=True, cwd=None, base_branch="main")
         self.assertEqual(spawn.call_count, 1, "the journey check and the verdict judge one round read")
-        self.assertEqual(outcome.refusal, "Mechanical Verification receipt d_round cannot land: journey evidence "
+        self.assertEqual(outcome.refusal, f"Mechanical Verification receipt {rid} cannot land: journey evidence "
                                           "cannot be bound: the base commit could not be resolved")
         state.assert_not_called()
 
-    def test_a_trail_without_its_schema_holds_no_receipt_but_a_corrupt_one_is_unreadable(self):
-        from factonio.trail import trail_db_path
-        from factonio.trail.change_receipts import latest_mechanical_verify_receipts
+    def test_an_unused_ledger_holds_no_receipt_but_a_corrupt_one_is_unreadable(self):
+        from factonio.ledger import checks, LedgerUnavailable
+        from factonio.ledger.store import ledger_path
 
         with isolated_hermes_home():
-            db = trail_db_path()
-            db.parent.mkdir(parents=True, exist_ok=True)
-            db.write_bytes(b"")
-            self.assertEqual(latest_mechanical_verify_receipts("acme/sample", 7, SHA), [])
-            db.write_bytes(b"not a database" * 100)
-            self.assertIsNone(latest_mechanical_verify_receipts("acme/sample", 7, SHA))
+            self.assertEqual(checks.all_runs(), [])
+            self._log(_journey_receipt())
+            ledger_path().write_bytes(b"not a database" * 100)
+            with self.assertRaises(LedgerUnavailable):
+                checks.all_runs()
 
     def test_unreadable_receipts_refuse_a_journey_check(self):
         from factonio.repos.publish_verify import journey_receipt_refusal
 
-        with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts", return_value=None):
+        from factonio.ledger import LedgerUnavailable
+        with mock.patch("factonio.ledger.checks.all_runs", side_effect=LedgerUnavailable("unavailable")):
             self.assertEqual(journey_receipt_refusal("acme/sample", 7, [SHA], "main", None),
                              f"the Mechanical Verification receipts at {SHA[:12]} could not be read")
-        with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts", side_effect=ValueError):
+        with mock.patch("factonio.ledger.checks.all_runs", side_effect=ValueError):
             self.assertIsNotNone(journey_receipt_refusal("acme/sample", 7, [SHA], "main", None))
-        with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts") as rows:
+        with mock.patch("factonio.ledger.checks.all_runs") as rows:
             self.assertIsNone(journey_receipt_refusal("acme/sample", 7, ["abc", None], "main", None))
         rows.assert_not_called()
 
@@ -625,18 +606,18 @@ class TestJourneyReceiptLanding(unittest.TestCase):
     def test_unattributable_rows_never_count_hide_or_block_and_attributable_invalid_evidence_refuses(self):
         """Owner decision d_c01ae145c58d: the journey check stays scoped to the landing Change."""
         from factonio.repos.publish_verify import journey_receipt_refusal
-        from factonio.trail.change_receipts import latest_mechanical_verify_receipts
+        from factonio.ledger import checks
 
         with isolated_hermes_home():
             fields = _fields(_hook_result(_journey("app.cold"), as_of=_today().isoformat()))
             self._log(_journey_receipt(fields, repo="acme/sample", pr_number=7, head_sha=SHA))
             _corrupt_receipt_rows("acme/sample", "t-pub")
-            rows = latest_mechanical_verify_receipts("acme/sample", 7, SHA) or []
+            rows = checks.summaries(checks.latest(checks.all_runs(), "acme/sample", 7, SHA).values())
             self.assertEqual([r["evidence"]["journey_base_sha"] for r in rows], [BASE], "the readable row stays latest")
             with mock.patch("factonio.repos.publish_verify._current_base_commit", return_value="c" * 40):
                 stale = journey_receipt_refusal("acme/sample", 7, [SHA], "main", None)
             self.assertIn("stale journey evidence: measured against base bbbbbbbbbbbb", stale or "")
-            self.assertEqual(latest_mechanical_verify_receipts("acme/sample", 8, SHA), [])
+            self.assertEqual(checks.latest(checks.all_runs(), "acme/sample", 8, SHA), {})
             self.assertIsNone(journey_receipt_refusal("acme/sample", 8, [SHA], "main", None))
             invalid = copy.deepcopy(fields)
             invalid["target_misses"] = ["app.cold"]
@@ -660,9 +641,8 @@ class TestJourneyReceiptLanding(unittest.TestCase):
     def test_an_unusable_checkout_refuses_instead_of_raising(self):
         from factonio.repos import publish_verify as pv
 
-        row = {"id": "d_mv", "evidence": _journey_receipt()}
-        with mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[row]), \
-                mock.patch.object(pv, "verify_commit", side_effect=FileNotFoundError("gone")):
+        with isolated_hermes_home(), mock.patch.object(pv, "verify_commit", side_effect=FileNotFoundError("gone")):
+            self._log({**self._local_receipt(SHA, BASE), "repo": "acme/sample"})
             refusal = pv.journey_receipt_refusal("acme/sample", "feat/x", [SHA], "main", Path("/nonexistent"))
         self.assertIn("the base commit could not be resolved", refusal or "")
 
@@ -684,8 +664,8 @@ class TestJourneyReceiptLanding(unittest.TestCase):
             def refusal(base_sha: str) -> Optional[str]:
                 row = {"id": "d_mv", "evidence": _journey_receipt(_fields(_hook_result(
                     _journey("app.cold"), as_of=_today().isoformat()), base=base_sha))}
-                with mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[row]):
-                    return pv.journey_receipt_refusal("acme/sample", 7, [SHA], "main", clone)
+                self._log(row["evidence"])
+                return pv.journey_receipt_refusal("acme/sample", 7, [SHA], "main", clone)
 
             self.assertIn(f"measured against base {first[:12]}, the base is now {moved[:12]}", refusal(first) or "")
             self.assertIsNone(refusal(moved))
@@ -700,9 +680,7 @@ class TestJourneyReceiptMergePr(unittest.TestCase):
     setUp = ask_suite.TestMergePrMethod.setUp
 
     def test_merge_pr_refuses_a_journey_receipt_whose_base_cannot_be_resolved_but_not_a_legacy_one(self):
-        from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
         from factonio.repos import merge_pr
-        from factonio.trail import log_decision
         from tests._repo_fixtures import _complete
         from tests.test_merge_method_and_ask_defaults import REPO, SHA as PR_SHA, FakeGh, _verify_card
 
@@ -710,8 +688,8 @@ class TestJourneyReceiptMergePr(unittest.TestCase):
             _complete(_verify_card(kind), "pass")
 
         def merge(receipt: dict[str, Any]) -> tuple[dict[str, Any], FakeGh]:
-            log_decision(MECHANICAL_VERIFY_DECISION, workstream="t-pr", repo_slug=REPO, phase="verify", card_id="",
-                         actor="test", evidence=receipt, result=receipt["status"], why="receipt")
+            from tests._repo_fixtures import seed_checks
+            seed_checks("t-pr", receipt, repo_slug=REPO)
             gh = FakeGh()
             # Compare independent forges with the same head, not repeated calls on a landed change.
             with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.ledger.landings.previous", return_value=None):

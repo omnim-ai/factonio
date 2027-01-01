@@ -289,11 +289,9 @@ class TestLocalFailure(unittest.TestCase):
 
 class TestInvalidation(unittest.TestCase):
     def _rewrite(self, first: dict[str, Any], result: str = "pending", **over: Any) -> None:
-        """Supersede the recorded receipt by one with ``over``, as a historical or damaged row."""
-        from factonio.trail import log_decision
-
-        log_decision("mechanical_verify", workstream=WORKSTREAM, repo_slug="acme-svc", phase="verify", why="x",
-                     evidence={**copy.deepcopy(first["receipt"]), **over}, result=result, supersedes_id=first["decision_id"])
+        """A later, contradictory receipt must not supply local proof."""
+        from tests._repo_fixtures import seed_checks
+        seed_checks(WORKSTREAM, {**copy.deepcopy(first["receipt"]), "status": result, **over}, repo_slug="acme-svc")
 
     def test_a_forced_rerun_another_unit_and_another_base_run_their_own_checks(self):
         with _pr() as pr:
@@ -376,7 +374,6 @@ class TestConsumers(unittest.TestCase):
             self.assertEqual((kinds(failed), kinds(waiting), kinds(passed)), ([], [], []))
 
     def test_cards_unit_stage_round_and_hold_agree_and_keep_both_outcomes(self):
-        from factonio import trail
         from factonio.metrics.workstream_summary.holds import receipt_checks
         from tests.test_v2_retry_history import _unit
         from tests.test_v2_workstreams import _verified_pr_unit
@@ -386,8 +383,8 @@ class TestConsumers(unittest.TestCase):
         for want, over in (("pending", {}), ("fail", {"formal_spec": stale})):
             with self.subTest(want), isolated_hermes_home(stores=True):
                 receipt = _receipt(repo="acme/api", ci_gate=PENDING_CI, **over)
-                trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-api", phase="verify", why="x",
-                                   evidence=receipt, result=receipt["status"])
+                from tests._repo_fixtures import seed_checks
+                seed_checks("t1", receipt, repo_slug="acme-api")
                 client = _client(_load_plugin_api(f"factonio_test_mv_pending_ci_{want}"))
                 body = client.get("/api/plugins/factonio/cards?workstream=t1").json()
                 [gate] = body["workstreams"]["t1"]["mechanical_verifications"]

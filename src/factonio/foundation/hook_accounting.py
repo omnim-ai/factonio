@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from .vocabulary import HOLDOUT_REDACTED, HOOK_KINDS, contains_holdout_reference, fold_text, is_public_hook_name
+from .vocabulary import HOLDOUT_REDACTED, HOOK_KINDS, REDACTED_PATH, contains_holdout_reference, fold_text, is_public_hook_name
 
 FORMAL_KIND = "formal_spec"
 Slot = tuple[Optional[str], bool]  # (kind, optional) of one declared hook
@@ -23,7 +23,7 @@ Outcome = tuple[Optional[str], bool]  # (kind, passed) of one recorded result
 def hook_label(name: Any) -> Optional[str]:
     """The public label of a hook ``name``: itself, `HOLDOUT_REDACTED` for a restricted one, ``None`` for a path-like
     or unprintable one, also once folded as public text is (its row is withheld, its contribution still counts)."""
-    if not (is_public_hook_name(name) and is_public_hook_name(fold_text(name).strip())):
+    if name == REDACTED_PATH or not (is_public_hook_name(name) and is_public_hook_name(fold_text(name).strip())):
         return None
     return HOLDOUT_REDACTED if contains_holdout_reference(name) else str(name)
 

@@ -60,7 +60,7 @@ def _build_non_hook_fail_receipt() -> dict[str, Any]:
 
 class TestHarnessNonHookFailureDisplay(unittest.TestCase):
     def test_backend_cards_exposes_allowlisted_mechanical_checks_failures_and_script_counts(self):
-        from factonio import trail
+        from tests._repo_fixtures import seed_checks
 
         with isolated_hermes_home():
             receipt = _build_non_hook_fail_receipt()
@@ -84,15 +84,7 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
                 },
             }
             for evidence in (receipt, historical):
-                trail.log_decision(
-                    "mechanical_verify",
-                    workstream="t1",
-                    repo_slug="acme-sample",
-                    phase="verify",
-                    why="Mechanical Verification on exact head",
-                    evidence=evidence,
-                    result=evidence["status"],
-                )
+                seed_checks("t1", evidence)
             client = _client(_load_plugin_api("factonio_test_repro_non_hook_fail"))
             body = client.get(f"{BASE}/cards?workstream=t1").json()
             gates = {g["pr_number"]: g for g in body["workstreams"]["t1"]["mechanical_verifications"]}

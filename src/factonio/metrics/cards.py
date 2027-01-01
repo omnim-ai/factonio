@@ -4,7 +4,7 @@ additive workstream (mode, report, fix-round budget, merged PRs) and `/arena` su
 Patchable seams (``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``merged_prs_from_trail``,
 ``published_changes_from_trail``,
-``mechanical_verify_from_trail``, ``governing_decisions_from_trail``,
+``check_summaries``, ``governing_decisions_from_trail``,
 ``read_live_check_progress``, ``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches them.
 """
@@ -370,12 +370,12 @@ def _resolve_workstreams(
         workstream_ids, card_prs_by_workstream=collect_card_prs_by_workstream([*cards, *snapshot_rows]),
         repo_aliases=registered_repo_aliases(repos), db_path=trail_db, **lent,
     )
-    gates = _facade().mechanical_verify_from_trail(workstream_ids, db_path=trail_db, **lent)
+    if histories is None:
+        histories = ledger.histories((*CHANGE_EVENTS, "observation.recorded")) if workstream_ids else {}
+    gates = _facade().check_summaries(workstream_ids, histories=histories, db_path=trail_db, **lent)
     governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db, **lent)
     marks = workstream_closure_marks_from_trail(workstream_ids, db_path=trail_db, **lent)
     live = _facade().read_live_check_progress(workstream_ids) if live_checks is None else live_checks
-    if histories is None:
-        histories = ledger.histories(CHANGE_EVENTS) if workstream_ids else {}
     delivered = deliveries(histories, workstream_ids)
     page_by_workstream: dict[Any, list[Mapping[str, Any]]] = {}
     for c in cards:

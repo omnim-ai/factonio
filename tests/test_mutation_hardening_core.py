@@ -3212,8 +3212,8 @@ class TestMechanicalVerifyTimingHardening(unittest.TestCase):
         self.assertEqual(fv._timing_errors(r), [])
         self.assertEqual(fv._timing_errors({**r, "duration_s": -1, "ci_gate": {"duration_s": "1"}}), [
             "receipt duration_s must be a finite non-negative number", "ci_gate duration_s must be a finite non-negative number"])
-        legacy = {**{k: v for k, v in r.items() if k != "mechanical_checks"}, "local_layer_a": {"duration_s": -1}}
-        self.assertEqual(fv._timing_errors(legacy), ["local_layer_a duration_s must be a finite non-negative number"])
+        bad = {**r, "mechanical_checks": {"duration_s": -1}}
+        self.assertEqual(fv._timing_errors(bad), ["mechanical_checks duration_s must be a finite non-negative number"])
         self.assertEqual(fv._timing_errors({**r, "mechanical_checks": {"duration_s": True}, "formal_spec": "x"}),
                          ["mechanical_checks duration_s must be a finite non-negative number"])
         hooks = [{"name": "a", "ok": True, "duration_s": 1.0, "timeout_s": 1},

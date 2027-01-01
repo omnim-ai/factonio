@@ -66,8 +66,8 @@ class TestHookReporting(unittest.TestCase):
                     "required_hooks": [{"name": "[redacted]", "kind": k, "optional": False} for k in kinds],
                     "hook_results": [{"name": "[redacted]", "ok": True}],
                 }
-                trail.log_decision("mechanical_verify", workstream="old", repo_slug="acme-demo", phase="verify",
-                                   why="fixture", result="fail", evidence=evidence)
+                from tests._repo_fixtures import seed_checks
+                seed_checks("old", evidence, repo_slug="acme-demo")
                 old, = client.get(BASE + "/cards?workstream=old").json()["workstreams"]["old"]["mechanical_verifications"]
                 self.assertIsNone(old["formal_spec"])
                 self.assertFalse(any(h["kind"] and h["status"] == "pass" for h in old["hooks"]))

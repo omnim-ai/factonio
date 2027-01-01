@@ -1146,16 +1146,15 @@ class TestSelectedRetryBase(unittest.TestCase):
                 read.assert_not_called()
 
     def test_a_change_retargeted_and_then_verified_continues_on_its_new_base(self):
-        from factonio.trail import record_transition
 
         case, stacked = self.case(), {"base_branch": "feat/parent", "stack_parent_change_id": 5}
         for name, build, base in (("the default moved with the Change", {}, "release"), ("the parent landed", stacked, "main")):
             with self.subTest(name), case.factory():
                 build_id = case.build(**build)
                 _set_repo_field("acme-svc", default_branch=base)
-                record_transition("mechanical_verify", workstream=WS, repo_slug="acme-svc", phase="verify", card_id=build_id,
-                                  why="x", result="pass", evidence={"repo": REPO, "pr_number": 7, "head_sha": HEAD,
-                                                                     "base_branch": base, "unit": "u1"})
+                from tests._repo_fixtures import seed_checks
+                seed_checks(WS, {"status": "pass", "repo": REPO, "pr_number": 7, "head_sha": HEAD,
+                                 "base_branch": base, "unit": "u1"}, card_id=build_id, repo_slug="acme-svc")
                 cards = case.verify(build_id)
                 case.reviewed(cards, code=[CODE])
                 finding = f"{cards['code']}#1"

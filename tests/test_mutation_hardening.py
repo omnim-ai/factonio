@@ -1435,7 +1435,7 @@ class TestQuintVocabularyHardening(unittest.TestCase):
     def test_historical_names_and_presence_checked_lookup(self):
         from factonio.foundation import vocabulary
 
-        self.assertEqual(vocabulary.MECHANICAL_VERIFY_DECISIONS, ("mechanical_verify", "deterministic_verify"))
+        self.assertEqual(vocabulary.MECHANICAL_VERIFY_DECISIONS, ("mechanical_verify",))
         self.assertEqual(vocabulary.BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, ("mechanical_only", "layer_a_deterministic"))
         pick = vocabulary.canonical_or_legacy
         self.assertIsNone(pick({"new": None, "old": 1}, "new", "old", 2))

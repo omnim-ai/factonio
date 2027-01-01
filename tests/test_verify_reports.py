@@ -395,11 +395,10 @@ def _build_body() -> str:
 
 
 def _mechanical_failure(build_id: str) -> str:
-    from factonio import trail
 
-    trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id=build_id,
-                       evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": "u1"})
-    return next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50) if r["decision"] == "mechanical_verify")
+    from tests._repo_fixtures import seed_checks
+    return str(seed_checks(WS, {"status": "fail", "public_errors": ["ruff failed"], "unit": "u1"},
+                           repo_slug=REPO, card_id=build_id)["id"])
 
 
 def _ledger_groups(body: str) -> dict[str, list[str]]:
@@ -610,17 +609,14 @@ class TestAdvisoryFlowThroughCards(unittest.TestCase):
                     self.assertEqual(_ledger_groups(body)[fl.GROUP_OPEN_CODE], ["t_code#2"])
 
     def test_advisory_flow_a_mechanical_failure_still_owes_a_repair_beside_an_advisory(self):
-        from factonio import trail
 
         tasks = [card("t_b1", "build", 0), card("t_code", "code", 1)]
         with isolated_hermes_home() as home:
             _register(home, max_retries=3)
             _seed(tasks, {"t_b1": [run(head_sha="1" * 40)], "t_code": [run("pass", [ADV_CODE])]})
-            trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b1",
-                               evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": "u1",
-                                         "head_sha": "1" * 40})
-            receipt = next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50)
-                           if r["decision"] == "mechanical_verify")
+            from tests._repo_fixtures import seed_checks
+            receipt = seed_checks(WS, {"status": "fail", "public_errors": ["ruff failed"], "unit": "u1",
+                                       "head_sha": "1" * 40}, repo_slug=REPO, card_id="t_b1")["id"]
             body = _build_body()
         self.assertEqual(_ledger_groups(body)[fl.GROUP_OPEN_CODE], [f"{receipt}#1"])
         self.assertEqual(_ledger_groups(body)[fl.GROUP_OPEN_ADVISORY], ["t_code#1"])
@@ -1097,10 +1093,10 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
     """Every lane, preview and history withholds late unsafe text in full."""
 
     def assert_withheld(self, body: str, runs: dict[str, list[str]]) -> None:
-        from factonio import trail
 
         ev = _evidence(body)
-        mech = next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50) if r["decision"] == "mechanical_verify")
+        from tests._repo_fixtures import _trail_rows
+        mech = _trail_rows("mechanical_verify", WS)[0]["id"]
         fields = {("t_a#2", "issue"): "CODE-ISSUE ", ("t_a#2", "repro_detail.observed"): "CODE-REPRO ",
                   ("t_h#2", "observed"): "BEH-OBS ", ("t_s#1", "issue"): "SPEC-ISSUE ", (f"{mech}#1", "finding"): "MECH-ERR "}
         for (fid, field), tag in fields.items():  # each (finding, field) on its own: no key collapses another
@@ -1119,12 +1115,11 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
             self.assertEqual(body.count(kept), 10, kept)
 
     def _board(self, max_retries: int) -> None:
-        from factonio import trail
 
         _seed(*_late_board())
-        trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
-                           evidence={"status": "fail", "public_errors": [_late("MECH-ERR ", "mechanical")],
-                                     "unit": "u1"})
+        from tests._repo_fixtures import seed_checks
+        seed_checks(WS, {"status": "fail", "public_errors": [_late("MECH-ERR ", "mechanical")],
+                         "unit": "u1"}, repo_slug=REPO, card_id="t_b2")
 
     def test_retry_evidence_late_unsafe_text_is_withheld_in_a_persisted_retry(self):
         with isolated_hermes_home() as home:
@@ -1643,7 +1638,6 @@ class TestRetryEvidenceRestrictedNamesThroughCards(unittest.TestCase):
 
     def _body(self, *, assessment: bool, unreadable: bool, name: str = "Checkout-Flow.md", leak: str = RESTRICTED_LEAK,
               safe: str = "KEPT-S") -> tuple[str, str]:
-        from factonio import trail
         from factonio.orchestrator.guards import _run_dir
 
         with isolated_hermes_home() as home:
@@ -1654,12 +1648,10 @@ class TestRetryEvidenceRestrictedNamesThroughCards(unittest.TestCase):
             if unreadable:
                 (listing / "link.md").symlink_to(home / "elsewhere.md")
             _seed(*_restricted_board(leak, safe))
-            trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
-                               evidence={"status": "fail", "unit": "u1",
-                                         "public_errors": [leak, {"message": leak,
-                                                                             "location": "KEPT-M"}]})
-            mech = next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50)
-                        if r["decision"] == "mechanical_verify")
+            from tests._repo_fixtures import seed_checks
+            mech = seed_checks(WS, {"status": "fail", "unit": "u1",
+                                    "public_errors": [leak, {"message": leak, "location": "KEPT-M"}]},
+                               repo_slug=REPO, card_id="t_b2")["id"]
             return _recipient(assessment), mech
 
     def test_retry_evidence_restricted_names_never_reach_either_recipient_while_unrelated_fields_stay(self):

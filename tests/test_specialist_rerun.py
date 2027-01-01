@@ -951,14 +951,14 @@ class TestLiveProof(_Case):
             writer.join(30)
             self.assertTrue(saved.is_set())
 
-    def test_a_superseded_receipt_is_never_replaced_by_a_newer_one(self):
+    def test_a_missing_receipt_is_never_replaced_by_a_newer_one(self):
         with fixture() as fx:
             fx.settle()
-            from factonio.orchestrator import rerun_target
-
-            real = rerun_target.get_decision
-            newer = {**(real(fx.row["evidence"]["mechanical_verify_decision_id"]) or {}), "is_superseded": True}
-            with mock.patch.object(rerun_target, "get_decision", return_value=newer):
+            from factonio.ledger import checks
+            from tests._repo_fixtures import seed_checks
+            run = next(e for e in checks.all_runs() if e.id == fx.row["evidence"]["mechanical_verify_decision_id"])
+            seed_checks(WS, run.data["receipt"], repo_slug="acme-svc")
+            with mock.patch.object(checks, "all_runs", return_value=[e for e in checks.all_runs() if e.id != run.id]):
                 self.assert_refused(fx.tool(), sr.FULL_VERIFY, (_task_count(), 0))
 
     def test_a_branch_never_hides_a_landed_queued_or_published_change(self):

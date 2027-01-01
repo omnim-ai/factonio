@@ -221,13 +221,13 @@ def stopped(row: dict[str, Any]) -> None:
 
 
 def recover() -> None:
-    from ..trail.decisions import get_decision, verification_stops
+    from ..ledger import checks
 
-    ids = verification_stops()
-    seen = ledger.store.handled_checks() if ids else set()
-    for identity in ids:
-        if "check:" + identity not in seen and (row := get_decision(identity)):
-            stopped(row)
+    for events in ledger.histories("observation.recorded").values():
+        seen = {e.key for e in events}
+        for run in checks.runs(events):
+            if run.data["result"] == "fail" and "check:" + run.id not in seen:
+                stopped(checks.summary(run))
 
 
 def record(events: list[Event], q: Question | None, made: dict[str, Any], facts: dict[str, Any],

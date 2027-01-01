@@ -832,8 +832,9 @@ class TestReviewDecisionRoute(unittest.TestCase):
         from factonio import trail
 
         good = self.seed()
-        for reader in ("mechanical_verify_rows", "latest_mechanical_verify_receipts"):
-            with self.subTest(reader=reader), mock.patch("factonio.repos.publish_verify." + reader, return_value=None):
+        from factonio.ledger import LedgerUnavailable
+        for reader in ("all_runs", "latest"):
+            with self.subTest(reader=reader), mock.patch("factonio.ledger.checks." + reader, side_effect=LedgerUnavailable("unavailable")):
                 unavailable = self.post(good)
                 self.assertEqual(unavailable.status_code, 503, unavailable.text)
                 self.forge.assert_not_called()

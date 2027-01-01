@@ -697,7 +697,7 @@ class Work:
         if not made.get("ok"):
             return made
         given = re.search(r"^- Mandatory findings:(.*)$", self.w.card(made["task_id"]).body, re.MULTILINE)
-        ids = re.findall(r"\bt_[0-9a-f]+#\d+", given[1]) if given else []
+        ids = re.findall(r"\b[a-z]_[0-9a-f]+#\d+", given[1]) if given else []
         assert ids, "a repair is given what the review found"
         proof = "python3 -c 'import app; assert app.VALUE == 2'"
         fixes = [{"finding_ids": [i], "scope": "app.py", "proof": proof} for i in ids[:answers]]

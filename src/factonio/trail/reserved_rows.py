@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.vocabulary import (
-    MECHANICAL_VERIFY_DECISION, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
+    MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
     SPECIALIST_RESULT_DECISION,
 )
 from .audit import evidence_object
@@ -133,11 +133,9 @@ class TrailLinks(NamedTuple):
 
 
 NO_LINKS = TrailLinks()
-_LINKED = ("spawn_build", MECHANICAL_VERIFY_DECISION, "spawn_verify")
-# The receipts are large and only name their Unit here, so SQLite reads it; an unreadable one names none.
-_LINKS_SQL = """SELECT {column}, id, decision, ts, COALESCE(card_id, ''), CASE WHEN decision != ? THEN evidence_json
-    WHEN json_valid(evidence_json) THEN json_object('unit', json_extract(evidence_json, '$.unit')) END
-    FROM decisions WHERE decision IN (?, ?, ?) AND {column} IN (SELECT value FROM json_each(?)) ORDER BY rowid"""
+_LINKED = ("spawn_build", "spawn_verify")
+_LINKS_SQL = """SELECT {column}, id, decision, ts, COALESCE(card_id, ''), evidence_json
+    FROM decisions WHERE decision IN (?, ?) AND {column} IN (SELECT value FROM json_each(?)) ORDER BY rowid"""
 
 
 def _check_cards(evidence: Mapping[str, Any]) -> list[str]:
@@ -146,21 +144,18 @@ def _check_cards(evidence: Mapping[str, Any]) -> list[str]:
             for key in ("verify_code_task_id", "verify_behavior_task_id") if isinstance(lane.get(key), str)]
 
 
-def round_links_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str]) -> TrailLinks:
-    """The `TrailLinks` of ``workstreams``, superseded rows too, on the lent ``conn``. A round names a receipt only of its own
-    Workstream and Unit. No gate reads them; ``sqlite3.Error`` propagates."""
+def round_links_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str], histories: Mapping[str, list[Any]]) -> TrailLinks:
+    """A round names only a receipt of its own Workstream and Unit."""
+    from .store import facade
     if conn is None or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'").fetchone() is None:
         return NO_LINKS
     rounds, started_on, asked = dict[str, str](), dict[str, str](), dict[str, str]()
-    owners = dict[str, tuple[str, Any]]()  # Mechanical Verification id -> its Workstream and Unit
+    owners = {e.id: (name, e.data["unit"]) for name in workstreams for e in facade()._check_runs(histories.get(name, []))}
     for name, did, decision, ts, card, raw in conn.execute(
-            _LINKS_SQL.format(column=workstream_column(conn, "decisions")),
-            (MECHANICAL_VERIFY_DECISION, *_LINKED, json.dumps(list(workstreams)))):
+            _LINKS_SQL.format(column=workstream_column(conn, "decisions")), (*_LINKED, json.dumps(list(workstreams)))):
         evidence = evidence_object(raw) or {}
         if decision == "spawn_build":
             asked.setdefault(card, str(ts))
-        elif decision == MECHANICAL_VERIFY_DECISION:
-            owners[did] = name, evidence.get("unit")
         else:
             rounds[did], receipt = card, evidence.get("mechanical_verify_decision_id")
             if isinstance(receipt, str) and owners.get(receipt) == (name, evidence.get("unit")):

@@ -14,9 +14,9 @@ from .. import ledger
 from ..ledger.builds import Attempt, builds, review_inputs
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import full_sha_or_none, validate_default_branch
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, stored_text
+from ..foundation.vocabulary import stored_text
 from ..metrics.card_scope import linked_cards, without_replaced_attempts
-from ..trail import query_decisions_in_append_order
+from ..ledger import checks
 from ..ledger.publications import publications as active_publications
 from ..verification.findings_ledger import GROUP_OPEN_CODE, build_findings_ledger, ledger_groups
 from .rebase_updates import is_repo as _is_repo, recorded_updates
@@ -65,10 +65,10 @@ def _recorded_build(req: RebaseRequest, entry: Mapping[str, Any], attempt: Attem
     return branch, head
 
 
-def _open_repairs(tasks: list[dict[str, Any]], runs: Mapping[str, Any], workstream: str, unit: Optional[str]
+def _open_repairs(tasks: list[dict[str, Any]], runs: Mapping[str, Any], events: list[ledger.Event], unit: Optional[str]
                   ) -> tuple[str, ...]:
     linked = without_replaced_attempts(linked_cards(resolve_kanban_db_path(None), tasks))
-    receipts = query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
+    receipts = checks.summaries(events)
     ledger = build_findings_ledger(linked, runs, receipts, unit=unit, restricted_names=None)
     return tuple(str(e["id"]) for e in ledger_groups(ledger)[GROUP_OPEN_CODE])
 
@@ -94,7 +94,7 @@ def load_provenance(req: RebaseRequest, entry: Mapping[str, Any]) -> Provenance:
         newest_completed_build([by_id[a.card_id] for a in groups[unit].attempts], req.card_id)
         branch, built = _recorded_build(req, entry, attempt)
         head, verified = follow_updates(built, recorded_updates(req, entry))
-        repairs = _open_repairs(tasks, runs, req.workstream, unit)
+        repairs = _open_repairs(tasks, runs, events, unit)
     except (ledger.LedgerUnavailable, sqlite3.Error) as exc:
         raise RebaseRefused(f"the Build or review records cannot be read ({exc})", blocked_by="state_unknown") from None
     if head != req.expected_head_sha:

@@ -572,7 +572,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                   "Blocked", "attention"),
                  ({"status": "pass", "harness_present": False, "ci_gate": {"status": "pending"}}, "Waiting on CI",
                   "active"),
-                 ({"status": "skipped", "harness_present": False, "local_layer_a": "fail"}, "Blocked", "attention"),
+                 ({"status": "skipped", "harness_present": False, "mechanical_checks": "fail"}, "Blocked", "attention"),
                  ({"status": "running", "live": True}, "Verifying", "active"),
                  ({"status": "pass", "mechanical_checks": {"status": "pass", "cqs_ok": 1}}, "Blocked", "attention"),
                  ({"status": "pass", "mechanical_checks": "pass"}, "Passed", "completed")]

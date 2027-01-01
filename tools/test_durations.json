@@ -190,7 +190,7 @@
   "tests.test_mechanical_verify_gate.TestTrailAuditFailTargetScope": 3.0,
   "tests.test_mechanical_verify_gate.TestTrailAuditGateLooseningOverrides": 5.2,
   "tests.test_mechanical_verify_gate.TestTrailAuditSemantics": 2.6,
-  "tests.test_mechanical_verify_gate.TestTrailReceipts": 4.4,
+  "tests.test_mechanical_verify_gate.TestRecordedChecks": 4.4,
   "tests.test_mechanical_verify_gate.TestUnavailableGitBaseRef": 8.9,
   "tests.test_mechanical_verify_gate.TestUnitScopedMechanicalVerify": 16.8,
   "tests.test_mechanical_verify_gate.TestValidateReceipt": 1.6,

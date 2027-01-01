@@ -34,7 +34,7 @@ from ..foundation.validators import (
     FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number, validate_unit_slug,
     validate_workstream_slug,
 )
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, RERUN_SPECIALIST_DECISION
+from ..foundation.vocabulary import RERUN_SPECIALIST_DECISION
 from ..metrics.card_scope import load_card_parents
 from ..trail import specialist_reruns_on
 from ..trail.audit import ACTIVE_DV_SQL, evidence_rowids
@@ -72,7 +72,7 @@ _HEAD_LINE_RE = re.compile(r"^- Expected HEAD SHA: `(" + FULL_SHA_LOWER_PATTERN 
 _CARD_COLUMNS = ("id", "title", "status", "skills", "body")
 _ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?", where="AND d.repo_slug IN (?, ?, ?)").replace(
     "SELECT d.*", "SELECT d.*, d.rowid AS seq", 1)
-_RECORDED_SQL = "SELECT d.rowid, d.evidence_json FROM decisions d WHERE d.decision IN (?, ?) AND d.repo_slug IN (?, ?, ?)"
+_RECORDED_SQL = "SELECT d.rowid, d.evidence_json FROM decisions d WHERE d.decision = ? AND d.repo_slug IN (?, ?, ?)"
 
 
 class SpecialistStoreUnavailableError(RuntimeError):
@@ -116,13 +116,15 @@ def verify_trail_rows(full_repo: str) -> list[dict[str, Any]]:
 
 
 def round_recorded(full_repo: str, target: Target, links: Mapping[str, list[tuple[str, str]]]) -> bool:
-    """Whether any ``spawn_verify`` / ``mechanical_verify`` row of the Repository (superseded too) binds ``target``
-    (`round_matches`); a row whose evidence is not a JSON object binds nothing (`evidence_rowids`)."""
+    """Whether a run of checks or a recorded review binds the target."""
+    from ..ledger import checks
     entry = _entry(full_repo)
     repo = str(entry.get("repo") or "")
+    if any(str(e.data["receipt"].get("repo")).lower() == repo.lower() and _round_matches(e.data["receipt"], target, links)
+           for e in checks.all_runs()):
+        return True
     with closing(query_trail_ro(resolve_db_path(None))) as conn, read_trail_snapshot(conn):
-        return bool(evidence_rowids(conn, _RECORDED_SQL, ["spawn_verify", MECHANICAL_VERIFY_DECISION,
-                                                          str(entry.get("slug") or ""), repo, repo.lower()],
+        return bool(evidence_rowids(conn, _RECORDED_SQL, ["spawn_verify", str(entry.get("slug") or ""), repo, repo.lower()],
                                     lambda ev: ev is not None and _round_matches(ev, target, links)))
 
 

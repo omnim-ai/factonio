@@ -142,7 +142,7 @@ Never close a Factonio Change with raw `gh pr close` / `glab mr close`: its Kanb
 
 ## Decision Trail rows
 
-- `mechanical_verify` rows (historical rows: `deterministic_verify`; phase `verify`, result `pass` / `fail` / `pending`) are the immutable, barrier-safe Mechanical Verification receipts pinned to `head_sha` and target; a `fail` row is an escalation closed only by a later `pass` / `merged` / `published` row for the exact same target.
+- The `mechanical_verify` rows you see in the audit come from the ledger. It records each run of Mechanical Verification as `observation.recorded` with kind `checks`. Its public receipt pins the result (`pass`, `fail` or `pending`) to the head and target. Only a later pass, merge or publication for that exact target closes a failure.
 - `spawn_verify` rows carry `rigor` / `panel_id`; `publish_change` rows use phase `publish` with result `published` / `refused` / `error`.
 - `close_change` rows use phase `merge` with result `superseded` / `abandoned` / `refused` / `error`; `archive_workstream` rows use phase `gate` with `archived` / `refused`. `superseded`, `abandoned`, and `archived` resolve earlier Change- or Workstream-scoped escalations in `trail --audit`; an `archived` row also closes same-Workstream escalations whose Card is in its `evidence.archived_card_ids` or whose Change is in its `evidence.change_ids`.
 - Recall covers Escaped Regressions, superseded dead ends, rejects/blocks, and keyword-relevant decisions from other Workstreams on the Repository.

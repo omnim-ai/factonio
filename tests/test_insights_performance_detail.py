@@ -234,11 +234,9 @@ class TestPerformanceDetailCore(unittest.TestCase):
 
 def _log(receipt: dict[str, Any], *, repo_slug: str = "acme-api", card_id: str = "", ws: str = "ws-api") -> str:
     """Log one Mechanical Verification decision; its receipt contributor key."""
-    from factonio import trail
-    from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 
-    row = trail.log_decision(MECHANICAL_VERIFY_DECISION, workstream=ws, repo_slug=repo_slug, phase="verify",
-                             card_id=card_id, actor="orchestrator", evidence=receipt, result=receipt["status"], why="mv")
+    from tests._repo_fixtures import seed_checks
+    row = seed_checks(ws, receipt, repo_slug=repo_slug, card_id=card_id)
     return pf.contributor_key(f"decision:{row['id']}")
 
 

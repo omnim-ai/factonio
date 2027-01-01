@@ -72,6 +72,9 @@ def _rows(decision: str, ws: str = WS) -> list[dict[str, Any]]:
 
     from factonio.orchestrator.pause_history import pauses
 
+    if decision == "mechanical_verify":
+        from tests._repo_fixtures import _trail_rows
+        return _trail_rows(decision, ws)
     command = decision.removesuffix("_workstream")
     if command in ("pause", "resume"):
         return [r for r in pauses([ws]) if r["decision"] == command]

@@ -31,13 +31,12 @@ from ..foundation.store_kanban import (
     read_snapshot,
     resolve_kanban_db_path,
 )
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE, StateUnknown
+from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
 from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
 from ..metrics.observation import RunSummary, finite_number, summary_matches
 from ..metrics.observation_store import read_run_calls, read_run_summaries
 from ..metrics.card_scope import read_retry_records
 from ..metrics.kpi import executed_units, metric_runs, metric_tasks, percentile, phase_active_seconds, reported_checks
-from .. import trail
 from ..trail.decisions import workstream_repos_on_conn
 from ..verification.panel import card_targets, classify_phase
 from ..verification.retry_charges import NO_RECORDS, RetryRecords
@@ -377,18 +376,15 @@ def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, s
     Verification decision row, unparsed) in one read transaction, read strictly: an absent `trail.db` (or one without a
     ``decisions`` table) is empty, any read error on an existing one propagates. Only the `RetryRecords` of the same
     transaction degrade by themselves (`read_retry_records`)."""
+    from ..ledger import checks
+    rows = [checks.summary(run) for run in checks.all_runs()] if receipts else []
     with open_trail() as conn:
         if conn is None or not has_table(conn, "decisions"):
-            return {}, [], read_retry_records()
+            return {}, rows, read_retry_records()
         with read_snapshot(conn):
             repos = workstream_repos_on_conn(conn, workstreams, fail_closed=True)
-            rows = conn.execute("SELECT id, ts, repo_slug, "
-                                f"{trail.workstream_column(conn, 'decisions')} AS workstream, card_id, result, evidence_json "
-                                "FROM decisions WHERE decision IN "
-                                f"({', '.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})",
-                                MECHANICAL_VERIFY_DECISIONS).fetchall() if receipts else []
             records = read_retry_records(conn=conn)
-    return repos, [dict(r) for r in rows], records
+    return repos, rows, records
 
 
 def _admissions(conn: sqlite3.Connection, ids: list[Any]) -> list[dict[str, Any]]:

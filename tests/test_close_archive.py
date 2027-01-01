@@ -1189,8 +1189,8 @@ class TestResolvingResults(unittest.TestCase):
         with isolated_hermes_home(), _no_worker_env():
             for i in range(n):
                 ws = f"ws-{i}"
-                trail.log_decision("mechanical_verify", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
-                                   why="blocked", evidence={"pr_number": 1}, result="fail")
+                from tests._repo_fixtures import seed_checks
+                seed_checks(ws, {"status": "fail", "pr_number": 1}, repo_slug=REPO, card_id=f"t_{i}", why="blocked")
                 for _ in range(k):  # later passes for another PR: each is a same-workstream candidate that never closes
                     trail.log_decision("verify_diff", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
                                        why="passed", evidence={"pr_number": 2}, result="pass")

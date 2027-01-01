@@ -115,9 +115,8 @@ def seed_panel(home: Path) -> dict[str, Any]:
     seed_build("ws-panel", build, "rail-unit", repository=REPO, created=T0, seq=1, handoff=pr)
     record_panel("ws-panel", {v: ids[f"{v}:code"] for v in ("openai", "xai", "google")}, ids["openai:behavior"],
                  panel_id=PANEL, build=build, repository=REPO, unit="rail-unit", head=HEAD, change=7)
-    log_decision("mechanical_verify", workstream="ws-panel", repo_slug="acme-sample", phase="verify", card_id=build,
-                 actor="factonio", why="Mechanical Verification pass for PR #7", result="pass",
-                 evidence=mechanical_receipt())
+    from factonio.ledger import checks
+    checks.record("ws-panel", mechanical_receipt(), slug="acme-sample", card=build, why="Mechanical Verification pass for PR #7")
     gate = {"ok": True, "repo": REPO, "state": "OPEN", "head_sha": HEAD, "base_branch": "main",
             "head_rollup_state": "SUCCESS", "review_decision": "APPROVED", "unresolved_threads": [],
             "mergeable": "MERGEABLE", "merge_state_status": "CLEAN", "ready_to_merge": True,

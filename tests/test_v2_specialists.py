@@ -1315,7 +1315,7 @@ class TestRetryHistorySpecialist(_Home):
         with contextlib.closing(query_trail_ro(resolve_db_path(None))) as conn:
             [raw] = conn.execute("SELECT evidence_json FROM decisions WHERE id = ?", (landed,)).fetchone()
         for roster in ({"schema_version": 1}, "roster", {"schema_version": 99, "reviewers": []}):
-            TestCountersignLandFlow._corrupt(landed, json.dumps({**json.loads(raw), "specialists": roster}))
+            TestCountersignLandFlow._corrupt_row(landed, json.dumps({**json.loads(raw), "specialists": roster}))
             unit = self._unit()
             review = unit["specialist_review"]
             self.assertEqual((review["state"], review["round"], review["countersignable"], review["countersign_id"],

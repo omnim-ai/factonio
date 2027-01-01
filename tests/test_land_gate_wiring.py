@@ -1158,11 +1158,10 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertTrue(res["merged"], res)
 
     def test_a_tracked_change_refuses_once_its_cards_leave_a_readable_board(self):
-        from factonio import trail
 
         board = Path(os.environ["HERMES_KANBAN_DB"])
-        trail.log_decision("mechanical_verify", repo_slug="acme-sample", phase="verify", why="mv", result="pass",
-                           evidence={"pr_number": 21, "head_sha": SHA, "target_mode": "pr"})
+        from tests._repo_fixtures import seed_checks
+        seed_checks("t-pr", {"repo": "acme/sample", "status": "pass", "pr_number": 21, "head_sha": SHA, "target_mode": "pr"})
         self.assertTrue(self._merge()[0]["merged"])  # control: the board still holds its bound cards
         board.unlink()
         init_land_stores()

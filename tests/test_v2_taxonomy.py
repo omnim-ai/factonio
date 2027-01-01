@@ -20,7 +20,7 @@ if str(ROOT / "src") not in sys.path:
 from factonio.projections import taxonomy  # noqa: E402
 
 LEGACY_PAIRS = {
-    "pr_gate": "change_gate", "spawn_implement": "spawn_build", "deterministic_verify": "mechanical_verify",
+    "pr_gate": "change_gate", "spawn_implement": "spawn_build",
     "merge_pr": "land_change",
     "restack_pr": "restack_change", "close_pr": "close_change",
 }
@@ -87,7 +87,7 @@ class TestTaxonomy(unittest.TestCase):
         # Glossary terms: a "merge gate" search finds change_gate rows by their canonical label (spec.md:121), and the
         # mechanical_verify label matches the `mechanical_verification` stage.
         self.assertEqual([t.code for t in taxonomy.DECISION_TYPES if "merge gate" in t.label.lower()], ["change_gate"])
-        self.assertEqual(taxonomy.classify("deterministic_verify"),
+        self.assertEqual(taxonomy.classify("mechanical_verify"),
                          C("mechanical_verify", "Mechanical Verification", "verification", "key"))
         self.assertEqual(taxonomy.classify("merge_pr"), C("land_change", "Change landed", "gate", "key"))
         self.assertEqual(taxonomy.classify("escaped_regression"),

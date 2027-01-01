@@ -6,7 +6,7 @@ legacy private alias of the former monolithic ``metrics.py`` is importable from 
 single home of every patchable seam: the submodules look ``record_metric_snapshot``, ``compute_metrics``,
 ``default_kanban_db_path``, ``query_decisions``, ``query_decisions_by_name``, ``summarize_trail``, ``summarize_metric_snapshots``,
 ``best_effort``, ``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
-``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``mechanical_verify_from_trail``,
+``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``check_summaries``,
 ``merged_prs_from_trail``, ``published_changes_from_trail``, ``governing_decisions_from_trail``, ``read_gate_snapshots_for_targets``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches every caller.
 """
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
         best_effort,
         contains_holdout_reference,
         governing_decisions_from_trail,
-        mechanical_verify_from_trail,
+        check_summaries,
         merged_prs_from_trail,
         published_changes_from_trail,
         query_decisions,
@@ -117,7 +117,7 @@ else:
         "_open_ro=open_kanban_ro _table_columns=table_columns",
         "..summaries": "read_ready_details read_summary_details=read_ready_details",
         "..trail": "BEST_EFFORT_BUDGET_S best_effort contains_holdout_reference governing_decisions_from_trail "
-        "mechanical_verify_from_trail merged_prs_from_trail published_changes_from_trail query_decisions "
+        "check_summaries merged_prs_from_trail published_changes_from_trail query_decisions "
         "query_decisions_by_name read_gate_snapshots_for_targets read_live_check_progress record_metric_snapshot "
         "summarize_metric_snapshots summarize_trail workstream_modes_from_trail workstream_repos_from_trail",
         "..foundation.validators": "OWNER_REPO_RE SLUG_RE is_full_sha safe_workstream_dirname",
@@ -163,7 +163,7 @@ __all__ = [
     "compute_metrics",
     "contains_holdout_reference",
     "default_kanban_db_path",
-    "mechanical_verify_from_trail",
+    "check_summaries",
     "extract_local_target",
     "get_root_hermes_home_path",
     "governing_decisions_from_trail",

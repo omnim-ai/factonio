@@ -1662,11 +1662,10 @@ def _persisted() -> tuple[set[str], int, int]:
 
 
 def _mechanical_failure(build_id: str = "t_b2") -> str:
-    from factonio import trail
 
-    trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id=build_id,
-                       evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": "u1"})
-    return next(r["id"] for r in _rows("mechanical_verify"))
+    from tests._repo_fixtures import seed_checks
+    return str(seed_checks(WS, {"status": "fail", "public_errors": ["ruff failed"], "unit": "u1"},
+                           repo_slug=REPO, card_id=build_id)["id"])
 
 
 class TestAdvisoryOnlyRouting(unittest.TestCase):

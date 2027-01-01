@@ -1387,30 +1387,35 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         self.assertNotIn("local_layer_a", fv.build_mechanical_verify_evidence(
             target_mode="pr", repo="a/b", head_sha=SHA, pr_number=1, ci_gate=_receipt()["ci_gate"]))
 
-    def test_reused_legacy_receipts_are_canonicalized(self):
-        from factonio.orchestrator.mechanical_verify import canonical_receipt
 
-        self.assertEqual(canonical_receipt({"local_layer_a": {"ok": True}, "x": 1}), {"mechanical_checks": {"ok": True}, "x": 1})
-        self.assertEqual(canonical_receipt({"mechanical_checks": None, "local_layer_a": {"ok": True}}),
-                         {"mechanical_checks": None})
-        self.assertEqual(canonical_receipt({"x": 1}), {"x": 1})
-        for bad in (None, [], "receipt"):
-            self.assertEqual(canonical_receipt(bad), {})
-
-    def test_reuse_validates_the_raw_row_including_a_stray_legacy_block(self):
-        from factonio.orchestrator import mechanical_verify as mv
+class TestMechanicalVerifyReceipts(unittest.TestCase):
+    def test_receipt_validation_rejects_missing_checks_and_bad_timing(self):
+        from factonio.verification import formal as fv
         from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
 
-        t = {"workstream": "t1", "slug": "acme-sample", "target_mode": "pr", "head_sha": SHA, "pr": 7, "branch": None,
-             "base_branch": "main", "unit": None, "ci_required": False}
-        clean = {**_receipt(), "unit": None}
-        tainted = {**clean, "local_layer_a": {**MECHANICAL_CHECKS, "note": "holdout/a.py"}}
-        for ev, ci, reused in ((clean, None, True), (tainted, None, False), (tainted, {"status": "pass"}, False)):
-            with mock.patch.object(mv, "find_mechanical_verify_receipt", return_value={"id": "d_1", "evidence": ev}):
-                got = mv.mv_reuse(t, ci)
-            self.assertEqual(got is not None, reused, (ev is tainted, ci))
+        kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
+        self.assertTrue(fv.validate_mechanical_verify_receipt(_receipt(), **kw)[0])
+        ok, errors = fv.validate_mechanical_verify_receipt({**_receipt(), "mechanical_checks": None}, **kw)
+        self.assertFalse(ok)
+        self.assertIn("local Mechanical Checks status is None", errors)
+        timed = {**_receipt(), "mechanical_checks": {**MECHANICAL_CHECKS, "duration_s": -1}}
+        self.assertIn("mechanical_checks duration_s must be a finite non-negative number",
+                      fv.validate_mechanical_verify_receipt(timed, **kw)[1])
+
+    def test_withheld_text_does_not_invalidate_the_stored_proof(self):
+        from factonio.orchestrator import mechanical_verify as mv
+        from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
+        from tests._repo_fixtures import seed_checks
+
+        t = {"workstream": "t1", "slug": "acme-sample", "full_repo": "acme/sample", "target_mode": "pr", "head_sha": SHA,
+             "pr": 7, "branch": None, "base_branch": "main", "unit": None, "ci_required": False}
+        tainted = {**_receipt(), "unit": None, "mechanical_checks": {**MECHANICAL_CHECKS, "note": "holdout/a.py"}}
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
         self.assertFalse(mv.validate_mechanical_verify_receipt(tainted, **kw)[0])
+        with isolated_hermes_home():
+            stored = seed_checks("t1", tainted)
+            self.assertNotIn("holdout/a.py", str(stored))
+            self.assertIsNotNone(mv.mv_reuse(t, None))
 
     def test_reuse_reevaluates_a_historical_cqs_ok_receipt_with_live_ci(self):
         from factonio.orchestrator import mechanical_verify as mv
@@ -1427,9 +1432,10 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         for flags, passes in cases:
             row = {**_receipt(), "unit": None}
             row["mechanical_checks"] = {**base, **flags}
-            for stored in (row, self._legacy(row)):
-                with mock.patch.object(mv, "find_mechanical_verify_receipt", return_value={"id": "d_1", "result": "pass", "evidence": stored}):
-                    got = mv.mv_reuse(t, ci)
+            from tests._repo_fixtures import seed_checks
+            with isolated_hermes_home():
+                seed_checks("t1", row)
+                got = mv.mv_reuse(t, ci)
                 if not passes:
                     self.assertTrue(got is None or got[1]["status"] == "fail", flags)
                     continue

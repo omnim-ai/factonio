@@ -27,7 +27,7 @@ from ..foundation.vocabulary import (
     HOLDOUT_REDACTED, MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference, scrub_host_paths, scrub_public,
 )
 from ..harness.public_evidence import public_receipt
-from ..trail.audit import audit_trail_on_conn, findings_stored_under, is_non_enacting_kind
+from ..trail.audit import audit_trail_on_conn, check_records, findings_stored_under, is_non_enacting_kind
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
 from .. import ledger as events, trail
 from ..ledger.questions import Question, all_questions, questions
@@ -430,13 +430,16 @@ def _kinds(findings: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in flags.items()}
 
 
-def _audit_flags(conn: sqlite3.Connection) -> dict[str, list[str]]:
+def _audit_flags(conn: sqlite3.Connection, runs: list[dict[str, Any]] | None = None) -> dict[str, list[str]]:
     """``{decision_id: finding kinds}`` of the current `trail --audit`, memoized per store revision."""
+    if runs is None:
+        runs = check_records()
     max_rowid = trail_max_rowid(conn)
-    version = (max_rowid, conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], trail_anchor(conn, max_rowid))
+    version = (max_rowid, conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], trail_anchor(conn, max_rowid),
+               max(((r["seq"], r["id"]) for r in runs), default=None))
 
     def compute() -> dict[str, list[str]]:
-        return _kinds(audit_trail_on_conn(conn)["findings"])
+        return _kinds(audit_trail_on_conn(conn, runs=runs)["findings"])
 
     return memo.get_or_compute(("ledger_flags", _store_identity()), version, compute)
 
@@ -481,7 +484,7 @@ def _own_flags(conn: sqlite3.Connection, workstream: str) -> dict[str, list[str]
 
 
 def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapping[str, Any]],
-               workstream: Optional[str] = None) -> list[dict[str, Any]]:
+               workstream: Optional[str] = None, histories: Mapping[str, list[events.Event]] | None = None) -> list[dict[str, Any]]:
     """Every row with a current `trail --audit` finding (oldest first) as a public ledger item plus its raw
     ``phase``, ``is_override`` (`is_override_row`) and ``is_reserved`` (a `trail.RESERVED_SYSTEM_DECISIONS` code),
     read over the caller's lent `trail.db` connection inside its read snapshot (an absent store or table is ``[]``;
@@ -492,13 +495,21 @@ def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapp
     present = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)")}
     if not {c for c in COLUMNS if c != "workstream"} | {trail.workstream_column(conn, "decisions")} <= present:
         raise sqlite3.DatabaseError("trail.db decisions lacks a column the audit reads")
-    flags = _audit_flags(conn) if workstream is None else _own_flags(conn, workstream)
+    runs = [r for r in check_records(histories) if workstream is None or r["workstream"] == workstream]
+    if workstream is None:
+        flags = _audit_flags(conn, runs)
+    elif runs:
+        flags = _kinds(audit_trail_on_conn(conn, workstream=workstream, runs=runs)["findings"])
+    else:
+        flags = _own_flags(conn, workstream)
     if not flags:
         return []
     public, slugs = redactor(path_prefixes(registered)), frozenset(registered)
     out = []
-    for raw in chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})", sorted(flags)):
-        row = row_to_dict(raw)
+    rows = [r for r in runs if r["id"] in flags]
+    rows.extend(row_to_dict(raw) for raw in chunked_in_query(
+        conn, "SELECT * FROM decisions WHERE id IN ({placeholders})", sorted(flags)))
+    for row in rows:
         item = dict(public(scrub_public(build_item(row, superseded_by=[], registered=slugs, flags=flags))))
         out.append({**item, "phase": _opt(row.get("phase")),
                     "is_override": is_override_row(row["decision"], row["evidence"]),
@@ -543,7 +554,7 @@ _ORDER = " ORDER BY ts DESC, id DESC"
 def plan_histories() -> dict[str, list[events.Event]]:
     try:
         from ..ledger.changes import CHANGE_EVENTS
-        return events.histories(CHANGE_EVENTS)
+        return events.histories((*CHANGE_EVENTS, "observation.recorded"))
     except events.LedgerUnavailable as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
@@ -864,20 +875,23 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
     query = _resolve_repo(query, registered)
     slugs, public = frozenset(registered), redactor(path_prefixes(registered))
     try:
-        histories = events.histories(("decision.asked", "round.opened"))
+        histories = events.histories(("decision.asked", "round.opened", "observation.recorded"))
         rows = _answers(slugs, public, histories)
         rounds = recorded_rounds(histories.values())
-        for row in review_rows(rounds.values()):
-            item = build_item(row, superseded_by=[], registered=slugs, flags={})
-            rows.append(((row["ts"], row["id"]), public(scrub_public({**item, "label": row["why"]}))))
+        runs = check_records(histories)
+        flags: dict[str, list[str]] = {}
         with open_trail() as conn:
             if conn is not None and has_table(conn, "decisions"):
                 with read_trail_snapshot(conn):
                     where, params = _prefilter(query, trail.workstream_column(conn, "decisions"))
+                    flags = _audit_flags(conn, runs)
                     stored = _items(conn, "SELECT * FROM decisions" + where + _ORDER, params,
-                                    sup=_superseded_map(conn), registered=slugs, flags=_audit_flags(conn),
+                                    sup=_superseded_map(conn), registered=slugs, flags=flags,
                                     public=public, preset=query.preset)
                     rows.extend(pair for pair in stored if pair[1]["code"] != "spawn_verify")
+        for row in [*review_rows(rounds.values()), *runs]:
+            item = build_item(row, superseded_by=[], registered=slugs, flags=flags)
+            rows.append(((row["ts"], row["id"]), public(scrub_public({**item, "label": row["why"]}))))
         items, next_cursor, has_more = page(sorted(rows, reverse=True), query)
     except (sqlite3.Error, OSError, events.LedgerUnavailable) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
@@ -894,10 +908,17 @@ def load_item(decision_id: str, registered: Mapping[str, Mapping[str, Any]]) -> 
             if conn is None or not has_table(conn, "decisions"):
                 return None
             with read_trail_snapshot(conn):
+                if decision_id.startswith("e_"):
+                    runs = check_records()
+                    row = next((r for r in runs if r["id"] == decision_id), None)
+                    if row is None:
+                        return None
+                    item = build_item(row, superseded_by=[], registered=frozenset(registered), flags=_audit_flags(conn, runs))
+                    return dict(redactor(path_prefixes(registered))(scrub_public({**item, "label": row["why"]})))
                 found = list(_items(conn, "SELECT * FROM decisions WHERE id = ?", (decision_id,),
                                     sup=_superseded_map(conn), registered=frozenset(registered),
                                     flags=_audit_flags(conn), public=redactor(path_prefixes(registered))))
-    except (sqlite3.Error, OSError) as exc:
+    except (sqlite3.Error, OSError, events.LedgerUnavailable) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return found[0][1] if found else None
 

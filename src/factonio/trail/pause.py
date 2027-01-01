@@ -27,8 +27,12 @@ def _require_store(path: Path, *, write_probe: bool = False) -> None:
 
 def known_on(conn: sqlite3.Connection, names: list[str]) -> set[str]:
     col = workstream_column(conn, "decisions")
-    return {str(r[0]) for r in conn.execute(f"SELECT DISTINCT {col} FROM decisions WHERE {col} IN "
-                                           "(SELECT value FROM json_each(?))", (json.dumps(names),))}
+    from .store import facade
+    known = {str(r[0]) for r in conn.execute(f"SELECT DISTINCT {col} FROM decisions WHERE {col} IN "
+                                            "(SELECT value FROM json_each(?))", (json.dumps(names),))}
+    if missing := set(names) - known:
+        known.update(missing & facade()._checked_streams())
+    return known
 
 
 def origin_board_on(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[str], bool]:
@@ -54,8 +58,8 @@ def read_known(workstream: str, read: Callable[[sqlite3.Connection], T], *, db_p
 
 def repo_slug(workstream: str) -> str:
     """The Workstream's repository from its start entry; refuse when the Trail is unreadable."""
-    from .decisions import workstream_repos_on_conn
-    return read_known(workstream, lambda conn: workstream_repos_on_conn(conn, [workstream]).get(workstream, ""))
+    from .store import facade
+    return read_known(workstream, lambda conn: facade().workstream_repos_on_conn(conn, [workstream]).get(workstream, ""))
 
 
 def require_writable(workstream: Optional[str] = None, *, db_path: Optional[Path] = None) -> None:

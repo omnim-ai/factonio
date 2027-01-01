@@ -16,14 +16,13 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
 )
 from ..foundation.validators import FULL_SHA_RE
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..metrics.card_scope import without_replaced_attempts
 from ..metrics.cards import load_card_parents
 from ..verification.merge_only import repair_cards
 from .. import ledger
 from ..verification.retry_charges import RetryRecords
 from .retry_limit import RetryInputs
-from .watermark import enrich, has_table, trail_db_exists
+from .watermark import has_table
 
 _RUN_FIELDS = ("started_at", "ended_at", "outcome", "head_sha", "block_kind", "id",
                "unreadable")
@@ -85,24 +84,6 @@ def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict
 
 
 
-_RETRY_ROWS = MECHANICAL_VERIFY_DECISIONS
-
-
-def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Optional[dict[str, list[dict[str, Any]]]]:
-    """Each workstream's Mechanical Verification rows in Decision Trail append order (what
-    `guard_retry_limit` reads); ``None`` when a `trail.db` exists but could not be opened (unknown, never empty)."""
-    if conn is None or not has_table(conn, "decisions"):
-        return None if conn is not None or trail_db_exists(trail.trail_db_path()) else {n: [] for n in names}
-    col = trail.workstream_column(conn, "decisions")
-    rows = enrich(conn, chunked_in_query(conn, f"SELECT * FROM decisions WHERE {col} IN ({{placeholders}}) AND decision "
-                                         f"IN ({', '.join('?' for _ in _RETRY_ROWS)}) ORDER BY rowid", list(names),
-                                         suffix_params=_RETRY_ROWS))
-    out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
-    for row in rows:
-        out.setdefault(str(row.get("workstream")), []).append(row)
-    return out
-
-
 RetryRepo = tuple[Optional[dict[str, Any]], Optional[int], Optional[str]]  # registry entry, max_retries, mode
 _NO_REPO: RetryRepo = (None, None, None)
 
@@ -120,7 +101,8 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
 
     shortcut: a workstream at its limit re-parses its Card headers here (the Thread Card read already cut them once);
     share that read's header memo if limit-reaching workstreams ever dominate a scope."""
-    rows = _retry_trail(tconn, names)
+    from ..ledger import checks
+    rows = {n: checks.summaries(histories.get(n, [])) for n in names}
     bound = {n: sum(len(g.ordinary) for g in records.units(n).values()) for n in names}
     for rerun in records.reruns or ():
         bound[str(rerun["workstream"])] = bound.get(str(rerun["workstream"]), 0) + 1

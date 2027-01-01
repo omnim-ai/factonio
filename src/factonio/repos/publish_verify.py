@@ -15,7 +15,7 @@ from ..harness.journey_receipt import (
 )
 from ..ledger import read
 from ..ledger.reviews import accepted, review_acceptance_id
-from ..trail.change_receipts import latest_mechanical_verify_receipts, mechanical_verify_rows
+from ..ledger import checks, LedgerUnavailable
 from ..verification.formal import validate_mechanical_verify_receipt
 from ..verification.land_gate import VerifyOutcome, held_refusal
 from ..verification.merge_only import freshness_problem
@@ -110,7 +110,7 @@ def _unit_outcome(found: LandingRound, repo: str, change: int | str, head: str |
                    if src.get(k) is not None and not isinstance(src[k], Mapping)})
     return replace(_mechanical_verify_hold(outcome, repo, change, live_head=head, base_branch=base, refs=refs,
                                            linked_branch=data["branch"] if found.linked else None,
-                                           workstreams=(review.opened.stream,)), round_id=data["round_id"])
+                                           stream=review.opened.stream, unit=data["unit"]), round_id=data["round_id"])
 
 
 def verify_state_refusal(
@@ -156,47 +156,35 @@ def exact_head_proof(full_repo: str, change_id: Any, outcome: VerifyOutcome, *, 
     return exact_verified_head(pinned, countersigned=False, head_sha=proven, allow_patch_continuity=False)
 
 
-_RECEIPT_REF_KEYS = ("mechanical_verify_decision_id", "phase_3a_decision_id", "mechanical_verify_receipt")
+_RECEIPT_REF_KEYS = ("mechanical_verify_decision_id", "mechanical_verify_receipt")
 
 
-def _receipt_integrity(full_repo: str, change_id: Any, heads: Sequence[str], base_branch: Optional[str],
-                       refs: Sequence[str], workstreams: Sequence[str]) -> Optional[str]:
-    found = mechanical_verify_rows(refs, repo=full_repo, workstreams=workstreams)
-    if found is None:
-        raise OSError("the Mechanical Verification receipts could not be read")
-    referenced, unreadable = found
-    if unreadable:
-        return f"Mechanical Verification receipt(s) {', '.join(sorted(unreadable))} have unreadable evidence"
-    target: dict[str, Any] = {"branch": change_id} if isinstance(change_id, str) else {"pr_number": change_id}
-    mode = "local" if isinstance(change_id, str) else "pr"
+def _receipt_problem(repo: str, targets: Sequence[Any], heads: Sequence[str], base: str | None,
+                     refs: Sequence[str], stream: str, unit: str | None) -> str | None:
+    runs = checks.all_runs()
+    referenced = {event.id: event for event in runs if event.stream == stream and event.data["unit"] == unit}
+
+    def passes(receipt: dict[str, Any], change: Any, head: str) -> bool:
+        local = isinstance(change, str)
+        return str(receipt.get("repo")).lower() == repo.lower() and validate_mechanical_verify_receipt(
+            receipt, target_mode="local" if local else "pr", head_sha=head, base_branch=base,
+            branch=change if local else None, pr_number=None if local else change)[0]
+
     for ref in refs:
-        row = referenced.get(ref)
-        if row is None or row["evidence"] is None or row.get("is_superseded") is not False or not any(
-                validate_mechanical_verify_receipt(row["evidence"], target_mode=mode, head_sha=head,
-                                                   base_branch=base_branch, **target)[0] for head in heads):
-            return "a Mechanical Verification receipt the round references is missing, superseded or not passing"
-    return None
-
-
-def _failing_receipt(full_repo: str, change_id: Any, head: str, base_branch: Optional[str]) -> Optional[str]:
-    target: dict[str, Any] = {"branch": change_id} if isinstance(change_id, str) else {"pr_number": change_id}
-    mode = "local" if isinstance(change_id, str) else "pr"
-    try:
-        rows = latest_mechanical_verify_receipts(full_repo, change_id, head)
-    except ValueError:
-        rows = None
-    if rows is None:
-        raise OSError(f"the Mechanical Verification receipts at {head[:12]} could not be read")
-    for row in rows:
-        if row.get("is_superseded") is not False or not validate_mechanical_verify_receipt(
-                row["evidence"], target_mode=mode, head_sha=head, base_branch=base_branch, **target)[0]:
-            return f"the latest Mechanical Verification receipt {row['id']} at {head[:12]} does not pass"
+        event = referenced.get(ref)
+        if not event or not any(passes(event.data["receipt"], targets[-1], head) for head in heads):
+            return "a Mechanical Verification receipt the round references is missing or not passing"
+    for target in targets:
+        for head in heads:
+            for run in checks.latest(runs, repo, target, head).values():
+                if not passes(run.data["receipt"], target, head):
+                    return f"the latest Mechanical Verification receipt {run.id} at {head[:12]} does not pass"
     return None
 
 
 def _mechanical_verify_hold(
     outcome: VerifyOutcome, full_repo: str, change_id: Any, *, linked_branch: str | None = None, live_head: Optional[str], base_branch: Optional[str],
-    refs: Sequence[str] = (), workstreams: Sequence[str] = (),
+    refs: Sequence[str], stream: str, unit: str | None,
 ) -> VerifyOutcome:
     if not outcome.countersignable:
         return outcome
@@ -204,11 +192,9 @@ def _mechanical_verify_hold(
     targets = (change_id, linked_branch) if linked_branch else (change_id,)
     result = VerifyOutcome
     try:
-        integrity = _receipt_integrity(full_repo, linked_branch or change_id, heads, base_branch, refs, workstreams)
-        failures = [_failing_receipt(full_repo, target, head, base_branch) for target in targets for head in heads]
-        why = integrity or next(filter(None, failures), None)
-    except OSError as exc:
-        why, result = str(exc), VerificationUnavailable
+        why = _receipt_problem(full_repo, targets, heads, base_branch, refs, stream, unit)
+    except LedgerUnavailable:
+        why, result = "the Mechanical Verification receipts could not be read", VerificationUnavailable
     if why is None:
         return outcome
     return result(outcome.refusal, hold=f"A countersign never covers a Mechanical Verification failure: {why}",
@@ -247,15 +233,17 @@ def _current_base_commit(local: bool, base_branch: Optional[str], cwd: Optional[
 def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any], base_branch: Optional[str],
                             cwd: Optional[Path]) -> Optional[str]:
     journey: list[dict[str, Any]] = []
-    for head in dict.fromkeys(str(h).lower() for h in heads if is_full_sha(h)):
-        try:
-            rows = latest_mechanical_verify_receipts(
-                full_repo, change_id, head, only=lambda ev: is_journey_receipt(ev) or claims_acceptance(ev))
-        except ValueError:
-            rows = None
-        if rows is None:
-            return f"the Mechanical Verification receipts at {head[:12]} could not be read"
-        journey += rows
+    valid_heads = list(dict.fromkeys(str(h).lower() for h in heads if is_full_sha(h)))
+    if not valid_heads:
+        return None
+    try:
+        runs = checks.all_runs()
+    except (LedgerUnavailable, ValueError):
+        return f"the Mechanical Verification receipts at {valid_heads[0][:12]} could not be read"
+    for head in valid_heads:
+        latest = checks.latest(runs, full_repo, change_id, head,
+                               only=lambda ev: is_journey_receipt(ev) or claims_acceptance(ev))
+        journey.extend(checks.summary(e) for e in latest.values())
     if not journey:
         return None
     base = _current_base_commit(isinstance(change_id, str), base_branch, cwd)

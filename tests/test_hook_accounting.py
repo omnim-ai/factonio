@@ -560,9 +560,10 @@ class TestRecordedReads(unittest.TestCase):
         from tests._env import isolated_hermes_home
 
         with isolated_hermes_home():
-            trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify", why="x",
-                               evidence={**_receipt(), **fields}, result="fail")
-            gate, = trail.mechanical_verify_from_trail(["t1"])["t1"]
+            from tests._repo_fixtures import seed_checks
+            seed_checks("t1", {**_receipt(), **fields})
+            from factonio import ledger
+            gate, = trail.check_summaries(["t1"], histories={"t1": ledger.read("t1")})["t1"]
             return gate
 
     def test_a_required_result_missing_from_an_older_inventory_counts_on_both_reads(self) -> None:
@@ -611,7 +612,6 @@ class TestRecordedReads(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         from dashboard import plugin_api
-        from factonio import trail
         from tests._env import isolated_hermes_home
         from tests.test_merged_pr_unit_settlement import _insert_cards
 
@@ -628,14 +628,14 @@ class TestRecordedReads(unittest.TestCase):
             _insert_cards(home / "kanban.db", "case", [{
                 "id": "t_build", "title": "[build] Fixture", "status": "done", "skill": "factonio:build", "offset": 1,
                 "body": "- Repository: `acme/demo`", "meta": {"repo": "acme/demo", "pr_number": 8, "head_sha": sha}}])
-            row = trail.log_decision("mechanical_verify", workstream="case", repo_slug="acme-demo", phase="verify",
-                                     why="x", evidence=evidence, result="fail")
-            stored = trail.query_decisions(workstream="case")
+            from tests._repo_fixtures import seed_checks, _trail_rows
+            row = seed_checks("case", evidence, repo_slug="acme-demo", why="x")
+            stored = _trail_rows("mechanical_verify", "case")
             self.assertEqual([d["id"] for d in stored], [row["id"]])
             cards, detail = client.get("/cards?workstream=case"), client.get("/v2/workstreams/case")
             self.assertEqual((cards.status_code, detail.status_code), (200, 200))
             self.assertNotIn("private", cards.text + detail.text)
-            self.assertEqual(trail.query_decisions(workstream="case"), stored)
+            self.assertEqual(_trail_rows("mechanical_verify", "case"), stored)
         gate, = cards.json()["workstreams"]["case"]["mechanical_verifications"]
         unit, = detail.json()["units"]
         run = unit["rounds"][0]["mechanical"]
@@ -712,8 +712,8 @@ class TestRecordedReads(unittest.TestCase):
                     "hook_results": [{**_done(False, CUSTOM, "lint"), "output_excerpt": "see old/raw"}],
                     "journey_results": [{"id": "open", "hook": "perf/open"}]}
         with isolated_hermes_home(stores=True):
-            row = trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify", why="x",
-                                     evidence=evidence, result="fail")
+            from tests._repo_fixtures import seed_checks
+            row = seed_checks("t1", evidence, why="x")
             stored = trail.get_decision(row["id"])
             for path in ("/trail?workstream=t1", f"/trail/{row['id']}", "/v2/trail?workstream=t1"):
                 with self.subTest(path=path):

@@ -523,6 +523,12 @@ def complete_define(stream: str, card: str, *, example: bool = False, seeded: di
     _complete(card, None, **meta)
 
 
+def seed_checks(workstream: str, evidence: dict[str, Any], *, repo_slug: str = "acme-sample", card_id: str = "",
+                why: str = "Mechanical Verification") -> dict[str, Any]:
+    from factonio.ledger import checks
+    return checks.summary(checks.record(workstream, evidence, slug=repo_slug, card=card_id, why=why))
+
+
 def seed_plan(stream: str, draft: dict[str, Any], *, repository: str = "acme/api", card: str = "t_def") -> Path:
     """Record a historic Define handoff and return the kept Specification for failed-read cases."""
     from factonio import ledger
@@ -904,6 +910,9 @@ def _task_count() -> int:
 def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
     from factonio.trail import query_decisions
 
+    if decision == "mechanical_verify":
+        from factonio.ledger import checks
+        return [checks.summary(e) for e in reversed(checks.all_runs()) if workstream is None or e.stream == workstream]
     if decision == "land_change":
         from factonio.ledger.landings import landings
         return [r for r in landings() if workstream is None or r["workstream"] == workstream]

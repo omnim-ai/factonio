@@ -93,7 +93,7 @@ LEGACY_REEXPORTS = {
     ),
     "summaries": ("enqueue_best_effort", "stable_unit_key", "unit_entity_key"),
     "trail": (
-        "LiveCheckTracker", "contains_holdout_reference", "find_mechanical_verify_receipt", "log_decision",
+        "LiveCheckTracker", "contains_holdout_reference", "log_decision",
         "query_decisions", "recall_decisions", "record_transition", "render_recall_markdown", "scrub_public",
     ),
     "foundation.validators": (
@@ -139,11 +139,11 @@ class TestFacadeSurface(unittest.TestCase):
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
         self.assertEqual(len(PUBLIC), 30)
-        self.assertEqual(len(reexports), 82)  # Card-derived roster and verdict helpers are no longer public.
+        self.assertEqual(len(reexports), 81)  # The Trail receipt lookup is gone.
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 128)
+        self.assertEqual(len(orchestrator.__all__), 127)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name

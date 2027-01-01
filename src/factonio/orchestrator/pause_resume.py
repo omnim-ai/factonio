@@ -30,8 +30,9 @@ from ..foundation.store_kanban import (
     owner_action,
     resolve_kanban_db_path,
 )
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, RESUME_WORKSTREAM_DECISION, StateUnknown
-from ..trail import decision_seq, query_decisions_in_append_order, specialist_reruns
+from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, StateUnknown
+from ..ledger import checks, read
+from ..trail import decision_seq, specialist_reruns
 from ..trail.pause import require_writable
 from ..trail.store import iso, store_errors
 from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug
@@ -151,9 +152,8 @@ def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[li
 
 
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
-    """Every Mechanical Verification result of ``workstream`` in Decision Trail append order (oldest first), with the
-    target, head and Unit it checked (`mv_failed_keys` keeps the newest per identity)."""
-    rows = query_decisions_in_append_order((MECHANICAL_VERIFY_DECISION,), workstream=workstream)
+    """Results in ledger order; `mv_failed_keys` keeps the newest per identity."""
+    rows = checks.summaries(read(workstream))
     return [{"repo": canonical_repo(row_evidence(r).get("repo") or r.get("repo_slug"), repo),
              "branch": row_evidence(r).get("branch"), "pr_number": row_evidence(r).get("pr_number"),
              "unit": row_evidence(r).get("unit"), "head_sha": row_evidence(r).get("head_sha"), "result": r.get("result")}

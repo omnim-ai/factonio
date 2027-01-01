@@ -1082,7 +1082,7 @@ Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https:
 | `otlp_file_path` | absolute path (default `<root HERMES_HOME>/plugin-data/factonio/traces/factory-traces.jsonl`) | JSONL file sink; an invalid stored value disables the file sink |
 
 - Each decision row actually written to `trail.db` for a Workstream (one request's run) emits one self-contained payload. An idempotent replay or an existing row emits nothing.
-- So does each `kanban_task_completed`, `kanban_task_blocked` and non-clean `on_kanban_worker_exited` event of a `factonio` Card with a Workstream. A `mechanical_verify` decision carries one span per hook.
+- So does each `kanban_task_completed`, `kanban_task_blocked` and non-clean `on_kanban_worker_exited` event of a `factonio` Card with a Workstream. A record of the project's checks carries one span per hook.
 - Spans carry metadata only (ids, phases, results, model/provider, Change id, head SHA), never a decision's `why`, evidence, prompts, diffs or Card titles / bodies.
 - File sink: one `\n`-terminated JSON line per payload, appended under an exclusive `flock` with `O_APPEND`. Missing parent directories are created `0700` and the file `0600`.
 - A symlinked or non-regular final path component is refused (skipped with a warning), never written through.
@@ -1093,9 +1093,9 @@ Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https:
 - The format is W3C Baggage `key=value,key2=value2`: members trimmed, `;` properties ignored, values percent-decoded as UTF-8.
 - A member with an invalid key, a bad percent-escape, a control character, or a reserved header (`content-type`, `content-encoding`, `content-length`, `host`, `transfer-encoding`) is dropped with a warning naming the key only.
 - **Compression:** `Content-Encoding: gzip` when `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION`, else `OTEL_EXPORTER_OTLP_COMPRESSION`, is `gzip`. Anything else sends uncompressed.
-- `hermes factonio trail export-otlp` works whatever `otlp_export` is, and only reads `trail.db` and `kanban.db` (corrupt store: exit 1, nothing written or sent).
+- `hermes factonio trail export-otlp` works whatever `otlp_export` is, and only reads the ledger, `trail.db` and `kanban.db` (corrupt store: exit 1, nothing written or sent).
 - Each Workstream (sorted by slug, narrowed by `--workstream` / `--repo`) becomes one byte-stable trace line, with ids matching the live export.
-- The trace has a root span per Workstream, every Card (archived included) as its child, each `mechanical_verify` decision under its Card (else the root) with hook children, and decisions as span events. Blank-Workstream decisions are skipped.
+- The trace has a root span per Workstream, every Card (archived included) as its child, each record of the project's checks under its Card (else the root) with hook children, and decisions as span events. Blank-Workstream decisions are skipped.
 - `--out PATH` atomically replaces `PATH` (`0600`, existing parent), refusing a directory or symlink target, a trailing `/` or a control character.
 - `--send` (owner only) POSTs each line to the configured `otlp_endpoint` with the headers and compression above, a 10 s timeout and no redirects. It exits 1 when any POST fails or no valid endpoint is set.
 

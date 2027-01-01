@@ -962,7 +962,11 @@ class TestRecordedRuns(unittest.TestCase):
             return str(log("spawn_verify", name, unit="u1", verify_code_task_id=card, mechanical_verify_decision_id=receipt, **evidence)["id"])
 
         self.enterContext(isolated_hermes_home(stores=True))
-        run, foreign, elsewhere = (log("mechanical_verify", name, unit=unit)["id"] for name, unit in ((sr.WS, "u1"), (sr.WS, "u2"), ("other", "u1")))
+        from factonio import ledger
+        from tests._repo_fixtures import seed_checks
+        run, foreign, elsewhere = (seed_checks(name, {"unit": unit, "status": "pass"}, repo_slug="acme-svc")["id"]
+                                  for name, unit in ((sr.WS, "u1"), (sr.WS, "u2"), ("other", "u1")))
+        histories = ledger.histories("observation.recorded")
         lanes = [{"verify_code_task_id": "t_c1", "verify_behavior_task_id": None}, {"verify_code_task_id": "t_c2"}, "x", {"verify_behavior_task_id": "t_b"}]
         rounds = [verify(run, "t_c1", panel_lanes=lanes), *(verify(receipt, "t_no", panel_lanes=1) for receipt in (foreign, elsewhere, "d_gone", None))]
         other = verify(elsewhere, "t_o", "other")
@@ -973,9 +977,9 @@ class TestRecordedRuns(unittest.TestCase):
         self.addCleanup(conn.close)
         self.addCleanup(empty.close)
         mine = dict.fromkeys(("t_c1", "t_c2", "t_b"), run)
-        self.assertEqual(round_links_on(conn, [sr.WS]), (dict.fromkeys(rounds, "t_b1"), mine, asked))
-        self.assertEqual(round_links_on(conn, [sr.WS, "other"])[:2], (dict.fromkeys((*rounds, other), "t_b1"), {**mine, "t_o": elsewhere}))
-        self.assertEqual((round_links_on(None, [sr.WS]), round_links_on(empty, [sr.WS])), (NO_LINKS, NO_LINKS))
+        self.assertEqual(round_links_on(conn, [sr.WS], histories), (dict.fromkeys(rounds, "t_b1"), mine, asked))
+        self.assertEqual(round_links_on(conn, [sr.WS, "other"], histories)[:2], (dict.fromkeys((*rounds, other), "t_b1"), {**mine, "t_o": elsewhere}))
+        self.assertEqual((round_links_on(None, [sr.WS], histories), round_links_on(empty, [sr.WS], histories)), (NO_LINKS, NO_LINKS))
 
     def test_nothing_that_ends_after_a_reviewer_rerun_puts_a_result_in_the_past_box(self):
         for late, wait in (("checks", 0.0), ("checks", 1.1), ("sdk", 0.0), ("sdk", 1.1)):

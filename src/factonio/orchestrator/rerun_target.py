@@ -12,10 +12,11 @@ from ..foundation.ports import ChangeBase
 from ..repos.forge import FORGE_ERRORS, entry_checkout, inspect_forge_change_base, repo_forge, repo_identity
 from ..repos.git_ops import is_local_only_repo, merge_base
 from ..repos.roster_index import repo_spellings
-from ..trail import get_decision, scrub_public
+from ..ledger import checks
+from ..trail import scrub_public
 from ..verification.rerun_proof import landing_problem, published_as, published_problem, receipt_problem
 from ..verification.specialist_rerun import FULL_VERIFY
-from .mechanical_verify import canonical_receipt, git_ok, mv_base_ref, mv_journey_errors
+from .mechanical_verify import git_ok, mv_base_ref, mv_journey_errors
 from .verify_identity import commit_of, pin_review_base
 
 Row = Mapping[str, Any]
@@ -118,11 +119,11 @@ def governing_receipt(repo: Row, binding: Row) -> dict[str, Any]:
     """The round's own Mechanical Verification receipt as the gate its Cards render, still valid for its exact target;
     ``ValueError`` otherwise. A newer receipt is never used in its place."""
     did, target = binding["mechanical_verify_decision_id"], binding["target"]
-    row = None if did is None else get_decision(did)
+    row = next((checks.summary(e) for e in checks.all_runs() if e.id == did), None)
     if (problem := receipt_problem(did, row, binding)) is not None or row is None:
         raise ValueError(problem)
     mode, raw = "local" if "branch" in target else "pr", row["evidence"]
     at = {"target_mode": mode, "head_sha": binding["head_sha"], "base_branch": binding["base_branch"]}
     if mv_journey_errors({**at, "path": str(repo["path"]), "local": mode == "local", "full_repo": str(repo["repo"])}, raw):
         raise ValueError(f"this round's Mechanical Verification receipt {did} is no longer valid; {FULL_VERIFY}")
-    return {"status": "pass", "decision_id": did, "receipt": canonical_receipt(raw)}
+    return {"status": "pass", "decision_id": did, "receipt": raw}

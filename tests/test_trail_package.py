@@ -36,8 +36,8 @@ LEGACY_PUBLIC = (
     "PLUGIN_ID", "WORKSTREAM_MODES", "get_root_hermes_home_path", "normalize_repo",
 )
 # Public names added after the package split.
-ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechanical_verify_from_trail",
-                "find_mechanical_verify_receipt", "LiveCheckTracker", "merge_live_gates", "read_live_check_progress",
+ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "check_summaries",
+                "LiveCheckTracker", "merge_live_gates", "read_live_check_progress",
                 "RESERVED_SYSTEM_DECISIONS", "validate_user_decision", "workstream_column",
                 "governing_decisions_from_trail", "query_decisions_by_name", "DecisionNotFoundError",
                 "IdempotencyConflictError", "log_decision_idempotent", "trail_writable", "MAX_GATE_CHECKS",
@@ -45,7 +45,7 @@ ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechani
                 "public_gate_snapshot", "read_gate_snapshot", "read_gate_snapshots_for_targets", "write_gate_snapshot",
                 "published_changes_from_trail", "log_decision_once", "gate_snapshots_dir",
                 "read_trail_snapshot", "gate_snapshot_tokens", "workstream_closure_marks_from_trail",
-                "new_decision_id", "receipt_history_from_trail",
+                "new_decision_id",
                 "decision_seq", "keyed_decision", "rerun_rounds", "specialist_reruns", "specialist_reruns_on", "merge_only_card_ids", "merge_only_rows", "merge_only_rows_on")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
