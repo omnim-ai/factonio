@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Generator, Iterator, Mapping, Optional, Sequence
 
-from ..config.config import get_root_hermes_home_path, read_plugin_settings_strict, resolve_repo_slug, save_settings
+from ..config.config import get_root_hermes_home_path, read_plugin_settings_strict, resolve_repo_slug, save_settings, settings_lock
 from ..foundation.vocabulary import PLUGIN_ID
 
 if TYPE_CHECKING:
@@ -147,7 +147,42 @@ def telemetry_updates(*, export: Optional[str] = None, endpoint: Optional[str] =
 
 
 def save_telemetry(updates: Mapping[str, Any]) -> None:
-    save_settings(updates)
+    # Pin a host-configured start before rewriting the file, even on the first endpoint correction.
+    try:
+        with settings_lock():
+            if updates.get("otlp_export") not in ("off", "file"):
+                _http_start(current_settings())
+            save_settings(updates)
+            _http_start(current_settings())
+    except OSError as exc:
+        raise ValueError("Could not save trace settings. Check the permissions on config.yaml and the trace receipts.") from exc
+
+
+def _http_start(settings: OtlpSettings) -> int | None:
+    """One boundary per HTTP opt-in, shared across URLs. A host edit is observed on the first turn."""
+    path = Path(default_file_path()).with_name("http.start")
+    enabled = settings.export in ("http", "both")
+    if settings.export_source == "invalid" or not enabled and not path.exists():
+        return None
+    with _locked(str(path)) as fd:
+        raw = os.read(fd, 32)
+        if raw and not re.fullmatch(rb"[1-9][0-9]{0,19}\n", raw):
+            raise ValueError("Cannot read the start of HTTP trace export. Check the trace receipts.")
+        if current_settings() != settings:
+            raise OSError("Trace settings changed")
+        if not enabled:
+            if raw:
+                os.ftruncate(fd, 0)
+                os.fsync(fd)
+            return None
+        if raw:
+            return int(raw)
+        stamp = config_path().stat().st_ctime_ns
+        boundary = f"{stamp}\n".encode()
+        if os.write(fd, boundary) != len(boundary):
+            raise OSError("Incomplete HTTP export start")
+        os.fsync(fd)
+        return stamp
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -206,6 +241,13 @@ class _Reply:
     def __bool__(self) -> bool:
         return 200 <= self.status < 300
 
+    def refusal(self, key: str) -> str:
+        if self.status in _EVENT_ERRORS:
+            return f"The collector refused event {key} (HTTP {self.status}). Check the collector's limits."
+        if self.rejected:
+            return f"The collector refused {self.rejected} spans from event {key}. Check the collector's limits."
+        return ""
+
 
 def _rejected(response: http.client.HTTPResponse) -> int:
     # The receipt is the status line. Even an interrupted optional body cannot undo it.
@@ -237,9 +279,9 @@ def post_request(url: str, body: bytes, *, timeout: float, key: str | None = Non
             status = response.status
             if 200 <= status < 300:
                 return _Reply(status, _rejected(response))
-        if status in _PERMANENT:
-            logger.warning("The trace collector refused HTTP %d. Check the endpoint and its settings before sending again.", status)
-        else:
+        if status in _ENDPOINT_ERRORS:
+            logger.warning("The collector refused access (HTTP %d). Check its address and access settings.", status)
+        elif status not in _EVENT_ERRORS:
             _warn("http", f"The trace collector returned HTTP {status}. Check the collector before retrying.")
         return _Reply(status)
     except Exception:
@@ -413,7 +455,8 @@ def _http_receipts(fd: int) -> set[str]:
     return seen
 
 
-_PERMANENT = {400, 401, 403, 404, 413}
+_ENDPOINT_ERRORS = {401, 403, 404}
+_EVENT_ERRORS = {400, 413, 422}
 
 
 @dataclass
@@ -423,7 +466,7 @@ class _Retry:
     until: float = 0
 
     def failed(self, status: int) -> None:
-        if status in _PERMANENT:
+        if status in _ENDPOINT_ERRORS:
             self.until = float("inf")
         elif not status:
             self.delay = min(60, 2 * self.delay or 2)
@@ -435,7 +478,7 @@ _retry = _Retry(())
 
 def _deliver(path: str, items: Callable[[set[str]], Iterator[tuple[str, bytes]]], *,
              url: str | None = None, timeout: float = 0, retry: _Retry | None = None) -> dict[str, int]:
-    sent = failed = refused = 0
+    sent = failed = 0
     manual = url is not None and retry is None
     with _locked(path if url else path + ".ack", wait=not manual) as ack, (nullcontext() if url else _locked(path)) as trace:
         seen = _http_receipts(ack) if trace is None else _file_receipts(ack, trace)
@@ -443,17 +486,17 @@ def _deliver(path: str, items: Callable[[set[str]], Iterator[tuple[str, bytes]]]
         for key, body in pending:
             if key in seen:
                 continue
-            rejected = 0
+            refusal = ""
             if url:
                 reply = post_request(url, body, timeout=timeout, key=key)
-                if not reply:
+                refusal = reply.refusal(key)
+                if not reply and not refusal:
                     if retry:
                         retry.failed(reply.status)
                     failed += 1 + (sum(1 for _ in pending) if manual else 0)
                     break
                 if retry:
                     retry.delay = retry.until = 0
-                rejected = reply.rejected
             receipt = key
             if trace is not None:
                 _write_all(trace, body + b"\n")
@@ -462,11 +505,11 @@ def _deliver(path: str, items: Callable[[set[str]], Iterator[tuple[str, bytes]]]
             _write_all(ack, receipt.encode() + b"\n")
             os.fsync(ack)
             seen.add(key)
-            refused += rejected
-            failed += int(bool(rejected))
-            sent += int(not rejected)
-    if refused:
-        logger.warning("The collector rejected %d spans. Check its limits; these events will not be sent again.", refused)
+            if refusal:
+                logger.warning("%s This event will not be sent again.", refusal)
+                failed += 1
+            else:
+                sent += 1
     return {"sent": sent, "failed": failed}
 
 
@@ -501,56 +544,71 @@ def drain(*, http: bool | None = None) -> None:
     settings = current_settings()
     if http is not True and settings.file_enabled and settings.file_path:
         _live_delivery(settings.file_path, None, settings)
-    if http is not False and settings.http_enabled and settings.traces_url:
+    if http is False:
+        return
+    try:
+        version = _stat_token(config_path())
+        after = _http_start(settings)
+    except (OSError, ValueError):
+        _warn("start", "Cannot read the start of HTTP trace export. Check the trace receipts.")
+        return
+    if after is not None and version and settings.http_enabled and settings.traces_url:
         url = settings.traces_url
         path = _http_path(url)
         # Never retain authentication values. An environment change can repair a refusal.
-        destination = path, settings, hash(_env_headers()), _env_compression(), config_path().stat().st_ctime_ns
+        destination = path, settings, hash(_env_headers()), _env_compression(), after
         if _retry.destination != destination:
             _retry = _Retry(destination)
         if time.monotonic() >= _retry.until:
-            _live_delivery(path, url, settings, _retry)
+            _live_delivery(path, url, settings, _retry, after, version)
 
 
-def _live_delivery(path: str, url: str | None, settings: OtlpSettings, retry: _Retry | None = None) -> None:
+def _live_delivery(path: str, url: str | None, settings: OtlpSettings, retry: _Retry | None = None,
+                   after: int | None = None, version: tuple[Any, ...] | None = None) -> None:
     global _caught_up
     from .. import ledger
     from ..metrics.otlp import LIVE_HTTP_TIMEOUT_S
 
     def anchor(tip: str | None) -> tuple[Any, ...]:
-        return settings, tip, path, _stat_token(Path(path)), None if url else _stat_token(Path(path + ".ack"))
+        return settings, after, tip, path, _stat_token(Path(path)), None if url else _stat_token(Path(path + ".ack"))
 
     if _caught_up and _caught_up.get(bool(url)) == anchor(ledger.latest_id()):
         return
     damaged: set[str] = set()
     streams = ledger.histories(tuple(ledger.TYPES), damaged=damaged)
     tip = max((events[-1] for events in streams.values() if events), key=lambda e: e.seq, default=None)
-    if damaged:
-        _warn("damaged", "Some trace events are unreadable. Check the ledger backup before restoring it.")
-    if not tip:
-        return
     try:
-        after = config_path().stat().st_ctime_ns if url else None
-
         def items(seen: set[str]) -> Iterator[tuple[str, bytes]]:
             for name, events in streams.items():
                 try:
-                    yield from _live_items(events, seen, settings, after)
+                    yield from _live_items(events, seen, settings, after, version)
                 except (ValueError, KeyError, TypeError, IndexError, AttributeError):
                     damaged.add(name)
-                    _warn("damaged", "Some trace events are unreadable. Check the ledger backup before restoring it.")
 
-        result = _deliver(path, items, url=url, timeout=LIVE_HTTP_TIMEOUT_S, retry=retry)
-        if not result["failed"] and not damaged:
-            _caught_up = {**(_caught_up or {}), bool(url): anchor(tip.id)}
+        if tip:
+            result = _deliver(path, items, url=url, timeout=LIVE_HTTP_TIMEOUT_S, retry=retry)
+            if not result["failed"] and not damaged:
+                _caught_up = {**(_caught_up or {}), bool(url): anchor(tip.id)}
     except (ValueError, KeyError, TypeError, IndexError, OSError):
         _warn("destination", "Trace delivery stopped. Check the export settings and file permissions.")
+    _warn_damaged(damaged)
 
 
-def _live_items(events: list[Event], seen: set[str], settings: OtlpSettings, after: int | None) -> Iterator[tuple[str, bytes]]:
+def _warn_damaged(damaged: set[str]) -> None:
+    from ..ledger.events import check_stream
+    for name in damaged:
+        try:
+            check_stream(name)
+        except ValueError:
+            name = "an unknown Workstream"
+        _warn(f"damaged:{name}", f"Cannot export events for {name}. Check your ledger backups before restoring one.")
+
+
+def _live_items(events: list[Event], seen: set[str], settings: OtlpSettings, after: int | None,
+                version: tuple[Any, ...] | None) -> Iterator[tuple[str, bytes]]:
     from ..metrics.otlp import encode_export_request, encode_line, event_groups
     for key, spans in event_groups(events, seen, after_ns=after):
-        if current_settings() != settings or after is not None and config_path().stat().st_ctime_ns != after:
+        if current_settings() != settings or version and _stat_token(config_path()) != version:
             raise OSError("Trace settings changed")
         request = encode_export_request(spans, service_version=service_version())
         yield key, encode_line(request).encode()
@@ -581,6 +639,11 @@ def _write_files() -> None:
 def schedule_export(**kwargs: Any) -> None:
     global _SENDER, _file_pending, _file_running
     settings = current_settings()
+    # Observe a host edit even if the address isn't usable yet, or export just stopped.
+    observe = settings.export in ("http", "both")
+    if not observe:
+        with suppress(OSError):
+            observe = Path(default_file_path()).with_name("http.start").stat().st_size > 0
     with _LOCK:
         if settings.file_enabled:
             # A tick during a write may already have new events, even before the writer exits.
@@ -588,7 +651,7 @@ def schedule_export(**kwargs: Any) -> None:
             if not _file_running:
                 threading.Thread(target=_write_files, name="factonio-otlp-file", daemon=True).start()
                 _file_running = True
-        if settings.http_enabled and (_SENDER is None or not _SENDER.is_alive()):
+        if observe and (_SENDER is None or not _SENDER.is_alive()):
             _SENDER = threading.Thread(target=_background, args=(True,), name="factonio-otlp-sender", daemon=True)
             _SENDER.start()
 

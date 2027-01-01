@@ -916,6 +916,10 @@ def handle_cli(args: Any, plugin_dir: Path) -> None:
     except StateUnknown as exc:  # every command's state_unknown refusal: ok false, blocked_by, exit 1
         if exc.workstream is None:
             exc.workstream = getattr(args, "workstream", None)
+        if not as_json and args.factonio_cmd in ("resume", "status", "trail"):
+            record = exc.__cause__ or exc  # resume wraps the ledger error in a board refusal
+            if getattr(record, "damaged", False) and getattr(record, "workstream", None):
+                emit_error_and_exit(str(record).removeprefix("state_unknown: "), False)
         emit_error_and_exit(exc, as_json)
 
 

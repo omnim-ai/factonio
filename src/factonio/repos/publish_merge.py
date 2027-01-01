@@ -279,7 +279,7 @@ def _pin_checked_change(d: Row, r: Row, entry: Row) -> None:
     d.update(head=r["head_sha"], base=r["base_branch"], branch=r["head_branch"], base_sha=_base(entry, gate),
              source=gate.get("head_repository"), workstream=r.get("workstream") or d["workstream"])
     if any(ledger.events.stored_text(name, "system") != name for name in (d["base"], d["branch"]) if name):
-        raise ValueError("A branch name contains private text that cannot be recorded. Rename the branch before landing.")
+        raise ValueError(f"Cannot land: {ledger.events.private_location({'target branch': d['base'], 'source branch': d['branch']})}. Rename that branch first.")
     if d["agent"]:
         if not d["branch"] or any(c in d["branch"] + d["base"] for c in "\r\n\t"):
             raise ValueError("The source and target branches cannot be read.")
@@ -395,16 +395,14 @@ _MERGE_REFUSALS = (
 )
 
 
-def _merge_refused(code: int, reply: str) -> bool:
-    from .publish_rules import failed_cause
+def _merge_refused(code: int, reply: str, *, repeats: int = 1) -> bool:
+    from .publish_rules import merge_failure
 
     text = " ".join(reply.lower().split())
-    if "(mergepullrequest." in text or "timeout" in text:
-        return False  # a field below the mutation can fail even after the merge
-    cause, _ = failed_cause(code, reply)
-    if cause == "unknown":
-        return any(reason in text for reason in _MERGE_REFUSALS)
-    return cause in ("denied", "signed_out", "not_found", "rejected")  # a rate limit passes by itself
+    cause = merge_failure(code, reply)
+    if cause in ("uncertain", "rate_limited"):
+        return False
+    return repeats >= 3 or cause in ("denied", "signed_out", "not_found", "rejected") or any(reason in text for reason in _MERGE_REFUSALS)
 
 
 def _forge_text(reply: str) -> str:
@@ -475,11 +473,15 @@ class Landing:
         self.request, self.d = request, request.data
         self.result = dict(self.d["initial"])
         self.sent = False
+        self.queue_unknown = False
         self.prepared: Row = {}
+        self.reply: Row = {}
         for e in events:
             if e.cause == request.id and e.type == "observation.recorded":
                 if e.data["kind"] == "landing":
                     self.prepared = e.data
+                elif e.data["kind"] == "merge_reply":
+                    self.reply = e.data
                 elif e.data.get("progress", {}).get("queued"):
                     self.result.update(queued=True, ok=True)
 
@@ -546,11 +548,15 @@ class Landing:
         if live.get("baseRefName", d["base"]) != d["base"] or live.get("headRefName", d["branch"]) != d["branch"]:
             return self._stop("The pull request branches changed.")
         queued = self.sent or _github_queued(d, host)
+        self.queue_unknown = queued is None and bool(self.reply.get("uncertain"))
         if r["queued"] and queued is False:
             return self._stop("The pull request left the merge queue without landing. Check it and try landing again.")
         if queued or r["queued"]:
             r.update(ok=True, queued=True, state="OPEN", local_synced=False, local_sync_note="skipped: PR queued or not yet merged")
             return "wait"
+        if message := self.reply.get("refusal"):
+            r["forge_message"] = message
+            return self._stop(f"GitHub refused the merge: {message}\nFix the problem, then ask to land again.")
         return "merge"
 
     def look(self) -> str:
@@ -602,11 +608,18 @@ class Landing:
                            merged_base_branch=merge.base_branch, merge_commit_sha=merge.merge_sha)
         return "done"
 
-    def _remember(self, **facts: Any) -> None:
-        self.prepared = dict(kind="landing", **facts)
-        event = New("observation.recorded", "system", self.prepared, cause=self.request.id)
+    def _remember(self, kind: str = "landing", **facts: Any) -> None:
+        prior = self.prepared if kind == "landing" else self.reply
+        data = ledger.events.recorded(dict(kind=kind, **facts), "system")
+        if data == prior:
+            return
+        event = New("observation.recorded", "system", data, cause=self.request.id)
         if not ledger.append(self.request.stream, lambda history: [event] if self.request in ledger.outstanding(history) else []):
             raise StateUnknown("The action is no longer outstanding.")
+        if kind == "landing":
+            self.prepared = data
+        else:
+            self.reply = data
 
     def _update(self, base: str, commit: str) -> None:
         if base != self.d["base_sha"]:
@@ -688,18 +701,37 @@ class Landing:
                 if _held(self.result):
                     return "wait"
                 return self._stop(stale["error"])
-            proc = _run_gh_merge(gate, self.d["change_id"], self.d["method"], repo_host(entry))
+            if self.queue_unknown:
+                self.result.update(ok=False, error="GitHub could not confirm the merge queue. Factonio will check again.")
+                return "wait"
+            try:
+                proc = _run_gh_merge(gate, self.d["change_id"], self.d["method"], repo_host(entry))
+            except FORGE_ERRORS:
+                self._remember("merge_reply", uncertain=True)
+                raise
         self.result.update(ok=False)
         if proc.returncode:
-            reply = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
-            message = _forge_text(reply)
-            self.result["forge_message"] = message
-            if _merge_refused(proc.returncode, reply):
-                return self._stop(f"GitHub refused the merge: {message}\nFix the problem, then ask to land again.")
-            self.result.update(error=f"GitHub did not confirm the merge: {message or 'no reply'}.\nFactonio will check again.")
-            return "wait"
+            return self._failed_github(proc.returncode, f"{proc.stderr or ''}\n{proc.stdout or ''}".strip())
         self.sent = True
         return None
+
+    def _failed_github(self, code: int, reply: str) -> str:
+        from .publish_rules import merge_failure
+        message = _forge_text(reply)
+        cause = merge_failure(code, reply)
+        if cause in ("uncertain", "rate_limited"):
+            self._remember("merge_reply", uncertain=cause == "uncertain")
+        else:
+            # Compare the complete reply, not the shortened words the owner sees.
+            pin = private_digest(reply)
+            count = self.reply["count"] + 1 if self.reply.get("pin") == pin else 1
+            final = _merge_refused(code, reply, repeats=count)
+            self._remember("merge_reply", pin=pin, count=count, refusal=message if final else None)
+            if final:
+                return self.look()
+        self.result["forge_message"] = message
+        self.result.update(error=f"GitHub did not confirm the merge: {message or 'no reply'}.\nFactonio will check again.")
+        return "wait"
 
     def confirmed(self) -> None:
         r = self.result

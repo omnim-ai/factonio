@@ -116,6 +116,45 @@ class BoardTurns(unittest.TestCase):
             runs = [run_watchdog_tick(ctx, board=name, now=1000)["ran"] for name in ("default", "second", "second")]
         self.assertEqual(runs, [True, True, False])
 
+    def test_damaged_event_names_the_workstream_and_next_step(self) -> None:
+        from tests.test_v2_trail_ledger import _unlocked
+        w = self.w
+        bad, good = w.start(title="Bad value"), w.start(title="Good value")
+        self.assertTrue(w.owner("pause", bad.id)["paused"])
+        with _unlocked() as conn:
+            conn.execute("UPDATE events SET data='{' WHERE stream=? AND n=1", (bad.id,))
+        messages = {"resume": w.owner_types("resume", bad.id)["error"],
+                    "status": w.owner("status", "--workstream", bad.id)["pause_error"],
+                    "trail": w.owner("trail", "--workstream", bad.id)["error"],
+                    "audit": w.owner("trail", "--audit")["error"],
+                    "doctor": next(c["detail"] for c in w.owner("doctor")["checks"] if c["name"] == "ledger")}
+        for page in ("/v2/trail?workstream=", "/trail/audit?workstream=", "/v2/workstreams/", "/status?workstream="):
+            _, body = w.api("GET", page + bad.id)
+            messages[page] = str(body.get("pause_error") or body["detail"])
+        for surface, text in messages.items():
+            with self.subTest(surface=surface):
+                self.assertIn(bad.id, text)
+                self.assertIn("backup", text)
+        self.assertEqual(w.api("GET", "/v2/workstreams/" + good.id)[0], 200)
+
+    def test_corrupt_board_on_mixed_reads(self) -> None:
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        w = self.w
+        job = w.start()
+        board = resolve_kanban_db_path()
+        for side in ("-wal", "-shm"):
+            board.with_name(board.name + side).unlink(missing_ok=True)
+        board.write_bytes(b"not a database" * 300)
+        for page in ("/trail/audit", "/trail/audit?workstream=" + job.id, "/status", "/v2/insights", "/v2/events",
+                     "/v2/workstreams/" + job.id, "/v2/inbox", "/v2/trail", "/v2/work/active", "/v2/work/all"):
+            with self.subTest(page=page):
+                status, body = w.api("GET", page)
+                self.assertEqual(status, 503)
+                self.assertIn("kanban.db", str(body))
+                self.assertNotIn("ledger", str(body))
+        with self.kb.scoped_current_board("second"):
+            self.assertEqual(w.api("GET", "/trail/audit")[0], 200)
+
     def test_damaged_questions(self) -> None:
         w = self.w
         bad, good = w.start(title="Bad value"), w.start(title="Good value")

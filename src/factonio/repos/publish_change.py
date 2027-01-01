@@ -21,7 +21,7 @@ from ..foundation.validators import (
     validate_git_ref_name, validate_repo_path, validate_workstream_slug,
 )
 from ..foundation.vocabulary import StateUnknown, contains_holdout_reference
-from ..ledger.events import stored_text
+from ..ledger.events import private_location
 from ..verification.decision_host import Caller, terms_digest
 from ..verification.land_gate import approval_status, publish_authorization
 from . import publish_rules as rules
@@ -192,9 +192,10 @@ def _target(d: Row, r: Row, spec: str, ws: str | None, branch: str, sha: str, ti
         raise ValueError(paused["error"])
     r["check"] = "invalid_input"
     body = _description(cwd, r, body, body_file)
-    if contains_holdout_reference(title) or contains_holdout_reference(body):
-        r["check"] = "information_barrier"
-        raise ValueError("PR title or body references hidden verification scenarios (Information Barrier); refusing to publish")
+    for field, text in (("title", title), ("body", body)):
+        if contains_holdout_reference(text):
+            r["check"] = "information_barrier"
+            raise ValueError(f"Cannot publish: the {field} mentions a hidden verification scenario. Remove that reference and try again.")
     base = base or validate_default_branch(str(entry.get("default_branch") or "main"))
     r.update(base_branch=base, remote=remote)
     for field, name in (("branch", branch), ("base_branch", base)):
@@ -204,8 +205,8 @@ def _target(d: Row, r: Row, spec: str, ws: str | None, branch: str, sha: str, ti
         raise ValueError(f"Refusing to publish {branch!r}: it is the target base branch; publish a feature branch")
     d.update(repo=repo, branch=branch, head=sha, base=base, title=title, body=body, draft=draft, remote=remote,
              marker=f"Publication: {secrets.token_hex(16)}")
-    if any(stored_text(v, "system") != v for v in d.values() if isinstance(v, str)):
-        raise ValueError("The publication contains private text that cannot be recorded.")
+    if cause := private_location(d):
+        raise ValueError(f"Cannot publish: {cause}. Remove the private text and try again.")
     _verify(d, r, cwd, SpecialistClearance(), proposing=d["agent"])
     d["target"] = _pin(entry, push_destination(entry, cwd, remote))
     d["host"] = repo_host(entry) or repo_forge_id(entry)

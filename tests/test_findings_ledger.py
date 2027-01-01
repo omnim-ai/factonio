@@ -1908,6 +1908,7 @@ class TestRetryEvidenceClassification(unittest.TestCase):
 
 
 # retry_evidence cases kept apart for this file's size cap; imported so this suite (the mutation-core one) runs them.
+from tests.address_cases import TestAddressBoundaries  # noqa: E402,F401
 from tests.findings_ledger_review_cases import (  # noqa: E402,F401
     TestRetryEvidenceEarlierSlot, TestRetryEvidencePanelVotes, TestRetryEvidenceReadBinding,
     TestRetryEvidenceRestrictedNames, TestRetryEvidenceSeverityProjection, TestRetryEvidenceUnorderableRuns,

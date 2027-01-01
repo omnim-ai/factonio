@@ -11,6 +11,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ..foundation import store_kanban as board
@@ -51,7 +52,24 @@ def _sides(trail: Path) -> list[Path]:
     return [side for suffix in ("-wal", "-shm", "-journal") if store.regular_file(side := trail.with_name(trail.name + suffix))]
 
 
-def _keep(trail: Path, folder: Path, state: str) -> None:
+def _keep(state: store.Cutoff, folder: Path, status: str) -> None:
+    if store.regular_file(state.trail):
+        _keep_trail(state.trail, folder, status)
+    for key, conn in state.boards.items():
+        _save_database(conn, folder / ("kanban.db" if key == state.primary else f"kanban-{key}.db"))
+    registry = state.live.with_name("repos.json")
+    if store.regular_file(registry):
+        shutil.copyfile(registry, folder / registry.name)
+
+
+def _save_database(conn: sqlite3.Connection, target: Path) -> None:
+    target.touch(mode=0o600, exist_ok=False)
+    with closing(sqlite3.connect(target)) as dest:
+        conn.backup(dest)
+        dest.execute("PRAGMA journal_mode=DELETE")
+
+
+def _keep_trail(trail: Path, folder: Path, state: str) -> None:
     """A checked copy of the old Trail; of a damaged or empty one, its exact bytes."""
     if state == "damaged" or not trail.stat().st_size:
         for part in (trail, *_sides(trail)):
@@ -59,7 +77,7 @@ def _keep(trail: Path, folder: Path, state: str) -> None:
             (folder / part.name).chmod(0o600)
     else:
         with closing(_open_trail(trail)) as old:
-            store.save_database(old, folder / trail.name)
+            _save_database(old, folder / trail.name)
 
 
 def archive_path(identity: str) -> Path:
@@ -73,11 +91,38 @@ def _returnable(trail: Path, first: store.Event | None) -> None:
     if not store.regular_file(archive) or archive.stat().st_mode & 0o222:
         raise store.LedgerUnavailable("There is no verified read-only Trail to return. Keep using this version.")
     if store.regular_file(trail):
-        # Only our own interrupted return may resume, not even a byte-identical late Trail.
-        receipt = archive.with_name("returned")
-        if not store.regular_file(receipt) or receipt.read_text() != str(trail.stat().st_ino) or not filecmp.cmp(archive, trail, shallow=False):
+        if not store.returning(trail, first.id):
             raise store.late(trail)
-        store.no_sidecars(trail)
+    else:
+        for side in _sides(trail):
+            original = archive.with_name(side.name)
+            if not store.regular_file(archive.with_name("returning")) or not store.regular_file(original) or not filecmp.cmp(
+                    original, side, shallow=False):
+                raise store.late(side)
+
+
+def _switch_back(state: store.Cutoff, decision: store.New) -> dict[str, str]:
+    first, live, trail = state.first, state.live, state.trail
+    assert first
+    archive = archive_path(first.id)
+    saved = live.with_name(f"replaced-{first.id}.db")
+    with TemporaryDirectory(dir=live.parent) as temp:
+        folder = Path(temp)
+        snapshot = folder / saved.name
+        state.save_return(snapshot, decision)
+        snapshot.replace(saved)
+        _returnable(trail, first)
+        if not store.regular_file(trail):
+            parts = [*_sides(archive), archive]
+            for part in parts:
+                store.checked_restore(part, folder / part.name, first.data["trail"])
+            marker = folder / "returning"
+            marker.write_text(str((folder / trail.name).stat().st_ino))
+            marker.replace(archive.parent / marker.name)
+            for part in parts:  # SQLite must never see the main file before its committed WAL.
+                (folder / part.name).rename(live.parent / part.name)
+        store.finish_return(live, first)
+    return {"replaced": str(saved)}
 
 
 def cards_mark(connections: dict[str, sqlite3.Connection]) -> dict[str, list[str]]:
@@ -131,7 +176,17 @@ def previous_ledger(live: Path, first: store.Event | None) -> Path:
     backup = archive.parent / "backup"
     if not store.regular_file(backup / trail.name) or first.data["previous"] != store.regular_file(backup / live.name):
         raise store.LedgerUnavailable("The original backup is incomplete. Recover the switch folder before retrying.")
+    _rejoin(trail, archive)
     return backup / live.name
+
+
+def _rejoin(trail: Path, archive: Path) -> None:
+    # Publication stopped between side-file moves. Reassemble the source before reading or backing it up again.
+    for side in _sides(archive):
+        original = trail.with_name(side.name)
+        if store.regular_file(original):
+            raise store.LedgerUnavailable(f"Two copies of {side.name} remain. Compare {side} and {original} before retrying.")
+        side.rename(original)
 
 
 @contextmanager
@@ -141,12 +196,15 @@ def locked(action: str) -> Iterator[store.Cutoff]:
             _returnable(live.with_name("trail.db"), first)
             previous = live
         else:
+            if first and store.returning(live.with_name("trail.db"), first.id):
+                store.finish_return(live, first)
+                first = None
             previous = previous_ledger(live, first)
         with store.boards() as boards:
             primary = board.board_id()
             if primary not in boards:
                 raise store.LedgerUnavailable("Cannot switch without the board.")
-            yield store.Cutoff(live, primary, boards, store.switch_histories(previous), first, previous, _keep, _retire)
+            yield store.Cutoff(live, primary, boards, store.switch_histories(previous), first, previous, _keep, _retire, _switch_back)
 
 
 def check_current_work(workstream: str) -> None:
@@ -168,21 +226,55 @@ def check_current_work(workstream: str) -> None:
                 raise store.LedgerUnavailable(f"{workstream} is from before the switch. Start new work from the original request.")
 
 
+def trail_stamp(path: Path) -> list[str]:
+    """Bind even undecodable bytes on both reads, before any SQLite recovery on a copy."""
+    stamps = []
+    for part in (path, *_sides(path)):
+        if store.regular_file(part):
+            with part.open("rb") as source:
+                stamps.append(part.name + hashlib.file_digest(source, "sha256").hexdigest())
+    return stamps
+
+
+def _validate_row(row: tuple[Any, ...]) -> None:
+    "".join(row).encode()  # Reject bad text and non-text columns, but keep reading other rows.
+    if not isinstance(json.loads(row[6]), dict):
+        raise ValueError
+
+
 def trail_rows(path: Path) -> tuple[str, list[tuple[Any, ...]]]:
-    if not store.regular_file(path) or not path.stat().st_size:
+    if not store.regular_file(path):
         store.no_sidecars(path)
-        return ("empty" if store.regular_file(path) else "missing"), []
-    with closing(_open_trail(path)) as db:
-        db.execute("BEGIN")
+        return "missing", []
+    if not path.stat().st_size:
+        return ("damaged" if _sides(path) else "empty"), []
+    # Even a read-only SQLite connection may rewrite the shared WAL index. Inspect a private copy.
+    with TemporaryDirectory(dir=path.parent) as temp:
+        _keep_trail(path, Path(temp), "damaged")
+        rows: list[tuple[Any, ...]] = []
+        status = "read"
         try:
-            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                return "damaged", []
-            rows = db.execute("SELECT id, workstream, repo_slug, decision, result, card_id, evidence_json FROM decisions "
-                              "WHERE id NOT IN (SELECT supersedes_id FROM decisions WHERE supersedes_id IS NOT NULL) ORDER BY rowid")
-            return "read", list(rows)
-        except sqlite3.DatabaseError as exc:
-            if str(exc).startswith(("no such column", "no such table")):
-                return "unknown", []
-            if getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT):
-                return "damaged", []
-            raise
+            with closing(_open_trail(Path(temp) / path.name, writable=True)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.text_factory = lambda raw: raw.decode(errors="surrogateescape")
+                if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    status = "damaged"
+                query = ("SELECT id, workstream, repo_slug, decision, result, card_id, evidence_json, ts, phase, actor, why "
+                         "FROM decisions NOT INDEXED WHERE id NOT IN (SELECT supersedes_id FROM decisions NOT INDEXED "
+                         "WHERE supersedes_id IS NOT NULL) ORDER BY rowid")
+                for row in db.execute(query):
+                    try:
+                        _validate_row(row)
+                    except (TypeError, ValueError, RecursionError):
+                        status = "damaged"
+                        if isinstance(row[1], str):
+                            rows.append(("", row[1], "", "", "", "", "{}"))
+                    else:
+                        rows.append(row[:7])
+        except (UnicodeError, sqlite3.DatabaseError) as exc:
+            # Errors in the private copy's contents are damage. Resource failures are not evidence about the Trail.
+            if getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_FULL, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                    sqlite3.SQLITE_PERM, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
+                raise
+            status = "damaged"
+        return status, rows

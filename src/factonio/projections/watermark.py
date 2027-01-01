@@ -48,7 +48,7 @@ ABSENT = "0"
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _MAX_ID = 2**63 - 1
-DAMAGED_BOARD = "The Kanban board (kanban.db) cannot be read. Factonio's record is not the cause. Nothing was changed."
+DAMAGED_BOARD = "The Kanban board (kanban.db) cannot be read. Check the board and its backups in Hermes."
 STORE_UNAVAILABLE = "A Factonio store (the board, ledger or a plugin-data file) is unreadable or corrupt."
 
 
@@ -150,13 +150,34 @@ def open_ledger_snapshot() -> Iterator[Optional[sqlite3.Connection]]:
         if isinstance(failed, StoreChangedError):
             raise failed
         if failed:
-            try:
-                board_health(resolve_kanban_db_path())
-            except BoardUnavailable:
-                raise StoreUnavailableError(DAMAGED_BOARD) from failed
-            raise StoreUnavailableError(ledger.DAMAGED_RECORD) from failed
+            raise StoreUnavailableError(read_failure()) from failed
     except ledger.LedgerUnavailable as exc:
-        raise StoreUnavailableError(ledger.DAMAGED_RECORD) from exc
+        raise StoreUnavailableError(read_failure(exc)) from exc
+
+
+def audit_failure(workstream: str | None) -> str:
+    """The audit returns a failed report rather than raising the offending stream's error."""
+    try:
+        if workstream:
+            ledger.read(workstream)
+        else:
+            ledger.histories(tuple(ledger.TYPES))
+    except (ledger.LedgerUnavailable, ValueError) as exc:
+        return read_failure(exc)
+    return read_failure()
+
+
+def read_failure(error: Exception | None = None) -> str:
+    """Mixed reads can lose the original SQLite exception inside either store's wrapper."""
+    if isinstance(error, ledger.LedgerUnavailable) and error.damaged and error.workstream:
+        return str(error).removeprefix("state_unknown: ")
+    board = resolve_kanban_db_path()
+    if board.exists():
+        try:
+            board_health(board)
+        except BoardUnavailable:
+            return DAMAGED_BOARD
+    return ledger.DAMAGED_RECORD + " Check your ledger backups before restoring one."
 
 
 def _open_wal(path: Path, table: str, timeout: float) -> Optional[sqlite3.Connection]:

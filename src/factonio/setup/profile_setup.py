@@ -427,7 +427,10 @@ def _ledger_check(warnings: list[str]) -> dict[str, Any]:
         if not ledger.present():
             return {"name": "ledger", "ok": True, "detail": "not created yet"}
     except ledger.LedgerUnavailable as exc:
-        return {"name": "ledger", "ok": False, "detail": f"{exc} Check permissions; if damaged, restore a checked backup."}
+        detail = str(exc).removeprefix("state_unknown: ")
+        if not exc.workstream:
+            detail += " Check permissions; if damaged, restore a checked backup."
+        return {"name": "ledger", "ok": False, "detail": detail}
     else:
         ok, detail = True, "present and readable"
     age = ledger.backup_age()

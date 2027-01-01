@@ -177,6 +177,21 @@ def failed_cause(returncode: int, output: str) -> Cause:
     return (_STATUS_CAUSES.get(statuses[0], "rejected"), statuses[0]) if statuses else ("unknown", returncode)
 
 
+def merge_failure(code: int, reply: str) -> str:
+    """A lost reply or an error below the mutation cannot tell us whether the merge ran."""
+    cause, _ = failed_cause(code, reply)
+    if not reply.strip() or code < 0 or cause in ("timeout", "unreachable", "server_error", "incomplete", "unreadable"):
+        return "uncertain"
+    reply = re.sub(r"""#\d+|"[^"\n]*"|'[^'\n]*'|`[^`\n]*`""", "", reply)  # a PR number or the name of a check says nothing about the network
+    if re.search(r"\(mergePullRequest\.|\b(?:timeout|timed out|network|connection|dns|tls|eof|broken pipe|disconnect\w*|"
+                 r"dial tcp|no route to host|could not resolve host|temporary failure|server error|something went wrong|bad gateway|service unavailable|"
+                 r"status(?: code)?:? *(?:408|5\d\d))\b", reply, re.I):
+        return "uncertain"
+    if re.search(r"\b(?:rate[ -]?limit\w*|too many requests|429)\b", reply, re.I):
+        return "rate_limited"
+    return cause
+
+
 def github_failure(returncode: int, stderr: str, stdout: str) -> Cause:
     if returncode == 1 and not stdout.strip():
         prefix = r"(?:pull request create failed: )?(?:GraphQL: )?"

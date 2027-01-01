@@ -203,7 +203,7 @@ def _pause_lines(res: dict[str, Any]) -> list[str]:
         return [f"Paused (decision {pause['decision_id']}): {len(pause['running'])} running, "
                 f"{len(pause['held'])} held, {_count(pause['pending_decisions'])} waiting for your decision. Resume: hermes "
                 f"factonio resume {res['workstream']}"]
-    return [f"Warning: {res['pause_error']}"] if res.get("pause_error") else []
+    return [f"Warning: {res['pause_error'].removeprefix('state_unknown: ')}"] if res.get("pause_error") else []
 
 
 def _card_line(card: dict[str, Any]) -> str:
@@ -227,7 +227,7 @@ def _panel_line(panel_summary: dict[str, Any]) -> str:
 
 def _print_status(res: dict[str, Any]) -> None:
     if res.get("blocked_by") == "state_unknown":
-        print(res["error"])
+        print(res["error"].removeprefix("state_unknown: "))
         return
     c = res["counts"]
     print(f"Factonio Cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")

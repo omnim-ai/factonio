@@ -27,6 +27,7 @@ def kick_summary_drainer() -> bool:
 
 
 _ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.ledger")
+_watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 
 
 def _public_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -41,7 +42,7 @@ def trail_audit(workstream: Optional[str], repo: Optional[str], phase: Optional[
     validation.reject_retired_tenant(tenant)
     audit = _trail.audit_trail_evidence(workstream=workstream, repo=repo, phase=phase, card_id=card_id)
     if not audit.get("ok"):
-        raise HTTPException(status_code=503, detail="The ledger is unreadable: the decision trail cannot be audited.")
+        raise HTTPException(status_code=503, detail=_watermark.audit_failure(workstream))
     return validation.scrub_public(audit)
 
 
@@ -49,7 +50,7 @@ def trail_decision(decision_id: str) -> Any:
     try:
         row = _trail.get_decision(decision_id)
     except (_ledger.LedgerUnavailable, sqlite3.Error, OSError) as exc:
-        raise HTTPException(status_code=503, detail="The ledger is unreadable") from exc
+        raise HTTPException(status_code=503, detail=_watermark.read_failure(exc)) from exc
     if row is None:
         raise HTTPException(status_code=404, detail=validation.scrub_public(f"Decision {decision_id!r} not found."))
     return {"decision": validation.scrub_public(_public_row(_assignments.with_assignments([row])[0]))}

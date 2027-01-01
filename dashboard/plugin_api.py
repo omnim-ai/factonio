@@ -138,10 +138,13 @@ _REPORTS = {"/status", "/trail/audit", "/v2/trail", "/v2/workstreams", "/v2/work
 
 
 def _report_warning(path: str, selected: str | None, histories: Any, missing: tuple[str, ...]) -> dict[str, Any]:
-    try:
-        names = [_validators.validate_workstream_slug(n) for n in missing if n != "factory" and not n.startswith("repo:")]
-    except ValueError:
-        names = []  # never echo a corrupt stream identifier
+    names = []
+    for name in missing:
+        if name != "factory" and not name.startswith("repo:"):
+            try:
+                names.append(_validators.validate_workstream_slug(name))
+            except ValueError:
+                continue  # never echo a corrupt stream identifier
     warning = _validation.scrub_public(f"Totals are incomplete. Factonio cannot read {', '.join(names) or 'the shared record'}. "
                                        "Check the ledger backup before restoring it.")
     if selected in missing or not any(n != "factory" and not n.startswith("repo:") for n in histories):
@@ -186,8 +189,9 @@ def _report_page(path: str, read: Callable[..., Any]) -> Callable[..., Any]:
                     result.update(ok=False, clean=False)
                     result["counts"]["damaged_record"] = len(missing)
                 return {**result, **extra}
-        except (_ledger.LedgerUnavailable, OSError):
-            raise (_v2_error(503, "store_unavailable", _DAMAGED_RECORD) if path.startswith("/v2/") else HTTPException(503, _DAMAGED_RECORD)) from None
+        except (_ledger.LedgerUnavailable, OSError) as exc:
+            message = _projection_watermark.read_failure(exc)
+            raise (_v2_error(503, "store_unavailable", message) if path.startswith("/v2/") else HTTPException(503, message)) from None
     return page
 
 
@@ -211,11 +215,14 @@ def status(profile: Optional[str] = Query(None), workstream: Optional[str] = Non
     """High-level status, or the pause state of a single Workstream."""
     if workstream:
         workstream = _validation.validate_workstream_slug(workstream)
-        return _control_actions.served_pause({"workstream": workstream, **_orchestrator.pause_fields(workstream, None)})
+        fields = _orchestrator.pause_fields(workstream, None)
+        if fields.get("pause_error"):
+            fields["pause_error"] = fields["pause_error"].removeprefix("state_unknown: ")
+        return _control_actions.served_pause({"workstream": workstream, **fields})
     attention, mark = _status_attention()  # first: joins the cold sidebar read whose shares `counts` reuses
     counts, repos = _status_counts(mark)
     if any(n is None for n in counts.values()):
-        raise HTTPException(503, "Status counts unavailable")
+        raise HTTPException(503, _projection_watermark.read_failure())
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
     payload = {
@@ -476,17 +483,14 @@ def v2_events(request: Request):
     return JSONResponse(body, headers=headers)
 
 
-_DAMAGED_RECORD = _ledger.DAMAGED_RECORD
-
-
 def _v2_store(load: Callable[[], Any]) -> Any:
     """``load()``, or a ``503 store_unavailable`` (path-free) when a store it reads is unreadable or corrupt."""
     try:
         return load()
     except _projection_watermark.StoreUnavailableError as exc:
         raise _v2_error(503, "store_unavailable", str(exc)) from None
-    except _ledger.LedgerUnavailable:
-        raise _v2_error(503, "store_unavailable", _DAMAGED_RECORD) from None
+    except _ledger.LedgerUnavailable as exc:
+        raise _v2_error(503, "store_unavailable", _projection_watermark.read_failure(exc)) from None
 
 
 @router.get("/v2/repos")

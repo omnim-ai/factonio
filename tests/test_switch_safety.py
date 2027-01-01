@@ -36,10 +36,17 @@ class TestSafety(SwitchCase):
         data = json.loads(path.read_text())
         data[w.slug]["default_branch"] = "holdout/never-display-me.md"
         path.write_text(json.dumps(data))
-        result = w.owner_types("ledger", "switch")
+        def move():
+            data[w.slug]["default_branch"] = "holdout/a-different-private-file.md"
+            path.write_text(json.dumps(data))
+
+        result = w.owner_types("ledger", "switch", meanwhile=move)
         self.assertNotEqual(result["exit"], 0)
         self.assertNotIn("never-display-me", str(result))
         self.assertFalse(ledger.ledger_path().exists())
+        result = w.owner_types("ledger", "switch")
+        self.assertEqual(result["exit"], 0, result)
+        self.assertNotIn("a-different-private-file", str((result, self.eras())))
 
     def test_sidebar_uses_the_same_number_of_snapshots_after_the_switch(self):
         w = self.old()
@@ -518,6 +525,235 @@ class TestSafety(SwitchCase):
             self.assertEqual(self.listed(w), [j.id])
 
 
+NAMES = ("add-password-reset", "token-refresh", "cookie-banner", "secret-santa", "access-key-list")
+
+
+def _unpack(home, name):
+    with zipfile.ZipFile(PLUGIN_ROOT / "tests/fixtures/switch" / name) as z:
+        for entry in z.namelist():
+            z.extract(entry, home)
+
+
+class TestReturn(SwitchCase):
+    def test_running_card_can_be_reclaimed(self):
+        w = self.old(live="running")
+        card = next(r[0] for r in board() if r[1] == "old-live")
+        for args in (("ledger", "switch"), ("archive", "old-live")):
+            self.assertIn(f"hermes kanban reclaim {card}", w.owner_types(*args)["error"])
+        self.assertTrue(_host(lambda kb, db: kb.reclaim_task(db, card)))
+        self.assertEqual(w.owner_types("archive", "old-live")["exit"], 0)
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+
+    def test_bounded_board_lock(self):
+        import fcntl
+        import threading
+        from factonio.foundation import store_kanban as kb
+        w = self.old()
+        path = kb.resolve_kanban_db_path()
+        with path.with_name(path.name + ".factonio-spawn.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            release = threading.Timer(14, lambda: fcntl.flock(lock, fcntl.LOCK_UN))
+            release.start()
+            try:
+                start = time.monotonic()
+                r = w.owner_types("ledger", "switch")
+                self.assertIn("Waiting for another process", r["screen"])
+                self.assertIn("still holds a lock", r["error"])
+                self.assertLess(time.monotonic() - start, 13)
+            finally:
+                release.cancel()
+                release.join()
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+
+    def test_unfamiliar_and_design_are_named_without_a_filter_collision(self):
+        with isolated_hermes_home(fresh=True) as home:
+            w = World(home, "local/app", None)
+            _unpack(home, "6-wait.zip")
+            with closing(sqlite3.connect(self.trail())) as db, db:
+                db.executemany("INSERT INTO decisions(id,ts,workstream,decision,result) VALUES (?,CURRENT_TIMESTAMP,?,?,?)", [
+                    ("d_design", "screen", "spawn_design", "spawned"), ("d_misc", "other", "future_decision", "new")])
+            r = w.owner_types("ledger", "switch")
+            self.assertEqual(r["exit"], 0, r)
+            self.assertIn("screen: A design needs approval.", r["screen"])
+            self.assertIn("other: This Workstream is not recorded as finished.", r["screen"])
+
+    def test_only_new_work_brings_a_finished_workstream_back(self):
+        """A copy of a real Trail named 34 finished Workstreams: somebody had added a note, or a check ran again after the merge."""
+        land = [("publish_change", "published", 81), ("land_change", "merged", 81)]
+        cases = {"noted": [*land, ("merge_pr81_part_a", "adopted", 81), ("ci_flake_rerun", "adopted", None)],
+                 "checked-again": [*land, ("change_gate", "blocked", 81), ("change_gate", "ready", 81), ("mechanical_verify", "fail", 81)],
+                 "archived": [("odd", "new", None), ("archive_workstream", "archived", None), ("note", "adopted", None)],
+                 "build-after": [*land, ("spawn_build", "spawned", None)], "define-after": [*land, ("start_workstream", "spawned", None)],
+                 "pr-after": [*land, ("publish_change", "published", 82)], "never-ended": [("note", "adopted", None)]}
+        with isolated_hermes_home(fresh=True) as home:
+            w = World(home, "local/app", None)
+            _unpack(home, "6-wait.zip")
+            rows = [(f"d_{name}{i}", name, name, kind, result, json.dumps({"change_id": pr} if pr else {}))
+                    for name, steps in cases.items() for i, (kind, result, pr) in enumerate(steps)]
+            with closing(sqlite3.connect(self.trail())) as db, db:
+                db.executemany("INSERT INTO decisions(id,ts,workstream,repo_slug,decision,result,evidence_json) "
+                               "VALUES (?,CURRENT_TIMESTAMP,?,?,?,?,?)", rows)
+            self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+            named = {row["workstream"] for row in self.eras()[0]["waiting"]} & set(cases)
+            self.assertEqual(named, {"build-after", "define-after", "pr-after", "never-ended"})
+
+    def test_delivery_matches_the_project_and_change_even_without_a_name(self):
+        with isolated_hermes_home(fresh=True) as home:
+            w = World(home, "local/app", None)
+            _unpack(home, "6-wait.zip")
+            with closing(sqlite3.connect(self.trail())) as db, db:
+                db.executemany("INSERT INTO decisions(id,ts,workstream,repo_slug,decision,result,evidence_json) "
+                               "VALUES (?,CURRENT_TIMESTAMP,?,?,?,?,?)", [
+                    ("d_a", "already-landed", "app", "publish_change", "published", '{"change_id":73}'),
+                    ("d_b", "different-repo", "lib", "publish_change", "published", '{"change_id":73}'),
+                    ("d_c", "", "app", "merge_pr", "merged", '{"pr_number":73}'),
+                    ("d_d", "also-delivered", "app", "publish_change", "published", '{"change_id":74}'),
+                    ("d_e", "delivery", "app", "land_change", "merged", '{"change_id":74}')])
+            r = w.owner_types("ledger", "switch")
+            self.assertEqual(r["exit"], 0, r)
+            self.assertIn("different-repo PR #73", r["screen"])
+            self.assertNotIn("already-landed", r["screen"])
+            self.assertNotIn("also-delivered", r["screen"])
+
+    def test_ledger_lock_notice(self):
+        import fcntl
+        w = self.old()
+        with ledger.ledger_path().with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            r = w.owner_types("ledger", "switch")
+            self.assertIn("Waiting for another process", r["screen"])
+            self.assertIn("busy", r["error"])
+
+    def test_lost_after_return(self):
+        w = self.old()
+        for action in ("switch", "switch-back"):
+            self.assertEqual(w.owner_types("ledger", action)["exit"], 0)
+        self.trail().unlink()
+        self.assertIn("hermes factonio ledger switch", self.start(w)["error"])
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+        self.assertTrue(self.start(w)["ok"])
+
+    def test_return_interrupted_before_publication(self):
+        w = self.old()
+        first = w.owner_types("ledger", "switch")
+        rename = Path.rename
+
+        def stop(path, target):
+            if target == self.trail():
+                raise Killed
+            return rename(path, target)
+
+        with patch.object(Path, "rename", stop), self.assertRaises(Killed):
+            w.owner_types("ledger", "switch-back")
+        for _ in range(2):
+            self.assertEqual(ledger.back_up(daily=True), Path(first["snapshot"]))
+        self.assertEqual(w.owner_types("ledger", "restore", first["snapshot"])["exit"], 0)
+        self.assertEqual(w.owner_types("ledger", "switch-back")["exit"], 0)
+
+    def test_return_interrupted_after_publication(self):
+        with isolated_hermes_home(fresh=True) as home:
+            w = World(home, "local/app", None)
+            _unpack(home, "6-wait.zip")
+            self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+            unlink = Path.unlink
+
+            def stop(path, *args, **kwargs):
+                if path == ledger.ledger_path():
+                    raise Killed
+                return unlink(path, *args, **kwargs)
+
+            with patch.object(Path, "unlink", stop), self.assertRaises(Killed):
+                w.owner_types("ledger", "switch-back")
+            with closing(sqlite3.connect(self.trail())) as db, db:
+                db.execute("INSERT INTO decisions(id,ts,workstream,decision) VALUES ('d_more',CURRENT_TIMESTAMP,'continued','new_kind')")
+            result = w.owner_types("ledger", "switch")
+            self.assertEqual(result["exit"], 0, result)
+            self.assertIn("continued: This Workstream is not recorded as finished", result["screen"])
+
+    def test_wal_survives_both_interruptions(self):
+        w = self.old()
+        # The schema isn't a complete Trail, but SQLite can still read its four rows. Leave three in the WAL.
+        with closing(sqlite3.connect(self.trail())) as db, db:
+            db.execute("DELETE FROM decisions WHERE id <> 'd_1'")
+        subprocess.run([sys.executable, "-c", "import os,sqlite3,sys; db=sqlite3.connect(sys.argv[1]); "
+                        "db.execute('pragma journal_mode=WAL'); db.executemany('insert into decisions(id) values (?)',"
+                        "[('b',),('c',),('d',)]); db.commit(); os._exit(0)", str(self.trail())], check=True)
+        parts = {p.name: p.read_bytes() for p in self.folder().glob("trail.db*")}
+        self.assertIn("trail.db-wal", parts)
+        rename = Path.rename
+
+        def stop(path, target):
+            if target == self.trail():
+                self.assertTrue(target.with_name("trail.db-wal").exists(), "the main file alone would lose its newest rows")
+            if path == self.trail() or target == self.trail():
+                raise Killed
+            return rename(path, target)
+
+        for action in ("switch", "switch-back"):
+            with patch.object(Path, "rename", stop), self.assertRaises(Killed):
+                w.owner_types("ledger", action)
+            result = w.owner_types("ledger", action)
+            self.assertEqual(result["exit"], 0, result)
+            folder = Path(result["archive"]).parent if action == "switch" else self.folder()
+            self.assertEqual({p.name: p.read_bytes() for p in folder.glob("trail.db*")}, parts)
+        with closing(sqlite3.connect(self.trail())) as db:
+            self.assertEqual(db.execute("SELECT id FROM decisions ORDER BY rowid").fetchall(), [("d_1",), ("b",), ("c",), ("d",)])
+
+    def test_schema_text_and_storage_damage(self):
+        for bad in ("CAST(x'ff' AS TEXT)", "x'ff'", "'[]'", None):
+            with self.subTest(bad=bad), isolated_hermes_home(fresh=True) as home:
+                w = World(home, "local/app", None)
+                _unpack(home, "6-wait.zip")
+                with closing(sqlite3.connect(self.trail())) as db, db:
+                    if bad:
+                        db.execute("INSERT INTO decisions(id,ts,workstream,decision,evidence_json) VALUES "
+                                   f"('d_bad',CURRENT_TIMESTAMP,'hurt','start_workstream',{bad})")
+                    else:
+                        db.execute("ALTER TABLE decisions RENAME COLUMN decision TO broken")
+                before = self.trail().read_bytes()
+                r = w.owner_types("ledger", "switch")
+                self.assertEqual(r["exit"], 0, r)
+                self.assertIn("history is damaged", r["screen"])
+                if bad:
+                    self.assertIn("local-app-old-change: A reviewed change", r["screen"])
+                    self.assertIn("hurt: This Workstream is not recorded as finished", r["screen"])
+                self.assertEqual(Path(r["archive"]).read_bytes(), before)
+
+    def test_switch_back_ledger_matrix(self):
+        from factonio.orchestrator.cutoff import preview
+        w = self.old()
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+        for name in NAMES:
+            expected = set()
+            for kind in ("worker_question", "question", "design", "plan", "retry_limit", "merge_only", "promise_change",
+                         "review_rejected", "commands", "journey_loosened", "publish", "land", "publication"):
+                ask = ledger.New("decision.asked", "system", dict(kind=kind, question="?", why="", options=[],
+                                 blocks="", recommended="", digest="", facts={"change_id": 49}))
+                ledger.append(name, lambda _, ask=ask: [ask])
+                expected.add((kind, 49))
+            ledger.append(name, lambda _: [ledger.New("attempt.reported", "worker", dict(unit=1, head="a", branch="secret-santa")),
+                ledger.New("round.opened", "system", dict(unit=2, head="b", base="c", lanes=["code"], pr_number=41)),
+                ledger.New("check.reported", "worker", dict(lane="code", verdict="pass", findings=[]), cause=ledger.PREVIOUS),
+                ledger.New("round.opened", "system", dict(unit=3, head="c", base="d", lanes=["code"], pr_number=42)),
+                ledger.New("round.opened", "system", dict(unit=4, head="d", base="e", lanes=["code"], pr_number=43)),
+                ledger.New("check.reported", "worker", dict(lane="code", verdict="reject", findings=[]), cause=ledger.PREVIOUS),
+                ledger.New("action.requested", "system", dict(kind="publish")),
+                ledger.New("action.settled", "system", dict(outcome="done", result={"change_id": 57}), cause=ledger.PREVIOUS),
+                ledger.New("observation.recorded", "system", {"kind": "pause"})])
+            expected.update({("build", None), ("land", 41), ("checking", 42), ("review_rejected", 43), ("published", 57), ("pause", None)})
+            ledger.append(name + "-done", lambda _: [ledger.New("observation.recorded", "system", {"kind": "done"})])
+            ledger.append(name + "-later", lambda _: [ledger.New("observation.recorded", "system", {"kind": "done"}),
+                           ledger.New("observation.recorded", "system", {"kind": "new_kind"})])
+            ledger.append(name + "-other", lambda _: [ledger.New("observation.recorded", "system", {"kind": "new_kind"})])
+        facts = preview("switch-back")
+        for name in NAMES:
+            self.assertEqual({(r["reason"], r["pr"]) for r in facts["waiting"] if r["workstream"] == name}, expected)
+            self.assertIn(dict(workstream=name + "-other", reason="unfinished", pr=None), facts["waiting"])
+            self.assertIn(dict(workstream=name + "-later", reason="unfinished", pr=None), facts["waiting"])
+            self.assertNotIn(name + "-done", {row["workstream"] for row in facts["waiting"]})
+        self.assertEqual(w.owner_types("ledger", "switch-back")["exit"], 0)
+
+
 # This program runs in a separate interpreter importing only the exported version and its own CLI fixture.
 _OLD = '''
 import json, os, sys
@@ -564,6 +800,23 @@ with _git_env():
             for key in ("verify_code_task_id", "verify_behavior_task_id"):
                 _complete(res[key], "pass", head_sha=sha)
             assert all(c["status"] == "done" for c in call("status")["cards"])
+        if mode == "matrix":
+            from factonio.orchestrator import spawn_design_card
+            from factonio.trail.decisions import log_decision
+            seed = call("start", "local/app", "First change", "--title", "Seed", "--mode", "quick")
+            _complete(seed["task_id"], None, branch="feature", head_sha="b" * 40)
+            log_decision("archive_workstream", workstream=seed["workstream"], result="archived")
+            for name, decisions in json.loads(os.environ["SWITCH_CASES"]).items():
+                for kind, result, evidence in decisions:
+                    if kind == "spawn_design":
+                        design = spawn_design_card("local/app", name, provider="hermes")
+                        _complete(design["task_id"], None, phase="design", approval_policy="ask")
+                    elif kind == "quick":
+                        job = call("start", "local/app", "Set VALUE.", "--title", name.removeprefix("local-app-"), "--mode", "quick")
+                        assert job["workstream"] == name, job
+                        _complete(job["task_id"], None, branch="token-refresh", head_sha="a" * 40)
+                    else:
+                        log_decision(kind, workstream=name, repo_slug="local-app", result=result, evidence=evidence)
         if mode == "approve":
             from factonio.harness import approve_harness
             call("harness", "init", "local/app")
@@ -650,6 +903,62 @@ class TestUpgrades(SwitchCase):
             again = w.owner_types("ledger", "switch")
             self.assertIn("PR #92: A published change", again["screen"])
             self.assertEqual(again["exit"], 0, again)
+
+    def test_trail_matrix(self):
+        publish = ("publish_change", "published", {"change_id": 71})
+        landed = ("land_change", "merged", {"change_id": 71})
+        other = ("new_kind", "unknown", {})
+        cases = [
+            ("design", [("spawn_design", "spawned", {})]), ("build", [("quick", "", {})]),
+            ("plan", [("start_workstream", "spawned", {"skill": "factonio:define"})]),
+            ("plan", [("plan_decision", "recorded", {"choice": "hold"})]),
+            ("revision", [("request_design_revision", "recorded", {})]),
+            ("retry_limit", [("spawn_assessment", "spawned", {})]),
+            ("merge_only", [("merge_only_request", "asked", {})]),
+            ("worker_question", [("intervention_request", "recorded", {})]),
+            ("promise_change", [("intervention_request", "recorded", {"kind": "promise_change"})]),
+            ("review_rejected", [("specialist_result", "reject", {})]),
+            ("review_rejected", [("verify_panel_consensus", "reject", {})]),
+            ("checking", [("spawn_verify", "spawned", {})]), ("checks", [("mechanical_verify", "fail", {})]),
+            ("blocked", [("change_gate", "blocked", {})]), ("pause", [("pause_workstream", "paused", {})]),
+            ("published", [("publish_change", "published", {"change_id": 72})]),
+            ("unfinished", [other]), (None, [publish, landed, other]),
+            ("published", [("publish_change", "published", {"change_id": 70}), publish, landed]),
+            ("blocked_card", [("intervention_request", "recorded", {"kind": "blocker"})]),
+            ("land", [("change_gate", "ready", {"pr_number": 21})]),
+            ("unfinished", [("spawn_design", "spawned", {}), ("approve_design", "approved", {})]),
+            ("unfinished", [("intervention_request", "recorded", {}), ("worker_answer", "answered", {})]),
+            ("unfinished", [("spawn_assessment", "spawned", {}), ("retry_limit_decision", "recorded", {})]),
+            ("unfinished", [("plan_decision", "approved", {"choice": "approve"})]),
+            (None, [publish, landed]), (None, [other, ("archive_workstream", "archived", {})]),
+            (None, [other, ("close_workstream", "done", {})]), (None, [publish, ("close_change", "abandoned",
+                {"change_id": 71, "change_closed": True})]),
+        ]
+        matrix = {f"local-app-{name}-{i}": rows for name in NAMES for i, (_, rows) in enumerate(cases)}
+        for version, revision in self.versions.items():
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp, isolated_hermes_home(fresh=True) as home:
+                root = Path(tmp)
+                if subprocess.run(["git", "cat-file", "-e", revision], cwd=PLUGIN_ROOT, capture_output=True).returncode == 0:
+                    subprocess.run(["git", "archive", "-o", str(root / "old.tar"), revision], cwd=PLUGIN_ROOT, check=True)
+                    with tarfile.open(root / "old.tar") as archive:
+                        archive.extractall(root, filter="data")
+                    with patch.dict(os.environ, SWITCH_CASES=json.dumps(matrix)):
+                        _old(root, home, "matrix")
+                else:
+                    _unpack(home, f"{version}-matrix.zip")
+                path = self.folder() / "repos.json"
+                data = json.loads(path.read_text())
+                data["local-app"]["plan_approval"] = "ask"
+                path.write_text(json.dumps(data))
+                w = World(home, "local/app", None)
+                r = w.owner_types("ledger", "switch")
+                self.assertEqual(r["exit"], 0, r)
+                actual = {row["workstream"]: row["reason"] for row in self.eras()[0]["waiting"]}
+                self.assertEqual(actual, {f"local-app-{name}-{i}": why for name in NAMES for i, (why, _) in enumerate(cases) if why})
+                self.assertIn(f"{len(actual)} Workstreams", r["screen"])
+                self.assertIn("local-app-access-key-list-18 PR #70", r["screen"])
+                self.assertNotIn("PR #71", r["screen"].split("local-app-access-key-list-18")[1].splitlines()[0])
+                self.assertEqual(w.owner_types("ledger", "switch-back")["exit"], 0)
 
     def test_real_releases_or_saved_homes(self):
         for version, revision in self.versions.items():

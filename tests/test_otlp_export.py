@@ -399,8 +399,54 @@ class TestHttpSink(unittest.TestCase):
                     sinks.drain()
                     self.assertEqual(connect.call_count, count)
 
+    def test_pending_events_survive_edits_even_before_first_drain(self):
+        for edit in ("unrelated", "address", "before drain", "direct yaml"):
+            with self.subTest(edit=edit), isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "post_request") as post:
+                _note()  # history before consent
+                url = "http://localhost:4318"
+                if edit == "direct yaml":
+                    _write_settings(home, otlp_export="http", otlp_endpoint=url)
+                else:
+                    self.assertEqual(_run("telemetry", "--export", "http", "--endpoint", url)[0], 0)
+                pending = [_note().id for _ in range(3)]
+                if edit != "before drain":
+                    post.return_value = sinks._Reply(503)
+                    sinks.drain()
+                    post.assert_called_once()
+                    post.reset_mock()
+                if edit == "address":
+                    self.assertEqual(_run("telemetry", "--endpoint", url + "/right")[0], 0)
+                else:
+                    sinks.save_settings({"initial_progress_minutes": 17})
+                sinks._caught_up = None
+                sinks._retry = sinks._Retry(())
+                post.return_value = sinks._Reply(200)
+                sinks.drain()
+                sinks.drain()
+                self.assertEqual([c.kwargs["key"] for c in post.call_args_list], pending)
+
+    def test_one_refused_event_does_not_block_the_rest(self):
+        for status in (400, 413, 422):
+            with self.subTest(status=status), isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "_connection") as connect:
+                _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+                ids = [_note().id for _ in range(5)]
+                conn = mock.Mock()
+                connect.return_value = conn, "/"
+                conn.getresponse.side_effect = [mock.Mock(status=n, **{"read.return_value": b""}) for n in (status, 200, 200, 200, 200)]
+                with self.assertLogs("factonio.otlp", "WARNING") as logs:
+                    sinks.drain()
+                    self.assertEqual(conn.request.call_count, len(ids))
+                    sinks._caught_up = None
+                    sinks._retry = sinks._Retry(())
+                    sinks.drain()
+                    self.assertEqual(_run("trail", "export-otlp", "--send")[0], 0)
+                self.assertEqual([c.kwargs["headers"]["Idempotency-Key"] for c in conn.request.call_args_list], ids)
+                self.assertIn(ids[0], logs.output[0])
+                self.assertIn(str(status), logs.output[0])
+                self.assertEqual(len(logs.output), 1)
+
     def test_permanent_refusal_waits_for_settings_not_ticks(self):
-        for status in (400, 401, 403, 404, 413):
+        for status in (401, 403, 404):
             with self.subTest(status=status), isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "_connection") as connect:
                 _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
                 conn = mock.Mock()

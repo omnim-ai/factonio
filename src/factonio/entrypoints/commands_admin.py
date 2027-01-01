@@ -380,6 +380,11 @@ def handle_trail_audit(args: Any, as_json: bool) -> None:
     from ..trail import audit_trail_evidence, render_trail_audit_markdown, render_trail_audit_text
 
     audit = audit_trail_evidence(workstream=args.workstream, repo=args.repo, phase=args.phase, card_id=args.card_id)
+    if not audit.get("ok"):
+        from ..projections.watermark import audit_failure
+        audit["error"] = audit_failure(args.workstream)
+        for finding in audit["findings"]:
+            finding["message"] = audit["error"]
     emit_rendered(audit, as_json, args.markdown, render_trail_audit_markdown, render_trail_audit_text)
     exit_unless(audit.get("clean"))
 

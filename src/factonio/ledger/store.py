@@ -12,6 +12,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext
@@ -87,7 +88,9 @@ class NotReady(LedgerUnavailable):
 def _require_switched(path: Path) -> None:
     trail = path.with_name("trail.db")
     if regular_file(trail):
-        if era_on_disk(path):
+        if era := era_on_disk(path):
+            if returning(trail, era):
+                raise NotReady("The Trail is back. Run `hermes factonio ledger switch-back` again to finish the return.")
             raise late(trail)
         raise NotReady("The old Trail is still in place. Stop work and run `hermes factonio ledger switch` in the owner's terminal.")
 
@@ -98,6 +101,8 @@ def _require_unused(path: Path, *, used: bool) -> None:
     if has_cards():
         if _backups(path.parent / "backups"):
             raise NotReady(loss_message(path))
+        if any(regular_file(p) for p in path.parent.glob("switch-e_*/returned")):
+            raise NotReady("The returned Trail is missing. To leave the old Cards behind, run `hermes factonio ledger switch`.")
         raise NotReady("The ledger is missing and only Cards remain. Restore it if used before. For old Cards run `hermes factonio ledger switch`.")
 
 
@@ -170,7 +175,7 @@ def _guard(*, create: bool = False, replace: bool = False, switching: bool = Fal
         with os.fdopen(os.open(marker, flags | os.O_NOFOLLOW, 0o600), "rb") as guard:
             fd = guard.fileno()
             # An empty guard is a home nobody used yet, or a first write that did not finish. Only who creates needs it alone.
-            lock_store(fd, exclusive=replace or create and not os.fstat(fd).st_size, deadline=time.monotonic() + _WAIT)
+            _lock(fd, replace, create and not os.fstat(fd).st_size)
             if not switching:
                 _require_switched(path)
             if not replace and not regular_file(path):
@@ -190,6 +195,17 @@ def _guard(*, create: bool = False, replace: bool = False, switching: bool = Fal
                 _mark_used(fd)
     except (OSError, sqlite3.Error) as exc:
         raise LedgerUnavailable(_problem(exc)) from None
+
+
+def _lock(fd: int, replace: bool, first_write: bool) -> None:
+    deadline = time.monotonic() + _WAIT
+    if replace:
+        try:
+            lock_store(fd, exclusive=True, deadline=deadline - 2)
+            return
+        except sqlite3.OperationalError:
+            print("Waiting for another process to release the ledger lock.", file=sys.stderr, flush=True)
+    lock_store(fd, exclusive=replace or first_write, deadline=deadline)
 
 
 def _problem(exc: OSError | sqlite3.Error) -> str:
@@ -216,8 +232,7 @@ def _private_files(path: Path) -> None:
     if not os.access(path, os.R_OK | os.W_OK):
         raise LedgerUnavailable("Check ledger file permissions. ledger.db is not readable and writable.")
     for suffix in ("", "-wal", "-shm", "-journal"):
-        entry = path.with_name(path.name + suffix)
-        if suffix:
+        if (entry := path.with_name(path.name + suffix)) != path:
             # SQLite may have replaced the sidecar between stat and access. Reinspect
             # a denial, but never accept a link or relax the private mode check.
             problem, _ = sqlite_entry_problem(entry)
@@ -261,7 +276,11 @@ def _history(rows: Iterable[tuple]) -> list[Event]:
             seen.add(event.id)
             result.append(event)
     except (TypeError, ValueError, RecursionError):
-        raise _Damaged("The event ledger contains an unreadable event.") from None
+        try:
+            check_stream(row[2])
+        except (ValueError, UnboundLocalError):  # decoding the first row can fail before SQLite yields it
+            raise _Damaged(DAMAGED_RECORD) from None
+        raise _Damaged(f"The ledger contains an unreadable event for {row[2]}. Check your ledger backups before restoring one.", row[2]) from None
     return result
 
 
@@ -838,8 +857,9 @@ class Cutoff:
     histories: dict[str, list[Event]]
     first: Event | None
     previous: Path
-    keep: Callable[[Path, Path, str], None]
+    keep: Callable[[Cutoff, Path, str], None]
     retire: Callable[[Event, Path], Path]
+    return_trail: Callable[[Cutoff, New], dict[str, str]]
 
     @property
     def trail(self) -> Path:
@@ -847,22 +867,22 @@ class Cutoff:
 
     def _backup(self, folder: Path, trail: str) -> None:
         folder.mkdir(mode=0o700)
-        if regular_file(self.trail):
-            self.keep(self.trail, folder, trail)
-        for key, conn in self.boards.items():
-            save_database(conn, folder / ("kanban.db" if key == self.primary else f"kanban-{key}.db"))
-        registry = self.live.with_name("repos.json")
-        if regular_file(registry):
-            shutil.copyfile(registry, folder / registry.name)
+        self.keep(self, folder, trail)
         if regular_file(self.previous):
             _copy(self.previous, folder / self.live.name)
         with TemporaryDirectory(dir=folder.parent) as empty:
             for source in folder.iterdir():
-                _checked_restore(source, Path(empty) / source.name, trail)
+                checked_restore(source, Path(empty) / source.name, trail)
+
+    def save_return(self, snapshot: Path, decision: New) -> None:
+        _copy(self.live, snapshot)
+        with closing(_connect(snapshot)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            _write(db, "factory", {e.id for e in self.histories["factory"]}, [decision])
 
     def commit(self, decision: New) -> dict[str, str]:
         if decision.data["option"] == "switch-back":
-            return self._switch_back(decision)
+            return self.return_trail(self, decision)
         with TemporaryDirectory(dir=self.live.parent) as temp:
             staged = Path(temp) / self.live.name
             self._backup(Path(temp) / "backup", decision.data["trail"])
@@ -886,36 +906,10 @@ class Cutoff:
                 archive = self.retire(first, folder)
             return {"archive": str(archive), "backup": str(folder / "backup"), "snapshot": str(snapshot)}
 
-    def _switch_back(self, decision: New) -> dict[str, str]:
-        assert self.first
-        folder = self.live.parent / f"switch-{self.first.id}"
-        saved = self.live.with_name(f"replaced-{new_id()}.db")
-        with TemporaryDirectory(dir=self.live.parent) as temp:
-            restored = Path(temp) / self.trail.name
-            _checked_restore(folder / self.trail.name, restored, self.first.data["trail"])
-            if regular_file(self.trail) and not filecmp.cmp(restored, self.trail, shallow=False):
-                raise late(self.trail)
-            _copy(self.live, saved)
-            with closing(_connect(saved)) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                _write(db, "factory", {e.id for e in self.histories["factory"]}, [decision])
-            prior = folder / "backup" / self.live.name
-            staged = Path(temp) / self.live.name
-            if self.first.data["previous"]:
-                _copy(prior, staged, restore=True)
-            with _current(self.live, replace=True) as current:
-                if current is None:
-                    raise LedgerUnavailable("The current ledger cannot be read.")
-                if not regular_file(self.trail):
-                    marker = restored.with_name("returned")
-                    marker.write_text(str(restored.stat().st_ino))
-                    marker.replace(folder / marker.name)
-                    restored.rename(self.trail)
-                if staged.exists():
-                    staged.replace(self.live)
-                else:
-                    self.live.unlink()
-        return {"replaced": str(saved)}
+
+def returning(trail: Path, era: str) -> bool:
+    receipt = trail.parent / f"switch-{era}" / "returning"
+    return regular_file(trail) and regular_file(receipt) and receipt.read_text() == str(trail.stat().st_ino)
 
 
 def era_on_disk(live: Path) -> str | None:
@@ -956,14 +950,24 @@ def has_cards() -> bool:
         return any(next(cards(conn), None) is not None for conn in all_boards.values())
 
 
-def save_database(conn: sqlite3.Connection, target: Path) -> None:
-    target.touch(mode=0o600, exist_ok=False)
-    with closing(_connect(target)) as dest:
-        conn.backup(dest)
-        dest.execute("PRAGMA journal_mode=DELETE")
+def finish_return(live: Path, first: Event) -> None:
+    # The old process may already be appending. Never compare or overwrite its returned inode.
+    folder = live.parent / f"switch-{first.id}"
+    with TemporaryDirectory(dir=live.parent) as temp, _current(live, replace=True) as current:
+        if current is None:
+            raise LedgerUnavailable("The current ledger cannot be read.")
+        staged = Path(temp) / live.name
+        if first.data["previous"]:
+            _copy(folder / "backup" / live.name, staged, restore=True)
+        (folder / "returned").touch(mode=0o600)
+        if first.data["previous"]:
+            staged.replace(live)
+        else:
+            os.truncate(live.with_suffix(".lock"), 0)
+            live.unlink()
 
 
-def _checked_restore(source: Path, target: Path, trail: str) -> None:
+def checked_restore(source: Path, target: Path, trail: str) -> None:
     shutil.copyfile(source, target)
     target.chmod(0o600)
     if not filecmp.cmp(source, target, shallow=False):

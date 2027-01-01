@@ -29,7 +29,7 @@ from ..ledger.questions import Question, questions
 from . import taxonomy
 from .assignments import recorded_rounds, with_assignments
 from .evidence import finding_resolution
-from .watermark import STORE_UNAVAILABLE, StoreUnavailableError
+from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, read_failure
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 1024
@@ -425,7 +425,9 @@ def _items(histories: Histories, registered: Mapping[str, Mapping[str, Any]], pr
             item = build_item(row, superseded_by=row["superseded_by"], registered=registered, flags=flags)
             if may_match_preset(item, preset):
                 out.append(((row["ts"], row["id"]), dict(public(scrub_public(item)))))
-    except (sqlite3.Error, OSError, events.LedgerUnavailable, KeyError, TypeError, ValueError) as exc:
+    except (sqlite3.Error, OSError, events.LedgerUnavailable) as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return sorted(out, reverse=True)
 
@@ -477,8 +479,14 @@ def readable_histories(workstream: str) -> Iterator[None]:
     try:
         with events.page_snapshot():
             histories, damaged = report_histories()
-            if workstream in damaged or any(name == "factory" or name.startswith("repo:") for name in damaged):
-                raise StoreUnavailableError(events.DAMAGED_RECORD)
+            for name in damaged:
+                if name == workstream or name == "factory" or name.startswith("repo:"):
+                    from ..ledger.events import check_stream
+                    try:
+                        check_stream(name)
+                    except ValueError:
+                        name = "an unknown Workstream"
+                    raise StoreUnavailableError(f"Factonio cannot read the record for {name}. Check your ledger backups before restoring one.")
             token = unreadable.set(damaged)
             try:
                 with page_histories(PAGE_EVENTS, histories):
@@ -486,7 +494,7 @@ def readable_histories(workstream: str) -> Iterator[None]:
             finally:
                 unreadable.reset(token)
     except events.LedgerUnavailable as exc:
-        raise StoreUnavailableError(events.DAMAGED_RECORD) from exc
+        raise StoreUnavailableError(read_failure(exc)) from exc
 
 
 def plan_histories(only: str | None = None, *, damaged: set[str] | None = None) -> dict[str, list[events.Event]]:
@@ -500,7 +508,7 @@ def plan_histories(only: str | None = None, *, damaged: set[str] | None = None) 
         repos = {f"repo:{r.data['slug']}" for r in checks.runs(history) if r.data["receipt"].get("owner_check") == "commands"}
         return {only: history, **{repo: events.read(repo) for repo in repos}}
     except events.LedgerUnavailable as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+        raise StoreUnavailableError(read_failure(exc)) from exc
 
 
 def view_anchors(names: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:
@@ -511,7 +519,7 @@ def view_anchors(names: Iterable[str]) -> tuple[str | None, dict[str, str | None
             return shared, dict.fromkeys(names, shared)
         return events.view_anchors(names)
     except events.LedgerUnavailable as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+        raise StoreUnavailableError(read_failure(exc)) from exc
 
 
 def inbox_histories(only: str | None) -> tuple[dict[str, list[events.Event]], set[str]]:
@@ -534,7 +542,7 @@ def read_questions() -> list[Question]:
     try:
         return all_questions()
     except events.LedgerUnavailable as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+        raise StoreUnavailableError(read_failure(exc)) from exc
 
 
 def _check_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
@@ -682,7 +690,7 @@ def _delays(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[s
                             {**facts, "stuck": [*facts.get("stuck", ()), delay]})
             versions[name] = (versions[name], delay["id"])
     except events.LedgerUnavailable as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+        raise StoreUnavailableError(read_failure(exc)) from exc
     return loose
 
 
@@ -801,7 +809,9 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
         else:
             rows, rounds = build()
         items, next_cursor, has_more = page(rows, query)
-    except (KeyError, TypeError, ValueError, events.LedgerUnavailable) as exc:
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     filtered = [i for _, i in rows if matches(i, query)]
     items = with_assignments(items, rounds=rounds)
@@ -814,7 +824,7 @@ def load_item(decision_id: str, registered: Mapping[str, Mapping[str, Any]]) -> 
     try:
         histories = events.containing(decision_id)
     except events.LedgerUnavailable as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+        raise StoreUnavailableError(read_failure(exc)) from exc
     found = [i for _, i in _items(histories, registered) if i["id"] == decision_id]
     return with_assignments(found, rounds=recorded_rounds(histories.values()))[0] if found else None
 

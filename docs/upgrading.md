@@ -9,7 +9,7 @@ Scope: moving an existing installation from the old Decision Trail (`trail.db`) 
 - **Who is affected:** every installation that has used Factonio v0.5.2 or earlier, or a version of `main` that still wrote `trail.db`. A new installation needs nothing.
 - **What you do:** run `hermes factonio ledger switch` once, in your own terminal. Until then the new version starts no work.
 - **History starts empty.** Your old history is kept as a read-only file, but Factonio can no longer show it.
-- **Open work does not carry over.** Finish it before you update. The switch lists whatever still waits for you and asks before it leaves it behind.
+- **Open work does not carry over.** Finish it before you update. The switch lists every Workstream that the old history does not show as finished, and asks before it leaves it behind.
 - **You approve every project's commands again.** Repositories and their policies stay.
 - **You can go back until the first change lands.** After that, going back would lose the record of it.
 
@@ -35,14 +35,14 @@ The switch backs up the old history and every board, and tests that backup, befo
 
 ## If the switch refuses
 
-- **Work is still open.** The new version cannot finish it. Either put it away with `hermes factonio archive <workstream>`, or [go back](#going-back), finish it there and update again. Archiving touches no branch and no pull request.
+- **Work is open.** [Go back](#going-back) to finish it, or use `hermes factonio archive <workstream>` to put it away without changing Git. If a worker has stopped but its Card still says running, first run `hermes kanban reclaim <card>` on that board.
 - **An older process put `trail.db` back.** Stop that process. Move the file, and any `trail.db-wal`, `trail.db-shm` and `trail.db-journal`, to a folder of your own. Then run the command again.
 
-A missing, empty or damaged `trail.db` does not stop you. The switch says that it cannot list what was waiting, and keeps a damaged file exactly as it is.
+A missing, empty or damaged `trail.db` does not stop you. The switch keeps a damaged file exactly as it is, with the files beside it, but its list of open work may then be incomplete. If `trail.db` was missing, there is no old history to go back to.
 
 ## Going back
 
-If you have switched, and nothing has landed since, return the old history first:
+If you have switched, and nothing has landed since, stop work and return the old history first. If this is interrupted, run it again:
 
 ```bash
 hermes factonio ledger switch-back
