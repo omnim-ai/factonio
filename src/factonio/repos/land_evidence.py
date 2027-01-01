@@ -7,7 +7,7 @@ from contextlib import closing
 from typing import Any, Optional
 
 from ..config.config import resolve_repo_slug
-from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path, review_board_generation, table_columns
+from ..foundation.store_kanban import continues_from, open_kanban_ro, resolve_kanban_db_path, table_columns
 from ..foundation.vocabulary import StateUnknown
 from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
 from ..verification.deferred_criteria import deferral_ci_status, deferred_kinds, store_loss_refusal
@@ -52,9 +52,15 @@ def land_store_refusal(full_repo: str, target: Target, claim: Optional[SubjectCl
         return "The review record could not be read. Cannot land this change."
     # A deleted Card cannot undo its verdict. A replacement board cannot establish the old pause state.
     try:
-        if found.review and found.review.opened.data.get("board_generation") != review_board_generation():
-            return "The review belongs to a lost or recreated board (kanban.db). Restore the board before landing."
-    except OSError:
+        board = open_kanban_ro(resolve_kanban_db_path(), strict=True) if found.review else None
+        if found.review and board:
+            with closing(board):
+                if not continues_from(board, found.review.opened.data.get("board_mark")):
+                    return ("The review belongs to a lost or recreated board (kanban.db), or this is an older copy of it. "
+                            "Restore the newest backup of the board, or run Verify again.")
+        elif found.review:
+            return "The reviewed board (kanban.db) is missing; refusing to land."
+    except (OSError, sqlite3.Error):
         return "Cannot confirm the reviewed board (kanban.db); refusing to land."
     return None
 

@@ -909,9 +909,23 @@ def board_generation(db_path: PathLike) -> str:
     return json.dumps([str(path), os.stat(path).st_ino])
 
 
-def review_board_generation(board: Optional[str] = None) -> str:
-    path = resolve_kanban_db_path(board)
-    return hashlib.sha256(f"{path.stat().st_dev}:{board_generation(path)}".encode()).hexdigest()
+def board_mark(conn: sqlite3.Connection) -> list[Any]:
+    """The newest event of a board: where its history stood. Unlike the file's inode, which a disk may hand to the next file,
+    it survives a restored backup and not a recreated board."""
+    row = conn.execute("SELECT id, task_id, created_at FROM task_events ORDER BY id DESC LIMIT 1").fetchone()
+    return list(row) if row else [0, "", 0]
+
+
+def continues_from(conn: sqlite3.Connection, mark: Any) -> bool:
+    """Whether this board still is, or goes on from, the one that ``mark`` was taken on. SQLite never lowers the counter when events
+    are deleted, so deleted Cards and pruned events change nothing."""
+    if not isinstance(mark, list) or len(mark) != 3 or type(mark[0]) is not int:
+        return False
+    counter = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'task_events'").fetchone()
+    if (counter[0] if counter else 0) < mark[0]:
+        return False
+    row = conn.execute("SELECT id, task_id, created_at FROM task_events WHERE id = ?", (mark[0],)).fetchone()
+    return row is None or list(row) == mark
 
 
 def query_run_attribution(db_path: PathLike, task_id: str, run_id: int, *, timeout: float = 0.1) -> RunAttribution:

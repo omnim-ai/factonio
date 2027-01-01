@@ -7,13 +7,18 @@ or a pass into a rejection, by changing a report or a Card. The next builder sti
 
 from __future__ import annotations
 
+import contextlib
+import os
+import sqlite3
 import subprocess
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from factonio import ledger
+from factonio.foundation.store_kanban import resolve_kanban_db_path
 from factonio.ledger.changes import builders
 from factonio.ledger.plans import submit
 from factonio.verification.review_record import reviews
@@ -154,6 +159,15 @@ class TestAnUnconfirmedStart(unittest.TestCase):
         w.tick()
         self.assertTrue(k.land()["merged"])
 
+    def test_what_a_repair_costs_is_unknown_until_it_is_confirmed(self) -> None:
+        from factonio.metrics.card_scope import read_retry_records
+
+        _, j, k = self.started()
+        self.verify_unconfirmed(k)
+        self.assertEqual(set(read_retry_records(deciding=j.id).rounds or {}), {j.id, k.id})
+        with self.assertRaises(ledger.LedgerUnavailable):
+            read_retry_records(deciding=k.id)
+
     def test_it_stops_the_change_it_reviews_whoever_asked_for_it(self) -> None:
         for settings in ({}, AGENT_LANDS):
             with self.subTest(hosted=bool(settings)):
@@ -162,6 +176,66 @@ class TestAnUnconfirmedStart(unittest.TestCase):
                 self.verify_unconfirmed(k)
                 self.assertFalse((j.agent("land") if settings else j.land()).get("merged"))
                 self.assertEqual(self.pages(w, j, k), [200] * 6)
+
+
+class TestWhichBoard(ReviewCase):
+    """A review lands only beside the board it started on, or a copy that goes on from there. The file's number on the disk says
+    nothing: many disks hand the number of a deleted file to the next one."""
+
+    def empty(self, board: Path) -> Path:
+        """A board with the same tables and nothing in it."""
+        new = board.with_suffix(".new")
+        new.unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(board)) as old, contextlib.closing(sqlite3.connect(new)) as made:
+            for (sql,) in old.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid").fetchall():
+                made.execute(sql)
+            made.commit()
+        return new
+
+    def copied(self, board: Path, name: str) -> Path:
+        copy = board.with_suffix(name)
+        with contextlib.closing(sqlite3.connect(board)) as live, contextlib.closing(sqlite3.connect(copy)) as made:
+            live.backup(made)
+        return copy
+
+    def put(self, board: Path, new: Path) -> None:
+        """Replace the content and keep the file, as a disk does that uses a number again."""
+        number = board.stat().st_ino
+        with contextlib.closing(sqlite3.connect(board)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for side in ("-wal", "-shm"):
+            Path(f"{board}{side}").unlink(missing_ok=True)
+        board.write_bytes(new.read_bytes())
+        self.assertEqual(board.stat().st_ino, number)
+
+    def test_an_empty_board_in_its_place_lands_nothing(self) -> None:
+        for settings in ({}, AGENT_LANDS):
+            for used in (False, True):
+                with self.subTest(hosted=bool(settings), used_since=used):
+                    _, j = self.reviewed("pass", **settings)
+                    board = resolve_kanban_db_path(None)
+                    new = self.empty(board)
+                    if used:  # the new board has had more events than the old one by now
+                        with contextlib.closing(sqlite3.connect(new)) as conn:
+                            conn.executemany("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_other', 'created', ?)", [(n,) for n in range(1, 200)])
+                            conn.commit()
+                    self.put(board, new)
+                    self.assertFalse(self.lands(j))
+
+    def test_a_restored_backup_goes_on_and_one_from_before_the_review_does_not(self) -> None:
+        for settings in ({}, AGENT_LANDS):
+            with self.subTest(hosted=bool(settings)):
+                w, j = self.built(**settings)
+                board = resolve_kanban_db_path(None)
+                before = self.copied(board, ".before")
+                j.review(unit="value")
+                w.tick()
+                after = self.copied(board, ".after")
+                self.put(board, before)
+                self.assertFalse(self.lands(j))
+                board.unlink()
+                os.replace(after, board)
+                self.assertTrue(self.lands(j))
 
 
 class TestWhoBuiltIt(unittest.TestCase):

@@ -781,7 +781,7 @@ def seed_review(stream: str, cards: dict[str, str], *, repository: str, head: st
     A panel or other round facts go in ``facts``. ``events``: a list for pure tests. Returns the round's id."""
     from factonio import ledger
     from factonio.config.config import get_repo
-    from factonio.foundation.store_kanban import board_id, resolve_kanban_db_path, review_board_generation
+    from factonio.foundation.store_kanban import board_id, board_mark, open_kanban_ro, resolve_kanban_db_path, table_columns
     from factonio.ledger.plans import governing_plan
     from factonio.verification.pause import round_lane_ids
     from factonio.verification.review_record import admit
@@ -819,8 +819,10 @@ def seed_review(stream: str, cards: dict[str, str], *, repository: str, head: st
     def start(rows: list[Any]) -> list[Any]:
         plan = governing_plan(rows)
         version = plan.submission.data["version"] if plan.submission and plan.adoption else None
-        generation = review_board_generation() if events is None and resolve_kanban_db_path(None).is_file() else "fixture"
-        writes = admit(rows, dict(data, version=version, board_generation=generation), board=board_id(None) if events is None else "fixture",
+        board = open_kanban_ro(resolve_kanban_db_path(None)) if events is None else None
+        with contextlib.closing(board) if board else contextlib.nullcontext():
+            mark = board_mark(board) if board and table_columns(board, "task_events") else [0, "", 0]
+        writes = admit(rows, dict(data, version=version, board_mark=mark), board=board_id(None) if events is None else "fixture",
                        cards=round_lane_ids(data), automatic=False)
         return [*writes, ledger.New("action.settled", "system", {"outcome": "done"}, cause=ledger.PREVIOUS)]
 
