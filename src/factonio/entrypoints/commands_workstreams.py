@@ -631,7 +631,12 @@ def handle_archive(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..repos import archive_workstream
     from .commands_decision_host import owner_caller
 
-    res = archive_workstream(args.workstream, why=args.why, repo_spec=args.repo, actor=owner_caller(as_json, anyone=True))
+    from ..orchestrator.cutoff import archive_before_switch
+
+    actor = owner_caller(as_json, anyone=True)
+    res = archive_before_switch(args.workstream, actor)
+    if res is None:
+        res = archive_workstream(args.workstream, why=args.why, repo_spec=args.repo, actor=actor)
     if as_json:
         emit_json(res)
     else:

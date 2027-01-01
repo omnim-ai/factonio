@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any, Hashable, Iterable, Mapping, NamedTuple
 
+from ..ledger import Event
 from ..repos.publish_remote import base_target
 from ..trail import base_key, read_remote_bases
 from ..repos.publish_rules import UNKNOWN, observed_state
@@ -19,7 +20,7 @@ from .workstream_units import PublishBases
 REMOTE = "origin"  # what `POST /publish-change` publishes to
 
 
-def load(registry: Mapping[str, Any], only: str | None = None) -> PublishBases:
+def load(registry: Mapping[str, Any], histories: Mapping[str, list[Event]], only: str | None) -> PublishBases:
     """Every stored observation as it reads now, with the remote each registered Repository publishes to (none for a
     malformed entry: its Publish stays unconfirmed; ``forge`` ``local``: it never publishes)."""
     now_ms, remotes = int(time.time() * 1000), dict[str, Mapping[str, Any]]()
@@ -34,10 +35,10 @@ def load(registry: Mapping[str, Any], only: str | None = None) -> PublishBases:
     pending = frozenset((ev.get("repo"), ev.get("branch"), ev.get("expected_head_sha"))
                         for row in published for ev in [row["evidence"]]
                         if row["pending"] or ev.get("waiting_for_owner"))
-    from ..ledger.questions import all_questions
-    # The precise offer replaces the generic prompt, including after Not now for this commit.
+    from ..ledger.questions import questions
+    # Offers belong to their own Workstream. Use only the same readable histories as the page.
     asked = frozenset((q.asked.stream, d["repo"].lower(), d.get("change_id", d["branch"]), d["head"])
-                      for q in all_questions() if not q.end or q.end.data.get("option") == "not_now"
+                      for history in histories.values() for q in questions(history).values() if not q.end or q.end.data.get("option") == "not_now"
                       for field in ("publication", "landing") if (d := q.asked.data.get(field)))
     return PublishBases(remotes, {key: observed_state(seen, now_ms) for key, seen in read_remote_bases().items()}, pending,
                         asked | _held_offers(published, only))

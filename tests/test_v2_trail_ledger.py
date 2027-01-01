@@ -325,6 +325,95 @@ class TestClassification(unittest.TestCase):
 # --- GET /v2/trail -----------------------------------------------------------------------------------------------
 
 
+class TestPageHealth(unittest.TestCase):
+    pages = ("/v2/trail", "/v2/workstreams", "/v2/inbox", "/v2/work/active", "/v2/work/all", "/v2/insights", "/trail/audit", "/status")
+
+    def test_lost_ledger_gives_the_same_restore_instruction_everywhere(self):
+        from factonio.ledger import store
+        with isolated_hermes_home(stores=True):
+            client = _client()
+            _insert([_row("one", _ts(1))])
+            self.assertTrue(store.save_backup(3, daily=False))
+            events.ledger_path().unlink()
+            with self.assertRaises(store.NotReady) as missing:
+                store.require_ready()
+            guide = str(missing.exception).removeprefix("state_unknown: ")
+            self.assertIn("hermes factonio ledger restore", guide)
+            scoped = client.get(API + "/status?workstream=good")
+            self.assertEqual(scoped.status_code, 200)
+            self.assertIsNone(scoped.json()["paused"])
+            self.assertIn(guide, scoped.json()["pause_error"])
+            for page in (*self.pages, "/v2/workstreams/good"):
+                with self.subTest(page=page):
+                    reply = client.get(API + page)
+                    self.assertEqual(reply.status_code, 503)
+                    self.assertIn(guide, reply.text)
+
+    def test_a_damaged_board_is_not_called_a_damaged_record(self):
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from tests._promise_world import world
+        with world() as w:
+            w.start()
+            board = resolve_kanban_db_path()
+            for side in ("-wal", "-shm"):
+                board.with_name(board.name + side).unlink(missing_ok=True)
+            board.write_bytes(b"not a database" * 300)
+            for page in ("/v2/workstreams", "/v2/inbox", "/v2/trail", "/v2/work/all"):
+                with self.subTest(page=page):
+                    status, body = w.api("GET", page)
+                    self.assertEqual(status, 503)
+                    self.assertIn("kanban.db", str(body))
+                    self.assertNotIn("ledger.db", str(body))
+
+    def test_one_unreadable_workstream_never_becomes_a_done_or_empty_one(self):
+        from tests.test_v2_foundation import _card, _design_question
+        for damage in ("{", "{}"):
+            with self.subTest(damage=damage), isolated_hermes_home(stores=True) as home:
+                client = _client()
+                for name in ("good", "broken"):
+                    _card(home, "t_" + name, name)
+                    _design_question(name, "t_" + name)
+                self.assertEqual(_get(client).status_code, 200)
+                with _unlocked() as conn:
+                    self.assertEqual(conn.execute("UPDATE events SET data=? WHERE stream='broken' AND n=2", (damage,)).rowcount, 1)
+                events.append("good", lambda _: [events.New("note.recorded", "owner", {"text": "later"})])
+                for page in (*self.pages, "/v2/workstreams", "/v2/trail"):
+                    with self.subTest(page=page):
+                        r = client.get(API + page)
+                        self.assertEqual(r.status_code, 200, r.text[:200])
+                        body = r.json()
+                        self.assertEqual(body.pop("unreadable_workstreams", None), ["broken"])
+                        self.assertTrue(body["incomplete"])
+                        self.assertIn("broken", body.pop("warning"))
+                        if page == "/trail/audit":
+                            self.assertFalse(body["clean"])
+                            self.assertEqual(body["inspected"], 3)
+                        elif page not in ("/v2/insights", "/status"):
+                            self.assertIn("good", str(body))
+                            self.assertNotIn("broken", str(body))
+                review = client.get(API + "/v2/work/done-review").json()
+                self.assertIsNone(review["review"])
+                self.assertIn("broken", review["disabled_reason"])
+                self.assertEqual(client.get(API + "/v2/workstreams/good").status_code, 200)
+                self.assertEqual(client.get(API + "/v2/workstreams/broken").status_code, 503)
+                refusal = client.post(API + "/workstreams/broken/pause", json={"confirmed": True})
+                self.assertEqual((refusal.status_code, refusal.json()["detail"]["blocked_by"]), (409, "state_unknown"))
+
+    def test_unfiltered_history_rows_follow_the_watermark(self):
+        from dashboard import plugin_api
+        with isolated_hermes_home(stores=True):
+            client = _client()
+            _insert([_row("one", _ts(1))])
+            page = plugin_api._projection_ledger
+            with mock.patch.object(page, "_items", wraps=page._items) as builds:
+                first = _get(client).json()
+                self.assertEqual(_get(client).json(), first)
+                self.assertEqual(builds.call_count, 1)
+                _insert([_row("two", _ts(2))])
+                self.assertEqual(_get(client).json()["total_count"], 2)
+                self.assertEqual(builds.call_count, 2)
+
+
 class TestLedgerApi(unittest.TestCase):
     def test_absent_store_is_an_empty_page_and_is_never_created(self):
         with isolated_hermes_home(fresh=True):
@@ -544,6 +633,21 @@ def _count() -> int:
 
 
 class TestDecisionsApi(unittest.TestCase):
+    def test_every_code_the_page_shows_can_be_overridden(self):
+        """The page offers ``override_<code>`` of the row it is opened from."""
+        from factonio import ledger
+        from factonio.projections import taxonomy
+
+        codes = {t.code for t in taxonomy.DECISION_TYPES} | {taxonomy.canonical_code(t) for t in ledger.TYPES}
+        with isolated_hermes_home():
+            client = _client()
+            for code in sorted(codes):
+                with self.subTest(code=code):
+                    res = _post(client, {**NOTE, "kind": "override", "decision": f"override_{code}", "phase": "merge", "evidence": {"reason": "flaky CI"}})
+                    self.assertEqual(res.status_code, 201, res.text)
+                    row = res.json()["decision"]
+                    self.assertEqual((row["kind"], row["importance"], "." in row["label"]), ("override", "attention", False))
+
     def test_note_correction_and_override_are_recorded_with_their_kind(self):
         with isolated_hermes_home():
             client = _client()

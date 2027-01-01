@@ -1,15 +1,23 @@
 """Additional offline cutoff checks. Run with python3 -B -m unittest tests.switch_safety."""
 
+import errno
 import json
+import os
 import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
 import time
+import zipfile
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from factonio import ledger
 from factonio.harness.approval import load_approval_snapshot
-from tests._promise_world import _host, world
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._promise_world import World, _host, world
 from tests.test_promises import _harness
 from tests.test_switch import OLD, Killed, SwitchCase, board
 
@@ -157,11 +165,11 @@ class TestSafety(SwitchCase):
         path.with_suffix(".lock").unlink()
         for response in (self.start(w), w.owner("pause", j.id), w.owner_types("resume", j.id),
                          w.owner("land-change", w.name, "1", "--expected-head-sha", "a" * 40)):
-            self.assertIn("hermes factonio ledger restore", response["error"])
+            self.assertIn(f"`hermes factonio ledger restore {copy.name}`", response["error"])  # the pages would hide a path
         w.tick()
         self.assertFalse(path.exists())
         self.assertEqual(board(), before)
-        self.assertEqual(w.owner_types("ledger", "restore", str(copy))["exit"], 0)
+        self.assertEqual(w.owner_types("ledger", "restore", copy.name)["exit"], 0)
         self.assertTrue(ledger.read(j.id))
 
     def test_open_actions_and_cards_are_all_named(self):
@@ -313,7 +321,7 @@ class TestSafety(SwitchCase):
             self.assertNotEqual(w.owner_types("ledger", "switch")["exit"], 0)
         self.assert_untouched(w, before)
 
-    def test_grants_carry_once_and_can_be_revoked(self):
+    def test_grants_need_approval_again_and_can_be_revoked(self):
         w = self.enterContext(world())
         _harness(w, "python3 -m unittest")
         self.assertEqual(w.owner_types("harness", "approve", w.name)["exit"], 0)
@@ -322,10 +330,12 @@ class TestSafety(SwitchCase):
         self.add_trail()
         result = w.owner_types("ledger", "switch")
         self.assertEqual(result["exit"], 0, result)
-        self.assertIn("python3 -m unittest", result["screen"])
+        self.assertIn("approve every project's commands again", result["screen"])
         with closing(sqlite3.connect(Path(result["backup"]) / "ledger.db")) as db:
             self.assertGreater(db.execute("SELECT count(*) FROM events").fetchone()[0], 0)
-        self.assertEqual(load_approval_snapshot(), approved)
+        self.assertEqual(load_approval_snapshot(), {})
+        self.assertEqual(w.owner_types("harness", "approve", w.name)["exit"], 0)
+        self.assertEqual(load_approval_snapshot().keys(), approved.keys())
         self.assertEqual(w.owner_types("harness", "approve", w.name, "--revoke")["exit"], 0)
         self.assertEqual(load_approval_snapshot(), {})
 
@@ -336,3 +346,322 @@ class TestSafety(SwitchCase):
             with self.assertRaisesRegex(RuntimeError, "reached installer"):
                 w.owner("init")
         self.assertEqual(len(list((self.folder() / "backups").glob("ledger-*.db"))), 1)
+
+    def test_waits_without_cards_are_part_of_confirmation(self):
+        for kind in ("plan", "reviewed", "rejected"):
+            with self.subTest(kind=kind), world(hosted=kind != "plan") as w:
+                if kind == "plan":
+                    self.assertTrue(w.owner_types("plan", "policy", w.name, "--set", "ask")["ok"])
+                    j = w.start(mode="feature")
+                    j.define()
+                else:
+                    j = w.start()
+                    j.build(opens_pr=True)
+                    j.review(code="reject" if kind == "rejected" else "pass")
+                w.tick()
+                self.assertTrue(w.waiting())
+                self.add_trail()
+                result = w.owner_types("ledger", "switch")
+                self.assertEqual(result["exit"], 0, result)
+                shown = result["screen"].split("Repositories")[0]
+                self.assertIn(j.id, shown)
+                self.assertIn(kind, shown)
+                self.assertIn("will not carry over", shown)
+                self.assertIn(result["archive"], shown)
+                if kind != "plan":
+                    self.assertIn("PR #41", shown)
+                self.assertEqual(w.waiting(), [])
+
+    def test_named_old_work_is_not_reported_missing(self):
+        w = self.old()
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+        for args in (("status", "--workstream"), ("pause",), ("archive",)):
+            with self.subTest(args=args):
+                self.assertIn("from before the switch", str(w.owner_types(*args, "old-finished")))
+        j = w.start()
+        self.assertEqual(w.owner("status", "--workstream", j.id)["exit"], 0)
+
+    def test_owner_can_put_old_cards_away_without_git_or_a_record(self):
+        w = self.old(live="ready")
+        original = self.trail().read_bytes()
+        for cmd in (w.agent_types, w.owner):
+            self.assertNotEqual(cmd("archive", "old-live")["exit"], 0)
+        self.assertIn("hermes factonio archive old-live", w.owner_types("ledger", "switch")["error"])
+        with patch("subprocess.Popen", side_effect=AssertionError("no Git")):
+            archived = w.owner_types("archive", "old-live")
+        self.assertEqual(archived["exit"], 0, archived)
+        self.assertEqual([r[3] for r in board() if r[1] == "old-live"], ["archived"])
+        self.assertEqual(self.trail().read_bytes(), original)
+        self.assertFalse(ledger.ledger_path().exists())
+        self.assertFalse(self.start(w).get("ok"))
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+
+    def test_late_trail_even_with_no_new_events(self):
+        w = self.old()
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+        self.add_trail()
+        _host(lambda k, c: k.create_task(c, title="Board moved", assignee="other"))
+        for action in ("switch", "switch-back"):
+            refusal = w.owner_types("ledger", action)
+            self.assertNotEqual(refusal["exit"], 0, action)
+            self.assertIn(str(self.trail()), refusal["error"])
+        self.trail().rename(self.folder() / "late.db")
+        self.assertEqual(w.owner_types("ledger", "switch-back")["exit"], 0)
+        self.assertEqual(self.trail().read_bytes(), (self.folder() / "late.db").read_bytes())
+
+    def test_first_backup_survives_a_changed_board(self):
+        w = self.enterContext(world())
+        original = ledger.append("prior", lambda _: [ledger.New("note.recorded", "system", {"text": "keep"}) for _ in range(12)])
+        self.add_trail()
+        self.interrupted(w, lambda path: path == self.trail())
+        _host(lambda k, c: k.create_task(c, title="Board moved", assignee="other"))
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+        self.assertEqual(w.owner_types("ledger", "switch-back")["exit"], 0)
+        self.assertEqual([r["type"] for r in self.recorded()], [e.type for e in original])
+
+    def test_era_backup_is_immediate_and_recoverable(self):
+        w = self.enterContext(world())
+        ledger.append("other", lambda _: [ledger.New("note.recorded", "system", {"text": "prior"})])
+        previous = ledger.back_up()
+        self.add_trail()
+        result = w.owner_types("ledger", "switch")
+        self.assertEqual(result["exit"], 0, result)
+        self.assertNotEqual(ledger.back_up(daily=True), previous)
+        copy = Path(result["snapshot"])
+        self.assertEqual(ledger.back_up(daily=True), copy)
+        self.assertIn("different era", w.owner_types("ledger", "restore", str(previous))["error"])
+        ledger.ledger_path().unlink()
+        self.assertIn(copy.name, self.start(w)["error"])
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, "different era"):
+            ledger.restore(previous)
+        self.assertEqual(w.owner_types("ledger", "restore", str(copy))["exit"], 0)
+        self.assertEqual(w.owner_types("ledger", "switch-back")["exit"], 0)
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+        self.assertIn("different era", w.owner_types("ledger", "restore", str(copy))["error"])
+        ledger.ledger_path().unlink()
+        ledger.backup_age()
+        for path in (self.folder() / "backups").glob("*.db"):
+            if path not in (previous, copy):
+                path.unlink()
+        self.assertIn("no checked local backup", self.start(w)["error"])
+
+    def test_missing_and_empty_trail(self):
+        for state in ("missing", "empty"):
+            with self.subTest(state=state):
+                w = self.old()
+                if state == "empty":
+                    self.trail().write_bytes(b"")
+                else:
+                    self.trail().unlink()
+                result = w.owner_types("ledger", "switch")
+                self.assertEqual(result["exit"], 0, result)
+                self.assertIn(state, result["screen"])
+                self.assertIn("could not be read", result["screen"])
+                if state == "empty":
+                    self.assertEqual(Path(result["archive"]).read_bytes(), b"")
+                self.assertTrue(w.start().id)
+
+    def test_locks_and_rechecks_every_board(self):
+        from factonio.foundation import store_kanban as kb
+        w = self.old()
+        a = kb.resolve_kanban_db_path()
+        b = a.with_name("other.db")
+        with closing(sqlite3.connect(a)) as db, closing(sqlite3.connect(b)) as other:
+            db.backup(other)
+        held = []
+        backup = ledger.store.Cutoff._backup
+
+        def intervene(state, *args):
+            backup(state, *args)
+            held.extend(kb.holds_spawn_lock(path) for path in (a, b))
+            with closing(sqlite3.connect(b)) as db, db:
+                db.execute("UPDATE tasks SET status='ready'")
+
+        with patch.object(kb, "board_slugs", return_value=["other"]), patch.object(
+                kb, "resolve_kanban_db_path", side_effect=lambda board=None: b if board == "other" else a), patch.object(
+                    ledger.store.Cutoff, "_backup", intervene):
+            result = w.owner_types("ledger", "switch")
+        self.assertEqual(held, [True, True])
+        self.assertNotEqual(result["exit"], 0)
+        self.assertTrue(self.trail().exists())
+
+    def test_back_names_unfinished_work(self):
+        w = self.old()
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+        j = w.start()
+        ledger.append("outside", lambda _: [ledger.New("action.requested", "system", {"kind": "publish"})])
+        said = w.owner_types("ledger", "switch-back", typed="no")["screen"]
+        self.assertIn(j.id, said)
+        self.assertIn("ready", said)
+        self.assertIn("outside: Publication is unconfirmed", said)
+
+    def test_full_disk_names_the_problem(self):
+        w = self.old()
+        with patch.object(ledger.store.Cutoff, "_backup", side_effect=OSError(errno.ENOSPC, "no space")):
+            self.assertIn("disk is full", w.owner_types("ledger", "switch")["error"])
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+
+    def test_future_card_does_not_hide_a_new_board(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+        w = self.old()
+
+        def future(_, conn):
+            with conn:
+                conn.execute("UPDATE tasks SET created_at=created_at+36000")
+
+        _host(future)
+        self.assertEqual(w.owner_types("ledger", "switch")["exit"], 0)
+        with patch.dict(os.environ, HERMES_KANBAN_DB=str(w.home / "new.db")):
+            with connect_closing():
+                pass
+            j = w.start()
+            self.assertEqual(self.listed(w), [j.id])
+
+
+# This program runs in a separate interpreter importing only the exported version and its own CLI fixture.
+_OLD = '''
+import json, os, sys
+from pathlib import Path
+from tests._repo_fixtures import _cli, _git_env, _git, _commit, _complete
+from hermes_cli.kanban_db_connect import connect_closing
+home = Path(sys.argv[1])
+os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_DB=sys.argv[2], HERMES_KANBAN_BOARD="default")
+with connect_closing():
+    pass
+repo = home / "app"
+cli = _cli()
+def call(*args):
+    code, out, err = cli(*args, "--json")
+    assert code == 0, (args, out, err)
+    answer = json.loads(out)
+    assert answer["ok"], answer
+    return answer
+with _git_env():
+    if not repo.exists():
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        _commit(repo, {"app.py": "VALUE=1"}, "init")
+        call("add", "--local", "--path", str(repo))
+    for mode in sys.argv[3:]:
+        if mode == "open":
+            call("start", "local/app", "What is VALUE?", "--title", "Old job", "--mode", "investigate")
+        if mode == "again":
+            call("status")
+            call("start", "local/app", "Next job", "--title", "Next job")
+        if mode == "finish":
+            with connect_closing() as db:
+                card = db.execute("SELECT id FROM tasks WHERE status='ready'").fetchone()[0]
+            _complete(card, None, report="VALUE is one.")
+            assert call("status")["cards"][0]["status"] == "done"
+        if mode == "wait":
+            j = call("start", "local/app", "Set VALUE to two.", "--title", "Old change", "--mode", "quick")
+            _git(repo, "checkout", "-b", "feature")
+            sha = _commit(repo, {"app.py": "VALUE=2"}, "change")
+            _git(repo, "checkout", "main")
+            _complete(j["task_id"], None, branch="feature", head_sha=sha)
+            res = call("verify", "local/app", "--workstream", j["workstream"], "--branch", "feature", "--head-sha", sha,
+                       "--impl-card-id", j["task_id"])
+            for key in ("verify_code_task_id", "verify_behavior_task_id"):
+                _complete(res[key], "pass", head_sha=sha)
+            assert all(c["status"] == "done" for c in call("status")["cards"])
+        if mode == "approve":
+            from factonio.harness import approve_harness
+            call("harness", "init", "local/app")
+            _commit(repo, {}, "project commands")
+            assert approve_harness("local/app")["ok"]
+'''
+
+
+def _old(root, home, *modes):
+    subprocess.run([sys.executable, "-B", "-c", _OLD, str(home), os.environ["HERMES_KANBAN_DB"], *modes], cwd=root,
+                   env={**os.environ, "PYTHONPATH": str(root / "src")}, check=True, timeout=40)
+
+
+class TestUpgrades(SwitchCase):
+    versions = {5: "1dd42ab2001653e820db777133d9358c82c7193e", 6: "5480fdab90c8e347cdb3e08ba05a72a3a08a2971"}
+
+    def history(self):
+        with closing(sqlite3.connect(self.trail())) as db:
+            return db.execute("SELECT * FROM decisions ORDER BY rowid").fetchall()
+
+    def upgrade(self, root, version, mode):
+        with isolated_hermes_home(fresh=True) as home:
+            w = World(home, "local/app", None)
+            if root:
+                _old(root, home, *({"finished": ("open", "finish"), "approve": ("open", "finish", "approve")}.get(mode, (mode,))))
+            else:
+                with zipfile.ZipFile(PLUGIN_ROOT / "tests/fixtures/switch" / f"{version}-{mode}.zip") as archive:
+                    for name in archive.namelist():
+                        archive.extract(name, home)
+            before = self.history()
+            self.assertTrue(before)
+            self.assertNotEqual(w.owner("start", w.name, "No new work")["exit"], 0)
+            if mode == "open":
+                refusal = w.owner_types("ledger", "switch")
+                self.assertNotEqual(refusal["exit"], 0)
+                self.assertIn("previous version", refusal["error"])
+                self.assertEqual(self.history(), before)
+                if root:
+                    _old(root, home, "finish")
+                else:
+                    self.assertEqual(w.owner_types("archive", "local-app-old-job")["exit"], 0)
+            before = self.history()
+            result = w.owner_types("ledger", "switch")
+            self.assertEqual(result["exit"], 0, result)
+            if mode == "wait":
+                self.assertIn("local-app-old-change: A reviewed change", result["screen"])
+            if mode == "approve":
+                self.assertTrue((self.folder() / "harness_approvals.json").is_file())
+                self.assertEqual(load_approval_snapshot(), {})
+            self.assertEqual(w.owner_types("ledger", "switch-back")["exit"], 0)
+            self.assertEqual(self.history(), before)
+            if root:
+                _old(root, home, "again")
+                self.assertEqual(self.history()[:len(before)], before)
+                self.assertGreater(len(self.history()), len(before))
+
+    def test_a_bad_entry_does_not_hide_other_answers_or_allow_a_stale_confirmation(self):
+        with isolated_hermes_home(fresh=True) as home:
+            w = World(home, "local/app", None)
+            with zipfile.ZipFile(PLUGIN_ROOT / "tests/fixtures/switch/6-wait.zip") as archive:
+                for name in archive.namelist():
+                    archive.extract(name, home)
+            def append(*events):
+                with closing(sqlite3.connect(self.trail())) as db, db:
+                    db.executemany("INSERT INTO decisions(id, ts, workstream, decision, result, evidence_json) "
+                                   "VALUES (?, CURRENT_TIMESTAMP, ?, ?, ?, ?)", events)
+
+            append(("d_bad", "other", "start_workstream", "spawned", "{"),
+                   ("d_worker", "question", "intervention_request", "asked", '{}'),
+                   ("d_assessment", "retry", "spawn_assessment", "spawned", '{}'),
+                   ("d_limit", "limited", "merge_only_request", "asked", '{"change_id":65}'))
+
+            def change():
+                append(("d_pub", "published", "publish_change", "published", '{"pr_number":92}'))
+
+            result = w.owner_types("ledger", "switch", meanwhile=change)
+            self.assertIn("limited PR #65: The repair limit", result["screen"])
+            self.assertIn("retry: The repair limit", result["screen"])
+            self.assertIn("question: A worker needs an answer", result["screen"])
+            self.assertIn("could not be read", result["screen"])
+            self.assertIn("A reviewed change", result["screen"])
+            self.assertNotEqual(result["exit"], 0)
+            self.assertTrue(self.trail().exists())
+            again = w.owner_types("ledger", "switch")
+            self.assertIn("PR #92: A published change", again["screen"])
+            self.assertEqual(again["exit"], 0, again)
+
+    def test_real_releases_or_saved_homes(self):
+        for version, revision in self.versions.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                available = subprocess.run(["git", "cat-file", "-e", revision], cwd=PLUGIN_ROOT, capture_output=True).returncode == 0
+                if available:
+                    subprocess.run(["git", "archive", "-o", str(root / "old.tar"), revision], cwd=PLUGIN_ROOT, check=True)
+                    with tarfile.open(root / "old.tar") as archive:
+                        archive.extractall(root, filter="data")
+                else:
+                    print(f"Using saved Trail {version} homes: {revision} not in this clone.")
+                for mode in ("open", "finished", "wait", *(("approve",) if version == 6 else ())):
+                    with self.subTest(version=version, mode=mode):
+                        self.upgrade(root if available else None, version, mode)

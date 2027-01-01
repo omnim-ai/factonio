@@ -112,9 +112,10 @@ class TestRerunCore(unittest.TestCase):
         self.assertEqual((ok.why, ok.change_id, ok.unit), ("look again", 7, UNIT))
         self.assertEqual(sr.parse_request({**REQUEST, "change_id": "feat/x", "why": "w" * 4000}).change_id, "feat/x")
         self.assertIsNone(sr.parse_request({**REQUEST, "unit": None}).unit)
+        from factonio.config.config.settings import private_digest
         self.assertEqual(ok.terms("u9", "acme-svc"), {
             "repo": "acme-svc", "workstream": WS, "unit": "u9", "change_id": 7, "reviewer_id": "sdk",
-            "round_id": "d_0123456789ab", "expected_attempt": 1, "why_sha256": hashlib.sha256(b"look again").hexdigest()})
+            "round_id": "d_0123456789ab", "expected_attempt": 1, "why_sha256": private_digest("look again")})
         links = [sr.parse_request({**REQUEST, "why": f" see https://ci.test/run/{n}\n"}) for n in ("one", "two")]
         self.assertEqual(links[0].why, links[1].why)
         self.assertNotIn("ci.test", links[0].why)

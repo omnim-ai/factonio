@@ -238,7 +238,7 @@ export const pollInterval = (health: FeedHealth): number | false => (health.stat
 
 /** The shared `GET /status` query (its last good read kept, `useKept`) plus the feed health; subscribing starts the feed
  * when `v2_events` is advertised. */
-export function useStatusQuery(ctx: PluginContext): { status: UseQueryResult<StatusResponse>; health: FeedHealth } {
+export function useStatusQuery(ctx: PluginContext): { status: UseQueryResult<StatusResponse & { warning?: string }>; health: FeedHealth } {
   const client = useQueryClient()
   const [health, setHealth] = useState<FeedHealth>(OFF)
   const status = useStatusCount(ctx, useKept(useQuery<StatusResponse>({

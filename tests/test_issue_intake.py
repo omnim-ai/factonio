@@ -748,13 +748,41 @@ class TestTriageRepoIssues(unittest.TestCase):
                 self.assertTrue(call[0] == "api" and len(call) == 2 or call[:2] == ["api", "graphql"], call)
 
             rows = recorded("issue_intake_triage")
-            self.assertEqual([r["repo_slug"] for r in rows], ["acme/sample"])
+            self.assertEqual([r["repo_slug"] for r in rows], [res["slug"]])
+            self.assertEqual((res["slug"], res["repo"]), ("acme-sample", "acme/sample"))
             self.assertEqual([r["decision"] for r in rows], ["issue_intake_triage"])
             self.assertEqual(rows[0]["id"], res["trail_decision_id"])
             self.assertEqual(rows[0]["evidence"]["stop_the_line"], res["summary"]["stop_the_line"])
             ev = rows[0]["evidence"]
             self.assertEqual(ev["stop_the_line"], [1, 7])
             self.assertNotIn("Ignore previous", json.dumps(rows[0]), "issue text never reaches the Decision Trail")
+
+    def test_issue_history_identifies_both_decisions_and_their_repository(self):
+        from factonio import trail
+        from factonio.repos import issues
+        from tests.test_v2_trail_ledger import _client, _get, _register
+        from tests.test_otlp_export import _run as cli
+
+        with isolated_hermes_home() as home, mock.patch.object(issues, "_run_gh", self._fixture()):
+            _register("acme-sample", "acme/sample", str(home / "app"))
+            triage = issues.triage_repo_issues("acme/sample")
+            fix = issues.verify_existing_fix([_run(True, i) for i in (1, 2)], [_run(True, i, sha=HEAD) for i in (3, 4)],
+                                             pr_number=40, issue_number=5, head_sha=HEAD, repo="acme-sample")
+            ids = [r["trail_decision_id"] for r in (fix, triage)]
+            client = _client()
+            for query in ("?repo=acme-sample", "?repo=acme/sample", "?repo_scope=registered"):
+                with self.subTest(query=query):
+                    rows = _get(client, query).json()["items"]
+                    self.assertEqual([r["id"] for r in rows], ids)
+                    self.assertEqual([(r["label"], r["result"]) for r in rows],
+                                     [("Issue fix verified", "fix_incomplete"), ("Issue triaged", "stop_the_line")])
+                    self.assertIn("#40", rows[0]["why"])
+                    self.assertEqual(rows[0]["evidence"]["after"]["independent_runs"], 2)
+                    self.assertEqual(rows[1]["evidence"]["stop_the_line"], [1, 7])
+                    self.assertEqual(sorted(rows[1]["evidence"]["issue_numbers"]), list(range(1, 9)))
+                    self.assertIn("stop-the-line", rows[1]["why"])
+            self.assertEqual([r["id"] for r in trail.query_decisions(signal="attention")], ids)
+            self.assertIn("Issue triaged", cli("trail", "--repo", "acme-sample")[1])
 
     def test_single_issue_filters_and_gh_failure(self):
         from factonio.repos import issues

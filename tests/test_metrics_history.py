@@ -135,7 +135,7 @@ class TestMilestoneHooks(unittest.TestCase):
                 seed_review("acme-sample-i3", dict(code=f"c{change}", behavior=f"b{change}"), repository="acme/sample",
                             round_id=round_id, change=change, unit=f"u{change}", head=HEAD_SHA, verdicts=dict(code="pass", behavior="pass"))
             tools = _tools()
-            queued = FakeGh(_pr(), readback={"state": "OPEN", "mergedAt": None, "baseRefName": "main"})
+            queued = FakeGh(_pr(), readback={"state": "OPEN", "mergedAt": None, "baseRefName": "main", "headRefOid": HEAD_SHA})
             with mock.patch("factonio.repos._run_gh", queued):
                 out = json.loads(tools["factonio_land_change"]["handler"](
                     {"repo": "acme/sample", "change_id": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
@@ -143,7 +143,7 @@ class TestMilestoneHooks(unittest.TestCase):
             self.assertEqual([r["result"] for r in trail.landings()], ["queued"])
             self.assertEqual(metrics_history_payload()["snapshots"], [])
 
-            merged = FakeGh(_pr(), readback={"state": "MERGED", "mergedAt": "2026-11-25T12:00:00Z", "baseRefName": "main"})
+            merged = FakeGh(_pr(), readback={"state": "MERGED", "mergedAt": "2026-11-25T12:00:00Z", "baseRefName": "main", "headRefOid": HEAD_SHA})
             with mock.patch("factonio.repos._run_gh", merged):
                 out = json.loads(tools["factonio_land_change"]["handler"](
                     {"repo": "acme/sample", "change_id": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
@@ -228,6 +228,14 @@ class TestMilestoneHooks(unittest.TestCase):
 class TestHistoryApiAndCli(unittest.TestCase):
     def _seed(self) -> list[dict[str, Any]]:
         return [_land(0, 60), _land(1, 10), _land(2, 3, "t2", "acme-web"), _land(3, 1)]
+
+    def test_invalid_workstream_is_refused_like_history(self):
+        with isolated_hermes_home():
+            for flags in ([], ["--json"]):
+                args = ["metrics", "--workstream", "Bad Name", *flags]
+                refused = _cli()(*args, "--history")
+                self.assertEqual(refused[0], 1)
+                self.assertEqual(_cli()(*args), refused)
 
     def test_history_cli_filters_order_limits_and_metrics_history_block(self):
         with isolated_hermes_home(stores=True) as home:

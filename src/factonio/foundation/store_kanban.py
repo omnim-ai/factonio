@@ -532,10 +532,10 @@ def _board_busy_s() -> float:
 
 
 @contextmanager
-def open_board(board: Optional[str] = None) -> Iterator[Any]:
+def open_board(board: Optional[str] = None, *, whole_board: bool = False) -> Iterator[Any]:
     """Hermes's read-write connection to an existing, healthy `kanban.db` (`board_health` first, so Hermes never
     initializes, repairs or re-permissions it); raises `BoardUnavailable` instead. `create_workstream_task` accepts
-    only a connection opened here."""
+    only a connection opened here. Only maintenance before the switch uses the ``whole_board``."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     path = resolve_kanban_db_path(board)
@@ -547,7 +547,8 @@ def open_board(board: Optional[str] = None) -> Iterator[Any]:
             conn = stack.enter_context(connect_closing(board=board))
         except (sqlite3.Error, OSError) as exc:
             raise BoardUnavailable(f"the board {path.name} is {sqlite_problem(exc)} ({exc})") from None
-        board_scope(conn, True)
+        if not whole_board:
+            board_scope(conn, True)
         _thread_list(_OPEN_BOARDS).append(conn)
         try:
             yield conn

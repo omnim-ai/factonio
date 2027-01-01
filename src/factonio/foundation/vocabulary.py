@@ -811,7 +811,7 @@ _HTTP_METHODS = ("GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS")
 _HTTP_ROUTE = "".join(f"(?<!{method} )" for method in _HTTP_METHODS)
 _PATH_START = (r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\]"
                rf"|{_HTTP_ROUTE}/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
-_LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
+LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
 CREDENTIAL_RE = re.compile("|".join((
     r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",
     r"(?i:(?<![\w-])(?=[\w-]*?(?:authorization|bearer|passw(?:or)?d|secret|token|api[-_]?key|access[-_]?key|"
@@ -824,24 +824,8 @@ SENSITIVE_TEXT_RE = re.compile("|".join((
     CREDENTIAL_RE.pattern,
     r"(?<![\w+.-])[A-Za-z][\w+.-]*://\S+",
     *(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
-    rf"(?<![\w./~-]){_PATH_START}{_LINE_TAIL}",
-    rf"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\]){_LINE_TAIL}",
-)))
-
-# The same for a reviewer's own words (`review_text`), which a repair works from: a web route, a closing tag, a relative path
-# and a plain web address stay. A host path needs its root AND a folder in it, and still runs to its closing quote or line end.
-_HOST_ROOT = "(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc|usr|data|run)"
-_HOST_START = (rf"(?:/{_HOST_ROOT}/|~[/\\]|[A-Za-z]:[/\\](?!/)"
-               r"|(?i:file):/|(?<![\w\\])\\\\[\w.$-]+[/\\])")
-PRIVATE_TEXT_RE = re.compile("|".join((
-    CREDENTIAL_RE.pattern,
-    r"(?<![\w+.-])(?!(?i:https?|file):)[A-Za-z][\w+.-]*://\S+",
-    r"(?<![\w+.-])(?i:https?)://[^/\s@]*@\S+",  # a login in the address
-    r"(?<=[?&])[\w.-]{0,64}?(?i:sig|key|auth|code|session|passw|token|secret)[\w.-]{0,64}=[^\s&\"'`<>]*",  # a signed or one-time address
-    *(rf"(?<={q}){_HOST_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
-    rf"(?<![\w./~-]){_HOST_START}{_LINE_TAIL}",
-    rf"(?<![\w./~-])(?:\.\.[/\\])+{_HOST_ROOT}[/\\]{_LINE_TAIL}",
-    rf"(?<!\S)\S*?(?i:\.hermes|hermes[_-]home|plugin-data){_LINE_TAIL}",
+    rf"(?<![\w./~-]){_PATH_START}{LINE_TAIL}",
+    rf"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\]){LINE_TAIL}",
 )))
 
 WITHHELD_BARRIER = "[withheld: barrier]"
@@ -898,14 +882,6 @@ def barrier_text(text: str, hidden: Optional[Collection[str]] = ()) -> str:
     if hidden is None or contains_holdout_reference(text) or names_any(text, hidden):
         return WITHHELD_BARRIER
     return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
-
-
-def review_text(text: str, hidden: Optional[Collection[str]] = ()) -> str:
-    """A reviewer's ``text`` for whoever repairs or retests: withheld like `barrier_text` when it mentions a holdout or a
-    ``hidden`` name; else only secrets and host paths (`PRIVATE_TEXT_RE`) are `WITHHELD_SENSITIVE` (owner decision, 1 January 2027)."""
-    if hidden is None or contains_holdout_reference(text) or names_any(text, hidden):
-        return WITHHELD_BARRIER
-    return PRIVATE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
 
 
 def names_any(text: str, names: Collection[str]) -> bool:

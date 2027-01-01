@@ -906,9 +906,12 @@ def handle_cli(args: Any, plugin_dir: Path) -> None:
         return
     as_json = bool(getattr(args, "json", False))
     try:
-        if args.factonio_cmd not in ("ledger", "doctor", "list"):  # a list of Repositories reads no record
+        if args.factonio_cmd not in ("ledger", "doctor", "list", "archive"):  # archive checks the era under the Card lock
             from ..ledger.store import require_switched
             require_switched()
+        if args.factonio_cmd in ("status", "trail", "pause", "resume", "done", "archive") and getattr(args, "workstream", None):
+            from ..ledger.cutoff import check_current_work
+            check_current_work(args.workstream)
         spec.handler(args, as_json, plugin_dir)
     except StateUnknown as exc:  # every command's state_unknown refusal: ok false, blocked_by, exit 1
         if exc.workstream is None:

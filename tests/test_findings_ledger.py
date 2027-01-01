@@ -1686,7 +1686,20 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                  ("log in ~/notes/list b.txt", f"log in {w}"), ("../../home/ann/x y", w), ("file:///home/ann/a b.txt", w),
                  ("see ~/.hermes/kanban db", f"see {w}"), ("postgres://u:p@db/x fails", f"{w} fails"),
                  ("https://ann:pw@x.test/a fails", f"{w} fails"), ("https://x.test/a?X-Amz-Signature=abc&x=1", f"https://x.test/a?{w}&x=1"),
-                 ("/reset?code=9f8e fails", f"/reset?{w} fails"),
+                 ("/reset?code=9f8e fails", f"/reset?{w} fails"), ("/in?otp=4829&x=1 and https://a.test/in?jwt=a.b.c", f"/in?{w}&x=1 and https://a.test/in?{w}"),
+                 # An address that is itself a key, or names a folder of this computer, also percent-encoded.
+                 *((f"post to {a}.", f"post to {w}.") for a in (
+                     "https://hooks.slack.com/services/T0/B0/x9", "https://api.telegram.org/bot12:Hk3/sendMessage",
+                     "https://discord.com/api/webhooks/12/aB3", "https://acme.webhook.office.com/webhookb2/a1/IncomingWebhook/f0",
+                     "https://a.test/api/webhook/a1b2c3d4e5f6a7b8", "https://a.test/share/x9KqT2mLw8ZrB4vNc7Yd",
+                     "http://localhost:5173/@fs/home/ann/app/a.ts", "http://localhost/@fs%2Fhome%2Fann%2Fa.ts", "http://127.0.0.1:80/srv/app/a.ts",
+                     "https://a.test/files/home/ann/a.ts")), ("see /Library/Logs/a b.txt", f"see {w}"),
+                 *((f"Redirect /a. See https://a.test/?f=holdout{slash}value.md", fl.WITHHELD_BARRIER) for slash in ("%2F", "%252F")), ("See https://a.test/?f=%68oldout/value.md", fl.WITHHELD_BARRIER),
+                 *((kept, kept) for kept in (
+                     "See https://docs.python.org/3/library/re.html#re.sub.", "https://github.com/acme/app/pull/12/files",
+                     "https://github.com/acme/app/blob/8a76085b4d9d0b4378f730ab394e59135403db92/src/MyComponentV2Controller.java#L12",
+                     "https://a.test/posts/How-To-Fix-2-Things-In-Vue3-And-React", "(see https://a.test/u/3f2504e0-4f89-11d3-9a0c-0305e82c3301)",
+                     "https://a.test/home/settings and https://a.test/webhooks/list", "/media/logo.png and /builds/12 are 404")),
                  ("GET /v2/cards?x=1 then POST /login, DELETE /cards/7", "GET /v2/cards?x=1 then POST /login, DELETE "
                   "/cards/7"), ("GET /home/u/x", f"GET {w}"), ("a/b and/or 3/4 $PWD/src src/a.py:3", "a/b and/or 3/4 "
                                                                                           "$PWD/src src/a.py:3"),
@@ -1702,7 +1715,8 @@ class TestRetryEvidenceSafety(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(fl._barrier(text), expected)
         for long in ("/" * 200000, "password=" + "a" * 200000 + '"', "GET " * 50000, "\\" * 100000, "a?" * 100000, "&a" * 100000,
-                     "?" + "key" * 60000, "../" * 70000, "https://" * 30000, "/home/" * 40000):  # linear
+                     "?" + "key" * 60000, "../" * 70000, "https://" * 30000, "/home/" * 40000,
+                     "https://a.test/" + "aB3" * 70000, "http://localhost/" * 20000, "%25" * 70000, "https://a.test/" + "webhook/" * 30000):  # linear
             self.assertLessEqual(len(fl._barrier(long)), len(long))
 
     def _legacy(self, lane: str, runs_a: list[Any], *, reporter: tuple[int, int] = (6, 7)) -> dict[str, Any]:

@@ -827,15 +827,16 @@ def run_watchdog_tick(
     interval_s = max(30, int(settings.get("watchdog_interval_minutes") or 5) * 60)
     now_ts = float(now if now is not None else time.time())
 
-    last_ts = float(ctx.state.get(STATE_KEY_LAST_SCAN, 0.0) or 0.0)
+    suffix = f":{board}" if board and board != "default" else ""
+    last_ts = float(ctx.state.get(STATE_KEY_LAST_SCAN + suffix, 0.0) or 0.0)
     if last_ts and (now_ts - last_ts) < interval_s:
         return {"ran": False, "reason": "throttled", "alerts": []}
 
-    ctx.state.set(STATE_KEY_LAST_SCAN, now_ts)
+    ctx.state.set(STATE_KEY_LAST_SCAN + suffix, now_ts)
 
     db_path = db_path_override if db_path_override is not None else default_kanban_db_path(board)
 
-    cooldowns: dict[str, Any] = dict(ctx.state.get(STATE_KEY_TRIAGE_COOLDOWNS, {}) or {})
+    cooldowns: dict[str, Any] = dict(ctx.state.get(STATE_KEY_TRIAGE_COOLDOWNS + suffix, {}) or {})
     findings = scan_stuck_cards(
         db_path,
         now=now_ts,
@@ -849,9 +850,9 @@ def run_watchdog_tick(
         runs_root=runs_root,
         llm=getattr(ctx, "llm", None),
     )
-    ctx.state.set(STATE_KEY_TRIAGE_COOLDOWNS, cooldowns)
+    ctx.state.set(STATE_KEY_TRIAGE_COOLDOWNS + suffix, cooldowns)
 
-    reported: dict[str, str] = dict(ctx.state.get(STATE_KEY_ALERTS, {}) or {})
+    reported: dict[str, str] = dict(ctx.state.get(STATE_KEY_ALERTS + suffix, {}) or {})
     emitted: list[dict[str, Any]] = []
     active_ids = {f["task_id"] for f in findings}
 
@@ -876,5 +877,5 @@ def run_watchdog_tick(
         if notify_fn is not None:
             notify_fn(item)
 
-    ctx.state.set(STATE_KEY_ALERTS, reported)
+    ctx.state.set(STATE_KEY_ALERTS + suffix, reported)
     return {"ran": True, "scanned": len(findings), "alerts": emitted}

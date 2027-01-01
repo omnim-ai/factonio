@@ -35,9 +35,10 @@ import json
 import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
+from ..foundation.private_text import review_text
 from ..foundation.vocabulary import WITHHELD_BARRIER
 from ..foundation.registries import (
-    RepoIdentity, barrier_text, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id, review_text,
+    RepoIdentity, barrier_text, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id,
     validate_default_branch,
 )
 # Other names come through the `panel` facade (one edge, a stable module).

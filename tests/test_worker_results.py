@@ -210,6 +210,7 @@ class TestAnAssessment(LimitCase):
             handoff([e for e in before if e.id != last.id], event.data)
 
     def test_it_keeps_no_hidden_name(self) -> None:
+        from factonio.entrypoints.agent_tools_retry import public_words
         from factonio.verification.retry_assessment import assessment_data
         w, j = self.at_limit()
         card = j.cards("assess")[0]
@@ -217,8 +218,8 @@ class TestAnAssessment(LimitCase):
         ids = results(j, "assessment")[0].data["open_ids"]
         meta = {"outcome": "different_approach", "why": "See rounding-trap.md.", "recommendation": "Read rounding-trap.md.",
                 "inventory": [{"finding_ids": ids, "location": "app.py:1", "violation": "As in rounding-trap.md", "fix": "Set it."}]}
-        self.assertIn("rounding-trap", str(assessment_data(row, meta, [])))
-        self.assertNotIn("rounding-trap", str(assessment_data(row, meta, ["rounding-trap.md"])))
+        self.assertIn("rounding-trap", str(assessment_data(row, meta, public_words(meta, []))))
+        self.assertNotIn("rounding-trap", str(assessment_data(row, meta, public_words(meta, ["rounding-trap.md"]))))
 
     def test_it_decides_only_while_it_is_about_the_last_build(self) -> None:
         """The answer to it starts one more Build. When that one is rejected too, the old answer starts nothing again."""

@@ -67,10 +67,16 @@ def _due(stream: str, card: Any, card_id: str) -> tuple[str, dict[str, Any] | No
 
 def handoff_question(**kwargs: Any) -> bool:
     """Return true only when the handoff is known not to need a question."""
-    card_id = kwargs.get("task_id")
+    from .pause_owner import on_board
+
+    with on_board(kwargs.get("board")):
+        return _handoff(kwargs.get("task_id"))
+
+
+def _handoff(card_id: Any) -> bool:
     if not card_id:
         return False
-    db = resolve_kanban_db_path(kwargs.get("board"))
+    db = resolve_kanban_db_path()
     card = read_task_row(db, card_id, f"id, status, {WORKSTREAM_SELECT}")
     if not card or not (stream := card["workstream"]):
         return False
@@ -93,7 +99,7 @@ def _missed_plans(current: _Stamps) -> None:
     from ..config.config import live_plan_approval, plan_approval_lock
     from ..ledger.plans import adopt_waiting, governing_plan
 
-    for stream, events in ledger.histories("plan.submitted").items():
+    for stream, events in _histories("plan.submitted").items():
         with _apart(stream):
             plan = governing_plan(events)
             if not plan.origin or not plan.submission:
@@ -118,7 +124,7 @@ def _missed_handoffs(current: _Stamps) -> None:
     """Recover lost hooks from one snapshot of observations and questions, without polling the forge."""
     from ..foundation.store_kanban import open_board_ro
 
-    histories = ledger.histories(("observation.recorded", "decision.asked"))
+    histories = _histories(("observation.recorded", "decision.asked"))
     with _apart("stopped verifications"):
         command_questions.recover(histories)
     with _apart("reviews"), open_board_ro() as conn:
@@ -192,21 +198,36 @@ def _reported(event: ledger.Event) -> tuple[str, dict[str, Any] | None]:
     return "retry_limit", repair_facts(event.stream, "retry_limit", data["card_id"], data["unit"], local=True)
 
 
+def _histories(types: str | tuple[str, ...], unanswered: str | None = None) -> dict[str, list[ledger.Event]]:
+    from .actions import turn_histories
+
+    histories = turn_histories(types, unanswered)
+    if unanswered:
+        return histories  # check_questions decodes these under its own per-stream guard
+    here = {}
+    for stream, events in histories.items():
+        with _apart(stream):
+            questions(events)
+            here[stream] = events
+    return here
+
+
 def check_questions() -> None:
     current: _Stamps = {}
-    for events in ledger.histories("decision.asked", unanswered_by="decision.made").values():
-        for q in questions(events).values():
-            if q.end:
-                continue
-            with _apart(f"question {q.asked.id}"):
-                if q.asked.data["kind"] in ("plan", "design"):
-                    key = (q.asked.stream, q.asked.id)
-                    stamp = review_stamp(q.asked.stream)
-                    if _checked.get(key) != stamp:
+    for stream, events in _histories("decision.asked", "decision.made").items():
+        with _apart(stream):
+            for q in questions(events).values():
+                if q.end:
+                    continue
+                with _apart(f"question {q.asked.id}"):
+                    if q.asked.data["kind"] in ("plan", "design"):
+                        key = (stream, q.asked.id)
+                        stamp = review_stamp(stream)
+                        if _checked.get(key) != stamp:
+                            decisions.check_question(q)
+                        current[key] = stamp
+                    else:
                         decisions.check_question(q)
-                    current[key] = stamp
-                else:
-                    decisions.check_question(q)
     _missed_handoffs(current)
     _checked.clear()
     _checked.update(current)

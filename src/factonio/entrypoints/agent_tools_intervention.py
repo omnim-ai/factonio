@@ -121,24 +121,16 @@ def _locked_window(card_id: str, run_id: int) -> Iterator[tuple[dict[str, Any], 
         yield facts[0], window
 
 
-def _host_roots() -> tuple[str, ...]:
-    from ..config.config import list_repos
-    from ..projections.watermark import host_roots
-
-    try:
-        return host_roots(list_repos())
-    except (OSError, ValueError):  # a damaged Repository record must not keep a worker from asking
-        return host_roots({})
-
-
 def tool_request_intervention(args: dict[str, Any], **_: Any) -> dict[str, Any]:
     """Validate one owner request and append it as the Card's ``intervention_request`` for the current run. A second
     request of the same run supersedes the first, also after that run's own ``needs_input`` block (a correction).
     Invalid input returns ``{ok: false, errors}`` and writes nothing."""
+    from .agent_tools_verify_handoff import host_folders
+
     card_id, run_id = _env_binding()
     request, errors = iv.request_from_args(args, run_id)
     if request is not None:
-        errors = iv.never_shown(request, _host_roots())
+        errors = iv.never_shown(request, host_folders())
     if request is None or errors:
         return {"ok": False, "errors": errors, "written": False}
     previous: list[Optional[str]] = [None]

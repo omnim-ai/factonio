@@ -92,6 +92,7 @@ These files hold the reference. The [Manual](https://factonio.omnim.ai/docs/#how
 
 - [Pipeline](docs/pipeline.md): Phases, Verify, Retries, publishing, [Verification Panels](https://factonio.omnim.ai/docs/reference/glossary/#term-verification-panel), [Arena](https://factonio.omnim.ai/docs/reference/glossary/#term-arena), Formal Backends
 - [Configuration](docs/configuration.md): phase models, Repository settings, Harness, Stack Packs, Env Runners
+- [Upgrading](docs/upgrading.md): what to do before and after the move to the event ledger, and how to go back
 - [CLI, tools and API](docs/cli-and-tools.md): every subcommand, agent tool, skill and HTTP route
 - [Compatibility](docs/compatibility.md): canonical names and historical read compatibility
 - [Journey contracts](docs/journey-contracts.md)

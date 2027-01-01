@@ -13,10 +13,13 @@ from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS
 
 
 def require_writable(workstream: str, *, required: bool = False) -> None:
-    """WAL readers can see an old hold while another writer changes it. Probe before side effects, never inside append."""
+    """WAL readers can see an old hold while another writer changes it. Probe before side effects, never inside append. Reads
+    only this Workstream: a damaged record of another one is not its problem."""
     from ..foundation.store_kanban import CardStateUnknown
     try:
-        if ledger.present():
+        with ledger.page_snapshot() as store:
+            exists = store is not None
+        if exists:
             with ledger.held_history(workstream):
                 pass
         elif required:

@@ -325,6 +325,8 @@ class TestWorkstreamItems(unittest.TestCase):
         texts = covered_failures.finding_texts([{"observed": "Page is blank", "expected": "A form.", "input": "secret step"},
                                                 "free prose", {"issue": "scenario name"}], (), behavior=True)
         self.assertEqual(texts, ["Observed: Page is blank. Expected: A form."])
+        route = "Redirect /admin to /login."  # as the next builder reads it
+        self.assertEqual(covered_failures.finding_texts([{"issue": route}], ()), [route])
         advisory = {"kind": "code", "severity": "non-blocking", "observed": "Slow."}
         self.assertEqual(covered_failures.finding_texts([advisory, {**advisory, "severity": "blocking"}], (), behavior=True), ["Observed: Slow."])
 

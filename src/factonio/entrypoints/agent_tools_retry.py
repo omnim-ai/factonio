@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from ..foundation.vocabulary import AMENDMENT_REASONS
 from .agent_tools_common import completion_metadata, ToolSpec, UNIT_SCHEMA
+
+
+def public_words(meta: dict[str, Any], restricted: Optional[list[str]], folders: Sequence[str] = ()) -> Callable[[str], str]:
+    """What the record and the next Build may hold of the worker's words: web routes stay, secrets, folders here and hidden tests do not."""
+    from ..foundation.private_text import review_text
+    from ..foundation.vocabulary import hidden_names
+    from ..ledger.events import stored_text
+
+    hidden = hidden_names(meta, restricted)
+    return lambda value: stored_text(review_text(value, hidden, folders), "worker")
+
+
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own assessment Card: block until its
     metadata holds a valid outcome (`retry_assessment.assessment_handoff_failures`); ``None`` for any other Card."""
@@ -16,7 +28,7 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     from ..ledger.observations import assessment_assignments, handoff
     from ..orchestrator.guards import restricted_scenario_names
     from ..verification.retry_assessment import assessment_data, assessment_handoff_failures
-    from .agent_tools_verify_handoff import assigned_run
+    from .agent_tools_verify_handoff import assigned_run, host_folders
 
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_assessment_card(card_id) if card_id else None
@@ -24,7 +36,7 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
         return None
     assigned_run(card, "assessment")
     stream = card["workstream"]
-    restricted = restricted_scenario_names(stream)
+    restricted, folders = restricted_scenario_names(stream), host_folders()
     meta = completion_metadata(args)
 
     def write(events: list[ledger.Event]) -> list[ledger.New]:
@@ -34,7 +46,7 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
         failures = assessment_handoff_failures(meta, assignment["open_ids"])
         if failures:
             raise ValueError("; ".join(failures))
-        data = {**assignment, **assessment_data(card, meta, restricted)}
+        data = {**assignment, **assessment_data(card, meta, public_words(meta, restricted, folders))}
         return handoff(events, data, closed=card["status"] in INACTIVE_CARD_STATUSES)
 
     try:

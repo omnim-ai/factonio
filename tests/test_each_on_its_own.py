@@ -11,7 +11,7 @@ from unittest import mock
 
 from factonio import ledger
 from factonio.foundation.store_kanban import resolve_kanban_db_path
-from factonio.orchestrator import decisions, handoffs, worker_questions
+from factonio.orchestrator import actions, decisions, handoffs, worker_questions
 from tests._promise_world import Work, World, _host, nothing_is_asked, world
 from tests.test_plan_typed import TypedCase
 
@@ -116,6 +116,22 @@ class TestQuestions(OwnCase):
         w.tick()
         self.assertEqual(self.asked(lost.id, "worker_question"), 1)
         self.assertTrue(w.offers(j.id, "question")["a"].press().taken)
+
+
+class TestDamage(OwnCase):
+    def test_a_damaged_record_stops_neither_the_turn_nor_the_pause_of_another(self) -> None:
+        from tests.test_v2_trail_ledger import _unlocked
+
+        w: World = self.enterContext(world())
+        bad, good = w.start(title="Bad value"), w.start(title="Good value")
+        with _unlocked() as conn:
+            conn.execute("UPDATE events SET data='{' WHERE stream=? AND n=(SELECT max(n) FROM events WHERE stream=?)", (bad.id, bad.id))
+        with self.assertLogs("factonio.orchestrator.actions", "WARNING"):
+            self.assertEqual(list(actions.turn_histories("request.accepted")), [good.id], "a turn goes on with what it can read")
+        self.assertEqual(w.owner("pause", good.id)["exit"], 0)
+        refused = w.owner("pause", bad.id)
+        self.assertNotEqual(refused["exit"], 0)
+        self.assertIn("unreadable", refused["error"])
 
 
 class TestActions(OwnCase):

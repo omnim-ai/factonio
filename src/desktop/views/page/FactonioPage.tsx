@@ -1,5 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
+import { useStatusQuery } from '../../api/live'
 import { navigatePage, resolveTab, useRoute } from '../../api/routes'
 import type { PageTab } from '../../api/routes'
 import { useRef } from '../../api/runtime'
@@ -40,6 +41,7 @@ function PageTabs({ ctx, tab, onSelect }: { ctx: PluginContext; tab: PageTab; on
 
 /** The `/factonio` page shell: header, tabs and the active tab's panel (route state in `?tab=`). */
 export function FactonioPage({ ctx }: { ctx: PluginContext }) {
+  const warning = useStatusQuery(ctx).status.data?.warning
   const route = useRoute()
   const tab = resolveTab(route.tab, route.workstream, VISIBLE_IDS)
   const select = (next: PageTab) => navigatePage({ tab: next })
@@ -49,6 +51,7 @@ export function FactonioPage({ ctx }: { ctx: PluginContext }) {
       <header key="head" className="fc2-page-head">
         <h1 key="t" className="fc2-title">{'Factonio'}</h1>
         <p key="s" className="fc2-sub">{'Every chat and repository: act, audit, measure, tune.'}</p>
+        {warning === undefined ? null : <p key="warning" className="fc2-note" role="status">{warning}</p>}
         {tab === null ? null : <PageTabs key="tabs" ctx={ctx} tab={tab} onSelect={select} />}
       </header>
       {active === undefined ? null : <section key={`panel-${active.id}`} className="fc2-panel" role="tabpanel" id={`fc2-panel-${active.id}`} aria-labelledby={`fc2-tab-${active.id}`} data-tab={active.id}>

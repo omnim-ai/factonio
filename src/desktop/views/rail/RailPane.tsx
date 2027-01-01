@@ -250,6 +250,7 @@ function ScopedRail({ ctx, focused }: { ctx: PluginContext; focused: string | nu
       <div key="s" className="fc2-rail-scope"><Seg label="Scope" options={scopeOptions(focused, session.query.data, status.data)} value={scope} onChange={setScope} /></div>
       <NavLink key="a" href={pageHref({})}>{'Dashboard'}</NavLink>
       {focused === null ? <p key="hint" className="fc2-rail-hint">{'No chat is focused, so every chat is shown.'}</p> : null}
+      {status.data?.warning === undefined ? null : <p key="warning" className="fc2-note" role="status">{status.data.warning}</p>}
       <PendingNav key="p" pending={pending} />
     </header>,
     ws.query.data === undefined && inbox.query.data === undefined

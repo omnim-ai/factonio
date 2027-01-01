@@ -1085,7 +1085,7 @@ def _late_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]
                                                                       "evidence": "BEHAVIOR-STATUS-SENTINEL"}])]}
     for cid, lane in (("t_a", "code"), ("t_h", "behavior"), ("t_s", "specialist"), ("t_a2", "code"), ("t_h2", "behavior")):
         report = json.loads(runs[cid][0]["metadata"])
-        runs[cid][0]["metadata"] = json.dumps({**report, **_review_facts(lane, report, [])})
+        runs[cid][0]["metadata"] = json.dumps({**report, **_review_facts(lane, report, [], ())})
     return tasks, runs
 
 
@@ -1899,7 +1899,7 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
         for cid, lane in (("t_c1", "code"), ("t_beh", "behavior")):
             report = json.loads(runs[cid][0]["metadata"])
             report["findings"][0]["severity"] = "blocking"
-            runs[cid][0]["metadata"] = json.dumps({**report, **_review_facts(lane, report, [])})
+            runs[cid][0]["metadata"] = json.dumps({**report, **_review_facts(lane, report, [], ())})
         with contextlib.ExitStack() as stack:
             home = stack.enter_context(isolated_hermes_home())  # no holdout listing: restricted names []
             _register(home)

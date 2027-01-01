@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Optional, Sequence
 
-from ..foundation.vocabulary import WITHHELD_BARRIER, barrier_text, hidden_names
+from ..foundation.private_text import review_text
+from ..foundation.vocabulary import WITHHELD_BARRIER, hidden_names
 from ..verification.findings_ledger import recorded_severity
 from .served import served_text
 
@@ -30,7 +31,7 @@ def finding_texts(items: Any, roots: Sequence[str], *, behavior: bool = False) -
         if recorded_severity(item) != "blocking":
             continue
         said = _statement(item, behavior)
-        safe = barrier_text(said, hidden_names(item, ())) if said else WITHHELD_BARRIER
+        safe = review_text(said, hidden_names(item, ())) if said else WITHHELD_BARRIER
         line = None if safe == WITHHELD_BARRIER else served_text(safe, FINDING_MAX_CHARS, roots)
         if line is not None:
             out.append(line)

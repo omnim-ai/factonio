@@ -74,6 +74,7 @@ def _confirmed(terms: Terms, effect: str, submit: Callable[[str], Any], check: s
 def handle_ledger(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from .. import ledger
     from ..config.config import in_worker_context
+    from ..ledger.cutoff import backup_file
     from ..verification.decision_host import typed_prefix_verdict
 
     if in_worker_context() is not False:
@@ -100,13 +101,13 @@ def handle_ledger(args: Any, as_json: bool, plugin_dir: Path) -> None:
             if not typed_prefix_verdict(typed, intent).allowed:
                 emit_error_and_exit("Only the owner can confirm with the exact code shown. Nothing changed.", as_json)
             with checked(args.action, switch_terms) as state:
-                return decide(*fields, caller, typed=typed, command=switch_terms, cutoff=state)
+                return decide(*fields, caller, typed=typed, command=switch_terms, cutoff=state, identity=switch_terms.get("destination"))
 
         result = _confirmed(intent, describe(switch_terms), switch, "hermes factonio doctor", display, as_json)
         _emit(result, as_json, "\n".join(f"{name.title()}: {value}" for name, value in result.items()))
         return
     _require_owner("Restoring the ledger", as_json)
-    path = args.file
+    path = backup_file(args.file)
     shown = ledger.preview_restore(path)
     terms = Terms("ledger", 1, shown.digest, "restore", {"file": str(path), "lost": shown.lost, "at": shown.at}, "cli")
     loss = ("The current ledger cannot be read. The events that will be lost cannot be counted."

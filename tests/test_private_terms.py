@@ -304,6 +304,15 @@ class TestNothingToGuessFrom(PrivateCase):
 
 
 class TestTheRecordedForm(unittest.TestCase):
+    def test_an_address_that_is_a_key_or_names_a_folder_here_is_never_recorded(self) -> None:
+        """Whoever writes it, and whatever filter stood before: the record cannot be rewritten."""
+        for text in ("https://hooks.slack.com/services/T0/B0/x9Kq", "http://localhost:5173/@fs/home/ann/app.ts", "https://a.test/in?otp=482913",
+                     "https://a.test/?f=%68oldout/value.md"):
+            with self.subTest(text=text):
+                self.assertIn("[withheld", events.stored_text(f"See {text}", "worker"))
+        plain = "See https://docs.python.org/3/library/re.html#re.sub and /login."
+        self.assertEqual(events.stored_text(plain, "worker"), plain)
+
     def test_to_record_it_again_changes_nothing(self) -> None:
         """Otherwise a question could differ from its own record."""
         words = ["token:", "password=hunter2", "Bearer", "abc", "/etc/hosts", "~/a b", "https://u:p@h/x?sig=1", "`/home/ann/x y`", '"secret"', ":",

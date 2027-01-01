@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
 from ..config.config.settings import private_digest
 from ..foundation.vocabulary import (
@@ -102,17 +102,9 @@ def assessment_idempotency_key(workstream: str, unit: Optional[str], newest_buil
     return f"retry-assessment:{workstream}:{unit or '-'}:{newest_build_id}"
 
 
-def assessment_data(card: Mapping[str, Any], meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
-    """Public report fields only. Assignment and coverage are checked under the ledger lock."""
-    from ..foundation.vocabulary import hidden_names, review_text
-    from ..ledger.events import stored_text
-
-    hidden = hidden_names(meta, restricted)
-
-    def public(value: str) -> str:
-        # The next Build works from these words: a web route or a closing tag stays. Secrets, host paths and hidden tests do not.
-        return stored_text(review_text(value, hidden), "worker")
-
+def assessment_data(card: Mapping[str, Any], meta: dict[str, Any], public: Callable[[str], str]) -> dict[str, Any]:
+    """Public report fields only, in the words that ``public`` leaves: the next Build works from them. Assignment and coverage are
+    checked under the ledger lock."""
     inventory = [dict(finding_ids=[public(i) for i in item["finding_ids"]], **{k: public(item[k]) for k in INVENTORY_FIELDS})
                  for item in meta.get("inventory") or []]
     result = dict(outcome=meta["outcome"], why=public(meta["why"]), recommendation=public(meta["recommendation"]), inventory=inventory)

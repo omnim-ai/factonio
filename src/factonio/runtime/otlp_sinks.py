@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -177,14 +178,14 @@ def _make_private_dirs(directory: str) -> None:
 
 
 @contextmanager
-def _locked(path: str) -> Iterator[int]:
+def _locked(path: str, *, wait: bool = True) -> Iterator[int]:
     _make_private_dirs(os.path.dirname(path))
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("Not a regular trace file with one link")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield fd
     finally:
         os.close(fd)
@@ -197,8 +198,28 @@ def _connection(url: str, timeout: float) -> tuple[http.client.HTTPConnection, s
     return factory(parts.hostname or "", parts.port, timeout=timeout), parts.path or "/"
 
 
-def post_request(url: str, body: bytes, *, timeout: float, key: str | None = None) -> bool:
-    """Never follow redirects. An OTLP partial rejection is not an acknowledgement."""
+@dataclass(frozen=True)
+class _Reply:
+    status: int = 0  # no response
+    rejected: int = 0
+
+    def __bool__(self) -> bool:
+        return 200 <= self.status < 300
+
+
+def _rejected(response: http.client.HTTPResponse) -> int:
+    # The receipt is the status line. Even an interrupted optional body cannot undo it.
+    try:
+        count = json.loads(response.read(65536))["partialSuccess"]["rejectedSpans"]
+        if type(count) is int or isinstance(count, str) and count.isdecimal():
+            return max(0, int(count))
+    except (ValueError, KeyError, TypeError, RecursionError, OSError, http.client.HTTPException):
+        pass
+    return 0
+
+
+def post_request(url: str, body: bytes, *, timeout: float, key: str | None = None) -> _Reply:
+    """Never follow redirects or repeat accepted spans after a partial refusal."""
     try:
         conn, target = _connection(url, timeout)
         headers, warnings = _env_headers()
@@ -214,17 +235,16 @@ def post_request(url: str, body: bytes, *, timeout: float, key: str | None = Non
             conn.request("POST", target, body=body, headers={**wire, "Content-Type": "application/json"})
             response = conn.getresponse()
             status = response.status
-            reply = response.read(65536)
-        if not 200 <= status < 300:
-            _warn("http", f"OTLP HTTP export failed (HTTP {status})")
-            return False
-        if reply and int(json.loads(reply).get("partialSuccess", {}).get("rejectedSpans", 0)):
-            _warn("http", "The collector rejected the span")
-            return False
-        return True
-    except Exception as exc:
-        _warn("http", f"OTLP HTTP export failed ({type(exc).__name__})")
-        return False
+            if 200 <= status < 300:
+                return _Reply(status, _rejected(response))
+        if status in _PERMANENT:
+            logger.warning("The trace collector refused HTTP %d. Check the endpoint and its settings before sending again.", status)
+        else:
+            _warn("http", f"The trace collector returned HTTP {status}. Check the collector before retrying.")
+        return _Reply(status)
+    except Exception:
+        _warn("http", "The trace collector did not reply. Check the connection before retrying.")
+        return _Reply()
 
 
 def service_version() -> Optional[str]:
@@ -393,17 +413,47 @@ def _http_receipts(fd: int) -> set[str]:
     return seen
 
 
+_PERMANENT = {400, 401, 403, 404, 413}
+
+
+@dataclass
+class _Retry:
+    destination: tuple[Any, ...]
+    delay: float = 0
+    until: float = 0
+
+    def failed(self, status: int) -> None:
+        if status in _PERMANENT:
+            self.until = float("inf")
+        elif not status:
+            self.delay = min(60, 2 * self.delay or 2)
+            self.until = time.monotonic() + self.delay
+
+
+_retry = _Retry(())
+
+
 def _deliver(path: str, items: Callable[[set[str]], Iterator[tuple[str, bytes]]], *,
-             url: str | None = None, timeout: float = 0) -> dict[str, int]:
-    sent = failed = 0
-    with _locked(path if url else path + ".ack") as ack, (nullcontext() if url else _locked(path)) as trace:
+             url: str | None = None, timeout: float = 0, retry: _Retry | None = None) -> dict[str, int]:
+    sent = failed = refused = 0
+    manual = url is not None and retry is None
+    with _locked(path if url else path + ".ack", wait=not manual) as ack, (nullcontext() if url else _locked(path)) as trace:
         seen = _http_receipts(ack) if trace is None else _file_receipts(ack, trace)
-        for key, body in items(seen):
+        pending = items(seen)
+        for key, body in pending:
             if key in seen:
                 continue
-            if url and not post_request(url, body, timeout=timeout, key=key):
-                failed += 1
-                continue
+            rejected = 0
+            if url:
+                reply = post_request(url, body, timeout=timeout, key=key)
+                if not reply:
+                    if retry:
+                        retry.failed(reply.status)
+                    failed += 1 + (sum(1 for _ in pending) if manual else 0)
+                    break
+                if retry:
+                    retry.delay = retry.until = 0
+                rejected = reply.rejected
             receipt = key
             if trace is not None:
                 _write_all(trace, body + b"\n")
@@ -412,7 +462,11 @@ def _deliver(path: str, items: Callable[[set[str]], Iterator[tuple[str, bytes]]]
             _write_all(ack, receipt.encode() + b"\n")
             os.fsync(ack)
             seen.add(key)
-            sent += 1
+            refused += rejected
+            failed += int(bool(rejected))
+            sent += int(not rejected)
+    if refused:
+        logger.warning("The collector rejected %d spans. Check its limits; these events will not be sent again.", refused)
     return {"sent": sent, "failed": failed}
 
 
@@ -422,84 +476,120 @@ def _http_path(url: str) -> str:
 
 def send_lines(url: str, lines: Sequence[str]) -> dict[str, int]:
     from ..metrics.otlp import EXPORT_HTTP_TIMEOUT_S
+
+    def selected(seen: set[str]) -> Iterator[tuple[str, bytes]]:
+        batch = list(_items(lines, seen))
+        if batch:
+            print(f"Sending {len(batch)} trace events, including selected history.", file=sys.stderr, flush=True)
+        return iter(batch)
+
     try:
-        return _deliver(_http_path(url), lambda seen: _items(lines, seen), url=url, timeout=EXPORT_HTTP_TIMEOUT_S)
+        return _deliver(_http_path(url), selected, url=url, timeout=EXPORT_HTTP_TIMEOUT_S)
+    except BlockingIOError:
+        print("A trace export is already running. Retry after it finishes.", file=sys.stderr)
+        return {"failed": len(lines), "sent": 0}
     except (OSError, ValueError):
         return {"failed": len(lines), "sent": 0}
 
 
-_caught_up: tuple[Any, ...] | None = None
+_caught_up: dict[bool, tuple[Any, ...]] | None = None
 
 
-def drain() -> None:
-    """After a clean drain, idle ticks check only the ledger tip and the destination files."""
+def drain(*, http: bool | None = None) -> None:
+    """The dispatcher runs the two destinations independently. Idle ticks need only their tips."""
+    global _retry
+    settings = current_settings()
+    if http is not True and settings.file_enabled and settings.file_path:
+        _live_delivery(settings.file_path, None, settings)
+    if http is not False and settings.http_enabled and settings.traces_url:
+        url = settings.traces_url
+        path = _http_path(url)
+        # Never retain authentication values. An environment change can repair a refusal.
+        destination = path, settings, hash(_env_headers()), _env_compression(), config_path().stat().st_ctime_ns
+        if _retry.destination != destination:
+            _retry = _Retry(destination)
+        if time.monotonic() >= _retry.until:
+            _live_delivery(path, url, settings, _retry)
+
+
+def _live_delivery(path: str, url: str | None, settings: OtlpSettings, retry: _Retry | None = None) -> None:
     global _caught_up
     from .. import ledger
-    settings = current_settings()
-    destinations: list[tuple[str, str | None]] = []
-    if settings.file_enabled and settings.file_path:
-        destinations.append((settings.file_path, None))
-    if settings.http_enabled and settings.traces_url:
-        destinations.append((_http_path(settings.traces_url), settings.traces_url))
+    from ..metrics.otlp import LIVE_HTTP_TIMEOUT_S
 
     def anchor(tip: str | None) -> tuple[Any, ...]:
-        return settings, tip, tuple((path, _stat_token(Path(path)), None if url else _stat_token(Path(path + ".ack")))
-                                    for path, url in destinations)
+        return settings, tip, path, _stat_token(Path(path)), None if url else _stat_token(Path(path + ".ack"))
 
-    if not destinations or _caught_up == anchor(ledger.latest_id()):
+    if _caught_up and _caught_up.get(bool(url)) == anchor(ledger.latest_id()):
         return
     damaged: set[str] = set()
     streams = ledger.histories(tuple(ledger.TYPES), damaged=damaged)
-    if damaged:
-        _warn("damaged", "Cannot export unreadable streams; their events remain pending")
     tip = max((events[-1] for events in streams.values() if events), key=lambda e: e.seq, default=None)
+    if damaged:
+        _warn("damaged", "Some trace events are unreadable. Check the ledger backup before restoring it.")
     if not tip:
         return
-    # Do not short circuit: one unavailable sink must not stop another.
-    delivered = [_live_delivery(path, url, streams, settings) for path, url in destinations]
-    if not damaged and all(delivered):
-        _caught_up = anchor(tip.id)
-
-
-def _live_delivery(path: str, url: str | None, streams: dict[str, list[Event]], settings: OtlpSettings) -> bool:
-    from ..metrics.otlp import LIVE_HTTP_TIMEOUT_S, encode_export_request, encode_line, event_groups
-    damaged = False
-
-    def items(seen: set[str]) -> Iterator[tuple[str, bytes]]:
-        nonlocal damaged
-        for events in streams.values():
-            try:
-                for key, spans in event_groups(events, seen):
-                    if current_settings() != settings:
-                        raise OSError("Trace settings changed")
-                    request = encode_export_request(spans, service_version=service_version())
-                    yield key, encode_line(request).encode()
-            except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-                damaged = True
-                _warn("damaged", "Cannot export unreadable streams; their events remain pending")
-
     try:
-        return not _deliver(path, items, url=url, timeout=LIVE_HTTP_TIMEOUT_S)["failed"] and not damaged
+        after = config_path().stat().st_ctime_ns if url else None
+
+        def items(seen: set[str]) -> Iterator[tuple[str, bytes]]:
+            for name, events in streams.items():
+                try:
+                    yield from _live_items(events, seen, settings, after)
+                except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+                    damaged.add(name)
+                    _warn("damaged", "Some trace events are unreadable. Check the ledger backup before restoring it.")
+
+        result = _deliver(path, items, url=url, timeout=LIVE_HTTP_TIMEOUT_S, retry=retry)
+        if not result["failed"] and not damaged:
+            _caught_up = {**(_caught_up or {}), bool(url): anchor(tip.id)}
     except (ValueError, KeyError, TypeError, IndexError, OSError):
-        _warn("destination", "Cannot save trace deliveries; unsent events remain pending")
-        return False
+        _warn("destination", "Trace delivery stopped. Check the export settings and file permissions.")
 
 
-def _background() -> None:
+def _live_items(events: list[Event], seen: set[str], settings: OtlpSettings, after: int | None) -> Iterator[tuple[str, bytes]]:
+    from ..metrics.otlp import encode_export_request, encode_line, event_groups
+    for key, spans in event_groups(events, seen, after_ns=after):
+        if current_settings() != settings or after is not None and config_path().stat().st_ctime_ns != after:
+            raise OSError("Trace settings changed")
+        request = encode_export_request(spans, service_version=service_version())
+        yield key, encode_line(request).encode()
+
+
+def _background(http: bool) -> None:
     try:
-        drain()
+        drain(http=http)
     except Exception as exc:
         _warn("export", f"Export interrupted ({type(exc).__name__}); unsent events remain pending")
 
 
+_file_pending = False
+_file_running = False
+
+
+def _write_files() -> None:
+    global _file_pending, _file_running
+    while True:
+        _background(False)
+        with _LOCK:
+            if not _file_pending:
+                _file_running = False
+                return
+            _file_pending = False
+
+
 def schedule_export(**kwargs: Any) -> None:
-    global _SENDER
+    global _SENDER, _file_pending, _file_running
     settings = current_settings()
-    if not (settings.file_enabled or settings.http_enabled):
-        return
     with _LOCK:
-        if _SENDER is None or not _SENDER.is_alive():
-            _SENDER = threading.Thread(target=_background, name="factonio-otlp-sender", daemon=True)
+        if settings.file_enabled:
+            # A tick during a write may already have new events, even before the writer exits.
+            _file_pending = _file_running
+            if not _file_running:
+                threading.Thread(target=_write_files, name="factonio-otlp-file", daemon=True).start()
+                _file_running = True
+        if settings.http_enabled and (_SENDER is None or not _SENDER.is_alive()):
+            _SENDER = threading.Thread(target=_background, args=(True,), name="factonio-otlp-sender", daemon=True)
             _SENDER.start()
 
 

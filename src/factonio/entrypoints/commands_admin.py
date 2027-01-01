@@ -97,7 +97,10 @@ def handle_metrics(args: Any, as_json: bool, plugin_dir: Path) -> None:
         else:
             _print_history(payload)
         return
-    metrics = compute_metrics(default_kanban_db_path(), range_key=args.range_key or "30d", workstream=args.workstream)
+    try:
+        metrics = compute_metrics(default_kanban_db_path(), range_key=args.range_key or "30d", workstream=args.workstream)
+    except ValueError as exc:
+        emit_error_and_exit(str(exc), as_json)
     if as_json:
         emit_json(metrics)
     else:

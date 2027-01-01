@@ -374,6 +374,7 @@ def _resolve_target(
     ident = repo_identity(entry) if entry is not None and repo_forge_id(entry) != "github" else None
     host = repo_host(entry)
     full, slug = (ident.path, ident.slug) if ident else normalize_repo(str((entry or {}).get("repo") or spec))
+    slug = str((entry or {}).get("slug") or slug)
     path: Optional[Path] = Path(repo_path).expanduser() if repo_path else None
     if path is None and entry and entry.get("path"):
         path = Path(str(entry["path"])).expanduser()
@@ -678,7 +679,7 @@ def triage_repo_issues(
     if record_trail:
         facts = {
                 "kind": "issue_intake_triage", "card_id": card_id,
-                "repo": full,
+                "repo": slug,
                 "issue_numbers": [r["number"] for r in results],
                 "counts": summary["counts"],
                 "stop_the_line": summary["stop_the_line"],
@@ -717,7 +718,8 @@ def verify_existing_fix(
         slug = None
         if repo:
             try:
-                slug = normalize_repo(str(repo))[1]
+                entry = get_repo(repo)
+                slug = str((entry or {}).get("slug") or normalize_repo(repo)[1])
             except ValueError:
                 slug = None  # never record an unvalidated repository name
         facts = dict(kind="issue_intake_verify_fix", repo=slug, card_id=card_id, issue_number=issue_number,

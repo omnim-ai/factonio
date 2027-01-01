@@ -13,6 +13,9 @@ requests and manual **CI** runs, with or without `full_suite`, never write tags 
    `sidebar-reports-<run>-<attempt>` benchmark artifact first. This never publishes.
 3. Pick a version that has never been used, not even as a draft or deleted release. `v0.5.2` is already published.
 
+4. For the first release with the event ledger, have the "In short" part of [Upgrading](upgrading.md) ready. Add it at the
+   top of the release notes with `gh release edit`, with a link to the page. Existing users cannot work until they switch.
+
 ## Release
 
 Dispatch **Release** from `main` with the bare version (`0.5.3`, never `v0.5.3`):

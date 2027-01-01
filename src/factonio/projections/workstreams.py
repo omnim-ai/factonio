@@ -758,7 +758,8 @@ def load_views(session_id: Optional[str] = None, only: Optional[str] = None) -> 
 def needs_you_total(workstream: str) -> int:
     """The served ``needs_you_count`` of one workstream (``0`` when it has no live card); `StoreUnavailableError`
     when a store cannot be read."""
-    return sum(int(detail["needs_you_count"]) for detail, _facts in load_views(only=workstream))
+    with ledger.readable_histories(workstream):
+        return sum(int(detail["needs_you_count"]) for detail, _facts in load_views(only=workstream))
 
 
 class FocusRead(NamedTuple):
@@ -872,10 +873,10 @@ _STATUS_SHARES = ""
 def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
                  session_id: Optional[str], only: Optional[str], focus_session: Optional[str]) -> tuple[Any, ...]:
     """Scope, versions and anchors. Use the same ledger snapshot for membership, counts and dependencies."""
-    histories = ledger.plan_histories(only)
+    histories, damaged = ledger.inbox_histories(only)
     names = _scope_names(kconn, session_id, only, histories)
     focused = _scope_names(kconn, focus_session, only, histories) if focus_session is not None else None
-    names_all = sorted({*names, *(focused or ())})
+    names_all = sorted({*names, *(focused or ())} - damaged)
     maxima = workstream_maxima(kconn, names_all, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
     kanchors = kanban_anchors(kconn, (maxima[n][0] for n in names_all))
     tanchors = ledger_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
@@ -947,7 +948,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 with ExitStack() as indexes:
                     if only is not None:
                         indexes.enter_context(page_histories(("round.opened", "action.requested", "attempt.reported"), review_histories(tconn)))
-                    published = publish_bases.load(registry, only)
+                    published = publish_bases.load(registry, histories, only)
                     index = specialists.rosters(tconn, identity=lin["ti"] + fp["e"], upto=mark.t,
                                                 anchor=lambda rowid: ledger_anchor(tconn, rowid))
                 grained = _grain_versions(bases, grain)

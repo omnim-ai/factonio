@@ -8,6 +8,7 @@ or a pass into a rejection, by changing a report or a Card. The next builder sti
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sqlite3
 import subprocess
@@ -434,22 +435,30 @@ class TestWhatHappensAfterwardsChangesNothing(ReviewCase):
     def test_the_next_builder_reads_a_finding_as_it_was_written(self) -> None:
         """Owner decision of 1 January 2027: web routes and closing tags stay. Secrets, home folders and hidden scenarios do not."""
         words = "Redirect guests from /admin to /login and close </script>."
-        private = {"ghp_" + "a" * 36: "ghp_", "See /home/ann/My Documents/plan b.txt": "plan b", "as holdout/value.md says": "value.md"}
+        private = {"ghp_" + "a" * 36: "ghp_", "See /home/ann/My Documents/plan b.txt": "plan b", "as holdout/value.md says": "value.md",
+                   "It posts to https://hooks.slack.com/services/T0/B0/x9Kq": "x9Kq", "http://localhost:5173/@fs/home/ann/app.ts fails": "ann/app",
+                   "at https://a.test/?f=holdout%2Fvalue.md": "value.md", "See /workspace/shop/a b.py": "a b.py"}
+        self.enterContext(mock.patch("factonio.projections.watermark.host_roots", return_value=("/workspace/shop",)))  # a registered checkout
         for role, field in ((REVIEWERS[0], "issue"), (REVIEWERS[1], "observed")):
             for text, secret in ((words, ""), *((f"{words}\n{said}", kept_out) for said, kept_out in private.items())):
                 with self.subTest(role=role, secret=secret):
-                    w, j = self.built(3)
-                    self.assertTrue(j.verify(unit="value")["ok"])
-                    for one in REVIEWERS:
-                        new = [{**finding(one), "kind": "code", field: text}] if one == role else []
-                        self.assertTrue(j.report(one, "reject" if new else "pass", new)["ok"])
-                    w.tick()
-                    self.assertTrue(j.spawn_build(unit="value")["ok"])
-                    given = j.reads("build")
+                    j, given = self.rejected_with(role, field, text)
                     self.assertEqual(words in given, secret != "value.md", "a text that names a hidden scenario goes as a whole")
                     if secret:
+                        self.assertNotIn(secret, json.dumps([e.data for e in ledger.read(j.id)]), "the record cannot be rewritten")
                         self.assertNotIn(secret, given.replace(str(j.folder()), ""))
                         self.assertIn("withheld", given)
+
+    def rejected_with(self, role: str, field: str, text: str) -> tuple[Work, str]:
+        """A planned change that ``role`` rejects in these words, and what the next builder reads."""
+        w, j = self.built(3)
+        self.assertTrue(j.verify(unit="value")["ok"])
+        for one in REVIEWERS:
+            new = [{**finding(one), "kind": "code", field: text}] if one == role else []
+            self.assertTrue(j.report(one, "reject" if new else "pass", new)["ok"])
+        w.tick()
+        self.assertTrue(j.spawn_build(unit="value")["ok"])
+        return j, j.reads("build")
 
     def test_a_review_that_nobody_handed_over_is_no_pass(self) -> None:
         """A Card that was closed by hand, with a report that says so."""

@@ -241,10 +241,11 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
 
 def stuck_item(delay: Mapping[str, Any], roots: Sequence[str], name: str | None = None, repo: str | None = None) -> Item:
     item = make_item("stuck", (delay["id"],), title=delay["title"], reason=delay["sentence"],
+                     lane="handled" if delay.get("checking") else "needs_you",
                      workstream=name, repo=delay["repo"] or repo, created_ms=ts_ms(delay["at"]),
                      card_id=delay["card_id"], unit_key=delay.get("unit_key"),
                      deep_link=f"/v2/workstreams/{name}" if name else LOOSE_LINK, roots=roots)
-    item["sentence"] = item["intervention"]["why"] = delay["sentence"]
+    item["sentence"] = item["intervention"]["why"] = " ".join(delay["sentence"].split())
     return item
 
 

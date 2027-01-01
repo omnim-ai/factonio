@@ -20,7 +20,7 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   `_history`: never an entry, a count or a repair), decides nothing and stays as history.
 - **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``. It may
   stay ``open`` beside a ``pass``, is listed apart from the repairs a Retry owes and never counts toward them.
-- **Barrier** (`vocabulary.review_text`): an entry carries explicit text fields only (Behavior Check: ``rule``,
+- **Barrier** (`private_text.review_text`): an entry carries explicit text fields only (Behavior Check: ``rule``,
   ``input``, ``observed``, ``expected``; else ``rule``, ``severity`` (a `SEVERITIES` value, else unavailable),
   `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's ``cause``, ``regression`` and ``repro_detail``
   fields); other fields are counted, never shown. In every lane, any text (field, status evidence, earlier run) that
@@ -39,8 +39,9 @@ import json
 import re
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
+from ..foundation.private_text import review_text as _barrier
 from ..foundation.vocabulary import (
-    WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE, review_text as _barrier,
+    WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE,
     DEFERRED_CRITERIA_CONTRACT, VERIFY_HANDOFF_PREFIX as VERIFY_HANDOFF_PREFIX, hidden_names as hidden_names,
 )
 from .deferred_criteria import deferred_kinds

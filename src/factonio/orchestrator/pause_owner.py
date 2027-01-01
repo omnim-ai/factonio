@@ -33,14 +33,19 @@ OWNER_ONLY = ("`hermes factonio {action}` is owner-only: run it outside the fact
               "Kanban worker run (HERMES_KANBAN_TASK).")
 
 
+def on_board(board: str | None) -> contextlib.AbstractContextManager[Any]:
+    """Scope implicit board reads and writes to the board named by an action or hook."""
+    from hermes_cli.kanban_db import scoped_current_board
+
+    return scoped_current_board(board) if board else contextlib.nullcontext()
+
+
 def pending_decisions(workstream: str, board: Optional[str]) -> int:
     """The Workstream's needs-you count from the served read model, read on ``board`` (the board the Workstream
     lives on, which the action runs on). A count that cannot be read raises `CardStateUnknown` naming this read and
     its error, never a fallback: pause evidence and resume decide work from it."""
-    from hermes_cli.kanban_db import scoped_current_board
-
     try:
-        with scoped_current_board(board) if board else contextlib.nullcontext():
+        with on_board(board):
             return int(facade().needs_you_total(workstream))
     except Exception as exc:
         # The page hides the cause of an unreadable record. An owner action needs the rule's refusal.

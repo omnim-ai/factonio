@@ -1,4 +1,4 @@
-"""Rerunning one specialist reviewer (Pure Core, zero I/O): what a request must say, whether the round's inputs are still
+"""Rerunning one specialist reviewer: what a request must say, whether the round's inputs are still
 the ones it reviewed, and whether its Unit has a Retry left for it (`retry_charges` counts them).
 
 `verification.rounds` owns the attempts themselves (`rerun_refusal`, `build_rerun_evidence`). Here:
@@ -12,7 +12,6 @@ the ones it reviewed, and whether its Unit has a Retry left for it (`retry_charg
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
@@ -69,14 +68,14 @@ def _change_id(value: Any) -> int | str:
 
 
 def _why(value: Any) -> tuple[str, str]:
-    """``(why, why_sha256)``: the reason as every reader may show it (a secret, URL or host path in it is never recorded)
-    and the digest of the trimmed reason as given. The digest only ever enters the one-way request fingerprint."""
+    """Public reason and the private fingerprint bound into the recorded request terms."""
+    from ..config.config.settings import private_digest
+
     require_clean_str(value, "why", non_empty=True)
     text = str(value).strip()
     if len(text) > MAX_RERUN_WHY_CHARS:
         raise ValueError(f"why must be 1 to {MAX_RERUN_WHY_CHARS} characters long")
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)[:MAX_RERUN_WHY_CHARS], digest
+    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)[:MAX_RERUN_WHY_CHARS], private_digest(text)
 
 
 def parse_request(args: Mapping[str, Any]) -> RerunRequest:

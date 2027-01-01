@@ -588,11 +588,12 @@ def seed_assessment(card: dict[str, Any], metadata: dict[str, Any], *, events: l
             assignment = dict(repository=repo, unit=unit, open_ids=ledger_open_code_ids(body),
                               builds=[s.split("`")[1] for s in body.splitlines() if s.startswith("- Previous Build Card: `")],
                               repeated=parse_repeated_blockers(body))
+        from factonio.entrypoints.agent_tools_retry import public_words
         from factonio.verification.retry_assessment import assessment_handoff_failures
         failures = assessment_handoff_failures(metadata, assignment["open_ids"])
         if failures:
             raise ValueError("; ".join(failures))
-        return handoff(rows, {**assignment, **assessment_data(card, metadata, [])})
+        return handoff(rows, {**assignment, **assessment_data(card, metadata, public_words(metadata, []))})
 
     _record(card["workstream"], events, report)
 

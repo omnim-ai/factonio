@@ -8,7 +8,7 @@ Scope: the canonical names every live contract uses, which retired spellings are
 
 Every live contract uses canonical names, and the [Manual](https://factonio.omnim.ai/docs/reference/cli/#canonical-names) lists them. The skills are `factonio:build`, `factonio:verify-code` and `factonio:verify-behavior` (`skills/build/`, `skills/verify-code/`, `skills/verify-behavior/`). A Card, one Kanban task, carries the prefix `[build]`, `[verify:code]` or `[verify:behavior]`. Build spawns appear as `phase="build"` / `spawn_build` in the Decision Trail, and Verify phases are `verify-code` / `verify-behavior`.
 
-Decision Trail history starts with the switch to the event ledger. The old `trail.db` is archived read-only, not read or imported. If it is still in place, finish the [switch](configuration.md) before resuming work.
+Decision Trail history starts with the switch to the event ledger. The old `trail.db` is archived read-only, not read or imported. If it is still in place, finish the [switch](upgrading.md) before resuming work.
 
 ## Live contracts and read-only compatibility
 
@@ -27,9 +27,8 @@ Live contracts take only canonical names, and retired spellings are still read b
   - Readers normalize spellings such as `implement`, `verify-diff`, `verify-blackbox`, `spawn_implement` and `verify_diff_task_id` / `verify_blackbox_task_id` in Cards and receipts.
   - A persisted `repos.json` `max_fix_rounds`, a `config.yaml` `default_max_fix_rounds` and an `auxiliary.factonio_implement` route are still read, and canonical keys win. Updating a Repository rewrites it with `max_retries` only.
   - Legacy `--phase` spellings in `models`, `eval` and `trail` still select the canonical Phase (Define, Design, Build or Verify).
-  - Historical `start_workstream` rows with `evidence.kind` still resolve their Workstream Mode. The Desktop UI still reads mixed-era wire fields from an older gateway.
+  - The Desktop UI still reads mixed-era wire fields from an older gateway.
   - A numbered Change is settled by its confirmed landing in the ledger, not by an archived row.
-  - Pre-rename gate ticks fold like `change_gate` under `signal=key`. Pre-rename close rows and `evidence.pr_numbers` lists close escalations in `trail --audit`, and the Desktop Decision History titles them like their canonical names.
   - The five pre-rename pull-request decision names stay reserved, so a user or agent can neither log nor supersede them.
 - **Harness schema:** a live `.factonio/harness.json` manifest, the Harness of the Repository's own checks, is schema v3 or v4 only.
   - A live schema v2 manifest fails closed with `schema_version 2 is retired` and the `hermes factonio harness migrate <repo>` command. This happens in `harness check`, `audit`, `show` and Mechanical Verification, the zero-LLM checks before AI review, before any setup, Doctor or hook runs.

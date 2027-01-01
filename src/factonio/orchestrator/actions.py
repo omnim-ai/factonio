@@ -273,6 +273,8 @@ def receipt(stream: str, decision: str, replayed: bool) -> dict[str, Any]:
             said = "The Card resumed." if state == "done" else "The Card no longer waits for this answer."
     elif kind == "tell_session":
         said = f"The session{'s were' if len(started) > 1 else ' was'} notified." if state == "done" else "Notification is pending. You can continue in that Workstream's chat."
+    elif kind == "land" and end and end.data.get("result", {}).get("forge_message"):
+        said = end.data["result"]["error"]
     elif state == "pending":
         said = f"Delivery to {phase} is pending." if phase else "What it starts is still pending. Factonio tries again by itself."
     elif state == "refused":
@@ -289,43 +291,72 @@ def _daily_backup() -> None:
         logging.getLogger(__name__).exception("Daily ledger backup failed; will retry on the next tick.")
 
 
-_running = threading.Lock()
-_next_check: dict[str, float] = {}
+_turns: dict[str | None, threading.Lock] = {}
+_next_check: dict[str | None, dict[str, float]] = {}
 
 
 def _drain(board: str | None, check_questions: Callable[[], None]) -> None:
-    from ..foundation.vocabulary import parse_iso
+    from .pause_owner import on_board
 
     try:
-        _daily_backup()
-        pending = ledger.histories("action.requested", unanswered_by="action.settled")
-        owed = {r.id: r for events in pending.values() for r in ledger.outstanding(events)}
-        for key in _next_check.keys() - owed.keys():
-            del _next_check[key]
-        for key, request in owed.items():
-            if request.data["kind"] in ("release_hold", "close_change", "archive_workstream"):
-                continue  # only the caller can retry an interrupted command
-            if time.monotonic() >= _next_check.get(key, 0):
-                try:
-                    if not run(request, board):
-                        continue
-                except Exception:  # a fault in one action must not hold up the others
-                    logging.getLogger(__name__).exception("Could not carry out action %s", key)
-                # New actions: every tick. Older ones: once a minute per hour, capped at fifteen minutes.
-                age = time.time() - parse_iso(request.at).timestamp()
-                _next_check[key] = time.monotonic() + min(900, max(0, age // 60))
-        check_questions()
-    except (ledger.LedgerUnavailable, StateUnknown, OSError, sqlite3.Error) as exc:
+        with on_board(board):
+            _daily_backup()
+            _recover(board)
+            check_questions()
+    except (StateUnknown, OSError, sqlite3.Error) as exc:
         logging.getLogger(__name__).warning("Cannot check outstanding actions: %s", exc)
     finally:
-        _running.release()
+        _turns[board].release()
+
+
+def turn_histories(types: str | tuple[str, ...], unanswered: str | None = None) -> dict[str, list[Event]]:
+    """Only this board can act on its Workstreams or establish that a Card is missing."""
+    from .common import require_active_board, OtherBoard
+
+    damaged: set[str] = set()
+    histories = ledger.histories(types, unanswered_by=unanswered, damaged=damaged)
+    here = {}
+    for name, events in histories.items():
+        try:
+            if not name.startswith("repo:") and name != "factory":
+                require_active_board(name, events)
+            here[name] = events
+        except OtherBoard:
+            continue
+        except Exception:
+            damaged.add(name)
+    for name in damaged:
+        logging.getLogger(__name__).warning("Cannot check the history for %s yet", name)
+    return here
+
+
+def _recover(board: str | None) -> None:
+    from ..foundation.vocabulary import parse_iso
+
+    pending = turn_histories("action.requested", "action.settled")
+    due = _next_check.setdefault(board, {})
+    owed = {r.id: r for events in pending.values() for r in ledger.outstanding(events)}
+    for key in due.keys() - owed.keys():
+        del due[key]
+    for key, request in owed.items():
+        try:
+            # Only the caller can retry an interrupted command.
+            if time.monotonic() < due.get(key, 0) or request.data["kind"] in ("release_hold", "close_change", "archive_workstream"):
+                continue
+            if board not in (None, "default") and (request.stream.startswith("repo:") or request.stream == "factory"):
+                continue  # one runner for board-independent notifications
+            age = time.time() - parse_iso(request.at).timestamp()
+            if run(request, board):
+                due[key] = time.monotonic() + min(900, max(0, age // 60))
+        except Exception:
+            logging.getLogger(__name__).exception("Could not carry out action %s", key)
 
 
 def retry_actions(board: str | None, check_questions: Callable[[], None]) -> None:
-    if in_worker_context() is not False or not _running.acquire(blocking=False):
+    if in_worker_context() is not False or not _turns.setdefault(board, threading.Lock()).acquire(blocking=False):
         return
     try:
         threading.Thread(target=_drain, args=(board, check_questions), name="factonio-actions", daemon=False).start()
     except RuntimeError:
-        _running.release()
+        _turns[board].release()
         logging.getLogger(__name__).exception("Could not start the outstanding action check.")

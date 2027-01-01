@@ -110,6 +110,88 @@ class TestDelivery(unittest.TestCase):
         self.assertEqual(w.forge.did("pr", "merge"), 1)
         self.assertTrue(j.land(None, "--method", "squash")["merged"])
 
+    def test_refusal_reaches_owner_and_waits_for_a_new_request(self) -> None:
+        w, j = self.change()
+        reason = "Resource not accessible by personal access token"
+        error = f"GraphQL: {reason} (mergePullRequest)\n/home/ann/build {'a' * 40} " + "extra " * 100
+        failed = subprocess.CompletedProcess([], 1, "", error)
+        with patch("factonio.repos.publish_merge._run_gh_merge", return_value=failed) as send:
+            result = j.land()
+            w.tick()
+        self.assertIn(reason, result["error"])
+        self.assertTrue(result["refused"])
+        self.assertLess(len(result["error"]), 400)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(landings()[0]["result"], "refused")
+        for shown in (result["error"], landings()[0]["why"], str(w.api("GET", "/v2/inbox"))):
+            self.assertIn(reason, shown)
+            self.assertNotIn("/home/ann", shown)
+            self.assertNotIn("a" * 40, shown)
+        self.assertTrue(j.land()["merged"])
+        self.assertNotIn(reason, str(w.api("GET", "/v2/inbox")))
+
+    def test_a_refusal_is_shown_only_while_that_commit_waits(self) -> None:
+        reason = "base branch policy prohibits the merge"
+        refused = subprocess.CompletedProcess([], 1, "", reason)
+        for end in ("archived", "merged elsewhere", "closed elsewhere"):
+            with self.subTest(end=end):
+                w, j = self.change()
+                assert w.forge
+                with patch("factonio.repos.publish_merge._run_gh_merge", return_value=refused):
+                    self.assertTrue(j.land()["refused"])
+                self.assertIn(reason, str(w.api("GET", "/v2/inbox")))
+                if end == "archived":
+                    self.assertEqual(w.owner("archive", j.id)["exit"], 0)
+                else:
+                    w.forge.pr(41, state=end.split()[0].upper())
+                    self.assertEqual(w.api("POST", f"/changes/{w.slug}/41/refresh-gate", {"confirmed": True, "workstream": j.id})[0], 200)
+                self.assertNotIn(reason, str(w.api("GET", "/v2/inbox")))
+
+    def test_a_rate_limit_passes_by_itself(self) -> None:
+        w, j = self.change()
+        limited = subprocess.CompletedProcess([], 1, "", "HTTP 403: API rate limit exceeded")
+        with patch("factonio.repos.publish_merge._run_gh_merge", return_value=limited):
+            self.assertFalse(j.land()["refused"])
+        w.tick()
+        self.assertEqual(landings()[0]["result"], "merged")
+
+    def test_unclear_reply_is_shown_and_checked_before_retry(self) -> None:
+        w, j = self.change()
+        assert w.forge
+        reason = "HTTP 503: base branch policy prohibits the merge"
+        failed = subprocess.CompletedProcess([], 1, "", reason)
+        with patch("factonio.repos.publish_merge._run_gh_merge", return_value=failed):
+            result = j.land()
+        self.assertIn(reason, result["error"])
+        self.assertFalse(result["refused"])
+        self.assertIn(reason, str(w.api("GET", "/v2/inbox")))
+        w.forge.merged_by_hand(41)
+        w.tick()
+        self.assertEqual(landings()[0]["result"], "merged")
+        self.assertEqual(w.forge.did("pr", "merge"), 0)
+        self.assertNotIn(reason, str(w.api("GET", "/v2/inbox")))
+
+    def test_lost_reply_with_a_live_queue_is_not_sent_again(self) -> None:
+        w, j = self.change()
+        assert w.forge
+        w.forge.set(ignore_merge=True, lose_reply=True)
+        self.assertFalse(j.land()["merged"])
+        w.forge.set(ignore_merge=False, lose_reply=False)
+        with patch("factonio.repos.publish_merge._github_queued", return_value=True):
+            w.tick()
+        self.assertEqual(w.forge.did("pr", "merge"), 1)
+        self.assertTrue(ledger.outstanding(ledger.read(j.id)))
+
+    def test_decision_receipt_names_the_forge_refusal(self) -> None:
+        w, j = self.change()
+        j.agent("land")
+        yes = w.ask("decide", j.id, option="land")
+        reason = "The base branch policy prohibits the merge"
+        with patch("factonio.repos.publish_merge._run_gh_merge", return_value=subprocess.CompletedProcess([], 1, "", reason)):
+            status, body = w.press(yes, note="")
+        self.assertEqual(status, 201, body)
+        self.assertIn(reason, str(body))
+
     def test_forbidden_method(self) -> None:
         _, j = self.change()
         failed = subprocess.CompletedProcess([], 1, "", "GraphQL: Squash merges are not allowed on this repository. (mergePullRequest)")
@@ -154,6 +236,25 @@ class TestDelivery(unittest.TestCase):
 
 
 class TestForgeReplies(unittest.TestCase):
+    def test_github_refusals(self) -> None:
+        from factonio.repos.publish_merge import _merge_refused
+
+        for reply in ("Resource not accessible by personal access token", "HTTP 403: Forbidden", "HTTP 401",
+                      "HTTP 404", "HTTP 405: Merge not allowed", "Permission denied", "HTTP 409: Conflict",
+                      "base branch policy prohibits the merge", "Pull request is closed", "head commit does not match",
+                      "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
+                      "Pull request is not mergeable", "Pull request is not open",
+                      "Squash merges are not allowed on this repository", "Merge commits are not allowed on this repository",
+                      "Rebase merges are not allowed on this repository"):
+            with self.subTest(reply=reply):
+                self.assertTrue(_merge_refused(1, reply))
+                self.assertFalse(_merge_refused(1, "HTTP 503: " + reply))
+                self.assertFalse(_merge_refused(1, reply + ": connection reset"))
+        for reply in ("", "timeout", "HTTP 429", "HTTP 403: API rate limit exceeded", "HTTP 408", "HTTP 500", "unclear", "unknown policy", "permission check incomplete",
+                      "GraphQL: Resource not accessible by integration (mergePullRequest.pullRequest)"):
+            with self.subTest(unclear=reply):
+                self.assertFalse(_merge_refused(1, reply))
+
     def test_github_queue(self) -> None:
         from factonio.repos.publish_merge import _github_queued
 

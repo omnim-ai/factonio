@@ -9,7 +9,9 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -23,7 +25,7 @@ from ..harness.public_evidence import public_receipt
 from ..trail.audit import event_flags, is_non_enacting_kind
 from ..trail.history import Histories, history_rows
 from .. import ledger as events, trail
-from ..ledger.questions import Question, all_questions
+from ..ledger.questions import Question, questions
 from . import taxonomy
 from .assignments import recorded_rounds, with_assignments
 from .evidence import finding_resolution
@@ -47,7 +49,7 @@ _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DATETIME_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})?"
 )
-_OVERRIDE_CODE_RE = re.compile(r"override_[a-z0-9][a-z0-9_]{0,63}")
+_OVERRIDE_CODE_RE = re.compile(r"override_[a-z0-9][a-z0-9_.]{0,63}")  # also of a row whose own code has a dot
 _FOLD_RE = re.compile(r"[\s_-]+")
 _GENERIC_PATH_PREFIXES = ("/home/", "/Users/", "/root/", "~/")
 _PATH_TAIL = r"[^\s\"'<>`,;)]*"
@@ -443,12 +445,54 @@ def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) ->
 
 
 PAGE_EVENTS = tuple(events.TYPES)
+# Only list reports opt in. A writer, even in the same process, still reads the complete ledger.
+unreadable: ContextVar[tuple[str, ...]] = ContextVar("unreadable", default=())
 
 
-def plan_histories(only: str | None = None) -> dict[str, list[events.Event]]:
+def report_histories() -> tuple[dict[str, list[events.Event]], tuple[str, ...]]:
+    from ..ledger import checks
+    from ..ledger.questions import questions
+    damaged: set[str] = set()
+    histories = events.histories(PAGE_EVENTS, damaged=damaged)
+    # Valid JSON need not be a valid question or check. Misdirected votes remain inconclusive.
+    for name, history in histories.items():
+        try:
+            if any(not e.data for e in history):
+                damaged.add(name)
+                continue
+            questions(history)
+            checks.runs(history)
+        except (events.LedgerUnavailable, KeyError, TypeError, ValueError, IndexError, AttributeError):
+            damaged.add(name)
+    for name in damaged:
+        histories.pop(name, None)
+    return histories, tuple(sorted(damaged))
+
+
+@contextmanager
+def readable_histories(workstream: str) -> Iterator[None]:
+    """Read one Workstream as its page does: a damaged record of another one does not stop it. Its own, or a shared one, does."""
+    from ..ledger.store import page_histories
+
+    try:
+        with events.page_snapshot():
+            histories, damaged = report_histories()
+            if workstream in damaged or any(name == "factory" or name.startswith("repo:") for name in damaged):
+                raise StoreUnavailableError(events.DAMAGED_RECORD)
+            token = unreadable.set(damaged)
+            try:
+                with page_histories(PAGE_EVENTS, histories):
+                    yield
+            finally:
+                unreadable.reset(token)
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(events.DAMAGED_RECORD) from exc
+
+
+def plan_histories(only: str | None = None, *, damaged: set[str] | None = None) -> dict[str, list[events.Event]]:
     try:
         if not only:
-            return events.histories(PAGE_EVENTS)
+            return events.histories(PAGE_EVENTS, damaged=damaged)
         from ..ledger import checks
 
         history = events.read(only)
@@ -461,12 +505,32 @@ def plan_histories(only: str | None = None) -> dict[str, list[events.Event]]:
 
 def view_anchors(names: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:
     try:
+        if unreadable.get():
+            # The normal SQL anchor inspects JSON even in the streams excluded from this report.
+            shared = f"partial:{events.latest_id()}:{unreadable.get()}"
+            return shared, dict.fromkeys(names, shared)
         return events.view_anchors(names)
     except events.LedgerUnavailable as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
+def inbox_histories(only: str | None) -> tuple[dict[str, list[events.Event]], set[str]]:
+    """The plan reader also needs questions, before it can even list Workstreams."""
+    damaged: set[str] = set()
+    histories = plan_histories(only, damaged=damaged)
+    for name, history in histories.items():
+        try:
+            questions(history)
+        except events.LedgerUnavailable:
+            if only:  # an owner command asking for one count must not see a guessed zero
+                raise
+            damaged.add(name)
+    return {name: h for name, h in histories.items() if name not in damaged}, damaged
+
+
 def read_questions() -> list[Question]:
+    from ..ledger.questions import all_questions
+
     try:
         return all_questions()
     except events.LedgerUnavailable as exc:
@@ -572,10 +636,37 @@ def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str,
     return ref
 
 
+def _forge_replies() -> Iterator[dict[str, Any]]:
+    """What GitHub last said about each landing that it did not carry out."""
+    for stream, history in events.histories("action.requested").items():
+        seen = set()
+        for request, end in events.attempts(history, "land"):  # newest first, including a new attempt after a refusal
+            data = request.data
+            target = data.get("slug"), data.get("change_id")
+            if target in seen:
+                continue
+            seen.add(target)
+            result: dict[str, Any] = end.data.get("result", {}) if end else next((e.data["progress"] for e in reversed(history)
+                if e.cause == request.id and e.data.get("kind") == "waiting"), {})
+            if "forge_message" in result:
+                yield dict(id=request.id, workstream=stream, at=(end or request).at, title=f"Landing Change #{target[1]}",
+                           sentence=result["error"], repo=target[0], card_id=data.get("card_id"), unit=None, branch=data.get("branch"),
+                           checking=end is None, refused=(target[1], data.get("head")) if end else None)
+
+
+def _still_refused(delay: Mapping[str, Any], cached: Mapping[Any, Any]) -> bool:
+    """A refusal is news only while the same commit of that Change is open and its Workstream is in use."""
+    detail = cached.get(delay["workstream"], ({},))[0]
+    changes = [u["change"] or {} for u in detail.get("units", ())]
+    return any((c.get("change_id"), c.get("head_sha")) == delay["refused"] and c.get("state") not in ("merged", "closed") for c in changes)
+
+
 def _delays(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> list[dict[str, Any]]:
     loose = []
     try:
-        for delay in events.delayed():
+        pending = {item["id"]: item for item in events.delayed()}
+        pending.update({r["id"]: r for r in _forge_replies() if not r["refused"] or _still_refused(r, cached)})
+        for delay in pending.values():
             name = delay["workstream"]
             if name not in cached:
                 loose.append(delay)
@@ -586,7 +677,8 @@ def _delays(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[s
             matches = [u for u in detail["units"] if u["key"] in keys or u["key"] == f"local:{delay['branch']}"
                        or delay["card_id"] and any(c["id"] == delay["card_id"] for r in u["rounds"] for c in r["cards"])]
             delay["unit_key"] = matches[0]["key"] if len(matches) == 1 else None
-            cached[name] = ({**detail, **waiting, "needs_you_count": detail["needs_you_count"] + 1},
+            status = {} if delay.get("checking") else {**waiting, "needs_you_count": detail["needs_you_count"] + 1}
+            cached[name] = ({**detail, **status},
                             {**facts, "stuck": [*facts.get("stuck", ()), delay]})
             versions[name] = (versions[name], delay["id"])
     except events.LedgerUnavailable as exc:
@@ -633,6 +725,10 @@ def _show_acceptance(units: list[dict[str, Any]], questions: list[Question]) -> 
 
 def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Overlay questions on copies, never the persisted views. Return actions without a live view."""
+    # The board alone may still name the unreadable Workstream. Never show that as an empty view.
+    for name in unreadable.get():
+        cached.pop(name, None)
+        versions.pop(name, None)
     by_stream: dict[str, list[Question]] = {}
     for q in read_questions():
         targets = (q.asked.data.get("target", {"workstream": q.asked.stream}), *q.waiting)
@@ -692,10 +788,18 @@ def _resolve_repo(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]
 
 def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     query = _resolve_repo(query, registered)
-    try:
+    def build() -> tuple[list[Keyed], Any]:
         histories = {query.workstream: events.read(query.workstream)} if query.workstream else plan_histories()
-        rows = _items(histories, registered, query.preset)
-        rounds = recorded_rounds(histories.values())
+        return _items(histories, registered, query.preset), recorded_rounds(histories.values())
+
+    try:
+        if query.workstream is None and query.preset == "all":
+            from . import memo
+            from .watermark import read_watermark
+            version = read_watermark().token(), tuple(sorted(registered)), tuple(path_prefixes(registered)), unreadable.get()
+            rows, rounds = memo.get_or_compute(("trail_rows",), version, build)
+        else:
+            rows, rounds = build()
         items, next_cursor, has_more = page(rows, query)
     except (KeyError, TypeError, ValueError, events.LedgerUnavailable) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc

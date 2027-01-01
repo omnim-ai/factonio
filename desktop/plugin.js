@@ -6787,15 +6787,17 @@ function useBeaconView(ctx) {
     }, REFRESH_WORKSTREAM_MS);
     return () => clearInterval(timer);
   }, [ctx, refreshable]);
-  const attention = data?.attention ?? null;
   if (data === undefined) {
     if (!status.isError)
       return { state: "loading", text: "Factonio", title: "Loading Factonio status…", attention: null };
     return { state: "error", text: "Factonio unavailable", title: `Factonio status unavailable: ${parseV2Error(status.error).message}`, attention: null };
   }
+  if (data.warning !== undefined)
+    return { state: "unavailable", text: "Totals incomplete", title: data.warning, attention: null };
   if (!hasCapability(data, "v2_inbox")) {
     return { state: "unsupported", text: "Factonio", title: "The Beacon needs a newer Factonio backend.", attention: null };
   }
+  const attention = data.attention;
   if (attention === null || typeof attention !== "object") {
     return { state: "unavailable", text: "Factonio", title: "Factonio counts are temporarily unavailable; retrying.", attention: null };
   }
@@ -25213,6 +25215,7 @@ function PageTabs({ ctx, tab, onSelect }) {
   });
 }
 function FactonioPage({ ctx }) {
+  const warning = useStatusQuery(ctx).status.data?.warning;
   const route = useRoute();
   const tab = resolveTab(route.tab, route.workstream, VISIBLE_IDS);
   const select = (next) => navigatePage({ tab: next });
@@ -25234,6 +25237,11 @@ function FactonioPage({ ctx }) {
               className: "fc2-sub",
               children: "Every chat and repository: act, audit, measure, tune."
             }, "s"),
+            warning === undefined ? null : /* @__PURE__ */ jsx88("p", {
+              className: "fc2-note",
+              role: "status",
+              children: warning
+            }, "warning"),
             tab === null ? null : /* @__PURE__ */ jsx88(PageTabs, {
               ctx,
               tab,
@@ -26592,6 +26600,11 @@ function ScopedRail({ ctx, focused }) {
           className: "fc2-rail-hint",
           children: "No chat is focused, so every chat is shown."
         }, "hint") : null,
+        status.data?.warning === undefined ? null : /* @__PURE__ */ jsx94("p", {
+          className: "fc2-note",
+          role: "status",
+          children: status.data.warning
+        }, "warning"),
         /* @__PURE__ */ jsx94(PendingNav, {
           pending
         }, "p")

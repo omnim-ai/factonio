@@ -163,8 +163,8 @@ class Classification(NamedTuple):
 
 
 def humanize(code: str) -> str:
-    """``snake_case`` -> ``Sentence case`` (``""`` -> ``Unknown``)."""
-    text = " ".join(code.replace("_", " ").split())
+    """``snake_case`` or ``dotted.code`` -> ``Sentence case`` (``""`` -> ``Unknown``)."""
+    text = " ".join(code.replace("_", " ").replace(".", " ").split())
     return text[:1].upper() + text[1:] if text else "Unknown"
 
 

@@ -224,11 +224,27 @@ class TestTheSwitch(SwitchCase):
 
     def test_a_trail_that_cannot_be_read_is_not_thrown_away(self) -> None:
         w = self.old()
-        self.trail().write_bytes(b"not a database" * 99)
-        said = w.owner_types("ledger", "switch")
+        damaged = b"not a database" * 99
+        self.trail().write_bytes(damaged)
+        side = self.trail().with_name("trail.db-wal")
+        side.write_bytes(b"its last rows")
+        said = w.owner_types("ledger", "switch", typed="no")
         self.assertNotEqual(said["exit"], 0)
-        self.assertEqual(self.trail().read_bytes(), b"not a database" * 99)
+        self.assertEqual((self.trail().read_bytes(), side.read_bytes()), (damaged, b"its last rows"))
         self.assertEqual(self.eras(), [])
+        # The owner may go on without it. Nothing else would ever let them use Factonio again.
+        said = w.owner_types("ledger", "switch")
+        self.assertEqual(said["exit"], 0, said)
+        self.assertIn("history is damaged", said["screen"])
+        self.assertIn("could not be read well enough to tell what is waiting", said["screen"])
+        kept = Path(said["archive"])
+        self.assertEqual((kept.read_bytes(), kept.stat().st_mode & 0o222), (damaged, 0))
+        self.assertEqual(kept.with_name(side.name).read_bytes(), b"its last rows")
+        self.assertEqual((Path(said["backup"]) / "trail.db").read_bytes(), damaged)
+        self.assertFalse(self.trail().exists() or side.exists())
+        self.assertEqual(len(self.eras()), 1)
+        self.assertEqual(w.owner_types("ledger", "switch-back")["exit"], 0)
+        self.assertEqual(self.trail().read_bytes(), damaged)
 
     def test_a_second_time_changes_nothing(self) -> None:
         w = self.old()

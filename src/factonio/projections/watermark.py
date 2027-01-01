@@ -30,6 +30,8 @@ from ..config.config import gate_snapshots_dir, get_root_hermes_home_path, remot
 from ..foundation.shared_reads import StoreChangedError as StoreChangedError, guarded_ro, overlapping_read
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
+    BoardUnavailable,
+    board_health,
     chunked_in_query,
     open_kanban_ro,
     resolve_kanban_db_path,
@@ -46,6 +48,7 @@ ABSENT = "0"
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _MAX_ID = 2**63 - 1
+DAMAGED_BOARD = "The Kanban board (kanban.db) cannot be read. Factonio's record is not the cause. Nothing was changed."
 STORE_UNAVAILABLE = "A Factonio store (the board, ledger or a plugin-data file) is unreadable or corrupt."
 
 
@@ -137,15 +140,21 @@ def open_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connecti
 @contextlib.contextmanager
 def open_ledger_snapshot() -> Iterator[Optional[sqlite3.Connection]]:
     try:
-        # A board replacement must retry the whole page, not report a damaged ledger.
-        changed = None
+        # A board replacement must retry the whole page, and a damaged board is not a damaged ledger.
+        failed = None
         with ledger.page_snapshot() as conn:
             try:
                 yield conn
-            except StoreChangedError as err:
-                changed = err
-        if changed:
-            raise changed
+            except sqlite3.Error as err:
+                failed = err
+        if isinstance(failed, StoreChangedError):
+            raise failed
+        if failed:
+            try:
+                board_health(resolve_kanban_db_path())
+            except BoardUnavailable:
+                raise StoreUnavailableError(DAMAGED_BOARD) from failed
+            raise StoreUnavailableError(ledger.DAMAGED_RECORD) from failed
     except ledger.LedgerUnavailable as exc:
         raise StoreUnavailableError(ledger.DAMAGED_RECORD) from exc
 

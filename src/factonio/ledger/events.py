@@ -9,6 +9,7 @@ from dataclasses import KW_ONLY, dataclass
 from enum import Enum, auto
 from typing import Any
 
+from ..foundation.private_text import decoded, withhold_addresses
 from ..foundation.validators import no_duplicate_keys, validate_workstream_slug
 from ..foundation.vocabulary import (
     CREDENTIAL_RE, PATH_TOKEN_RE, REDACTED_PATH, WITHHELD_BARRIER, WITHHELD_SENSITIVE, contains_holdout_path,
@@ -106,9 +107,9 @@ def stored_text(value: str, actor: str) -> str:
 
 
 def _withhold(value: str, actor: str) -> str:
-    if actor != "owner" and contains_holdout_path(value):
+    if actor != "owner" and contains_holdout_path(decoded(value)):
         return WITHHELD_BARRIER
-    text = re.sub(r"(?<=://)[^/\s@]+@", "<credential>@", value)
+    text = re.sub(r"(?<=://)[^/\s@]+@", "<credential>@", withhold_addresses(value, WITHHELD_SENSITIVE))
     text = CREDENTIAL_RE.sub(WITHHELD_SENSITIVE, text)
     text = PATH_TOKEN_RE.sub(_token, _QUOTED.sub(_quoted, text))
     # A disguised directory name can span tokens. Never return an unresolved reference.

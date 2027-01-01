@@ -122,7 +122,8 @@ def projected(facts: Any) -> Any:
                                None, {"successor": successor, "reason": "A repair started."})
         found.append(Question(asked, end))
     # A synthetic board has no ledger file: nothing here may look for one.
-    with patch.object(projection, "read_questions", return_value=found), patch.object(ledger, "delayed", return_value=[]):
+    with patch.object(projection, "read_questions", return_value=found), patch.object(ledger, "delayed", return_value=[]), \
+            patch.object(projection, "_forge_replies", return_value=[]):
         projection.overlay_questions(cached, {stream: None}, {"status": "needs_you", "status_label": ws.STATUS_LABELS["needs_you"],
                                                             "tone": "warn", "status_reason": None})
     return cached[stream]

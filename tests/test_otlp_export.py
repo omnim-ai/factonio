@@ -345,7 +345,7 @@ class TestSettingsAndListeners(unittest.TestCase):
             sinks._WARNED.clear()
             with mock.patch.object(sinks, "drain", side_effect=RuntimeError(SECRET)), \
                     self.assertLogs("factonio.otlp", "WARNING") as logs:
-                sinks._background()
+                sinks._background(False)
             self.assertNotIn(SECRET, str(logs.output))
             self.assertFalse(_lines(home))
             sinks.drain()
@@ -362,6 +362,117 @@ class TestSettingsAndListeners(unittest.TestCase):
 class TestHttpSink(unittest.TestCase):
     def setUp(self) -> None:
         sinks._WARNED.clear()
+
+    def test_success_is_final_even_with_an_unusual_body(self):
+        replies = [b'ok', b'OK\n', b'\x08\xff', b'[]', b'{"partialSuccess":null}', b'{"partialSuccess":{"rejectedSpans":"3"}}']
+        with isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "_connection") as connect:
+            _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+            conn = mock.Mock()
+            connect.return_value = conn, "/"
+            response = conn.getresponse.return_value
+            response.status = 202
+            response.read.side_effect = replies * 3
+            for _ in replies:
+                _note()
+            with self.assertLogs("factonio.otlp", "WARNING") as logs:
+                for _ in range(3):
+                    sinks.drain()
+                self.assertEqual(_run("trail", "export-otlp", "--send")[0], 0)
+            self.assertEqual(conn.request.call_count, len(replies))
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("3 spans", logs.output[0])
+
+    def test_network_failure_stops_the_pass_and_waits_longer_up_to_a_minute(self):
+        for failure in (TimeoutError, ConnectionRefusedError):
+            with self.subTest(failure=failure), isolated_hermes_home() as home, _env(), \
+                    mock.patch.object(sinks, "_connection", side_effect=failure) as connect, mock.patch.object(time, "monotonic") as clock:
+                _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+                for _ in range(3):
+                    _note()
+                now = 100
+                for count, delay in enumerate((2, 4, 8, 16, 32, 60, 60), 1):
+                    clock.return_value = now
+                    sinks.drain()
+                    self.assertEqual(connect.call_count, count)
+                    now += delay
+                    clock.return_value = now - 1
+                    sinks.drain()
+                    self.assertEqual(connect.call_count, count)
+
+    def test_permanent_refusal_waits_for_settings_not_ticks(self):
+        for status in (400, 401, 403, 404, 413):
+            with self.subTest(status=status), isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "_connection") as connect:
+                _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+                conn = mock.Mock()
+                connect.return_value = conn, "/"
+                response = conn.getresponse.return_value
+                response.status, response.read.return_value = status, b""
+                with self.assertLogs("factonio.otlp", "WARNING") as logs:
+                    for _ in range(3):
+                        _note()
+                        sinks.drain()
+                self.assertEqual(conn.request.call_count, 1)
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(str(status), logs.output[0])
+                response.status = 204
+                with _env(OTEL_EXPORTER_OTLP_HEADERS="X-Team=new"):
+                    sinks.drain()
+                self.assertEqual(conn.request.call_count, 4)
+
+    def test_blocked_http_cannot_hold_the_file_or_the_owner(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with isolated_hermes_home() as home, _collector("hang") as server, _env(), ThreadPoolExecutor() as pool:
+            _write_settings(home, otlp_export="both", otlp_endpoint=server.url)
+            _note()
+            sinks.schedule_export()
+            sender = sinks._SENDER
+            assert sender is not None
+            try:
+                deadline = time.monotonic() + 1
+                while not server.requests and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(server.requests)
+                _note()
+                sinks.schedule_export()
+                manual = pool.submit(_run, "trail", "export-otlp", "--send")
+                while len(_lines(home)) != 2 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                with self.subTest(sink="file"):
+                    self.assertEqual(len(_lines(home)), 2)
+                code, _, err = manual.result(timeout=.5)
+                self.assertEqual(code, 1)
+                self.assertIn("already", err)
+            finally:
+                server.release.set()
+                sender.join(5)
+
+    def test_live_starts_at_enable_and_explicit_send_counts_only_pending_history(self):
+        with isolated_hermes_home() as home, _collector() as server, _env():
+            old = _note()
+            _write_settings(home, otlp_export="http", otlp_endpoint=server.url)
+            new = _note()
+            sinks.drain()
+            self.assertEqual([h["idempotency-key"] for _, h, _ in server.requests], [new.id])
+            self.assertEqual(_run("telemetry", "--export", "off")[0], 0)
+            gap = _note()
+            self.assertEqual(_run("telemetry", "--export", "http")[0], 0)
+            sinks.drain()
+            self.assertEqual(len(server.requests), 1)
+            code, _, err = _run("trail", "export-otlp", "--send")
+            self.assertEqual(code, 0)
+            self.assertIn("Sending 2", err)
+            self.assertEqual([h["idempotency-key"] for _, h, _ in server.requests], [new.id, old.id, gap.id])
+
+    def test_trace_guide_distinguishes_recorded_and_missing_root_facts(self):
+        guide = (PLUGIN_ROOT / "docs/configuration.md").read_text().split("## Trace export (OTLP)")[1].split("## Local storage")[0]
+        with isolated_hermes_home():
+            _request(WS, "acme-svc", "acme/svc")
+            line = sinks.export_workstreams()[0].line
+            for key in ("vcs.repository.url.full", "cicd.pipeline.result"):
+                self.assertNotIn(key, line)
+                self.assertIn(key, guide)
+            self.assertNotIn("256 payloads", guide)
+            self.assertNotIn("kanban_task_completed", guide)
 
     def test_posts_json_with_env_headers_and_precedence(self):
         traces = f"Authorization=Bearer%20{SECRET},X-Team=traces,content-type=text/plain"
@@ -440,7 +551,7 @@ class TestHttpSink(unittest.TestCase):
             post.assert_not_called()
 
     def test_timeouts_and_retry_share_the_same_delivery_key(self):
-        with isolated_hermes_home() as home, mock.patch.object(sinks, "post_request", side_effect=[False, True]) as post:
+        with isolated_hermes_home() as home, mock.patch.object(sinks, "post_request", side_effect=[sinks._Reply(), sinks._Reply(200)]) as post:
             _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
             event = _note()
             sinks.drain()

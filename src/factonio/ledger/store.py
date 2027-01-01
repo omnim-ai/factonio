@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import filecmp
 import hashlib
 import json
@@ -24,8 +25,7 @@ from tempfile import TemporaryDirectory
 from ..foundation import store_kanban as board
 from ..foundation.shared_reads import lock_store
 from ..foundation.store_kanban import get_root_hermes_home_path, sqlite_entry_problem, sqlite_problem
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKER_PROFILE, scrub_public
-from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, now_iso
+from ..foundation.vocabulary import PLUGIN_ID, WORKER_PROFILE, StateUnknown, now_iso
 from .events import Cause, EVENT_VERSION, PREVIOUS, TYPES as TYPES, Event, New, check_stream, decode, encode
 
 _WAIT = 5.0
@@ -69,7 +69,7 @@ def ledger_path() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "ledger.db"
 
 
-def _exists(path: Path) -> bool:
+def regular_file(path: Path) -> bool:
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -85,17 +85,20 @@ class NotReady(LedgerUnavailable):
 
 
 def _require_switched(path: Path) -> None:
-    try:
-        path.with_name("trail.db").lstat()
-    except FileNotFoundError:
-        return
-    raise NotReady("The old Trail is still in place. Stop work and run `hermes factonio ledger switch` in the owner's terminal.")
+    trail = path.with_name("trail.db")
+    if regular_file(trail):
+        if era_on_disk(path):
+            raise late(trail)
+        raise NotReady("The old Trail is still in place. Stop work and run `hermes factonio ledger switch` in the owner's terminal.")
 
 
 def _require_unused(path: Path, *, used: bool) -> None:
-    if used or _has_cards() or any(_exists(path.with_name(path.name + s)) for s in ("-wal", "-shm", "-journal")):
-        raise NotReady("The event ledger is missing. Restore the newest checked backup from plugin-data/factonio/backups "
-                                "with `hermes factonio ledger restore <file>` in the owner's terminal.")
+    if used or era_on_disk(path) or any(regular_file(path.with_name(path.name + s)) for s in ("-wal", "-shm", "-journal")):
+        raise NotReady(loss_message(path))
+    if has_cards():
+        if _backups(path.parent / "backups"):
+            raise NotReady(loss_message(path))
+        raise NotReady("The ledger is missing and only Cards remain. Restore it if used before. For old Cards run `hermes factonio ledger switch`.")
 
 
 def require_switched() -> None:
@@ -159,7 +162,7 @@ def _guard(*, create: bool = False, replace: bool = False, switching: bool = Fal
         if create or replace:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             flags = os.O_RDWR | os.O_CREAT
-        elif not _exists(path) and not _exists(marker):
+        elif not regular_file(path) and not regular_file(marker):
             _require_switched(path)
             _require_unused(path, used=False)
             yield None
@@ -170,7 +173,7 @@ def _guard(*, create: bool = False, replace: bool = False, switching: bool = Fal
             lock_store(fd, exclusive=replace or create and not os.fstat(fd).st_size, deadline=time.monotonic() + _WAIT)
             if not switching:
                 _require_switched(path)
-            if not replace and not _exists(path):
+            if not replace and not regular_file(path):
                 _require_unused(path, used=bool(os.fstat(fd).st_size))
                 if not create:
                     yield None
@@ -183,7 +186,7 @@ def _guard(*, create: bool = False, replace: bool = False, switching: bool = Fal
                 # Created: let others in, and a rule that reads the ledger while it decides what to append.
                 lock_store(fd, exclusive=False, deadline=time.monotonic() + _WAIT)
             yield path
-            if replace and _exists(path):  # A preview alone must not mark an unused home as used.
+            if replace and regular_file(path):  # A preview alone must not mark an unused home as used.
                 _mark_used(fd)
     except (OSError, sqlite3.Error) as exc:
         raise LedgerUnavailable(_problem(exc)) from None
@@ -191,6 +194,8 @@ def _guard(*, create: bool = False, replace: bool = False, switching: bool = Fal
 
 def _problem(exc: OSError | sqlite3.Error) -> str:
     code = getattr(exc, "sqlite_errorcode", 0) & 255
+    if code == sqlite3.SQLITE_FULL or getattr(exc, "errno", None) == errno.ENOSPC or "disk full" in str(exc).lower():
+        return "The disk is full. Free space on the disk that holds Factonio's data and try again."
     if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(exc) == "database is locked":
         return "The event ledger is busy. Close other connections and try again."
     if isinstance(exc, PermissionError) or code in (sqlite3.SQLITE_PERM, sqlite3.SQLITE_READONLY):
@@ -587,7 +592,7 @@ def present() -> bool:
 
 
 def _copy(source: Path, target: Path, *, restore: bool = False) -> None:
-    if not _exists(source):
+    if not regular_file(source):
         raise FileNotFoundError
     target.touch(mode=0o600, exist_ok=False)
     deadline = time.monotonic() + _WAIT
@@ -606,7 +611,39 @@ _BACKUP = re.compile(r"ledger-([0-9]{19})-[0-9a-f]{8}\.db")
 
 
 def _backups(folder: Path) -> list[Path]:
-    return sorted(p for p in folder.iterdir() if _BACKUP.fullmatch(p.name) and _exists(p))
+    era = era_on_disk(ledger_path())
+    copies = []
+    for path in sorted(folder.iterdir()) if folder.exists() else ():
+        try:
+            if _BACKUP.fullmatch(path.name) and regular_file(path):
+                with _snapshot(path, backup_file=True) as db:
+                    first = _era(db)
+                    if (first.id if first else None) == era:
+                        copies.append(path)
+        except (OSError, sqlite3.Error, LedgerUnavailable):
+            continue  # An unreadable copy never counts toward freshness or rotation.
+    return copies
+
+
+def loss_message(live: Path, reason: str = "The event ledger is missing.") -> str:
+    for copy in reversed(_backups(live.parent / "backups")):
+        try:
+            with _snapshot(copy, backup_file=True) as db:
+                _check(db)
+            return f"{reason} Run `hermes factonio ledger restore {copy.name}` in the owner's terminal."
+        except (OSError, sqlite3.Error, LedgerUnavailable):
+            continue
+    return f"{reason} There is no checked local backup from this era. Recover an off-disk copy from this era before continuing."
+
+
+def _publish(path: Path, folder: Path) -> Path:
+    folder.mkdir(mode=0o700, exist_ok=True)
+    with TemporaryDirectory(dir=folder) as temp:
+        staged = Path(temp) / "snapshot"
+        _copy(path, staged)
+        target = folder / f"ledger-{time.time_ns()}-{secrets.token_hex(4)}.db"
+        staged.replace(target)
+        return target
 
 
 def _latest(copies: list[Path]) -> tuple[Path | None, float | None]:
@@ -643,11 +680,7 @@ def save_backup(keep: int, *, daily: bool) -> Path | None:
             newest, age = _latest(copies)
             if daily and age is not None and age <= 24:
                 return newest
-            with TemporaryDirectory(dir=folder) as temp:
-                staged = Path(temp) / "snapshot"
-                _copy(path, staged)
-                target = folder / f"ledger-{time.time_ns()}-{secrets.token_hex(4)}.db"
-                staged.replace(target)
+            target = _publish(path, folder)
             for old in copies[:max(0, len(copies) + 1 - keep)]:
                 old.unlink(missing_ok=True)
             return target
@@ -672,12 +705,17 @@ def _review(source: Path, snapshot: Path, live: Path, db: sqlite3.Connection | N
     # A previous restore can leave two histories of equal length with different events.
     with _snapshot(snapshot, backup_file=source == snapshot) as backup:
         _check(backup)
+        first = _era(backup)
+        active = _era(db) if db else None
+        era = era_on_disk(live)
+        if (first.id if first else None) != era or db and (active.id if active else None) != era:
+            raise LedgerUnavailable(loss_message(live, "That backup belongs to a different era. It would undo the switch."))
         retained = dict.fromkeys(_fingerprints(backup))
     digest = hashlib.sha256()
     for event in retained:
         digest.update(event)
     digest.update(b"live")
-    present = _exists(live)
+    present = regular_file(live)
     lost: int | None
     if db is not None:
         lost = 0
@@ -704,7 +742,7 @@ def _review(source: Path, snapshot: Path, live: Path, db: sqlite3.Connection | N
 def preview_restore(path: Path) -> RestorePreview:
     with _guard(replace=True) as live:
         assert live is not None
-        if not _exists(path):
+        if not regular_file(path):
             raise LedgerUnavailable("The backup file is missing.")
         with _current(live, replace=False) as db:
             return _review(path, path, live, db)
@@ -719,9 +757,9 @@ def restore(path: Path, *, expected: RestorePreview | None = None) -> Path:
             _copy(path, staged, restore=True)
             saved = live.with_name(f"replaced-{secrets.token_hex(8)}.db")
             with _current(live, replace=True) as db:
-                if expected is not None and _review(path, staged, live, db) != expected:
+                if _review(path, staged, live, db) != expected and expected is not None:
                     raise LedgerUnavailable("The ledger or backup changed.")
-                if _exists(live):
+                if regular_file(live):
                     os.link(live, saved)
                 staged.replace(live)
             return saved
@@ -742,9 +780,9 @@ def _readable(db: sqlite3.Connection) -> bool:
     return True
 
 
-def _no_sidecars(path: Path) -> None:
-    left = [path.name + suffix for suffix in ("-wal", "-shm", "-journal") if _exists(path.with_name(path.name + suffix))]
-    if left and not _exists(path):
+def no_sidecars(path: Path) -> None:
+    left = [path.name + suffix for suffix in ("-wal", "-shm", "-journal") if regular_file(path.with_name(path.name + suffix))]
+    if left and not regular_file(path):
         held = f" {path.name}-wal can hold events that no backup has." if f"{path.name}-wal" in left else ""
         raise LedgerUnavailable(f"The ledger file is gone, but {', '.join(left)} remained.{held} First close every program that "
                                 f"still uses the ledger. Then move what remained out of {path.parent}, keep it, and restore again.")
@@ -755,14 +793,14 @@ def _no_sidecars(path: Path) -> None:
 @contextmanager
 def _current(path: Path, *, replace: bool) -> Iterator[sqlite3.Connection | None]:
     """Under the exclusive ledger guard, never open the raw file while SQLite holds it."""
-    if _exists(path):
+    if regular_file(path):
         _private_files(path)
         with closing(_connect(path)) as db:
             if _readable(db):
                 with _quiescent(path, db) if replace else nullcontext():
                     yield db
                 return
-    _no_sidecars(path)
+    no_sidecars(path)
     yield None
 
 
@@ -773,7 +811,7 @@ def _quiescent(path: Path, db: sqlite3.Connection) -> Iterator[None]:
     db.execute("PRAGMA journal_mode=DELETE")
     db.execute("BEGIN EXCLUSIVE")
     try:
-        _no_sidecars(path)
+        no_sidecars(path)
         yield
     except Exception:
         db.rollback()
@@ -781,68 +819,15 @@ def _quiescent(path: Path, db: sqlite3.Connection) -> Iterator[None]:
         raise
 
 
-# Offline change of record. Never consult Card text or read rows from the retired Trail.
-def _cards(conn: sqlite3.Connection) -> Iterator[tuple[str, str]]:
-    yield from conn.execute("SELECT id, status FROM tasks WHERE assignee=? OR created_by=?", (WORKER_PROFILE, PLUGIN_ID))
-
-
-@contextmanager
-def _boards() -> Iterator[dict[str, sqlite3.Connection]]:
-    """The ledger is home-wide. Changing the selected board must not hide work or reset the cutoff."""
-    with ExitStack() as stack:
-        result = {}
-        for slug in (None, *board.board_slugs()):
-            key = board.board_id(slug)
-            if key in result:
-                continue
-            conn = board.open_kanban_ro(board.resolve_kanban_db_path(slug), strict=True, whole_board=True)
-            if conn is not None:
-                stack.enter_context(closing(conn))
-                stack.enter_context(board.read_snapshot(conn))
-                result[key] = conn
-        yield result
-
-
-def _has_cards() -> bool:
-    with _boards() as boards:
-        return any(next(_cards(conn), None) is not None for conn in boards.values())
-
-
-def _era(first: Event) -> Event | None:
-    return first if first.type == "decision.made" and first.data["kind"] == "new_era" else None
+def _era(db: sqlite3.Connection) -> Event | None:
+    row = db.execute("SELECT * FROM events WHERE seq=1 AND stream='factory' AND type='decision.made'").fetchone()
+    first = _history([row])[0] if row else None
+    return first if first and first.data.get("kind") == "new_era" else None
 
 
 def current_era() -> Event | None:
-    # Never decode another stream to decide which Cards belong to this board.
     with page_snapshot() as db:
-        if db is None:
-            return None
-        row = db.execute("SELECT * FROM events WHERE seq=1 AND stream='factory' AND type='decision.made'").fetchone()
-        return _era(_history([row])[0]) if row else None
-
-
-def _check_db(conn: sqlite3.Connection) -> None:
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone() or conn.execute(
-            "PRAGMA integrity_check").fetchall() != [("ok",)]:
-        raise LedgerUnavailable("A database did not pass the switch integrity check.")
-
-
-def _save_database(conn: sqlite3.Connection, target: Path) -> None:
-    target.touch(mode=0o600, exist_ok=False)
-    with closing(_connect(target)) as dest:
-        conn.backup(dest)
-        dest.execute("PRAGMA journal_mode=DELETE")
-        _check_db(dest)
-
-
-def _checked_restore(source: Path, target: Path) -> None:
-    shutil.copyfile(source, target)
-    target.chmod(0o600)
-    if not filecmp.cmp(source, target, shallow=False):
-        raise LedgerUnavailable("The restored file differs from its backup.")
-    if target.suffix == ".db":
-        with closing(_connect(target, readonly=True)) as restored:
-            _check_db(restored)
+        return _era(db) if db else None
 
 
 @dataclass
@@ -852,67 +837,54 @@ class Cutoff:
     boards: dict[str, sqlite3.Connection]
     histories: dict[str, list[Event]]
     first: Event | None
+    previous: Path
+    keep: Callable[[Path, Path, str], None]
+    retire: Callable[[Event, Path], Path]
 
     @property
     def trail(self) -> Path:
         return self.live.with_name("trail.db")
 
-    def active(self) -> list[str]:
-        """What is not finished, as the owner knows it: a paused Workstream is one Card that only holds the others."""
-        rows = [row for conn in self.boards.values() for row in conn.execute(
-            "SELECT title, id, status FROM tasks WHERE assignee=? OR created_by=?", (WORKER_PROFILE, PLUGIN_ID))]
-        return [f"{scrub_public(title)} (Card {card})" for title, card, status in rows if status not in INACTIVE_CARD_STATUSES]
-
-    def _backup(self, folder: Path) -> None:
+    def _backup(self, folder: Path, trail: str) -> None:
         folder.mkdir(mode=0o700)
-        with closing(_connect(self.trail, readonly=True)) as old:
-            _save_database(old, folder / self.trail.name)
+        if regular_file(self.trail):
+            self.keep(self.trail, folder, trail)
         for key, conn in self.boards.items():
-            _save_database(conn, folder / ("kanban.db" if key == self.primary else f"kanban-{key}.db"))
-        if _exists(self.live):
-            _copy(self.live, folder / self.live.name)
+            save_database(conn, folder / ("kanban.db" if key == self.primary else f"kanban-{key}.db"))
         registry = self.live.with_name("repos.json")
-        if _exists(registry):
+        if regular_file(registry):
             shutil.copyfile(registry, folder / registry.name)
+        if regular_file(self.previous):
+            _copy(self.previous, folder / self.live.name)
         with TemporaryDirectory(dir=folder.parent) as empty:
             for source in folder.iterdir():
-                _checked_restore(source, Path(empty) / source.name)
-
-    def _prepare(self, decision: New) -> Event:
-        with TemporaryDirectory(dir=self.live.parent) as temp:
-            staged = Path(temp) / self.live.name
-            self._backup(Path(temp) / "backup")
-            _initialize(staged)
-            with closing(_connect(staged)) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                [first] = _write(db, "factory", set(), [decision])
-            _no_sidecars(staged)
-            folder = self.live.parent / f"switch-{first.id}"
-            folder.mkdir(mode=0o700)
-            (Path(temp) / "backup").rename(folder / "backup")
-            with _current(self.live, replace=True) as prior:
-                if prior is None and _exists(self.live):
-                    raise LedgerUnavailable("The previous ledger cannot be read.")
-                staged.replace(self.live)
-            return first
+                _checked_restore(source, Path(empty) / source.name, trail)
 
     def commit(self, decision: New) -> dict[str, str]:
         if decision.data["option"] == "switch-back":
             return self._switch_back(decision)
-        # Interrupted before: go on from there, or prepare again if the board or a setting has changed since.
-        first = self.first if self.first and self.first.data["digest"] == decision.data["digest"] else self._prepare(decision)
-        folder = self.live.parent / f"switch-{first.id}"
-        backup, archive = folder / "backup", folder / self.trail.name
-        if not _exists(backup / self.trail.name) or _exists(archive):
-            raise LedgerUnavailable("Check the switch backup and archive before continuing.")
-        if self.trail.stat().st_mode & 0o222:
-            with closing(_connect(self.trail)) as old:
-                old.execute("PRAGMA journal_mode=DELETE")
-                old.execute("BEGIN EXCLUSIVE")
-                _no_sidecars(self.trail)
-                self.trail.chmod(0o400)
-        self.trail.rename(archive)
-        return {"archive": str(archive), "backup": str(backup)}
+        with TemporaryDirectory(dir=self.live.parent) as temp:
+            staged = Path(temp) / self.live.name
+            self._backup(Path(temp) / "backup", decision.data["trail"])
+            _initialize(staged)
+            with closing(_connect(staged)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                [first] = _write(db, "factory", set(), [decision])
+            no_sidecars(staged)
+            folder = self.live.parent / f"switch-{first.id}"
+            folder.mkdir(mode=0o700)
+            (Path(temp) / "backup").rename(folder / "backup")
+            # Stage the first checked snapshot too. There must be no window with a new era but no backup.
+            snapshot = _publish(staged, self.live.parent / "backups")
+            with _current(self.live, replace=True) as prior:
+                if prior is None and regular_file(self.live):
+                    raise LedgerUnavailable("The previous ledger cannot be read.")
+                if first.data["trail"] == "missing":
+                    archive = self.retire(first, folder)
+                staged.replace(self.live)
+            if first.data["trail"] != "missing":
+                archive = self.retire(first, folder)
+            return {"archive": str(archive), "backup": str(folder / "backup"), "snapshot": str(snapshot)}
 
     def _switch_back(self, decision: New) -> dict[str, str]:
         assert self.first
@@ -920,19 +892,24 @@ class Cutoff:
         saved = self.live.with_name(f"replaced-{new_id()}.db")
         with TemporaryDirectory(dir=self.live.parent) as temp:
             restored = Path(temp) / self.trail.name
-            _checked_restore(folder / self.trail.name, restored)
+            _checked_restore(folder / self.trail.name, restored, self.first.data["trail"])
+            if regular_file(self.trail) and not filecmp.cmp(restored, self.trail, shallow=False):
+                raise late(self.trail)
             _copy(self.live, saved)
             with closing(_connect(saved)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 _write(db, "factory", {e.id for e in self.histories["factory"]}, [decision])
             prior = folder / "backup" / self.live.name
             staged = Path(temp) / self.live.name
-            if _exists(prior):
+            if self.first.data["previous"]:
                 _copy(prior, staged, restore=True)
             with _current(self.live, replace=True) as current:
                 if current is None:
                     raise LedgerUnavailable("The current ledger cannot be read.")
-                if not _exists(self.trail):
+                if not regular_file(self.trail):
+                    marker = restored.with_name("returned")
+                    marker.write_text(str(restored.stat().st_ino))
+                    marker.replace(folder / marker.name)
                     restored.rename(self.trail)
                 if staged.exists():
                     staged.replace(self.live)
@@ -941,39 +918,79 @@ class Cutoff:
         return {"replaced": str(saved)}
 
 
-def _require_archive(live: Path, first: Event | None, old: bool) -> None:
-    if not first:
-        raise LedgerUnavailable("There is no completed switch to take back.")
-    archive = live.parent / f"switch-{first.id}" / "trail.db"
-    if not _exists(archive) or archive.stat().st_mode & 0o222:
-        raise LedgerUnavailable("Cannot verify the read-only Trail archive.")
-    if old:  # Interrupted between returning the Trail and retiring the ledger. Never overwrite new work.
-        trail = live.with_name("trail.db")
-        _no_sidecars(trail)
-        if not filecmp.cmp(archive, trail, shallow=False):
-            raise LedgerUnavailable("The returned Trail has changed. Check the backup before continuing.")
+def era_on_disk(live: Path) -> str | None:
+    active = [p.name.removeprefix("switch-") for p in live.parent.glob("switch-e_*")
+              if (regular_file(p / "trail.db") or regular_file(p / "missing")) and not regular_file(p / "returned")]
+    if len(active) > 1:
+        raise LedgerUnavailable("Several archives are active. Check the switch folders before restoring.")
+    return active[0] if active else None
+
+
+def late(trail: Path) -> NotReady:
+    return NotReady(f"An older process put {trail} back after the switch. Stop that process and move that file away "
+                    "with its side files. Keep them separately, then retry.")
 
 
 @contextmanager
-def locked(action: str) -> Iterator[Cutoff]:
+def boards() -> Iterator[dict[str, sqlite3.Connection]]:
+    with ExitStack() as stack:
+        result = {}
+        for slug in (None, *board.board_slugs()):
+            key = board.board_id(slug)
+            if key not in result:
+                conn = board.open_kanban_ro(board.resolve_kanban_db_path(slug), strict=True, whole_board=True)
+                if conn is not None:
+                    stack.enter_context(closing(conn))
+                    stack.enter_context(board.read_snapshot(conn))
+                    result[key] = conn
+        yield result
+
+
+def cards(conn: sqlite3.Connection) -> Iterator[sqlite3.Row]:
+    yield from conn.execute(f"SELECT title, id, status, {board.WORKSTREAM_SELECT} FROM tasks WHERE assignee=? OR created_by=? ORDER BY id",
+                            (WORKER_PROFILE, PLUGIN_ID))
+
+
+def has_cards() -> bool:
+    with boards() as all_boards:
+        return any(next(cards(conn), None) is not None for conn in all_boards.values())
+
+
+def save_database(conn: sqlite3.Connection, target: Path) -> None:
+    target.touch(mode=0o600, exist_ok=False)
+    with closing(_connect(target)) as dest:
+        conn.backup(dest)
+        dest.execute("PRAGMA journal_mode=DELETE")
+
+
+def _checked_restore(source: Path, target: Path, trail: str) -> None:
+    shutil.copyfile(source, target)
+    target.chmod(0o600)
+    if not filecmp.cmp(source, target, shallow=False):
+        raise LedgerUnavailable("The restored file differs from its backup.")
+    if target.suffix == ".db" and (target.name != "trail.db" or target.stat().st_size and trail != "damaged"):
+        with closing(_connect(target, readonly=True)) as restored:
+            if restored.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise LedgerUnavailable("A database did not pass the switch integrity check.")
+
+
+@contextmanager
+def switch_files() -> Iterator[tuple[Path, Event | None]]:
     with _guard(replace=True, switching=True) as live:
         assert live is not None
-        old = _exists(live.with_name("trail.db"))
-        histories = {}
-        if _exists(live):
+        first = None
+        if regular_file(live):
             _private_files(live)
             with _snapshot(live) as db:
-                _check_db(db)
-                histories = {name: _events(db, name) for name, in db.execute("SELECT DISTINCT stream FROM events")}
+                first = _era(db)
         else:
-            _no_sidecars(live)
-        first = _era(histories["factory"][0]) if "factory" in histories else None
-        if action == "switch" and not old:
-            raise LedgerUnavailable("Already switched." if first else "No old Trail. This installation needs no switch.")
-        if action == "switch-back":
-            _require_archive(live, first, old)
-        with _boards() as boards:
-            primary = board.board_id()
-            if primary not in boards:
-                raise LedgerUnavailable("Cannot switch without the board.")
-            yield Cutoff(live, primary, boards, histories, first)
+            no_sidecars(live)
+        yield live, first
+
+
+def switch_histories(previous: Path) -> dict[str, list[Event]]:
+    if not regular_file(previous):
+        return {}
+    with _snapshot(previous, backup_file=previous != ledger_path()) as db:
+        _check(db)
+        return {name: _events(db, name) for name, in db.execute("SELECT DISTINCT stream FROM events")}

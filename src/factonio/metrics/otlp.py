@@ -594,7 +594,7 @@ def _project(event: Record, opening: Record | None, card: Any) -> list[Span]:
                  SPAN_KIND_INTERNAL, _stamp(opening) if opening else end, end, attrs)]
 
 
-def event_groups(events: Sequence[Record], seen: set[str]) -> Iterator[tuple[str, list[Span]]]:
+def event_groups(events: Sequence[Record], seen: set[str], *, after_ns: int | None = None) -> Iterator[tuple[str, list[Span]]]:
     """One stream in ledger order. Keep the start even after one lane has already been sent."""
     starts: dict[str, Record] = {}
     cards: dict[str, str] = {}
@@ -609,7 +609,7 @@ def event_groups(events: Sequence[Record], seen: set[str]) -> Iterator[tuple[str
         if opening and opening.type == "action.requested" and opening.data.get("kind") == "build_card" and opening.cause:
             if event.data.get("outcome") == "done":
                 cards[opening.cause] = event.data["result"]["build_card_id"]
-        if event.id not in seen:
+        if event.id not in seen and (after_ns is None or _stamp(event) > after_ns):
             yield event.id, _project(event, opening, cards.get(event.cause or ""))
 
 

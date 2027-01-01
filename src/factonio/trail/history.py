@@ -88,6 +88,23 @@ def _description(event: ledger.Event, parent: ledger.Event | None, evidence: Row
     return label, why, result
 
 
+def _intake(d: Row, evidence: Row) -> tuple[str, str, str]:
+    if d["kind"] == "issue_intake_triage":
+        evidence.update({k: d[k] for k in ("issue_numbers", "counts", "stop_the_line", "actionable", "verify_existing_fix",
+                                          "issues_truncated", "pr_dedup_truncated")})
+        result = "stop_the_line" if d["stop_the_line"] else "actionable" if d["actionable"] else "no_action"
+        why = (f"Triaged {len(d['issue_numbers'])} issues: {len(d['stop_the_line'])} stop-the-line, "
+               f"{len(d['actionable'])} actionable.")
+        return "Issue triaged", result, why
+    evidence.update({k: d[k] for k in ("issue_number", "pr_number", "base_sha", "head_sha", "base_sha_source", "verdict")})
+    for side in ("before", "after"):
+        evidence[side] = {k: d[side][k] for k in ("independent_runs", "reproduced_count", "not_reproduced_count")}
+    why = (f"PR #{d['pr_number']}: {_words(d['verdict'])}. The issue appeared in "
+           f"{d['before']['reproduced_count']} of {d['before']['independent_runs']} runs before the change and "
+           f"{d['after']['reproduced_count']} of {d['after']['independent_runs']} after it.")
+    return "Issue fix verified", d["verdict"], why
+
+
 def _line(event: ledger.Event, context: Row, parent: ledger.Event | None) -> Row:
     d, kind, label = event.data, event.type, _LABELS[event.type]
     result = d.get("result")
@@ -99,7 +116,7 @@ def _line(event: ledger.Event, context: Row, parent: ledger.Event | None) -> Row
         code = d.get("code", kind)
         evidence = _public_evidence(code, d.get("evidence", {}))
         why = d["text"]
-        label = "Note" if code == "note" else _words(code).capitalize()
+        label = "Note" if code == "note" else _words(code.replace(".", " ")).capitalize()
     elif kind == "request.accepted":
         why = d["title"]
         evidence.update(title=why, request=d["request"], mode=d["mode"])
@@ -107,6 +124,9 @@ def _line(event: ledger.Event, context: Row, parent: ledger.Event | None) -> Row
             evidence["escaped_from"] = d["escaped_from"]
     elif kind == "round.opened":
         _review(d, evidence)
+    elif kind == "observation.recorded" and d.get("kind") in ("issue_intake_triage", "issue_intake_verify_fix"):
+        code, phase = d["kind"], "intake"
+        label, result, why = _intake(d, evidence)
     elif kind == "observation.recorded" and d.get("kind") in ("harness_migrate", "bootstrap_verify", "skill_eval"):
         code = d["kind"]
         phase = "eval" if code == "skill_eval" else "harness"
@@ -156,7 +176,7 @@ def _lines(events: list[ledger.Event], by_id: dict[str, ledger.Event], receipts:
         # A correction links two statements, not two steps of the same Card.
         context = {} if d.get("correction") else dict(contexts.get(e.cause or "", {}))
         context["repo"] = d.get("slug") or repo or d.get("repo") or context.get("repo") or (e.stream[5:] if e.stream.startswith("repo:") else None)
-        if e.type == "note.recorded":
+        if e.type == "note.recorded" or d.get("kind") in ("issue_intake_triage", "issue_intake_verify_fix"):
             context["repo"] = d.get("repo") or repo
         context["card_id"] = cards.get(e.id) or values.get("card_id") or d.get("parent") or d.get("card") or context.get("card_id")
         context["phase"] = _PHASE.get(str(d.get("kind"))) or _PHASE.get(e.type.partition(".")[0]) or context.get("phase")

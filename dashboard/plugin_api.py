@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import time
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -120,14 +121,85 @@ def _require_ready(request: Request) -> None:
         return
     try:
         _ledger_store.require_switched()
+        # Writes have their own refusal contracts. Scoped status already serves the doctor's
+        # instruction as pause_error alongside the unknown pause state.
+        scoped = path.endswith("/status") and request.query_params.get("workstream")
+        if request.method == "GET" and not scoped and _ledger.cache_identity() == "0":
+            _ledger_store.require_ready()
     except _ledger_store.NotReady as exc:
         said = str(exc).removeprefix("state_unknown: ")
         raise (_v2_error(503, "store_unavailable", said) if "/v2/" in path else HTTPException(503, said)) from None
-    except _ledger.LedgerUnavailable:
+    except (_ledger.LedgerUnavailable, OSError):
         return  # each page reports its own damage
 
 
-router = APIRouter(route_class=_v2_writes.DocumentedBodyRoute, dependencies=[Depends(_require_ready)])
+_REPORTS = {"/status", "/trail/audit", "/v2/trail", "/v2/workstreams", "/v2/workstreams/{workstream}", "/v2/inbox",
+            "/v2/work/active", "/v2/work/all", "/v2/work/done-review", "/v2/insights", "/v2/insights/detail"}
+
+
+def _report_warning(path: str, selected: str | None, histories: Any, missing: tuple[str, ...]) -> dict[str, Any]:
+    try:
+        names = [_validators.validate_workstream_slug(n) for n in missing if n != "factory" and not n.startswith("repo:")]
+    except ValueError:
+        names = []  # never echo a corrupt stream identifier
+    warning = _validation.scrub_public(f"Totals are incomplete. Factonio cannot read {', '.join(names) or 'the shared record'}. "
+                                       "Check the ledger backup before restoring it.")
+    if selected in missing or not any(n != "factory" and not n.startswith("repo:") for n in histories):
+        raise (_v2_error(503, "store_unavailable", warning) if path.startswith("/v2/") else HTTPException(503, warning))
+    return dict(incomplete=True, unreadable_workstreams=_validation.scrub_public(names), warning=warning)
+
+
+def _report_page(path: str, read: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(read)
+    def page(*args: Any, **kwargs: Any) -> Any:
+        request = kwargs.get("request")
+        selected = kwargs.get("workstream") or (request and request.query_params.get("workstream"))
+        # Detail checks the current plan again after releasing its own snapshot. Never
+        # retry a board failure: only a damaged sibling justifies the partial view.
+        failure: HTTPException | None = None
+        if selected:
+            try:
+                return read(*args, **kwargs)
+            except HTTPException as error:
+                if error.status_code != 503 or path != "/v2/workstreams/{workstream}":
+                    raise
+                failure = error
+        try:
+            with _ledger.page_snapshot():
+                version = _ledger.cache_identity(), _ledger.latest_id()
+                histories, missing = _projection_memo.get_or_compute(("report_histories",), version, _projection_ledger.report_histories)
+                if not missing:
+                    if failure:
+                        raise failure
+                    with _ledger_store.page_histories(_projection_ledger.PAGE_EVENTS, histories):
+                        return read(*args, **kwargs)
+                extra = _report_warning(path, selected, histories, missing)
+                token = _projection_ledger.unreadable.set(missing)
+                try:
+                    with _ledger_store.page_histories(_projection_ledger.PAGE_EVENTS, histories):
+                        result = read(*args, **kwargs)
+                finally:
+                    _projection_ledger.unreadable.reset(token)
+                if path == "/v2/work/done-review":
+                    result.update(review=None, disabled_reason=extra["warning"])
+                if path == "/trail/audit":
+                    result.update(ok=False, clean=False)
+                    result["counts"]["damaged_record"] = len(missing)
+                return {**result, **extra}
+        except (_ledger.LedgerUnavailable, OSError):
+            raise (_v2_error(503, "store_unavailable", _DAMAGED_RECORD) if path.startswith("/v2/") else HTTPException(503, _DAMAGED_RECORD)) from None
+    return page
+
+
+class _Pages(APIRouter):
+    def add_api_route(self, path: str, endpoint: Callable[..., Any], **options: Any) -> None:
+        # The Work routes are mounted by a sibling. Writes never see the partial page context.
+        if path in _REPORTS and options.get("methods") == ["GET"]:
+            endpoint = _report_page(path, endpoint)
+        super().add_api_route(path, endpoint, **options)
+
+
+router = _Pages(route_class=_v2_writes.DocumentedBodyRoute, dependencies=[Depends(_require_ready)])
 router.include_router(_owner_gates.router)
 
 
@@ -697,7 +769,7 @@ def _workstream_page(request: Request):
         listed = [_projection_workstream_pause.with_pause(ci.apply(stacks.apply(s, waits), clocks.get(s["workstream"], {})), paused.get(s["workstream"])) for s in unpaused["workstreams"]]
         return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed})
 
-    if read.focus is not None:
+    if read.focus is not None or _projection_ledger.unreadable.get():
         return page()
     # Equal view versions, pause states, served freshness and waits (a version, never a key: a deadline replaces, never adds) name one page.
     return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
@@ -877,7 +949,10 @@ def v2_workstream_detail(workstream: str, request: Request):
         _validators.validate_workstream_slug(workstream)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    found = _v2_store(lambda: _projection_workstreams.load_scope(only=workstream).views)
+    if _projection_ledger.unreadable.get():
+        found = [v for v in _v2_store(_projection_workstreams.load_scope).views if v[0]["workstream"] == workstream]
+    else:
+        found = _v2_store(lambda: _projection_workstreams.load_scope(only=workstream).views)
     if not found:
         raise _v2_error(404, "not_found", "No live workstream with that name.")
     roots = _projection_workstreams.host_roots(_v2_registry())
@@ -889,7 +964,7 @@ def v2_workstream_detail(workstream: str, request: Request):
     paused = pause.get("paused")
     detail = _work.with_work_view(detail, found[0], refs, paused, now)
     version = found[0][1].get("plan_version")
-    if version and (effect := _owner_gates.plan_offer(detail["repo"], workstream, version)):
+    if version and not _projection_ledger.unreadable.get() and (effect := _owner_gates.plan_offer(detail["repo"], workstream, version)):
         offer = _projection_workstreams.actions.change_plan_action(workstream, version, effect)
         detail = {**detail, "actions": [*detail["actions"], offer]}
     return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(

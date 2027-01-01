@@ -6,7 +6,7 @@ its ``corrections`` account for every mandatory finding (`review_correction.corr
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import VERIFY_HANDOFF_PREFIX, scrub_public
@@ -46,7 +46,7 @@ def record_check(card_id: str, lane: str, metadata: Any) -> None:
     if not row or not row["workstream"]:
         raise ValueError("Cannot identify the review's Workstream.")
     stream = row["workstream"]
-    hidden = restricted_scenario_names(stream)
+    hidden, folders = restricted_scenario_names(stream), host_folders()
     closed = row["status"] in INACTIVE_CARD_STATUSES
     if not closed:
         assigned_run(row, "check")
@@ -75,9 +75,19 @@ def record_check(card_id: str, lane: str, metadata: Any) -> None:
         if metadata.get("pr_number") not in (None, data["pr_number"]) or (
                 data["branch"] and metadata.get("branch") not in (None, data["branch"])):
             raise ValueError("The check names another change.")
-        return handoff(round_, check, _review_facts(lane, metadata, hidden), closed=closed)
+        return handoff(round_, check, _review_facts(lane, metadata, hidden, folders), closed=closed)
 
     ledger.append(stream, write)
+
+
+def host_folders() -> tuple[str, ...]:
+    from ..config.config import list_repos
+    from ..projections.watermark import host_roots
+
+    try:
+        return host_roots(list_repos())
+    except (OSError, ValueError):  # a damaged Repository record must not keep a worker from reporting
+        return host_roots({})
 
 
 def _check_specialist_target(data: dict[str, Any], metadata: dict[str, Any]) -> None:
@@ -89,11 +99,15 @@ def _check_specialist_target(data: dict[str, Any], metadata: dict[str, Any]) -> 
         raise _CorrectionRefused("The check names another change.")
 
 
-def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
-    from ..foundation.vocabulary import barrier_text, hidden_names, review_text
+def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None, folders: Sequence[str]) -> dict[str, Any]:
+    from ..foundation.private_text import review_text as words
+    from ..foundation.vocabulary import barrier_text, hidden_names
     from ..ledger.events import stored_text
 
     hidden = hidden_names(meta, restricted)
+
+    def review_text(value: str, names: Any) -> str:
+        return words(value, names, folders)
 
     def safe(value: Any, mask: Callable[..., str] = barrier_text) -> Any:
         if isinstance(value, str):

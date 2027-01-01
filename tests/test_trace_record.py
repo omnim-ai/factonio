@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.server
 import json
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -44,9 +45,10 @@ class TraceCase(unittest.TestCase):
     def traced(self, *settings: str) -> tuple[World, Work]:
         """A project with one check of its own. Its Build is finished and the export is on."""
         w: World = self.enterContext(world(hosted=True, publish_policy="auto", merge_policy="auto"))
+        self.since = time.time_ns()
+        self.assertEqual(w.owner("telemetry", *settings)["exit"], 0)
         _harness(w, "python3 -c 'import app'")
         self.assertEqual(w.owner_types("harness", "approve", w.name)["exit"], 0)
-        self.assertEqual(w.owner("telemetry", *settings)["exit"], 0)
         j = w.start(mode="feature")
         self.assertTrue(j.define()["ok"])
         self.assertTrue(j.spawn_build(unit="value")["ok"])
@@ -153,7 +155,8 @@ class TestTheTrace(TraceCase):
         for _ in range(3):
             w.tick()
         kept, sent = spans(self.file().read_text().splitlines()), spans(got)
-        self.assertEqual(sorted(s["spanId"] for s in sent), sorted(s["spanId"] for s in kept))
+        # A viewer gets what happened since the export was turned on. The file also has the history before it.
+        self.assertEqual(sorted(s["spanId"] for s in sent), sorted(s["spanId"] for s in kept if s["start"] >= self.since))
         self.assertIn("build/value", [s["name"] for s in sent])
 
     def test_nothing_hidden_leaves(self) -> None:
