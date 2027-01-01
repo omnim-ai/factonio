@@ -77,6 +77,9 @@ QUALIFIED_HOSTS: tuple[dict[str, str], ...] = (
     # 1.1.0 (064c0c9d): only `kanban_db.build_worker_context` differs, which no resume runs.
     {**_HERMES_050B618B,
      "hermes_cli.kanban_db": "fdce2eee58186f015e4b0aa8b765183dfb66ccde78ad830022c3ad15645c7dec"},
+    # db7e4d38: beside that, only `kanban_db._claim_and_open_run` differs, which notes the model of the run. No resume runs it.
+    {**_HERMES_050B618B,
+     "hermes_cli.kanban_db": "e2411bc70675ba0f86606098eeeccd6788eb897f34c2b3fcae789446c4638429"},
 )
 # `_schema_shape` of a board those sources initialize.
 QUALIFIED_SCHEMA = "42d29ec4609dcd3aa6fe8aa6198289e9a9d542350f1c996bba5b1356e48e50ee"
