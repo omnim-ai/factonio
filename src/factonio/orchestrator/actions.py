@@ -138,14 +138,12 @@ def resume_publish(data: dict[str, Any]) -> dict[str, Any] | None:
                         error="A draft and a ready request are different. Nothing was changed.")
         if end is None:
             return claimed(prior)
-        if end.data["outcome"] == "unknown":
-            return dict(end.data["result"])
-        if end.data["outcome"] == "done":
-            receipt = end.data["result"]
-            replay = Publication(prior, histories[prior.stream])
-            replay.number = receipt["change_id"]
-            return {**receipt, "draft": replay.result["draft"]} if replay.look() == "done" else replay.result
-        break
+        receipt = dict(end.data["result"])
+        if end.data["outcome"] != "done":  # unknown, or a damaged record: neither allows a second request
+            return receipt
+        replay = Publication(prior, histories[prior.stream])
+        replay.number = receipt["change_id"]
+        return {**receipt, "draft": replay.result["draft"]} if replay.look() == "done" else replay.result
     return None
 
 
