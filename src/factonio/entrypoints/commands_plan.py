@@ -144,8 +144,9 @@ def _render_question(row: dict[str, Any]) -> str:
 def handle_questions(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..ledger.questions import all_questions
     from ..orchestrator.decisions import finished
+    from ..projections.worker_wait import current_question
 
-    open_questions = [q for q in all_questions() if not q.end]
+    open_questions = [q for q in all_questions() if not q.end and current_question(q)]
     waiting = {stream for stream in {q.asked.stream for q in open_questions} if not finished(stream)}
     rows = [q.view() for q in open_questions if q.asked.stream in waiting]
     if as_json:

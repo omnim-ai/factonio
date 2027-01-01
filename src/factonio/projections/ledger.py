@@ -538,9 +538,10 @@ def inbox_histories(only: str | None) -> tuple[dict[str, list[events.Event]], se
 
 def read_questions() -> list[Question]:
     from ..ledger.questions import all_questions
+    from .worker_wait import current_question
 
     try:
-        return all_questions()
+        return [q for q in all_questions() if q.end or current_question(q)]
     except events.LedgerUnavailable as exc:
         raise StoreUnavailableError(read_failure(exc)) from exc
 
@@ -694,6 +695,22 @@ def _delays(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[s
     return loose
 
 
+def _pending_workers(questions: list[Question], detail: Mapping[str, Any], facts: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    """Keep the saved choice visible even after Hermes has put its Card in the parent queue."""
+    from .worker_wait import waiting
+
+    answered = {q.end.id: q for q in questions if q.end and q.asked.data["kind"] == "worker_question"}
+    if not answered or facts["closed"]:
+        return
+    history = events.read(detail["workstream"])
+    for request in events.outstanding(history):
+        if request.data["kind"] == "worker_question" and (q := answered.get(request.cause or "")):
+            yield {**q.view(), **_question_target(q, detail, facts, {}), "quiet": True,
+                   "delivery": "Answer saved. " + waiting(request, history),
+                   "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at,
+                   "repository": q.asked.data["facts"]["repository"]}
+
+
 def _worker_replies(questions: list[Question], facts: dict[str, Any]) -> list[dict[str, Any]]:
     from .interventions import bind, block_key
 
@@ -757,6 +774,7 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
                       q.asked.id in handled and q.end.type == "decision.withdrawn"
                       and q.end.data.get("successor") in facts.get("pending_builds", ())))]
         changes: dict[str, Any] = {"units": _show_acceptance(detail["units"], by_stream[name])} if latest else {}
+        opened.extend(_pending_workers(by_stream[name], detail, facts))
         if not facts["closed"] and facts["reply"]:
             replies = _worker_replies(by_stream[name], facts)
             changes["needs_you_count"] = detail["needs_you_count"] - len(facts["reply"]) + sum("worker" not in r for r in replies)
@@ -780,7 +798,8 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
                     steps.append(step)
                 changes["framing_steps"] = steps
         cached[name] = ({**detail, **changes}, {**facts, "questions": opened})
-        versions[name] = (versions[name], tuple((q.end or q.asked).id for q in by_stream[name]))
+        versions[name] = (versions[name], tuple((q.end or q.asked).id for q in by_stream[name]),
+                          tuple((q["id"], q["delivery"]) for q in opened if "delivery" in q))
     return _delays(cached, versions, waiting)
 
 

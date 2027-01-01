@@ -1,6 +1,6 @@
 """Release the exact worker wait one saved answer addressed, at most once (`orchestrator.worker_questions` is its caller).
 
-`resume_saved_wait` makes one attempt through Hermes's public ``unblock_task`` on its own single-use connection. A TEMP
+`resume_saved_wait` calls Hermes's public ``unblock_task`` or ``specify_triage_task`` on a single-use connection. A TEMP
 trigger on that connection vetoes every update of ``tasks`` unless `projections.guarded_resume` proves the original
 wait from facts read inside Hermes's write transaction. Order: the board writer (Hermes's ``BEGIN IMMEDIATE``), then
 the Decision Trail writer (taken by the guard, no row written), both held until Hermes commits or rolls back; the
@@ -29,7 +29,6 @@ from types import CodeType, FunctionType, ModuleType
 from typing import Any, Callable, Iterator, NamedTuple, Optional
 
 from ..foundation.store_kanban import (
-    WORKSTREAM_SELECT,
     board_file,
     board_mark,
     continues_from,
@@ -38,6 +37,7 @@ from ..foundation.store_kanban import (
     open_kanban_ro,
     read_snapshot,
     resolve_kanban_db_path,
+    resume_amendment,
 )
 from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_questions` writes on `answer_board`
 from .. import ledger
@@ -46,15 +46,13 @@ from ..projections.guarded_resume import (
     ResumeOutcome,
     SavedWait,
     board_refusal,
+    promotion_allowed,
     landing_allowed,
     released_event,
-    trail_refusal,
 )
-from ..projections.interventions import BOUND_DECISIONS
+from ..projections.worker_wait import board_facts as _board_facts, history_refusal
 from contextlib import ExitStack
 from ..ledger.store import held_history
-from ..trail.history import stream_rows
-from ..verification.panel_parts.stamps import parse_json_list
 
 # SHA-256 of every Hermes source that opens the board or runs `unblock_task`, as exercised by
 # `tests.test_guarded_resume`. Each entry is one complete reviewed host, never mixed with another. A changed source is
@@ -82,14 +80,10 @@ QUALIFIED_SCHEMA = "42d29ec4609dcd3aa6fe8aa6198289e9a9d542350f1c996bba5b1356e48e
 WAIT_FOR_HOST = "To deliver your answer, the worker must wait until you update Factonio to a version that recognizes this Hermes."
 _WAIT_MS = 5000  # one lock wait on the board or the Trail; Hermes retries its own ``BEGIN`` a fixed number of times
 _GUARD = "factonio_exact_wait"
-_GUARD_ARGS = ("OLD.id", "NEW.id", "NEW.status", "NEW.current_run_id", "NEW.scheduled_until")
+_GUARD_ARGS = ("OLD.id", "NEW.id", "NEW.status", "NEW.current_run_id", "NEW.scheduled_until",
+               "OLD.title IS NEW.title AND OLD.body IS NEW.body AND OLD.assignee IS NEW.assignee")
 _TRIGGER = (f"{_GUARD} BEFORE UPDATE ON main.tasks BEGIN SELECT RAISE(ABORT, 'factonio: not the saved wait') "
             f"WHERE {_GUARD}({', '.join(_GUARD_ARGS)}) IS NOT 1; END")
-
-_TASK_SQL = (f"SELECT id, {WORKSTREAM_SELECT}, assignee, status, skills, block_kind, block_recurrences, "
-             "scheduled_until, claim_lock, claim_expires, worker_pid, current_run_id FROM tasks WHERE id = ?")
-_RUNS_SQL = "SELECT id, profile, status, outcome, ended_at FROM task_runs WHERE task_id = ? ORDER BY id"
-_EVENTS_SQL = "SELECT id, kind, run_id, payload FROM task_events WHERE task_id = ? ORDER BY id"
 # What Hermes's open would rewrite on a board an older version left behind.
 _PENDING_MIGRATION_SQL = (
     "SELECT 1 FROM task_events WHERE kind IN ('ready', 'priority', 'spawn_auto_blocked') "
@@ -202,24 +196,6 @@ def host_supported() -> bool:
 # --- facts -----------------------------------------------------------------------------------------------------------
 
 
-def _event(row: sqlite3.Row) -> dict[str, Any]:
-    try:
-        payload = json.loads(row["payload"]) if row["payload"] is not None else None
-    except (TypeError, ValueError, RecursionError):
-        payload = "unreadable"  # no payload rule accepts a string
-    return {**dict(row), "payload": payload}
-
-
-def _board_facts(conn: sqlite3.Connection, wait: SavedWait) -> dict[str, Any]:
-    card = (wait.card_id,)
-    task = conn.execute(_TASK_SQL, card).fetchone()
-    comment = conn.execute("SELECT id, task_id FROM task_comments WHERE id = ?", (wait.comment_id,)).fetchone()
-    return {"task": dict(task) if task else None, "skills": parse_json_list(task["skills"]) if task else [],
-            "events": [_event(r) for r in conn.execute(_EVENTS_SQL, card).fetchall()],
-            "runs": [dict(r) for r in conn.execute(_RUNS_SQL, card).fetchall()],
-            "comment": dict(comment) if comment else None}
-
-
 @contextmanager
 def _board_snapshot(identity: SavedWait | BoardFile, *, qualify: bool = False) -> Iterator[sqlite3.Connection]:
     """One read-only snapshot of exactly the board file ``identity`` names, before and after the read; ``qualify`` also
@@ -242,14 +218,7 @@ def _read_board(wait: SavedWait, *, qualify: bool = False) -> dict[str, Any]:
 
 
 def _require_trail(history: list[ledger.Event], wait: SavedWait) -> None:
-    requests = [r for r in stream_rows(history) if r["type"] == "observation.recorded"
-                and r["card_id"] == wait.card_id and r["decision"] in BOUND_DECISIONS]
-    stamp = hashlib.sha256(os.fsencode(wait.board)).hexdigest()
-    boards = [e.data.get("board") for e in history if e.type == "request.accepted"]
-    refusal = trail_refusal(wait, {
-        "boards": [{"decision": "request.accepted", "evidence": {"board": wait.board if board == stamp else None}}
-                   for board in boards],
-        "requests": requests})
+    refusal = history_refusal(history, wait)
     if refusal is not None:
         raise _Refused(refusal)
 
@@ -259,10 +228,13 @@ def _preflight(wait: SavedWait) -> tuple[Callable[..., Any], Unblock]:
     host = _qualified_host()
     _require_same_file(wait)
     board_health(Path(wait.board))
-    refusal = board_refusal(wait, _read_board(wait, qualify=True))
+    board = _read_board(wait, qualify=True)
+    refusal = board_refusal(wait, board)
     if refusal is not None:
         raise _Refused(refusal)
     _proof(wait)
+    if board["task"]["status"] == "triage":
+        return host[0], lambda conn, card: resume_amendment(conn, card, triage=True)
     return host
 
 
@@ -363,14 +335,20 @@ class _Guard:
             self.refusal = "proof_unavailable"
         return 1 if self.refusal is None else 0
 
-    def _prove(self, old_id: Any, new_id: Any, landing: Any, run_pointer: Any, schedule: Any) -> None:
+    def _prove(self, old_id: Any, new_id: Any, landing: Any, run_pointer: Any, schedule: Any, unchanged: Any) -> None:
         wait, conn = self.wait, self._conn
-        if conn is None or self.grant is not None or not conn.in_transaction:
+        if conn is None or not conn.in_transaction:
             raise _Refused("guard_unproven")
-        if (old_id, new_id, run_pointer, schedule) != (wait.card_id, wait.card_id, None, None):
+        if (old_id, new_id, run_pointer, schedule, unchanged) != (wait.card_id, wait.card_id, None, None, 1):
             raise _Refused("unexpected_update")
         _require_same_file(wait, conn)
         board = _board_facts(conn, wait)
+        if self.grant is not None:
+            # specify_triage_task commits before its board-wide recompute_ready. Veto unrelated writes:
+            # that second transaction can roll back without undoing the release.
+            if not promotion_allowed(wait, board, self.grant, landing):
+                raise _Refused("unexpected_update")
+            return
         refusal = board_refusal(wait, board)
         if refusal is not None:
             raise _Refused(refusal)

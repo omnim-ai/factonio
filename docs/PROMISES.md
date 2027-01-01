@@ -26,7 +26,7 @@ stated exception that the ledger removes.
 
 | | As the owner, I can… |
 |---|---|
-| S6 | Answer a worker's question where I see it, and that piece of work continues. *Not yet when the same Card stops a second time: Hermes then holds it in triage, and no answer button is shown.* |
+| S6 | Answer a worker's question where I see it, and that piece of work continues. |
 | S7 | Answer the orchestrator's questions the same way. |
 | S8 | Choose what happens when repairs run out, and add my own direction. |
 | S9 | **Planned.** Press once and see the work start, with nothing else to type or run. *Until then: publishing, the choice when repairs run out and the answer about a changed promise do this.* |

@@ -200,6 +200,9 @@ def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (),
             out.append({**item, "intervention": brief, "lane": "handled", "needs_you": False, "reason": None,
                         "sentence": "Answer saved. The Card is waiting for Factonio to resume it."})
             continue
+        if not worker and card.get("status") == "triage" and brief["condition"] is None:
+            help_text = "Factonio cannot confirm this stop. Check the Card in Kanban and ask the worker to clarify before answering."
+            brief.update(why="\n".join(filter(None, (brief["why"], help_text))), responses=[])
         out.append({**item, "sentence": interventions.sentence(brief), "intervention": brief, "actions": acts,
                     "reason": reply_reason(brief, card.get("phase")) if item["needs_you"] else None})
     return out
