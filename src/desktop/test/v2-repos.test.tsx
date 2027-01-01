@@ -22,7 +22,7 @@ const DEFAULTS = {
 const repoDefaults = { ...DEFAULTS, merge_policy: pf('ask', 'global', null, 'ask') }
 const act = (o: Partial<ActionV2>): ActionV2 => ({
   kind: 'x', label: 'X', consequence_label: 'Does X.', enabled: true, disabled_reason: null, endpoint: '/x', method: 'POST', pins: {}, inputs: [],
-  confirmation: 'confirm', accepts_idempotency_key: false, ...o,
+  confirmation: 'confirm', accepts_idempotency_key: false, still_waits: null, ...o,
 })
 const APPROVE = act({ kind: 'approve_harness', label: 'Approve harness', consequence_label: 'Approves the reviewed digest.', endpoint: '/repos/acme-api/harness/approve', pins: { expected_digest: DIGEST }, confirmation: 'hold_or_sha' })
 const REVOKE = act({ kind: 'revoke_harness', label: 'Revoke harness approval', consequence_label: 'Revokes the approval.', endpoint: '/repos/acme-api/harness/approve', pins: { revoke: true } })

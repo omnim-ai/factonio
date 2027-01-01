@@ -6,8 +6,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
-from datetime import timedelta
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from ...foundation.ports import (
     ChangeId,
@@ -21,8 +20,8 @@ from ...foundation.ports import (
     LandResult,
     RepoIdentity,
 )
-from ...foundation.validators import full_sha_or_none, require_clean_str, validate_change_id, validate_full_sha
-from ...foundation.vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS, parse_iso
+from ...foundation.validators import require_clean_str, validate_change_id, validate_full_sha
+from ...foundation.vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS
 
 
 def command_error(proc: subprocess.CompletedProcess, what: str) -> str:
@@ -54,10 +53,9 @@ def json_object(proc: subprocess.CompletedProcess, what: str) -> dict[str, Any]:
     return data
 
 
-def json_list(proc: subprocess.CompletedProcess, what: str, *, strict: bool = False) -> list[dict[str, Any]]:
-    """The objects of a decoded JSON list; anything else in it is dropped, or raises `ForgeError` when ``strict``."""
+def json_list(proc: subprocess.CompletedProcess, what: str) -> list[dict[str, Any]]:
     data = json_output(proc, what)
-    if not isinstance(data, list) or (strict and not all(isinstance(item, dict) for item in data)):
+    if not isinstance(data, list):
         raise ForgeError(f"{what} returned an unexpected payload")
     return [item for item in data if isinstance(item, dict)]
 
@@ -83,24 +81,6 @@ def forge_sha(value: Any, what: str) -> str:
         return validate_full_sha(value, what)
     except ValueError as exc:
         raise ForgeError(str(exc)) from None
-
-
-def sole_start(starts: Iterable[Any]) -> Optional[str]:
-    """The one commit that every record of a landing says its branch was at before; ``None`` when they differ, or when one names
-    no commit (all zeros: the branch was created)."""
-    found = {full_sha_or_none(start) for start in starts}
-    start = found.pop() if len(found) == 1 else None
-    return start if start and start.strip("0") else None
-
-
-def days_around(merged_at: Optional[str]) -> tuple[str, str]:
-    """The ISO days two before and two after a merge. What a forge records of it lies between them in every time zone; empty
-    when ``merged_at`` names no day."""
-    try:
-        day = parse_iso(merged_at or "").date()
-        return (day - timedelta(days=2)).isoformat(), (day + timedelta(days=2)).isoformat()
-    except (ValueError, OverflowError):
-        return "", ""
 
 
 def same_repo_path(left: Optional[str], right: Optional[str]) -> bool:

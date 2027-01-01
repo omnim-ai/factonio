@@ -22,7 +22,7 @@ from hermes_sdk import Services, ToolError
 from hermes_sdk.testing import FakeServices, TestHost
 from hermes_sdk.tools import ArgumentError
 
-from factonio.entrypoints import agent_tools
+from factonio import ledger
 from factonio.entrypoints.agent_tools_sdk import reads as plugin
 from factonio.foundation.vocabulary import StateUnknown
 from tests import test_sdk_native_reads as pins
@@ -105,7 +105,7 @@ class _Reads(pins._Case):
     def silent(self) -> Iterator[None]:
         """Nothing is attempted, notified, queued, approved or changed meanwhile."""
         def approvals() -> tuple[Any, ...]:
-            return dict(agent_tools._PENDING_ESCALATIONS), list(agent_tools._AUTHORIZED_ESCALATIONS)
+            return tuple(ledger.histories("decision.asked").items())
 
         before = self.stored(), approvals()
         self.drainer.reset_mock()
@@ -183,10 +183,9 @@ class TestPanelRead(_Reads):
     def test_panel_read_of_a_split_is_silent_where_native_records(self) -> None:
         with attempts() as seen:
             _, added = self.call(self.bound({"panel_id": "<split>"}))
-        self.assertEqual(set(added), {pins.DECISIONS, pins.SNAPSHOTS, pins.SUMMARIES, pins.SUMMARIES_LOCK, pins.JOBS})
+        self.assertEqual(set(added), {pins.SUMMARIES, pins.SUMMARIES_LOCK, pins.JOBS})
         self.assertIn("BEGIN IMMEDIATE", seen)
-        for table in ("decisions", "metric_snapshots", "summaries"):
-            self.assertIn(f"sql {sqlite3.SQLITE_INSERT} {table} None", seen)
+        self.assertIn(f"sql {sqlite3.SQLITE_INSERT} summaries None", seen)
         self.assertTrue([attempt for attempt in seen if attempt.endswith("summaries.db.lock")], seen)
         self.assertEqual(self.compared({"panel_id": "<split>", "record": False}, pins.SPLIT), {})
 
@@ -281,7 +280,7 @@ class TestRefusal(_Reads):
         held = self.enterContext((self.home / "held").open("a", encoding="utf-8"))
         effects: dict[str, Callable[[], object]] = {
             "file": (self.home / "scratch").touch, "listener": lambda: self.events.append("told"), "job": self.drainer,
-            "approval": lambda: agent_tools._PENDING_ESCALATIONS.update(probe=mock.sentinel.approval),
+            "approval": lambda: ledger.append("probe", lambda _: [ledger.New("decision.asked", "system", {"kind": "land"})]),
             "stored": lambda: print("unaudited", file=held, flush=True)}  # opened before, so only the store shows it
         call_tool, raised = TestHost.call_tool, []
 
@@ -295,7 +294,7 @@ class TestRefusal(_Reads):
 
         for tool, args in ((PANEL, {"panel_id": "vp_1"}), (ARENA, {"arena_id": "ar_1", "spawn_judge": True})):
             for name, effect in {"none": lambda: None, **effects}.items():
-                with (self.subTest(tool=tool, effect=name), mock.patch.dict(agent_tools._PENDING_ESCALATIONS),
+                with (self.subTest(tool=tool, effect=name),
                       mock.patch.object(TestHost, "call_tool", functools.partialmethod(refuse, effect=effect))):
                     with self.assertRaises(self.failureException if name in effects else ArgumentError) as caught:
                         self.sdk(args, tool)

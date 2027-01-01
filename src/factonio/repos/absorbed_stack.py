@@ -1,10 +1,10 @@
 """Settle absorbed stacked Changes at the parent's landing (#620): a tracked direct child that the forge merged into the
-parent's head branch is delivered by the parent's verified landing on the default branch, so it gets one reserved
-merged ``land_change`` row attributed to that landing (``absorbed: true``).
+parent's head branch is delivered by the parent's verified landing on the default branch. Record one observation
+against that receipt (``absorbed: true``).
 
-Thin shell over the pure `repos.absorption` decision: it reads the board and the Decision Trail (the tracked Changes,
+Thin shell over the pure `repos.absorption` decision: it reads the ledger (the tracked Changes,
 a locator only, and every recorded identity claim about them), the forge (each candidate's merge record) and Git (commit ancestry), then appends in one serialized
-Trail transaction. Runs only after the parent's merged row is durable; any lookup or write failure leaves that child
+ledger transaction. Runs only after the parent's receipt is durable; any lookup or write failure leaves that child
 unsettled and never touches the parent's landing. No read path settles anything.
 """
 
@@ -15,11 +15,12 @@ import sqlite3
 import sys
 from typing import Any, Callable, Mapping, Optional, Union
 
-from ..foundation.store_kanban import task_workstream
-from ..foundation.vocabulary import StateUnknown, canonical_or_legacy
-from ..metrics.build_progress import card_stamps
-from ..trail import log_decision_once
-from ..trail.countersign import active_publications, closed_record, merged_landing
+from ..foundation.vocabulary import StateUnknown
+from ..ledger.changes import CHANGE_EVENTS, reported_changes
+from .. import ledger
+from ..ledger.landings import landings
+from ..ledger.publications import publications as active_publications
+from ..ledger import closures
 from .absorption import (
     ChangeMerge,
     IdentityRecord,
@@ -31,7 +32,6 @@ from .absorption import (
     names_change,
     parent_refusal,
 )
-from .build_records import readable_handoffs, recorded_target, worker_builds
 from .forge import FORGE_ERRORS, change_url, entry_checkout, fetch_change_head, repo_forge, repo_forge_id, repo_identity
 from .git_ops import verify_commit
 
@@ -57,31 +57,6 @@ def _number(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
-def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[tuple[str, int, str]]:
-    """``(repo, Change number, base branch)`` a Build Card recorded in structured fields only (handoff first, then its
-    trusted header, which supplies the repository and base but never a number): a Change reference in its title, body
-    or result is no record."""
-    try:
-        handoff, _pr, target = recorded_target(task, runs, free_text=False)
-    except (TypeError, ValueError):
-        return None
-    stamped_repo, stamped_base = card_stamps(task.get("body"))
-    repo = target["repo"] or handoff.get("repo") or stamped_repo
-    number = _number(target["pr_number"]) or _number(handoff.get("pr_number"))
-    base = handoff.get("base_branch") or stamped_base
-    if not isinstance(repo, str) or number is None or not isinstance(base, str):
-        return None
-    return repo, number, base
-
-
-def _run_records(runs: list[dict[str, Any]]) -> list[IdentityRecord]:
-    """Every run's recorded handoff identity, oldest first: none is preferred over another, and one that cannot be
-    read is an unknown claim (never an absent one)."""
-    return [IdentityRecord(None, (), (), unreadable=True) if m is None
-            else IdentityRecord(m.get("repo"), (m.get("pr_number"),), (m.get("published_pr"), m.get("pr_url")))
-            for m in readable_handoffs(runs)]
-
-
 def _publications(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Every active publication row; `StateUnknown` when the Trail cannot be read, or when one row of the registered
     ``entry`` (its slug or full repository, any letter case) recorded evidence that is not a JSON object: that claim
@@ -103,8 +78,7 @@ def _publication_record(row: Mapping[str, Any]) -> IdentityRecord:
 def _published_locator(row: Mapping[str, Any], full_repo: str, head_branch: str) -> Optional[int]:
     """The Change number a published row of ``full_repo`` recorded against ``head_branch``, else ``None``."""
     ev = row["evidence"]
-    number = _number(ev.get("change_id") if row["decision"] == "publish_change"
-                     else canonical_or_legacy(ev, "change_id", "pr_number"))
+    number = _number(ev.get("change_id"))
     if row["result"] != "published" or not isinstance(ev.get("repo"), str) or ev["repo"].lower() != full_repo.lower() \
             or ev.get("base_branch") != head_branch:
         return None
@@ -112,21 +86,21 @@ def _published_locator(row: Mapping[str, Any], full_repo: str, head_branch: str)
 
 
 def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
-    """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of the registered
-    ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a published row of a Workstream
-    with a worker Card of any phase (a locator only: the forge proves the merge; the Card proves only that the
-    Workstream exists and claims nothing). A Change is dropped unless every ownership record of it (every Build Card,
-    with a Workstream or none, and every active publication row naming or locating it, `absorption.names_change`,
-    whatever base it recorded) is scoped to one known Workstream, and unless all their identity evidence agrees
-    (`absorption.identity_refusal`): read raw, never deduplicated."""
+    """Only a unanimous claim can locate a child; the forge still has to prove its merge."""
     full_repo = str(entry["repo"])
-    builds, runs, workstreams = worker_builds()
-    cards = [(b, r, _build_change(b, r)) for b in builds for r in [list(runs.get(b["id"]) or [])]]
+    streams = ledger.histories(CHANGE_EVENTS)
+    workstreams = {name for name, events in streams.items() if any(e.type == "request.accepted" for e in events)}
     publications = _publications(entry)
     found: dict[int, dict[str, str]] = {}
-    for build, _runs, change in cards:
-        if change is not None and change[0].lower() == full_repo.lower() and change[2] == head_branch:
-            found.setdefault(change[1], {})[task_workstream(build)] = str(build["id"])
+    claims: list[tuple[str, IdentityRecord]] = []
+    for attempt in reported_changes(streams.values()):
+        assert attempt.report
+        d = attempt.report.data
+        repo, owner = attempt.start.data["repo"], attempt.start.stream
+        workstreams.add(owner)
+        claims.append((owner, IdentityRecord(repo, (d.get("change_id"),), (d.get("published_pr"), d.get("pr_url")))))
+        if repo.lower() == full_repo.lower() and d.get("base") == head_branch and (n := _number(d.get("change_id"))):
+            found.setdefault(n, {})[owner] = attempt.card_id
     for row in publications:
         number, row_ws = _published_locator(row, full_repo, head_branch), str(row["workstream"] or "").strip()
         if number is not None and row_ws in workstreams:
@@ -139,12 +113,10 @@ def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: 
             if names_change(record := _publication_record(row), full_repo, number):
                 evidence.append(record)
                 owners.add(str(row["workstream"] or "").strip())
-        for build, build_runs, change in cards:
-            records, card_repo = _run_records(build_runs), card_stamps(build.get("body"))[0]
-            if (change is not None and change[0].lower() == full_repo.lower() and change[1] == number) \
-                    or any(names_change(rec, full_repo, number, card_repo) for rec in records):
-                evidence.extend(records)
-                owners.add(task_workstream(build))
+        for owner, claim in claims:
+            if names_change(claim, full_repo, number):
+                evidence.append(claim)
+                owners.add(owner)
         return len(owners) == 1 and "" not in owners \
             and identity_refusal(change_url(entry, number), full_repo, number, evidence) is None
 
@@ -186,25 +158,32 @@ def _evidence(full_repo: str, parent_row: Mapping[str, Any], parent: ParentLandi
 def record_absorbed(repo_spec: str, full_repo: str, parent_row: Mapping[str, Any], parent: ParentLanding,
                     landed_sha: Any, merge: ChangeMerge, *, workstream: str, card_id: str, actor: str
                     ) -> tuple[dict[str, Any], str]:
-    """``(row, status)`` of the child's one merged ``land_change`` row: in a single Trail write transaction the
-    parent's row must still be its active merged landing (else `ParentNotActive`), the child must have no active
-    closed record (else `ChildClosed`; either way nothing is written) and an existing
-    merged landing of the child (direct or absorbed) is returned instead of appending (``"existing"``)."""
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
-        if (merged_landing(conn, full_repo, parent.change_id) or {}).get("id") != parent_row["id"]:
+    """Serialize discovery with other landings. An absorbed Change is evidence, not another merge."""
+    prior: dict[str, Any] = {}
+    def record(events: list[ledger.Event]) -> list[ledger.New]:
+        active = {r["evidence"]["change_id"]: r for r in reversed(landings(complete=True))
+                  if str(r["evidence"].get("repo")).lower() == full_repo.lower() and _number(r["evidence"].get("change_id"))}
+        if active.get(parent.change_id, {}).get("id") != parent_row["id"]:
             raise ParentNotActive(f"Change #{parent.change_id}'s landing {parent_row['id']} is not active")
-        closed = closed_record(conn, full_repo, merge.change_id)
-        if closed is not None:
-            raise ChildClosed(f"Change #{merge.change_id} was recorded closed ({closed['id']})")
-        return (merged_landing(conn, full_repo, merge.change_id) or {}).get("id")
+        for closed in closures.receipts():
+            ev = closed["evidence"]
+            if (closed["decision"] == "close_change" and str(ev.get("repo")).lower() == full_repo.lower()
+                    and _number(ev.get("change_id")) and ev["change_id"] == merge.change_id
+                    and (closed["result"] not in ("refused", "error") or ev.get("change_closed") is True
+                         or ev.get("change_already_closed") is True)):
+                raise ChildClosed(f"Change #{merge.change_id} was recorded closed ({closed['id']})")
+        if merge.change_id in active:
+            prior.update(active[merge.change_id])
+            return []
+        data = dict(kind="absorbed", slug=active[parent.change_id]["repo_slug"], surface=actor or "orchestrator",
+                    workstream=workstream, card_id=card_id, evidence=_evidence(full_repo, parent_row, parent, landed_sha, merge))
+        return [ledger.New("observation.recorded", "system", data, cause=parent_row["id"])]
 
-    return log_decision_once(
-        "land_change", existing=existing, repo_slug=str(repo_spec or ""), phase="merge",
-        why=f"Change #{merge.change_id} absorbed: merged into {parent.head_branch!r}, delivered by Change "
-            f"#{parent.change_id}'s landing",
-        evidence=_evidence(full_repo, parent_row, parent, landed_sha, merge), result="merged",
-        workstream=workstream, card_id=card_id, actor=actor or "orchestrator",
-    )
+    stream = next((s for s, history in ledger.histories("action.settled").items() if any(e.id == parent_row["id"] for e in history)), None)
+    if not stream:
+        raise ParentNotActive("No parent landing receipt.")
+    written = ledger.append(stream, record)
+    return ({"id": written[0].id}, "written") if written else (prior, "existing")
 
 
 def parent_landing(change_id: Any, res: Mapping[str, Any], repo: Any = None) -> ParentLanding:

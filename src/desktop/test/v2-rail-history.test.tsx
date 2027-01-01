@@ -249,8 +249,10 @@ describe('one row grammar for Build, Mechanical Verification and AI Verification
     const lanes: Rec[] = [lane(code('done', 'pass', 190)), lane(code('done', 'reject', 164)), lane(beh('done', 'pass', 312)), lane(beh('running', null, 130))]
     const panel = { id: 'p1', consensus: 'reject', has_disagreement: true, dissent_lead: 'openai reject vs anthropic pass', expected_lanes: 4, decided_lanes: 3,
       lanes: lanes.map(l => ({ card_id: l['id'], phase: l['phase'], status: l['status'], verdict: l['verdict'], vendor: l['vendor'], model_short: l['model_short'] })) }
-    const m = mount(unit({ panel, countersign: { id: 'cs', panel_id: 'p1' }, rounds: [round(1, [build('done', 600), ...lanes], mech(7, 7, 58), { 'verify-code': 'reject', 'verify-behavior': 'pass' })] }))
-    expect(normText(get(stageBtn(m, 'ai_verification'), hasCls('fc2-sp-name')))).toBe('AI Verification Panel Countersigned Running')
+    const acceptance = 'AI review · Accepted by the owner · 2026-12-30 20:15 UTC\nI checked this.\nIntentional change.'
+    const m = mount(unit({ panel, countersign: { id: 'cs', panel_id: 'p1' }, review_acceptance: acceptance, rounds: [round(1, [build('done', 600), ...lanes], mech(7, 7, 58), { 'verify-code': 'reject', 'verify-behavior': 'pass' })] }))
+    expect(normText(get(stageBtn(m, 'ai_verification'), hasCls('fc2-sp-name')))).toBe('AI Verification Panel Accepted Running')
+    expect(get(li(m), hasCls('fc2-iv-pre')).props['children']).toBe(acceptance)
     expect(normText(live(m, 'ai_verification'))).toBe('Consensus: Rejected 3 of 4 lanes decided A lane disagrees. Behavior Check Lane 2 Running 2m 10s')
     openStage(m, 'ai_verification')
     expect(rows(peek(m, 'ai_verification'))).toEqual(['Lane 1 Pass 3m 10s', 'Lane 2 Rejected 2m 44s', 'Lane 1 Pass 5m 12s', 'Lane 2 Running 2m 10s'])

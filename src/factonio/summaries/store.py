@@ -1,6 +1,6 @@
 """`summaries.db` I/O shell: a WAL SQLite cache + durable queue of opt-in `factonio_summary` results.
 
-Lives at `<root HERMES_HOME>/plugin-data/factonio/summaries.db`, separate from the append-only `trail.db`.
+Lives at `<root HERMES_HOME>/plugin-data/factonio/summaries.db`, separate from the append-only ledger.
 Readers open it `?mode=ro` (never creating it). Every exported call fails closed (empty / ``None`` / ``False``)
 on a missing, unreadable, directory or corrupt store instead of raising `sqlite3.Error` / `OSError`. Writers
 serialize first-use schema init on a `summaries.db.lock` sidecar `flock` with a bounded wait; caller-thread

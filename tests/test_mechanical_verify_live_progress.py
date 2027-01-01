@@ -1,4 +1,4 @@
-"""Live Mechanical Verification progress snapshots, receipt timings and the ``GET /cards`` live merge.
+"""Live Mechanical Verification progress snapshots, receipt timings and the Card projection live merge.
 
 Pure contracts: `formal_verification` timing normalization (``duration_s`` / ``timeout_s``), `trail.live_progress`
 snapshot normalization, progress events, staleness and the receipt-vs-live merge. Shells: atomic snapshot files
@@ -372,7 +372,7 @@ class TestHarnessProgress(unittest.TestCase):
 
 
 class _Observer:
-    """A ``**kwargs`` runner that records the live ``GET /cards`` view while the real Mechanical Verification local run executes."""
+    """A ``**kwargs`` runner that records the live Card projection view while the real Mechanical Verification local run executes."""
 
     def __init__(self) -> None:
         self.seen: list[list[dict[str, Any]]] = []
@@ -504,8 +504,6 @@ class TestOversizedNumbersFailClosed(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
 
     def test_reader_and_get_cards_ignore_an_oversized_duration(self):
-        from tests.test_mechanical_verify_dashboard import BASE
-        from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
         from factonio.trail.live_progress import read_live_check_progress
 
@@ -520,10 +518,9 @@ class TestOversizedNumbersFailClosed(unittest.TestCase):
             with self.subTest(i=i), isolated_hermes_home():
                 self._plant(mutate)
                 self.assertEqual(read_live_check_progress(["t1"]), {"t1": []})
-                client = _client(_load_plugin_api(f"factonio_test_mv_overflow_{i}"))
-                resp = client.get(f"{BASE}/cards?workstream=t1")
+                resp, cards = _cards(f"factonio_test_mv_overflow_{i}")
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(resp.json()["workstreams"]["t1"]["mechanical_verifications"], [])
+                self.assertEqual(cards["workstreams"]["t1"]["mechanical_verifications"], [])
 
     def test_validate_receipt_rejects_oversized_timings_without_raising(self):
         from factonio.verification.formal import validate_mechanical_verify_receipt
@@ -574,16 +571,13 @@ class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
             self.assertEqual(list(live_checks_dir().iterdir()), [])
 
     def _assert_not_stuck_running(self, home: Any) -> None:
-        from tests.test_mechanical_verify_dashboard import BASE
-        from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
         from factonio.trail.live_progress import live_checks_dir
 
         self.assertEqual(list(live_checks_dir().iterdir()), [])
-        client = _client(_load_plugin_api(f"factonio_test_mv_tainted_{id(home)}"))
-        resp = client.get(f"{BASE}/cards?workstream={WORKSTREAM}")
+        resp, cards = _cards(f"factonio_test_mv_tainted_{id(home)}", WORKSTREAM)
         self.assertEqual(resp.status_code, 200)
-        gates = resp.json()["workstreams"][WORKSTREAM]["mechanical_verifications"]
+        gates = cards["workstreams"][WORKSTREAM]["mechanical_verifications"]
         self.assertFalse(any(g.get("live") or g.get("status") == "running" for g in gates), gates)
 
     def test_run_with_a_holdout_named_stacked_base_leaks_nothing(self):
@@ -634,8 +628,6 @@ def _optional_hooks_repo(home: Any) -> tuple[Any, str]:
 
 class TestOptionalHooksLiveToCompleted(unittest.TestCase):
     def test_executed_optional_hooks_survive_into_the_completed_card_without_gating(self):
-        from tests.test_mechanical_verify_dashboard import BASE
-        from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
         from factonio.verification.formal import derive_fast_path_from_receipt
         from factonio.orchestrator import run_mechanical_verify
@@ -657,8 +649,9 @@ class TestOptionalHooksLiveToCompleted(unittest.TestCase):
             without = {k: v for k, v in receipt.items() if k != "optional_hook_results"}
             self.assertEqual(derive_fast_path_from_receipt(receipt, rigor="standard"),
                              derive_fast_path_from_receipt(without, rigor="standard"))
-            client = _client(_load_plugin_api("factonio_test_mv_optional_hooks"))
-            (gate,) = client.get(f"{BASE}/cards?workstream={WORKSTREAM}").json()["workstreams"][WORKSTREAM]["mechanical_verifications"]
+            resp, cards = _cards("factonio_test_mv_optional_hooks", WORKSTREAM)
+            self.assertEqual(resp.status_code, 200)
+            (gate,) = cards["workstreams"][WORKSTREAM]["mechanical_verifications"]
             self.assertEqual((gate["live"], gate["status"]), (False, "pass"))
             # (b) the harness counts stay required-only
             self.assertEqual((gate["counts"]["harness_passed"], gate["counts"]["harness_total"]), (2, 2))
@@ -688,17 +681,19 @@ PATH_NAMES = ("/etc/passwd", "/Users/alice/secret.py", "C:\\Windows\\System32\\c
 SURROGATE = "\ud800"
 
 
-def _cards(name: str) -> Any:
+def _cards(name: str, workstream: str = "t1") -> tuple[Any, dict[str, Any]]:
     from tests.test_mechanical_verify_dashboard import BASE
-    from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+    from tests.test_watchdog_metrics_api import _cards as read_cards, _client, _load_plugin_api
 
-    resp = _client(_load_plugin_api(name)).get(f"{BASE}/cards?workstream=t1")
-    resp.content.decode("utf-8")  # strictly valid UTF-8 JSON
-    return resp
+    resp = _client(_load_plugin_api(name)).get(f"{BASE}/v2/workstreams")
+    resp.content.decode("utf-8")
+    cards = read_cards(workstream=workstream)
+    json.dumps(cards, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return resp, cards
 
 
 class TestUnicodeAndPathBarrier(unittest.TestCase):
-    """Unpaired surrogates and path-like hook names never crash `GET /cards` nor reach it, the Decision Trail or a
+    """Unpaired surrogates and path-like hook names never crash the Card projection nor reach it, the Decision Trail or a
     passing receipt: snapshots, completed receipts and receipt validation all fail closed."""
 
     def test_live_snapshot_with_a_surrogate_or_path_is_ignored_and_cards_stay_200(self):
@@ -717,9 +712,9 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             with self.subTest(i=i), isolated_hermes_home():
                 TestOversizedNumbersFailClosed()._plant(mutate)
                 self.assertEqual(read_live_check_progress(["t1"]), {"t1": []})
-                resp = _cards(f"factonio_test_mv_unicode_live_{i}")
+                resp, cards = _cards(f"factonio_test_mv_unicode_live_{i}")
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(resp.json()["workstreams"]["t1"]["mechanical_verifications"], [])
+                self.assertEqual(cards["workstreams"]["t1"]["mechanical_verifications"], [])
         snap = _snap(branch=None)
         self.assertIsNotNone(normalize_live_snapshot(snap))
         self.assertIsNone(normalize_live_snapshot({**snap, "repo": "x" + SURROGATE}))
@@ -735,17 +730,21 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             with self.subTest(over=over), isolated_hermes_home():
                 LiveCheckTracker.start(**{**base, **over})
                 self.assertFalse(live_checks_dir().exists() and any(live_checks_dir().iterdir()))
-                self.assertEqual(_cards(f"factonio_test_mv_unicode_start_{i}").status_code, 200)
+                resp, cards = _cards(f"factonio_test_mv_unicode_start_{i}")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(cards["workstreams"]["t1"]["mechanical_verifications"], [])
         with isolated_hermes_home():
             tracker = LiveCheckTracker.start(**base)
             tracker.progress(_planned(("arch", "architecture", False, 60), *((n, "static_check", False, 60)
                                                                            for n in (*PATH_NAMES, "x" + SURROGATE))))
             tracker.progress({"event": "hook_started", "name": "/etc/passwd"})
-            resp = _cards("factonio_test_mv_unicode_planned")
-            (gate,) = resp.json()["workstreams"]["t1"]["mechanical_verifications"]
+            resp, cards = _cards("factonio_test_mv_unicode_planned")
+            self.assertEqual(resp.status_code, 200)
+            (gate,) = cards["workstreams"]["t1"]["mechanical_verifications"]
             self.assertEqual([h["name"] for h in gate["hooks"]], ["arch"])
             for leaked in ("passwd", "secret", "Windows", "a..b"):
                 self.assertNotIn(leaked, resp.text)
+                self.assertNotIn(leaked, json.dumps(cards))
             tracker.clear()
 
     def test_completed_receipts_with_surrogates_or_paths_never_break_or_reach_cards(self):
@@ -762,20 +761,23 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
                                  "optional_hook_results": [{"name": "lint" + SURROGATE, "ok": True}, *hooks],
                                  "public_errors": ["x" + SURROGATE]})
             _log_receipt(trail, {**good, "target_mode": "local", "pr_number": None, "branch": "f" + SURROGATE})
-            resp = _cards("factonio_test_mv_unicode_receipts")
+            resp, cards = _cards("factonio_test_mv_unicode_receipts")
             self.assertEqual(resp.status_code, 200)
-            gates = {g["pr_number"]: g for g in resp.json()["workstreams"]["t1"]["mechanical_verifications"]}
-            self.assertEqual(set(gates), {7, 8, None})  # trail.db persists lone surrogates already replaced by "?"
+            gates = {g["pr_number"]: g for g in cards["workstreams"]["t1"]["mechanical_verifications"]}
+            self.assertEqual(set(gates), {7, 8, None})  # The ledger persists lone surrogates already replaced by "?"
             self.assertEqual((gates[7]["branch"], gates[7]["base_branch"], gates[None]["branch"]), ("feat?", "main?", "f?"))
             self.assertEqual([h["name"] for h in gates[8]["hooks"]], ["arch", "props", "lint?"])
             for leaked in ("passwd", "secret", "Windows", "a..b", "\\ud800"):
                 self.assertNotIn(leaked, resp.text)
+                self.assertNotIn(leaked, json.dumps(cards))
             from tests.test_mechanical_verify_dashboard import BASE
             from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
-            trail_resp = _client(_load_plugin_api("factonio_test_mv_unicode_trail")).get(f"{BASE}/trail?workstream=t1")
+            trail_resp = _client(_load_plugin_api("factonio_test_mv_unicode_trail")).get(f"{BASE}/v2/trail?workstream=t1")
             self.assertEqual(trail_resp.status_code, 200)
-            trail_resp.content.decode("utf-8")
+            text = trail_resp.content.decode("utf-8")
+            for leaked in ("passwd", "secret", "Windows", "a..b", "\\ud800"):
+                self.assertNotIn(leaked, text)
 
     def test_receipts_with_path_like_names_or_unknown_kinds_fail_validation(self):
         from factonio.verification.formal import validate_mechanical_verify_receipt
@@ -834,12 +836,10 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             out = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertEqual(out["status"], "fail")
             self.assertNotIn("passwd", json.dumps(out["receipt"]))
-            from tests.test_mechanical_verify_dashboard import BASE
-            from tests.test_watchdog_metrics_api import _client, _load_plugin_api
-
-            resp = _client(_load_plugin_api("factonio_test_mv_path_hook")).get(f"{BASE}/cards?workstream={WORKSTREAM}")
+            resp, cards = _cards("factonio_test_mv_path_hook", WORKSTREAM)
             self.assertEqual(resp.status_code, 200)
             self.assertNotIn("passwd", resp.text)
+            self.assertNotIn("passwd", json.dumps(cards))
 
 
 def _bounded(test: unittest.TestCase, fn: Any, fifo: Any, timeout: float = 10.0) -> Any:
@@ -868,7 +868,7 @@ def _bounded(test: unittest.TestCase, fn: Any, fifo: Any, timeout: float = 10.0)
 @unittest.skipUnless(hasattr(os, "mkfifo"), "needs os.mkfifo")
 class TestFifoSnapshotNeverBlocks(unittest.TestCase):
     """A FIFO planted under a canonical 64-hex snapshot name is skipped without blocking: the reader, the real
-    ``GET /cards`` route and ``LiveCheckTracker.clear`` all return promptly while regular snapshots still load."""
+    Card projection and ``LiveCheckTracker.clear`` all return promptly while regular snapshots still load."""
 
     TARGET = {"workstream": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
               "pr_number": 7, "branch": None, "base_branch": "main", "head_sha": SHA, "ci_policy": "auto",
@@ -893,9 +893,9 @@ class TestFifoSnapshotNeverBlocks(unittest.TestCase):
     def test_get_cards_returns_promptly_with_a_fifo_snapshot(self):
         with isolated_hermes_home():
             fifo = self._fifo_beside_a_valid_snapshot()
-            resp = _bounded(self, lambda: _cards("factonio_test_mv_fifo"), fifo)
+            resp, cards = _bounded(self, lambda: _cards("factonio_test_mv_fifo"), fifo)
             self.assertEqual(resp.status_code, 200)
-            gates = resp.json()["workstreams"]["t1"]["mechanical_verifications"]
+            gates = cards["workstreams"]["t1"]["mechanical_verifications"]
             self.assertEqual([(g["live"], g["pr_number"]) for g in gates], [(True, 7)])
 
     def test_tracker_clear_returns_promptly_when_its_snapshot_became_a_fifo(self):

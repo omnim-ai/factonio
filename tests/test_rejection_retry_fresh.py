@@ -36,6 +36,11 @@ def _read(test: unittest.TestCase, client: Any, ws: str, kind: str, sign_kind: s
     memo.clear()
     item, count = _needs(client, ws, kind, sign_kind)
     if item is not None:
+        from factonio import ledger
+        pins = item["sign"]["pins"]
+        asked = next(e for e in ledger.read(ws) if e.id == pins["question"])
+        test.assertEqual(asked.data["digest"], pins["digest"])
+        item["facts"] = asked.data["facts"]
         res = client.get(f"{API}/v2/inbox/{item['id']}")
         test.assertEqual(res.status_code, 200, res.text)
         served = res.json()["item"]
@@ -74,9 +79,14 @@ class _PanelBoard(unittest.TestCase):
                         "VALUES (?,'factonio',?,?,?,?,?)", (cid, "completed" if meta else status, at,
                         at + 5 if meta else None, "completed" if meta else None, json.dumps(meta) if meta else None))
         self.db.commit()
+        if phase == "build":
+            from tests._repo_fixtures import seed_build
+            from factonio.verification.panel import parse_unit_slug
+            seq = self.db.execute("SELECT rowid FROM tasks WHERE id=?", (cid,)).fetchone()[0]
+            seed_build(WS, cid, parse_unit_slug(body), repository=REPO, created=at, seq=seq, handoff=meta)
 
-    def panel(self, panel_id: str, at: int, ids: dict[str, tuple[str, str]], unit: str = UNIT, number: int = 634
-              ) -> None:
+    def panel(self, panel_id: str, at: int, ids: dict[str, tuple[str, str]], unit: str = UNIT, number: int = 634,
+              findings: dict[str, list[dict[str, Any]]] | None = None) -> None:
         from factonio.trail import log_decision
 
         target = {**TARGET, "pr_number": number}
@@ -90,8 +100,18 @@ class _PanelBoard(unittest.TestCase):
                         f"- Unit: `{unit}`\n- Verification panel: `{panel_id}` (rigor=`high`, "
                         f"vendor=`{vendor}`, model=`demo/model`)\n")
                 self.card(cid, body, f"verify-{lane}", at, {**target, "verdict": verdict})
+        from tests._repo_fixtures import seed_review
+        for lane in lanes:
+            seed_models = {"model": "demo/model"}
+            lane.update(code_model=seed_models, behavior_model=seed_models)
+        seed_review(WS, {"code": ids["openai"][0], "behavior": ids["openai"][1]}, repository=REPO, head=HEAD,
+                    change=number, unit=unit, rigor="high", panel_id=panel_id, panel_lanes=lanes, vendors=list(ids))
+        from tests._repo_fixtures import seed_check
+        for vendor, pair in ids.items():
+            for cid in pair:
+                seed_check(WS, cid, "reject" if vendor == "openai" else "pass", findings=(findings or {}).get(cid))
         log_decision("spawn_verify", workstream=WS, repo_slug=SLUG, result="spawned",
-                     evidence={**target, "unit": unit, "target_mode": "pr", "rigor": "high",
+                     evidence={**target, "reviewed_base_branch": "main", "unit": unit, "target_mode": "pr", "rigor": "high",
                                "panel_id": panel_id, "panel_lanes": lanes, "vendors": ["openai", "anthropic"]})
 
     def gate(self, number: int = 634) -> None:
@@ -105,7 +125,7 @@ class _PanelBoard(unittest.TestCase):
         self.db.commit()
 
     def read(self) -> tuple[Optional[dict[str, Any]], int]:
-        return _read(self, self.client, WS, "review_rejection", "countersign")
+        return _read(self, self.client, WS, "decision", "accept_review")
 
 
 FIRST = {"openai": ("t_1c90839f", "t_36ccb23a"), "anthropic": ("t_6f1ca6a9", "t_d1b12a8d")}
@@ -118,7 +138,7 @@ class TestFreshReviewRejection(_PanelBoard):
         self.gate()
         item, count = self.read()
         assert item is not None
-        self.assertEqual((item["lane"], item["sign"]["enabled"], item["sign"]["pins"]["panel_id"], count),
+        self.assertEqual((item["lane"], item["sign"]["enabled"], item["facts"]["review"]["panel_id"], count),
                          ("needs_you", True, "vp_cef2ca580a", 1))
         old_pins = item["sign"]["pins"]
 
@@ -141,9 +161,10 @@ class TestFreshReviewRejection(_PanelBoard):
         pins = item["sign"]["pins"]
         self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"], count),
                          ("needs_you", True, True, 1))
-        self.assertEqual((pins["panel_id"], pins["expected_head_sha"], pins["change_id"]),
+        evidence = item["facts"]["review"]
+        self.assertEqual((evidence["panel_id"], evidence["head_sha"], item["facts"]["change_id"]),
                          ("vp_fresh123", HEAD, 634))
-        self.assertTrue(set(pins["verify_card_ids"]) <= {c for pair in fresh.values() for c in pair})
+        self.assertTrue(set(evidence["verdicts"]) <= {c for pair in fresh.values() for c in pair})
 
         self.card("t_r3", BUILD, "build", 1797714100, None)  # the next retry retires the fresh rejection in turn
         item, count = self.read()
@@ -172,6 +193,8 @@ class TestRetirementFollowsTheUnitsBuilds(_PanelBoard):
         item detail, Workstream list and detail and `GET /status` agree after a fresh read."""
         from factonio.projections import memo
 
+        from factonio.orchestrator.handoffs import check_questions
+        check_questions()
         memo.clear()
         items = [i for i in self.client.get(f"{API}/v2/inbox").json()["items"] if i["workstream"] == WS]
         count = sum(1 for i in items if i["needs_you"])
@@ -181,9 +204,9 @@ class TestRetirementFollowsTheUnitsBuilds(_PanelBoard):
         status = self.client.get(f"{API}/status").json()["attention"]["need_you_count"]
         self.assertEqual((detail, listed, status), (count, [count], count))
         out = {}
-        for item in (i for i in items if i["kind"] == "review_rejection"):
+        for item in (i for i in items if i["kind"] == "decision"):
             served = self.client.get(f"{API}/v2/inbox/{item['id']}").json()["item"]
-            [sign] = [a["enabled"] for a in served["actions"] if a["kind"] == "countersign"]
+            [sign] = [a["enabled"] for a in served["actions"] if a["pins"].get("option") == "accept_review"]
             out[item["unit_key"]] = (served["lane"], served["needs_you"], sign)
         return out, count
 
@@ -195,9 +218,12 @@ class TestRetirementFollowsTheUnitsBuilds(_PanelBoard):
         self.assertEqual(self.lanes(), ({key: ("needs_you", True, True)}, 1))
         self.card("t_30dd11d0", BUILD, "build", 1797713610, None)
         self.assertEqual(self.lanes(), ({key: ("handled", False, False)}, 0))
+        from tests._repo_fixtures import handoff_build as record_build
+        self.status("t_30dd11d0", "running")
+        record_build("t_30dd11d0", TARGET)
         self.status("t_30dd11d0", "done")
         self.assertEqual(self.lanes(), ({}, 0))
-        self.complete("t_30dd11d0", TARGET)  # the finished retry now resolves to the original Change
+        self.complete("t_30dd11d0", TARGET)  # the board catches up with the recorded handoff
         self.assertEqual(self.lanes(), ({}, 0))
         units = [u["key"] for u in self.client.get(f"{API}/v2/workstreams/{WS}").json()["units"]]
         self.assertEqual(units, [key])  # it joined that Change's delivery group
@@ -237,6 +263,8 @@ class TestSameSecondReviewRejection(_PanelBoard):
         if retry_first:
             self.card("t_retry", BUILD, "build", 1797713173, None)
         self.panel("vp_cef2ca580a", 1797713173, FIRST)
+        from factonio.orchestrator.handoffs import check_questions
+        check_questions()
         if not retry_first:
             self.card("t_retry", BUILD, "build", 1797713173, None)
         self.gate()
@@ -264,7 +292,7 @@ class TestSameSecondReviewRejection(_PanelBoard):
                 item, count = self.read()
                 assert item is not None
                 self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"],
-                                  item["sign"]["pins"]["panel_id"], count), ("needs_you", True, True, "vp_cef2ca580a", 1))
+                                  item["facts"]["review"]["panel_id"], count), ("needs_you", True, True, "vp_cef2ca580a", 1))
 
 
 SPECIALIST_UNIT = "u-specialist"
@@ -289,9 +317,15 @@ class _SpecialistBoard(v2s._Home):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
+        from tests import test_land_gate_wiring as lg
+        from tests._repo_fixtures import seed_build
+
         with connect_closing() as conn:
-            return kb.create_task(conn, title="[build] retry", body=self.stamp, assignee="factonio", tenant=v2s.WS,
-                                  skills=["factonio:build"])
+            cid = kb.create_task(conn, title="[build] retry", body=self.stamp, assignee="factonio", tenant=v2s.WS,
+                                 skills=["factonio:build"])
+            at, seq = conn.execute("SELECT created_at, rowid FROM tasks WHERE id=?", (cid,)).fetchone()
+        seed_build(v2s.WS, cid, SPECIALIST_UNIT, repository=lg.REPO, created=at, seq=seq)
+        return cid
 
     def status(self, cid: str, status: str) -> None:
         with closing(sqlite3.connect(self.db)) as conn:
@@ -299,7 +333,7 @@ class _SpecialistBoard(v2s._Home):
             conn.commit()
 
     def read(self) -> tuple[Optional[dict[str, Any]], int, dict[str, Any]]:
-        item, count = _read(self, self._client(), v2s.WS, "specialist_rejection", "countersign_specialists")
+        item, count = _read(self, self._client(), v2s.WS, "decision", "accept_review")
         detail = self._client().get(f"{API}/v2/workstreams/{v2s.WS}").json()
         [unit] = [u for u in detail["units"] if u["key"] == "pr:acme/sample#21"]
         return item, count, unit["specialist_review"]
@@ -309,7 +343,7 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
     def test_a_newer_roster_after_a_finished_retry_is_the_sole_current_rejection(self):
         from tests import test_land_gate_wiring as lg
 
-        lg._finish(lg._round(v2s.POLICY)["sdk"], "reject", "sdk")
+        lg._finish(v2s._review.specialist_round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         item, count, first = self.read()
         assert item is not None
         self.assertEqual((item["lane"], item["sign"]["enabled"], count), ("needs_you", True, 1))
@@ -322,19 +356,19 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
         self.assertEqual((item, count, previous["round"]["id"]), (None, 0, first["round"]["id"]))
         self.assertNotIn("countersign_specialists", [a["kind"] for a in previous["actions"]])
 
-        lg._finish(lg._round(v2s.POLICY)["sdk"], "reject", "sdk")  # a newer roster at the same Change and head
+        lg._finish(v2s._review.specialist_round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")  # a newer roster at the same Change and head
         item, count, review = self.read()
         assert item is not None
         self.assertNotEqual(review["round"]["id"], previous["round"]["id"])
         self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"], count), ("needs_you", True, True, 1))
-        self.assertEqual((item["sign"]["pins"]["expected_head_sha"], item["sign"]["pins"]["specialist_reviewer_ids"]),
-                         (lg.SHA, ["sdk"]))
-        self.assertEqual([a["enabled"] for a in review["actions"] if a["kind"] == "countersign_specialists"], [True])
+        ev = item["facts"]["review"]
+        self.assertEqual((ev["head_sha"], [r["id"] for r in ev["reviewers"]]), (v2s.SHA, ["sdk"]))
+        self.assertEqual([a["enabled"] for a in item["actions"] if a["pins"].get("option") == "accept_review"], [True])
 
     def test_a_finished_retry_stays_retired_after_its_completion_names_the_original_change(self):
         from tests import test_land_gate_wiring as lg
 
-        lg._finish(lg._round(v2s.POLICY)["sdk"], "reject", "sdk")
+        lg._finish(v2s._review.specialist_round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         item, count, first = self.read()
         assert item is not None
         self.assertEqual((item["lane"], item["sign"]["enabled"], count), ("needs_you", True, 1))
@@ -343,6 +377,8 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
         item, count, _ = self.read()
         assert item is not None
         self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"], count), ("handled", False, False, 0))
+        from tests._repo_fixtures import handoff_build as record_build
+        record_build(retry, {"repo": lg.REPO, "pr_number": 21, "head_sha": lg.SHA})
         self.status(retry, "done")
         self.assertEqual(self.read()[:2], (None, 0))
         with closing(sqlite3.connect(self.db)) as conn:  # its completion metadata names the original Change
@@ -370,7 +406,7 @@ class TestSameSecondSpecialistRejection(_SpecialistBoard):
         second = float(int(time.time()))
         with mock.patch("hermes_cli.kanban_db.time.time", return_value=second + 0.5):
             retry = self.retry() if retry_first else ""
-            cards = lg._round(v2s.POLICY)
+            cards = v2s._review.specialist_round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")
             retry = retry or self.retry()
         lg._finish(cards["sdk"], "reject", "sdk")
         with closing(sqlite3.connect(self.db)) as conn:
@@ -385,7 +421,7 @@ class TestSameSecondSpecialistRejection(_SpecialistBoard):
             with self.subTest(status):
                 self.status(retry, status)
                 item, count, review = self.read()
-                signs = [a["enabled"] for a in review["actions"] if a["kind"] == "countersign_specialists"]
+                signs = [a["enabled"] for a in (item or {}).get("actions", []) if a["pins"].get("option") == "accept_review"]
                 if not pending:
                     self.assertEqual((item, count, signs), (None, 0, []))
                     continue
@@ -402,8 +438,7 @@ class TestSameSecondSpecialistRejection(_SpecialistBoard):
                 assert item is not None
                 self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"], count),
                                  ("needs_you", True, True, 1))
-                self.assertEqual([a["enabled"] for a in review["actions"]
-                                  if a["kind"] == "countersign_specialists"], [True])
+                self.assertEqual([a["enabled"] for a in item["actions"] if a["pins"].get("option") == "accept_review"], [True])
 
 
 if __name__ == "__main__":

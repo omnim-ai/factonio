@@ -1,7 +1,7 @@
 """Glossary read-compat suite: canonical + legacy read-compatibility, the pure-core `Unit`, `Retry` and
 `Workstream` closure primitives (`vocabulary`, `validators`, `store_kanban`, `config`, `trail`, `eval_skills`,
 `verification`), canonical-only `max_retries` / `--max-retries` writes (historical `max_fix_rounds` read-only),
-the schema-v2 -> v3 `trail.db` upgrade, canonical `models --phase`, and GLOSSARY.md copy on CLI, tool, config and
+canonical `models --phase`, and GLOSSARY.md copy on CLI, tool, config and
 eval surfaces."""
 
 from __future__ import annotations
@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_ledger_store, isolated_hermes_home
+from tests._repo_fixtures import build_history
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -429,11 +430,16 @@ class TestClassifyAndUnitParsing(unittest.TestCase):
             self.assertIsNone(parse(body), repr(body))
 
     def test_panel_lane_and_summary_carry_unit(self):
-        tag = {"panel_id": "vp_1", "vendor": "openai", "model": "m"}
-        task = {"id": "c1", "title": "[verify:code] x", "status": "done", "body": "- Unit: `u1`\n"}
-        lane = verification.panel_lane(task, [], tag)
-        self.assertEqual(lane["unit"], "u1")
-        self.assertIsNone(verification.panel_lane({**task, "body": ""}, [], tag)["unit"])
+        from factonio.verification.review_record import reviews
+        from tests._repo_fixtures import seed_panel
+
+        for unit in (None, "u1"):
+            events = []
+            seed_panel("ws", dict(openai="c1", anthropic="c2"), "b1", repository="acme/api", change=1,
+                       unit=unit, head="a" * 40, events=events)
+            review = reviews(events)[unit][-1]
+            lane = review.checks[0].vote(review.opened)
+            self.assertEqual(lane["unit"], unit)
         summary = verification.summarize_panel("vp_1", [{**lane, "unit": None}, lane])
         self.assertEqual(summary["unit"], "u1")
         self.assertIsNone(verification.summarize_panel("vp_1", [])["unit"])
@@ -446,31 +452,9 @@ class TestCanonicalEvidenceKeys(unittest.TestCase):
             {"verify_diff_task_id": "c2", "verify_blackbox_task_id": "b2"},
             {"verify_code_task_id": "c3", "verify_diff_task_id": "c3"},
         ]}}]
-        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=rows):
-            self.assertEqual(verification.expected_panel_lane_ids("vp_1", []), ["c1", "b1", "c2", "b2", "c3"])
-            self.assertIsNone(verification.expected_panel_lane_ids("vp_2", []))
-
-    def test_mechanical_checks_row_matches_and_status_with_canonical_keys(self):
-        target = {"branch": "f", "base_branch": "main", "head_sha": "a" * 40}
-        match = verification._mechanical_checks_row_matches
-        self.assertTrue(match(target, branch="f", base_branch="main", sha="a" * 40))
-        for key in ("verify_blackbox_task_id", "verify_behavior_task_id", "blackbox_card_id", "behavior_card_id"):
-            self.assertFalse(match({**target, key: "x"}, branch="f", base_branch="main", sha="a" * 40), key)
-        receipt = {"ran": True, "ok": True, "hooks_ok": True}
-        row = {"decision": "spawn_verify", "evidence": {"blackbox_mode": "mechanical_only",
-                                                        "verify_code_task_id": "d1", "mechanical_checks_receipt": receipt,
-                                                        **target}}
-        standard = [{"task_id": "d1", "phase": "verify-code"}]
-        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[row]):
-            self.assertEqual(verification._mechanical_only_status(
-                standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), "pass")
-            self.assertEqual(verification._mechanical_only_status(
-                [{"task_id": "zz", "phase": "verify-code"}], branch="f", base_branch="main", sha="a" * 40,
-                workstream="t", trail_db=None), "none")
-        bad = {**row, "evidence": {**row["evidence"], "behavior_card_id": "b9"}}
-        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[bad]):
-            self.assertEqual(verification._mechanical_only_status(
-                standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), "failed")
+        from factonio.verification.panel_parts.stamps import panel_roster
+        self.assertEqual(panel_roster(rows[0]["evidence"]).lane_ids, ("c1", "b1", "c2", "b2", "c3"))
+        self.assertFalse(panel_roster({}).lane_ids)
 
 
 # Hermes-written runs that spend no Unit Retry, as persisted (`task_runs` JSON text) and as decoded records.
@@ -533,7 +517,7 @@ class TestUnitRetries(unittest.TestCase):
             _card("g", unit="u1", status="cancelled", created=7),
         ]
         runs = {"a": [{}, {}], "b": [], "c": [{}], "d": [{}, {}, {}], "e": [{}, {}], "g": [{}]}
-        out = verification.summarize_unit_retries(tasks, runs, max_retries=3)
+        out = build_history(tasks, runs, max_retries=3)
         u1 = out["by_unit"]["u1"]
         self.assertEqual(u1["card_ids"], ["a", "b", "g"])
         self.assertEqual((u1["card_count"], u1["run_count"], u1["executions"], u1["retries"]), (3, 3, 3, 2))
@@ -548,16 +532,16 @@ class TestUnitRetries(unittest.TestCase):
     def test_invalid_budget_and_multi_workstream_keys(self):
         tasks = [_card("a", unit="u1", workstream="t1"), _card("b", unit="u1", workstream="t2")]
         for bad in (None, 0, -1, True, 2.0, "3"):
-            out = verification.summarize_unit_retries(tasks, {}, max_retries=bad)  # type: ignore[arg-type]
+            out = build_history(tasks, {}, max_retries=bad)  # type: ignore[arg-type]
             entry = out["by_unit"][("t1", "u1")]
             self.assertEqual((entry["max_retries"], entry["retries_remaining"], entry["budget_exhausted"]),
                              (None, None, None))
         self.assertEqual(set(out["by_unit"]), {("t1", "u1"), ("t2", "u1")})
 
     def test_malformed_inputs_fail_closed(self):
-        empty = verification.summarize_unit_retries(None, None)
+        empty = build_history(None, None)
         self.assertEqual((empty["by_unit"], empty["by_card"], empty["units_total"]), ({}, {}, 0))
-        out = verification.summarize_unit_retries([None, {"title": "x"}, _card("a", unit="u")], {"a": "oops"})
+        out = build_history([None, {"title": "x"}, _card("a", unit="u")], {"a": "oops"})
         self.assertEqual(out["by_unit"]["u"]["executions"], 1)
 
     def test_check_unit_retry_budget(self):
@@ -579,22 +563,20 @@ class TestUnitRetries(unittest.TestCase):
             self.assertIn("malformed", why)
 
     def test_run_cause_evidence(self):
-        for run in EXEMPT_RUNS:
-            self.assertFalse(verification.run_spends_retry(run), run)
-        for run in COUNTED_RUNS:
-            self.assertTrue(verification.run_spends_retry(run), run)
-        self.assertTrue(verification.run_spends_retry({"outcome": "crashed", "metadata": {**_TP_META, "exit_code": True}}))
+        for run in (*EXEMPT_RUNS, *COUNTED_RUNS, {"outcome": "crashed", "metadata": {**_TP_META, "exit_code": True}}):
+            entry = build_history([_card("a", unit="u")], {"a": [run, run]})["by_unit"]["u"]
+            self.assertEqual((entry["executions"], entry["retries"], entry["run_count"]), (1, 0, 2), run)
 
     def test_runs_never_change_the_budget(self):
         base_tasks = [_card("a", unit="u"), _card("b", unit="u", status="blocked"), _card("c", unit="u", status="ready")]
         histories = [{"a": [{}], "b": [{}, {"outcome": "crashed"}]}, {"a": [{}]}, {"a": [{}], "b": [{}], "c": [{}, {}]}]
         for limit in (1, 2, 3, 5):
             for runs in histories:
-                base = verification.summarize_unit_retries(base_tasks, runs, max_retries=limit)["by_unit"]["u"]
+                base = build_history(base_tasks, runs, max_retries=limit)["by_unit"]["u"]
                 for i, stop in enumerate((*EXEMPT_RUNS, *COUNTED_RUNS)):
                     noisy = {tid: [*r[:i % (len(r) + 1)], stop, *r[i % (len(r) + 1):]] for tid, r in runs.items()}
                     tasks = [*base_tasks, _card("z", unit="u", status="cancelled")]
-                    out = verification.summarize_unit_retries(tasks, noisy, max_retries=limit)["by_unit"]["u"]
+                    out = build_history(tasks, noisy, max_retries=limit)["by_unit"]["u"]
                     keys = ("executions", "retries", "retries_remaining", "budget_exhausted")
                     with self.subTest(limit=limit, runs=runs, stop=stop):
                         self.assertEqual({k: out[k] for k in keys}, {k: base[k] for k in keys})
@@ -603,7 +585,7 @@ class TestUnitRetries(unittest.TestCase):
                                          verification.check_unit_retry_budget(base, limit))
 
     def test_retry_use_cases(self):
-        summarize, check = verification.summarize_unit_retries, verification.check_unit_retry_budget
+        summarize, check = build_history, verification.check_unit_retry_budget
         stops = [EXEMPT_RUNS[0], EXEMPT_RUNS[1], EXEMPT_RUNS[0], EXEMPT_RUNS[1], EXEMPT_RUNS[2]]
         first = summarize([_card("a", unit="u", status="ready")], {"a": stops}, max_retries=5)["by_unit"]["u"]
         self.assertEqual((first["executions"], first["retries_remaining"], first["run_count"]), (1, 5, 5))
@@ -624,7 +606,7 @@ class TestUnitRetries(unittest.TestCase):
 
     def test_looping_build_spends_no_retry_and_raw_runs_stay_raw(self):
         loop = [{"outcome": "crashed", "error": "pid 1 exited with code 1"}, EXEMPT_RUNS[0], {"outcome": "blocked"}]
-        out = verification.summarize_unit_retries([_card("a", unit="u", status="blocked")], {"a": loop * 3},
+        out = build_history([_card("a", unit="u", status="blocked")], {"a": loop * 3},
                                                   max_retries=5)
         entry = out["by_unit"]["u"]
         self.assertEqual((entry["run_count"], entry["executions"], entry["retries"], entry["budget_exhausted"]),
@@ -633,17 +615,26 @@ class TestUnitRetries(unittest.TestCase):
         self.assertTrue(verification.check_unit_retry_budget(entry, 5)[0])
 
     def test_rework_executions_match_the_budget(self):
-        from factonio.metrics.kpi import unit_executions
+        from factonio.metrics.kpi import executed_units
+        from factonio.metrics.card_scope import read_retry_records
 
         tasks = [_card("a", unit="u"), _card("b", unit="u"), _card("l"), _card("m")]
         runs = {"a": [EXEMPT_RUNS[0], {}], "b": [EXEMPT_RUNS[2]], "l": [EXEMPT_RUNS[4], {}, {}], "m": [EXEMPT_RUNS[1]]}
-        budget = verification.summarize_unit_retries(tasks[:2], runs)["by_unit"]["u"]
-        self.assertEqual(sorted(unit_executions(tasks, runs)), sorted([budget["executions"], 2, 0]))
+        budget = build_history(tasks[:2], runs)["by_unit"]["u"]
+        with isolated_hermes_home(stores=True):
+            build_history(tasks, runs, persist=True)
+            # The two unstamped Builds now share the implicit Unit, regardless of provider interruptions.
+            self.assertEqual(sorted(n for _, _, n in executed_units(read_retry_records())), [budget["executions"], 2])
         self.assertEqual(budget["executions"], 2)
 
 
 def _pr(repo: Optional[str], number: Any) -> dict[str, Any]:
     return {"repo": repo, "number": number}
+
+
+def _evaluate(mode: str | None, cards: Any, merged: Any, *, report_exists: bool = False) -> dict[str, Any]:
+    from tests._repo_fixtures import delivery_history
+    return verification.evaluate_workstream_closure(mode, cards, delivery_history(cards, merged).units, report_exists=report_exists)
 
 
 class TestWorkstreamClosure(unittest.TestCase):
@@ -655,56 +646,56 @@ class TestWorkstreamClosure(unittest.TestCase):
             {**_card("d", phase="verify-diff", status="done"), "pr": _pr("acme/svc", 7)},
         ]
         merged = [_pr("acme/svc", 1), _pr(None, 2)]
-        res = verification.evaluate_workstream_closure("feature", cards, merged)
+        res = _evaluate("feature", cards, merged)
         self.assertEqual(res, {"closed": True, "reason": "all_units_merged", "units_total": 2, "merged_units": 2,
                                "active_cards": 0})
-        res = verification.evaluate_workstream_closure(None, cards, merged[:1])
+        res = _evaluate(None, cards, merged[:1])
         self.assertEqual((res["closed"], res["reason"], res["merged_units"]), (False, None, 1))
-        res = verification.evaluate_workstream_closure("feature", [*cards, _card("e", status="blocked")], merged)
+        res = _evaluate("feature", [*cards, _card("e", unit="u3", status="blocked")], merged)
         self.assertEqual((res["closed"], res["active_cards"], res["units_total"]), (False, 1, 3))
 
     def test_delivery_unit_merges_through_any_card_and_repo_mismatch(self):
         cards = [{**_card("a", unit="u1"), "pr": _pr("acme/svc", 3)}, _card("b", unit="u1")]
-        self.assertTrue(verification.evaluate_workstream_closure("bug", cards, [_pr("ACME/svc", 3)])["closed"])
-        self.assertFalse(verification.evaluate_workstream_closure("bug", cards, [_pr("other/svc", 3)])["closed"])
-        self.assertFalse(verification.evaluate_workstream_closure("bug", [_card("x")], [_pr(None, 3)])["closed"])
+        self.assertTrue(_evaluate("bug", cards, [_pr("ACME/svc", 3)])["closed"])
+        self.assertFalse(_evaluate("bug", cards, [_pr("other/svc", 3)])["closed"])
+        self.assertFalse(_evaluate("bug", [_card("x")], [_pr(None, 3)])["closed"])
         thread = [{"id": "t", "phase": "build", "status": "done", "unit": "u", "pr": _pr("a/b", 4)}]
-        self.assertTrue(verification.evaluate_workstream_closure("quick", thread, [_pr("a/b", 4)])["closed"])
+        self.assertTrue(_evaluate("quick", thread, [_pr("a/b", 4)])["closed"])
 
     def test_delivery_fail_closed_inputs(self):
-        self.assertFalse(verification.evaluate_workstream_closure("feature", [], [])["closed"])
-        self.assertFalse(verification.evaluate_workstream_closure("feature", None, None)["closed"])
+        self.assertFalse(_evaluate("feature", [], [])["closed"])
+        self.assertFalse(_evaluate("feature", None, None)["closed"])
         card = {**_card("a"), "pr": _pr("a/b", 1)}
         for bad in ([_pr("a/b", True)], [_pr("a/b", "1")], [_pr("a/b", 0)], ["a/b#1"], [_pr("a/b", 1.0)]):
-            self.assertFalse(verification.evaluate_workstream_closure("feature", [card], bad)["closed"], bad)
+            self.assertFalse(_evaluate("feature", [card], bad)["closed"], bad)
         no_status = {**card, "status": None}
-        self.assertEqual(verification.evaluate_workstream_closure("feature", [no_status], [_pr("a/b", 1)])
+        self.assertEqual(_evaluate("feature", [no_status], [_pr("a/b", 1)])
                          ["active_cards"], 1)
 
     def test_merged_pr_repo_number_only_fallback_requires_none(self):
         card = {**_card("a"), "pr": _pr("acme/service", 7)}
-        self.assertTrue(verification.evaluate_workstream_closure("feature", [card], [_pr(None, 7)])["closed"])
-        self.assertTrue(verification.evaluate_workstream_closure("feature", [card], [{"number": 7}])["closed"])
+        self.assertTrue(_evaluate("feature", [card], [_pr(None, 7)])["closed"])
+        self.assertTrue(_evaluate("feature", [card], [{"number": 7}])["closed"])
         for bad in (False, True, 0, 123, {}, [], "", "   ", "\t\n"):
             with self.subTest(repo=bad):
-                res = verification.evaluate_workstream_closure("feature", [card], [{"repo": bad, "number": 7}])
+                res = _evaluate("feature", [card], [{"repo": bad, "number": 7}])
                 self.assertEqual((res["closed"], res["reason"], res["merged_units"]), (False, None, 0))
 
     def test_investigation(self):
         done = _card("a", phase="define")
-        res = verification.evaluate_workstream_closure("investigate", [done], [], report_exists=True)
+        res = _evaluate("investigate", [done], [], report_exists=True)
         self.assertEqual(res, {"closed": True, "reason": "investigation_complete", "units_total": 0,
                                "merged_units": 0, "active_cards": 0})
-        self.assertFalse(verification.evaluate_workstream_closure("investigate", [done], [])["closed"])
-        self.assertFalse(verification.evaluate_workstream_closure("investigate", [done], [], report_exists=1)["closed"])  # type: ignore[arg-type]
-        self.assertFalse(verification.evaluate_workstream_closure("investigate", [], [], report_exists=True)["closed"])
+        self.assertFalse(_evaluate("investigate", [done], [])["closed"])
+        self.assertFalse(_evaluate("investigate", [done], [], report_exists=1)["closed"])  # type: ignore[arg-type]
+        self.assertFalse(_evaluate("investigate", [], [], report_exists=True)["closed"])
         running = _card("b", phase="define", status="running")
-        res = verification.evaluate_workstream_closure("investigate", [done, running], [], report_exists=True)
+        res = _evaluate("investigate", [done, running], [], report_exists=True)
         self.assertEqual((res["closed"], res["active_cards"]), (False, 1))
         archived = _card("c", phase="define", status="archived")
-        self.assertFalse(verification.evaluate_workstream_closure("investigate", [archived], [],
+        self.assertFalse(_evaluate("investigate", [archived], [],
                                                                   report_exists=True)["closed"])
-        self.assertTrue(verification.evaluate_workstream_closure("investigate", [done, archived], [],
+        self.assertTrue(_evaluate("investigate", [done, archived], [],
                                                                  report_exists=True)["closed"])
 
 
@@ -773,7 +764,7 @@ class TestRegistryAlias(unittest.TestCase):
             for kwargs, expected in (({"max_retries": 5}, 5), ({"merge_method": "rebase"}, 9)):
                 with self.subTest(kwargs=kwargs):
                     _seed_legacy(home)
-                    res = update_repo("acme/sample", **kwargs)
+                    res = update_repo("acme/sample", actor="human", **kwargs)
                     self.assertEqual(res["updated_fields"], sorted(kwargs))
                     entry = _entry(home)
                     self.assertEqual(entry["max_retries"], expected)
@@ -822,7 +813,7 @@ class TestRegistryAlias(unittest.TestCase):
 
         self.assertIn("max_retries", EDITABLE_REPO_FIELDS)
         self.assertNotIn("max_fix_rounds", EDITABLE_REPO_FIELDS)
-        self.assertEqual(AGENT_EDITABLE_REPO_FIELDS, ("merge_method", "max_retries", "default_branch", "design_provider"))
+        self.assertEqual(AGENT_EDITABLE_REPO_FIELDS, ("merge_method", "default_branch", "design_provider"))
 
 
 def _tools() -> dict[str, dict[str, Any]]:
@@ -853,8 +844,7 @@ class TestAgentToolAlias(unittest.TestCase):
         self.assertNotIn("factonio_spawn_implement", tools)
         for name in ("factonio_add_repo", "factonio_update_repo"):
             props = tools[name]["schema"]["parameters"]["properties"]
-            self.assertEqual(props["max_retries"]["type"], "integer")
-            self.assertEqual(props["max_retries"]["minimum"], 1)
+            self.assertNotIn("max_retries", props)
             self.assertNotIn("max_fix_rounds", props)
             self.assertNotIn("max_fix_rounds", json.dumps(tools[name]["schema"]))
 
@@ -863,12 +853,11 @@ class TestAgentToolAlias(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             _seed_legacy(home)
-            res = _call(tools, "factonio_update_repo", {"repo": "acme/sample", "max_retries": 4})
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(res["updated_fields"], ["max_retries"])
-            self.assertEqual(_entry(home)["max_retries"], 4)
-            self.assertNotIn("max_fix_rounds", _entry(home))
             before = _store_bytes(home)
+            res = _call(tools, "factonio_update_repo", {"repo": "acme/sample", "max_retries": 4})
+            self.assertFalse(res["ok"], res)
+            self.assertIn("Owner-only field(s) max_retries", res["error"])
+            self.assertEqual(_store_bytes(home), before)
             cases = [{key: bad} for key in ("max_retries", "max_fix_rounds") for bad in INVALID]
             cases += [{"max_fix_rounds": 4}, {"max_fix_rounds": 4, "max_retries": 4}]
             for extra in cases:
@@ -896,8 +885,9 @@ class TestAgentToolAlias(unittest.TestCase):
         }):
             res = _call(tools, "factonio_add_repo",
                         {"repo": "acme/sample", "local_path": str(_local(home)), "clone": False, "max_retries": 2})
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(_entry(home)["max_retries"], 2)
+            self.assertFalse(res["ok"], res)
+            self.assertIn("Owner-only field(s) max_retries", res["error"])
+            self.assertFalse(_store_path(home).exists())
 
     def test_tool_copy_uses_glossary_terms(self):
         def texts(node: Any) -> list[str]:
@@ -930,7 +920,8 @@ class _Cli:
     def __call__(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        from tests._repo_fixtures import owner_terminal
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), owner_terminal():
             try:
                 self.entry["handler_fn"](self.parser.parse_args(list(argv)))
             except SystemExit as exc:
@@ -1009,7 +1000,9 @@ class TestCliAlias(unittest.TestCase):
         expected = {"add", "update", "edit", "remove", "list", "models", "trail", "eval", "metrics", "status", "verify"}
         self.assertTrue(expected <= set(_Cli().subcommands()))
         source = (PLUGIN_ROOT / "src/factonio/entrypoints/commands.py").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 37)
+        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 36)
+        self.assertFalse({"merge-only-limit", "countersign"} & set(_Cli().subcommands()))
+        self.assertTrue({"questions", "decide"} <= set(_Cli().subcommands()))
 
     def test_help_text_uses_glossary_terms(self):
         cli = _Cli()
@@ -1261,58 +1254,15 @@ class TestDropControlsCodepointParity(unittest.TestCase):
             self.assertEqual(vocabulary._drop_controls(ascii_text, keep), _reference_drop_controls(ascii_text, keep))
 
 class TestHistoricalMergeRows(unittest.TestCase):
-    """Pre-rename ``merge_pr`` rows settle only positive integer Changes; ``land_change`` never reads ``pr_number``."""
-
-    @staticmethod
-    def _extract(decision: str, ev: Any) -> Any:
-        from factonio.trail.decisions import _extract_merged_pr
-
-        row = {"decision": decision, "repo_slug": "omnim-ai/factonio", "evidence_json": json.dumps(ev)}
-        return _extract_merged_pr(row, {})
-
-    def test_historical_merge_pr_reads_positive_int_change_id_or_pr_number_only(self):
-        hit = {"repo": "omnim-ai/factonio", "number": 203}
-        self.assertEqual(self._extract("merge_pr", {"pr_number": 203}), hit)
-        self.assertEqual(self._extract("merge_pr", {"change_id": 203, "pr_number": 9}), hit)
-        branch = {"change_id": "feat/x", "repo": "local/app", "base_branch": "main", "head_sha": "a" * 40}
-        for ev in ({"pr_number": "203"}, {"pr_number": True}, {"pr_number": 203.0}, {"pr_number": 0},
-                   {"pr_number": -2}, {}, branch, {"change_id": None, "pr_number": 203}):
-            self.assertIsNone(self._extract("merge_pr", ev), ev)
-        self.assertEqual(self._extract("land_change", branch)["change_id"], "feat/x")
-
-    def test_land_change_never_falls_back_to_pr_number(self):
-        self.assertIsNone(self._extract("land_change", {"pr_number": 203}))
-        self.assertEqual(self._extract("land_change", {"change_id": 7})["number"], 7)
-
-    def test_governing_projection_of_merge_pr_is_numeric_and_path_free(self):
-        from factonio.metrics.workstream_summary import public_governing_row
-
-        ev = {"pr_number": 203, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
-              "url": "https://github.com/omnim-ai/factonio/pull/203", "worktree": "/home/u/wt"}
-        self.assertEqual(public_governing_row({"decision": "merge_pr", "evidence": ev})["evidence"],
-                         {"pr_number": 203, "repo": "omnim-ai/factonio",
-                          "url": "https://github.com/omnim-ai/factonio/pull/203"})
-        for bad in (0, -1, True, "203"):
-            self.assertEqual(public_governing_row({"decision": "merge_pr", "evidence": {"pr_number": bad}})["evidence"],
-                             {})
-        # A present-but-invalid canonical change_id never leaves a usable legacy pr_number fallback behind.
-        for bad in (None, "feat/x", True, 0, -1, 5.5):
-            ev = {"change_id": bad, "pr_number": 203, "repo": "omnim-ai/factonio"}
-            self.assertEqual(public_governing_row({"decision": "merge_pr", "evidence": ev})["evidence"],
-                             {"repo": "omnim-ai/factonio"}, bad)
-            self.assertIsNone(self._extract("merge_pr", ev), bad)
-
-    def test_retired_names_stay_reserved_and_pr_gate_is_routine(self):
+    def test_retired_names_stay_reserved(self):
         from factonio.trail.decisions import RESERVED_SYSTEM_DECISIONS
-        from factonio.trail.store import _ROUTINE_DECISIONS
 
         for name in ("merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr"):
             self.assertIn(name, RESERVED_SYSTEM_DECISIONS)
-        self.assertEqual(set(_ROUTINE_DECISIONS), {"change_gate", "pr_gate", "bootstrap_verify"})
 
 
 class TestCountersignGoverningProjection(unittest.TestCase):
-    """`public_governing_row` for `countersign_rejection`: strict evidence grammar plus owner `actor` and path-free `why`."""
+    """`public_governing_row` for `review_rejected`: strict evidence grammar plus owner `actor` and path-free `why`."""
 
     EV = {"schema_version": 1, "repo": "omnim-ai/factonio", "forge": "github", "change_id": 252, "head_sha": "A" * 40,
           "base_branch": "main", "verify_card_ids": ["t_va", "t_vb"], "panel_id": "vp_abc",
@@ -1321,7 +1271,7 @@ class TestCountersignGoverningProjection(unittest.TestCase):
     def _row(self, **row: Any) -> dict[str, Any]:
         from factonio.metrics.workstream_summary import public_governing_row
 
-        return public_governing_row({"decision": "countersign_rejection", "result": "countersigned", "actor": "cli",
+        return public_governing_row({"decision": "review_rejected", "result": "accepted", "actor": "owner",
                                      "why": "owner accepts the flaky e2e risk", "evidence": self.EV, **row})
 
     def test_projects_only_the_allowlisted_identity_fields(self):
@@ -1329,7 +1279,7 @@ class TestCountersignGoverningProjection(unittest.TestCase):
         self.assertEqual(out["evidence"], {"change_id": 252, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
                                            "verify_card_ids": ["t_va", "t_vb"], "panel_id": "vp_abc"})
         self.assertEqual((out["actor"], out["why"], out["is_superseded"], out["result"]),
-                         ("cli", "owner accepts the flaky e2e risk", True, "countersigned"))
+                         ("owner", "owner accepts the flaky e2e risk", True, "accepted"))
         self.assertEqual(self._row(actor="human", evidence={**self.EV, "change_id": "feat/x"})["evidence"]["change_id"],
                          "feat/x")
 
@@ -1339,7 +1289,7 @@ class TestCountersignGoverningProjection(unittest.TestCase):
         self.assertEqual(self._row(evidence=bad_ev)["evidence"], {"verify_card_ids": ["t_ok"]})
         for sha in (" " + "a" * 40, "g" * 40, None, 40):
             self.assertNotIn("head_sha", self._row(evidence={**self.EV, "head_sha": sha})["evidence"], sha)
-        for actor in ("worker", "orchestrator", "CLI", "", None, ["cli"]):
+        for actor in ("worker", "orchestrator", "CLI", "cli", "human", "", None, ["cli"]):
             self.assertIsNone(self._row(actor=actor)["actor"], actor)
         for why in ("see /srv/private/notes.md", "~/x", r"C:\x", "a\x00b", "   ", "x" * 501, "see holdout/s1.md", None, 5):
             self.assertIsNone(self._row(why=why)["why"], why)
@@ -1356,7 +1306,7 @@ class TestCountersignGoverningProjection(unittest.TestCase):
 
 
 class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
-    """Pre-rename `trail.db` receipts and live snapshots read exactly like canonical ones (fail closed)."""
+    """Pre-rename receipts and live snapshots read exactly like canonical ones (fail closed)."""
 
     @staticmethod
     def _legacy(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -1393,30 +1343,35 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         self.assertNotIn("local_layer_a", fv.build_mechanical_verify_evidence(
             target_mode="pr", repo="a/b", head_sha=SHA, pr_number=1, ci_gate=_receipt()["ci_gate"]))
 
-    def test_reused_legacy_receipts_are_canonicalized(self):
-        from factonio.orchestrator.mechanical_verify import canonical_receipt
 
-        self.assertEqual(canonical_receipt({"local_layer_a": {"ok": True}, "x": 1}), {"mechanical_checks": {"ok": True}, "x": 1})
-        self.assertEqual(canonical_receipt({"mechanical_checks": None, "local_layer_a": {"ok": True}}),
-                         {"mechanical_checks": None})
-        self.assertEqual(canonical_receipt({"x": 1}), {"x": 1})
-        for bad in (None, [], "receipt"):
-            self.assertEqual(canonical_receipt(bad), {})
-
-    def test_reuse_validates_the_raw_row_including_a_stray_legacy_block(self):
-        from factonio.orchestrator import mechanical_verify as mv
+class TestMechanicalVerifyReceipts(unittest.TestCase):
+    def test_receipt_validation_rejects_missing_checks_and_bad_timing(self):
+        from factonio.verification import formal as fv
         from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
 
-        t = {"workstream": "t1", "slug": "acme-sample", "target_mode": "pr", "head_sha": SHA, "pr": 7, "branch": None,
-             "base_branch": "main", "unit": None, "ci_required": False}
-        clean = {**_receipt(), "unit": None}
-        tainted = {**clean, "local_layer_a": {**MECHANICAL_CHECKS, "note": "holdout/a.py"}}
-        for ev, ci, reused in ((clean, None, True), (tainted, None, False), (tainted, {"status": "pass"}, False)):
-            with mock.patch.object(mv, "find_mechanical_verify_receipt", return_value={"id": "d_1", "evidence": ev}):
-                got = mv.mv_reuse(t, ci)
-            self.assertEqual(got is not None, reused, (ev is tainted, ci))
+        kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
+        self.assertTrue(fv.validate_mechanical_verify_receipt(_receipt(), **kw)[0])
+        ok, errors = fv.validate_mechanical_verify_receipt({**_receipt(), "mechanical_checks": None}, **kw)
+        self.assertFalse(ok)
+        self.assertIn("local Mechanical Checks status is None", errors)
+        timed = {**_receipt(), "mechanical_checks": {**MECHANICAL_CHECKS, "duration_s": -1}}
+        self.assertIn("mechanical_checks duration_s must be a finite non-negative number",
+                      fv.validate_mechanical_verify_receipt(timed, **kw)[1])
+
+    def test_withheld_text_does_not_invalidate_the_stored_proof(self):
+        from factonio.orchestrator import mechanical_verify as mv
+        from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
+        from tests._repo_fixtures import seed_checks
+
+        t = {"workstream": "t1", "slug": "acme-sample", "full_repo": "acme/sample", "target_mode": "pr", "head_sha": SHA,
+             "pr": 7, "branch": None, "base_branch": "main", "unit": None, "ci_required": False}
+        tainted = {**_receipt(), "unit": None, "mechanical_checks": {**MECHANICAL_CHECKS, "note": "holdout/a.py"}}
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
         self.assertFalse(mv.validate_mechanical_verify_receipt(tainted, **kw)[0])
+        with isolated_hermes_home():
+            stored = seed_checks("t1", tainted)
+            self.assertNotIn("holdout/a.py", str(stored))
+            self.assertIsNotNone(mv.mv_reuse(t, None))
 
     def test_reuse_reevaluates_a_historical_cqs_ok_receipt_with_live_ci(self):
         from factonio.orchestrator import mechanical_verify as mv
@@ -1433,9 +1388,10 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         for flags, passes in cases:
             row = {**_receipt(), "unit": None}
             row["mechanical_checks"] = {**base, **flags}
-            for stored in (row, self._legacy(row)):
-                with mock.patch.object(mv, "find_mechanical_verify_receipt", return_value={"id": "d_1", "result": "pass", "evidence": stored}):
-                    got = mv.mv_reuse(t, ci)
+            from tests._repo_fixtures import seed_checks
+            with isolated_hermes_home():
+                seed_checks("t1", row)
+                got = mv.mv_reuse(t, ci)
                 if not passes:
                     self.assertTrue(got is None or got[1]["status"] == "fail", flags)
                     continue
@@ -1462,110 +1418,9 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         self.assertIsNotNone(normalize_live_snapshot(legacy))
         self.assertIsNone(normalize_live_snapshot({**legacy, "check_groups": None}))
 
-    def test_local_status_accepts_legacy_spawn_rows(self):
-        target = {"branch": "f", "base_branch": "main", "head_sha": "a" * 40}
-        receipt = {"ran": True, "ok": True, "hooks_ok": True}
-        standard = [{"task_id": "d1", "phase": "verify-code"}]
-        cases = (({"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": receipt}, "pass"),
-                 ({"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": {**receipt, "hooks_ok": False}}, "failed"),
-                 ({"blackbox_mode": "mechanical_only", "mechanical_checks_receipt": None, "layer_a_receipt": receipt},
-                  "failed"),
-                 ({"blackbox_mode": "layer_a_and_b", "layer_a_receipt": receipt}, "none"))
-        for extra, want in cases:
-            row = {"decision": "spawn_verify", "evidence": {"verify_code_task_id": "d1", **target, **extra}}
-            with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[row]):
-                self.assertEqual(verification._mechanical_only_status(
-                    standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), want, extra)
-
-
-def _freeze_v2_store(db: Path) -> None:
-    """Rewrite a fresh store into the exact schema-v2 shape: legacy `metric_snapshots` KPI column names."""
-    from factonio.trail.store import SNAPSHOT_LEGACY_COLUMNS
-
-    with contextlib.closing(sqlite3.connect(str(db))) as conn:
-        conn.execute("PRAGMA journal_mode=DELETE")
-        for legacy, canonical in SNAPSHOT_LEGACY_COLUMNS.items():
-            conn.execute(f"ALTER TABLE metric_snapshots RENAME COLUMN {canonical} TO {legacy}")
-        conn.execute("UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'")
-        conn.commit()
-
-
-class TestTrailSchemaV3(unittest.TestCase):
-    """A frozen schema-v2 `trail.db` reads under canonical keys without mutation, then upgrades to v3 in place."""
-
-    METRICS = {"cards_total": 4,
-               "phases": {"build": {"median_seconds": 30.0}, "verify-code": {"median_seconds": 10.0},
-                          "verify-behavior": {"median_seconds": 20.0}},
-               "verification": {"code": {"pass": 3, "reject": 1, "inconclusive": 0, "pass_rate": 0.75},
-                                "behavior": {"pass": 2, "reject": 0, "inconclusive": 1, "pass_rate": 0.667}},
-               "rework": {"avg_runs_per_build_card": 1.5}}
-    EXPECTED = {"code_pass": 3, "code_reject": 1, "code_pass_rate": 0.75, "behavior_pass": 2,
-                "behavior_inconclusive": 1, "avg_runs_per_build_card": 1.5, "median_build_s": 30.0,
-                "median_verify_code_s": 10.0, "median_verify_behavior_s": 20.0}
-
-    @staticmethod
-    def _columns(db: Path) -> list[str]:
-        with contextlib.closing(sqlite3.connect(str(db))) as conn:
-            return [str(r[1]) for r in conn.execute("PRAGMA table_info(metric_snapshots)")]
-
-    def _check(self, rows: list[dict[str, Any]]) -> None:
-        self.assertEqual(len(rows), 1)
-        self.assertEqual({k: rows[0][k] for k in self.EXPECTED}, self.EXPECTED)
-        for legacy in ("diff_pass", "blackbox_pass_rate", "avg_runs_per_implement_card", "median_implement_s"):
-            self.assertNotIn(legacy, rows[0])
-
-    def test_v2_store_reads_canonical_read_only_then_upgrades_idempotently(self):
-        from factonio import trail
-        from factonio.trail.store import SNAPSHOT_LEGACY_COLUMNS
-
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            trail.record_metric_snapshot(self.METRICS, source="cli", db_path=db)
-            _freeze_v2_store(db)
-            before = (db.read_bytes(), self._columns(db))
-            self.assertTrue(set(SNAPSHOT_LEGACY_COLUMNS) <= set(before[1]))
-            self._check(trail.query_metric_snapshots(db_path=db))
-            latest = trail.summarize_metric_snapshots(db_path=db)["latest"]
-            self.assertEqual({k: latest[k] for k in self.EXPECTED}, self.EXPECTED)
-            self.assertEqual((db.read_bytes(), self._columns(db)), before)
-
-            trail.log_decision("note", phase="build", why="upgrade", db_path=db)
-            cols = self._columns(db)
-            self.assertTrue(set(SNAPSHOT_LEGACY_COLUMNS.values()) <= set(cols))
-            self.assertFalse(set(SNAPSHOT_LEGACY_COLUMNS) & set(cols))
-            with contextlib.closing(sqlite3.connect(str(db))) as conn:
-                version = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
-                self.assertEqual(version, "6")
-                for stmt in ("UPDATE metric_snapshots SET cards_total = 0", "DELETE FROM metric_snapshots"):
-                    with self.subTest(stmt=stmt), self.assertRaises(sqlite3.DatabaseError):
-                        conn.execute(stmt)
-            self._check(trail.query_metric_snapshots(db_path=db))
-            trail.log_decision("note2", phase="build", why="again", db_path=db)
-            self.assertEqual(self._columns(db), cols)
-            trail.record_metric_snapshot(self.METRICS, source="cli", db_path=db)
-            self.assertEqual(len(trail.query_metric_snapshots(db_path=db)), 2)
-
 
 class TestWorkstreamModeCanonical(unittest.TestCase):
     """Workstream Mode is written as canonical ``mode``; historical ``evidence.kind`` rows still read."""
-
-    def test_trail_reads_historical_kind_and_fails_closed_on_malformed_mode(self):
-        from factonio import trail
-
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            rows = {"old": {"kind": " Bug "}, "new": {"mode": "perf"}, "both": {"mode": "quick", "kind": "bug"},
-                    "inv": {"kind": "investigate"}, "bogus": {"mode": "chaos", "kind": "bug"},
-                    "null": {"mode": None, "kind": "bug"}, "blank": {"mode": "", "kind": "bug"},
-                    "num": {"mode": 3, "kind": "bug"}, "list": {"mode": ["bug"], "kind": "bug"}, "none": {}}
-            for workstream, evidence in rows.items():
-                trail.log_decision("start_workstream", workstream=workstream, evidence=evidence, db_path=db)
-            before = db.read_bytes()
-            got = trail.workstream_modes_from_trail(list(rows), db_path=db)
-            self.assertEqual(got, {"old": {"mode": "bug", "read_only": False}, "new": {"mode": "perf", "read_only": False},
-                                   "both": {"mode": "quick", "read_only": False},
-                                   "inv": {"mode": "investigate", "read_only": True}})
-            self.assertEqual(db.read_bytes(), before)
 
     def test_start_writes_mode_and_cards_project_it_without_kind(self):
         from factonio import metrics, trail
@@ -1592,7 +1447,12 @@ class TestWorkstreamModeCanonical(unittest.TestCase):
             self.assertEqual(data["workstreams"][res["workstream"]]["mode"], "perf")
             self.assertNotIn("kind", data["workstreams"][res["workstream"]])
             legacy = metrics.thread_cards(home / "kanban.db", workstream="acme-legacy")["workstreams"]["acme-legacy"]
-            self.assertEqual((legacy["mode"], legacy["read_only"]), ("investigate", True))
+            self.assertEqual((legacy["mode"], legacy["read_only"]), (None, False))  # Trail prose cannot assign a mode.
+            from factonio.orchestrator.run_documents import record_request
+            record_request("acme-legacy", None, mode="investigate", repo="acme-sample", repository="acme/sample",
+                           title="Investigate", request="Why?", card_id="t_investigate")
+            recorded = metrics.thread_cards(home / "kanban.db", workstream="acme-legacy")["workstreams"]["acme-legacy"]
+            self.assertEqual((recorded["mode"], recorded["read_only"]), ("investigate", True))
 
 
 class TestReadOnlyProbesCleanRename(unittest.TestCase):
@@ -1625,160 +1485,6 @@ class TestReadOnlyProbesCleanRename(unittest.TestCase):
             check.assert_not_called()
 
 
-def _freeze_v4_store(db: Path) -> None:
-    """Rewrite a fresh store into the exact schema-v4 shape: no `decision_idempotency` table."""
-    with contextlib.closing(sqlite3.connect(str(db))) as conn:
-        conn.execute("PRAGMA journal_mode=DELETE")
-        conn.execute("DROP TABLE decision_idempotency")
-        conn.execute("UPDATE schema_meta SET value = '4' WHERE key = 'schema_version'")
-        conn.commit()
-
-
-def _freeze_pre_v4_store(db: Path, version: str) -> None:
-    """Rewrite a fresh store into the exact pre-v4 shape: the `tenant` Workstream column and index (v1: no snapshots)."""
-    _freeze_v4_store(db)
-    with contextlib.closing(sqlite3.connect(str(db))) as conn:
-        for table in ("decisions", "metric_snapshots"):
-            conn.execute(f"DROP INDEX idx_{table}_workstream_ts")
-            conn.execute(f"ALTER TABLE {table} RENAME COLUMN workstream TO tenant")
-            conn.execute(f"CREATE INDEX idx_{table}_tenant_ts ON {table}(tenant, ts)")
-        if version == "1":
-            conn.execute("DROP TABLE metric_snapshots")
-        conn.execute("UPDATE schema_meta SET value = ? WHERE key = 'schema_version'", (version,))
-        conn.commit()
-
-
-class TestTrailSchemaV4(unittest.TestCase):
-    """Pre-v4 stores read under canonical `workstream` keys and filters without mutation, then migrate atomically."""
-
-    @staticmethod
-    def _seed(db: Path) -> None:
-        from factonio import trail
-
-        trail.log_decision("start_workstream", workstream="ws-a", repo_slug="acme-api", phase="define",
-                           evidence={"mode": "bug"}, why="gateway flake", db_path=init_trail_store(db))
-        trail.log_decision("note", workstream="ws-b", repo_slug="acme-api", phase="build", why="gateway retry",
-                           result="blocked", db_path=db)
-        trail.record_metric_snapshot({"cards_total": 2}, source="cli", workstream="ws-a", db_path=db)
-
-    @staticmethod
-    def _schema(db: Path) -> dict[str, Any]:
-        with contextlib.closing(sqlite3.connect(str(db))) as conn:
-            tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-            return {
-                "version": conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0],
-                "columns": {t: [str(r[1]) for r in conn.execute(f"PRAGMA table_info({t})")] for t in tables},
-                "objects": sorted(r[0] for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger') AND sql IS NOT NULL")),
-                "decisions": [tuple(r) for r in conn.execute("SELECT * FROM decisions ORDER BY rowid")],
-            }
-
-    def _assert_canonical_reads(self, db: Path, version: str) -> None:
-        from factonio import trail
-
-        rows = trail.query_decisions(workstream="ws-a", db_path=db)
-        self.assertEqual([(r["decision"], r["workstream"]) for r in rows], [("start_workstream", "ws-a")])
-        self.assertNotIn("tenant", rows[0])
-        payload = trail.trail_payload(workstream="ws-b", db_path=db)
-        self.assertEqual((payload["filters"]["workstream"], payload["summary"]["by_workstream"]), ("ws-b", {"ws-b": 1}))
-        self.assertEqual(trail.summarize_trail(repo="acme-api", db_path=db)["by_workstream"], {"ws-a": 1, "ws-b": 1})
-        self.assertEqual(trail.workstream_modes_from_trail(["ws-a"], db_path=db)["ws-a"]["mode"], "bug")
-        self.assertEqual(trail.workstream_repos_from_trail(["ws-a", "ws-b"], db_path=db), {"ws-a": "acme-api"})
-        # `None` would mean the governing read failed on the pre-v4 `tenant` column (trail unknown).
-        self.assertEqual(trail.governing_decisions_from_trail(["ws-a", "ws-b"], db_path=db), {"ws-a": [], "ws-b": []})
-        recall = trail.recall_decisions(repo="acme-api", query="gateway", exclude_workstream="ws-a", db_path=db)
-        self.assertEqual((recall["filters"]["exclude_workstream"], [i["workstream"] for i in recall["items"]]),
-                         ("ws-a", ["ws-b"]))
-        audit = trail.audit_trail_evidence(workstream="ws-b", db_path=db)
-        self.assertTrue(audit["ok"])
-        self.assertEqual(audit["filters"]["workstream"], "ws-b")
-        snapshots = trail.query_metric_snapshots(workstream="ws-a", db_path=db)
-        self.assertEqual([s["workstream"] for s in snapshots], [] if version == "1" else ["ws-a"])
-        history = trail.metrics_history_payload(workstream="ws-a", db_path=db)
-        self.assertEqual(history["summary"]["by_workstream"], {} if version == "1" else {"ws-a": 1})
-
-    def test_pre_v4_stores_read_canonically_read_only_then_migrate_once(self):
-        from factonio import trail
-
-        for version in ("1", "2", "3"):
-            with self.subTest(version=version), isolated_hermes_home(stores=True) as home:
-                db = home / "trail.db"
-                self._seed(db)
-                if version == "2":
-                    _freeze_v2_store(db)
-                _freeze_pre_v4_store(db, version)
-                before = (db.read_bytes(), self._schema(db))
-                self._assert_canonical_reads(db, version)
-                self.assertEqual((db.read_bytes(), self._schema(db)), before, "read-only queries never migrate")
-
-                trail.log_decision("after", workstream="ws-c", db_path=db)
-                after = self._schema(db)
-                self.assertEqual(after["version"], "6")
-                self.assertEqual(after["decisions"][:2], before[1]["decisions"])
-                self.assertEqual(after["columns"]["decision_idempotency"],
-                                 ["key_hash", "request_hash", "decision_id", "created_at"])
-                for table in ("decisions", "metric_snapshots"):
-                    self.assertIn("workstream", after["columns"][table])
-                    self.assertNotIn("tenant", after["columns"][table])
-                    self.assertIn(f"idx_{table}_workstream_ts", after["objects"])
-                    self.assertNotIn(f"idx_{table}_tenant_ts", after["objects"])
-                    self.assertIn(f"trg_{table}_no_update", after["objects"])
-                self._assert_canonical_reads(db, version)
-                with contextlib.closing(sqlite3.connect(str(db))) as conn:
-                    for stmt in ("UPDATE decisions SET why = 'x'", "DELETE FROM decisions"):
-                        with self.assertRaises(sqlite3.DatabaseError):
-                            conn.execute(stmt)
-                trail.log_decision("again", workstream="ws-c", db_path=db)
-                self.assertEqual({k: v for k, v in self._schema(db).items() if k != "decisions"},
-                                 {k: v for k, v in after.items() if k != "decisions"})
-
-    def test_v4_store_reads_read_only_then_migrates_to_current_once(self):
-        from factonio import trail
-
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            self._seed(db)
-            _freeze_v4_store(db)
-            before = (db.read_bytes(), self._schema(db))
-            self.assertNotIn("decision_idempotency", before[1]["columns"])
-            self._assert_canonical_reads(db, "4")
-            self.assertEqual((db.read_bytes(), self._schema(db)), before, "read-only queries never migrate")
-
-            row, replayed = trail.log_decision_idempotent("after", workstream="ws-c", idempotency_key="k-1", db_path=db)
-            after = self._schema(db)
-            self.assertEqual((after["version"], replayed), ("6", False))
-            self.assertEqual(after["decisions"][:2], before[1]["decisions"])
-            self.assertLessEqual({"idx_decision_idempotency_decision", "trg_decision_idempotency_no_update",
-                                  "trg_decision_idempotency_no_delete"}, set(after["objects"]))
-            again = trail.log_decision_idempotent("after", workstream="ws-c", idempotency_key="k-1", db_path=db)
-            self.assertEqual((again[0]["id"], again[1]), (row["id"], True))
-            self.assertEqual(self._schema(db), after)
-            self._assert_canonical_reads(db, "4")
-
-    def test_failed_migration_rolls_back_every_rename(self):
-        from factonio import trail
-        from factonio.trail import store
-
-        real = store._rename_legacy_workstream_columns
-
-        def crash(conn: sqlite3.Connection) -> None:
-            real(conn)
-            raise sqlite3.OperationalError("disk I/O error")
-
-        with isolated_hermes_home(stores=True) as home:
-            db = init_trail_store(home / "trail.db")
-            self._seed(db)
-            _freeze_pre_v4_store(db, "3")
-            before = self._schema(db)
-            with mock.patch.object(store, "_rename_legacy_workstream_columns", side_effect=crash):
-                with self.assertRaises(sqlite3.OperationalError):
-                    trail.log_decision("crash", workstream="ws-c", db_path=db)
-            self.assertEqual(self._schema(db), before)
-            trail.log_decision("retry", workstream="ws-c", db_path=db)
-            self.assertEqual(self._schema(db)["version"], "6")
-            self.assertEqual(len(trail.query_decisions(db_path=db)), 3)
-
-
 class TestRetiredTenantInputs(unittest.TestCase):
     """`tenant` / `--tenant` are retired on every Factonio-owned input surface: they fail closed, never alias."""
 
@@ -1805,8 +1511,8 @@ class TestRetiredTenantInputs(unittest.TestCase):
                 for legacy in ({"tenant": "ws-a"}, {"tenant": None}, {"tenant": "ws-a", "workstream": "ws-a"}):
                     with self.subTest(tool=name, legacy=legacy):
                         self.assertEqual(_call(tools, name, {**args, **legacy}), error)
-            self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
+            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
+            init_ledger_store()
             self.assertTrue(_call(tools, "factonio_log_decision", {"decision": "note", "why": "w",
                                                                    "workstream": "ws-a"})["ok"])
             self.assertEqual([r["workstream"] for r in trail.query_decisions()], ["ws-a"])
@@ -1816,13 +1522,16 @@ class TestRetiredTenantInputs(unittest.TestCase):
 
         with isolated_hermes_home(fresh=True) as home:
             client = _api_client("factonio_retired_tenant_api")
-            for route in ("/cards", "/trail", "/trail/audit", "/metrics", "/metrics/history"):
+            for route in ("/trail/audit", "/v2/trail"):
                 for query in ("?tenant=ws-a", "?tenant=", "?workstream=ws-a&tenant=ws-a"):
                     with self.subTest(route=route, query=query):
                         res = client.get(f"/api/plugins/factonio{route}{query}")
                         self.assertEqual(res.status_code, 422)
-                        self.assertEqual(res.json()["detail"],
-                                         "Query parameter 'tenant' is no longer accepted: pass 'workstream'.")
+                        if route == "/v2/trail":
+                            self.assertEqual(res.json()["detail"]["code"], "invalid_request")
+                        else:
+                            self.assertEqual(res.json()["detail"],
+                                             "Query parameter 'tenant' is no longer accepted: pass 'workstream'.")
                 self.assertEqual(client.get(f"/api/plugins/factonio{route}?workstream=ws-a").status_code, 200)
             for route, body in (("/trail/decisions", {"decision": "note", "why": "w", "confirmed": True}),
                                 ("/publish-change", {"repo": "acme/sample", "branch": "b"}),
@@ -1832,7 +1541,7 @@ class TestRetiredTenantInputs(unittest.TestCase):
                     res = client.post(f"/api/plugins/factonio{route}", json={**body, "tenant": "ws-a"})
                     self.assertEqual(res.status_code, 422)
                     self.assertIn("tenant", str(res.json()["detail"]))
-            self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
+            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
 
     # Explicit read-only compatibility helpers fold a pre-rename gateway's wire keys onto the canonical ones.
     DESKTOP_COMPAT_HELPERS = re.compile(r"\b(?:canonicalField|withCanonicalKey|canonicalParam|routeQueryParam)\([^()\n]*\)")

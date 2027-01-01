@@ -3,7 +3,7 @@
 `spawn_arena` fans one isolated candidate card out per member of a multi-vendor model panel
 (reusing `config.resolve_verify_panel`), each writing only inside its own
 `runs/<workstream>/arena/<arena_id>/candidates/<slot>/` directory, and a dependent judge card that
-hand-grafts the canonical `spec.md` (+ `holdout/`) or `design/` from every candidate.
+hand-grafts the canonical `definition.json` (+ `holdout/`) or `design/` from every candidate.
 `evaluate_arena` reports progress from a read-only `kanban.db` connection plus on-disk artifacts.
 """
 
@@ -41,10 +41,12 @@ from ...foundation.store_kanban import (
     resolve_kanban_db_path,
     state_unknown_boundary,
 )
-from ...trail import record_transition
+from ...ledger import New, append
+from ...ledger.observations import assign_design
 from ...foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
 from ...foundation.validators import make_workstream, stamp_token, validate_workstream_slug
 from ...foundation.vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
+from ...verification.plan_review import CANDIDATE
 from .cards import (
     MANIFEST_JUDGE_KEYS,
     candidate_body,
@@ -190,6 +192,8 @@ def _commit_arena_spawn(
             session_id=session_id,
             board=board,
             completion_contract="local-only",
+            fence=assign_design(workstream, str(repo["repo"]), CANDIDATE, version=admitted.version if admitted else None, key=None,
+                                arena=arena_id) if canon_target == "design" else None,
         )
     judge_task_id: Optional[str] = None
     if auto_judge:
@@ -342,7 +346,7 @@ def spawn_arena(
         # failure on any card, or on the manifest write, rolls back every card, so no partial arena is ever seen.
         with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock(), open_board(board) as conn:
             check_card_creation(conn, workstream)
-            admitted = admit_design_cards(repo, workstream) if canon_target == "design" else None
+            admitted = admit_design_cards(repo, workstream, board) if canon_target == "design" else None
             canonical = arena_canonical(workstream, canon_target, admitted.design_dir if admitted else None)
             canonical_baseline = _canonical_baseline(canonical_artifact_path(workstream, canon_target, canonical))
             arena_dir = arena_dir_path(workstream, arena_id)
@@ -371,8 +375,22 @@ def spawn_arena(
                     },
                     admitted=admitted,
                 )
+                judge_task_id = judge_info["task_id"]
+                roster = dict(kind="arena_started", arena_id=arena_id, target=canon_target, repo=slug,
+                              candidates=[{k: c.get(k) for k in ("slot", "vendor", "model", "task_id")} for c in candidates],
+                              judge_task_id=judge_task_id, judge_vendor=judge.get("vendor"), judge_model=judge.get("label"),
+                              judge_cross_vendor=judge["cross_vendor"], strict_cross_vendor=bool(strict_cross_vendor),
+                              panel_source=panel["source"], **(admitted.evidence if admitted else {}))
+                records = []
+                if canon_target == "define":
+                    board_key = hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
+                    accepted = dict(repo=slug, repository=full_repo, title=short_title, request=request_text,
+                                    mode="feature", board=board_key, kind="define_arena", arena_id=arena_id,
+                                    card_id=judge_task_id)
+                    records.append(New("request.accepted", "orchestrator", accepted))
+                records.append(New("observation.recorded", "orchestrator", roster))
+                append(workstream, lambda _: records)
             committed = True
-            judge_task_id = judge_info["task_id"]
             # Notify subscriptions open their own (non-nestable) write transaction, so they run
             # after the cards are committed; a failed subscription only reports subscribed=false.
             all_subscribed = subscribe_arena_tasks(
@@ -385,28 +403,6 @@ def spawn_arena(
             shutil.rmtree(arena_dir, ignore_errors=True)
         raise
 
-    record_transition(
-        "spawn_arena",
-        workstream=workstream,
-        repo_slug=slug,
-        phase=canon_target,
-        card_id=judge_task_id or candidates[0]["task_id"],
-        why=f"Arena {arena_id} ({canon_target}) across {', '.join(panel['vendors'])}: {short_title}",
-        evidence={
-            "arena_id": arena_id,
-            "target": canon_target,
-            "candidates": [{k: c.get(k) for k in ("slot", "vendor", "model", "task_id")} for c in candidates],
-            "candidate_task_ids": [c["task_id"] for c in candidates],
-            "judge_task_id": judge_task_id,
-            "judge_vendor": judge.get("vendor"),
-            "judge_model": judge.get("label"),
-            "judge_cross_vendor": judge["cross_vendor"],
-            "strict_cross_vendor": bool(strict_cross_vendor),
-            "panel_source": panel["source"],
-            **(admitted.evidence if admitted else {}),
-        },
-        result="spawned",
-    )
     _notify_spawned({
         "repo_slug": slug, "workstream": workstream, "new_workstream": not str(workstream_arg or "").strip(),
         "target": canon_target, "title": short_title, "request": request_text,
@@ -541,9 +537,9 @@ def _evaluate_manifest_state(
     return state
 
 
-def _admit_judge(manifest: dict[str, Any], repo: dict[str, Any], workstream: str) -> Optional[AdmittedDesign]:
+def _admit_judge(manifest: dict[str, Any], repo: dict[str, Any], workstream: str, board: Optional[str]) -> Optional[AdmittedDesign]:
     """The approved plan a new Design judge is bound to (``None`` under ``auto``): the one its candidates designed."""
-    admitted = admit_design_cards(repo, workstream)
+    admitted = admit_design_cards(repo, workstream, board)
     if admitted is not None and manifest.get("plan_version") != admitted.version:
         raise ValueError("No Design judge was created: the candidates of this Arena were not made for the plan the owner "
                          "approved. Start a new Design Arena.")
@@ -556,6 +552,21 @@ def _judge_canonical(manifest: dict[str, Any], workstream: str, admitted: Option
     if canonical == manifest.get("canonical"):
         return {}
     return {"canonical": canonical, "canonical_baseline": _canonical_baseline(canonical_artifact_path(workstream, "design", canonical))}
+
+
+def _bind_judge(target: str, stream: str, aid: str, judge_id: str, judge: dict[str, Any], strict: bool) -> None:
+    from ... import ledger
+    from ...ledger.plans import governing_plan
+
+    def bind(events: list[ledger.Event]) -> list[ledger.New]:
+        current = governing_plan(events).request
+        if not current or current.data.get("arena_id") != aid:
+            raise ValueError("A newer plan was requested.")
+        facts = dict(kind="arena_judge", card_id=judge_id, judge_model=judge["label"], strict_cross_vendor=strict)
+        return [ledger.New("observation.recorded", "system", facts, cause=current.id)]
+
+    if target == "define":
+        ledger.append(stream, bind)
 
 
 def _spawn_judge_card_txn(
@@ -585,7 +596,7 @@ def _spawn_judge_card_txn(
     try:
         with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock(), open_board(board) as conn:
             if target == "design" and find_idempotent_task(resolve_kanban_db_path(board), judge_key) is None:
-                admitted = _admit_judge(manifest, repo, arena_workstream)
+                admitted = _admit_judge(manifest, repo, arena_workstream, board)
             # The manifest write happens inside the judge card's transaction so a failed write
             # rolls the card back: kanban.db and manifest.json must never diverge.
             with board_txn(conn):
@@ -619,6 +630,7 @@ def _spawn_judge_card_txn(
                         **(_judge_canonical(manifest, arena_workstream, admitted) if target == "design" else {}),
                     }
                     _write_json_atomic(manifest_path, updated_manifest)
+                    _bind_judge(target, arena_workstream, aid, judge_id, judge, effective_strict)
             committed = True
             created = existing is None
             if created:
@@ -686,26 +698,13 @@ def _maybe_spawn_deferred_judge(
             "spawned": False,
             "advisories": [f"Judge card {judge_id} already exists; not spawning another."],
         }
-    record_transition(
-        "spawn_arena_judge",
-        workstream=arena_workstream,
-        repo_slug=str(repo["slug"]),
-        phase=target,
-        card_id=judge_id,
-        why=f"Arena {aid} judge spawned on demand",
-        evidence={
-            "arena_id": aid,
-            "judge_task_id": judge_id,
-            "candidate_task_ids": ids,
-            "judge_vendor": judge.get("vendor"),
-            "judge_model": judge.get("label"),
-            "judge_source": judge.get("source"),
-            "judge_cross_vendor": judge["cross_vendor"],
-            "strict_cross_vendor": effective_strict,
-            **(admitted.evidence if admitted else {}),
-        },
-        result="spawned",
-    )
+    # Define already bound the judge to its accepted request inside the transaction.
+    if target != "define":
+        facts = dict(kind="arena_judge_started", arena_id=aid, repo=repo["slug"], target=target, judge_task_id=judge_id,
+                     candidate_task_ids=ids, judge_vendor=judge.get("vendor"), judge_model=judge.get("label"),
+                     judge_cross_vendor=judge["cross_vendor"], strict_cross_vendor=effective_strict,
+                     **(admitted.evidence if admitted else {}))
+        append(arena_workstream, lambda _: [New("observation.recorded", "orchestrator", facts)])
     _notify_spawned({
         "repo_slug": str(repo["slug"]), "workstream": arena_workstream, "new_workstream": False, "target": target,
         "title": str(manifest.get("title") or "arena"), "request": str(manifest.get("request") or ""),

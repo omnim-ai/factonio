@@ -1,10 +1,4 @@
-"""`GET /v2/trail` keyset decision ledger: one `trail.db` read snapshot -> a page of classified rows plus facets.
-
-Pure core (zero I/O): the opaque ``{"v": 1, "ts", "id"}`` cursor codec, query parsing, row classification (`kind`,
-taxonomy, flags), preset / search predicates, facets and host-path redaction. Thin shell: `load_ledger` and
-`load_item` open `trail.db` ``mode=ro`` and read every row, the supersession map and the `trail --audit` flags inside
-one `read_trail_snapshot`, so ``total_count``, ``facets`` and the page always describe the same revision.
-"""
+"""One event history feeds the page, its facets, flags and deep links."""
 
 from __future__ import annotations
 
@@ -15,26 +9,27 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
-from ..config.config import get_root_hermes_home_path
-from ..foundation.store_kanban import chunked_in_query
+from ..config.config import get_root_hermes_home_path, in_worker_context
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (
     HOLDOUT_REDACTED, MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference, scrub_host_paths, scrub_public,
 )
 from ..harness.public_evidence import public_receipt
-from ..trail.audit import audit_trail_on_conn, findings_stored_under, is_non_enacting_kind
-from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
-from .. import trail
-from . import memo, taxonomy
-from .assignments import with_assignments
+from ..trail.audit import event_flags, is_non_enacting_kind
+from ..trail.history import Histories, history_rows
+from .. import ledger as events, trail
+from ..ledger.questions import Question, questions
+from . import taxonomy
+from .assignments import recorded_rounds, with_assignments
 from .evidence import finding_resolution
-from .intervention_reads import saved_answer_ids
-from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
+from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, read_failure
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 1024
@@ -47,8 +42,6 @@ REPO_SCOPES: tuple[str, ...] = ("all", "registered", "other")
 QUERY_PARAMS: tuple[str, ...] = ("limit", "before", "preset", "since", "until", "repo", "repo_scope", "workstream", "q",
                                  "unit")
 DECISION_KINDS: tuple[str, ...] = ("note", "correction", "override")
-# Legacy rows written before `evidence.decision_kind` existed that still belong to the `overrides` preset.
-LEGACY_OVERRIDE_CODES = frozenset({"accept_risk", "countersign_rejection", "escaped_regression"})
 PATH_REDACTED = "[path]"
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
@@ -56,7 +49,7 @@ _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DATETIME_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})?"
 )
-_OVERRIDE_CODE_RE = re.compile(r"override_[a-z0-9][a-z0-9_]{0,63}")
+_OVERRIDE_CODE_RE = re.compile(r"override_[a-z0-9][a-z0-9_.]{0,63}")  # also of a row whose own code has a dot
 _FOLD_RE = re.compile(r"[\s_-]+")
 _GENERIC_PATH_PREFIXES = ("/home/", "/Users/", "/root/", "~/")
 _PATH_TAIL = r"[^\s\"'<>`,;)]*"
@@ -199,22 +192,16 @@ def decision_kind(code: Any, evidence: Any) -> str:
     if is_non_enacting_kind(code, evidence):
         return str(evidence["decision_kind"])
     kind = evidence.get("decision_kind") if isinstance(evidence, Mapping) else None
+    if code == "decision.made" and isinstance(evidence, Mapping) and evidence.get("option") == "accept_review":
+        return "override"
     if kind == "override" and is_override_code(str(code or "").strip().lower()):
         return "override"
     return "decision"
 
 
-def _is_override(kind: str, code: Any) -> bool:
-    if kind != "decision":
-        return kind == "override"
-    canonical = taxonomy.canonical_code(str(code or ""))
-    return canonical.startswith(taxonomy.OVERRIDE_PREFIX) or canonical in LEGACY_OVERRIDE_CODES
-
-
 def is_override_row(code: Any, evidence: Any) -> bool:
-    """The `overrides` preset (and what a correction may not supersede): an ``override`` kind, or a legacy row whose
-    canonical code starts ``override_`` or is `LEGACY_OVERRIDE_CODES`."""
-    return _is_override(decision_kind(code, evidence), code)
+    """Only a recorded override, not a note with a suggestive name."""
+    return decision_kind(code, evidence) == "override"
 
 
 def _opt(value: Any) -> Optional[str]:
@@ -240,21 +227,22 @@ def classify_row(code: str, actor: str, evidence: Mapping[str, Any]) -> tuple[st
 
 
 def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], registered: Iterable[str],
-               flags: Mapping[str, Iterable[str]], saved: Collection[str] = ()) -> dict[str, Any]:
-    """One ledger item of a `row_to_dict` row (evidence host paths dropped; see `redact_host_paths` for the rest).
-    ``saved``: `saved_answer_ids`; any other ``worker_answer`` row is served as an unconfirmed attempt."""
+               flags: Mapping[str, Iterable[str]]) -> dict[str, Any]:
+    """One ledger item of a `row_to_dict` row (evidence host paths dropped; see `redact_host_paths` for the rest)."""
     code, actor = str(row.get("decision") or ""), str(row.get("actor") or "")
     raw_evidence = row.get("evidence")
     evidence: dict[str, Any] = dict(raw_evidence) if isinstance(raw_evidence, Mapping) else {}
     evidence = public_receipt(evidence) if code in MECHANICAL_VERIFY_DECISIONS else evidence
     kind, cls = classify_row(code, actor, evidence)
-    label, result = cls.label, _opt(row.get("result"))
-    if cls.canonical_code == "worker_answer":
-        label, result = taxonomy.answer_outcome(str(row["id"]) in saved)
+    if row.get("type") == "note.recorded" and kind == "decision":
+        kind = "correction" if row.get("supersedes_id") else "note"
+        if cls.importance == "attention":
+            cls = cls._replace(importance="key")
+    label, result = row.get("label") or cls.label, _opt(row.get("result"))
     result_label, result_tone = taxonomy.classify_result(result)
     repo, kinds = _opt(row.get("repo_slug")), sorted(set(flags.get(str(row["id"]), ())))
     successors = list(superseded_by)
-    resolution = finding_resolution(flagged=bool(kinds), is_override=_is_override(kind, code),
+    resolution = finding_resolution(flagged=bool(kinds), is_override=kind == "override",
                                     is_reserved=code.strip().lower() in trail.RESERVED_SYSTEM_DECISIONS)
     return {
         "id": str(row["id"]), "ts": str(row.get("ts") or ""), "ts_ms": ts_ms(row.get("ts")), "code": code,
@@ -278,17 +266,17 @@ def fold(text: Any) -> str:
 def search_fields(item: Mapping[str, Any]) -> list[str]:
     """What ``q`` matches: raw / canonical code, its aliases, taxonomy and humanized labels, kind, result, why, ids."""
     canonical = str(item["canonical_code"])
-    return [item["code"], canonical, *_ALIASES.get(canonical, ()), item["label"], taxonomy.humanize(canonical),
+    return [item["code"], canonical, *_ALIASES.get(canonical, ()), item["label"], taxonomy.classify(canonical).label, taxonomy.humanize(canonical),
             item["kind"], item["result"], item["result_label"], item["why"], item["workstream"], item["repo"],
             item["card_id"], item["id"], item["actor"]]
 
 
 _PRESET_TESTS: dict[str, Callable[[Mapping[str, Any]], bool]] = {
     "mine": lambda item: item["actor_kind"] == "human",
-    "human": lambda item: item["category"] == "human",
+    "human": lambda item: item["code"] == "decision.made" and item["actor"] == "owner",
     "merges": lambda item: item["canonical_code"] == "land_change",
     FLAGGED_PRESET: lambda item: bool(item["flagged"]),
-    "overrides": lambda item: _is_override(item["kind"], item["code"]),
+    "overrides": lambda item: item["kind"] == "override",
 }
 
 
@@ -424,123 +412,376 @@ def path_prefixes(registered: Mapping[str, Mapping[str, Any]]) -> list[str]:
     return found
 
 
-def _kinds(findings: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
-    flags: dict[str, set[str]] = {}
-    for finding in findings:
-        flags.setdefault(str(finding["decision_id"]), set()).add(str(finding["kind"]))
-    return {k: sorted(v) for k, v in flags.items()}
-
-
-def _audit_flags(conn: sqlite3.Connection) -> dict[str, list[str]]:
-    """``{decision_id: finding kinds}`` of the current `trail --audit`, memoized per store revision."""
-    max_rowid = trail_max_rowid(conn)
-    version = (max_rowid, conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], trail_anchor(conn, max_rowid))
-
-    def compute() -> dict[str, list[str]]:
-        return _kinds(audit_trail_on_conn(conn)["findings"])
-
-    return memo.get_or_compute(("ledger_flags", _store_identity()), version, compute)
-
-
-def _store_identity() -> str:
-    path = trail.trail_db_path()
+def _items(histories: Histories, registered: Mapping[str, Mapping[str, Any]], preset: str = "all") -> list[Keyed]:
+    public = redactor(path_prefixes(registered))
+    out = []
     try:
-        st = os.stat(path)
-    except OSError:
-        return str(path)
-    return f"{path}:{st.st_dev}:{st.st_ino}"
-
-
-def _superseded_map(conn: sqlite3.Connection) -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {}
-    for r in conn.execute("SELECT id, supersedes_id FROM decisions WHERE supersedes_id IS NOT NULL "
-                          "ORDER BY ts ASC, rowid ASC"):
-        out.setdefault(str(r["supersedes_id"]), []).append(str(r["id"]))
-    return out
-
-
-def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: Mapping[str, list[str]],
-           registered: frozenset[str], flags: Mapping[str, list[str]],
-           public: Callable[[Any], Any], preset: str = "all") -> Iterable[Keyed]:
-    """Keyed public items (barrier-scrubbed, then `redactor`): filters, search and facets only ever see public text.
-    Rows that provably cannot pass ``preset`` (`may_match_preset`) are dropped before redaction."""
-    saved = saved_answer_ids(conn)
-    for raw in conn.execute(sql, params):
-        row = row_to_dict(raw)
-        item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags, saved=saved)
-        if may_match_preset(item, preset):
-            yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
-
-
-def _own_flags(conn: sqlite3.Connection, workstream: str) -> dict[str, list[str]]:
-    """`_audit_flags` of every row that can be served under ``workstream``: those that store it, and those under a name
-    only redaction can turn into it (`_prefilter`)."""
-    col = trail.workstream_column(conn, "decisions")
-    names = (  # one index step per distinct name, however many rows each has; selected in SQL, so none is decoded or bound
-        f"WITH RECURSIVE names(name) AS (SELECT min({col}) FROM decisions UNION ALL SELECT (SELECT min({col}) FROM decisions "
-        f"WHERE {col} > names.name) FROM names WHERE names.name IS NOT NULL) SELECT name FROM names WHERE name <> '' AND {_may_be('name')}")
-    return _kinds(findings_stored_under(conn, names, (workstream,)))
+        flags = event_flags(histories)
+        if preset == FLAGGED_PRESET:
+            if not flags:
+                return []
+            histories = {n: h for n, h in histories.items() if any(e.id in flags for e in h)}
+        for row in history_rows(histories):
+            item = build_item(row, superseded_by=row["superseded_by"], registered=registered, flags=flags)
+            if may_match_preset(item, preset):
+                out.append(((row["ts"], row["id"]), dict(public(scrub_public(item)))))
+    except (sqlite3.Error, OSError, events.LedgerUnavailable) as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    return sorted(out, reverse=True)
 
 
 def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapping[str, Any]],
-               workstream: Optional[str] = None) -> list[dict[str, Any]]:
-    """Every row with a current `trail --audit` finding (oldest first) as a public ledger item plus its raw
-    ``phase``, ``is_override`` (`is_override_row`) and ``is_reserved`` (a `trail.RESERVED_SYSTEM_DECISIONS` code),
-    read over the caller's lent `trail.db` connection inside its read snapshot (an absent store or table is ``[]``;
-    any ``sqlite3.Error`` propagates). With ``workstream`` the same rows of that one alone (and any row whose stored name
-    needs redaction), read without the rest of the Trail: never a stand-in for every row."""
-    if conn is None or not has_table(conn, "decisions"):
-        return []
-    present = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)")}
-    if not {c for c in COLUMNS if c != "workstream"} | {trail.workstream_column(conn, "decisions")} <= present:
-        raise sqlite3.DatabaseError("trail.db decisions lacks a column the audit reads")
-    flags = _audit_flags(conn) if workstream is None else _own_flags(conn, workstream)
-    if not flags:
-        return []
-    public, slugs, saved = redactor(path_prefixes(registered)), frozenset(registered), saved_answer_ids(conn)
-    out = []
-    for raw in chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})", sorted(flags)):
-        row = row_to_dict(raw)
-        item = dict(public(scrub_public(build_item(row, superseded_by=[], registered=slugs, flags=flags, saved=saved))))
-        out.append({**item, "phase": _opt(row.get("phase")),
-                    "is_override": is_override_row(row["decision"], row["evidence"]),
-                    "is_reserved": str(row["decision"] or "").strip().lower() in trail.RESERVED_SYSTEM_DECISIONS})
-    return sorted(out, key=lambda i: (i["ts"], i["id"]))
+               workstream: Optional[str] = None, histories: Histories | None = None) -> list[dict[str, Any]]:
+    source = plan_histories() if histories is None else histories
+    if workstream:
+        source = {workstream: source.get(workstream, [])}
+    return [dict(i, is_override=is_override_row(i["code"], i["evidence"]), is_reserved=True)
+            for _, i in reversed(_items(source, registered, FLAGGED_PRESET))]
 
 
-def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Optional[dict[str, int]]:
-    """``{workstream: n}`` for ``names``: its `GET /v2/trail?workstream=&preset=human` rows that no row supersedes,
-    read in one bounded query over the caller's lent `trail.db` connection inside its read snapshot (``None`` without
-    a store; ``0`` each without a ``decisions`` table; any ``sqlite3.Error`` propagates)."""
-    if conn is None:
-        return None
-    out = dict.fromkeys(names, 0)
-    if not out or not has_table(conn, "decisions"):
-        return out
-    col = trail.workstream_column(conn, "decisions")
-    plain: dict[tuple[str, str], bool] = {}  # ``(code, actor)`` -> human, for rows without ``decision_kind``
-    sql = (f"SELECT d.{col} AS workstream, d.decision, d.actor, d.evidence_json FROM decisions d "
-           f"WHERE d.{col} IN ({{placeholders}}) AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id)")
-    for workstream, decision, actor, evidence_json in chunked_in_query(conn, sql, list(out)):
-        # Only a top-level ``decision_kind`` evidence key affects `classify_row`: JSON text that cannot spell that
-        # key (not even through a ``\u`` escape) is never decoded, and its row classifies by code and actor alone.
-        code, who = str(decision or ""), str(actor or "")
-        if isinstance(evidence_json, str) and "decision_kind" not in evidence_json and "\\u" not in evidence_json:
-            if (code, who) not in plain:
-                plain[(code, who)] = classify_row(code, who, {})[1].category == "human"
-            human = plain[(code, who)]
-        else:
-            human = classify_row(code, who, decode_evidence(evidence_json))[1].category == "human"
-        if human:
-            out[str(workstream)] += 1
-    return out
+def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict[str, int]:
+    histories = events.histories("decision.made")
+    return {n: sum(e.type == "decision.made" and e.actor == "owner" for e in histories.get(n, [])) for n in names}
 
 
-_ORDER = " ORDER BY ts DESC, id DESC"
+PAGE_EVENTS = tuple(events.TYPES)
+# Only list reports opt in. A writer, even in the same process, still reads the complete ledger.
+unreadable: ContextVar[tuple[str, ...]] = ContextVar("unreadable", default=())
 
 
-def _empty() -> dict[str, Any]:
-    return {"items": [], "next_cursor": None, "has_more": False, "total_count": 0, "facets": facets([])}
+def report_histories() -> tuple[dict[str, list[events.Event]], tuple[str, ...]]:
+    from ..ledger import checks
+    from ..ledger.questions import questions
+    damaged: set[str] = set()
+    histories = events.histories(PAGE_EVENTS, damaged=damaged)
+    # Valid JSON need not be a valid question or check. Misdirected votes remain inconclusive.
+    for name, history in histories.items():
+        try:
+            if any(not e.data for e in history):
+                damaged.add(name)
+                continue
+            questions(history)
+            checks.runs(history)
+        except (events.LedgerUnavailable, KeyError, TypeError, ValueError, IndexError, AttributeError):
+            damaged.add(name)
+    for name in damaged:
+        histories.pop(name, None)
+    return histories, tuple(sorted(damaged))
+
+
+@contextmanager
+def readable_histories(workstream: str) -> Iterator[None]:
+    """Read one Workstream as its page does: a damaged record of another one does not stop it. Its own, or a shared one, does."""
+    from ..ledger.store import page_histories
+
+    try:
+        with events.page_snapshot():
+            histories, damaged = report_histories()
+            for name in damaged:
+                if name == workstream or name == "factory" or name.startswith("repo:"):
+                    from ..ledger.events import check_stream
+                    try:
+                        check_stream(name)
+                    except ValueError:
+                        name = "an unknown Workstream"
+                    raise StoreUnavailableError(f"Factonio cannot read the record for {name}. Check your ledger backups before restoring one.")
+            token = unreadable.set(damaged)
+            try:
+                with page_histories(PAGE_EVENTS, histories):
+                    yield
+            finally:
+                unreadable.reset(token)
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+
+
+def plan_histories(only: str | None = None, *, damaged: set[str] | None = None) -> dict[str, list[events.Event]]:
+    try:
+        if not only:
+            return events.histories(PAGE_EVENTS, damaged=damaged)
+        from ..ledger import checks
+
+        history = events.read(only)
+        # Approval of commands is shared by the Repository, even for a single Workstream's page.
+        repos = {f"repo:{r.data['slug']}" for r in checks.runs(history) if r.data["receipt"].get("owner_check") == "commands"}
+        return {only: history, **{repo: events.read(repo) for repo in repos}}
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+
+
+def view_anchors(names: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:
+    try:
+        if unreadable.get():
+            # The normal SQL anchor inspects JSON even in the streams excluded from this report.
+            shared = f"partial:{events.latest_id()}:{unreadable.get()}"
+            return shared, dict.fromkeys(names, shared)
+        return events.view_anchors(names)
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+
+
+def inbox_histories(only: str | None) -> tuple[dict[str, list[events.Event]], set[str]]:
+    """The plan reader also needs questions, before it can even list Workstreams."""
+    damaged: set[str] = set()
+    histories = plan_histories(only, damaged=damaged)
+    for name, history in histories.items():
+        try:
+            questions(history)
+        except events.LedgerUnavailable:
+            if only:  # an owner command asking for one count must not see a guessed zero
+                raise
+            damaged.add(name)
+    return {name: h for name, h in histories.items() if name not in damaged}, damaged
+
+
+def read_questions() -> list[Question]:
+    from ..ledger.questions import all_questions
+
+    try:
+        return all_questions()
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+
+
+def _check_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
+    data = q.asked.data
+    target = next(t for t in (data["target"], *q.waiting) if t["workstream"] == detail["workstream"])
+    ref = {"kind": data["kind"], "stream": q.asked.stream, "card_id": target["card_id"]}
+    keys = {key for key, stamp, repo in facts["unit_identities"] if (stamp, repo) == (target["unit"], data["repo"])}
+    branch_key = f"local:{target['branch']}" if target["branch"] else None
+    matches = [u for u in detail["units"] if u["key"] == branch_key or target["card_id"] and any(
+        c["id"] == target["card_id"] for r in u["rounds"] for c in r["cards"])]
+    if not matches:
+        matches = [u for u in detail["units"] if u["key"] in keys]
+    if len(matches) == 1:
+        unit = matches[0]
+        ref.update(unit_key=unit["key"], unit_title=unit["title"])
+        builds = [c["id"] for r in unit["rounds"] for c in r["cards"] if c["phase"] == "build"]
+        if not ref["card_id"] and len(builds) == 1:
+            ref["card_id"] = builds[0]
+    return ref
+
+
+def _review_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
+    data = q.asked.data
+    target = data["facts"]
+    card = target["card_id"]
+    unit = next((key for key, stamp, repo in facts["unit_identities"]
+                 if target.get("unit") and (stamp, repo) == (target["unit"], data["repo"])), None)
+    return {"kind": data["kind"], "card_id": card, "unit_key": unit, "held": target.get("held"),
+            "unit_title": detail["title"] if data["kind"] == "plan" else next(
+                (c["title"] for c in detail["framing_cards"] if c["id"] == card), None)}
+
+
+_ENDED = {"accept_review": "Accepted by the owner · {at} UTC.",
+          "leave_review": "Left by the owner · {at} UTC. Not accepted. Landing remains blocked."}
+
+
+def _short(note: str) -> str:
+    return re.sub(r"[a-fA-F0-9]{40,64}", lambda m: m[0][:8], note)
+
+
+def _rejection_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any], answers: Mapping[str, Any]) -> dict[str, Any]:
+    data = q.asked.data
+    f = data["facts"]
+    changes = facts["review_changes"]
+    # A merged Unit no longer lists its specialists' Cards, but it is still the one with this change.
+    own = f"pr:{f['repository']}#{f['change_id']}".lower()
+    key = facts["review_units"].get(f["card_id"]) or next((k for k in changes if k.lower() == own), None)
+    change = changes.get(key) or {}
+    state = change.get("state")
+    retry = facts["pending_builds"].get(q.end.data.get("successor")) if q.end else None
+    message = None
+    if type(f["change_id"]) is int and change.get("change_id") == f["change_id"]:
+        name = f"Change #{f['change_id']}"
+        if state in ("merged", "closed"):
+            message = f"{name} was {state} on the forge."
+        elif state == "unknown" and not retry and not f["after"]:
+            message = f"{name} is not confirmed open on the forge yet; a refresh re-checks it."
+    number = next((r["index"] for u in detail["units"] if u["key"] == key for r in u["rounds"]
+                   if any(c["id"] == f["card_id"] for c in r["cards"])), 1)
+    answer = answers.get(q.asked.cause or "") if f["after"] else None
+    said = f"{_ENDED[f['after']].format(at=answer.at[:16].replace('T', ' '))} {_short(answer.data['note'])}".strip() if answer else None
+    return {"kind": data["kind"], "said": said, "failing": " · ".join([f["failing"], *([f"Round {number}"] if number > 1 else [])]) if f.get("failing") else None,
+            "card_id": f["card_id"], "unit_key": key, "quiet": bool(f["after"] or q.end or message or facts["closed"]),
+            "maintenance": message, "settled": state in ("merged", "closed") or facts["closed"], "retrying": retry,
+            "review_reason": f.get("review_reason"),
+            "slug": data["repo"], "change_id": f["change_id"]}
+
+
+def _question_target(q: Question, detail: Mapping[str, Any], facts: Mapping[str, Any], answers: Mapping[str, Any]) -> dict[str, Any]:
+    data = q.asked.data
+    if "target" in data:
+        return _check_target(q, detail, facts)
+    if data["kind"] in ("plan", "design"):
+        return _review_target(q, detail, facts)
+    if data["kind"] in ("worker_question", "merge_only"):
+        target = data["facts"]
+        card = target["card_id"]
+        unit = next((u for u in detail["units"] if any(c["id"] == card for r in u["rounds"] for c in r["cards"])), None)
+        return {"kind": data["kind"], "card_id": card, "unit_key": unit["key"] if unit else None,
+                "request_key": target.get("key")}
+    if data["kind"] == "review_rejected":
+        return _rejection_target(q, detail, facts, answers)
+    if data["kind"] not in ("retry_limit", "promise_change"):
+        return {"kind": data["kind"]}
+    target = data["facts"]
+    ref = {"kind": data["kind"], "card_id": target["card_id"]}
+    # The Card binding wins even when several deliveries share a Unit stamp.
+    matches = []
+    for unit in detail["units"]:
+        step = unit["retry_limit"] or {}
+        assessment = (step.get("assessment") or {}).get("card") or {}
+        if target["card_id"] in (assessment.get("id"), (step.get("amendment") or {}).get("id")):
+            matches.append(unit)
+    if not matches and data["kind"] == "promise_change":
+        keys = {key for key, stamp, repo in facts["unit_identities"] if (stamp, repo) == (target["unit"], data["repo"])}
+        matches = [u for u in detail["units"] if u["key"] in keys]
+    if len(matches) == 1:
+        ref.update(unit_key=matches[0]["key"], unit_title=matches[0]["title"])
+    return ref
+
+
+def _forge_replies() -> Iterator[dict[str, Any]]:
+    """What GitHub last said about each landing that it did not carry out."""
+    for stream, history in events.histories("action.requested").items():
+        seen = set()
+        for request, end in events.attempts(history, "land"):  # newest first, including a new attempt after a refusal
+            data = request.data
+            target = data.get("slug"), data.get("change_id")
+            if target in seen:
+                continue
+            seen.add(target)
+            result: dict[str, Any] = end.data.get("result", {}) if end else next((e.data["progress"] for e in reversed(history)
+                if e.cause == request.id and e.data.get("kind") == "waiting"), {})
+            if "forge_message" in result:
+                yield dict(id=request.id, workstream=stream, at=(end or request).at, title=f"Landing Change #{target[1]}",
+                           sentence=result["error"], repo=target[0], card_id=data.get("card_id"), unit=None, branch=data.get("branch"),
+                           checking=end is None, refused=(target[1], data.get("head")) if end else None)
+
+
+def _still_refused(delay: Mapping[str, Any], cached: Mapping[Any, Any]) -> bool:
+    """A refusal is news only while the same commit of that Change is open and its Workstream is in use."""
+    detail = cached.get(delay["workstream"], ({},))[0]
+    changes = [u["change"] or {} for u in detail.get("units", ())]
+    return any((c.get("change_id"), c.get("head_sha")) == delay["refused"] and c.get("state") not in ("merged", "closed") for c in changes)
+
+
+def _delays(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> list[dict[str, Any]]:
+    loose = []
+    try:
+        pending = {item["id"]: item for item in events.delayed()}
+        pending.update({r["id"]: r for r in _forge_replies() if not r["refused"] or _still_refused(r, cached)})
+        for delay in pending.values():
+            name = delay["workstream"]
+            if name not in cached:
+                loose.append(delay)
+                continue
+            detail, facts = cached[name]
+            keys = {key for key, stamp, repo in facts["unit_identities"] if delay["unit"] and
+                    (stamp, repo) == (delay["unit"], delay["repo"])}
+            matches = [u for u in detail["units"] if u["key"] in keys or u["key"] == f"local:{delay['branch']}"
+                       or delay["card_id"] and any(c["id"] == delay["card_id"] for r in u["rounds"] for c in r["cards"])]
+            delay["unit_key"] = matches[0]["key"] if len(matches) == 1 else None
+            status = {} if delay.get("checking") else {**waiting, "needs_you_count": detail["needs_you_count"] + 1}
+            cached[name] = ({**detail, **status},
+                            {**facts, "stuck": [*facts.get("stuck", ()), delay]})
+            versions[name] = (versions[name], delay["id"])
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+    return loose
+
+
+def _worker_replies(questions: list[Question], facts: dict[str, Any]) -> list[dict[str, Any]]:
+    from .interventions import bind, block_key
+
+    amendments = {q.asked.data["facts"]["card_id"] for q in questions
+                  if q.asked.data["kind"] == "promise_change" and q.end is None}
+    workers = {q.asked.data["facts"]["key"]: q for q in questions
+               if q.asked.data["kind"] == "worker_question" and (not q.end or q.end.type == "decision.made")}
+    replies = []
+    for r in facts["reply"]:
+        if r["card_id"] in amendments:
+            continue
+        block = r.get("block") or {}
+        event = block.get("event")
+        if event and workers:
+            key = block_key(r["card_id"], event, bind(event, block.get("rows", ())))
+            if key in workers:
+                r = dict(r, worker=workers[key].view())
+        replies.append(r)
+    return replies
+
+
+def _show_acceptance(units: list[dict[str, Any]], questions: list[Question]) -> list[dict[str, Any]]:
+    # Only the matching review reader can say which answer still counts for this Unit.
+    notes = {}
+    for q in questions:
+        end = q.end
+        if end and end.type == "decision.made" and end.data.get("option") == "accept_review":
+            notes[end.id] = f"Accepted by the owner · {end.at[:16].replace('T', ' ')} UTC\n{_short(end.data['note'])}"
+    shown = []
+    for unit in units:
+        refs = (("AI review", (unit.get("countersign") or {}).get("id")),
+                ("Specialist review", (unit.get("specialist_review") or {}).get("countersign_id")))
+        text = "\n".join(f"{what} · {notes[key]}" for what, key in refs if key in notes)
+        shown.append(dict(unit, review_acceptance=text) if text else unit)
+    return shown
+
+
+def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Overlay questions on copies, never the persisted views. Return actions without a live view."""
+    # The board alone may still name the unreadable Workstream. Never show that as an empty view.
+    for name in unreadable.get():
+        cached.pop(name, None)
+        versions.pop(name, None)
+    by_stream: dict[str, list[Question]] = {}
+    for q in read_questions():
+        targets = (q.asked.data.get("target", {"workstream": q.asked.stream}), *q.waiting)
+        for stream in {t["workstream"] for t in targets}:
+            by_stream.setdefault(stream, []).append(q)
+    for name in by_stream.keys() & cached.keys():
+        detail, facts = cached[name]
+        # A Retry can still be running when a new review replaces the findings it was handling.
+        latest = {(f["slug"], f["unit"], f["scope"], f["change_id"]): q.asked.id for q in by_stream[name]
+                  if q.asked.data["kind"] == "review_rejected" for f in [q.asked.data["facts"]]}
+        handled = set(latest.values())
+        answers = {q.end.id: q.end for q in by_stream[name] if q.end and q.end.type == "decision.made"}
+        opened = [{**q.terms(), **_question_target(q, detail, facts, answers), "worker_context": in_worker_context(),
+                   "id": q.asked.id, "digest": q.asked.data["digest"], "at": q.asked.at,
+                   "repository": q.asked.data.get("target", {}).get("repository") or
+                   q.asked.data.get("facts", {}).get("repository") or detail["repo"]}
+                  for q in by_stream[name] if (not facts["closed"] or q.asked.id in handled) and (not q.end or (
+                      q.asked.id in handled and q.end.type == "decision.withdrawn"
+                      and q.end.data.get("successor") in facts.get("pending_builds", ())))]
+        changes: dict[str, Any] = {"units": _show_acceptance(detail["units"], by_stream[name])} if latest else {}
+        if not facts["closed"] and facts["reply"]:
+            replies = _worker_replies(by_stream[name], facts)
+            changes["needs_you_count"] = detail["needs_you_count"] - len(facts["reply"]) + sum("worker" not in r for r in replies)
+            facts = {**facts, "reply": replies}
+        if needed := sum(not q.get("quiet") for q in opened):
+            changes.update(waiting, needs_you_count=changes.get("needs_you_count", detail["needs_you_count"]) + needed)
+            pending = {q["card_id"] for q in opened if q["kind"] in ("plan", "design")}
+            if pending:
+                changes["framing"] = dict(detail["framing"])
+                changes["framing_cards"] = [dict(c, display_status="awaiting") if c["id"] in pending else c
+                                            for c in detail["framing_cards"]]
+                from .framing import latest_view
+                steps = []
+                for step in detail["framing_steps"]:
+                    phase = step["phase"]
+                    waiting_card = next((c for c in reversed(changes["framing_cards"]) if c["id"] in pending
+                                         and c["phase"] == phase), None)
+                    if waiting_card and changes["framing"][phase] not in ("needs_input", "attention"):
+                        changes["framing"][phase] = "awaiting"
+                        step = dict(step, status="awaiting", latest=latest_view(waiting_card))
+                    steps.append(step)
+                changes["framing_steps"] = steps
+        cached[name] = ({**detail, **changes}, {**facts, "questions": opened})
+        versions[name] = (versions[name], tuple((q.end or q.asked).id for q in by_stream[name]))
+    return _delays(cached, versions, waiting)
 
 
 def _resolve_repo(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]]) -> LedgerQuery:
@@ -553,51 +794,27 @@ def _resolve_repo(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]
     return query
 
 
-_SQL_SLUG_RE = re.compile(r"[A-Za-z0-9._-]+")
-
-
-def _may_be(column: str) -> str:
-    """The SQL condition that ``column`` can publish as the slug bound to its one parameter (see `_prefilter`)."""
-    return (f"({column} = ? OR typeof({column}) <> 'text' OR {column} GLOB '*[^A-Za-z0-9._-]*'"
-            f" OR length(CAST({column} AS BLOB)) <> length({column}))")
-
-
-def _prefilter(query: LedgerQuery, col: str) -> tuple[str, tuple[str, ...]]:
-    """``(sql_where, params)``: a superset of the ``workstream`` / ``repo`` filters of `matches` (which stays
-    authoritative). A stored text made only of ``[A-Za-z0-9._-]`` publishes as itself or with a bracketed placeholder,
-    so a slug-shaped filter value can only match a row that stores it exactly or that holds any other character
-    (controls, ``/``, ``~``, spaces, non-ASCII, NUL, which ``GLOB`` cannot see past) or a non-text value. ``unit`` is
-    never pushed down (it also matches ``evidence.unit``); ``col`` is `trail.workstream_column`."""
-    clauses, params = [], []
-    for column, value in ((col, query.workstream), ("repo_slug", query.repo)):
-        if value is not None and _SQL_SLUG_RE.fullmatch(value):
-            clauses.append(_may_be(column))
-            params.append(value)
-    return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(params)
-
-
 def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """The `GET /v2/trail` body for ``query``: an absent `trail.db` (or one without a ``decisions`` table) is an empty
-    ledger and is never created; `StoreUnavailableError` when it exists but cannot be read. One prefiltered scan
-    (`_prefilter`, `may_match_preset`) feeds ``total_count``, ``facets`` and the page."""
     query = _resolve_repo(query, registered)
-    slugs, public = frozenset(registered), redactor(path_prefixes(registered))
+    def build() -> tuple[list[Keyed], Any]:
+        histories = {query.workstream: events.read(query.workstream)} if query.workstream else plan_histories()
+        return _items(histories, registered, query.preset), recorded_rounds(histories.values())
+
     try:
-        with open_trail() as conn:
-            if conn is None or not has_table(conn, "decisions"):
-                return _empty()
-            with read_trail_snapshot(conn):
-                where, params = _prefilter(query, trail.workstream_column(conn, "decisions"))
-                rows = list(_items(conn, "SELECT * FROM decisions" + where + _ORDER, params,
-                                   sup=_superseded_map(conn), registered=slugs, flags=_audit_flags(conn),
-                                   public=public, preset=query.preset))
-                items, next_cursor, has_more = page(rows, query)
-                rounds = chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})",
-                                          [i["id"] for i in items if i["code"] == "spawn_verify"])
-    except (sqlite3.Error, OSError) as exc:
+        if query.workstream is None and query.preset == "all":
+            from . import memo
+            from .watermark import read_watermark
+            version = read_watermark().token(), tuple(sorted(registered)), tuple(path_prefixes(registered)), unreadable.get()
+            rows, rounds = memo.get_or_compute(("trail_rows",), version, build)
+        else:
+            rows, rounds = build()
+        items, next_cursor, has_more = page(rows, query)
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     filtered = [i for _, i in rows if matches(i, query)]
-    items = with_assignments(items, stored={str(r["id"]): row_to_dict(r) for r in rounds})
+    items = with_assignments(items, rounds=rounds)
     return {"items": items, "next_cursor": next_cursor, "has_more": has_more,
             "total_count": len(filtered), "facets": facets(filtered)}
 
@@ -605,16 +822,11 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
 def load_item(decision_id: str, registered: Mapping[str, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
     """One ledger item by id (``None`` when absent), classified and flagged exactly like a `load_ledger` row."""
     try:
-        with open_trail() as conn:
-            if conn is None or not has_table(conn, "decisions"):
-                return None
-            with read_trail_snapshot(conn):
-                found = list(_items(conn, "SELECT * FROM decisions WHERE id = ?", (decision_id,),
-                                    sup=_superseded_map(conn), registered=frozenset(registered),
-                                    flags=_audit_flags(conn), public=redactor(path_prefixes(registered))))
-    except (sqlite3.Error, OSError) as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    return found[0][1] if found else None
+        histories = events.containing(decision_id)
+    except events.LedgerUnavailable as exc:
+        raise StoreUnavailableError(read_failure(exc)) from exc
+    found = [i for _, i in _items(histories, registered) if i["id"] == decision_id]
+    return with_assignments(found, rounds=recorded_rounds(histories.values()))[0] if found else None
 
 
 MAX_CARD_ROWS = 50
@@ -622,46 +834,17 @@ MAX_CARD_ROWS = 50
 
 def load_draft_rows(decision_id: str, registered: Mapping[str, Mapping[str, Any]]
                     ) -> Optional[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    """``(item, card rows)`` from one read snapshot: the public item of ``decision_id`` (as `load_item` serves it) and
-    the newest `MAX_CARD_ROWS` other active rows of its card (``[]`` without a card); ``None`` when absent (an
-    absent store included). `StoreUnavailableError` when `trail.db` exists but cannot be read."""
-    try:
-        with open_trail() as conn:
-            if conn is None or not has_table(conn, "decisions"):
-                return None
-            with read_trail_snapshot(conn):
-                raw = conn.execute("SELECT card_id FROM decisions WHERE id = ?", (decision_id,)).fetchone()
-                if raw is None:
-                    return None
-                sup, slugs = _superseded_map(conn), frozenset(registered)
-                flags, public = _audit_flags(conn), redactor(path_prefixes(registered))
-
-                def scan(where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
-                    return [i for _, i in _items(conn, "SELECT * FROM decisions WHERE " + where, params, sup=sup,
-                                                 registered=slugs, flags=flags, public=public)]
-
-                item = scan("id = ?", (decision_id,))[0]
-                card = str(raw["card_id"] or "")
-                siblings = scan("card_id = ? AND id != ?" + _ORDER + " LIMIT ?", (card, decision_id, MAX_CARD_ROWS)) \
-                    if card.strip() else []
-    except (sqlite3.Error, OSError) as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    return item, [s for s in siblings if not s["is_superseded"]]
+    rows = _items(plan_histories(), registered)
+    item = next((i for _, i in rows if i["id"] == decision_id), None)
+    if item is None:
+        return None
+    return item, [i for _, i in rows if item["card_id"] and item["card_id"] == i["card_id"] and not i["is_superseded"]
+                  and i["id"] != decision_id][:MAX_CARD_ROWS]
 
 
 def load_override_target(decision_id: str) -> Optional[bool]:
-    """Whether decision ``decision_id`` `is_override_row` (what a correction may not supersede); ``None`` when it does
-    not exist (an absent store included). `StoreUnavailableError` when `trail.db` exists but cannot be read."""
-    try:
-        with open_trail() as conn:
-            raw = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone() \
-                if conn is not None and has_table(conn, "decisions") else None
-    except (sqlite3.Error, OSError) as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    if raw is None:
-        return None
-    row = row_to_dict(raw)
-    return is_override_row(row["decision"], row["evidence"])
+    item = load_item(decision_id, {})
+    return is_override_row(item["code"], item["evidence"]) if item else None
 
 
 def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:

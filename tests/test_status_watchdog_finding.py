@@ -40,7 +40,7 @@ def _status_cards() -> dict[str, dict[str, Any]]:
 
 def _snapshot(home: Path) -> dict[str, bytes]:
     return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*"))
-            if p.is_file() and not p.name.endswith("-shm")}
+            if p.is_file() and not p.name.endswith("-shm") and not (p.name.endswith("-wal") and not p.stat().st_size)}
 
 
 def _tick(ctx: _FakeCtx, db: Path, home: Path, now: float) -> dict[str, Any]:

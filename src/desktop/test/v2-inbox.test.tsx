@@ -1,3 +1,4 @@
+import { openReview, reviewItem } from './reviewFixture'
 // The Work tab's gates (page-work-tab): landing tab with the global need-you badge, "Needs you · N" then the
 // collapsible "Being handled · N" as rows that select a gate, the master-detail selection (default, `?item=`, the
 // `inbox` / `workstreams` aliases, Back to Work, a closed gate), the gate detail (the shared intervention card: served
@@ -6,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, text, tick } from './harness'
+import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, fire, get, hasCls, makeClient, makeStorage, mountArea, must, normText, patchHost, text, tick } from './harness'
 
 const { InboxItem } = await import('../views/inbox/InboxItem')
 
@@ -72,7 +73,11 @@ let seen: Opts[] = []
 function v2Env(inbox: QueryResult, { caps = CAPS }: { caps?: string[] } = {}): void {
   seen = []
   const answers: Record<string, QueryResult> = { status: ok(statusOf(caps)), taxonomy: ok(TAXONOMY), inbox }
-  env.queryData = { v2: (o: Opts) => { seen.push(o); return answers[String(o.queryKey[2])] ?? LOADING } }
+  env.queryData = { v2: (o: Opts) => {
+    seen.push(o)
+    if (o.queryKey[3] === 'question') return ok(openReview((inbox.data as { items: unknown[] }).items, o.queryKey[5]))
+    return answers[String(o.queryKey[2])] ?? LOADING
+  } }
 }
 
 /** Re-render under the live route (twice, so effects settle). */
@@ -208,20 +213,14 @@ describe('Work tab: gates', () => {
     expect(links(open(AUDIT_LOOSE.id))).toEqual([['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
   })
 
-  test('a specialist rejection gate: served kind, sentence and context, its countersign the one filled control, Open in the Inspector', () => {
-    const sign = action({ kind: 'countersign_specialists', label: 'Countersign 1 specialist review', consequence_label: 'Accepts the failing required specialist reviews (sdk-compat) of change 42.',
-      endpoint: '/countersign', pins: { repo: 'acme-api', change_id: 42, expected_head_sha: 'a'.repeat(40), specialist_reviewer_ids: ['sdk-compat'], policy_revision: 'b'.repeat(64), base_branch: 'main' },
-      inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }], confirmation: 'confirm', accepts_idempotency_key: true })
-    const SPECIALIST = item({ id: 'specialist_rejection-0000000000000009', kind: 'specialist_rejection', title: 'Retry budget', sentence: 'A required specialist reviewer rejected this unit or was inconclusive; countersign the failing reviews or fix the Change.',
-      context: 'SDK compatibility rejected this Change.', actions: [sign] })
-    seen = []
-    const taxonomy = { ...TAXONOMY, inbox_kinds: [...TAXONOMY.inbox_kinds, { code: 'specialist_rejection', label: 'Specialist rejection' }] }
-    env.queryData = { v2: (o: Opts) => ({ status: ok(statusOf()), taxonomy: ok(taxonomy), inbox: ok(inboxOf([SPECIALIST])) } as Record<string, QueryResult>)[String(o.queryKey[2])] ?? LOADING }
+  test('a specialist question keeps the served kind, sentence, context, one pair of choices and Open in the Inspector', () => {
+    const SPECIALIST = { ...reviewItem(WS, 'specialists'), title: 'Retry budget' }
+    v2Env(ok(inboxOf([SPECIALIST])), { caps: [...CAPS, 'v2_question'] })
     const tree = at(mountArea('page'), `#/factonio?tab=work&item=${SPECIALIST.id}`)
     const g = gate(tree)
-    expect([g.props['data-kind'], normText(get(g, hasCls('fc2-iv-meta'))), normText(get(g, byAttr('data-part', 'sentence'))), normText(get(g, hasCls('fc2-item-context')))])
-      .toEqual(['specialist_rejection', 'Specialist rejection · acme-api · 5m ago', SPECIALIST.sentence, 'SDK compatibility rejected this Change.'])
-    expect([findAll(g, hasCls('fc2-act')).map(h => h.node.props['data-kind']), get(g, hasCls('fc2-item-act')).props['data-emphasis']]).toEqual([['countersign_specialists'], 'primary'])
+    expect([g.props['data-kind'], normText(get(g, hasCls('fc2-iv-meta'))), normText(get(g, byAttr('data-part', 'question-result'))), normText(get(g, hasCls('fc2-item-context')))])
+      .toEqual(['decision', 'Decision · acme-api · 5m ago', SPECIALIST.sentence, 'Specialist review rejected: SDK compatibility'])
+    expect(findAll(g, byAttr('data-action', 'open-confirm')).map(h => normText(h.node))).toEqual(['Accept review', 'Leave it'])
     expect(links(g)).toEqual([['Open in the Inspector', `/factonio?tab=work&ws=${WS}&unit=pr%3A42`]])
     expect(normText(get(list(tree), byAttr('data-section', 'needs-you')))).toContain('Retry budget')
   })
@@ -423,7 +422,7 @@ const detailOf = (it: Rec, over: Rec = {}) => ({
   comments: [{ author: 'tozes', created_ms: Date.now() - 60000, text: 'Restart at 1x and 2x.', truncated: false, by_worker: false }], comments_total: 1,
   prior: [], prior_total: 0, prior_next: null, ...over,
 })
-const IV_CAPS = [...CAPS, 'v2_interventions']
+const IV_CAPS = [...CAPS, 'v2_interventions', 'v2_question']
 
 /** `/status` (with `v2_interventions`), taxonomy and inbox; `detail` answers every `inbox/item` query. */
 function cardEnv(items: unknown[], detail: QueryResult | ((o: Opts) => QueryResult) = LOADING, caps: string[] = IV_CAPS, taxonomy: unknown = TAXONOMY): void {
@@ -431,6 +430,7 @@ function cardEnv(items: unknown[], detail: QueryResult | ((o: Opts) => QueryResu
   const answers: Record<string, QueryResult> = { status: ok(statusOf(caps)), taxonomy: ok(taxonomy), inbox: ok(inboxOf(items)) }
   env.queryData = { v2: (o: Opts) => {
     seen.push(o)
+    if (o.queryKey[3] === 'question') return ok((items as Rec[]).find(i => o.queryKey.includes(`e_${String(i['id']).slice(-12)}`)))
     if (o.queryKey[3] === 'item') return typeof detail === 'function' ? detail(o) : detail
     return answers[String(o.queryKey[2])] ?? LOADING
   } }
@@ -669,7 +669,7 @@ describe('Work tab: the intervention card', () => {
     const ACTS = [action(), action({ kind: 'countersign', label: 'Countersign', enabled: false, disabled_reason: 'A Build retry is running.' }),
       action({ kind: 'archive', label: 'Archive', confirmation: 'confirm', inputs: [{ name: 'why', label: 'Why', type: 'text', required: true, max_length: 200 }] }),
       action({ kind: 'approve_harness', label: 'Approve harness', confirmation: 'hold_or_sha', pins: { expected_head_sha: 'abcdef0123' } })]
-    const ERROR: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'x', message: 'trail.db is unreadable.\u202E' } } } }
+    const ERROR: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'x', message: 'The ledger is unreadable.\u202E' } } } }
     const variants: [string, Rec, QueryResult][] = [
       ['decision', DECISION, ok(full(DECISION))],
       ['decision, detail failed', DECISION, ERROR],
@@ -907,15 +907,15 @@ describe('Work tab: one coherent snapshot per opened card', () => {
     const m = mountArea('page')
     openDisc(card(at(m, hash)), 'Worker message')
     // The host dropped its cached data on an events reset, then the refresh answered 500.
-    const failed: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } }
+    const failed: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'store_unavailable', message: 'The ledger is unreadable.' } } } }
     cardEnv([keyed(DECISION, 'k1')], failed)
     let c = card(again(m))
     expect([normText(get(c, byAttr('data-state', 'error'))), discs(c)[0], get(get(c, byAttr('data-disc', 'Worker message')), n => n.type === 'pre').props['children']])
-      .toEqual(['Could not refresh the rest: trail.db is unreadable. Try again', ['Worker message', 'true'], 'Should the export keep the old column order,\nor follow the new schema?'])
+      .toEqual(['Could not refresh the rest: The ledger is unreadable. Try again', ['Worker message', 'true'], 'Should the export keep the old column order,\nor follow the new schema?'])
     cardEnv([keyed(NEXT, 'k2')], failed)
     c = card(again(m))
     expect([view(c).headline, view(c).message, normText(get(c, byAttr('data-state', 'error')))])
-      .toEqual(['A guard stopped this card after it reported modified tracked files in its checkout', false, 'The rest could not be loaded: trail.db is unreadable. Try again'])
+      .toEqual(['A guard stopped this card after it reported modified tracked files in its checkout', false, 'The rest could not be loaded: The ledger is unreadable. Try again'])
   })
 
   test('a re-check result and a list refresh converge to the newest state in either order; a result for a moved snapshot is ignored', async () => {
@@ -958,179 +958,134 @@ describe('Work tab: one coherent snapshot per opened card', () => {
   })
 })
 
-describe('Work tab: a rejected round the owner does not accept', () => {
-  const REJ = 'review_rejection-00000000000000aa'
-  const PATH = `/factonio?rejection=${REJ}&version=v1`
-  const TERMS = `Repository: acme-api\nUnit: Export <b>invoices</b>\nFailures:\n- Code Check · Rejected · t_code`
-  const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
-  const choiceOf = (choice: 'dismiss' | 'undo', version = 'v1') => ({
-    review_path: PATH.replace('v1', version), review: 'Code Check · Round 1', terms: TERMS,
-    action: action({
-      kind: choice === 'undo' ? 'undo_rejection_dismissal' : 'dismiss_rejection', label: choice === 'undo' ? 'Undo dismissal' : "Don't accept this round",
-      consequence_label: `Effect of ${choice}.`, endpoint: `/v2/inbox/${REJ}/rejection`, confirmation: 'confirm', accepts_idempotency_key: true, pins: { workstream: WS, choice, version, intent: 'i1' },
-    }),
-  })
-  const OPEN = item({ id: REJ, kind: 'review_rejection', title: 'Export invoices', sentence: 'Countersign the round to accept it.', actions: [SIGN], rejection_choice: choiceOf('dismiss') })
-  const DISMISSED = { ...OPEN, needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · 23 Dec 2026, 11:32 UTC.', sentence: 'Not accepted. Landing remains blocked.',
-    actions: [{ ...SIGN, enabled: false, disabled_reason: 'You dismissed this round.' }], rejection_choice: choiceOf('undo') }
-  const REJECT_CAPS = [...CAPS, 'rejection_dismissal']
-  const show = (m: Mounted) => gate(at(m, `#/factonio?tab=work&item=${REJ}`))
-  const trigger = (g: HostNode) => find(g, byAttr('data-action', 'review-rejection'))
-  const handoff = (g: HostNode) => find(g, byAttr('data-part', 'rejection-handoff'))?.node ?? null
+const reviewCaps = [...CAPS, 'v2_question']
+const controls = (tree: unknown) => findAll(tree, byAttr('data-action', 'open-confirm')).map(h => normText(h.node))
+const reviewEnv = (it: Rec, caps = reviewCaps) => v2Env(ok(inboxOf([it])), { caps })
 
-  test('the choice sits before an unfilled Countersign with its effect in view; the handoff shows the served terms and path, and nothing is posted', async () => {
-    v2Env(ok(inboxOf([OPEN])), { caps: REJECT_CAPS })
-    const copied: string[] = []
-    const m = mountArea('page', { ctx: { os: { writeClipboard: (t: string) => { copied.push(t); return Promise.resolve(true) } } } })
-    let g = show(m)
-    const button = must(trigger(g)).node
-    expect([normText(button), button.props['aria-label'], button.props['aria-expanded'], button.props['className']]).toEqual(["Don't accept this round", "Don't accept this round: Export invoices · Code Check · Round 1", 'false', 'fc2-btn'])
-    expect(normText(get(g, n => n.props['id'] === button.props['aria-describedby']))).toBe('Effect of dismiss.')
-    expect([find(g, byAttr('data-part', 'sentence')), get(g, hasCls('fc2-item-act')).props['data-emphasis'], handoff(g)]).toEqual([null, undefined, null])
-    fire(trigger(g))
-    g = show(m)
-    const hand = must(handoff(g))
-    expect([text(get(hand, hasCls('fc2-rej-terms'))), get(hand, n => n.type === 'textarea').props['value'], get(hand, n => n.type === 'textarea').props['readOnly']]).toEqual([TERMS, PATH, true])
-    expect(must(trigger(g)).node.props['aria-controls']).toBe(hand.props['id'])
-    fire(find(hand, byAttr('data-action', 'copy-review-path')))
-    await tick()
-    g = show(m)
-    expect([copied, normText(get(must(handoff(g)), byAttr('data-part', 'copy-status')))]).toEqual([[PATH], 'Path copied. No decision made.'])
-    keydown(must(handoff(g)), 'Escape')
-    g = show(m)
-    expect([handoff(g), normText(get(g, hasCls('fc2-rej-status'))), m.posts()]).toEqual([null, 'Cancelled. No decision made.', []])
-  })
+describe('Work tab: a rejected round', () => {
+  const open = reviewItem(WS)
+  const show = (m: Mounted, id = open.id) => gate(at(m, `#/factonio?tab=work&item=${id}`))
+  const choice = (m: Mounted, label: string) => find(show(m), n => n.type === 'button' && normText(n) === label)
 
-  test('while its Countersign is sent and once it was recorded the choice waits, its open handoff closed', async () => {
-    const pins = { repo: 'acme-api', change_id: 42, expected_head_sha: 'a1b2c3d4e5'.repeat(4), verify_card_ids: ['t_code'] }
-    const sign = { ...SIGN, confirmation: 'hold_or_sha', accepts_idempotency_key: true, pins, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
-    v2Env(ok(inboxOf([{ ...OPEN, actions: [sign] }])), { caps: REJECT_CAPS })
-    let answer: (v: unknown) => void = () => undefined
-    const m = mountArea('page', { rest: () => new Promise(r => { answer = r }) })
-    const act = (name: string) => find(show(m), byAttr('data-action', name))
-    const edit = (pred: (n: HostNode) => boolean, value: string) => (get(show(m), pred).props['onChange'] as (e: unknown) => void)({ target: { value } })
-    const state = () => { const g = show(m); return [must(trigger(g)).node.props['aria-disabled'], handoff(g), normText(get(g, hasCls('fc2-rej-status')))] }
-    fire(act('review-rejection'))
-    expect(handoff(show(m))).not.toBeNull()
-    fire(act('open-confirm'))
-    edit(byAttr('name', 'why'), 'Fine.')
-    fire(act('type-sha'))
-    edit(byAttr('data-action', 'sha'), 'a1b2c3d')
-    fire(act('confirm-sha'))
-    await tick()
-    expect([state(), m.posts().length]).toEqual([['true', null, 'Countersign is being sent for this round.'], 1])
-    fire(act('review-rejection'))
-    answer({ ok: true })
-    await tick()
-    expect(state()).toEqual(['true', null, 'Countersign was recorded for this round.'])
-  })
-
-  test('a changed round closes the open handoff, so stale terms are never on show', () => {
-    v2Env(ok(inboxOf([OPEN])), { caps: REJECT_CAPS })
-    const m = mountArea('page')
-    fire(trigger(show(m)))
-    expect(handoff(show(m))).not.toBeNull()
-    v2Env(ok(inboxOf([{ ...OPEN, rejection_choice: choiceOf('dismiss', 'v2') }])), { caps: REJECT_CAPS })
-    expect(handoff(show(m))).toBeNull()
-  })
-
-  test('a dismissed round shows its stamp and Undo dismissal in place of Countersign; an unsupported Dashboard says so in the handoff', () => {
-    v2Env(ok(inboxOf([DISMISSED])), { caps: REJECT_CAPS })
-    const answer = env.queryData['v2'] as (o: Opts) => QueryResult
-    const support = { dashboard: { state: 'unavailable', reason: 'Missing sign-in.', owner_input: false } }
-    env.queryData = { v2: (o: Opts) => (o.queryKey[2] === 'status' ? ok({ ...statusOf(REJECT_CAPS), decision_support: support }) : answer(o)) }
+  test('both choices show the terms and effect; opening and canceling makes no decision', () => {
+    reviewEnv(open)
     const m = mountArea('page')
     const g = show(m)
-    expect([normText(must(trigger(g)).node), normText(get(g, byAttr('data-part', 'rejection-line'))), findAll(g, hasCls('fc2-act'))])
-      .toEqual(['Undo dismissal', 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked.', []])
-    fire(trigger(g))
-    expect(normText(get(must(handoff(show(m))), byAttr('data-part', 'owner-input')))).toBe('Owner confirmation is unavailable on this Dashboard now. Missing sign-in.')
+    expect(controls(g)).toEqual(['Accept review', 'Leave it'])
+    expect(text(get(g, hasCls('fc2-iv-pre')))).toContain(open.context)
+    expect(text(g)).toContain(open.intervention.why)
+    expect(normText(g)).not.toMatch(/[0-9a-f]{40}/)
+    expect(findAll(g, hasCls('fc2-iv-opt')).map(h => normText(h.node))).toEqual(open.actions.map((a, i) => `${a.label} ${i === 1 ? 'Recommended · ' : ''}${a.consequence_label}`))
+    fire(choice(m, 'Leave it'))
+    expect(normText(show(m))).toContain('Note (optional)')
+    fire(find(show(m), byAttr('data-action', 'cancel')))
+    expect([controls(show(m)), m.posts()]).toEqual([['Accept review', 'Leave it'], []])
   })
 
-  test('without the capability or a served choice nothing is offered or inferred: Countersign stays and dismissal reads unavailable', () => {
-    for (const [caps, over, words] of [[CAPS, {}, 'Update Factonio'], [REJECT_CAPS, { rejection_choice: null }, 'cannot offer it for this round']] as const) {
-      v2Env(ok(inboxOf([{ ...OPEN, ...over }])), { caps: [...caps] })
-      const g = show(mountArea('page'))
-      expect([trigger(g), findAll(g, hasCls('fc2-act')).length]).toEqual([null, 1])
-      expect(normText(get(g, byAttr('data-part', 'rejection-unavailable')))).toContain(words)
-    }
-    // A pending Retry serves no choice and needs no explanation.
-    v2Env(ok(inboxOf([{ ...DISMISSED, sentence: 'Retry 1 of 3 is queued.', lane_reason: null, rejection_choice: null }])), { caps: REJECT_CAPS })
-    const g = show(mountArea('page'))
-    expect([trigger(g), find(g, byAttr('data-part', 'rejection-unavailable')), normText(get(g, hasCls('fc2-lane-reason')))]).toEqual([null, null, 'Retry 1 of 3 is queued.'])
+  test('Leave it waits while acceptance is in flight, then the receipt replaces both choices', async () => {
+    reviewEnv(open)
+    const answer = deferred<unknown>()
+    const m = mountArea('page', { rest: () => answer.promise })
+    fire(choice(m, 'Accept review'))
+    const edit = get(show(m), byAttr('name', 'note')).props['onChange'] as (e: unknown) => void
+    edit({ target: { value: 'Fine.' } })
+    fire(choice(m, 'Confirm'))
+    await tick()
+    expect(must(choice(m, 'Leave it')).node.props['aria-disabled']).toBe('true')
+    expect(normText(show(m))).toContain('Recording your answer…')
+    fire(choice(m, 'Leave it'))
+    answer.resolve({ ok: true })
+    await tick()
+    expect([controls(show(m)), m.posts().length]).toEqual([[], 1])
+    expect(normText(show(m))).toContain('Answer recorded: Accept review.')
+  })
+
+  test('a changed round closes the form and retires its terms', () => {
+    reviewEnv(open)
+    const m = mountArea('page')
+    fire(choice(m, 'Accept review'))
+    expect(find(show(m), byAttr('name', 'note'))).not.toBeNull()
+    reviewEnv({ ...open, actions: open.actions.map(a => ({ ...a, pins: { ...a.pins, digest: 'c'.repeat(64) } })), intervention: { ...open.intervention, why: 'Round 3' } })
+    expect(find(show(m), byAttr('name', 'note'))).toBeNull()
+    expect(normText(show(m))).not.toContain('Links expire early.')
+  })
+
+  test('Leave it keeps its stamp and allows accepting later without a Dashboard handoff', () => {
+    const left = reviewItem(WS, 'checks', 'left')
+    reviewEnv(left)
+    const g = show(mountArea('page'), left.id)
+    expect([controls(g), normText(get(g, hasCls('fc2-lane-reason')))]).toEqual([['Accept review'], 'Left by owner · 23 Dec 2026, 11:32 UTC.'])
+    expect(normText(g)).toContain('Links expire early.')
+  })
+
+  test('without support or a served choice there is no invented action; a pending Retry explains the wait', () => {
+    reviewEnv(open, CAPS)
+    const unsupported = show(mountArea('page'))
+    expect([controls(unsupported), normText(unsupported)]).toEqual([[], expect.stringContaining('newer Factonio server')])
+    reviewEnv({ ...open, actions: open.actions.slice(1), intervention: { ...open.intervention, why: 'Acceptance is not available for this round.' } })
+    const offered = show(mountArea('page'))
+    expect([controls(offered), normText(offered)]).toEqual([['Leave it'], expect.stringContaining('Acceptance is not available for this round.')])
+    reviewEnv({ ...open, needs_you: false, lane: 'handled', sentence: 'Retry 1 of 3 is queued.', actions: open.actions.map(a => ({ ...a, enabled: false })) })
+    const retry = show(mountArea('page'))
+    expect([controls(retry), normText(get(retry, hasCls('fc2-lane-reason')))]).toEqual([[], 'Retry 1 of 3 is queued.'])
   })
 })
 
-describe('sidebar: a rejected round the owner does not accept', () => {
-  const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
-  const choice = (kind: 'dismiss' | 'undo') => ({ review_path: '/factonio?rejection=rej&version=v1', review: 'Code Check · Round 1', terms: 'Failures:\n- Code Check · Rejected',
-    action: action({ kind, label: kind === 'undo' ? 'Undo dismissal' : "Don't accept this round", consequence_label: 'Effect.', pins: { choice: kind, version: 'v1' } }) })
-  const open = item({ id: 'rej', kind: 'review_rejection', actions: [SIGN], rejection_choice: choice('dismiss') })
+describe('sidebar: a rejected review', () => {
+  const open = reviewItem(WS)
   const row = (it: Rec, opened = false, variant: 'rail' | 'page' = 'rail') => {
-    v2Env(LOADING, { caps: [...CAPS, 'rejection_dismissal'] })
+    reviewEnv(it)
     env.hooks = new Hooks()
     env.client = makeClient()
     const ctx = { rest: () => Promise.resolve({}), onDispose: () => undefined, storage: makeStorage() }
     return expand({ type: InboxItem, props: { ctx, item: it, open: opened, onToggle: () => undefined, taxonomy: undefined, variant }, key: null })
   }
-  const controls = (tree: unknown) => [findAll(tree, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(tree, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
 
-  test('a rejected panel and a rejected specialist of one Unit: each closed row says which review was rejected; opened, its control names the review and round', () => {
-    const rows = [
-      { ...open, reason: 'AI review rejected', rejection_choice: { ...choice('dismiss'), review: 'AI review panel vp_1 · Round 2' } },
-      { ...open, id: 'sr', kind: 'specialist_rejection', reason: 'Specialist review rejected: SDK compatibility', rejection_choice: { ...choice('dismiss'), review: 'Required specialist reviews · Round 1' } },
-    ]
-    // Closed, the row is its question and served reason alone: two of one Unit still read apart, and nothing acts.
-    expect(rows.map(it => [normText(get(row(it), byAttr('data-part', 'reason'))), controls(row(it))])).toEqual([['AI review rejected', [[], []]], ['Specialist review rejected: SDK compatibility', [[], []]]])
-    const title = String(open['title'])
-    expect(rows.map(it => row(it, true)).map(t => [get(t, byAttr('data-action', 'review-rejection')).props['aria-label'], normText(get(t, byAttr('data-part', 'reason')))])).toEqual([
-      [`Don't accept this round: ${title} · AI review panel vp_1 · Round 2`, 'AI review rejected'],
-      [`Don't accept this round: ${title} · Required specialist reviews · Round 1`, 'Specialist review rejected: SDK compatibility'],
-    ])
+  test('two reviews on a Unit read apart when closed; each opened question names its round', () => {
+    const rows = [open, reviewItem(WS, 'specialists')]
+    expect(rows.map(it => [normText(get(row(it), byAttr('data-part', 'reason'))), controls(row(it))])).toEqual([['AI review rejected', []], ['Specialist review rejected: SDK compatibility', []]])
+    for (const it of rows) {
+      const tree = row(it, true)
+      expect(normText(get(tree, n => n.type === 'h3'))).toBe(it.title)
+      expect(normText(get(tree, byAttr('data-part', 'reason')))).toBe(it.reason)
+    }
   })
 
-  test('sidebar, Work Inbox and item detail: the review, its round and what failed are visible text, dismissed or not', () => {
-    const held = { needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · today.', sentence: 'Not accepted.' }
-    for (const [review, context] of [['AI review panel vp_1 · Round 2', 'Code Check (openai) · Rejected; Behavior Check (openai) · Inconclusive'], ['Required specialist reviews · Round 1', 'SDK compatibility · Rejected']]) {
-      for (const over of [{ rejection_choice: { ...choice('dismiss'), review } }, { ...held, rejection_choice: { ...choice('undo'), review } }]) {
-        const it = { ...open, context, ...over }
-        for (const variant of ['rail', 'page'] as const) {
-          for (const opened of [false, true]) {
-            const said = normText(row(it, opened, variant))
-            // A closed pending question in the sidebar is compact: what failed is in its review.
-            const compact = variant === 'rail' && !opened && !('needs_you' in over)
-            expect([variant, opened, said.split(String(review)).length - 1, said.split(String(context)).length - 1]).toEqual([variant, opened, 1, compact ? 0 : 1])
-          }
-        }
+  test('review, round and failures stay visible after Leave it in sidebar, Work and item detail', () => {
+    for (const scope of ['checks', 'specialists'] as const) for (const state of ['open', 'left'] as const) {
+      const it = reviewItem(WS, scope, state)
+      for (const variant of ['rail', 'page'] as const) for (const opened of [false, true]) {
+        const said = normText(row(it, opened, variant))
+        expect(said).toContain(it.title)
+        expect(said.split(it.context).length - 1).toBe(1)
+        if (opened || state === 'left') expect(said).toContain(scope === 'checks' ? 'Links expire early.' : 'LegacyClient.fetch_all() is gone.')
       }
     }
-    // Without a current choice a row keeps its own text.
-    expect(findAll(row({ ...open, rejection_choice: null }), byAttr('data-part', 'review'))).toEqual([])
   })
 
-  test('opened, the row holds one pair in compact buttons with the effect in view; closed, none', () => {
+  test('one pair in compact buttons with effects in view; closed, none', () => {
     const tree = row(open, true)
-    expect([controls(row(open)), controls(tree)]).toEqual([[[], []], [["Don't accept this round"], ['countersign']]])
-    expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), get(tree, byAttr('data-action', 'review-rejection')).props['className']]).toEqual(['Effect.', 'fc2-btn fc2-btn--sm'])
+    expect([controls(row(open)), controls(tree)]).toEqual([[], ['Accept review', 'Leave it']])
+    for (const h of findAll(tree, byAttr('data-action', 'open-confirm'))) expect(h.node.props['className']).toContain('fc2-btn--sm')
+    for (const a of open.actions) expect(normText(tree)).toContain(a.consequence_label)
   })
 
-  test('a dismissed row reaches Undo dismissal without opening it; a quiet Retry row stays without controls', () => {
-    const held = item({ id: 'rej', kind: 'review_rejection', needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · today.', sentence: 'Not accepted.', actions: [{ ...SIGN, enabled: false, disabled_reason: 'x' }], rejection_choice: choice('undo') })
+  test('a quiet follow-up is reachable without opening; a running Retry stays quiet', () => {
     for (const opened of [false, true]) {
-      const tree = row(held, opened)
-      expect([controls(tree), findAll(tree, byAttr('data-part', 'rejection-line')).map(h => normText(h.node))]).toEqual([[['Undo dismissal'], []], ['Dismissed by owner · today. Not accepted.']])
+      const left = reviewItem(WS, 'checks', 'left')
+      const tree = row(left, opened)
+      expect([controls(tree), normText(get(tree, hasCls('fc2-lane-reason')))]).toEqual([['Accept review'], 'Left by owner · 23 Dec 2026, 11:32 UTC.'])
+      expect(controls(row({ ...left, actions: [] }, opened))).toEqual([])
     }
-    expect(controls(row({ ...held, rejection_choice: null }))).toEqual([[], []])
   })
 })
 
-// --- the owner's answer in the card (`answer_worker` / `resume_worker`) -------------------------------------------
-
 describe('Work tab: answering a worker in the card', () => {
-  const sendOf = (id: string, option: string, over: Rec = {}) => action({ kind: 'answer_worker', label: 'Send', consequence_label: 'Click Send to post that answer as a comment and resume only this Card.',
-    endpoint: `/v2/inbox/${id}/answer`, pins: { request_key: `k-${id}`, op: 'answer', option_id: option, intent: `i-${option}` }, ...over })
-  const resumeOf = (id: string, over: Rec = {}) => action({ kind: 'resume_worker', label: 'Retry resume', consequence_label: 'Retries only this Card. No new answer or comment.',
-    endpoint: `/v2/inbox/${id}/answer`, pins: { request_key: `k-${id}`, op: 'resume', intent: 'i-resume' }, ...over })
+  const sendOf = (id: string, option: string) => {
+    const o = OPTIONS.find(v => v.id === option)
+    return action({ kind: 'decide', label: o?.label, consequence_label: o?.consequence, confirmation: 'confirm',
+      endpoint: '/v2/decide', pins: { stream: WS, question: `e_${id.slice(-12)}`, option, digest: 'c'.repeat(64) } })
+  }
   const asked = (id: string, title: string, goal: string | null, why: string, over: Rec = {}, actions = OPTIONS.map(o => sendOf(id, o.id))) => item({
     id, kind: 'reply_blocked', title, card_id: `t_${id.slice(-8)}`, actions,
     intervention: iv({ headline: 'Which cases must stay fast?', why, goal, options: OPTIONS, recommendation: { option_id: 'two', why: 'It covers both.' }, responses: OPTIONS.map(draftOf),
@@ -1139,16 +1094,13 @@ describe('Work tab: answering a worker in the card', () => {
   const A_ID = 'reply_blocked-0000000000000aa1'
   const ASKED = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'The sidebar gate needs its cases.')
   const OTHER = asked('reply_blocked-0000000000000aa2', 'Build: export budget', 'Reliable export', 'The export gate needs its cases.')
-  const SAVED = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'The sidebar gate needs its cases.', { answer: { option_id: 'one', label: 'Restart at 1x only' }, responses: [] }, [resumeOf(A_ID)])
-  const NEWER = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'A new reason.', { headline: 'Which hosts count?', request_key: 'k-newer' })
+  const SAVED = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'The sidebar gate needs its cases.', { answer: { option_id: 'one', label: 'Restart at 1x only' }, responses: [] }, [])
+  const NEWER = asked('reply_blocked-0000000000000aa3', 'Build: sidebar budget', 'Fast sidebar', 'A new reason.', { headline: 'Which hosts count?', request_key: 'k-newer' })
   const HREF = `#/factonio?tab=work&item=${A_ID}`
-  const refusal = (status: number, code: string, message: string) => () => Promise.reject({ status, body: { detail: { code, message } } })
-  const sends = (n: HostNode) => findAll(n, byAttr('data-action', 'answer_worker')).map(h => h.node)
-  const button = (n: HostNode, name: string) => find(n, byAttr('data-action', name))
-  const end = (n: HostNode) => findAll(n, byAttr('data-part', 'answer-end')).map(h => [h.node.props['data-end'], normText(h.node)])
+  const sends = (n: HostNode) => findAll(n, byAttr('data-action', 'open-confirm')).map(h => h.node)
   const settle = async () => { await tick(); await tick() }
 
-  test('the goal, the reason and each consequence are in view with everything folded; only Send posts, once, with the served pins', async () => {
+  test('the goal, the reason and each consequence are in view with everything folded; only Confirm posts, once, with the served pins', async () => {
     cardEnv([ASKED, OTHER], (o: Opts) => ok(detailOf(o.queryKey[4] === A_ID ? ASKED : OTHER)))
     const gateNow = deferred<unknown>()
     const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? gateNow.promise : {}) })
@@ -1156,31 +1108,30 @@ describe('Work tab: answering a worker in the card', () => {
     expect([normText(get(c, hasCls('fc2-iv-headline'))), normText(get(c, hasCls('fc2-iv-meta'))), normText(get(c, byAttr('data-part', 'work')))])
       .toEqual(['Which cases must stay fast?', 'Decision \u00b7 Build: sidebar budget \u00b7 acme-api \u00b7 5m ago', 'Goal: Fast sidebar The sidebar gate needs its cases.'])
     expect(discs(c)).toEqual([['Draft in chat instead', 'false'], ['Card details', 'false']])
-    expect(findAll(c, n => n.props['data-option'] !== undefined).map(h => normText(h.node))).toEqual(OPTIONS.map(o => `${o.label}${o.recommended ? ' Recommended' : ''} ${o.consequence} Send`))
-    expect(sends(c).map(n => n.props['aria-label'])).toEqual(OPTIONS.map(o => `Send: ${o.label}`))
-    expect(findAll(c, byAttr('data-part', 'effect')).map(h => normText(h.node))).toEqual(['Click Send to post that answer as a comment and resume only this Card.'])
+    for (const o of OPTIONS) {
+      const row = get(c, byAttr('data-option', o.id))
+      expect(normText(get(row, byAttr('data-action', 'open-confirm')))).toBe(o.label)
+      expect(normText(row)).toContain(o.consequence)
+      expect(normText(row).includes('Recommended')).toBe(o.recommended)
+    }
+    expect(normText(get(c, byAttr('data-part', 'effect')))).toBe('Factonio records your answer, adds it as a comment and resumes only this Card when it can.')
     expect([findAll(c, n => n.props['onClick'] !== undefined && n.type !== 'button').length, filled(c)]).toEqual([0, []])
-    fire(find(c, byAttr('aria-label', 'Send: Restart at 1x only')))
+    fire(find(c, byAttr('data-action', 'open-confirm')))
+    expect(m.posts()).toEqual([])
+    fire(find(card(again(m)), byAttr('data-action', 'confirm')))
     const busy = card(again(m))
-    expect([normText(get(busy, byAttr('data-part', 'sending'))), sends(busy).map(n => n.props['aria-disabled'])]).toEqual(['Sending \u201cRestart at 1x only\u201d\u2026', ['true', 'true', 'true']])
+    expect(normText(get(busy, byAttr('data-part', 'question-result')))).toBe('Recording your answer…')
+    expect(sends(busy).map(n => n.props['aria-disabled'])).toEqual(['true', 'true'])
+    expect(get(busy, byAttr('data-action', 'confirm')).props['aria-disabled']).toBe('true')
     for (const n of sends(busy)) fire({ node: n, anc: [] } as never)
-    expect(m.posts()).toEqual([{ path: `/v2/inbox/${A_ID}/answer`, opts: { method: 'POST', body: { request_key: `k-${A_ID}`, op: 'answer', option_id: 'one', intent: 'i-one', confirmed: true } } }])
-    // Confirmed: the receipt takes focus, and stays after the item leaves the Inbox.
-    gateNow.resolve({ ok: true })
+    expect(m.posts()).toEqual([{ path: '/v2/decide', opts: { method: 'POST', body: { stream: WS, question: `e_${A_ID.slice(-12)}`, digest: 'c'.repeat(64), option: 'one', confirmed: true } } }])
+    gateNow.resolve({ ok: true, decision_id: 'e_123456789abc' })
     await settle()
-    const said = 'Answered: Restart at 1x only Your answer was added as a comment. This Card resumed and is queued to run.'
-    expect([end(card(again(m))), sends(card(again(m)))]).toEqual([[['sent', said]], []])
-    expect(m.focusLog.at(-1)).toContain('Answered: Restart at 1x only')
-    cardEnv([OTHER])
-    const receipt = get(detail(at(m, HREF)), byAttr('data-part', 'answer-receipt'))
-    expect([normText(receipt), m.posts().length]).toEqual([`Which cases must stay fast? Build: sidebar budget \u00b7 acme-api ${said}`, 1])
-    expect(find(detail(at(m, '#/factonio?tab=work')), byAttr('data-part', 'answer-receipt'))).not.toBeNull()
-    // It lasts while it is in view: picking another gate drops it.
-    fire(find(pickById(again(m), String(OTHER.id)), n => n.type === 'button'))
-    expect(normText(detail(at(m, HREF)))).toContain('That gate is closed')
+    expect(normText(again(m))).toContain('Answer recorded: Restart at 1x only')
+    expect(m.posts()).toHaveLength(1)
     cardEnv([NEWER])
-    const next = card(at(m, HREF))
-    expect([end(next), sends(next).length]).toEqual([[], 3])
+    const next = card(at(m, `#/factonio?tab=work&item=${NEWER.id}`))
+    expect([normText(next).includes('Which hosts count?'), sends(next).length]).toEqual([true, 3])
   })
 
   test('switching between similar questions shows each one\u2019s own work and keeps no state of the other', () => {
@@ -1211,23 +1162,24 @@ describe('Work tab: answering a worker in the card', () => {
     expect(discs(open).map(d => d[0])).toContain('Worker message')
   })
 
-  test('saved but not resumed: the choice and only Retry resume, at once and after a reload; the retry never answers again', async () => {
-    cardEnv([ASKED])
-    let reply: () => unknown = refusal(409, 'resume_pending', 'Your answer is saved, but this attempt did not resume the Card.')
-    const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? reply() : {}) })
-    fire(find(card(at(m, HREF)), byAttr('aria-label', 'Send: Restart at 1x only')))
-    cardEnv([SAVED])
-    await settle()
-    let c = card(again(m))
-    const said = (message: string) => `Answer saved: Restart at 1x only ${message} Retry resume Retries only this Card. No new answer or comment.`
-    expect([end(c), sends(c), discs(c).map(d => d[0])]).toEqual([[['refused', said('Your answer is saved, but this attempt did not resume the Card.')]], [], ['Card details']])
-    c = card(at(mountArea('page'), HREF))  // a reload: no kept state
-    expect([end(c), sends(c)]).toEqual([[['saved', said('The comment was added, but this Card is still blocked.')]], []])
-    reply = () => ({ ok: true })
-    fire(button(card(again(m)), 'resume_worker'))
-    await settle()
-    expect(m.posts().at(-1)?.opts?.body).toEqual({ request_key: `k-${A_ID}`, op: 'resume', intent: 'i-resume', confirmed: true })
-    expect([end(card(again(m))), m.posts().length]).toEqual([[['sent', 'Answered: Restart at 1x only This Card resumed and is queued to run. No new comment was added.']], 2])
+  test('a withheld answer says why once and offers no Send; its drafts stay', () => {
+    const reason = 'Only the owner can answer this question.'
+    const actions = OPTIONS.map(o => ({ ...sendOf(A_ID, o.id), enabled: false, disabled_reason: reason }))
+    cardEnv([{ ...ASKED, actions }])
+    const m = mountArea('page')
+    const c = card(at(m, HREF))
+    expect([normText(c).split(reason).length, sends(c)]).toEqual([2, []])
+    openDisc(c, 'Draft in chat instead')
+    expect(findAll(card(again(m)), byAttr('data-action', 'draft-response'))).toHaveLength(3)
+    expect(m.posts()).toEqual([])
+  })
+  test('saved but not resumed: the choice stays after reload and retry is automatic, never another answer', () => {
+    cardEnv([{ ...SAVED, sentence: 'The Card is waiting. Factonio will try again automatically.' }])
+    for (const m of [mountArea('page'), mountArea('page')]) {
+      const c = card(at(m, HREF))
+      expect(normText(c)).toContain('Recorded answer: Restart at 1x only. The Card is waiting. Factonio will try again automatically.')
+      expect([sends(c), discs(c).map(d => d[0]), m.posts()]).toEqual([[], ['Card details'], []])
+    }
   })
 })
 

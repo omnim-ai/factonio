@@ -1,155 +1,218 @@
-"""A new Build's admission (Domain Operations): the plan approval of `plan_checkpoint` and, for an approved plan, its own
-Design, from the board, Trail and file facts of `verification.plan_review.due_design`. Read-only.
-
-A Design Card made under plan approval ``ask`` writes a directory no other Card is given (``designs/<key>``, the key in
-its header), so its content is found through the Card alone: never by a file's date, nor by what lies in the shared
-``design/`` directory of Designs made under ``auto``.
-"""
+"""A Design hands over one directory for one version. A Build and its reviewers use the same files."""
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, Optional
 
+from .. import ledger
 from ..arena.arena.manifests import runs_root
 from ..config.config import design_dir_path, live_plan_approval, resolve_design_provider
+from ..config.config.settings import private_digest
 from ..foundation.confined_fs import observed_absent, read_confined
-from ..foundation.store_kanban import RunsByTask, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.run_files import DOCUMENT_MAX_BYTES
+from ..foundation.store_kanban import WORKSTREAM_SELECT, query_workstream_cards, read_task_row, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
-from ..metrics.design_decision import effective_choices
-from ..trail import governing_decisions_from_trail
-from ..verification.panel_parts.refs import parse_json_dict
-from ..verification.panel_parts.stamps import card_header_block, classify_phase
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, barrier_text, hidden_names
+from ..ledger.builds import builds
+from ..ledger.observations import design_assignments, handoff, observations
+from ..ledger.questions import questions
+from ..verification.decision_host import terms_digest
 from ..verification.plan_review import (
-    AUTO, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, define_kind, design_key, due_design,
-    linked_design, newest_completed, stamped_version, ui_signal,
+    AUTO, CANDIDATE, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, due_design,
+    linked_design, newest_completed,
 )
-from .common import has_design_artifacts
+from .guards import restricted_scenario_names
 from .plan_checkpoint import ApprovedPlan, PlanApprovalRequired, admission_refusal, approved_plan
-from .run_documents import DOCUMENT_MAX_BYTES
 
 DESIGN_LINE = "- Approved Design directory: `"
 
 
-class _Designs(NamedTuple):
-    cards: list[DesignFacts]
-    headers: dict[str, str]  # of every Card of the Workstream
-    runs: RunsByTask
+def _assignment(asked: dict[str, Any], status: str, version: str = "") -> DesignFacts:
+    return DesignFacts(asked["card_id"], status, asked["role"], asked["arena"], (), asked["version"], asked["version"] == version, asked["key"])
 
 
-def _designs(db_path: Path, workstream: str, define_id: str = "") -> _Designs:
-    status, cards, runs = query_workstream_cards(db_path, workstream=workstream)
-    if status != "ok":
-        raise PlanUnavailable("The board could not be read, so the state of the plan's Design is unknown.")
-    found, follows, headers = [], False, {}
-    for card in cards:
-        card_id = str(card["id"])
-        headers[card_id] = header = card_header_block(card.get("body"))
-        follows = follows or card_id == define_id
-        if classify_phase(dict(card)) != "design":
-            continue
-        kind, arena_id = define_kind(header, "")
-        found.append(DesignFacts(card_id, str(card["status"]), kind, arena_id,
-                                 tuple((int(run["id"]), run.get("outcome")) for run in runs.get(card_id, [])),
-                                 stamped_version(header), follows, design_key(header)))
-    return _Designs(found, headers, runs)
+def _directory(stream: str, key: str | None) -> Path:
+    root = runs_root() / safe_workstream_dirname(stream)
+    return root / DESIGNS_DIR / key if key else root / "design"
 
 
-def _choices(workstream: str) -> dict[str, str]:
-    rows = governing_decisions_from_trail([workstream]).get(workstream)
-    if rows is None:
-        raise PlanUnavailable("The Decision Trail could not be read, so the state of the plan's Design is unknown.")
-    return effective_choices(rows)
+_PICTURE_MAX_BYTES = 64 << 20  # a screenshot is often larger than any text document
 
 
-def _design_dir(workstream: str, design: DesignFacts) -> Path:
-    """The own directory of a completed ``design``; `PlanRefused` unless it holds a nonblank `DESIGN.md`,
-    `PlanUnavailable` when that cannot be read."""
-    run_dir = runs_root() / safe_workstream_dirname(workstream)
+def _files(stream: str, design: DesignFacts) -> dict[str, Any]:
+    """Bind every file, including mockups. Never follow links out of the run."""
+    directory = _directory(stream, design.key)
+    root = runs_root()
+    files = {}
+
+    def failed(error: OSError) -> None:
+        raise error
+
     try:
-        written = design.key is not None and bool(read_confined(
-            run_dir.parent, f"{run_dir.name}/{DESIGNS_DIR}/{design.key}/DESIGN.md", DOCUMENT_MAX_BYTES).strip())
+        for folder, dirs, names in os.walk(directory, onerror=failed):
+            if any((Path(folder) / d).is_symlink() for d in dirs):
+                raise PlanUnavailable("Cannot check a linked Design directory.")
+            for name in names:
+                path = Path(folder) / name
+                limit = DOCUMENT_MAX_BYTES if path == directory / "DESIGN.md" else _PICTURE_MAX_BYTES
+                data = read_confined(root, str(path.relative_to(root)), limit + 1)
+                if len(data) > limit:
+                    raise PlanRefused(f"The Design file {barrier_text(name, hidden_names([name], restricted_scenario_names(stream)))} is larger "
+                                      f"than {limit >> 20} MB. Make it smaller, then hand over the Design again.")
+                if path == directory / "DESIGN.md" and not data.strip():
+                    raise PlanRefused("Write a nonblank DESIGN.md before handing over the Design.")
+                files[str(path.relative_to(directory))] = private_digest(data)
     except OSError as exc:
         if not observed_absent(exc):
-            raise PlanUnavailable(f"The DESIGN.md of Design Card {design.card_id} could not be read.") from None
-        written = False
-    if not written:
-        raise PlanRefused(f"Design Card {design.card_id} completed without writing its own readable DESIGN.md. Start a "
-                          "new Design.")
-    return run_dir / DESIGNS_DIR / str(design.key)
+            raise PlanUnavailable("The Design files could not be read.") from exc
+        raise PlanRefused("Write the Design files before handing over the Design.") from exc
+    if "DESIGN.md" not in files:
+        raise PlanRefused(f"Design Card {design.card_id} needs its own readable DESIGN.md.")
+    hidden = hidden_names(list(files), restricted_scenario_names(stream))
+    return dict(files=terms_digest(files), names=[barrier_text(name, hidden) for name in sorted(files)])
 
 
-def design_for_build(repo: Mapping[str, Any], plan: Plan) -> Optional[Path]:
-    """The design directory a new Build of the approved ``plan`` links, ``None`` when no Design is due; `PlanRefused`
-    while a due one is missing, unfinished, made for another plan, rejected or undecided."""
+def record_design(card_id: str, run_id: int) -> None:
+    row = read_task_row(resolve_kanban_db_path(), card_id,
+                        f"rowid AS seq, created_at, id, status, current_run_id, {WORKSTREAM_SELECT}")
+    asked = design_assignments(ledger.read(row["workstream"])).get(card_id) if row and row["workstream"] else None
+    if not row or not asked or not run_id or row["current_run_id"] != run_id:
+        raise ValueError("Only the assigned worker can hand over this Design.")
+    stream, design = row["workstream"], _assignment(asked, row["status"])
+    data = dict(kind="design", card_id=card_id, run_id=run_id, seq=row["seq"], created_at=row["created_at"],
+                repository=asked["repository"], unit=None, version=design.version, key=design.key, role=design.kind, arena=design.arena_id)
+    if design.kind != CANDIDATE:
+        data.update(_files(stream, design))
+    ledger.append(stream, lambda events: handoff(events, data, closed=row["status"] in INACTIVE_CARD_STATUSES))
+
+
+def _designs(events: list[ledger.Event], version: str = "", pending: list[dict[str, Any]] | None = None) -> list[DesignFacts]:
+    ordered = {}
+    for event in observations(events, "design"):
+        d = event.data
+        result = DesignFacts(d["card_id"], "done", d["role"], d["arena"], ((d["run_id"], "completed"),),
+                             d["version"], d["version"] == version, d["key"])
+        ordered[result.card_id] = (d["created_at"], d["seq"], event.seq, result)
+    assigned = design_assignments(events)
+    for row in pending or ():
+        if row["id"] in assigned and row["id"] not in ordered and row["status"] not in INACTIVE_CARD_STATUSES:
+            ordered[row["id"]] = (row["created_at"], row["seq"], len(events) + 1, _assignment(assigned[row["id"]], row["status"], version))
+    return [entry[-1] for entry in sorted(ordered.values(), key=lambda entry: entry[:3])]
+
+
+def _identity(events: list[ledger.Event], design: DesignFacts) -> dict[str, Any]:
+    event = next(e for e in observations(events, "design") if e.data["card_id"] == design.card_id)
+    if _files(event.stream, design)["files"] != event.data["files"]:
+        raise PlanRefused("The Design files changed after handoff. Start a new Design.")
+    return {k: event.data[k] for k in ("card_id", "run_id", "version", "key", "files", "names")}
+
+
+def current_design(workstream: str, slug: str) -> dict[str, Any] | None:
+    if resolve_design_provider(repo_slug=slug)["approval"] != "ask":
+        return None
+    events = ledger.read(workstream)
+    designs = _designs(events)
+    design = newest_completed(designs)
+    if not design or design != designs[-1]:
+        return None
+    return _identity(events, design)
+
+
+def _choices(events: list[ledger.Event], notes: dict[str, str]) -> dict[str, str]:
+    choices = {}
+    for q in questions(events).values():
+        if q.asked.data["kind"] != "design" or not q.end or q.end.type != "decision.made":
+            continue
+        facts = q.asked.data["facts"]
+        card = facts["card_id"]
+        if any(e.data["card_id"] == card and e.data["files"] == facts["files"] for e in observations(events, "design")):
+            choices[card] = q.end.data["option"]
+            notes[card] = q.end.data["note"]
+    return choices
+
+
+def design_for_build(repo: Mapping[str, Any], plan: Plan, board: Optional[str]) -> tuple[Optional[Path], str]:
     assert isinstance(plan.result, Producer)
-    workstream, define = plan.target.workstream, plan.result
-    designs, _, runs = _designs(Path(plan.target.board), workstream, define.card_id)
-    choices = _choices(workstream)
+    stream = plan.target.workstream
+    status, pending, _ = query_workstream_cards(resolve_kanban_db_path(board), workstream=stream)
+    if status != "ok":
+        raise PlanUnavailable("The board could not be read, so unfinished Design work is unknown.")
+    events = ledger.read(stream)
+    designs = _designs(events, plan.version or "", pending)
+    notes: dict[str, str] = {}
+    choices = _choices(events, notes)
     try:
         settings = resolve_design_provider(repo_slug=str(repo["slug"]))
     except ValueError:
         raise PlanUnavailable("The Repository's Design settings are invalid.") from None
-    metadata = next((run.get("metadata") for run in runs[define.card_id] if int(run["id"]) == define.run_id), None)
     enabled = settings["effective"] != "off"
     try:
-        design = due_design(plan.version, designs, choices, ui=ui_signal(parse_json_dict(metadata)), enabled=enabled,
+        design = due_design(plan.version, designs, choices, ui=plan.has_ui, enabled=enabled,
                             approval=str(settings["approval"]))
-        return None if design is None else _design_dir(workstream, design)
+        if not design:
+            return None, ""
+        _identity(events, design)
+        return _directory(stream, design.key), notes.get(design.card_id, "")
     except PlanRefused as exc:
+        newest = newest_completed(designs)
+        if newest and not isinstance(exc, PlanUnavailable):
+            _identity(events, newest)  # files that changed after the handoff withdrew the question, so nothing waits for the owner
         if enabled or isinstance(exc, PlanUnavailable):
             raise
         raise PlanRefused(f"{exc} The design provider is off, so a new Design must name its `provider`.") from None
 
 
-def admit_build(repo: Mapping[str, Any], workstream: str) -> Optional[ApprovedPlan]:
-    """The approval a new Build is bound to (`approved_plan`), with the plan's Design when one is due;
-    `PlanApprovalRequired` while the plan or that Design waits. Call it under `kanban_spawn_lock` and
-    `plan_approval_lock`, before the first side effect."""
-    admitted = approved_plan(repo, workstream, "Build")
+def admit_build(repo: Mapping[str, Any], workstream: str, board: Optional[str],
+                unit: Optional[str] = None, *, any_unit: bool = False) -> Optional[ApprovedPlan]:
+    """Apply the same Unit and Design rules under both plan policies. ``any_unit``: no Build is asked for."""
+    admitted = approved_plan(repo, workstream, "Build", board)
     if admitted is None:
         return None
+    planned = admitted[0].units
+    if unit is not None and unit not in planned:
+        raise ValueError("This Unit is not in the recorded plan.")
     try:
-        return replace(admitted[1], design=design_for_build(repo, admitted[0]))
+        design, note = design_for_build(repo, admitted[0], board)
     except PlanRefused as exc:
         raise admission_refusal(exc)(f"No Build was created: the plan is approved, but its Design comes first. {exc}") from None
+    if unit is None and planned and not any_unit:
+        raise ValueError(f"Name the Unit to build. The plan has {', '.join(planned)}.")
+    return replace(admitted[1], design=design, notes=(*admitted[1].notes, note))
 
 
 def design_files(workstream: str, board: Optional[str]) -> Optional[Path]:
-    """The design files at hand, whatever was decided on them (plan approval ``auto``): the own directory of the newest
-    completed Design when it was given one, else the shared ``design/``."""
-    try:
-        newest = newest_completed(_designs(resolve_kanban_db_path(board), workstream).cards)
-        if newest is not None and newest.key is not None:
-            return _design_dir(workstream, newest)
-    except PlanRefused:
+    events = ledger.read(workstream)
+    newest = newest_completed(_designs(events))
+    if not newest:
         return None
-    return has_design_artifacts(workstream)
+    _identity(events, newest)
+    return _directory(workstream, newest.key)
 
 
 def replayed_design_dir(workstream: str, board: Optional[str], card_id: str) -> Path:
-    """The directory the existing Design Card ``card_id`` writes."""
-    key = design_key(_designs(resolve_kanban_db_path(board), workstream).headers.get(card_id, ""))
-    return design_dir_path(workstream) if key is None else \
-        runs_root() / safe_workstream_dirname(workstream) / DESIGNS_DIR / key
+    asked = design_assignments(ledger.read(workstream)).get(card_id)
+    return _directory(workstream, asked["key"]) if asked and asked["key"] else design_dir_path(workstream)
 
 
 def design_for_verify(repo: Mapping[str, Any], workstream: str, board: Optional[str],
                       build_card_id: Optional[str]) -> Optional[Path]:
-    """The design directory Verify Cards link: the one the verified Build was bound to, unless the owner asked for a
-    revision of that Design since. Without such a Build, `design_files` under plan approval ``auto``; under ``ask``
-    nothing, or with no Build named the Design a new Build would be bound to now."""
-    auto = live_plan_approval(str(repo["slug"])).policy == AUTO
+    """A named Build keeps its own link, even when its Card has gone."""
+    events = ledger.read(workstream)
+    key = next((a.start.data.get("design_key") for group in builds(events).values()
+                for a in group.attempts if a.card_id == build_card_id), None)
     try:
-        designs = _designs(resolve_kanban_db_path(board), workstream)
-        key = design_key(designs.headers.get(build_card_id or "", ""))
         if key is not None:
-            design = linked_design(key, designs.cards, _choices(workstream))
-            return None if design is None else _design_dir(workstream, design)
-        if auto:
+            design = linked_design(key, _designs(events), _choices(events, {}))
+            if not design:
+                return None
+            _identity(events, design)
+            return _directory(workstream, design.key)
+        if live_plan_approval(str(repo["slug"])).policy == AUTO:
             return design_files(workstream, board)
-        admitted = None if build_card_id else admit_build(repo, workstream)
+        admitted = None if build_card_id else admit_build(repo, workstream, board, any_unit=True)
     except (PlanRefused, PlanApprovalRequired):
         return None
     return admitted.design if admitted else None

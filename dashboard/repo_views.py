@@ -1,4 +1,4 @@
-"""Registered repository settings, explicit and effective: `GET /repos`, `GET|PATCH /repos/{slug}` and `GET /models`."""
+"""Registered repository settings, explicit and effective."""
 
 from __future__ import annotations
 
@@ -147,7 +147,6 @@ def serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) ->
         "effective_gate_verify_on_ci": _safe_gate_verify_on_ci(info),
         "generated_rebuild_command": _safe_generated_rebuild_command(info),
         **_validators.effective_opt_ins(info),
-        **_repos.integration_view(info),
         "has_required_checks": bool(info.get("has_required_checks")),
         "models": _config.resolve_all_phase_models(repo_slug=slug),
         "harness": _harness.summarize_harness_readonly(info.get("path")),
@@ -196,8 +195,8 @@ def _patch_specialist_policy(slug: str, body: dict[str, Any]) -> Any:
     except _repos.SpecialistPolicyConflictError as exc:
         raise HTTPException(status_code=409, detail={"ok": False, "error": str(exc), "code": "conflict",
                                                      "message": str(exc), "expected": exc.expected}) from exc
-    except _repos.SpecialistPolicyUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (_repos.SpecialistPolicyUnavailableError, _vocabulary.StateUnknown) as exc:
+        raise HTTPException(status_code=503, detail="The reviewers could not be saved. Please try again.") from exc
     except _repos.RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -208,14 +207,11 @@ def _patch_specialist_policy(slug: str, body: dict[str, Any]) -> Any:
 
 
 def patch_repo(slug: str, payload: Any) -> Any:
+    if _config.in_worker_context():
+        raise validation.forbidden("Changing Repository settings is owner-only.")
     if isinstance(payload, dict) and (_SPECIALIST_POLICY in payload or _SPECIALIST_DIGEST in payload):
-        if _config.in_worker_context():
-            raise validation.forbidden(_repos.SPECIALIST_POLICY_OWNER_ONLY_ERROR)
         return _patch_specialist_policy(slug, payload)
     body = validation.require_json_object(payload)
-    fork = [k for k in _repos.INTEGRATION_FIELDS if k in body]
-    if fork and _config.in_worker_context():
-        raise validation.forbidden(_repos.owner_only_fields_error(fork))
     unknown = sorted(str(k) for k in body if k != "confirmed" and k not in _repos.EDITABLE_REPO_FIELDS)
     if unknown:
         raise validation.unprocessable(
@@ -230,8 +226,8 @@ def patch_repo(slug: str, payload: Any) -> Any:
     validation.registered_repo(slug)  # 503 when repos.json is corrupt
     try:
         res = _repos.update_repo(slug, actor="human", **fields)
-    except _repos.RegistryUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (_repos.RegistryUnavailableError, _vocabulary.StateUnknown) as exc:
+        raise HTTPException(status_code=503, detail="The setting could not be saved. Please try again.") from exc
     except _repos.RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -239,14 +235,3 @@ def patch_repo(slug: str, payload: Any) -> Any:
     entry = res["repo"]
     settings = _config.load_settings(use_root=True)
     return {"ok": True, "repo": serialize_repo(str(entry["slug"]), entry, settings)}
-
-
-def models(repo: Optional[str]) -> Any:
-    if repo is not None:
-        validation.registered_repo(repo)
-    return {
-        "models": _config.resolve_all_phase_models(repo_slug=repo),
-        "cross_model_warning": _config.check_cross_model_warning(repo_slug=repo),
-        "verify_panel": _config.resolve_verify_panel(repo_slug=repo),
-        "default_rigor": _safe_rigor(repo),
-    }

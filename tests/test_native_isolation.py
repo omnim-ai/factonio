@@ -1,7 +1,7 @@
 """What Factonio's callers do through native Hermes, pinned before its internal host access moves (#770).
 
 Every case drives a registered tool, the CLI, the Dashboard or a public resolver over real disposable stores and real
-host calls. Faults and recorders sit on the host's own module attributes, `trail.db` itself or the human's answer,
+host calls. Faults and recorders sit on the host's own module attributes, the ledger itself or the human's answer,
 never on the place Factonio imports Hermes from, so the same bytes hold wherever that is; only the forge, Mechanical
 Verification and the `/proc` ancestry of this test run are stubbed inside Factonio. ``-k admission``, ``-k card_operation``,
 ``-k routing``, ``-k settings`` and ``-k authority`` select the five families."""
@@ -11,12 +11,12 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import fcntl
-import io
 import json
 import os
 import shutil
 import sqlite3
 import sys
+import threading
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,11 +61,27 @@ def _cards(db: Optional[Path] = None) -> list[str]:
 
 
 def _trail(*names: str) -> list[str]:
-    """Decision names in append order (only ``names`` when given)."""
-    from factonio import trail
+    """Receipts visible on another connection, in append order."""
+    from factonio import ledger
 
-    rows = [row["decision"] for row in reversed(trail.query_decisions(limit=500))]
-    return [name for name in rows if not names or name in names]
+    rows = ledger.histories(tuple(ledger.TYPES))
+    events = sorted((e for group in rows.values() for e in group), key=lambda e: e.seq)
+    return [name for e in events if (name := _receipt(e)) and (not names or name in names)]
+
+
+def _receipt(event: Any) -> str | None:
+    if event.type == "request.accepted":
+        return None if event.data.get("first_card") else "start_workstream"
+    if event.data.get("kind") in ("define_start", "start_cancelled"):
+        return str(event.data["kind"])
+    if event.type == "round.opened":
+        return "spawn_verify"
+    if event.type == "action.settled":
+        return "action.settled"
+    return {"arena_started": "spawn_arena", "arena_judge_started": "spawn_arena_judge",
+            "arena_judge": "spawn_arena_judge", "design_started": "spawn_design", "build_card": "spawn_build",
+            "specialist_card": "rerun_specialist",
+            "intervention_request": "intervention_request"}.get(event.data.get("kind", "")) if event.type != "action.requested" else None
 
 
 def _subs(card: str, db: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -98,7 +114,7 @@ class _Board:
 
         board = str(board_file(conn))
         committed, free = _outside(Path(board))
-        self.events.append({"at": at, "conn": id(conn), "board": board, "committed": committed, "free": free,
+        self.events.append({"at": at, "conn": conn, "board": board, "committed": committed, "free": free,
                             "trail": _trail(), **facts})
 
     @contextlib.contextmanager
@@ -135,16 +151,21 @@ class _Board:
 
 @contextlib.contextmanager
 def _trail_refuses(decision: str) -> Iterator[None]:
-    """`trail.db` itself aborts every append of ``decision``."""
-    from factonio import trail
+    """Refuse the receipt in its own store."""
+    from factonio import ledger
+    append = ledger.append
 
-    path = trail.trail_db_path()
-    _query(f"CREATE TRIGGER pin_fault BEFORE INSERT ON decisions WHEN NEW.decision = '{decision}' "
-           "BEGIN SELECT RAISE(ABORT, 'injected'); END", db=path)
-    try:
+    def reject(stream: str, build: Any, **kw: Any) -> Any:
+        def checked(events: Any) -> Any:
+            rows = build(events)
+            if any(_receipt(e) == decision for e in rows):
+                raise ledger.LedgerUnavailable("injected")
+            return rows
+        return append(stream, checked, **kw)
+
+    with mock.patch.object(ledger, "append", reject), mock.patch("factonio.arena.arena.append", reject), \
+            mock.patch("factonio.ledger.observations.append", reject):
         yield
-    finally:
-        _query("DROP TRIGGER pin_fault", db=path)
 
 
 @contextlib.contextmanager
@@ -183,12 +204,14 @@ def _no_write_primitive() -> Iterator[None]:
 @dataclass(frozen=True)
 class _Admission:
     """One public request that creates Cards. ``decision`` is its Trail entry, written before the Cards commit when
-    ``joined``, else after the subscriptions. ``after_lost_commit`` is what the same request then says."""
+    ``joined``, else after the subscriptions. ``by_steps``: an
+    action of the ledger creates the Card and subscribes in two steps, so that a crash between them can be made good."""
 
     act: Callable[[], dict[str, Any]]
     decision: str
     joined: bool = False
-    after_lost_commit: str = ""
+    by_steps: bool = False
+    direct_start: bool = False
 
     def error(self) -> str:
         """The refusal of one attempt; the plan CLI lets a host programming error escape instead of answering."""
@@ -207,8 +230,11 @@ def _tool_home(name: str, decision: str, *, known: bool = False, joined: bool = 
     with isolated_hermes_home(stores=True) as home:
         _register(home)
         if known:
+            from tests._env import record_start
+            record_start(WS)
             trail.log_decision("start_workstream", workstream=WS, evidence={"board": os.path.realpath(_db())})
-        yield _Admission(lambda: _call(name, repo="acme/svc", **args), decision, joined)
+        yield _Admission(lambda: _call(name, repo="acme/svc", **args), decision, joined,
+                         direct_start=decision == "start_workstream" and args.get("mode") == "quick")
 
 
 @contextlib.contextmanager
@@ -218,37 +244,52 @@ def _judge_home() -> Iterator[_Admission]:
         arena = arena_suite._spawn(auto_judge=False)
         arena_suite._finish_candidates(arena)
         yield _Admission(lambda: _call("factonio_evaluate_arena", arena_id=arena["arena_id"], spawn_judge=True),
-                         "spawn_arena_judge")
+                         "spawn_arena_judge", joined=True)
 
 
 @contextlib.contextmanager
 def _revision_home() -> Iterator[_Admission]:
     with plan_suite._owner() as fx:
         fx.policy("ask")
-        fx.defined()
-        yield _Admission(fx.request, "spawn_revision", joined=True)
+        from factonio import ledger
+        from factonio.orchestrator import actions
+
+        with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": KEY}):
+            starter = fx.defined()
+        plan_suite._board("UPDATE tasks SET session_id=? WHERE id=?", KEY, starter)
+        with mock.patch.object(actions, "run"):
+            answer = fx.request()
+        [request] = [e for e in ledger.read(plan_suite.WS) if e.cause == answer["decision_id"]]
+
+        def deliver() -> dict[str, Any]:
+            try:
+                with actions.kanban_spawn_lock(actions.resolve_kanban_db_path(None)):
+                    result = actions.claimed(request)
+            except (ValueError, sqlite3.Error, OSError, ledger.LedgerUnavailable) as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": "card_id" in result, "error": "Delivery not confirmed", **result}
+        yield _Admission(deliver, "action.settled", by_steps=True)
 
 
 @contextlib.contextmanager
-def _verify_home(**args: Any) -> Iterator[_Admission]:
+def _verify_home(*, named: bool = False, **args: Any) -> Iterator[_Admission]:
     with mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify), \
             change_base_stub(), isolated_hermes_home(stores=True) as home:
-        _register(home, specs=(WS,))
+        _register(home, specs=() if named else (WS,))
         _set_repo_field("acme-svc", specialist_reviewers=SPECIALISTS)
         yield _Admission(lambda: _call("factonio_spawn_verify", repo="acme/svc", workstream=WS, change_id=7,
-                                       head_sha="a" * 40, **args), "spawn_verify", joined=True,
-                         after_lost_commit="none of its Cards is on the board")
+                                       head_sha="a" * 40, **args), "spawn_verify", joined=True)
 
 
 ADMISSIONS: dict[str, tuple[Callable[[], Any], int]] = {  # each with the number of Cards it creates
     "arena": (lambda: _tool_home("factonio_spawn_arena", "spawn_arena", workstream=WS, request="Pick a policy.",
-                                 candidate_models=TWO_VENDORS, judge_model=arena_suite.GOOGLE_JUDGE), 3),
+                                 candidate_models=TWO_VENDORS, judge_model=arena_suite.GOOGLE_JUDGE, joined=True), 3),
     "deferred judge": (_judge_home, 1),
-    "design": (lambda: _tool_home("factonio_spawn_design", "spawn_design", known=True, workstream=WS, title="Pin"), 1),
+    "design": (lambda: _tool_home("factonio_spawn_design", "spawn_design", known=True, workstream=WS, title="Pin", joined=True), 1),
     "build": (lambda: _tool_home("factonio_spawn_build", "spawn_build", known=True, workstream=WS, title="Pin",
-                                 body="Do it."), 1),
+                                 body="Do it.", joined=True), 1),
     "plan revision": (_revision_home, 1),
-    "define start": (lambda: _tool_home("factonio_start", "start_workstream", joined=True, request="Move it."), 1),
+    "define start": (lambda: _tool_home("factonio_start", "define_start", joined=True, request="Move it."), 1),
     "direct start": (lambda: _tool_home("factonio_start", "start_workstream", joined=True, request="Move it.",
                                         mode="quick"), 1),
     "verify": (_verify_home, 4),
@@ -258,8 +299,8 @@ ADMISSIONS: dict[str, tuple[Callable[[], Any], int]] = {  # each with the number
 
 class TestAdmission(unittest.TestCase):
     def each(self) -> Iterator[tuple[_Admission, int]]:
-        for name, (fixture, count) in ADMISSIONS.items():
-            with self.subTest(admission=name), fixture() as admission:
+        for fixture, count in ADMISSIONS.values():
+            with fixture() as admission:
                 yield admission, count
 
     def assert_admitted(self, admission: _Admission, count: int) -> None:
@@ -278,9 +319,11 @@ class TestAdmission(unittest.TestCase):
         self.assertEqual(board.events, [write, *subscribed])
         self.assertEqual(sorted(event["card"] for event in subscribed), sorted(new))
         for event in subscribed:
-            self.assertEqual((event["conn"], event["board"], event["committed"], event["free"]),
-                             (write["conn"], write["board"], before + new, True))
-            self.assertEqual(event["trail"], write["trail"], "an entry outside the write follows the subscriptions")
+            self.assertEqual((event["board"], event["committed"], event["free"]), (write["board"], before + new, True))
+            self.assertIs(event["conn"] is write["conn"], not admission.by_steps)
+            settles = admission.decision in ("spawn_verify", "spawn_build") or admission.direct_start
+            confirms = ["start_workstream"] if admission.decision == "define_start" else []
+            self.assertEqual(event["trail"], write["trail"] + (["action.settled"] if settles else confirms))
         self.assertEqual(len(_trail(admission.decision)) - rows, 1)
         for card in new:
             self.assertEqual([(sub["platform"], sub["chat_id"]) for sub in _subs(card)], [("tui", KEY)])
@@ -296,6 +339,22 @@ class TestAdmission(unittest.TestCase):
         for admission, count in self.each():
             self.assert_admitted(admission, count)
 
+    def test_admission_by_steps_makes_a_lost_subscription_good_once(self) -> None:
+        from hermes_cli import kanban_db_notify
+
+        for admission, count in self.each():
+            if not admission.by_steps:
+                continue
+            before = _cards()
+            with mock.patch.object(kanban_db_notify, "add_notify_sub", side_effect=sqlite3.OperationalError("database or disk is full")):
+                admission.error()
+            new = _cards()[len(before):]
+            self.assertEqual((len(new), [_subs(card) for card in new]), (count, [[]] * count))
+            for turn, settled in (("the next turn", False), ("the one after it", True)):
+                self.assertEqual(admission.error() == "", not settled, f"{turn}: what is settled is not done again")
+                self.assertEqual(_cards(), before + new, "no second Card")
+                self.assertEqual([[sub["chat_id"] for sub in _subs(card)] for card in new], [[KEY]] * count)
+
     def test_admission_lost_commit_leaves_no_card_file_or_subscription(self) -> None:
         for admission, count in self.each():
             before, files, rows = self.state(), _run_tree(), len(_trail(admission.decision))
@@ -306,32 +365,44 @@ class TestAdmission(unittest.TestCase):
             self.assert_nothing_new(board, before)
             left = len(_trail(admission.decision)) - rows
             self.assertEqual(left, int(admission.joined), "a committed Trail entry is a separate store's")
+            if admission.decision == "define_start":
+                self.assertEqual(_trail("define_start", "start_cancelled", "start_workstream"), ["define_start", "start_cancelled"])
             if admission.decision.startswith("spawn_arena"):
                 arenas = {k: v for k, v in _run_tree().items() if "/arena/" in k}
                 self.assertEqual(arenas, {k: v for k, v in files.items() if "/arena/" in k},
                                  "the new directory is gone and the former manifest is back")
-            if admission.after_lost_commit:
-                self.assertIn(admission.after_lost_commit, admission.error())
-                self.assert_nothing_new(board, before)
-            else:
-                self.assert_admitted(admission, count)
+            self.assert_admitted(admission, count)
+            if admission.decision == "spawn_verify":
+                from factonio import ledger
+                from factonio.verification.review_record import reviews
+
+                [review] = [r for rounds in reviews(ledger.read(WS)).values() for r in rounds]
+                from tests._recorded import recorded
+                self.assertEqual(review.opened.id, recorded("spawn_verify", WS)[0]["id"])
 
     def test_admission_refused_trail_entry_undoes_only_the_write_it_joins(self) -> None:
         for admission, count in self.each():
             before, board = self.state(), _Board()
-            with _trail_refuses(admission.decision), board.watch(), self.quiet():
+            with _trail_refuses(admission.decision), board.watch():
                 error = admission.error()
             self.assertEqual(_trail(admission.decision), [])
             if admission.joined:
+                if admission.decision in ("spawn_design", "spawn_arena"):
+                    self.assertEqual(error, "state_unknown: injected")
                 self.assertNotEqual(error, "")
                 self.assert_nothing_new(board, before)
                 self.assert_admitted(admission, count)
+            elif admission.by_steps:
+                # A settlement follows the commit. It must be retried, without a second Card or subscription.
+                self.assertIn("injected", error)
+                cards = _cards()
+                self.assertEqual((len(cards) - len(before[0]), len(board.at("subscribe"))), (count, count))
+                self.assertEqual(admission.error(), "")
+                self.assertEqual((_cards(), _trail(admission.decision)), (cards, [admission.decision]))
+                for card in cards[len(before[0]):]:
+                    self.assertEqual([sub["chat_id"] for sub in _subs(card)], [KEY])
             else:
-                self.assertEqual((error, len(_cards()) - len(before[0]), len(board.at("subscribe"))), ("", count, count))
-
-    def quiet(self) -> Any:
-        """The best-effort Trail warning on stderr."""
-        return contextlib.redirect_stderr(io.StringIO())
+                self.fail(f"Unclassified admission: {admission.decision}")
 
     def test_admission_inside_an_open_transaction_is_refused_not_nested(self) -> None:
         for admission, count in self.each():
@@ -339,7 +410,16 @@ class TestAdmission(unittest.TestCase):
             with board.watch(), _already_writing():
                 self.assertIn("already inside a transaction", admission.error())
             self.assert_nothing_new(board, before)
-            self.assertEqual(_trail(admission.decision), [])
+            if admission.direct_start:
+                # The request precedes the board transaction. No Build was delivered.
+                from factonio import ledger
+                [events] = ledger.histories(("request.accepted",)).values()
+                self.assertEqual([e.type for e in events], ["request.accepted", "attempt.started", "action.requested", "action.settled"])
+                [(_, end)] = ledger.attempts(events, "build_card")
+                assert end is not None
+                self.assertEqual(end.data["outcome"], "refused")
+            else:
+                self.assertEqual(_trail(admission.decision), [])
             self.assert_admitted(admission, count)
 
     def test_admission_without_the_host_write_primitive_creates_nothing(self) -> None:
@@ -373,19 +453,23 @@ class TestAdmissionRaces(unittest.TestCase):
                 self.assertNotIn(admission.act()["task_id"], (other, card))
 
     def test_admission_start_that_loses_its_claim_keeps_no_card_or_subscription(self) -> None:
-        from factonio import trail
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio import ledger
         from factonio.foundation.validators import make_workstream
+        from factonio.orchestrator.run_documents import board_id, record_request
 
         ws = make_workstream("acme-svc", label="Move it.")
         with _tool_home("factonio_start", "start_workstream", request="Move it.") as admission:
-            rival = _Board(before=lambda: trail.log_decision("start_workstream", workstream=ws,
-                                                             evidence={"board": "/elsewhere/kanban.db"}))
+            create_board("other")
+            rival = _Board(before=lambda: record_request(ws, "other", mode=None, first_card=True,
+                                                        title=ws, repo="", request="", repository=""))
             with rival.watch():
                 result = admission.act()
             self.assertEqual((result["ok"], result["blocked_by"]), (False, "other_board"), result)
             self.assertEqual((_cards(), rival.at("subscribe"), rival.at("write")), ([], [], []))
-            [row] = trail.query_decisions(workstream=ws)
-            self.assertEqual(row["evidence"]["board"], "/elsewhere/kanban.db")
+            [row] = ledger.read(ws)
+            self.assertEqual(row.data["board"], board_id("other"))
 
     def test_admission_on_a_named_board_never_touches_the_current_one(self) -> None:
         from hermes_cli.kanban_db_boards import create_board
@@ -402,9 +486,13 @@ class TestAdmissionRaces(unittest.TestCase):
                 lambda: orchestrator.spawn_design_card("acme/svc", "ws-design", title="Pin", board=board),
                 lambda: orchestrator.spawn_verification_pair("acme/svc", WS, 7, head_sha="a" * 40, board=board))
 
-        with _verify_home():
+        from tests._env import record_start, write_spec
+        with _verify_home(named=True):
             create_board("other")
             other = Path(os.path.realpath(resolve_kanban_db_path("other")))
+            with mock.patch.dict(os.environ, HERMES_KANBAN_DB=str(other), HERMES_KANBAN_BOARD="other"):
+                record_start("ws-design")
+                write_spec(WS)
             for act in requests("other"):
                 before, board = _cards(other), _Board()
                 with board.watch():
@@ -451,18 +539,18 @@ class TestAdmissionHeldRound(unittest.TestCase):
             with board.watch(), self.no_behavior_card():
                 first = resume_suite._cli("resume", pause_suite.WS)
             self.assertEqual((first["ok"], first["paused"], first["resume_incomplete"]), (False, True, True), first)
-            [partial] = pause_suite._verify_cards()
+            self.assertEqual(pause_suite._verify_cards(), [], "neither half of the failed pair escaped")
             [hold] = pause_suite._open_holds()
-            self.assertEqual((partial["title"].split()[0], partial["status"]), ("[verify:code]", "todo"))
-            self.assertIn((hold,), _query("SELECT parent_id FROM task_links WHERE child_id = ?", partial["id"]))
+            self.assertEqual(pause_suite._status(hold), "blocked")
             self.assertEqual((board.at("write"), pause_suite._dispatch(2)), ([], []), "no outer write and nothing starts")
             self.assertEqual(pause_suite._status(ctx["queued"]), "todo")
             with board.watch():
                 second = resume_suite._cli("resume", pause_suite.WS)
             self.assertEqual((second["ok"], second["paused"]), (True, False), second)
-            self.assertEqual(pause_suite._status(partial["id"]), "archived", "replaced, never released as a round")
+            self.assertEqual(len(pause_suite._verify_cards()), 2, "only the new pair is present")
             self.assertEqual(resume_suite._lanes(), [("[verify:behavior]", "ready"), ("[verify:code]", "ready")])
-            self.assertEqual((board.at("write"), pause_suite._open_holds()), ([], []))
+            [write] = board.at("write")
+            self.assertEqual((write["board"], write["free"], pause_suite._open_holds()), (os.path.realpath(_db()), False, []))
 
 
 class TestAdmissionIntervention(unittest.TestCase):
@@ -676,7 +764,15 @@ class TestRoutingWake(unittest.TestCase):
 
     def started(self, card: str, board: Optional[str]) -> None:
         from factonio import trail
+        from factonio.orchestrator.run_documents import record_request
 
+        # Capture the creator at acceptance. Delivery still requires a proven subscription.
+        path = Path(board or _db())
+        if path.is_file():
+            [(session,)] = _query("SELECT session_id FROM tasks WHERE id=?", card, db=path)
+            record_request(WS, "other" if path.resolve() != _db().resolve() else None,
+                           repo="acme-svc", repository="acme/svc", mode="feature", title="Pin", request="Pin it.",
+                           card_id=card, skip_define=False, session=session)
         trail.log_decision("start_workstream", workstream=WS, card_id=card, phase="define",
                            evidence={} if board is None else {"board": board})
 
@@ -690,13 +786,24 @@ class TestRoutingWake(unittest.TestCase):
         app = FastAPI()
         app.include_router(router, prefix=self.API)
         self.host.inject_message.reset_mock()
-        with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "clicker"}):
-            res = TestClient(app).post(self.API + "/trail/decisions", json={
-                "decision": "approve_design", "phase": "design", "workstream": WS, "card_id": design, "why": "Good.",
-                "confirmed": True})
-        self.assertEqual((res.status_code, _trail("approve_design")), (201, ["approve_design"]), res.text)
+        from factonio import ledger
+        from factonio.orchestrator import decisions, driver
+
+        facts = dict(stream=WS, repository="acme/svc", slug="acme-svc", unit=None, card_id=design,
+                     key="abcdef123456", names=["DESIGN.md"], version="v", files="files", run_id=1)
+        with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "clicker"}), \
+                mock.patch("factonio.orchestrator.review_facts", return_value=facts), \
+                mock.patch.object(decisions, "require_known_state", return_value=None):  # exercise routing, not admission
+            session = (driver.starting_session(WS) or "").strip()
+            decisions.ask(WS, "design", facts, session or None)
+            [asked] = [e for e in ledger.read(WS) if e.type == "decision.asked"]
+            res = TestClient(app).post(self.API + "/v2/decide", json={
+                "stream": WS, "question": asked.id, "digest": asked.data["digest"], "option": "approve_design",
+                "note": "Good.", "confirmed": True})
+        made = [e.data["option"] for e in ledger.read(WS) if e.type == "decision.made"]
+        self.assertEqual((res.status_code, made), (201, ["approve_design"]), res.text)
         woken = [call.kwargs["session_key"] for call in self.host.inject_message.call_args_list]
-        self.assertIs(res.json()["notified"], bool(woken))
+        self.assertIs("was notified" in res.json()["message"], bool(woken))
         return woken
 
     def test_routing_wakes_only_the_proven_original_driver(self) -> None:
@@ -735,7 +842,16 @@ class TestRoutingWake(unittest.TestCase):
                 _query("UPDATE kanban_notify_subs SET task_id = ? WHERE task_id = ?", starter, same_id)
                 paths = {"other": other, "current": os.path.realpath(_db()), "gone": str(home / "gone.db")}
                 self.started(starter, paths.get(str(recorded)))
-                self.assertEqual(self.approve(self.card("design", "clicker", ())), woken)
+                told = self.approve(self.card("design", "clicker", ()))
+                if recorded == "other":
+                    from factonio.orchestrator import actions
+
+                    self.assertEqual(told, [], "whether that board is paused cannot be read from here, so nothing is sent yet")
+                    actions.retry_actions("other", lambda: None)  # the dispatcher's next turn on the Workstream's own board
+                    for turn in [t for t in threading.enumerate() if t.name == "factonio-actions"]:
+                        turn.join(30)
+                    told = [call.kwargs["session_key"] for call in self.host.inject_message.call_args_list]
+                self.assertEqual(told, woken)
                 self.assertFalse((home / "gone.db").exists())
 
     def test_routing_unproven_or_unreadable_driver_keeps_the_decision(self) -> None:
@@ -760,23 +876,39 @@ class TestRoutingWake(unittest.TestCase):
                 with fault():
                     self.assertEqual(self.approve(design), woken)
 
-    def test_routing_retry_decision_wakes_only_its_assessments_driver(self) -> None:
-        from tests import test_v2_retry_limit as retry_suite
+    def test_routing_retry_decision_wakes_only_the_workstreams_driver(self) -> None:
+        from factonio import ledger
+        from factonio.orchestrator import actions
+        from tests import test_retry_limit as limit
 
-        api, tools = retry_suite._Api(), retry_suite._tools()
-        for profile, thread, woken in (("default", None, [self.DRIVER]), ("other", None, []), ("default", "7", [])):
-            with self.subTest(profile=profile, thread=thread), retry_suite._home():
+        for profile, thread in (("default", None), ("other", None), ("default", "7")):
+            with self.subTest(profile=profile, thread=thread), isolated_hermes_home(stores=True) as home:
                 self.host.inject_message.reset_mock()
-                with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": self.DRIVER, "HERMES_SESSION_PROFILE": profile,
+                limit._register(home, max_retries=1)
+                from factonio.orchestrator.run_documents import record_request
+                record_request(limit.WS, None, repo=limit.REPO.replace("/", "-"), repository=limit.REPO, mode="feature", title="Pin",
+                               request="Pin it.", card_id="t_def", skip_define=False, session=self.DRIVER)
+                limit._seed([limit._define_card()], {})
+                limit.at_limit()
+                from tests._repo_fixtures import seed_review
+                seed_review(limit.WS, {"code": "t_c2"}, repository=limit.REPO, change=7, head=limit.SHA2,
+                            unit="u1", build="t_b2", verdicts={"code": "reject"}, findings={"code": [{"rule": "r2", "kind": "code", "issue": "still"}]},
+                            mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
+                with contextlib.closing(limit._db()) as conn, conn:
+                    conn.execute("UPDATE tasks SET session_id=? WHERE id='t_def'", (self.DRIVER,))
+                with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "another-session", "HERMES_SESSION_PROFILE": profile,
                                                   "HERMES_SESSION_THREAD_ID": thread or ""}):
-                    card = retry_suite._assessed(tools)
-                self.assertEqual([s["chat_id"] for s in _subs(card)], [self.DRIVER], "a subscription alone wakes nobody")
-                retry_suite._complete(card, {"outcome": "different_approach", "why": "w", "recommendation": "Rethink."})
-                action = next(a for a in api.unit()["actions"] if a["pins"].get("choice") == "different_approach")
-                res = api.post(retry_suite._pins(action))
-                self.assertEqual((res.status_code, res.json()["notified"]), (201, bool(woken)), res.text)
-                self.assertEqual([c.kwargs["session_key"] for c in self.host.inject_message.call_args_list], woken)
-                self.assertEqual(_trail("retry_limit_decision"), ["retry_limit_decision"])
+                    card = limit._spawn(limit._tools())["retry_limit"]["assessment_task_id"]
+                self.assertEqual([s["chat_id"] for s in _subs(card)], ["another-session"])
+                limit._complete(card, {"outcome": "different_approach", "why": "w", "recommendation": "Rethink."})
+                with mock.patch("factonio.orchestrator.driver._starter", return_value=("t_def", None)):
+                    receipt = limit._answer(card, "different_approach")
+                self.assertFalse(receipt["replayed"])
+                for _ in range(2):
+                    for request in ledger.outstanding(ledger.read(limit.WS)):
+                        actions.run(request)
+                self.assertEqual([c.kwargs["session_key"] for c in self.host.inject_message.call_args_list], [self.DRIVER])
+                self.assertEqual([r["id"] for r in limit._answers()], [receipt["decision_id"]])
 
 
 # --- one Card's release, archive and comment --------------------------------------------------------------------------
@@ -832,7 +964,7 @@ def _raise(exc: BaseException) -> Callable[..., Any]:
 
 
 class TestCardOperationRerun(unittest.TestCase):
-    """The release of a recorded specialist attempt and the archive of an unrecorded one."""
+    """A specialist Card is staged in a transaction, then confirmed on the locked board."""
 
     @contextlib.contextmanager
     def round(self) -> Iterator[Any]:
@@ -854,156 +986,124 @@ class TestCardOperationRerun(unittest.TestCase):
         self.assertEqual((found, events), (status, unblocked))
         return str(row["card_id"])
 
-    def held(self, fx: Any) -> str:
-        """A recorded attempt whose release never happened."""
-        from factonio.foundation.store_kanban import CardStateUnknown
+    def test_card_operation_confirms_the_committed_card_on_the_locked_board(self) -> None:
+        from factonio import ledger
+        from factonio.orchestrator import review_delivery, specialist_rerun as shell
 
-        with _host_calls("unblock_task", lambda *_: False), self.assertRaisesRegex(CardStateUnknown, "still held"):
-            self.rerun(fx)
-        return self.attempt(status="blocked", unblocked=0)
-
-    def test_card_operation_release_runs_on_the_locked_board_after_the_record(self) -> None:
-        from factonio.orchestrator import specialist_rerun as shell
-
-        opened, real = [], shell._admit
+        opened, real, confirm = [], shell._admit, review_delivery.confirm_round
 
         def admit(conn: Any, *args: Any) -> Any:
             opened.append(conn)
             return real(conn, *args)
 
-        with self.round() as fx, mock.patch.object(shell, "_admit", admit), _host_calls("unblock_task") as calls:
+        def check(request: Any, board: Any) -> bool:
+            self.assertTrue(_spawn_locked())
+            self.assertFalse(opened[0].in_transaction)
+            self.assertEqual(ledger.outstanding(ledger.read(rerun_suite.WS)), [request])
+            [card] = request.data["cards"]
+            self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("ready",)])
+            return confirm(request, board)
+
+        with self.round() as fx, mock.patch.object(shell, "_admit", admit), \
+                mock.patch.object(review_delivery, "confirm_round", side_effect=check) as calls:
             receipt = self.rerun(fx)
-            [call] = calls
-            self.assertIs(call.pop("conn"), opened[0])
-            self.assertEqual(call, {"args": (receipt["card_id"],), "kw": {}, "board": os.path.realpath(_db()), "txn": False,
-                                    "locked": True, "reruns": 1})
-            self.assertEqual(self.attempt(status="ready", unblocked=1), receipt["card_id"])
+            self.assertEqual(self.attempt(status="ready", unblocked=0), receipt["card_id"])
             self.assertEqual(self.rerun(fx), {**receipt, "replayed": True})
-            self.assertEqual(len(calls), 1, "a Card that left its hold is not released again")
+            self.assertEqual((len(opened), calls.call_count), (1, 1))
 
-    def test_card_operation_false_release_keeps_the_hold_and_its_one_charge(self) -> None:
-        with self.round() as fx:
-            card = self.held(fx)
-            self.assertEqual(self.held(fx), card, "repeating it starts and charges nothing")
-            receipt = self.rerun(fx)
-            self.assertEqual((receipt["card_id"], receipt["retries"], receipt["replayed"]), (card, 1, True))
-            self.assertEqual(self.attempt(status="ready", unblocked=1), card)
-
-    def test_card_operation_release_is_looked_up_only_after_the_pause_check(self) -> None:
-        from factonio.foundation.store_kanban import CardCreationRefused
-        from factonio.orchestrator import pause_workstream
-
-        with self.round() as fx:
-            self.held(fx)
-            with _host_without("unblock_task"), self.assertRaises(AttributeError):
-                self.rerun(fx)
-            pause_workstream(rerun_suite.WS, why="hold")
-            with _host_without("unblock_task"), self.assertRaises(CardCreationRefused):
-                self.rerun(fx)
-            self.attempt(status="blocked", unblocked=0)
-        with self.round() as fx:
-            self.rerun(fx)
-            with _host_without("unblock_task"):
-                self.assertTrue(self.rerun(fx)["replayed"], "nothing is left to release")
-
-    def test_card_operation_without_the_host_module_stops_before_any_read(self) -> None:
-        from factonio.orchestrator import specialist_rerun as shell
-
-        conn = mock.Mock()
-        with mock.patch.object(shell, "specialist_reruns") as recorded, _host_without():
-            for act in (lambda: shell._release(conn, "ws", "t_a"), lambda: shell._discard(conn, "t_a")):
-                with self.assertRaises(ImportError):
-                    act()
-        self.assertEqual((conn.mock_calls, recorded.mock_calls), ([], []))
-
-    def test_card_operation_archive_takes_only_a_card_proven_unrecorded(self) -> None:
+    def test_card_operation_uncertain_delivery_replays_the_same_card_and_one_charge(self) -> None:
+        from factonio import ledger
         from factonio.foundation.store_kanban import CardStateUnknown
-        from factonio.orchestrator import specialist_rerun as shell
 
-        with self.round() as fx, _host_calls("archive_task") as archived:
-            before = set(_cards())
-            with _trail_refuses("rerun_specialist"), self.assertRaises(CardStateUnknown):
-                self.rerun(fx)
-            [card] = set(_cards()) - before
-            [call] = archived
-            call.pop("conn")
-            self.assertEqual(call, {"args": (card,), "kw": {}, "board": os.path.realpath(_db()), "txn": False, "locked": True,
-                                    "reruns": 0})
-            self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("archived",)])
-
-            append = shell.log_decision_idempotent
-
-            def lost(*args: Any, **kw: Any) -> Any:
-                append(*args, **kw)
-                raise sqlite3.OperationalError("reply lost")
-
-            with mock.patch.object(shell, "log_decision_idempotent", lost), self.assertRaises(CardStateUnknown):
-                self.rerun(fx)
-            recorded = self.attempt(status="blocked", unblocked=0)
-            self.assertEqual(self.rerun(fx)["card_id"], recorded)
-            self.attempt(status="ready", unblocked=1)
-            self.assertEqual(len(archived), 1, "a recorded attempt is never archived")
-
-    def test_card_operation_archive_that_cannot_be_told_leaves_the_card_held(self) -> None:
-        from factonio.foundation.store_kanban import CardStateUnknown
-        from factonio.orchestrator import specialist_rerun as shell
-
-        storage, host = sqlite3.OperationalError("disk I/O error"), RuntimeError("host")
-        unreadable = [[], sqlite3.OperationalError("unreadable")]  # the admission's own read, then the archive's
-        cases: dict[str, tuple[Any, type[BaseException], int, int]] = {  # (fault, what is raised, archive calls, warnings)
-            "storage": (lambda: _host_calls("archive_task", _raise(storage)), CardStateUnknown, 1, 1),
-            "refused": (lambda: _host_calls("archive_task", lambda *_: False), CardStateUnknown, 1, 0),
-            "host error": (lambda: _host_calls("archive_task", _raise(host)), RuntimeError, 1, 0),
-            "missing": (lambda: _host_without("archive_task"), AttributeError, 0, 0),
-            "unknown record": (lambda: _host_calls("archive_task"), CardStateUnknown, 0, 1)}
-        for name, (fault, raised, asked, warned) in cases.items():
-            with self.subTest(name), self.round() as fx:
+        for fault in (None, sqlite3.OperationalError("unreadable")):
+            with self.subTest(fault=fault), self.round() as fx:
                 before = set(_cards())
-                reads = mock.patch.object(shell, "specialist_reruns", side_effect=unreadable) if name == "unknown record" \
-                    else contextlib.nullcontext()
-                with _trail_refuses("rerun_specialist"), reads, fault() as calls, \
-                        mock.patch("factonio.orchestrator.logger.warning") as warning, self.assertRaises(raised) as caught:
+                with mock.patch("factonio.orchestrator.review_delivery.confirm_round", return_value=False, side_effect=fault), \
+                        self.assertRaises(CardStateUnknown):
                     self.rerun(fx)
-                self.assertEqual((len(calls or ()), warning.call_count), (asked, warned))
-                self.assertIs(caught.exception is host, name == "host error")
-                [card] = set(_cards()) - before
-                self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("blocked",)])
-                self.assertEqual(rerun_suite._rows(), [])
-                receipt = self.rerun(fx)  # the next request removes it and spends the one Retry
-                self.assertEqual(self.attempt(status="ready", unblocked=1), receipt["card_id"])
-                self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("archived",)])
+                [request] = ledger.outstanding(ledger.read(rerun_suite.WS))
+                [card] = request.data["cards"]
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    rerun_suite._rows()
+                receipt = self.rerun(fx)
+                self.assertEqual((receipt["card_id"], receipt["retries"], receipt["replayed"]), (card, 1, True))
+                self.assertEqual(self.attempt(status="ready", unblocked=0), card)
+                self.assertEqual(set(_cards()) - before, {card})
+
+    def test_card_operation_pause_prevents_creation(self) -> None:
+        from factonio.foundation.store_kanban import CardCreationRefused
+        from factonio.orchestrator import pause_workstream, specialist_rerun as shell
+
+        with self.round() as fx:
+            pause_workstream(rerun_suite.WS, why="hold")
+            with mock.patch.object(shell, "create_specialist_card") as create, self.assertRaises(CardCreationRefused):
+                self.rerun(fx)
+            create.assert_not_called()
+            self.assertEqual(rerun_suite._rows(), [])
+
+    def test_card_operation_does_not_need_release_or_archive(self) -> None:
+        with self.round() as fx, _host_without("unblock_task"), _host_without("archive_task"):
+            receipt = self.rerun(fx)
+            self.assertEqual(self.rerun(fx), {**receipt, "replayed": True})
+            self.assertEqual(self.attempt(status="ready", unblocked=0), receipt["card_id"])
+
+    def test_card_operation_lost_append_reply_leaves_no_visible_card(self) -> None:
+        from factonio import ledger
+        from factonio.foundation.store_kanban import CardStateUnknown
+
+        append = ledger.append
+
+        def lost(*args: Any, **kw: Any) -> Any:
+            append(*args, **kw)
+            raise sqlite3.OperationalError("reply lost")
+
+        with self.round() as fx:
+            before = set(_cards())
+            with mock.patch.object(ledger, "append", lost), self.assertRaises(CardStateUnknown):
+                self.rerun(fx)
+            [request] = ledger.outstanding(ledger.read(rerun_suite.WS))
+            self.assertEqual(set(_cards()), before)
+            receipt = self.rerun(fx)
+            self.assertNotIn(receipt["card_id"], request.data["cards"])
+            self.assertEqual(self.attempt(status="ready", unblocked=0), receipt["card_id"])
+            self.assertEqual(set(_cards()) - before, {receipt["card_id"]})
+
+    def test_card_operation_creation_and_record_failures_roll_back_together(self) -> None:
+        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.orchestrator import specialist_rerun as shell
+
+        for obj, name in ((shell, "create_specialist_card"), (shell.ledger, "append")):
+            for fault, raised in ((sqlite3.OperationalError("locked"), CardStateUnknown), (RuntimeError("host"), RuntimeError)):
+                with self.subTest(name=name, fault=fault), self.round() as fx:
+                    before = set(_cards())
+                    with mock.patch.object(obj, name, side_effect=fault), self.assertRaises(raised):
+                        self.rerun(fx)
+                    self.assertEqual((set(_cards()), rerun_suite._rows()), (before, []))
+                    receipt = self.rerun(fx)
+                    self.assertEqual(self.attempt(status="ready", unblocked=0), receipt["card_id"])
 
 
 class TestCardOperationAnswer(answer_suite._Boards):
     """The one comment of a saved answer, below the route's caller check. A changed host is refused as unsupported before
     the board opens, so each fault begins only once the board's transaction is open."""
 
-    _pins = answer_suite.TestStores._pins
-
     @contextlib.contextmanager
     def once_open(self, fault: Callable[[], Any]) -> Iterator[list[Any]]:
         """``fault`` around each real write on the open board; yields the connections written on."""
-        shell, conns = answer_suite.shell, list[Any]()
-        write = shell._write
+        guard, conns = answer_suite.guard, list[Any]()
+        board = guard.answer_board
 
-        def writing(conn: Any, *args: Any) -> None:
-            conns.append(conn)
-            with fault():
-                write(conn, *args)
+        @contextlib.contextmanager
+        def writing() -> Iterator[Any]:
+            with board() as pair, fault():
+                conns.append(pair[0])
+                yield pair
 
-        with mock.patch.object(shell, "_write", writing):
+        with mock.patch.object(guard, "answer_board", writing):
             yield conns
 
-    def save(self, card: str, choice: str = "one") -> Any:
-        return answer_suite.shell._save(card, self._pins(card, choice))
-
-    def refused(self, act: Callable[[], Any], message: str) -> None:
-        with self.assertRaises(answer_suite.core.AnswerRefused) as caught:
-            act()
-        self.assertEqual(caught.exception.message, message)
-
     def test_card_operation_comment_joins_the_open_transaction_and_its_id_is_the_saved_one(self) -> None:
-        shell, ids, seen = answer_suite.shell, list[int](), list[dict[str, Any]]()
+        guard, ids, seen = answer_suite.guard, list[int](), list[dict[str, Any]]()
         card = self._question()
 
         def keep(real: Any, conn: Any, *args: Any) -> int:
@@ -1018,9 +1118,8 @@ class TestCardOperationAnswer(answer_suite._Boards):
                 yield
             seen.extend(calls)
 
-        pins = self._pins(card, "one")
-        with mock.patch.object(shell, "in_worker_context", lambda: False), self.once_open(watched) as opened:
-            shell.submit(card, self._item(card)["workstream"], pins)
+        with mock.patch.object(guard, "resume_saved_wait", wraps=guard.resume_saved_wait) as release, self.once_open(watched) as opened:
+            self.assertEqual(self._post(self._actions(card)["one"])[0], 201)
         [call] = seen
         self.assertIs(call.pop("conn"), opened[0])
         self.assertEqual({k: call[k] for k in ("kw", "board", "txn", "locked")},
@@ -1029,43 +1128,39 @@ class TestCardOperationAnswer(answer_suite._Boards):
         self.assertEqual(call["args"], (card, "owner", comments[0]))
         self.assertEqual((status, len(comments), events, rows), ("ready", 1, ["commented", "unblocked"], 1))
         self.assertEqual(_query("SELECT id FROM task_comments"), [(ids[0],)])
-        from factonio import trail
-
-        [row] = [r for r in trail.query_decisions(card_id=card) if r["decision"] == "worker_answer"]
-        self.assertEqual(row["evidence"]["wait"]["comment_id"], ids[0])
+        self.assertEqual(release.call_args.args[0].comment_id, ids[0])
 
     def test_card_operation_comment_that_fails_or_is_not_its_own_saves_nothing(self) -> None:
-        core = answer_suite.core
-
         def after(real: Any, *args: Any) -> int:
             real(*args)
             raise sqlite3.OperationalError("disk I/O error")
 
-        cases: dict[str, tuple[Callable[..., Any], str]] = {
-            "before its write": (_raise(sqlite3.OperationalError("locked")), core.NOT_SAVED),
-            "after its write": (after, core.NOT_SAVED), "refused by the host": (_raise(ValueError("no")), core.NOT_SAVED),
-            "another id": (lambda real, *args: real(*args) + 1000, core.unproven().message)}
+        cases = {"before its write": _raise(sqlite3.OperationalError("locked")), "after its write": after,
+                 "refused by the host": _raise(ValueError("no")), "another id": lambda real, *args: real(*args) + 1000}
         card = self._question()
-        for name, (act, message) in cases.items():
+        one = self._actions(card)["one"]
+        for index, (name, act) in enumerate(cases.items()):
             with self.subTest(name), self.once_open(lambda act=act: _host_calls("add_comment", act)) as opened:
-                self.refused(lambda: self.save(card), message)
-                self.assertEqual((len(opened), self._effects(card)), (1, ("blocked", [], [], 0)))
-        self.save(card)
+                if index:
+                    answer_suite.actions.run(self._release(card))
+                self.assertEqual(self._post(one)[1]["delivery"], "pending")
+                self.assertEqual((len(opened), self._effects(card)), (1, ("blocked", [], [], 1)))
+        answer_suite.actions.run(self._release(card))
         status, comments, events, rows = self._effects(card)
-        self.assertEqual((status, len(comments), events, rows), ("blocked", 1, ["commented"], 1))
+        self.assertEqual((status, len(comments), events, rows), ("ready", 1, ["commented", "unblocked"], 1))
 
     def test_card_operation_comment_is_looked_up_before_the_question_and_used_only_for_a_current_one(self) -> None:
-        shell, core = answer_suite.shell, answer_suite.core
         card = self._question()
-        stale, run = self._pins(card, "one"), int(self._read("task_runs", card)[-1]["id"])
-        with self.once_open(lambda: _host_without("add_comment")), mock.patch.object(shell, "load_question") as question:
-            self.refused(lambda: self.save(card), core.NOT_SAVED)
-            question.assert_not_called()
+        stale, run = self._actions(card)["one"], int(self._read("task_runs", card)[-1]["id"])
+        with self.once_open(lambda: _host_without("add_comment")):
+            self.assertEqual(self._post(stale)[1]["delivery"], "pending")
+        self.assertEqual(self._effects(card), ("blocked", [], [], 1))
         self.assertTrue(self._ask(card, run, headline="Another question?")["ok"])
         with self.once_open(lambda: _host_calls("add_comment", _raise(AssertionError("commented")))):
-            self.refused(lambda: shell._save(card, stale), core.REPLACED)
-        self.assertEqual(self._effects(card), ("blocked", [], [], 0))
-        self.save(card)
+            answer_suite.actions.run(self._release(card))
+        self.assertEqual(self._effects(card), ("blocked", [], [], 1))
+        answer_suite.handoff_question(task_id=card)
+        self.assertEqual(self._post(self._actions(card)["one"])[0], 201)
         self.assertEqual(len(self._effects(card)[1]), 1)
 
 
@@ -1232,7 +1327,7 @@ def discover(force=False):
     return found
 m = discover()
 def dispatch(tool, args):
-    return json.loads(registry.dispatch(tool, args, scope=m.scope_key))
+    return json.loads(registry.dispatch(tool, args, scope=m.scope_key, session_id="native-consent"))
 def tools():
     return sorted(k[5:] for k in inventory(m) if k.startswith("tool:"))
 '''
@@ -1249,13 +1344,13 @@ out["first"] = surface()
 for force in (False, True):
     m = discover(force)
 out["again"] = surface()
-out["store"] = str(importlib.import_module(NS + ".trail").trail_db_path())
+out["store"] = str(importlib.import_module(NS + ".ledger").ledger_path())
 '''
-HOOK_ORDER = ["pre_tool_call", "post_approval_response", "on_kanban_dispatch_tick", "kanban_task_blocked",
-              "kanban_task_completed", "on_kanban_worker_exited", "on_kanban_dispatch_tick", "kanban_task_completed",
-              "kanban_task_blocked", "on_kanban_worker_exited", "kanban_task_completed", "on_kanban_worker_exited",
-              "kanban_task_completed", "on_kanban_worker_exited", "pre_llm_call", "post_compaction", "post_api_request",
-              "on_kanban_dispatch_tick"]
+HOOK_ORDER = ["pre_tool_call", "on_kanban_dispatch_tick", "kanban_task_blocked",
+              "kanban_task_completed", "on_kanban_worker_exited", "on_kanban_dispatch_tick",
+              "on_kanban_dispatch_tick", "kanban_task_completed", "on_kanban_worker_exited",
+              "pre_llm_call", "post_compaction", "post_api_request",
+              "kanban_task_blocked", "kanban_task_completed", "on_kanban_dispatch_tick"]
 WORKER_TOOLS = ["factonio_change_gate", "factonio_log_decision", "factonio_request_intervention"]
 
 
@@ -1281,13 +1376,14 @@ class TestAuthorityDiscovery(unittest.TestCase):
             with isolated_hermes_home(stores=True) as home:
                 _install(home, copy=copy)
                 out = run_fresh(_DISCOVER + _SURFACE, home=home.parent)
-                self.assertEqual(Path(out.pop("store")), home / "plugin-data" / "factonio" / "trail.db")
+                self.assertEqual(Path(out.pop("store")), home / "plugin-data" / "factonio" / "ledger.db")
                 self.assertEqual(out["first"], out["again"], "rediscovery replaces, never adds")
                 seen[copy] = out["first"]
         self.assertEqual(seen[False], seen[True])
         linked = seen[False]
         self.assertEqual([k[5:] for k in linked["inventory"] if k.startswith("hook:")], HOOK_ORDER)
         self.assertEqual((len(linked["schemas"]), len(linked["skills"]), linked["cli"]), (23, 10, ["factonio"]))
+        self.assertNotIn("factonio_record_retry_decision", linked["schemas"])
         self.assertGreater(linked["prompt"], 100)
         self.assertEqual(linked["offline_trial"], [], "the SDK trial stays out of a live load")
 
@@ -1301,6 +1397,8 @@ out["gate"] = gate(m, "factonio_land_change", {"repo": "acme/svc", "change_id": 
         for name, worker in (("owner", False), ("factonio", True), ("run", True)):
             with self.subTest(name), isolated_hermes_home(stores=True) as home:
                 _register(home, merge_policy="auto")
+                from factonio import ledger
+                before = ledger.histories(tuple(ledger.TYPES))
                 active = home if name == "run" else home / "profiles" / name
                 active.mkdir(parents=True, exist_ok=True)
                 _install(active)
@@ -1312,8 +1410,9 @@ out["gate"] = gate(m, "factonio_land_change", {"repo": "acme/svc", "change_id": 
                     self.assertEqual([out[k]["error"] for k in ("start", "land")],
                                      ["Unknown tool: factonio_start", "Unknown tool: factonio_land_change"])
                     self.assertIn("refused in the factonio worker profile", out["gate"][0])
-                    self.assertEqual(_trail(), [])
+                    self.assertEqual(ledger.histories(tuple(ledger.TYPES)), before)
                 else:
+                    self.assertNotIn("factonio_record_retry_decision", out["tools"])
                     self.assertEqual((len(out["tools"]), out["start"]["ok"], len(_cards())), (23, True, 1), out)
                     self.assertEqual(out["gate"], [], "an auto policy is not vetoed for the owner")
 
@@ -1331,7 +1430,8 @@ out["owner"] = gate(m, "kanban_complete", {"summary": "done"}, "c3")
         self.assertEqual([len(out[k]) for k in ("leak", "clean", "owner")], [1, 1, 0], out)
         self.assertIn("restricted verification-scenario terms", out["leak"][0])
         self.assertNotIn("spec.md", out["leak"][0])
-        self.assertIn("spec.md", out["clean"][0], "the Define handoff is checked once the barrier passes")
+        self.assertNotIn("definition.json", out["leak"][0])
+        self.assertIn("definition.json", out["clean"][0], "the Define handoff is checked once the barrier passes")
 
 
 # The approval of a landing in a fresh interactive process: the host's own dispatch, gate and hook order, with only the
@@ -1357,6 +1457,13 @@ def ask(answer=None, **change):
     answers[:], shown = [answer], len(prompts)
     blocked = resolve_pre_tool_block("factonio_land_change", {**args, **change}, tool_call_id=f"c{next(calls)}")
     return [blocked is not None, len(prompts) - shown]
+def answer(option):
+    decisions = importlib.import_module(NS + ".orchestrator.decisions")
+    offer = dispatch("factonio_land_change", args)
+    assert "question_id" in offer, offer
+    q = decisions.read_question(offer["question_id"])
+    result = decisions.decide(q["workstream"], q["id"], option, "", q["digest"], decisions.Caller("desktop", False, (), True))
+    return [bool(result["decision_id"]), len(merges)]
 def land(**change):
     """``[ok, merges run]`` of a direct dispatch."""
     before = len(merges)
@@ -1374,6 +1481,9 @@ class TestAuthorityConsent(unittest.TestCase):
         replies = {" ".join(call): forge(call).stdout for call in (["api", "graphql"], ["pr", "merge"], ["pr", "view"])}
         with isolated_hermes_home(stores=True) as home:
             ask_suite._register(home, checkout=False)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-consent", {"code": "t_c", "behavior": "t_v"}, repository=ask_suite.REPO, change=21,
+                        head=ask_suite.SHA, verdicts={"code": "pass", "behavior": "pass"})
             _install(home, config=config)
             return run_fresh(_DISCOVER + _CONSENT + body, home=home.parent, PIN_REPLIES=json.dumps(replies),
                              **{"HERMES_INTERACTIVE": "1", **env})
@@ -1381,30 +1491,31 @@ class TestAuthorityConsent(unittest.TestCase):
     def test_authority_one_human_answer_lands_one_exact_target_once(self) -> None:
         out = self.consent('''
 out["unasked"] = land()
-out["denied"] = [ask("deny"), land()]
-out["approved"] = ask("once")
 out["retargeted"] = [land(change_id=22), land(expected_head_sha="b" * 40), land(method="rebase")]
-out["landed"] = land(); out["replayed"] = land(); out["asked_again"] = ask("deny")
-out["always"] = [ask("always"), land(), land(), ask("deny")]
+out["always"] = [ask("always"), land()]
+out["landed"] = answer("land")
+out["replayed"] = land(); out["asked_again"] = ask("deny")
 ''')
         self.assertEqual(out, {
-            "unasked": [False, 0], "denied": [[True, 1], [False, 0]], "approved": [False, 1],
-            "retargeted": [[False, 0]] * 3, "landed": [True, 1], "replayed": [False, 0], "asked_again": [True, 1],
-            "always": [[False, 1], [True, 1], [False, 0], [True, 1]]})
+            "unasked": [False, 0], "retargeted": [[False, 0]] * 3,
+            "landed": [True, 1], "replayed": [True, 0], "asked_again": [False, 0],
+            "always": [[False, 0], [False, 0]]})
+        denied = self.consent('out["denied"] = [answer("not_now"), land()]')
+        self.assertEqual(denied, {"denied": [[True, 0], [False, 0]]})
 
     def test_authority_a_chat_destination_is_no_consent_without_readable_approvals(self) -> None:
         out = self.consent('''
 import hermes_cli.config as host
 with env(HERMES_SESSION_PLATFORM="telegram", HERMES_SESSION_CHAT_ID="c1", HERMES_SESSION_KEY="k"):
-    out["chat"] = gate(m, "factonio_land_change", args, "g0")[0][:7]
+    out["chat"] = [ask("once"), land()]
     with mock.patch.object(host, "load_config_readonly", side_effect=OSError("unreadable")):
-        out["unreadable"] = [gate(m, "factonio_land_change", args, "g2")[0][:5], ask("once"), land()]
+        out["unreadable"] = [ask("once"), land()]
     with mock.patch.dict(sys.modules, {"hermes_cli.config": None}):
-        out["no_reader"] = [gate(m, "factonio_land_change", args, "g1")[0][:5], land()]
+        out["no_reader"] = [ask("once"), land()]
 out["readable"] = [ask("once"), land()]
 ''')
-        self.assertEqual(out, {"chat": "approve", "unreadable": ["block", [True, 0], [False, 0]],
-                               "no_reader": ["block", [False, 0]], "readable": [[False, 1], [True, 1]]})
+        expected = dict.fromkeys(("chat", "unreadable", "readable"), [[False, 0], [False, 0]])
+        self.assertEqual(out, {**expected, "no_reader": [[True, 0], [False, 0]]})
 
     def test_authority_only_an_attended_turn_may_be_asked(self) -> None:
         out = self.consent('''
@@ -1417,23 +1528,24 @@ out["refused"] = [attempt(HERMES_CRON_SESSION="1"), attempt(HERMES_SINGLE_QUERY_
                   attempt(HERMES_INTERACTIVE=""), attempt(HERMES_KANBAN_TASK="t_w"), attempt(HERMES_PROFILE="factonio")]
 from gateway import session_context, session_finite
 with mock.patch.object(session_context, "get_session_env", side_effect=RuntimeError("host")):
-    out["unknown_session"] = gate(m, "factonio_land_change", args, "g1")[0][:5]
+    out["unknown_session"] = attempt()
 with mock.patch.object(session_finite, "finite_turn_required", return_value=True):
-    out["finite"] = gate(m, "factonio_land_change", args, "g2")[0][:5]
+    out["finite"] = attempt()
 from tools import approval_context
 with env(HERMES_INTERACTIVE=""):
     for n, probe in enumerate(("is_local_interactive_session", "is_viewer_turn_with_approver")):
         for known in ({"return_value": True}, {"side_effect": RuntimeError("host")}):
             with mock.patch.object(approval_context, probe, **known):
-                out.setdefault(probe, []).append(gate(m, "factonio_land_change", args, f"p{n}{sorted(known)}")[0][:7])
+                out.setdefault(probe, []).append(attempt())
 ''')
-        self.assertEqual(out, {"attended": [[False, 1], [True, 1]], "refused": [[[True, 0], [False, 0]]] * 7,
-                               "unknown_session": "block", "finite": "block",
-                               "is_local_interactive_session": ["approve", "block B"],
-                               "is_viewer_turn_with_approver": ["approve", "block B"]})
+        pending, blocked = [[False, 0], [False, 0]], [[True, 0], [False, 0]]
+        self.assertEqual(out, {"attended": pending, "refused": [pending] * 5 + [blocked] * 2,
+                               "unknown_session": pending, "finite": pending,
+                               "is_local_interactive_session": [pending, pending],
+                               "is_viewer_turn_with_approver": [pending, pending]})
 
     def test_authority_approval_mode_defaults_to_asking_and_never_guesses(self) -> None:
-        asked, refused = [[False, 1], [True, 1]], [[True, 0], [False, 0]]
+        asked = refused = [[False, 0], [False, 0]]  # no host mode answers the ledger question
         cases = {"": asked, "approvals: {}\n": asked, "approvals:\n  mode: off\n": refused, "approvals:\n  mode: bogus\n": refused,
                  "approvals: later\n": refused, "approvals:\n  mode: manual\n": asked}
         out = self.consent(f'''

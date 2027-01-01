@@ -125,8 +125,16 @@ def fixture(*change: dict[str, Optional[str]], tasks: Optional[list[dict[str, An
         fx = Fixture(home, list(change) or [{"b.txt": "b\n"}], root or {})
         add_repo(REPO, local_path=str(fx.local), clone=False, inspect_remote=False, publish_policy="auto", **repo)
         trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, phase="define", result="spawned")
-        write_spec(WS)
-        _seed(tasks or [card("t_b1", "build", 0)], runs(fx.head) if runs else {"t_b1": [handoff(fx.head)]})
+        write_spec(WS, repository=REPO)
+        reports = runs(fx.head) if runs else {"t_b1": [handoff(fx.head)]}
+        admissions = []
+        for task in tasks or [card("t_b1", "build", 0)]:
+            last = (reports.get(task["id"]) or [{}])[-1]
+            meta = json.loads(last.get("metadata") or "{}")
+            admissions.append(dict(task, repository=meta.get("repo", REPO)))
+            if meta.get("pr_number") and not meta.get("head_sha"):
+                last["metadata"] = json.dumps(dict(meta, head_sha=None))
+        _seed(admissions, reports)
         yield fx
 
 
@@ -141,20 +149,22 @@ def round_cards() -> list[dict[str, Any]]:
     return [card("t_b1", "build", 0), card("t_code", "code", 1, header=change), card("t_beh", "behavior", 2, header=change)]
 
 
-def record_round(head: str) -> None:
-    from factonio import trail
+def record_round(head: str, outcome: str = "pass", findings: list[dict[str, Any]] | None = None) -> None:
+    from tests._repo_fixtures import seed_review
 
-    trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b1", result="spawned",
-                       evidence={"pr_number": PR, "head_sha": head, "unit": "u1", "verify_code_task_id": "t_code",
-                                 "verify_behavior_task_id": "t_beh", "rigor": "standard"})
+    seed_review(WS, {"code": "t_code", "behavior": "t_beh"}, repository=REPO, change=PR, head=head,
+                unit="u1", build="t_b1", findings={"code": findings or []},
+                verdicts={"code": "reject" if outcome == "reject" else "pass",
+                          "behavior": "inconclusive" if outcome == "inconclusive" else "pass"})
 
 
 def retries() -> int:
     from factonio.foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-    from factonio.verification.panel import summarize_unit_retries
+    from factonio.metrics.card_scope import read_retry_records
+    from factonio.verification.retry_charges import unit_retries
 
     _, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=WS)
-    return summarize_unit_retries(tasks, runs, max_retries=5, implicit_unit=True)["by_unit"]["u1"]["retries"]
+    return unit_retries(tasks, runs, read_retry_records(), max_retries=5, implicit_unit=True)["by_unit"]["u1"]["retries"]
 
 
 def used_builds(count: int) -> tuple[list[dict[str, Any]], Any]:
@@ -170,7 +180,8 @@ class _Case(unittest.TestCase):
         self.assertFalse(res["ok"], res)
         self.assertRegex(res["error"], pattern)
         self.assertFalse(res.get("pushed"), res)
-        self.assertEqual(_trail_rows("rebase_change"), [])
+        self.assertEqual([r["result"] for r in _trail_rows("rebase_change")],
+                         ["refused"] if pattern == "the Change is unchanged" else [])
 
     @contextlib.contextmanager
     def unpublished(self, fx: Fixture) -> Iterator[None]:
@@ -210,7 +221,8 @@ class TestRebaseOnlyBudget(_Case):
             fmt = "--format=%an%n%ae%n%ad%n%cn%n%cd%n%B"
             self.assertEqual(_git(fx.origin, "log", fmt, f"{base}..{new}"), _git(fx.origin, "log", fmt, f"{fx.root}..{fx.head}"))
             self.assertEqual((retries(), _git(fx.local, "status", "--porcelain"), _git(fx.local, "rev-parse", "HEAD")), before)
-            self.assertEqual((before[0], _trail_rows("spawn_build"), _trail_rows("spawn_assessment")), (4, [], []))
+            from tests._recorded import spawned_builds
+            self.assertEqual((before[0], spawned_builds(WS), _trail_rows("spawn_assessment")), (4, [], []))
             self.assertTrue(spawn_build_card(REPO, WS, "fix and rebase", "fix", unit="u1")["ok"])
             self.assertEqual(retries(), 5)
 
@@ -498,7 +510,12 @@ class TestRebaseOnlyRefusal(_Case):
                 ("rebase_change", "other", "t_b1", {"pushed": True}, "continuous"),
                 ("rebase_note", WS, "t_b1", {"pushed": True}, "continuous"),
             ):
-                trail.log_decision(name, workstream=ws, repo_slug=REPO, card_id=cid, evidence={**link, **ev}, result=result)
+                if name == "rebase_note":
+                    trail.log_decision(name, workstream=ws, repo_slug=REPO, card_id=cid, evidence={**link, **ev}, result=result)
+                else:
+                    from tests._repo_fixtures import seed_move
+                    seed_move(dict(link, **ev, ok=result != "error", verdict_continuous=True), kind=name.removesuffix("_change"),
+                              workstream=ws, repo_slug=REPO, card_id=cid)
             res = fx.call(expected_head_sha=edited)
             self.assertRegex(res["error"], "unrecorded edit")
             self.assertEqual(fx.ref(BRANCH), edited)
@@ -526,6 +543,18 @@ class TestRebaseOnlyRefusal(_Case):
                 res = fx.raw({"repo": REPO, "change_id": PR, "workstream": WS, "card_id": cid,
                               "rebase_only": {"expected_head_sha": fx.head}})
                 self.assert_refused(fx, res, "not a Build Card")
+
+    def test_a_deleted_newer_report_still_rules_out_the_older_head(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with fixture(tasks=[card("t_b1", "build", 1), card("t_b2", "build", 0)],
+                     runs=lambda h: {"t_b1": [handoff(h)], "t_b2": [handoff("f" * 40)]}) as fx:
+            with connect_closing() as conn:
+                conn.execute("DELETE FROM tasks WHERE id='t_b2'")
+                conn.commit()
+            fx.move_base({"t.txt": "t\n"})
+            with self.unpublished(fx):
+                self.assert_refused(fx, fx.call(), "newest completed Build.*t_b2")
 
     def test_rebase_only_refusal_of_a_target_that_is_not_one_open_unstacked_change(self):
         for name, node, pattern in (
@@ -560,7 +589,6 @@ class TestRebaseOnlyRefusal(_Case):
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.repos import rebase_only
         from factonio.repos.rebase_replay import Replayer
-        from hermes_cli.kanban_db_connect import connect_closing
 
         original, push, owner, paused = Replayer.replay, rebase_only._push, "acme-owner", list[str]()
 
@@ -574,10 +602,9 @@ class TestRebaseOnlyRefusal(_Case):
         with fixture() as fx, mock.patch("factonio.repos.pause_gate.forge_gate_refusal", gate):
             fx.move_base({"t.txt": "t\n"})
             trail.log_decision("start_workstream", workstream=owner, repo_slug=REPO, phase="define", result="spawned")
-            _seed([card("t_o1", "build", 1)], {"t_o1": [run(repo=REPO, branch=BRANCH, head_sha=fx.head)]})
-            with connect_closing() as conn:
-                conn.execute("UPDATE tasks SET tenant = ? WHERE id = 't_o1'", (owner,))
-                conn.commit()
+            with mock.patch("tests._finding_builds.WS", owner):
+                _seed([dict(card("t_o1", "build", 1), repository=REPO)],
+                      {"t_o1": [run(repo=REPO, branch=BRANCH, head_sha=fx.head)]})
             with self.unpublished(fx), mock.patch.object(Replayer, "replay", pausing):
                 self.assert_refused(fx, fx.call(), f"{owner} is paused")
             with self.unpublished(fx), mock.patch.object(Replayer, "replay", side_effect=AssertionError("replayed")):
@@ -608,7 +635,7 @@ class TestRebaseOnlyRefusal(_Case):
             _git(fx.seed, "merge", "-q", "--no-edit", "main")
             _git(fx.seed, "push", "-q", "origin", BRANCH)
             fx.head = fx.ref(BRANCH)
-            _seed([card("t_b2", "build", 5)], {"t_b2": [handoff(fx.head)]})
+            _seed([dict(card("t_b2", "build", 5), repository=REPO)], {"t_b2": [handoff(fx.head)]})
             fx.move_base({"t.txt": "t2\n"})
             res = fx.raw({"repo": REPO, "change_id": PR, "workstream": WS, "card_id": "t_b2",
                           "rebase_only": {"expected_head_sha": fx.head}})
@@ -646,7 +673,7 @@ class TestRebaseOnlyRefusal(_Case):
                 res = fx.call()
             self.assertEqual((res["ok"], res["unconfirmed"], res["pushed"]), (False, True, None))
             self.assertEqual((fx.file(BRANCH, "b.txt"), res["live_head_sha"]), ("raced\n", fx.ref(BRANCH)))
-            self.assertEqual(_trail_rows("rebase_change"), [])
+            self.assertEqual([r["result"] for r in _trail_rows("rebase_change")], ["pending"])
         with fixture() as fx:
             fx.move_base({"t.txt": "t\n"})
             hook = fx.origin / "hooks" / "pre-receive"
@@ -654,6 +681,26 @@ class TestRebaseOnlyRefusal(_Case):
             hook.chmod(0o755)
             with self.unpublished(fx):
                 self.assert_refused(fx, fx.call(), "the Change is unchanged")
+
+    def test_a_branch_that_cannot_be_recorded_is_not_moved(self):
+        from factonio import ledger
+        from factonio.repos.moves import request_move
+        with isolated_hermes_home(stores=True), self.assertRaisesRegex(ledger.LedgerUnavailable, "recorded safely"):
+            request_move("rebase", {"head_branch": "holdout/private"}, slug=REPO, workstream=WS,
+                         card_id="t_b1", actor=None)
+
+    def test_rebase_only_cannot_push_without_its_request(self):
+        from factonio import ledger
+        from factonio.repos import rebase_only
+
+        with fixture() as fx:
+            fx.move_base({"t.txt": "t\n"})
+            with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("full")), \
+                    mock.patch.object(rebase_only, "_push") as push:
+                self.assertFalse(fx.call()["ok"])
+            push.assert_not_called()
+            self.assertEqual(fx.ref(BRANCH), fx.head)
+            self.assertEqual(_trail_rows("rebase_change"), [])
 
     def test_rebase_only_refusal_to_call_an_unconfirmed_push_success(self):
         from factonio.repos import rebase_only
@@ -664,8 +711,9 @@ class TestRebaseOnlyRefusal(_Case):
             sha = real(cwd, remote, branch)
             pushed.append(sha)
             return None if branch == BRANCH and sha != fx.head else sha
+        from tests.test_restack_record import the_end_is_not_recorded
         for name, patch in (("readback", mock.patch.object(rebase_only, "remote_branch_commit", blind)),
-                            ("trail", mock.patch.object(rebase_only, "log_decision", side_effect=OSError("full")))):
+                            ("ledger", the_end_is_not_recorded())):
             with self.subTest(name), fixture() as fx:
                 base = fx.move_base({"t.txt": "t\n"})
                 with patch:
@@ -674,7 +722,15 @@ class TestRebaseOnlyRefusal(_Case):
                 self.assertEqual((res["old_head_sha"], res["new_head_sha"], res["target_base_sha"]),
                                  (fx.head, fx.ref(BRANCH), base))
                 self.assertIn("Do not repeat", res["error"])
-                self.assertEqual(_trail_rows("rebase_change"), [])
+                [pending] = _trail_rows("rebase_change")
+                self.assertEqual(pending["result"], "pending")
+                from factonio import ledger
+                from factonio.orchestrator.actions import run
+                [request] = [e for e in ledger.outstanding(ledger.read(WS)) if e.data["kind"] == "rebase"]
+                with mock.patch.object(rebase_only, "_push", side_effect=AssertionError("second push")):
+                    run(request)
+                [done] = _trail_rows("rebase_change")
+                self.assertEqual((done["pending"], done["evidence"]["new_head_sha"]), (False, fx.ref(BRANCH)))
                 repeat = fx.call()
                 self.assertFalse(repeat["ok"])
                 self.assertEqual(fx.ref(BRANCH), res["new_head_sha"])
@@ -727,16 +783,21 @@ class TestRebaseOnlyVerify(_Case):
         for name, (runs, recorded) in cases.items():
             with self.subTest(name), fixture(tasks=round_cards(), runs=runs) as fx:
                 if recorded:
-                    record_round(fx.head)
+                    record_round(fx.head, name, rejected if name == "reject" else [])
                 fx.move_base({"t.txt": "t\n"})
                 res = fx.call()
                 self.assertEqual((res["ok"], res["verdict_continuous"], res["reverify_required"]), (True, False, True), res)
                 self.assertEqual(res["open_findings"], ["t_code#1"] if name == "reject" else [])
+                from factonio import ledger
+                receipt = next(e for e in ledger.read(WS) if e.id == res["decision_id"])
+                self.assertEqual((receipt.data["new_head"], receipt.data["same_patch"]), (fx.ref(BRANCH), True))
+                self.assertEqual(_trail_rows("rebase_change")[0]["result"], "reverify_required")
 
     def test_rebase_only_verify_findings_survive_and_no_choice_discharges_one(self):
         rejected = [{"rule": "r", "kind": "code", "severity": "blocking"}]
         with fixture({"a.txt": edit(LINES, l10="change 10")}, tasks=round_cards(),
                      runs=lambda h: {**verified(h), "t_code": [run("reject", rejected, head_sha=h)]}) as fx:
+            record_round(fx.head, "reject", rejected)
             fx.move_base({"a.txt": edit(LINES, l10="trunk 10")})
             with self.unpublished(fx):
                 for extra in ({}, {"resolutions": [{"id": "a" * 64, "choice": "base"}]}):
@@ -754,7 +815,8 @@ class TestRebaseOnlyVerify(_Case):
                 def moving(*args: Any, fx: Fixture = fx, **kw: Any) -> Any:
                     fx.move_base({"u.txt": fx.ref("main")})
                     return real(*args, **kw)
-                patch = mock.patch.object(rebase_only, "log_decision", side_effect=OSError("full")) if name == "trail" \
+                from tests.test_restack_record import the_end_is_not_recorded
+                patch = the_end_is_not_recorded() if name == "trail" \
                     else mock.patch.object(rebase_only, "verify_state_outcome", moving)
                 with patch:
                     res = fx.call()
@@ -796,11 +858,11 @@ class TestRebaseOnlyVerify(_Case):
             self.assertEqual(len(_trail_rows("rebase_change")), 1)
 
     def test_rebase_only_verify_follows_a_branch_published_after_its_build(self):
-        from factonio import trail
         from factonio.orchestrator.pause_owner import sent_restacks
 
         with fixture(runs=lambda h: {"t_b1": [run(repo=REPO, branch=BRANCH, head_sha=h, base_branch="main")]}) as fx:
-            trail.log_decision("publish_change", workstream=WS, repo_slug=REPO, phase="publish", result="published",
+            from tests._publication import publication
+            publication(workstream=WS, repo_slug=REPO, phase="publish", result="published",
                                evidence={"repo": REPO, "change_id": PR, "branch": BRANCH, "head_sha": fx.head})
             fx.move_base({"t.txt": "t\n"})
             [row] = _trail_rows("publish_change")

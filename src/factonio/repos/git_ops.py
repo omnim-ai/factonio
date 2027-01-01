@@ -6,20 +6,17 @@ Also owns the default `git` / `gh` seam implementations the package facade binds
 from __future__ import annotations
 
 import fnmatch
-import hashlib
 import os
 import subprocess
 import sys
-import uuid
 from pathlib import Path
-from typing import Any, Iterable, Mapping, NamedTuple, Optional, Union
+from typing import Any, Iterable, Mapping, Optional
 
 from ..foundation.git_cli import (
     MANAGED_WORKTREES_DIR,
     clean_git_env,
     dirty_status_entries,
     git_err,
-    held_ref_update,
     run_gh,
     run_git,
     run_git_lookup,
@@ -29,7 +26,6 @@ from ..foundation.validators import (
     DEFAULT_GITLAB_HOST,
     FULL_SHA_RE,
     PRESENT,
-    UNKNOWN,
     is_local_only_entry,
     lookup_state,
     validate_default_branch,
@@ -95,17 +91,15 @@ def run_git_default(
     args: list[str],
     *,
     cwd: Path,
-    input_text: Optional[Union[str, bytes]] = None,
+    input_text: Optional[str] = None,
     timeout: int = 30,
-    text: bool = True,
-) -> subprocess.CompletedProcess[Any]:
+) -> subprocess.CompletedProcess[str]:
     """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``. Every call targets its explicit
     ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it. A remote lookup
-    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started. ``text=False``
-    exchanges raw bytes: decoding would turn CRLF and a lone CR into LF."""
+    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started."""
     if args[:1] == ["ls-remote"]:
         return run_git_lookup(args, cwd=cwd, timeout=timeout, env=clean_git_env())
-    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, text=text, env=clean_git_env())
+    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env=clean_git_env())
 
 
 def run_git_ro_default(args: list[str], *, cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -234,14 +228,6 @@ def ensure_worktrees_excluded(repo_path: str | Path) -> dict[str, Any]:
         return {**out, "reason": str(exc)}
 
 
-def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
-    """Whether ``descendant`` contains ``ancestor``; a commit this checkout does not have is not contained."""
-    try:
-        return bool(_facade._run_git(["merge-base", "--is-ancestor", ancestor, descendant], cwd=cwd).returncode == 0)
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str] = None) -> Optional[str]:
     """Return the stable `git patch-id` of a commit, range, or merge-base diff (None if empty).
 
@@ -271,62 +257,6 @@ def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str]
     return tokens[0] if tokens else None
 
 
-# Everything that shapes an exact comparison is set here, so that no user or repository setting, replaced object or
-# committed ``.gitmodules`` hides or reshapes a change. A setting without a command-line option is a ``-c`` one.
-_EXACT_GIT = ("--no-replace-objects", "--literal-pathspecs", *(arg for setting in (
-    "core.quotePath=false", "diff.orderFile=", "diff.external=", "diff.noprefix=false", "diff.mnemonicPrefix=false",
-    "diff.context=3", "diff.interHunkContext=0", "diff.algorithm=myers", "diff.suppressBlankEmpty=false",
-    "merge.renames=false", "merge.renormalize=false") for arg in ("-c", setting)))
-_EXACT_DIFF = ("diff-tree", "-r", "--no-renames", "--no-relative", "--ignore-submodules=none")
-_EXACT_PATCH = (
-    "--patch", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--unified=3",
-    "--inter-hunk-context=0", "--diff-algorithm=myers", "--no-indent-heuristic", "--src-prefix=a/", "--dst-prefix=b/")
-
-
-def _exact_git(cwd: Path, *args: str, stdin: Optional[bytes] = None) -> bytes:
-    done = _facade._run_git([*_EXACT_GIT, *args], cwd=cwd, input_text=stdin, timeout=120, text=False)
-    if done.returncode != 0:
-        raise RuntimeError(git_err(done, args[0]))
-    return bytes(done.stdout)
-
-
-def _exact_patch_id(cwd: Path, base: str, rev: str) -> Optional[str]:
-    """A digest of everything that changed from commit ``base`` to ``rev`` (``None``: nothing did): each changed path with its
-    modes, status and `git patch-id --verbatim`, so whitespace, line endings, binary contents and submodule commits count
-    too. Each path has its own patch-id: after a binary patch `git patch-id` skips the header of the next file, and
-    with it the name of an empty or binary one. It also ignores the rest of a line after a NUL, so such a text patch raises."""
-    *fields, end = _exact_git(cwd, *_EXACT_DIFF, "--raw", "-z", "--no-abbrev", base, rev, "--").split(b"\0")
-    if end or len(fields) % 2:
-        raise RuntimeError("git diff-tree: unreadable list of changed files")
-    digest = hashlib.sha256()
-    for path, change in sorted(zip(fields[1::2], fields[::2], strict=True)):
-        old_mode, new_mode, _, _, status = change.removeprefix(b":").split(b" ")
-        patch = _exact_git(cwd, *_EXACT_DIFF, *_EXACT_PATCH, base, rev, "--", os.fsdecode(path))
-        if b"\0" in patch:
-            raise RuntimeError("a text file of the patch holds a NUL byte, so the patch cannot be compared exactly")
-        patch_id = _exact_git(cwd, "patch-id", "--verbatim", stdin=patch).split()
-        if not patch_id:
-            raise RuntimeError("git patch-id: a changed file has no patch id")
-        digest.update(b"\0".join((old_mode, new_mode, status, path, patch_id[0], b"")))
-    return digest.hexdigest() if fields else None
-
-
-def _exact_patch_ids(cwd: Path, verified: str, verified_base: Optional[str], head: str, base: Optional[str]
-                     ) -> tuple[Optional[str], Optional[str], bool]:
-    """`_exact_patch_id` of ``verified`` and ``head``, each since its merge base, and whether equal ones also change the same
-    places: a patch-id does not say where in repeated lines a change is, so moving the verified patch to the new base must
-    give exactly the files of ``head``."""
-    if not verified_base or not base:
-        raise ValueError("an exact comparison needs both base commits")
-    old, new = (_exact_git(cwd, "merge-base", validate_git_ref(ref, "base_ref"), rev).decode("ascii").strip()
-                for ref, rev in ((verified_base, verified), (base, head)))
-    ids = _exact_patch_id(cwd, old, verified), _exact_patch_id(cwd, new, head)
-    if None in ids or ids[0] != ids[1]:
-        return *ids, True
-    rebased = _exact_git(cwd, "merge-tree", "--write-tree", f"--merge-base={old}", new, verified)
-    return *ids, rebased.strip() == _exact_git(cwd, "rev-parse", "--verify", f"{head}^{{tree}}").strip()
-
-
 def _resolve_commit(cwd: Path, rev: str) -> str:
     proc = _facade._run_git(["rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"], cwd=cwd)
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -341,24 +271,18 @@ def verify_patch_continuity(
     *,
     base_ref: Optional[str] = None,
     verified_base_ref: Optional[str] = None,
-    exact: bool = False,
 ) -> dict[str, Any]:
     """Check whether `head_sha` carries the same patch as the verified commit (`git patch-id --stable`).
 
-    A verdict stays valid across mechanical rebases when the stable patch-ids match. With ``exact`` both are
-    `_exact_patch_ids`, so a difference in any byte, name, mode or place ends it.
+    A verdict stays valid across mechanical rebases when the stable patch-ids match.
     """
     try:
         cwd = Path(repo_path)
         verified_rev = _resolve_commit(cwd, validate_git_ref(verified_sha, "verified_sha"))
         head_rev = _resolve_commit(cwd, validate_git_ref(head_sha, "head_sha"))
-        same_commit, same_places = verified_rev == head_rev, True
-        if exact:
-            verified_pid, head_pid, same_places = _exact_patch_ids(cwd, verified_rev, verified_base_ref or base_ref,
-                                                                   head_rev, base_ref)
-        else:
-            verified_pid = compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref)
-            head_pid = compute_patch_id(cwd, head_rev, base_ref=base_ref)
+        same_commit = verified_rev == head_rev
+        verified_pid = compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref)
+        head_pid = compute_patch_id(cwd, head_rev, base_ref=base_ref)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {
             "ok": False,
@@ -371,8 +295,6 @@ def verify_patch_continuity(
         continuous, reason = True, "same commit"
     elif verified_pid is None or head_pid is None:
         continuous, reason = False, "empty diff; patch-id unavailable"
-    elif not same_places:
-        continuous, reason = False, "patch-id match, but the change is in another place than after a clean rebase"
     elif verified_pid == head_pid:
         continuous, reason = True, "patch-id match (mechanical rebase)"
     else:
@@ -582,12 +504,10 @@ def assess_trunk_drift(
     remote: str = "origin",
     fetch: bool = False,
     workflow_globs: Optional[Iterable[str]] = None,
-    base_sha: Optional[str] = None,
 ) -> dict[str, Any]:
     """Compare files changed on `<remote>/<base>` vs. the PR since their merge-base.
 
-    ``base_branch`` (a stacked PR's true ``baseRefName``) takes precedence over ``default_branch``. ``base_sha`` compares
-    with exactly that commit instead of the remote-tracking branch.
+    ``base_branch`` (a stacked PR's true ``baseRefName``) takes precedence over ``default_branch``.
     ``policy`` tiers the drift: ``clean`` (trunk not ahead), ``workflow_rebase_required`` (trunk touched a
     CI definition matching ``workflow_globs``, the forge's; default `DEFAULT_WORKFLOW_GLOBS`), ``generated_rebase_required`` (every overlapping file is ``linguist-generated``
     per the trunk ref's ``.gitattributes``), ``overlap_rebase_required`` (trunk and PR touched the same file),
@@ -600,7 +520,7 @@ def assess_trunk_drift(
         branch = validate_default_branch(base_branch or default_branch)
         remote = validate_remote(remote)
         head_ref = validate_git_ref(head_ref, "head_ref")
-        trunk_ref = validate_git_ref(base_sha, "base_sha") if base_sha else f"{remote}/{branch}"
+        trunk_ref = f"{remote}/{branch}"
         merge_base, ahead, trunk_raw, pr_raw = _collect_drift_inputs(cwd, trunk_ref, head_ref, remote, branch, fetch)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {
@@ -643,27 +563,26 @@ def verify_commit(cwd: Path, rev: str) -> Optional[str]:
     return sha or None
 
 
-def lookup_remote_branch(cwd: Path, destination: str, branch: str, timeout: float) -> tuple[str, Optional[str]]:
-    """``(state, commit)`` of ``branch`` on ``destination`` (a remote or URL) right now (`git ls-remote`, read-only: no ref
-    is updated): `lookup_state`'s answer, ``unknown`` too when Git cannot run; the commit only if present."""
-    ref = f"refs/heads/{branch}"
-    try:
-        proc = _facade._run_git(["ls-remote", "--exit-code", "--", destination, ref], cwd=cwd, timeout=timeout)
-    except (ValueError, OSError, subprocess.SubprocessError):
-        return UNKNOWN, None
+def read_remote_branch(cwd: Path, remote: str, branch: str) -> Optional[str]:
+    """Only a successful lookup or a confirmed missing branch can invalidate a pending decision."""
+    from ..foundation.validators import MISSING
+
+    ref = f"refs/heads/{validate_default_branch(branch)}"
+    proc = _facade._run_git(["ls-remote", "--exit-code", "--", remote, ref], cwd=cwd, timeout=60)
     out = proc.stdout or ""
     state = lookup_state(proc.returncode, out, ref)
+    if state == MISSING:
+        return None
     if state != PRESENT:
-        return state, None
-    return state, next(sha for sha, name in (line.split("\t") for line in out.splitlines()) if name == ref).lower()
+        raise OSError("Cannot read the remote branch.")
+    return next(sha for sha, name in (line.split("\t") for line in out.splitlines()) if name == ref).lower()
 
 
 def remote_branch_commit(cwd: Path, remote: str, branch: str) -> Optional[str]:
-    """The commit ``branch`` points to on ``remote`` right now, else ``None`` (unreachable remote, missing branch, ambiguous
-    or malformed answer)."""
+    """The live branch tip, or ``None`` for a missing, ambiguous or unreadable ref."""
     try:
-        return lookup_remote_branch(cwd, remote, validate_default_branch(branch), 60)[1]
-    except ValueError:
+        return read_remote_branch(cwd, remote, branch)
+    except (ValueError, OSError, subprocess.SubprocessError):
         return None
 
 
@@ -688,41 +607,6 @@ def create_branch_at(cwd: Path, branch: str, sha: str) -> None:
     proc = _facade._run_git(["branch", "--no-track", "--", branch, sha], cwd=cwd)
     if proc.returncode != 0:
         raise RuntimeError(f"git branch failed (exit {proc.returncode})")
-
-
-class LocalCreation(NamedTuple):
-    """The receipt of one creation of a local ``branch`` at ``sha``: ``marker``, its reflog message, is of no other one."""
-
-    branch: str
-    sha: str
-    marker: str
-
-    @property
-    def ref(self) -> str:
-        return f"refs/heads/{self.branch}"
-
-
-def new_creation(branch: str, sha: str) -> LocalCreation:
-    return LocalCreation(branch, sha, f"factonio:create:{uuid.uuid4().hex}")
-
-
-def seed_local_branch(cwd: Path, branch: str, source: str, created: list[LocalCreation], *, at: Optional[str] = None) -> None:
-    """Create the fresh ``branch`` at the tip of the local branch ``source``, or ``at`` that commit, and add its receipt to
-    ``created``, also when Git could not confirm it. ``ValueError`` when it was not, or may not have been, created."""
-    try:
-        sha = at or verify_commit(cwd, f"refs/heads/{source}")
-        if sha is None:
-            raise ValueError(f"local branch {source!r} is missing")
-        made = new_creation(branch, sha)
-        with held_ref_update(cwd, made.ref, sha, "0" * len(sha), message=made.marker) as commit:
-            done = False if commit is None else commit()
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError("Git could not be run") from None
-    if done is not False:
-        created.append(made)
-    if not done:
-        raise ValueError(f"local branch {branch!r} " + (
-            "could not be created" if done is False else "may have been created: Git could not confirm it"))
 
 
 def drop_branch(cwd: Path, branch: str) -> None:

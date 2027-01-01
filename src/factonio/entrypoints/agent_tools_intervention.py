@@ -1,8 +1,7 @@
 """Producer side of owner interventions: the worker tool ``factonio_request_intervention`` and the ``pre_tool_call``
 handoff check on ``kanban_block``. Thin shell: every rule (validation, run binding, when to refuse, the refusal text)
 lives in `projections.interventions`; this module only reads the worker env, ``kanban.db`` (under a write lock it
-never writes through, see `_locked_window`) and ``trail.db`` and appends the reserved ``intervention_request`` Trail
-row.
+never writes through, see `_locked_window`) and the ledger, and records the intervention request.
 """
 
 from __future__ import annotations
@@ -18,8 +17,7 @@ from ..foundation.store_kanban import (
     board_txn, open_kanban_ro, require_board_txn, resolve_kanban_db_path, task_workstream,
 )
 from ..projections import interventions as iv
-from ..trail import query_decisions_by_name
-from ..trail.decisions import log_decision_superseding
+from ..trail.decisions import query_decisions_by_name
 from ..verification.panel_parts.stamps import classify_phase, parse_json_list
 from .agent_tools_common import ToolSpec
 
@@ -106,7 +104,7 @@ def _locked_window(card_id: str, run_id: int) -> Iterator[tuple[dict[str, Any], 
 
     Reads the Card under a ``kanban.db`` write lock (`board_txn`, no Kanban write), kept until the caller's
     Trail append commits, so an unblock, claim or close of the Card waits for it instead of slipping in between.
-    Lock order is always ``kanban.db`` then ``trail.db``. ``PermissionError``, before any open, when the board file
+    Lock order is always board then ledger. ``PermissionError``, before any open, when the board file
     is missing, and outside the Card's current worker run or its own ``needs_input`` block."""
     from hermes_cli.kanban_db_connect import connect_closing
 
@@ -127,9 +125,13 @@ def tool_request_intervention(args: dict[str, Any], **_: Any) -> dict[str, Any]:
     """Validate one owner request and append it as the Card's ``intervention_request`` for the current run. A second
     request of the same run supersedes the first, also after that run's own ``needs_input`` block (a correction).
     Invalid input returns ``{ok: false, errors}`` and writes nothing."""
+    from .agent_tools_verify_handoff import host_folders
+
     card_id, run_id = _env_binding()
     request, errors = iv.request_from_args(args, run_id)
-    if request is None:
+    if request is not None:
+        errors = iv.never_shown(request, host_folders())
+    if request is None or errors:
         return {"ok": False, "errors": errors, "written": False}
     previous: list[Optional[str]] = [None]
     with _locked_window(card_id, run_id) as (row, window):
@@ -141,6 +143,7 @@ def tool_request_intervention(args: dict[str, Any], **_: Any) -> dict[str, Any]:
                                       "correct before its block; nothing was written.")
             return previous[0]
 
+        from ..trail.decisions import log_decision_superseding
         written = log_decision_superseding(
             iv.REQUEST_DECISION, chain=chain, phase=_TRAIL_PHASES.get(classify_phase(row)), actor="worker",
             card_id=card_id, workstream=task_workstream(row) or None, why=request["headline"], result="recorded",
@@ -206,15 +209,34 @@ def _handoff_due(card_id: str, run_id: Optional[int], kind: Any) -> Optional[int
 
 
 def handoff_directive(tool_name: str, args: Any) -> Optional[dict[str, Any]]:
-    """``pre_tool_call`` directive for a worker's ``kanban_block``: refuse a ``needs_input`` block whose run recorded
-    no request (`interventions.decide_block_handoff`), at most `interventions.HANDOFF_MAX_REFUSALS` times per process
-    even for overlapping calls. Never refuses after a role-drift refusal, without a run id, or when the check itself
-    fails; an exempt call returns before any lock or store read."""
+    """``pre_tool_call`` directive for a worker's ``kanban_block``: a ``needs_input`` block needs a recorded request, and
+    an amendment must not stop on a promise that the owner cannot read."""
     card_id = _env_card()
     if tool_name != HANDOFF_TOOL or not card_id:
         return None
     run_id = _env_run()
     kind = args.get("kind") if isinstance(args, dict) else None
+    # First the check that imports nothing: it must also answer while the plugin is being reloaded.
+    return _request_directive(card_id, run_id, kind) or _private_promise_directive(card_id, run_id, kind)
+
+
+def _private_promise_directive(card_id: str, run_id: Optional[int], kind: Any) -> Optional[dict[str, Any]]:
+    if kind != "needs_input" or run_id is None or card_id in _DRIFT_REFUSED:
+        return None
+    try:
+        from ..orchestrator.define_guardrails import private_promise_refusal
+
+        refusal = private_promise_refusal(card_id)
+    except Exception:  # advisory here: the question itself is refused for private text as well
+        logger.warning("Cannot check the amendment on %s", card_id, exc_info=True)
+        return None
+    return {"action": "block", "message": "BLOCKED: " + refusal} if refusal else None
+
+
+def _request_directive(card_id: str, run_id: Optional[int], kind: Any) -> Optional[dict[str, Any]]:
+    """Refuse a ``needs_input`` block whose run recorded no request (`interventions.decide_block_handoff`), at most
+    `interventions.HANDOFF_MAX_REFUSALS` times per process even for overlapping calls. Never refuses after a role-drift
+    refusal, without a run id, or when the check itself fails; an exempt call returns before any lock or store read."""
     if run_id is None or _handoff_due(card_id, run_id, kind) is None:
         return None
     with _HANDOFF_LOCK:  # one due check at a time: the count read, the store reads and the increment are one step

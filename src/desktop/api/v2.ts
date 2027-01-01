@@ -3,7 +3,7 @@
 // capability gate, the session taxonomy cache and the throttled `POST /v2/refresh`.
 import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-sdk'
 import type {
-  EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsContributorResponse, InsightsDetailResponse, InsightsPerformanceResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoDetailV2, RepoHarnessV2, ReposResponse,
+  EventsResponse, EvidenceDraftResponse, InboxItemV2, InboxResponse, InsightsContributorResponse, InsightsDetailResponse, InsightsPerformanceResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoDetailV2, RepoHarnessV2, ReposResponse,
   ResourceConfirmRequest, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse,
   StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkActiveResponse, WorkAllResponse, WorkDoneReviewResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
@@ -45,7 +45,7 @@ function parseJson(text: string): unknown {
 /** `{status, code, message}` from one HTTP status and its (already decoded) body. */
 function fromBody(status: number, body: unknown): V2ClientError {
   const detail = isRecord(body) ? body['detail'] : undefined
-  // A `/v2` envelope carries `message`; a v1 dict detail (e.g. the countersign 409) only `error`.
+  // A `/v2` envelope carries `message`; a v1 dict detail only `error`.
   const message = isRecord(detail) ? [detail['message'], detail['error']].find(nonBlank) : undefined
   if (isRecord(detail) && message !== undefined) {
     return { status, code: nonBlank(detail['code']) ? detail['code'] : statusCode(status), message }
@@ -169,6 +169,7 @@ export const getWorkDoneReview = (ctx: Rest, query?: { repo?: string }) => ctx.r
 export const getWorkAll = (ctx: Rest, query?: WorkAllQuery) => ctx.rest<WorkAllResponse>(withQuery('/v2/work/all', QUERY_PARAMS.workAll, query))
 export const getWorkstream = (ctx: Rest, workstream: string, opts?: PluginRestOptions) =>
   ctx.rest<WorkstreamDetailResponse>(`/v2/workstreams/${seg(workstream)}`, opts)
+export const getQuestion = (ctx: Rest, id: string) => ctx.rest<InboxItemV2>(`/v2/questions/${seg(id)}`)
 export const getInbox = (ctx: Rest, query?: InboxQuery) => ctx.rest<InboxResponse>(withQuery('/v2/inbox', QUERY_PARAMS.inbox, query))
 /** `GET /v2/inbox/{item_id}` (`v2_interventions`): one item's worker message, comments, attempts, earlier blocks, ids. */
 export const getInboxItem = (ctx: Rest, itemId: string, query?: InboxItemQuery) =>

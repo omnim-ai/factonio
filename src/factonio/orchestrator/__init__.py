@@ -4,7 +4,7 @@ Public facade for the ``orchestrator/`` subpackage. Every public name, legacy re
 seam of the former monolithic ``orchestrator.py`` is importable from here. Submodules resolve the
 patchable seams (``run_mechanical_verify``, ``acceptance_file_path``, ``get_repo``,
 ``_format_impl_verification_contract``, ``_format_harness_section``, ``_closure_snapshot``, ``_mv_log``,
-``render_recall_markdown``, ``load_panel_lanes``, ``summarize_panel``, ``expected_panel_lane_ids``,
+``render_recall_markdown``, ``summarize_panel``,
 ``discover_harness``, ``auto_subscribe_task``, ``logger``) on this module at call time through
 ``common.facade()``, so ``mock.patch("factonio.orchestrator.get_repo", ...)`` reaches every submodule caller.
 """
@@ -80,7 +80,6 @@ if TYPE_CHECKING:
         resolve_holdout_scope,
         run_mechanical_verify_local,
     )
-    from ..metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
     from ..projections.workstreams import needs_you_total as needs_you_total  # seam: the pause owner actions' count
     from ..foundation.store_kanban import (
         auto_subscribe_task,
@@ -93,11 +92,8 @@ if TYPE_CHECKING:
     from ..trail import (
         LiveCheckTracker,
         contains_holdout_reference,
-        find_mechanical_verify_receipt,
-        log_decision,
         query_decisions,
         recall_decisions,
-        record_transition,
         render_recall_markdown,
         scrub_public,
     )
@@ -121,12 +117,9 @@ if TYPE_CHECKING:
         card_targets,
         check_unit_retry_budget,
         evaluate_workstream_closure,
-        expected_panel_lane_ids,
-        load_panel_lanes,
         parse_unit_slug,
         parse_workstream_mode,
         summarize_panel,
-        summarize_unit_retries,
         valid_mechanical_checks_receipt,
     )
     from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, canonical_glossary_phase
@@ -146,12 +139,45 @@ if TYPE_CHECKING:
     from .panel import detail_pause_fields, evaluate_verification_panel, listed_paused, pause_fields, workstream_status
     from .pause_actions import pause_workstream
     from .pause_resume import resume_workstream
-    from .merge_only import (
-        read_limit_request, record_desktop_limit_choice, record_limit_choice, recorded_choice,
-    )
+    from .merge_only import merge_terms as merge_terms, current_limit as current_limit, limit_facts as limit_facts
+    from .worker_questions import WorkerRelease as WorkerRelease, worker_facts as worker_facts, worker_terms as worker_terms
     from .plan_review import current_plan
+    from . import plan_questions, plan_revision, delivery
+    delivery_same = delivery.SAME
+    delivery_field = delivery.FIELD
+    delivery_policy = delivery.POLICY
+    related_delivery = delivery.related
+    delivery_command = delivery.command
+    delivery_stream = delivery.stream_of
+    propose_delivery = delivery.propose
+    check_plan_note = plan_questions.check_plan_note
+    plan_change_effect = plan_questions.plan_change_effect
+    prepare_plan_change = plan_questions.prepare_plan_change
+    check_note = plan_questions.check_note
+    design_terms = plan_questions.design_terms
+    plan_terms = plan_questions.plan_terms
+    review_facts = plan_questions.review_facts
+    review_stamp = plan_questions.review_stamp
+    RevisionAction = plan_revision.RevisionAction
     from .mechanical_verify import run_mechanical_verify
     from .specialist_rerun import ForgeUnproven, RerunTargetUnknown, RetryLimitReached, rerun_specialist
+    from . import repair_questions, review_questions, specialist_rerun
+    review_rerun = specialist_rerun.rerun_locked
+    ReviewForgeUnproven = specialist_rerun.ForgeUnproven
+    SpecialistAttempt = review_questions.SpecialistAttempt
+    review_terms = review_questions.terms
+    review_answer = review_questions.authorize
+    review_follow_up = review_questions.follow_up
+    review_lock = review_questions.lock
+    missed_reviews = review_questions.missed
+    sync_reviews = review_questions.sync
+    check_review = review_questions.check_local
+    Repair = repair_questions.Repair
+    RepairChanged = repair_questions.Changed
+    repair_facts = repair_questions.read_facts
+    refreshed_repair = repair_questions.refreshed
+    limit_terms = repair_questions.limit_terms
+    promise_terms = repair_questions.promise_terms
     from .start import RECALL_SECTION_MAX_CHARS, start_workstream
     from .verify import spawn_verification_pair
 
@@ -172,7 +198,6 @@ if TYPE_CHECKING:
     _contract_token = contracts.contract_token
     _discover_formal_contract_paths = contracts.discover_formal_contract_paths
     _enqueue_panel_attention = panel.enqueue_panel_attention
-    _has_acceptance_file = verify_cards.has_acceptance_file
     _render_impl_repro_section = contracts.render_impl_repro_section
     _render_impl_verification_contract = contracts.render_impl_verification_contract
     _safe_inline_token = contracts.safe_inline_token
@@ -190,20 +215,21 @@ else:
         "..foundation.git_cli": "run_git",
         "..harness": "DEFAULT_HOOK_TIMEOUT HARNESS_DIR_NAME HOOK_KINDS REQUIRED_SECTIONS VERIFY_MD_NAME "
         "discover_harness normalize_setup_receipt resolve_holdout_scope run_mechanical_verify_local",
-        "..metrics": "capture_metrics_snapshot merged_prs_from_trail thread_cards workstream_modes_from_trail",
         "..projections.workstreams": "needs_you_total",
         "..foundation.store_kanban": "auto_subscribe_task find_idempotent_task query_workstream_cards "
         "resolve_calling_session_id resolve_kanban_db_path",
         "..summaries": "enqueue_best_effort stable_unit_key unit_entity_key",
-        "..trail": "LiveCheckTracker contains_holdout_reference find_mechanical_verify_receipt log_decision "
-        "query_decisions recall_decisions record_transition render_recall_markdown scrub_public",
+        "..trail": "LiveCheckTracker contains_holdout_reference query_decisions recall_decisions render_recall_markdown scrub_public",
         "..foundation.validators": "is_full_sha make_workstream require_clean_str safe_workstream_dirname stamp_token "
         "validate_branch_field validate_default_branch validate_full_sha validate_git_ref_name validate_pr_number "
         "validate_unit_slug",
         "..verification.panel": "BEHAVIOR_CHECK_MODE_FULL BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY aggregate_panel_verdicts "
-        "card_targets check_unit_retry_budget evaluate_workstream_closure expected_panel_lane_ids load_panel_lanes "
-        "parse_unit_slug parse_workstream_mode summarize_panel summarize_unit_retries valid_mechanical_checks_receipt",
+        "card_targets check_unit_retry_budget evaluate_workstream_closure "
+        "parse_unit_slug parse_workstream_mode summarize_panel valid_mechanical_checks_receipt",
+        ".review_questions": "SpecialistAttempt review_terms=terms review_answer=authorize review_follow_up=follow_up review_lock=lock "
+                             "missed_reviews=missed sync_reviews=sync check_review=check_local",
         "..foundation.vocabulary": "MECHANICAL_VERIFY_DECISION canonical_glossary_phase",
+        ".repair_questions": "RepairChanged=Changed Repair limit_terms promise_terms repair_facts=read_facts refreshed_repair=refreshed",
         ".build": "spawn_build_card",
         ".common": "BENCHMARK_MEASUREMENT_MANTRAS BENCHMARK_PRE_OPT_QUESTIONS local_only_delivery_section logger "
         "mode_contract_section verification_gap_section _completion_contract_for_repo=completion_contract_for_repo",
@@ -219,14 +245,18 @@ else:
         "_enqueue_panel_attention=enqueue_panel_attention",
         ".pause_actions": "pause_workstream",
         ".pause_resume": "resume_workstream",
-        ".merge_only": "read_limit_request record_desktop_limit_choice record_limit_choice recorded_choice",
+        ".merge_only": "merge_terms current_limit limit_facts",
+        ".worker_questions": "WorkerRelease worker_facts worker_terms",
         ".plan_review": "current_plan",
+        ".plan_questions": "check_plan_note plan_change_effect prepare_plan_change check_note design_terms plan_terms review_facts review_stamp",
+        ".plan_revision": "RevisionAction",
+        ".delivery": "delivery_command=command delivery_stream=stream_of propose_delivery=propose "
+                     "delivery_same=SAME delivery_field=FIELD delivery_policy=POLICY related_delivery=related",
         ".mechanical_verify": "run_mechanical_verify run_mechanical_verification=run_mechanical_verify _mv_log=mv_log",
-        ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist",
+        ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist review_rerun=rerun_locked ReviewForgeUnproven=ForgeUnproven",
         ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",
         ".verify": "spawn_verification_pair",
-        ".verify_cards": "_format_harness_section=format_harness_section _FAST_PATH_KEYS=FAST_PATH_KEYS "
-        "_has_acceptance_file=has_acceptance_file",
+        ".verify_cards": "_format_harness_section=format_harness_section _FAST_PATH_KEYS=FAST_PATH_KEYS",
     })
 
 
@@ -240,10 +270,8 @@ __all__ = [
     "RerunTargetUnknown",
     "RetryLimitReached",
     "current_plan",
-    "read_limit_request",
-    "record_desktop_limit_choice",
-    "record_limit_choice",
-    "recorded_choice",
+    "current_limit",
+    "merge_terms",
     "detail_pause_fields",
     "evaluate_verification_panel",
     "listed_paused",
@@ -281,7 +309,6 @@ __all__ = [
     "auto_subscribe_task",
     "build_mechanical_verify_evidence",
     "canonical_glossary_phase",
-    "capture_metrics_snapshot",
     "card_targets",
     "check_unit_retry_budget",
     "ci_pre_gate_required",
@@ -293,8 +320,6 @@ __all__ = [
     "evaluate_ci_pre_gate",
     "evaluate_verification_fast_path",
     "evaluate_workstream_closure",
-    "expected_panel_lane_ids",
-    "find_mechanical_verify_receipt",
     "find_idempotent_task",
     "get_repo",
     "get_root_hermes_home_path",
@@ -303,11 +328,8 @@ __all__ = [
     "is_full_sha",
     "kanban_spawn_lock",
     "list_repos",
-    "load_panel_lanes",
     "load_settings",
-    "log_decision",
     "make_workstream",
-    "merged_prs_from_trail",
     "normalize_setup_receipt",
     "parse_unit_slug",
     "parse_workstream_mode",
@@ -315,7 +337,6 @@ __all__ = [
     "query_decisions",
     "query_workstream_cards",
     "recall_decisions",
-    "record_transition",
     "render_recall_markdown",
     "repro_dir_path",
     "require_clean_str",
@@ -341,8 +362,6 @@ __all__ = [
     "stable_unit_key",
     "stamp_token",
     "summarize_panel",
-    "summarize_unit_retries",
-    "thread_cards",
     "unit_entity_key",
     "valid_mechanical_checks_receipt",
     "validate_branch_field",
@@ -352,7 +371,6 @@ __all__ = [
     "validate_git_ref_name",
     "validate_pr_number",
     "validate_unit_slug",
-    "workstream_modes_from_trail",
     # Stdlib/typing names the former ``orchestrator.py`` (no ``__all__``) leaked into ``import *``.
     "Any",
     "Callable",
@@ -371,5 +389,3 @@ __all__ = [
     "unicodedata",
     "uuid",
 ]
-
-

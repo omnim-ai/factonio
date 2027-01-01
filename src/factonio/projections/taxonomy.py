@@ -21,7 +21,7 @@ CATEGORIES: tuple[tuple[str, str], ...] = (
 )
 IMPORTANCES: tuple[str, ...] = ("routine", "key", "attention")
 TONES: tuple[str, ...] = ("ok", "bad", "warn", "info", "muted")
-HUMAN_ACTORS = frozenset({"human", "cli"})
+HUMAN_ACTORS = frozenset({"human", "cli", "owner"})
 OVERRIDE_PREFIX = "override_"
 # `evidence.decision_kind` of rows written by `POST /v2/trail/decisions`: notes and corrections never demand attention.
 NON_ENACTING_KINDS = frozenset({"note", "correction"})
@@ -39,24 +39,25 @@ class DecisionType(NamedTuple):
 DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("change_gate", "Merge Gate check", "gate", "routine", ("pr_gate",)),
     DecisionType("land_change", "Change landed", "gate", "key", ("merge_pr",)),
-    DecisionType("publish_change", "Change published", "gate", "key", ("publish_pr",)),
+    DecisionType("publish_change", "Change published", "gate", "key"),
     DecisionType("restack_change", "Change restacked", "gate", "routine", ("restack_pr",)),
     DecisionType("rebase_change", "Change rebased", "gate", "routine"),
     DecisionType("close_change", "Change closed", "gate", "key", ("close_pr",)),
     DecisionType("bootstrap_verify", "Bootstrap verify", "verification", "routine"),
-    DecisionType("mechanical_verify", "Mechanical Verification", "verification", "key", ("deterministic_verify",)),
+    DecisionType("mechanical_verify", "Mechanical Verification", "verification", "key"),
+    DecisionType("round.opened", "Review opened", "verification", "routine"),
+    DecisionType("action.requested", "Specialist review requested", "verification", "key"),
+    DecisionType("check.reported", "Check reported", "verification", "key"),
     DecisionType("verify_panel", "Verification panel", "verification", "key"),
     DecisionType("verify_panel_consensus", "Panel consensus", "verification", "key"),
     DecisionType("evaluate_arena", "Arena evaluated", "verification", "key"),
     DecisionType("issue_intake_verify_fix", "Issue fix verified", "verification", "key"),
     DecisionType("skill_eval", "Skill evaluation", "verification", "routine"),
-    DecisionType("start_workstream", "Workstream started", "lifecycle", "key"),
+    DecisionType("start_workstream", "Workstream started", "lifecycle", "key", ("request.accepted",)),
     DecisionType("workstream_board", "Workstream board recorded", "lifecycle", "routine"),
     DecisionType("workstream_completed", "Workstream completed", "lifecycle", "key"),
-    DecisionType("close_workstream", "Workstream closed", "lifecycle", "key"),
     DecisionType("archive_workstream", "Workstream archived", "lifecycle", "key"),
-    DecisionType("pause_workstream", "Workstream paused", "lifecycle", "key"),
-    DecisionType("resume_workstream", "Workstream resumed", "lifecycle", "key"),
+    DecisionType("observation.recorded", "Workstream action", "lifecycle", "key"),
     DecisionType("spawn_build", "Build spawned", "lifecycle", "routine", ("spawn_implement",)),
     DecisionType("spawn_verify", "Verification spawned", "lifecycle", "routine"),
     DecisionType("spawn_design", "Design spawned", "lifecycle", "routine"),
@@ -64,22 +65,9 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("spawn_arena", "Arena spawned", "lifecycle", "routine"),
     DecisionType("spawn_arena_judge", "Arena judge spawned", "lifecycle", "routine"),
     DecisionType("issue_intake_triage", "Issue triaged", "lifecycle", "routine"),
-    DecisionType("approve_design", "Design approved", "human", "key", ("design_approved",)),
-    DecisionType("request_design_revision", "Design revision requested", "human", "key",
-                 ("design_revision_requested",)),
-    DecisionType("countersign_rejection", "Rejection countersigned", "human", "attention"),
-    DecisionType("dismiss_rejection", "Dismissed rejection", "human", "key"),
-    DecisionType("undo_rejection_dismissal", "Undid dismissal", "human", "key"),
-    DecisionType("worker_answer", "Worker question answered", "human", "key"),
-    DecisionType("journey_contract_acceptance", "Journey loosening accepted", "human", "attention"),
-    DecisionType("harness_approval", "Harness approval", "human", "key"),
+    DecisionType("decision.made", "Owner answered", "human", "key"),
     DecisionType("merge_only_request", "Merge-only Build limit reached", "lifecycle", "attention"),
-    DecisionType("merge_only_choice", "Merge-only Build limit decided", "human", "key"),
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
-    DecisionType("integration_binding", "Integration branch changed", "human", "key"),
-    DecisionType("publish_intent", "Publication to the fork begun", "system", "routine"),
-    DecisionType("integration_lookup", "Integration branch looked up on the fork", "system", "routine"),
-    DecisionType("integration_sighting", "Integration branch seen on the fork", "system", "routine"),
     DecisionType("note", "Note", "human", "routine"),
     DecisionType("correction", "Correction", "human", "key"),
     DecisionType("accept_risk", "Risk accepted", "human", "attention"),
@@ -123,11 +111,12 @@ _CARD_PHASE_WORDS = {"define": "Define", "design": "Design", "build": "Build", "
                      "verify-specialist": "Specialist review", "assess": "Retry assessment"}
 CARD_PHASES_LABELS: tuple[tuple[str, str], ...] = tuple((code, _CARD_PHASE_WORDS[code]) for code in CARD_PHASES)
 INBOX_KINDS: tuple[tuple[str, str], ...] = (
-    ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve harness"),
-    ("reply_blocked", "Blocked card"), ("review_rejection", "Rejected"),
+    ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve commands"),
+    ("reply_blocked", "Blocked card"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
-    ("specialist_rejection", "Specialist rejection"), ("retry_limit_decision", "Retry-limit decision"),
-    ("plan_decision", "Plan approval"), ("merge_only_limit", "Merge-only limit"),
+    ("retry_assessment", "Retry assessment"),
+    ("plan_decision", "Plan approval"), ("merge_only_limit", "Merge-only limit"), ("decision", "Owner question"),
+    ("stuck", "Action delayed"),
 )
 MERGE_STATES: tuple[tuple[str, str], ...] = (  # a unit's served ``merge_state`` (`workstream_units.merge_state`)
     ("not_started", "Not started"), ("checking", "Checking"), ("held", "Held"), ("ready", "Ready to merge"),
@@ -174,8 +163,8 @@ class Classification(NamedTuple):
 
 
 def humanize(code: str) -> str:
-    """``snake_case`` -> ``Sentence case`` (``""`` -> ``Unknown``)."""
-    text = " ".join(code.replace("_", " ").split())
+    """``snake_case`` or ``dotted.code`` -> ``Sentence case`` (``""`` -> ``Unknown``)."""
+    text = " ".join(code.replace("_", " ").replace(".", " ").split())
     return text[:1].upper() + text[1:] if text else "Unknown"
 
 
@@ -215,12 +204,6 @@ def classify(code: str, actor: Optional[str] = None, evidence: Optional[Mapping[
     elif isinstance(kind, str) and kind in NON_ENACTING_KINDS:
         category, importance = "human", "key" if importance == "attention" else importance
     return Classification(canonical, label, category, importance)
-
-
-def answer_outcome(saved: bool) -> tuple[str, str]:
-    """``(label, result)`` a ``worker_answer`` row is shown with. The row commits before the comment that makes the
-    answer count, so only a ``saved`` one (its comment is on the Card) was answered."""
-    return (classify("worker_answer").label, "recorded") if saved else ("Worker answer attempt", "unconfirmed")
 
 
 def classify_result(code: Any) -> tuple[str, str]:

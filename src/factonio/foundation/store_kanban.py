@@ -6,10 +6,10 @@ paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment par
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
-import re
 import sqlite3
 import stat
 import threading
@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task, resolve_calling_session_id as resolve_calling_session_id  # re-exports
-from .kanban_subscribe import completion_route as completion_route, ensure_route as ensure_route, subscribe_route as subscribe_route  # re-exports
+from .kanban_subscribe import subscribe_driver as subscribe_driver  # re-export
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import (
     PAUSE_HOLD_KEY_PREFIX,
@@ -27,7 +27,6 @@ from .vocabulary import (
     WORKER_PROFILE,
     StateUnknown,
     canonical_or_legacy,
-    contains_holdout_reference,
 )
 
 PathLike = Union[str, Path]
@@ -63,29 +62,59 @@ def current_board() -> str:
         return "default"
 
 
+def board_slugs() -> list[str]:
+    from hermes_cli.kanban_db_boards import list_boards
+    return [str(meta["slug"]) for meta in list_boards() if meta.get("slug")]
+
+
+def resolve_board(stamp: str) -> str:
+    """Resolve an accepted board identity locally, never treating a missing board as the current one."""
+    if stamp == board_id():
+        return os.path.realpath(resolve_kanban_db_path())
+    for slug in board_slugs():
+        if board_id(slug) == stamp:
+            return os.path.realpath(resolve_kanban_db_path(slug))
+    raise CardStateUnknown("Cannot identify the board that accepted this Workstream.")
+
+
+def board_id(board: Optional[str] = None) -> str:
+    """What a record says instead of the path of its board."""
+    return hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
+
+
 def resolve_kanban_db_path(board: Optional[str] = None) -> Path:
-    """Hermes's active `kanban.db`: Hermes ``kanban_db_path(board=)`` (which honors ``HERMES_KANBAN_DB``
-    and boards), else ``HERMES_KANBAN_DB``, else ``<root HERMES_HOME>/kanban.db``."""
+    """Hermes's active `kanban.db`: its ``kanban_db_path`` (boards, ``HERMES_KANBAN_DB``), else that variable, else the default."""
     try:
         from hermes_cli.kanban_db import kanban_db_path
-
         return Path(kanban_db_path(board=board))
     except Exception:
-        pinned = os.environ.get("HERMES_KANBAN_DB", "").strip()
-        if pinned:
-            return Path(pinned)
-        return get_root_hermes_home_path() / "kanban.db"
+        return Path(os.environ.get("HERMES_KANBAN_DB", "").strip() or get_root_hermes_home_path() / "kanban.db")
+
+
+# The ledger lends each connection its view of this board. Maintenance alone needs the whole board.
+_SCOPE: list[Callable[[sqlite3.Connection, bool], None]] = []
+
+
+def register_board_scope(scope: Callable[[sqlite3.Connection, bool], None]) -> None:
+    _SCOPE[:] = [scope]
+
+
+def board_scope(conn: sqlite3.Connection, writable: bool) -> None:
+    if not _SCOPE:
+        raise CardStateUnknown("Cannot establish the board's history.")
+    _SCOPE[0](conn, writable)
+
+
+def tasks_table(conn: sqlite3.Connection) -> str:
+    """Hermes must still be able to write main.tasks on a writable connection."""
+    scoped = conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='factonio_tasks'").fetchone()
+    return 'temp.factonio_tasks' if scoped else 'tasks'
 
 
 def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = False,
-                   immutable: bool = False) -> Optional[sqlite3.Connection]:
-    """Read-only ``sqlite3.Row`` connection, or ``None`` when the database is absent.
-
-    Lenient (default): anything that is not a regular file reads as absent. ``strict=True`` treats only
-    a genuinely missing path as absent and raises ``sqlite3.OperationalError`` for an unstattable path,
-    a dangling symlink, a non-regular file, or an open failure, so callers can fail closed.
-    ``immutable`` adds ``immutable=1`` (see `shared_reads.sqlite_idle`).
-    """
+                   immutable: bool = False, whole_board: bool = False) -> Optional[sqlite3.Connection]:
+    """Read-only Row connection. Strict mode treats only genuine absence as missing.
+    Immutable reads require an idle file; only maintenance reads the whole board."""
     path = Path(db_path)
     if strict:
         try:
@@ -109,8 +138,13 @@ def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = Fa
         if strict:
             raise sqlite3.OperationalError(f"cannot open {path}: {exc}") from None
         raise
-    conn.row_factory = sqlite3.Row
-    return conn
+    with ExitStack() as stack:
+        stack.callback(conn.close)
+        conn.row_factory = sqlite3.Row
+        if not whole_board:
+            board_scope(conn, False)
+        stack.pop_all()
+        return conn
 
 
 def real_board_path(path: PathLike) -> Path:
@@ -171,6 +205,22 @@ def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
             conn.execute("ROLLBACK")
 
 
+def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: bool = False) -> dict[str, list[str]]:
+    """Parent ids of ``task_ids`` from ``task_links`` (else legacy ``task_deps``); ``{}`` when neither is readable.
+    ``strict`` skips only a missing ``task_links`` and raises any other read error: ``{}`` means the read succeeded."""
+    for link_table in ("task_links", "task_deps"):
+        try:
+            parents_by_child: dict[str, list[str]] = {}
+            query = f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})"
+            for edge in chunked_in_query(conn, query, task_ids):
+                parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
+            return parents_by_child
+        except sqlite3.Error as exc:
+            if strict and (link_table == "task_deps" or str(exc) != "no such table: task_links"):
+                raise
+    return {}
+
+
 def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False) -> set[str]:
     """Column names of ``table`` (empty when it does not exist). An unreadable or corrupt database also reads as
     empty, unless ``strict`` propagates its `sqlite3.Error` (callers that must fail closed)."""
@@ -224,35 +274,34 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
 
 
 def _host_operation(name: str) -> Callable[[], Callable[..., Any]]:
-    """Import Hermes's Kanban module now; the returned lookup reads its public function ``name`` when it is called. One
-    import serves every caller, so the package reaches Hermes no more often than was reviewed
-    (`tests/test_native_boundaries.py`)."""
+    """Import the host once; resolve its public function when called."""
     from hermes_cli import kanban_db as kb
 
     lookups: dict[str, Callable[[], Callable[..., Any]]] = {
         "create_task": lambda: kb.create_task, "add_comment": lambda: kb.add_comment,
-        "archive_task": lambda: kb.archive_task, "unblock_task": lambda: kb.unblock_task}
+        "specify_triage_task": lambda: kb.specify_triage_task, "archive_task": lambda: kb.archive_task, "unblock_task": lambda: kb.unblock_task}
     return lookups[name]
 
 
+def resume_amendment(conn: sqlite3.Connection, card: str, *, triage: bool) -> bool:
+    """Hermes sends triaged Cards back to the parent-gated queue."""
+    return bool(_host_operation("specify_triage_task" if triage else "unblock_task")()(conn, card))
+
+
 def host_add_comment() -> Callable[..., Any]:
-    """Hermes's ``add_comment``, looked up now: a host without it fails before the caller reads or writes anything."""
     return _host_operation("add_comment")()
 
 
 def archive_task_lookup() -> Callable[[], Callable[..., Any]]:
-    """Hermes's module imported now, its ``archive_task`` looked up when the result is called."""
     return _host_operation("archive_task")
 
 
 def unblock_task_lookup() -> Callable[[], Callable[..., Any]]:
-    """Hermes's module imported now, its ``unblock_task`` looked up when the result is called."""
     return _host_operation("unblock_task")
 
 
 def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
-    """Raise ``ValueError`` (before any Card exists) when an effort is set but Hermes's ``create_task`` cannot take it.
-    Multi-Card spawns call this up front so an old Hermes never leaves a partial set of Cards behind."""
+    """Reject unsupported reasoning effort before the first Card is created."""
     if all(normalize_reasoning_effort(effort) is None for effort in efforts):
         return
     if not _accepts_kwarg(_host_operation("create_task")(), "reasoning_effort"):
@@ -429,7 +478,7 @@ def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Seq
 def _file_problem(path: Path) -> Optional[str]:
     """`store_health`'s file checks, by ``lstat`` / ``access`` only (closing any descriptor of these files would drop
     this process's SQLite record locks): a non-empty store, its directory and every existing sidecar usable."""
-    problem, size = _entry_problem(path)
+    problem, size = sqlite_entry_problem(path)
     if problem is not None:
         return problem
     if size == 0:
@@ -437,13 +486,13 @@ def _file_problem(path: Path) -> Optional[str]:
     if not os.access(path.parent, _RW | os.X_OK):
         return f"unreadable (read-only: {path.parent.name} is not readable and writable)"
     for sidecar in (path.with_name(path.name + end) for end in ("-wal", "-shm", "-journal")):
-        problem, _ = _entry_problem(sidecar)
+        problem, _ = sqlite_entry_problem(sidecar)
         if problem is not None and problem != "missing":  # SQLite removes and recreates its sidecars
             return problem
     return None
 
 
-def _entry_problem(path: Path) -> tuple[Optional[str], int]:
+def sqlite_entry_problem(path: Path) -> tuple[Optional[str], int]:
     """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size. SQLite
     may replace a sidecar mid-check: a denial gets fresh looks (``_ACCESS_LOOKS`` in all); only ENOENT is absence."""
     try:
@@ -483,10 +532,10 @@ def _board_busy_s() -> float:
 
 
 @contextmanager
-def open_board(board: Optional[str] = None) -> Iterator[Any]:
+def open_board(board: Optional[str] = None, *, whole_board: bool = False) -> Iterator[Any]:
     """Hermes's read-write connection to an existing, healthy `kanban.db` (`board_health` first, so Hermes never
     initializes, repairs or re-permissions it); raises `BoardUnavailable` instead. `create_workstream_task` accepts
-    only a connection opened here."""
+    only a connection opened here. Only maintenance before the switch uses the ``whole_board``."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     path = resolve_kanban_db_path(board)
@@ -498,6 +547,8 @@ def open_board(board: Optional[str] = None) -> Iterator[Any]:
             conn = stack.enter_context(connect_closing(board=board))
         except (sqlite3.Error, OSError) as exc:
             raise BoardUnavailable(f"the board {path.name} is {sqlite_problem(exc)} ({exc})") from None
+        if not whole_board:
+            board_scope(conn, True)
         _thread_list(_OPEN_BOARDS).append(conn)
         try:
             yield conn
@@ -658,6 +709,7 @@ def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Opti
         kwargs["reasoning_effort"] = effort
     card = {**{k: kwargs.get(k) for k in ("title", "skills", "body")}, "parents": list(kwargs.get("parents") or ())}
     _require_card_creation(conn, workstream, resume_of=resume_of, pause_hold=pause_hold, card=card)
+    _refuse_earlier_key(conn, kwargs.get("idempotency_key"))
     exempt = pause_hold or resume_of is not None  # both act on a recorded pause's board
     if fence is None and (exempt or not _CARD_ORIGIN):
         task_id = kb.create_task(conn, tenant=workstream, **kwargs)
@@ -703,123 +755,6 @@ def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str
     ):
         out.setdefault(r["task_id"], []).append(dict(r))
     return out
-
-
-def _card_rows(conn: sqlite3.Connection, where: list[str], params: list[Any]) -> list[dict[str, Any]]:
-    sql = f"SELECT {_CARD_COLUMNS} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at ASC, rowid ASC"
-    return [dict(r) for r in conn.execute(sql, params).fetchall()]
-
-
-def query_panel_tasks(
-    db_path: Path,
-    *,
-    assignee: str = WORKER_PROFILE,
-    workstream: Optional[str] = None,
-    panel_ids: Optional[list[str]] = None,
-    open_ro: Optional[RoOpener] = None,
-) -> tuple[list[dict[str, Any]], RunsByTask]:
-    """Read-only panel card rows plus their runs; ``([], {})`` when the DB is missing or unreadable."""
-    conn = (open_ro or open_kanban_ro)(db_path)
-    if conn is None:
-        return [], {}
-    # instr(), never LIKE: a panel id is matched literally, so `%` / `_` cannot widen the lookup.
-    where = ["assignee = ?", "instr(body, ?) > 0"]
-    params: list[Any] = [assignee, "Verification panel: `vp_"]
-    if workstream:
-        where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
-        params.append(workstream)
-    if panel_ids:
-        where.append("(" + " OR ".join("instr(body, ?) > 0" for _ in panel_ids) + ")")
-        params.extend(f"`{pid}`" for pid in panel_ids)
-    try:
-        with closing(conn):
-            tasks = _card_rows(conn, where, params)
-            if not tasks:
-                return [], {}
-            return tasks, load_runs_by_task(conn, [t["id"] for t in tasks])
-    except sqlite3.Error:
-        return [], {}
-
-
-def query_local_verify_cards(
-    db_path: Path,
-    *,
-    branch: str,
-    workstream: Optional[str] = None,
-    assignee: str = WORKER_PROFILE,
-    open_ro: Optional[RoOpener] = None,
-) -> tuple[str, list[dict[str, Any]], RunsByTask]:
-    """Non-archived cards stamped ``- Local branch target: `<branch>```, plus their runs (read-only).
-
-    Returns ``("ok", tasks, runs_by_task)``, ``("missing", [], {})`` when `kanban.db` is absent, or
-    ``("unreadable", [], {})`` when it cannot be opened or queried (``sqlite3.Error`` / ``OSError``, e.g. mode 000).
-    """
-    try:
-        conn = (open_ro or open_kanban_ro)(Path(db_path))
-    except (sqlite3.Error, OSError):
-        return "unreadable", [], {}
-    if conn is None:
-        return "missing", [], {}
-    where = ["assignee = ?", "status != 'archived'", "instr(body, ?) > 0"]
-    params: list[Any] = [assignee, f"- Local branch target: `{branch}` (base=`"]
-    if workstream:
-        where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
-        params.append(workstream)
-    try:
-        with closing(conn):
-            tasks = _card_rows(conn, where, params)
-            return "ok", tasks, (load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {})
-    except sqlite3.Error:
-        return "unreadable", [], {}
-
-
-BUILD_TITLE_MAX_LEN = 200
-_TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-
-
-def valid_build_title(value: Any) -> Optional[str]:
-    """``value`` stripped when it is a usable commit subject (1..`BUILD_TITLE_MAX_LEN` characters, valid UTF-8, no
-    control / line-separator character, no Information Barrier reference), else ``None``."""
-    if not isinstance(value, str):
-        return None
-    title = value.strip()
-    try:
-        title.encode("utf-8")
-    except UnicodeEncodeError:
-        return None
-    if not 1 <= len(title) <= BUILD_TITLE_MAX_LEN or _TITLE_CONTROL_RE.search(title):
-        return None
-    return None if contains_holdout_reference(title) else title
-
-
-def query_local_build_title(
-    db_path: PathLike, *, repo: str, branch: str, open_ro: Optional[RoOpener] = None,
-) -> Optional[str]:
-    """The `valid_build_title` ``pr_title`` of the newest completed run whose metadata is ``phase: build`` for exactly
-    ``repo`` and ``branch`` (read-only; the exact match is filtered in SQL before the bound, so newer runs of other
-    branches never displace it). ``None`` when there is none, its title is invalid, or `kanban.db` is missing or
-    unreadable."""
-    try:
-        conn = (open_ro or open_kanban_ro)(db_path)
-        if conn is None:
-            return None
-        with closing(conn):
-            rows = conn.execute(
-                "SELECT metadata FROM task_runs WHERE outcome = 'completed' AND CASE WHEN json_valid(metadata) THEN "
-                "json_extract(metadata, '$.phase') = 'build' AND json_extract(metadata, '$.repo') = ? "
-                "AND json_extract(metadata, '$.branch') = ? END ORDER BY ended_at DESC, id DESC LIMIT 20",
-                (repo, branch),
-            ).fetchall()
-    except (sqlite3.Error, OSError):
-        return None
-    for row in rows:
-        try:
-            meta = json.loads(row[0]) if isinstance(row[0], str) else None
-        except (ValueError, TypeError, RecursionError):  # corrupt or too deeply nested to decode: not a title
-            continue
-        if isinstance(meta, dict) and (meta.get("phase"), meta.get("repo"), meta.get("branch")) == ("build", repo, branch):
-            return valid_build_title(meta.get("pr_title"))
-    return None
 
 
 def _open_strict(db_path: PathLike, open_ro: Optional[RoOpener]) -> tuple[str, Optional[sqlite3.Connection]]:
@@ -949,9 +884,17 @@ def _workstreams_read(
         return "unreadable", {}, {}
 
 
+def _refuse_earlier_key(conn: sqlite3.Connection, key: Any) -> None:
+    """Hermes answers a known key with the Card that carries it, also with one from before the switch, which is not ours any more."""
+    if key and conn.execute(f"SELECT 1 FROM main.tasks AS t WHERE idempotency_key = ? AND status != 'archived' AND NOT EXISTS "
+                            f"(SELECT 1 FROM {tasks_table(conn)} AS ours WHERE ours.id = t.id)", (key,)).fetchone():
+        raise CardCreationRefused("A Card from before the switch already has this idempotency_key. Use a new one. No Card was created.")
+
+
 def find_idempotent_task(db_path: Path, idempotency_key: Any) -> Optional[str]:
     """Id of the newest non-archived task carrying ``idempotency_key`` (Hermes ``create_task``'s replay rule),
-    strictly read-only; ``None`` for an empty/non-string key or a missing / unreadable DB."""
+    strictly read-only; ``None`` for an empty/non-string key or a missing / unreadable DB. `CardCreationRefused` for a key of
+    a Card from before the switch."""
     if not isinstance(idempotency_key, str) or not idempotency_key:
         return None
     try:
@@ -959,6 +902,7 @@ def find_idempotent_task(db_path: Path, idempotency_key: Any) -> Optional[str]:
         if conn is None:
             return None
         with closing(conn):
+            _refuse_earlier_key(conn, idempotency_key)
             row = conn.execute(
                 "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' "
                 "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
@@ -972,18 +916,32 @@ RunAttribution = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optio
 
 
 def board_generation(db_path: PathLike) -> str:
-    """Identity of one board file generation: its resolved path and inode. A board moved, or replaced at the same
-    path by a new file (e.g. an atomic restore), is a new generation. Raises `OSError`."""
+    """Resolved path and inode: moving or replacing the board changes its generation. Raises `OSError`."""
     path = Path(db_path).resolve(strict=True)
     return json.dumps([str(path), os.stat(path).st_ino])
 
 
+def board_mark(conn: sqlite3.Connection) -> list[Any]:
+    """The newest event of a board: where its history stood. Unlike the file's inode, which a disk may hand to the next file,
+    it survives a restored backup and not a recreated board."""
+    row = conn.execute("SELECT id, task_id, created_at FROM task_events ORDER BY id DESC LIMIT 1").fetchone()
+    return list(row) if row else [0, "", 0]
+
+
+def continues_from(conn: sqlite3.Connection, mark: Any) -> bool:
+    """Whether this board still is, or goes on from, the one that ``mark`` was taken on. SQLite never lowers the counter when events
+    are deleted, so deleted Cards and pruned events change nothing."""
+    if not isinstance(mark, list) or len(mark) != 3 or type(mark[0]) is not int:
+        return False
+    counter = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'task_events'").fetchone()
+    if (counter[0] if counter else 0) < mark[0]:
+        return False
+    row = conn.execute("SELECT id, task_id, created_at FROM task_events WHERE id = ?", (mark[0],)).fetchone()
+    return row is None or list(row) == mark
+
+
 def query_run_attribution(db_path: PathLike, task_id: str, run_id: int, *, timeout: float = 0.1) -> RunAttribution:
-    """``(task, run, admission, generation)`` of one Card run in one read transaction, strictly read-only: the task's
-    ``id`` / ``assignee`` / ``workstream`` / ``skills`` / ``created_at``, the run's ``id`` / ``task_id`` / ``profile``
-    / ``started_at`` / ``ended_at``, the newest ``owner_admitted`` event (``id`` / ``created_at`` / ``payload``) for
-    exactly that Card and run (each ``None`` when absent) and the `board_generation` read. Raises `sqlite3.Error` /
-    `OSError` when the board is missing or unreadable, or was replaced while it was read."""
+    """Read task, run, newest matching owner admission and board generation in one read-only snapshot."""
     generation = board_generation(db_path)
     conn = open_kanban_ro(Path(db_path), timeout=timeout, strict=True)
     if conn is None:

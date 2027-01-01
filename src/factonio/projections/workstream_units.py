@@ -91,16 +91,8 @@ def safe_card_id(value: Any) -> Optional[str]:
 
 def workstream_title(workstream: str, name: Any, start_why: Any, cards: Sequence[Card],
                      roots: Sequence[str] = ()) -> str:
-    """Never a truncated slug: the ready `summaries.db` name, else the ``start_workstream`` ``why`` first line, else
-    the earliest Define card title without its ``[tag]`` prefix, else the slug (served whole up to 200 chars)."""
-    why = start_why.strip().splitlines()[0] if isinstance(start_why, str) and start_why.strip() else None
-    defines = sorted((c for c in cards if norm_phase(c) == "define"), key=chrono_key)
-    define = strip_tags(defines[0].get("title")) if defines else None
-    for candidate in (name, why, define):
-        title = served_text(candidate, TITLE_MAX_CHARS, roots)
-        if title:
-            return title
-    return workstream
+    """Use the accepted title. A summary or a Card cannot name a Workstream."""
+    return served_text(start_why, TITLE_MAX_CHARS, roots) or workstream
 
 
 def vendor_of(card: Card, roots: Sequence[str] = ()) -> dict[str, Optional[str]]:
@@ -199,6 +191,8 @@ class PublishBases:
 
     remotes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     states: Mapping[str, str] = field(default_factory=dict)
+    pending: frozenset[tuple[str, str, str]] = frozenset()
+    asked: frozenset[tuple[str, str, str | int, str]] = frozenset()
 
     def target(self, repo: str, base: Optional[str]) -> Optional[dict[str, Any]]:
         """The observation target of ``base`` on ``repo``; ``None`` when there is nothing to check."""
@@ -235,10 +229,10 @@ class WorkstreamFacts:
     block_reasons: Mapping[str, Any] = field(default_factory=dict)  # card id -> `intervention_reads.load_blocks` fact
     audit: Sequence[Mapping[str, Any]] = ()  # this workstream's open `trail --audit` rows (`ledger.flagged_on`)
     gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
-    human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
+    human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no ledger snapshot)
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
-    spec_text: Optional[str] = None  # the workstream's own `spec.md` (`workstream_grains.spec_input`); None: absent
-    spec_readable: bool = True  # False: that `spec.md` exists but could not be read, so ``spec_text`` proves nothing
+    spec_text: list[dict[str, Any]] | None = None  # recorded Units; absent before submission
+    spec_readable: bool = True  # False when the ledger or one of its public documents is unreadable
     name_readable: bool = True  # False: `summaries.db`, which keeps its display name, exists but could not be read
     done_id: Optional[str] = None  # `metrics.workstream_closure.done_in_force`
     runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first
@@ -251,9 +245,7 @@ class WorkstreamFacts:
     publish_bases: PublishBases = NO_PUBLISH_BASES  # remote base observations of the read (none: nothing publishable)
     retries: RetryRecords = NO_RECORDS  # the Decision Trail's merge-only Builds (no Retry) and specialist reruns (one each)
     charges: Mapping[str, int] = field(default_factory=dict)  # `unit_history.implicit_charges`, by Card id
-    dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
     links: TrailLinks = NO_LINKS  # `reserved_rows.round_links_on`
-    gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
 
     @cached_property
     def evidence(self) -> UnitEvidence:

@@ -4,7 +4,7 @@ Writes only into a disposable home it first claims for itself (`claim_home`): on
 yet. Two busy Repositories with a specialist policy share the Workstreams (one in sixteen belongs to a third,
 policy-free control Repository). Every Workstream gets `CARDS` Cards and `TRAIL_ROWS` Decision Trail rows: two Verify
 rounds each of a numbered Change and of a second target (landed, published local-first, or an unpublished branch), with
-required and advisory results, a rejection, a countersign, a running reviewer or a retargeted base by turn. Change
+required and advisory results, a rejection, an acceptance, a running reviewer or a retargeted base by turn. Change
 numbers repeat across the Repositories, and focused Workstreams also build a Change whose evidence another session
 recorded. Cards, rosters and round evidence are written by `verify_fixture_store`. Nothing is projected here."""
 
@@ -96,17 +96,34 @@ class Seeder:
         return f"{self.rng.getrandbits(160):040x}"
 
     def now_iso(self) -> str:
-        return datetime.fromtimestamp(EPOCH + next(self.ticks) * 7, timezone.utc).isoformat()
+        from factonio.foundation.vocabulary import iso
+
+        return iso(datetime.fromtimestamp(EPOCH + next(self.ticks) * 7, timezone.utc))
 
     def start(self, index: int) -> None:
         self.ws, self.session, self.cards, self.rows = f"bench-{index:04d}", session_of(index), 0, 0
-        self.log("start_workstream", repo_of(index), result="spawned")
+        self.created: list[Card] = []
+        from verify_fixture_store import accept
+
+        accept(self.ws, self.repos[repo_of(index)].slug, self.repos[repo_of(index)].full)
+        self.rows += 1
 
     def log(self, decision: str, repo: str, *, evidence: Optional[dict[str, Any]] = None, result: Optional[str] = None,
             workstream: Optional[str] = None) -> str:
         from factonio.trail import log_decision
 
         self.rows += 1
+        if decision in ("land_change", "publish_change"):
+            from factonio import ledger
+            stream = workstream or self.ws
+            data = dict(kind=decision.removesuffix("_change"), slug=REPOS[repo], surface="cli",
+                        workstream=stream, card_id="", initial={})
+            facts = {str(result): True, **(evidence or {})}
+            events = ledger.append(stream, lambda _: [
+                ledger.New("action.requested", "orchestrator", data),
+                ledger.New("action.settled", "system", dict(outcome="done", result=facts), cause=ledger.PREVIOUS),
+            ])
+            return events[-1].id
         row = log_decision(decision, workstream=workstream or self.ws, repo_slug=REPOS[repo], phase="verify",
                            actor="cli", why="Synthetic benchmark history", evidence=evidence, result=result)
         return str(row["id"])
@@ -126,6 +143,7 @@ class Seeder:
         found = {"verdict": None, "target": None, **facts}
         card = Card(id=f"t_{next(self.ids):08x}", phase=phase, status="running" if running else "done",
                     title=f"[{phase}] Synthetic {self.cards}", unit=None, parents=(), repo=repo, **found)
+        self.created.append(card)
         insert_card(self.conn, self.workstream(repo), card, None, EPOCH + next(self.ticks) * 7)
         self.conn.execute("UPDATE tasks SET session_id = ?, body = body || ? WHERE id = ?", (self.session, FILLER, card.id))
         self.conn.execute("UPDATE task_runs SET metadata = json_patch(metadata, ?) WHERE task_id = ?",
@@ -151,15 +169,18 @@ def specialist_card(seed: Seeder, repo: str, target: Target, reviewer: str, verd
 
 def verify_round(seed: Seeder, repo: str, target: Target, results: dict[str, Optional[str]]) -> Reviewed:
     """A Build and its Verify round; ``results`` gives each specialist's verdict (``None``: still running)."""
-    from verify_fixture_seed import Lane, Round
-    from verify_fixture_store import spawn_evidence
+    from verify_fixture_seed import Lane, Plan, Round
+    from verify_fixture_store import record_rounds, spawn_evidence
 
     built = seed.card("build", repo, target=target)
     code, behavior = (seed.card(f"verify-{check}", repo, target=target, lane=Lane(check), verdict="pass").id
                       for check in ("code", "behavior"))
     cards = tuple((rid, specialist_card(seed, repo, target, rid, results[rid])) for rid in seed.repos[repo].round_order())
-    evidence = spawn_evidence(seed.workstream(repo), Round(built.id, None, target, (code,), (behavior,), (), None, cards))
-    round_id = seed.log("spawn_verify", repo, result="spawned", evidence=evidence)
+    rnd = Round(built.id, None, target, (code,), (behavior,), (), None, cards)
+    ws = replace(seed.workstream(repo), cards=tuple(seed.created), rounds=(rnd,))
+    evidence = spawn_evidence(ws, rnd)
+    seed.rows += 1
+    [round_id] = record_rounds(Plan((seed.repos[repo],), (ws,)))
     return Reviewed(built, round_id, evidence.get("specialists", {}).get("reviewers", []))
 
 
@@ -176,20 +197,32 @@ def gate(seed: Seeder, repo: str, target: Target, *, base: str = "main", state: 
         raise RuntimeError("a synthetic Merge Gate snapshot was not recorded")
 
 
-def countersign(seed: Seeder, repo: str, target: Target, done: Reviewed) -> None:
-    from factonio.trail.countersign import build_specialist_countersign_evidence
+def specialist_question(seed: Seeder, repo: str, target: Target, done: Reviewed, *, accept: bool) -> None:
+    from factonio import ledger
+    from factonio.orchestrator import decisions, review_questions
+    from factonio.verification.decision_host import Caller
 
-    seed.log("countersign_specialist", repo, result="countersigned", evidence=build_specialist_countersign_evidence(
-        repo=repo, forge="github", change_id=target.pr_number, base_branch="main", head_sha=target.head_sha,
-        policy_revision=seed.revision, round_id=done.round_id,
-        reviewers=[{"id": r["id"], "card_id": r["card_id"], "verdict": "reject", "brief_sha256": r["brief_sha256"]}
-                   for r in done.roster if r["role"] == "required"]))
+    failures = [{"id": r["id"], "card_id": r["card_id"], "verdict": "reject", "brief_sha256": r["brief_sha256"]}
+                for r in done.roster if r["role"] == "required"]
+    review = dict(repo=repo, forge="github", change_id=target.pr_number, base_branch="main", head_sha=target.head_sha,
+                  policy_revision=seed.revision, round_id=done.round_id, reviewers=failures, attempts=None)
+    facts = dict(repository=repo, slug=REPOS[repo], scope="specialist", after="", review=review, reruns={}, unit=None,
+                 round=done.round_id, change_id=target.pr_number, card_id=failures[0]["card_id"], before_publication=False,
+                 findings=["Synthetic failure."])
+    # The board is still being seeded. Supply its synthetic facts, not an actual forge or a live session.
+    ask = review_questions._data(facts, "")
+    [asked] = ledger.append(seed.ws, lambda _: [ledger.New("decision.asked", "system", ask)])
+    if accept:
+        with patch.object(review_questions, "_read", return_value=[facts]), patch.object(decisions, "finished", return_value=False), \
+                patch.object(decisions, "require_known_state"):
+            decisions.decide(seed.ws, asked.id, "accept_review", "Synthetic benchmark acceptance.", ask["digest"],
+                             Caller("desktop", False, (), True))
 
 
 REJECTED: dict[str, Optional[str]] = {"sdk": "reject", "maint": "pass"}
 PASSED: dict[str, Optional[str]] = {"sdk": "pass", "maint": "reject"}
 PENDING: dict[str, Optional[str]] = {"sdk": None, "maint": "pass"}
-# The numbered Change's second round by turn: passed, rejected, running, passed but retargeted, then countersigned.
+# The numbered Change's second round by turn: passed, rejected, running, passed but retargeted, then accepted.
 TURNS = (PASSED, REJECTED, PENDING, PASSED, REJECTED)
 
 
@@ -205,11 +238,17 @@ def numbered_unit(seed: Seeder, repo: str, number: int, turn: int, focused: Opti
     from verify_fixture_seed import Target
 
     current, done = reviewed_twice(seed, repo, Target(number, None, "main", seed.head()), TURNS[turn])
-    if done.roster and turn == 4:
-        countersign(seed, repo, current, done)
+    if done.roster and turn in (1, 4):
+        specialist_question(seed, repo, current, done, accept=turn == 4)
     if focused is not None:
         own, seed.ws, seed.session = (seed.ws, seed.session, seed.cards), focused, FOCUS
-        seed.card("build", repo, target=current)
+        from factonio.foundation import store_kanban
+        from verify_fixture_seed import Round
+        from verify_fixture_store import _reviewed_build
+        built = seed.card("build", repo, target=current)
+        # The board alone no longer establishes that a second Workstream built this Change.
+        ws = replace(seed.workstream(repo), cards=tuple(seed.created))
+        _reviewed_build(ws, Round(built.id, None, current, (), (), (), None, ()), store_kanban.board_id(None))
         seed.ws, seed.session, seed.cards = own
     gate(seed, repo, current, base="release" if turn == 3 else "main")
 
@@ -262,26 +301,36 @@ def seed_workstreams(seed: Seeder, count: int) -> None:
 def facts(count: int) -> dict[str, Any]:
     """The seeded sizes, counted in the stores themselves."""
     from factonio.foundation.store_kanban import resolve_kanban_db_path
-    from factonio.trail.store import trail_db_path
+    from collections import Counter
+    from factonio.ledger.reviews import review_rows
+    from factonio import ledger
 
     with closing(sqlite3.connect(f"file:{resolve_kanban_db_path()}?mode=ro", uri=True)) as conn:
         cards = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         focus = conn.execute("SELECT COUNT(DISTINCT tenant) FROM tasks WHERE session_id = ?", (FOCUS,)).fetchone()[0]
-    with closing(sqlite3.connect(f"file:{trail_db_path()}?mode=ro", uri=True)) as conn:
-        families = {f"{slug}:{decision}": n for slug, decision, n in conn.execute(
-            "SELECT repo_slug, decision, COUNT(*) FROM decisions GROUP BY 1, 2 ORDER BY 1, 2")}
+    families: Counter[str] = Counter()
+    for history in ledger.histories(tuple(ledger.TYPES)).values():
+        for event in history:
+            data = event.data
+            name = data.get("code")
+            if event.type == "action.requested" and data["kind"] in ("land", "publish"):
+                name = data["kind"] + "_change"
+            elif event.type in ("round.opened", "request.accepted"):
+                name = event.type
+            if name:
+                families[f"{data.get('slug') or data['repo']}:{name}"] += 1
+    accepted = Counter(f"{row['repo_slug']}:review_rejected" for row in review_rows(specialists=True))
     return {"workstreams": count, "cards": cards, "trail_rows": sum(families.values()), "focus": focus,
-            "families": families}
+            "families": {**families, **accepted}}
 
 
 def checkpoint() -> None:
     """Fold each WAL into its database, so the image is two plain files."""
     from factonio.foundation.store_kanban import resolve_kanban_db_path
-    from factonio.trail.store import trail_db_path
 
-    for path in (resolve_kanban_db_path(), trail_db_path()):
-        with closing(sqlite3.connect(path)) as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    # The ledger closes its last connection after each append, checkpointing the WAL.
+    with closing(sqlite3.connect(resolve_kanban_db_path())) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def seed_home(count: int, seed: int) -> dict[str, Any]:
@@ -289,18 +338,17 @@ def seed_home(count: int, seed: int) -> dict[str, Any]:
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio.config.config import save_repos_store
-    from factonio.trail.store import connect
 
     claim_home()
     rng = random.Random(seed)
     save_repos_store({slug: {"repo": repo, "forge": "github", "default_branch": "main",
                              **({} if repo == PLAIN else {"specialist_reviewers": POLICY})}
                       for repo, slug in REPOS.items()})
-    connect(create=True).close()  # the store a Workstream start creates; Trail writers never create it
     with connect_closing() as conn:
         seeder = Seeder(conn, rng)
         with patch("uuid.uuid4", side_effect=lambda: uuid.UUID(int=rng.getrandbits(128))), \
-                patch("factonio.trail.decisions.now_iso", side_effect=seeder.now_iso):
+                patch("factonio.ledger.store.now_iso", side_effect=seeder.now_iso), \
+                patch("factonio.ledger.store.secrets.token_hex", side_effect=lambda n: rng.randbytes(n).hex()):
             seed_workstreams(seeder, count)
         conn.commit()
     checkpoint()

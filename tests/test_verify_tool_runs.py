@@ -1,6 +1,6 @@
 """`factonio_spawn_verify` runs that outlast their caller, read back with `factonio_status(verify_run_id=...)`.
 
-Every case crosses the registered JSON tools. The delayed rounds use real git, Mechanical Verification, `trail.db` and
+Every case crosses the registered JSON tools. The delayed rounds use real git, Mechanical Verification, the ledger and
 `kanban.db`, held at one step; admission, retention and mapping cases use a stub operation.
 """
 
@@ -158,6 +158,9 @@ class TestDelayedPass(_ToolCase):
     def test_the_round_finishes_without_a_poll_and_keeps_its_caller(self) -> None:
         with _repo() as (home, head):
             build = _started_build()
+            from tests._repo_fixtures import seed_build
+            seed_build(WORKSTREAM, build, "api", repository="acme/svc", created=1, seq=1,
+                       handoff=dict(branch="feat", head_sha=head))
             with _holding(CHECKS, _real("run_mechanical_verify_local")) as held:
                 run_id = self.assert_running(self._spawn_from_chat(
                     branch="feat", head_sha=head, impl_card_id=build, unit="api", has_ui=True))

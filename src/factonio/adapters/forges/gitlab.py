@@ -7,14 +7,12 @@ result is normalized into `ports` shapes; policy, trail rows and the Information
 
 from __future__ import annotations
 
-import itertools
 import json
 import re
 import subprocess
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Mapping, Optional
 from urllib.parse import quote, urlencode
 
 from ...foundation.git_cli import run_glab
@@ -56,17 +54,15 @@ from .common import (
     command_error,
     creation_mismatch,
     cross_source,
-    days_around,
     dict_field,
     forge_sha,
     json_list,
     json_object,
-    list_field,
     land_refusal,
+    list_field,
     require_ok,
     same_repo_path,
     shell_command,
-    sole_start,
     text_field,
     validated_close,
     validated_land,
@@ -185,6 +181,7 @@ def _mr_summary(mr: Mapping[str, Any]) -> ChangeSummary:
         change_id=validate_change_id(mr.get("iid"), forge="gitlab"), head_branch=text_field(mr, "source_branch"),
         base_branch=text_field(mr, "target_branch"), head_sha=text_field(mr, "sha").lower(),
         title=text_field(mr, "title"), draft=mr.get("draft") is True or mr.get("work_in_progress") is True,
+        description=mr.get("description"),
         url=text_field(mr, "web_url") or None, source_repo=None if _mr_cross_project(mr) else target, target_repo=target,
         source_project_id=_project_id(mr.get("source_project_id")),
         target_project_id=_project_id(mr.get("target_project_id")),
@@ -202,6 +199,8 @@ def _listed_mr(mr: Mapping[str, Any]) -> ChangeSummary:
     except ValueError:
         sha = ""
     return replace(_mr_summary(mr), head_sha=sha, state=_LISTED_MR_STATES.get(text_field(mr, "state"), "open"),
+                   description=mr.get("description") if text_field(mr, "state") in _LISTED_MR_STATES and
+                   type(mr.get("draft", mr.get("work_in_progress"))) is bool else None,
                    is_cross_repository=_mr_cross_project(mr))
 
 
@@ -213,11 +212,11 @@ def merge_from_mr(mr: Mapping[str, Any]) -> ChangeMerge:
         raise ForgeError(f"glab api returned an unknown merge request state {mr.get('state')!r}")
     merged = state == "merged"
     summary = _mr_summary(mr)
+    landed = _attested_commit(mr)
     return ChangeMerge(
         change_id=summary.change_id, state=state, head_branch=summary.head_branch, base_branch=summary.base_branch,
         head_sha=full_sha_or_none(mr.get("sha")) or "", merged_at=(text_field(mr, "merged_at") or None) if merged
-        else None, merge_sha=_attested_commit(mr) if merged else None, is_cross_repository=_mr_cross_project(mr),
-        url=summary.url, source_repo=summary.source_repo,
+        else None, merge_sha=landed if merged else None, is_cross_repository=_mr_cross_project(mr), url=summary.url,
     )
 
 
@@ -296,16 +295,12 @@ class GitLabForgeAdapter:
         endpoint = f"{project or self._project(repo)}{path}"
         return self._glab(repo, ["api", "--method", method, endpoint, *fields], timeout=timeout)
 
-    def _page(self, repo: RepoIdentity, path: str, query: Mapping[str, str], page: int, *,
-              project: Optional[str] = None) -> subprocess.CompletedProcess:
-        params = urlencode({**query, "per_page": str(PAGE_SIZE), "page": str(page)})
-        return self._api(repo, f"{path}?{params}", project=project)
-
     def _paged(self, repo: RepoIdentity, path: str, query: Mapping[str, str], *, limit: int = 0,
                project: Optional[str] = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for page in range(1, MAX_PAGES + 1):
-            batch = json_list(self._page(repo, path, query, page, project=project), f"glab api {path}")
+            params = urlencode({**query, "per_page": str(PAGE_SIZE), "page": str(page)})
+            batch = json_list(self._api(repo, f"{path}?{params}", project=project), f"glab api {path}")
             rows += batch
             if len(batch) < PAGE_SIZE or (limit and len(rows) >= limit):
                 return rows[:limit] if limit else rows
@@ -380,43 +375,36 @@ class GitLabForgeAdapter:
             raise ForgeError(f"glab api projects did not resolve {repo.path!r} (id {data.get('id')!r}, path {path!r})")
         return project_id
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = False,
-                      timeout: Optional[float] = None) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, timeout: Optional[float] = None) -> ChangeMerge:
         iid = self._iid(change_id)
-        mr = self._mr(repo, iid, timeout=timeout or 60)
-        found = merge_from_mr(mr)
+        found = merge_from_mr(self._mr(repo, iid, timeout=timeout or 60))
         if found.change_id != iid:
             raise ForgeError(f"glab api returned !{found.change_id}, not !{iid}")
-        if not full:
-            return found
-        source = found.source_repo or self._project_path(repo, _project_id(mr.get("source_project_id")))
-        return replace(found, source_repo=source, base_sha=self._base_before(repo, found) if found.state == "merged" else None)
+        return found
 
-    def _base_before(self, repo: RepoIdentity, merged: ChangeMerge) -> Optional[str]:
-        """Where the target branch was right before ``merged``: the start of the push that brought it to the landed commit, of
-        all pushes to the project around that day; ``None`` when they name none, or more than one. The ``diff_refs`` of the merge
-        request never tell: GitLab renews them some time after the branch moved."""
-        days = {name: day for name, day in zip(("after", "before"), days_around(merged.merged_at), strict=True) if day}
-        landing = {"ref_type": "branch", "ref": merged.base_branch, "commit_to": merged.merge_sha or merged.head_sha}
+    def inspect_landing(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+        """Only a pending landing needs the train lookup. Ordinary inspect_merge stays one command."""
+        iid = self._iid(change_id)
+        mr = self._mr(repo, iid)
+        if mr.get("iid") != iid or mr.get("state") == "locked":
+            raise ForgeError("Cannot confirm the merge request. Check again later.")
+        found = merge_from_mr(mr)
+        return replace(found, queued=self._queued(repo, mr)) if found.state == "open" else found
+
+    def _queued(self, repo: RepoIdentity, mr: Mapping[str, Any]) -> bool | None:
+        auto = mr.get("merge_when_pipeline_succeeds")
+        if auto is True:
+            return True
+        if auto is not False or not _project_id(mr.get("iid")):
+            return None
         try:
-            return sole_start([push.get("commit_from") for push in self._pushes(repo, days) if landing.items() <= push.items()])
+            train = self._paged(repo, "/merge_trains", {"scope": "active"})
         except ForgeError:
             return None
-
-    def _pushes(self, repo: RepoIdentity, days: Mapping[str, str]) -> Iterator[dict[str, Any]]:
-        """Every push to the project within ``days``, however many pages that takes. A page that cannot be read, or that came
-        before, raises `ForgeError`."""
-        seen_pages: set[str] = set()
-        for page in itertools.count(1):
-            proc = self._page(repo, "/events", {"action": "pushed", **days}, page)
-            rows = json_list(proc, "glab api events", strict=True)
-            digest = sha256(proc.stdout.encode()).hexdigest()
-            if digest in seen_pages:
-                raise ForgeError(f"glab api events page {page} repeats an earlier one")
-            seen_pages.add(digest)
-            yield from (dict_field(row, "push_data") for row in rows)
-            if len(rows) < PAGE_SIZE:
-                return
+        numbers = [_project_id(dict_field(car, "merge_request").get("iid")) for car in train]
+        if mr["iid"] in numbers:
+            return True
+        return None if None in numbers else False
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
         iid = self._iid(change_id)
@@ -538,17 +526,23 @@ class GitLabForgeAdapter:
         try:
             iid, sha = validated_land(req, self.id)
             return self._land(req, int(iid), sha, self.change_url(req.repo, iid))
-        except (ValueError, ForgeError) as exc:
+        except ForgeError:
+            return LandResult(False, req.change_id, req.method, False, unconfirmed=True, error="Cannot check the merge request now.")
+        except ValueError as exc:
             return land_refusal(req, req.change_id, str(exc))
 
     def _land_precheck(self, req: LandReq, iid: int, sha: str) -> Optional[str]:
         mr = self._mr(req.repo, iid)
+        if mr.get("iid") != iid or not full_sha_or_none(mr.get("sha")) or mr.get("state") not in _LISTED_MR_STATES:
+            raise ForgeError("Cannot confirm the merge request.")
         if mr.get("state") != "opened":
-            return f"!{iid} is {text_field(mr, 'state') or 'unknown'}, not open"
+            return f"!{iid} is {text_field(mr, 'state')}, not open"
         if text_field(mr, "sha").lower() != sha:
             return f"HEAD drift: !{iid} is at {mr.get('sha')}, not {sha}"
         if req.method == "rebase":
             merge_method = self.inspect_repo(req.repo).merge_method
+            if merge_method not in (*_LINEAR_MERGE_METHODS, "merge", "rebase_merge"):
+                raise ForgeError("Cannot confirm the project's merge method.")
             if merge_method not in _LINEAR_MERGE_METHODS:
                 return (f"project merge method {merge_method!r} cannot land a rebase; configure fast-forward "
                         "merges, or land with merge / squash")
@@ -570,9 +564,17 @@ class GitLabForgeAdapter:
             after = self._mr(req.repo, iid)
         except ForgeError as exc:
             prefix = f"{failure}; " if failure else ""
-            return land_refusal(req, iid, f"{prefix}merge state unverified, check !{iid} before retrying: {exc}", url)
+            return LandResult(False, iid, req.method, False, url=url, unconfirmed=True,
+                              error=f"{prefix}merge state unverified, check !{iid} before retrying: {exc}")
+        if after.get("iid") != iid or not full_sha_or_none(after.get("sha")):
+            return LandResult(False, iid, req.method, False, url=url, unconfirmed=True, error="Cannot confirm the merge request.")
         if after.get("state") != "merged":
-            return land_refusal(req, iid, failure or f"glab api merge readback: !{iid} is not merged", url)
+            if after.get("state") == "closed":
+                return land_refusal(req, iid, "The merge request closed without landing. Check it before trying again.", url)
+            if after.get("state") == "opened" and after["sha"].lower() == sha and self._queued(req.repo, after):
+                return LandResult(True, iid, req.method, False, url=url)
+            return LandResult(False, iid, req.method, False, url=url, unconfirmed=True,
+                              error=failure or f"glab api merge readback: !{iid} is not merged")
         if text_field(after, "sha").lower() != sha:
             return land_refusal(req, iid, f"!{iid} was merged at {after.get('sha')}, not the requested {sha}", url)
         landed = text_field(after, "merge_commit_sha") or text_field(after, "squash_commit_sha") or sha
@@ -683,17 +685,11 @@ class GitLabForgeAdapter:
 
     def list_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
-        name_sources: bool = False,
     ) -> tuple[ChangeSummary, ...]:
         query = {"state": "all"}
         if head_branch is not None:
             query["source_branch"] = validate_branch_field(head_branch, "head_branch")
-        listed = [_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", query)]
-        if not name_sources:
-            return tuple(listed)
-        # Each project is read once.
-        paths = {i: self._project_path(repo, i) for i in {c.source_project_id for c in listed if c.source_repo is None}}
-        return tuple(replace(c, source_repo=c.source_repo or paths[c.source_project_id]) for c in listed)
+        return tuple(_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", query))
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         iid = self._iid(change_id)

@@ -22,8 +22,8 @@ from ..runtime_parts.fs_primitives import atomic_write, facade, restore_tree, sn
 from ..runtime_parts.harness_files import harness_paths, load_json
 from ..runtime_parts.git_repo import head_commit, is_git_repo_path, resolve_repo
 from ..schema import (
-    HARNESS_DIR_NAME, HARNESS_JSON_NAME, HARNESS_SCHEMA_VERSION, V3_ONLY_MANIFEST_KEYS, V4_ONLY_MANIFEST_KEYS,
-    VERIFY_MD_NAME, is_str_list, migrate_manifest, normalize_setup_steps, schema_deprecation_error, validate_hooks,
+    HARNESS_DIR_NAME, HARNESS_SCHEMA_VERSION, V3_ONLY_MANIFEST_KEYS, V4_ONLY_MANIFEST_KEYS,
+    is_str_list, migrate_manifest, normalize_setup_steps, schema_deprecation_error, validate_hooks,
     setup_command_errors, stack_keeping_carried_packs, validate_sensitivity_probes, schema_version_errors,
     version_key_errors,
 )
@@ -137,7 +137,7 @@ def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[di
 def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any]:
     """The committed harness's opt-in setup (a v2 ``setup_command`` carried forward as v3 ``setup_steps``),
     ``setup_timeout``, other schema-v3 fields and the schema-v4 ``toolkit`` / ``gap_waivers`` /
-    ``hook_batches`` / ``publish_preview`` (kept verbatim on ``--force``); an invalid value fails closed instead of being silently dropped."""
+    ``hook_batches`` (kept verbatim on ``--force``); an invalid value fails closed instead of being silently dropped."""
     if not existing or not harness_json.is_file():
         return {}
     prior = load_json(harness_json)
@@ -228,29 +228,15 @@ def write_harness_with_rollback(hdir: Path, paths: tuple[Path, Path], repo_path:
 
 def proof_failed_result(result: dict[str, Any], target: dict[str, Any], manifest: dict[str, Any],
                          proof: dict[str, Any], trail: dict[str, Any]) -> dict[str, Any]:
-    from ...trail import record_transition
-
-    row = record_transition(
-        "bootstrap_verify",
-        workstream=trail["workstream"] or "",
-        repo_slug=target["slug"] or target["repo"],
-        phase="harness",
-        card_id=trail["card_id"] or "",
-        why=f"Harness proof failed; restored prior {HARNESS_DIR_NAME}/ state",
-        evidence={
-            "proof": {
-                "errors": proof["errors"],
-                "doctor_ok": proof["doctor"]["ok"],
-                "failed_required_hooks": proof["hooks"]["failed_required"],
-                "failed_mutation_proofs": [m["name"] for m in proof["mutation_proofs"] if not m["ok"]],
-                "failed_sensitivity_probes": [s["name"] for s in proof["sensitivity_proofs"] if not s["ok"]],
-                "evidence_survived": proof["evidence_survived"],
-            },
-            "base_commit": manifest["base_commit"],
-            "force": trail["force"],
-        },
-        result="proof_failed",
-    )
+    receipt = _harness_receipt(target, trail["workstream"], trail["card_id"], kind="bootstrap_verify",
+                               result="proof_failed", base_commit=manifest["base_commit"], force=trail["force"],
+                               doctor_ok=proof["doctor"]["ok"], failed_hooks=len(proof["hooks"]["failed_required"]),
+                               failed_mutations=sum(not m["ok"] for m in proof["mutation_proofs"]),
+                               failed_probes=sum(not s["ok"] for s in proof["sensitivity_proofs"]),
+                               evidence_survived=proof["evidence_survived"],
+                               proof=dict(ok=False, failed_required_hooks=proof["hooks"]["failed_required"],
+                                          failed_mutation_proofs=[m["name"] for m in proof["mutation_proofs"] if not m["ok"]],
+                                          failed_sensitivity_probes=[s["name"] for s in proof["sensitivity_proofs"] if not s["ok"]]))
     return {
         **result,
         "ok": False,
@@ -258,22 +244,24 @@ def proof_failed_result(result: dict[str, Any], target: dict[str, Any], manifest
         "overwritten": False,
         "rolled_back": True,
         "error": "Harness proof failed: " + "; ".join(proof["errors"]),
-        "trail_decision_id": (row or {}).get("id"),
+        "trail_decision_id": receipt,
     }
+
+
+def _harness_receipt(target: dict[str, Any], workstream: Optional[str], card_id: Optional[str], **facts: Any) -> str:
+    from ... import ledger
+    data = dict(facts, repo=target["slug"] or target["repo"], card_id=card_id)
+    return ledger.append(workstream or "factory", lambda _: [ledger.New("observation.recorded", "system", data)])[0].id
 
 
 def written_result(result: dict[str, Any], target: dict[str, Any], manifest: dict[str, Any],
                     proof: Optional[dict[str, Any]], trail: dict[str, Any]) -> dict[str, Any]:
-    from ...trail import record_transition
-
     existing = result["existing"]
     evidence: dict[str, Any] = {
-        "files": [f"{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}", f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}"],
-        "scaffolded_files": result["scaffolded_files"],
         "base_commit": manifest["base_commit"],
         "stack": manifest["stack"],
         "features": len(manifest["feature_map"]),
-        "hooks": [h["name"] for h in manifest["hooks"]],
+        "hooks": len(manifest["hooks"]),
         "routes": len(result["profile"]["routes"]),
         "cli_commands": len(result["profile"]["cli_commands"]),
         "force": trail["force"],
@@ -282,19 +270,9 @@ def written_result(result: dict[str, Any], target: dict[str, Any], manifest: dic
         evidence["proof"] = {"ok": True, "doctor": proof["doctor"]["ran"], "hooks": proof["hooks"]["ran"],
                              "mutation_proofs": len(proof["mutation_proofs"]),
                              "sensitivity_proofs": len(proof["sensitivity_proofs"]), "evidence_survived": True}
-    row = record_transition(
-        "bootstrap_verify",
-        workstream=trail["workstream"] or "",
-        repo_slug=target["slug"] or target["repo"],
-        phase="harness",
-        card_id=trail["card_id"] or "",
-        why=f"Bootstrapped {HARNESS_DIR_NAME}/ verification harness"
-        + (" (forced overwrite)" if existing else "")
-        + (" and proved it" if proof is not None else ""),
-        evidence=evidence,
-        result="overwritten" if existing else "written",
-    )
-    return {**result, "written": True, "trail_decision_id": (row or {}).get("id")}
+    receipt = _harness_receipt(target, trail["workstream"], trail["card_id"], kind="bootstrap_verify",
+                               result="overwritten" if existing else "written", **evidence)
+    return {**result, "written": True, "trail_decision_id": receipt}
 
 
 def migrate_approval_reminder(repo: str) -> str:
@@ -331,20 +309,9 @@ def _write_migration(paths: tuple[Path, Path], manifest_text: str, md: Optional[
 
 def _record_migration(target: dict[str, Any], result: dict[str, Any], workstream: Optional[str],
                       card_id: Optional[str]) -> Optional[str]:
-    from ...trail import best_effort, record_transition
-
-    with best_effort():
-        row = record_transition(
-            "harness_migrate", workstream=workstream or "", repo_slug=target["slug"] or target["repo"],
-            phase="harness", card_id=card_id or "",
-            why=(f"Migrated {HARNESS_DIR_NAME}/harness.json from schema_version {result['from_schema_version']} to "
-                 f"{HARNESS_SCHEMA_VERSION}"),
-            evidence={"from_schema_version": result["from_schema_version"], "schema_version": HARNESS_SCHEMA_VERSION,
-                      "converted_setup_command": result["converted_setup_command"],
-                      "verify_md_updated": result["verify_md_updated"], "hooks": result["hooks"]},
-            result="migrated",
-        )
-    return (row or {}).get("id")
+    return _harness_receipt(target, workstream, card_id, kind="harness_migrate",
+                            from_schema_version=result["from_schema_version"], schema_version=HARNESS_SCHEMA_VERSION,
+                            converted_setup_command=result["converted_setup_command"], verify_md_updated=result["verify_md_updated"])
 
 
 def migrate_harness(repo_spec: str, *, dry_run: bool = False, workstream: Optional[str] = None,
@@ -353,7 +320,7 @@ def migrate_harness(repo_spec: str, *, dry_run: bool = False, workstream: Option
     key and value kept verbatim, a v2 ``setup_command`` converted to one root ``setup_steps`` entry) and set only the
     generated ``(schema_version N)`` header line of `verify.md` (hand-edited prose is kept byte-for-byte). An
     already-v4 manifest writes nothing (``already_current``); ``dry_run`` returns the migrated manifest without
-    writing. A write records ``harness_migrate`` in ``trail.db``. ``approval_reminder`` tells the owner to
+    writing. A write records a migration observation. ``approval_reminder`` tells the owner to
     re-approve only when the owner approval digest changes (``None`` when it is equal, e.g. v3 -> v4).
     ``ValueError`` on an invalid or unreadable harness."""
     target = resolve_repo(repo_spec)

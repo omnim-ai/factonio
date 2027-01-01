@@ -108,7 +108,10 @@ const sessionAnswers = (o: Answers = {}): Answers => ({
 })
 
 let clock: ReturnType<typeof spyOn<DateConstructor, 'now'>> | null = null
-beforeEach(() => { clock = spyOn(Date, 'now').mockReturnValue(NOW) })
+beforeEach(() => {
+  env.navigations.length = 0
+  clock = spyOn(Date, 'now').mockReturnValue(NOW)
+})
 afterEach(() => {
   clock?.mockRestore()
   clock = null
@@ -136,9 +139,10 @@ const wsIds = (tree: unknown) => sections(tree).map(n => n.props['data-ws'])
 const section = (tree: unknown, id: string) => get(tree, n => n.type === 'section' && n.props['data-ws'] === id, `workstream ${id}`)
 const rows = (n: unknown) => findAll(n, byAttr('data-action', 'toggle-unit')).map(h => h.node.props['data-unit'])
 
-const WHY = [{ name: 'reason', label: 'Why', type: 'multiline', required: true, max_length: 500 }]
-const APPROVE = { ...LAND, kind: 'approve_design', label: 'Approve design', consequence_label: 'Units are planned from this design.', endpoint: '/designs/approve', pins: { workstream: 'alpha' }, inputs: WHY, confirmation: 'confirm', accepts_idempotency_key: false }
-const REVISE = { ...APPROVE, kind: 'reject_design', label: 'Request revision', consequence_label: 'Design runs again with your note.', endpoint: '/designs/reject' }
+const NOTE = { name: 'note', label: 'Note', type: 'multiline', required: false, max_length: 4000 }
+const APPROVE = { ...LAND, kind: 'decide', label: 'Approve design', consequence_label: 'Units are planned from this design.', endpoint: '/v2/decide',
+  pins: { stream: 'alpha', question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' }, inputs: [NOTE], confirmation: 'confirm', accepts_idempotency_key: false }
+const REVISE = { ...APPROVE, label: 'Request revision', consequence_label: 'Design runs again with your note.', pins: { ...APPROVE.pins, option: 'change_design' }, inputs: [{ ...NOTE, required: true }] }
 const PUBLISH = { ...LAND, kind: 'publish_change', label: 'Publish change', consequence_label: 'Pushes the branch.', endpoint: '/changes/publish', pins: { expected_digest: '0123abcd99' }, accepts_idempotency_key: false }
 const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, need_you_count: 6 }, items: [
   item('land:1', 'land_change', true, { actions: [LAND] }),
@@ -276,7 +280,7 @@ describe('unit Signal Spine', () => {
     const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream !== 'alpha' ? w : { ...w, units: w.units.map(u => (u.key === 'pr:2' ? { ...u, need: { item_id: 'rej:2', kind: 'review_rejection' } } : u)) })) }
     const PUBLISH_UNIT = { ...LAND, kind: 'publish_change', label: 'Publish change', endpoint: '/changes/publish', pins: { expected_digest: '0123abcd99' }, accepts_idempotency_key: false }
     const base = DETAIL(NOW - 30_000)
-    const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [LAND, PUBLISH_UNIT, { ...PUBLISH_UNIT, kind: 'countersign', enabled: false }, { ...PUBLISH_UNIT, kind: 'merge_only_limit' }] } : u)) }
+    const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [LAND, PUBLISH_UNIT, { ...PUBLISH_UNIT, kind: 'countersign', enabled: false }, { ...PUBLISH_UNIT, kind: 'decide', endpoint: '/v2/decide', pins: { stream: 'alpha', question: 'e_123456789abc', option: 'grant', digest: 'd'.repeat(64) } }] } : u)) }
     const m = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [...SESSION_INBOX.items, rejected] }, 'workstream/alpha': detail }) })
     Object.assign(detail.units[1] ?? {}, { need: { item_id: 'rej:2', kind: 'review_rejection' } })
     m.render()
@@ -315,13 +319,13 @@ describe('unit Signal Spine', () => {
     expect([findAll(lanes, byAttr('data-glyph', 'running')).map(h => h.node.props['aria-hidden']), findAll(lanes, byAttr('data-glyph', 'run')).length]).toEqual([['true'], 0])
   })
 
-  test('a served record_retry_decision never renders on the rail: not on its pending row, its opened item or the unit strip, also when the inbox does not hold it', () => {
-    const RETRY = { ...LAND, kind: 'record_retry_decision', label: 'Choose one more Build', confirmation: 'confirm', endpoint: '/retry-decision', accepts_idempotency_key: false,
+  test('a served rerun_specialist never renders on the rail: not on its pending row, its opened item or the unit strip, also when the inbox does not hold it', () => {
+    const RETRY = { ...LAND, kind: 'rerun_specialist', label: 'Try this specialist again', confirmation: 'confirm', endpoint: '/specialists/rerun', accepts_idempotency_key: false,
       pins: { repo: 'acme', workstream: 'alpha', unit: 'u1', assessment_card_id: 't_as', choice: 'complete_fix' }, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
-    const decide = item('retry:1', 'retry_limit_decision', true, { unit_key: 'pr:1', sentence: 'Retry limit: choose what happens next', actions: [RETRY, { ...RETRY, label: 'Choose a verification fix' }] })
+    const decide = item('retry:1', 'specialist_rejection', true, { unit_key: 'pr:1', sentence: 'Retry limit: choose what happens next', actions: [RETRY, { ...RETRY, label: 'Choose a verification fix' }] })
     const base = DETAIL(NOW - 30_000)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [RETRY, LAND] } : u)) }
-    const retryKinds = (t: unknown) => findAll(t, n => n.props['data-kind'] === 'record_retry_decision' || normText(n) === 'Choose one more Build').length
+    const retryKinds = (t: unknown) => findAll(t, n => n.props['data-kind'] === 'rerun_specialist' || normText(n) === 'Try this specialist again').length
     // With the item pending, and with an inbox that does not hold it (the unit's own actions are then stray).
     for (const held of [true, false]) {
       const items = held ? [decide, ...SESSION_INBOX.items] : SESSION_INBOX.items

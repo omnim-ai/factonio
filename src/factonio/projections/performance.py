@@ -358,13 +358,8 @@ def _ts_ms(value: Any) -> Optional[int]:
 
 
 def receipt_row(row: Mapping[str, Any]) -> Optional[tuple[Any, Any, Receipt]]:
-    """``(repo_slug, receipt repo, Receipt)`` of one `trail.db` Mechanical Verification decision row (``id``, ``ts``,
-    ``repo_slug``, ``result``, ``evidence_json``, optional ``workstream`` / ``card_id``), else ``None``: a malformed
-    row is never a number."""
-    try:
-        receipt = json.loads(row["evidence_json"]) if isinstance(row["evidence_json"], str) else None
-    except (ValueError, RecursionError):
-        return None
+    """A recorded run contributes only when its receipt validates."""
+    receipt = row.get("evidence")
     try:
         fact = receipt_fact(f"decision:{row['id']}", _ts_ms(row["ts"]), row["result"], receipt)
     except (ArithmeticError, ValueError, TypeError, RecursionError):

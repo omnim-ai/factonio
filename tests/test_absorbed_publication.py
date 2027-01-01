@@ -50,6 +50,9 @@ def _card(workstream: str, title: str, phase: str, body: str = "", assignee: str
 def _define(workstream: str = CHILD_WS, body: str = "", **card: Any) -> str:
     """A completed Define Card of ``workstream``: it establishes the Workstream and records no Change."""
     task = _card(workstream, "[define] Stacked child", "define", body, **card)
+    if card.get("assignee", "factonio") == "factonio":
+        from tests._env import record_start
+        record_start(workstream, REPO, define=task)
     _complete(task, None, planned_units=1)
     return task
 
@@ -57,29 +60,24 @@ def _define(workstream: str = CHILD_WS, body: str = "", **card: Any) -> str:
 def _unrelated_build(forge: str, workstream: str = CHILD_WS) -> str:
     """``workstream``'s done Build of Change #8 against ``main``: no record of child #7."""
     task = _card(workstream, "[build] other", "build", "- Unit: `other`\n- Target base branch: `main`\n")
-    _complete(task, None, repo=REPO, unit="other", branch="feat/other", base_branch="main", head_sha=SHA_C,
-              pr_number=8, published_pr=_url(forge, 8))
+    from tests._repo_fixtures import seed_build
+    meta = dict(repo=REPO, unit="other", branch="feat/other", base_branch="main", head_sha=SHA_C,
+                pr_number=8, published_pr=_url(forge, 8))
+    seed_build(workstream, task, "other", repository=REPO, seq=1, created=1, handoff=meta)
+    _complete(task, None, **meta)
     return task
 
 
 def _publish(fmt: str, forge: str, head: str, *, workstream: str = CHILD_WS, result: str = "published",
              **evidence: Any) -> dict[str, Any]:
-    """A ``fmt`` row of ``workstream`` recording child #7 published into ``feat/parent``: ``publish_change`` keys
-    it by ``change_id``, the historical ``publish_pr`` by ``pr_number``; ``evidence`` overrides any field."""
-    from factonio import trail
+    """A ledger receipt with either repository spelling. Only change_id identifies the child."""
+    from tests._publication import publication
 
     if workstream.strip():
         known_workstream(workstream)
-    number = "change_id" if fmt == "publish_change" else "pr_number"
-    return trail.log_decision(fmt, workstream=workstream, repo_slug="acme-sample", phase="publish", why="published",
-                              result=result, evidence={"repo": REPO, number: 7, "head_sha": head, "branch": "feat/child",
-                                                       "base_branch": "feat/parent", "url": _url(forge, 7), **evidence})
-
-
-def _supersede(row: dict[str, Any]) -> None:
-    from factonio import trail
-
-    trail.log_decision("publish_change_note", workstream=row["workstream"], why="superseded", supersedes_id=row["id"])
+    return publication(workstream=workstream, repo_slug="acme-sample" if fmt == "publish_change" else REPO,
+                       result=result, evidence={"repo": REPO, "change_id": 7, "head_sha": head, "branch": "feat/child",
+                                                "base_branch": "feat/parent", "url": _url(forge, 7), **evidence})
 
 
 def _child(stack: _Stack, forge: str = "github", fmt: str = "publish_change") -> None:
@@ -101,12 +99,12 @@ def _land(test: unittest.TestCase, home: Path, forge: str, *, seeded: Optional[H
     stack = _Stack(test, home, follow_up=follow_up, register=_register if forge == "github" else _register_gitlab)
     if setup is not None:
         setup(stack)
-    _seed(stack.head, [], planned=1, verify=verify, url=lambda repo, n: _url(forge, n))
+    _seed(stack.head, [], verify=verify, url=lambda repo, n: _url(forge, n))
     if seeded is not None:
         seeded(stack)
     if forge == "github":
         rc, res = stack.land()
-        test.assertEqual(rc, 0, res)
+        test.assertEqual(rc, 0 if verify else 1, res)
         return stack, res
     mrs = {5: _mr(5, "feat/parent", "main", stack.head, "opened"),
            7: _mr(7, "feat/child", "feat/parent", stack.fx.child_sha,
@@ -128,9 +126,9 @@ def _land(test: unittest.TestCase, home: Path, forge: str, *, seeded: Optional[H
     with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
             mock.patch.object(GitLabForgeAdapter, "_api", api), \
             mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid, **_: mrs[iid]):
-        rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
+        rc, out, err = _cli(owner=True)("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                               "--workstream", WS, "--json")
-    test.assertEqual(rc, 0, (out, err))
+    test.assertEqual(rc, 0 if verify else 1, (out, err))
     return stack, json.loads(out)
 
 
@@ -295,8 +293,8 @@ class TestPublicationClaims(_Case):
         """A child Workstream whose only publication failed or was superseded has no locator."""
         cases: dict[str, Hook] = {
             "failed": lambda s: _publish("publish_change", "github", s.fx.child_sha, result="error"),
-            "superseded": lambda s: _supersede(_publish("publish_change", "github", s.fx.child_sha)),
-            "superseded historical": lambda s: _supersede(_publish("publish_pr", "github", s.fx.child_sha)),
+            "refused": lambda s: _publish("publish_change", "github", s.fx.child_sha, result="refused"),
+            "pending": lambda s: _publish("publish_pr", "github", s.fx.child_sha, result="pending"),
         }
         for name, record in cases.items():
             with self.subTest(name), _world() as home:
@@ -308,8 +306,8 @@ class TestPublicationClaims(_Case):
         no claim, so the child settles once."""
         cases: dict[str, Hook] = {
             "rival Card text": lambda s: _define(OTHER_WS, body=f"Child {_url('github', 7)} is ours\n"),
-            "superseded rival publication": lambda s: _supersede(
-                _publish("publish_change", "github", s.fx.child_sha, workstream=OTHER_WS)),
+            "pending rival publication": lambda s: _publish("publish_change", "github", s.fx.child_sha,
+                                                              workstream=OTHER_WS, result="pending"),
         }
         for name, record in cases.items():
             with self.subTest(name), _world() as home:
@@ -369,12 +367,13 @@ class TestPublicationProof(_Case):
                 _stack, res = _land(self, home, "gitlab", child=child, seeded=lambda s: _child(s, "gitlab"))
                 self.assert_parent_only(res)
 
-    def test_proof_a_parent_not_verified_at_the_landed_head_lands_alone(self) -> None:
-        for forge, verify in (("github", False), ("github", "unpinned round"), ("gitlab", "legacy")):
-            with self.subTest(forge=forge, verify=verify), _world() as home:
-                _stack, res = _land(self, home, forge, verify=verify, seeded=lambda s, forge=forge: _child(s, forge))
+    def test_proof_a_parent_without_review_delivers_neither_change(self) -> None:
+        for forge in ("github", "gitlab"):
+            with self.subTest(forge=forge), _world() as home:
+                _, res = _land(self, home, forge, verify=False, seeded=lambda s, forge=forge: _child(s, forge))
                 self.assertIsNone(res.get("verified_head_sha"), res)
-                self.assert_parent_only(res)
+                self.assertIn("no review was recorded", res["error"])
+                self.assertEqual((res["merged"], res["refused"], _merged_rows(5), _merged_rows(7)), (False, True, [], []))
 
 
 if __name__ == "__main__":

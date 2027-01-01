@@ -220,17 +220,7 @@ def _fmt_cmd(cmd: Any) -> str:
     return shlex.join(cmd) if isinstance(cmd, list) and all(isinstance(c, str) for c in cmd) else str(cmd)
 
 
-def _recipe_text(recipe: Any, repo_path: Any) -> str:
-    """The recipe as JSON under the Dashboard's command redaction: each value first, then the text, which covers the
-    keys (`--json` keeps the exact recipe)."""
-    from ..config.config import list_repos
-    from ..projections.host_paths import public_tree, redact_host_paths, registry_aliases
-
-    aliases = registry_aliases({**list_repos(), "": {"path": repo_path}})
-    return redact_host_paths(json.dumps(public_tree(recipe, aliases), sort_keys=True), aliases)
-
-
-def _approval_command_lines(commands: dict[str, Any], repo_path: Any = None) -> list[str]:
+def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
     lines = [f"  setup_command: {_fmt_cmd(commands['setup_command'])}"] if commands.get("setup_command") else []
     lines += [f"  setup_steps: ({step.get('cwd')}) {_fmt_cmd(step.get('argv'))}"
               for step in commands.get("setup_steps") or [] if isinstance(step, dict)]
@@ -241,8 +231,6 @@ def _approval_command_lines(commands: dict[str, Any], repo_path: Any = None) -> 
     for probe in commands.get("sensitivity_probes") or []:
         pair = f"{_fmt_cmd(probe.get('command'))} / {_fmt_cmd(probe.get('negative_command'))}"
         lines.append(f"  sensitivity_probes: {pair}")
-    if "publish_preview" in commands:
-        lines.append(f"  publish_preview: {_recipe_text(commands['publish_preview'], repo_path)}")
     return lines
 
 
@@ -253,27 +241,32 @@ def _print_harness_approve(res: dict[str, Any]) -> None:
     if res.get("revoked"):
         removed = res.get("revoked_digests") or []
         if change == "unchanged":
-            print(f"UNCHANGED: {res['repo']} has no harness approval to revoke ({res['approval_key']})")
+            print(f"UNCHANGED: {res['repo']} has no command approval to revoke ({res['approval_key']})")
         else:
-            print(f"REVOKED: every {res['repo']} harness approval ({res['approval_key']}; {len(removed)} digest(s))")
+            print(f"REVOKED: every {res['repo']} command approval ({res['approval_key']}; {len(removed)} sets)")
         for digest in removed:
-            print(f"  revoked: {digest}")
+            print(f"  revoked: {digest[:12]}")
         return
-    at = f" at {res['ref']} (commit {res.get('commit')})" if res.get("ref") else ""
-    print(f"APPROVED: {res['repo']} harness commands{at} ({res['approval_key']}; {change})")
-    print(f"  sha256: {res['digest']}")
+    at = ""
+    if res.get("ref"):
+        commit = res["commit"][:12]
+        at = f" at {commit}" if res["ref"] == res["commit"] else f" at {res['ref']} (commit {commit})"
+    print(f"APPROVED: {res['repo']} commands{at} ({res['approval_key']}; {change})")
+    print(f"  sha256: {res['digest'][:12]}")
     for digest in res.get("approved_digests") or []:
-        print(f"  approved digest: {digest}{' (this approval)' if digest == res['digest'] else ''}")
-    for line in _approval_command_lines(res.get("commands") or {}, res.get("repo_path")) or ["  (no auto-executed commands)"]:
+        print(f"  approved set: {digest[:12]}{' (this approval)' if digest == res['digest'] else ''}")
+    for line in _approval_command_lines(res.get("commands") or {}) or ["  (no auto-executed commands)"]:
         print(line)
-    accepted = res.get("journey_acceptance")
-    if accepted:
-        print(f"  journey loosening accepted: {accepted['decision_id']} ({accepted['status']}) base "
-              f"{accepted['base_sha'][:12]} head {accepted['head_sha'][:12]} digest {accepted['findings_digest'][:12]}")
-        for j in accepted["loosened_journeys"]:
-            print(f"    {j['journey']} [{j['hook']}]: {j['reason']}")
-        if accepted.get("allowed_paths"):
-            print(f"    allowed paths: {', '.join(accepted['allowed_paths'])}")
+    if accepted := res.get("journey_acceptance"):
+        _print_journey_acceptance(accepted)
+
+
+def _print_journey_acceptance(accepted: dict[str, Any]) -> None:
+    print(f"  journey loosening accepted: {accepted['decision_id']} ({accepted['status']})")
+    for j in accepted["loosened_journeys"]:
+        print(f"    {j['journey']} [{j['hook']}]: {j['reason']}")
+    if accepted.get("allowed_paths"):
+        print(f"    allowed paths: {', '.join(accepted['allowed_paths'])}")
 
 
 _AUDIT_LIST_KEYS = (
@@ -516,13 +509,13 @@ def build_harness_parser(p: Any) -> Any:
                    f"timeout in seconds (default {DEFAULT_HOOK_TIMEOUT}); setup: wall budget (default: the manifest's "
                    "setup_timeout).")
     p.add_argument("--ref", default=None,
-                   help="approve: approve the harness committed at this git ref (read with git show; the checkout "
+                   help="approve: approve the commands committed at this git ref (read with git show; the checkout "
                    "is never touched) instead of the working tree.")
-    p.add_argument("--revoke", action="store_true", help="approve: clear every approved digest of the Repository.")
+    p.add_argument("--revoke", action="store_true", help="approve: revoke every approved set of commands for the Repository.")
     p.add_argument("--accept-journey-loosening", dest="accept_journey_loosening", action="store_true",
                    help="approve (owner only): with --ref <full head SHA>, --base <ref> and --why, record one reserved "
-                   "journey_contract_acceptance of exactly that head's journey-contract loosening against the base, "
-                   "then approve the head's harness; refused for a head without journey loosening or one that changes "
+                   "acceptance of exactly that head's journey-contract loosening against the base, "
+                   "then approve the head's commands; refused for a head without journey loosening or one that changes "
                    "any file outside .factonio/ and its journeys' probe / fixtures not named by --allow-path.")
     p.add_argument("--allow-path", dest="allow_paths", action="append", default=None, metavar="PATH",
                    help="approve --accept-journey-loosening (repeatable): one exact repository-relative companion file "

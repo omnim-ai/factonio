@@ -7,7 +7,7 @@ import { deferred, env, makeClient, patchHost, tick } from './harness'
 import type { ActionV2 } from '../types/api.generated'
 
 const { ActionExecutor, actionExecutorFor, receiptOf } = await import('../api/actions')
-const { actionId, decisionId, isCompleteCountersign, offered } = await import('../api/actionOffer')
+const { actionId, decisionId } = await import('../api/actionOffer')
 const { ReadLog, readLogFor } = await import('../api/reads')
 const { boundedSet } = await import('../api/registry')
 const { STATUS_KEY, v2Key } = await import('../api/v2')
@@ -18,9 +18,9 @@ const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline',
 
 const action = (over: Partial<ActionV2> = {}): ActionV2 => ({
   kind: 'land_change', label: 'Land', consequence_label: 'Merges it.', enabled: true, disabled_reason: null, endpoint: '/land-change', method: 'POST',
-  pins: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD }, inputs: [], confirmation: 'none', accepts_idempotency_key: false, ...over,
+  pins: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD }, inputs: [], confirmation: 'none', accepts_idempotency_key: false, still_waits: null, ...over,
 })
-const design = (kind: string, decision: string) => action({ kind, label: kind, endpoint: '/trail/decisions', pins: { workstream: 'w', phase: 'design', decision } })
+const design = (option: string, label: string) => action({ kind: 'decide', label, endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_aa1234567890', digest: 'c'.repeat(64), option } })
 const item = (id: string, actions: ActionV2[]) => ({ id, needs_you: true, lane: 'needs_you', actions })
 const box = (...items: unknown[]) => ({ items, summary: { need_you_count: items.length } })
 
@@ -113,7 +113,7 @@ describe('a recorded decision', () => {
     await r.read(index, {})
     expect(left()).toBeNull()
     // What decides nothing, or leaves the question open, takes nothing out.
-    for (const over of [{ kind: 'recheck_panel' }, { kind: 'promise_approval' }]) {
+    for (const over of [{ kind: 'recheck_panel' }, { kind: 'decide', endpoint: '/v2/decide', still_waits: true as const, pins: { stream: 'w', question: 'e_bb1234567890', digest: 'a'.repeat(64), option: 'hold_plan' } }]) {
       const other = rig()
       await other.read(INBOX, box(item('i', [action(over)])))
       await other.ex.run(action(over), {}, other.client)
@@ -134,7 +134,7 @@ describe('a recorded decision', () => {
     const gate = deferred<unknown>()
     const r = rig(() => gate.promise)
     const approve = design('approve_design', 'approve')
-    const revise = design('request_design_revision', 'revise')
+    const revise = design('change_design', 'revise')
     const other = action({ pins: { repo: 'acme/api', change_id: 43, expected_head_sha: HEAD } })
     await r.read(DETAIL, { actions: [approve, revise] })
     const sending = r.ex.run(approve, {}, r.client)
@@ -197,92 +197,81 @@ describe('the needs-you count', () => {
   })
 })
 
-describe('a decision its own surface settles', () => {
-  test('leaves the pending counts once recorded, until a fresh read still asks; it takes no lock here', async () => {
+describe('a repair decision on the common path', () => {
+  test('leaves the pending counts once recorded, until a fresh read still asks', async () => {
     const r = rig()
-    const retry = action({ kind: 'record_retry_decision', endpoint: '/retry-decision', pins: { assessment_card_id: 't_1', choice: 'complete_fix' } })
-    const asked = item('i', [retry, { ...retry, pins: { ...retry.pins, choice: 'spec_conflict' } }])
+    const retry = action({ kind: 'decide', endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_123456789012', digest: 'f'.repeat(64), option: 'complete_fix' } })
+    const asked = item('i', [retry, { ...retry, pins: { ...retry.pins, option: 'spec_conflict' } }])
     await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
     await r.read(INBOX, box(asked))
     await r.ex.run(retry, {}, r.client)
-    expect([r.ex.pending([asked] as never), r.ex.countedInStatus(), r.ex.settled(retry), r.ex.busy(retry)]).toEqual([[], 1, null, false])
+    expect([r.ex.pending([asked] as never), r.ex.countedInStatus(), r.phase(retry)]).toEqual([[], 1, ['refreshing', null]])
     await r.read(INBOX, box(asked))
     expect([r.ex.pending([asked] as never).length, r.ex.countedInStatus()]).toEqual([1, 0])
   })
 })
 
 describe('an owner gate', () => {
-  const plan = (choice: string, over: ActionV2['pins'] = {}) => action({ kind: 'plan_decision', label: choice, endpoint: '/v2/plan-decision', pins: { workstream: 'w', version: 'v', generation: 0, terms_digest: `t-${choice}`, choice, ...over } })
-  const limit = (choice: string, request = 'd_1') => action({ kind: 'merge_only_limit', label: choice, endpoint: '/v2/merge-only-limit', pins: { request_id: request, terms_digest: `t-${choice}`, choice } })
+  const plan = (option: string, over: ActionV2['pins'] = {}) => action({ kind: 'decide', label: option, still_waits: option === 'hold_plan' ? true : null, endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_bb1234567890', digest: 'a'.repeat(64), option, ...over } })
+  const limit = (choice: string, question = 'e_bb1234567893') => plan(choice, { question })
 
   test('its choices share one decision; another plan version, a later round and another question do not', () => {
-    expect([decisionId(plan('approve')) === decisionId(plan('hold')), decisionId(limit('grant')) === decisionId(limit('decline'))]).toEqual([true, true])
-    for (const other of [plan('hold', { version: 'v2' }), plan('hold', { generation: 1 })]) expect(decisionId(other)).not.toBe(decisionId(plan('approve')))
-    expect(decisionId(limit('grant', 'd_2'))).not.toBe(decisionId(limit('grant')))
+    expect([decisionId(plan('approve_plan')) === decisionId(plan('hold_plan')), decisionId(limit('grant')) === decisionId(limit('decline'))]).toEqual([true, true])
+    for (const other of [plan('hold_plan', { digest: 'b'.repeat(64) }), plan('hold_plan', { question: 'e_bb1234567891' })]) expect(decisionId(other)).not.toBe(decisionId(plan('approve_plan')))
+    expect(decisionId(limit('grant', 'e_bb1234567894'))).not.toBe(decisionId(limit('grant')))
   })
 
-  /** The delivery of a recorded request: the request's own pins, its feedback filled in. */
   const FEEDBACK = 'Add a rollback step.'
-  const PLAN_WHY = WHY.map(i => ({ ...i, initial: null }))
-  const ask = { ...plan('request-changes'), inputs: PLAN_WHY }
-  const deliver = { ...ask, label: 'Deliver request', inputs: PLAN_WHY.map(i => ({ ...i, initial: FEEDBACK })) }
-  const PLAN = [plan('approve'), plan('hold'), ask]
+  const ask = { ...plan('change_plan'), inputs: WHY.map(i => ({ ...i, name: 'note', label: 'Note' })) }
+  const next = plan('change_plan', { question: 'e_bb1234567891' })
+  const PLAN = [plan('approve_plan'), plan('hold_plan'), ask]
+  const pending = 'Request recorded. Delivery to Define is pending.'
 
-  /** A plan offered by the Inbox and its Workstream, whose request for changes was recorded with `delivery`. */
-  async function requested(delivery: 'pending' | 'delivered' = 'pending') {
-    let answer = delivery
-    const r = rig(() => ({ delivery: answer, message: 'Recorded. Confirm it again.' }))
+  /** The dispatcher retries delivery. No owner press should send that request again. */
+  async function requested(delivery: 'pending' | 'done' = 'pending') {
+    const message = delivery === 'pending' ? pending : 'Request recorded. Define Card t_50973a82 delivers your request.'
+    const r = rig(() => ({ decision_id: 'e_123456789abc', delivery, message }))
     await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
     await r.read(INBOX, box(item('p', PLAN)))
     await r.read(DETAIL, { actions: PLAN })
-    await r.ex.run(ask, { why: FEEDBACK }, r.client)
-    /** Nothing on the plan can be sent, not even a delivery no fresh read served. */
+    await r.ex.run(ask, { note: FEEDBACK }, r.client)
+    /** All options on the recorded question stay locked. */
     const locked = async (phase: ReturnType<typeof r.phase>) => {
       const { length } = r.posts
       expect([r.phase(ask), PLAN.map(a => r.ex.settled(a)?.mine), r.ex.busy(ask)]).toEqual([phase, [false, false, true], false])
-      for (const a of [...PLAN, deliver]) expect(await r.ex.run(a, { why: FEEDBACK }, r.client)).toEqual({ ok: false, skipped: true })
+      for (const a of PLAN) expect(await r.ex.run(a, { note: FEEDBACK }, r.client)).toEqual({ ok: false, skipped: true })
       expect(r.posts.length).toBe(length)
     }
     const fail = async (key: readonly unknown[]) => { await r.log.track(key, () => Promise.reject(new Error('503'))).catch(() => undefined) }
     const ended = async () => { r.invalidation.resolve(); await tick() }
-    return { ...r, locked, fail, ended, answers: (next: typeof delivery) => { answer = next } }
+    return { ...r, locked, fail, ended }
   }
 
-  test('an undelivered request keeps its receipt and lock until every read ended, then opens only its freshly served delivery', async () => {
+  test('an undelivered request keeps its receipt and lock through refresh without asking the owner to send it again', async () => {
     const r = await requested()
     const asked = item('p', PLAN)
-    expect([r.ex.settled(ask)?.receipt, r.ex.pending([asked] as never).length, r.ex.countedInStatus(), r.ex.decided('p')]).toEqual(['Recorded, not delivered yet', 1, 0, false])
+    expect([r.ex.settled(ask)?.receipt, r.ex.pending([asked] as never).length, r.ex.countedInStatus(), r.ex.decided('p')]).toEqual([`${pending} (e_123456789abc)`, 0, 1, true])
     await r.locked(['refreshing', null])
     const slow = deferred<unknown>()
     const reading = r.log.track(DETAIL, () => slow.promise)
-    await r.read(INBOX, box(item('p', [deliver])))
+    await r.read(INBOX, box())
     await r.ended()
     await r.locked(['reconciled', null])
-    slow.resolve({ actions: [deliver] })
+    slow.resolve({ actions: [] })
     await reading
-    // The very pins of the request: only the served delivery opens, no copy still showing the plan's old choices.
-    expect([actionId(deliver) === actionId(ask), r.ex.settled(deliver), PLAN.map(a => r.ex.settled(a)?.mine), r.posts.length]).toEqual([true, null, [false, false, true], 1])
-    for (const a of PLAN) expect(await r.ex.run(a, { why: FEEDBACK }, r.client)).toEqual({ ok: false, skipped: true })
-    r.answers('delivered')
-    expect([(await r.ex.run(deliver, { why: FEEDBACK }, r.client)).ok, r.posts.map(p => p['why'])]).toEqual([true, [FEEDBACK, FEEDBACK]])
-    // Delivered: it is a decision like any other, and its own offer is spent.
-    expect(r.ex.settled(deliver)?.mine).toBe(true)
-    expect([(await r.ex.run(deliver, { why: FEEDBACK }, r.client)).ok, r.posts.length]).toEqual([false, 2])
+    await r.locked(['reconciled', null])
+    expect(r.posts.map(p => p['note'])).toEqual([FEEDBACK])
   })
 
-  test('a delivery that stays pending is locked again until it is served anew', async () => {
+  test('a request that stays pending is locked even if stale reads offer it again', async () => {
     const r = await requested()
-    const serve = async () => { for (const key of [INBOX, DETAIL]) await r.read(key, box(item('p', [deliver]))) }
-    await serve()
+    for (const key of [INBOX, DETAIL]) await r.read(key, box(item('p', PLAN)))
     await r.ended()
-    expect((await r.ex.run(deliver, { why: FEEDBACK }, r.client)).ok).toBe(true)
-    await r.locked(['refreshing', null])
-    await serve()
-    await new Promise(resolve => { setTimeout(resolve, 1050) })  // its invalidation resolved before any read started
-    expect([r.ex.settled(deliver), r.posts.length]).toEqual([null, 2])
+    await r.locked(['unconfirmed', 'offered'])
+    expect(r.posts.length).toBe(1)
   })
 
-  for (const delivery of ['pending', 'delivered'] as const) {
+  for (const delivery of ['pending', 'done'] as const) {
     test(`a ${delivery} request without a good refresh stays locked and in doubt: no read, a failed one, one of two`, async () => {
       const unread = await requested(delivery)
       await unread.ended()
@@ -295,55 +284,59 @@ describe('an owner gate', () => {
       await failed.locked(['unconfirmed', 'failed'])
       for (const order of [[INBOX, DETAIL], [DETAIL, INBOX]]) {
         const mixed = await requested(delivery)
-        for (const key of order) await (key === INBOX ? mixed.read(INBOX, box(...(delivery === 'pending' ? [item('p', [deliver])] : []))) : mixed.fail(DETAIL))
+        for (const key of order) await (key === INBOX ? mixed.read(INBOX, box()) : mixed.fail(DETAIL))
         await mixed.ended()
         await mixed.locked(['unconfirmed', 'failed'])
       }
     })
   }
 
-  test('a refresh after a failed one opens the delivery without sending it', async () => {
+  test('a refresh after a failed one opens a new question without sending it', async () => {
     const r = await requested()
-    await r.read(INBOX, box(item('p', [deliver])))
+    await r.read(INBOX, box(item('p2', [next])))
     await r.fail(DETAIL)
     await r.ended()
     void r.ex.recheck(ask, r.client)
     const slow = deferred<unknown>()
     const reading = r.log.track(DETAIL, () => slow.promise)
-    await r.read(INBOX, box(item('p', [deliver])))
+    await r.read(INBOX, box(item('p2', [next])))
     await tick()
     await r.locked(['reconciled', null])
-    slow.resolve({ actions: [deliver] })
+    slow.resolve({ actions: [next] })
     await reading
-    expect([r.refreshes(), r.posts.length, r.ex.settled(deliver), r.ex.settled(PLAN[0] as ActionV2)?.mine]).toEqual([2, 1, null, false])
+    expect([r.refreshes(), r.posts.length, r.ex.settled(next), r.ex.settled(PLAN[0] as ActionV2)?.mine]).toEqual([2, 1, null, false])
   })
 
   test('reads that disagree about an undelivered request leave it in doubt, whichever answers last', async () => {
-    for (const old of [PLAN, PLAN.slice(0, 2)]) {
-      for (const first of ['delivery', 'old plan'] as const) {
+    for (const old of [PLAN, [ask]]) {
+      for (const first of ['new question', 'old plan'] as const) {
         const r = await requested()
-        const reads = [() => r.read(INBOX, box(item('p', [deliver]))), () => r.read(DETAIL, { actions: old })]
-        for (const read of first === 'delivery' ? reads : reads.reverse()) await read()
+        const fresh = deferred<unknown>()
+        const stale = deferred<unknown>()
+        const inbox = r.log.track(INBOX, () => fresh.promise)
+        const detail = r.log.track(DETAIL, () => stale.promise)
+        const reads = [() => { fresh.resolve(box(item('p2', [next]))); return inbox }, () => { stale.resolve({ actions: old }); return detail }]
+        for (const read of first === 'new question' ? reads : reads.reverse()) await read()
         await r.ended()
         await r.locked(['unconfirmed', 'offered'])
       }
     }
   })
 
-  test('a delivery served by a read that had not offered the plan opens too', async () => {
-    const r = rig(() => ({ delivery: 'pending' }))
+  test('a different question served by a read that had not offered the plan opens too', async () => {
+    const r = rig(() => ({ decision_id: 'e_123456789abc', delivery: 'pending', message: pending }))
     await r.read(INBOX, box(item('p', PLAN)))
-    await r.ex.run(ask, { why: FEEDBACK }, r.client)
-    await r.read(DETAIL, { actions: [deliver] })
+    await r.ex.run(ask, { note: FEEDBACK }, r.client)
+    await r.read(DETAIL, { actions: [next] })
     r.invalidation.resolve()
     await tick()
-    expect([r.ex.settled(deliver), r.ex.settled(ask)?.mine]).toEqual([null, true])
+    expect([r.ex.settled(next), r.ex.settled(ask)?.mine]).toEqual([null, true])
   })
 
-  test('a held plan offering all three choices stays counted everywhere; an approved one leaves once, a promise approval never', async () => {
+  test('a held plan offering all three choices stays counted everywhere; an approved one and a promise approval leave once', async () => {
     const chat = v2Key('inbox', 'session', 's')
-    const promise = action({ kind: 'promise_approval', endpoint: '/v2/promise-approval', pins: { amendment_card_id: 't_1' } })
-    for (const [a, offers, waits] of [[PLAN[1], PLAN, 1], [PLAN[0], PLAN, 0], [promise, [promise], 1]] as const) {
+    const promise = action({ kind: 'decide', endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_123456789012', digest: 'd'.repeat(64), option: 'approve_promise' } })
+    for (const [a, offers, waits] of [[PLAN[1], PLAN, 1], [PLAN[0], PLAN, 0], [promise, [promise], 0]] as const) {
       const r = rig()
       const asked = item('p', [...offers])
       await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
@@ -364,9 +357,21 @@ describe('an owner gate', () => {
     }
   })
 
-  test('a promise approval and a held plan leave their item waiting; an approved plan does not', async () => {
-    const promise = action({ kind: 'promise_approval', endpoint: '/v2/promise-approval', pins: { amendment_card_id: 't_1' } })
-    for (const [a, waits] of [[promise, 1], [plan('hold'), 1], [plan('approve'), 0], [limit('decline'), 0]] as const) {
+  test('the served flags, not the option name or message, determine the count and notice', async () => {
+    const a = { ...plan('another_choice'), still_waits: true as const }
+    for (const [delivery, kind] of [['pending', 'warning'], ['refused', 'warning'], ['done', 'success'], [null, 'success']] as const) {
+      env.notifications.length = 0
+      const r = rig(() => ({ decision_id: 'e_123456789abc', delivery, message: 'Your answer was saved.' }))
+      await r.read(INBOX, box(item('i', [a])))
+      await r.ex.run(a, {}, r.client)
+      expect([r.ex.countedInStatus(), r.ex.left('i', DETAIL), r.ex.settled(a)?.mine]).toEqual([0, null, true])
+      expect(env.notifications).toEqual([{ kind, message: `${a.label} · Your answer was saved. (e_123456789abc)` }])
+    }
+  })
+
+  test('a held plan waits; an approved plan or promise does not', async () => {
+    const promise = action({ kind: 'decide', endpoint: '/v2/decide', pins: { stream: 'w', question: 'e_123456789012', digest: 'd'.repeat(64), option: 'approve_promise' } })
+    for (const [a, waits] of [[promise, 0], [plan('hold_plan'), 1], [plan('approve_plan'), 0], [limit('decline'), 0]] as const) {
       const r = rig()
       const asked = item('g', [a])
       await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
@@ -379,7 +384,7 @@ describe('an owner gate', () => {
 
 describe('what a success says', () => {
   test('a receipt never claims more than was served', () => {
-    expect([receiptOf('land_change', { ok: true }), receiptOf('land_change', { merged: true }), receiptOf('land_change', { queued: true, merged: false }), receiptOf('approve_design', { message: 'Build started' }),
+    expect([receiptOf('land_change', { ok: true }), receiptOf('land_change', { merged: true }), receiptOf('land_change', { queued: true, merged: false }), receiptOf('decide', { message: 'Build started' }),
       receiptOf('countersign', { message: ' Countersigned. ' }), receiptOf('countersign', null)]).toEqual(['Recorded', 'Landed', 'Queued, not landed yet', 'Recorded', 'Countersigned', 'Recorded'])
   })
 
@@ -398,33 +403,16 @@ describe('action identity', () => {
   })
 
   test('only the choices of one decision share it', () => {
-    expect(decisionId(design('approve_design', 'a'))).toBe(decisionId(design('request_design_revision', 'b')))
+    expect(decisionId(design('approve_design', 'a'))).toBe(decisionId(design('change_design', 'b')))
     const harness = (kind: string, slug: string) => decisionId(action({ kind, endpoint: `/repos/${slug}/harness/approve`, pins: {} }))
     expect(harness('approve_harness', 'a')).toBe(harness('revoke_harness', 'a'))
     expect(harness('approve_harness', 'a')).not.toBe(harness('approve_harness', 'b'))
-  })
-
-  test('a countersign is offered only with its held confirmation, reason, exact target and its own scope', () => {
-    const pins = { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD, verify_card_ids: ['t_1'] }
-    const sign = action({ kind: 'countersign', endpoint: '/countersign', confirmation: 'hold_or_sha', inputs: WHY, accepts_idempotency_key: true, pins })
-    const special = { ...sign, kind: 'countersign_specialists', pins: { repo: 'acme/api', change_id: 'feat/x', expected_head_sha: HEAD, specialist_reviewer_ids: ['sec'], policy_revision: 'r' } }
-    expect([sign, special, { ...sign, pins: { ...pins, verify_card_ids: [], panel_id: 'vp_1' } }].map(isCompleteCountersign)).toEqual([true, true, true])
-    const broken: ActionV2[] = [
-      { ...sign, confirmation: 'confirm' }, { ...sign, confirmation: 'none' }, { ...sign, inputs: [] }, { ...sign, inputs: WHY.map(i => ({ ...i, required: false })) },
-      { ...sign, accepts_idempotency_key: false }, { ...sign, pins: { ...pins, expected_head_sha: 'a1b2c3d' } }, { ...sign, pins: { ...pins, repo: ' ' } },
-      { ...sign, pins: { ...pins, verify_card_ids: [] } }, { ...sign, pins: { ...pins, policy_revision: 'r' } }, { ...special, pins: { ...special.pins, panel_id: 'vp_1' } },
-      { ...special, pins: { ...special.pins, specialist_reviewer_ids: [] } },
-    ]
-    expect(broken.map(a => offered(a).enabled)).toEqual(broken.map(() => false))
-    expect(offered({ ...sign, confirmation: 'confirm' }).disabled_reason).toContain('Countersign unavailable')
-    const land = action({ confirmation: 'confirm' })
-    expect(offered(land)).toBe(land)
   })
 })
 
 describe('the other choices of a recorded decision', () => {
   const harness = (kind: string): ActionV2 => action({ kind, label: kind, endpoint: '/repos/acme/harness/approve', pins: kind === 'revoke_harness' ? { revoke: true } : { expected_digest: 'd' } })
-  const pairs = [['Harness', harness('approve_harness'), harness('revoke_harness')], ['Design', design('approve_design', 'approve'), design('request_design_revision', 'revise')]] as const
+  const pairs = [['Harness', harness('approve_harness'), harness('revoke_harness')], ['Design', design('approve_design', 'approve'), design('change_design', 'revise')]] as const
 
   for (const [name, first, second] of pairs) {
     test(`${name}: stay locked until the invalidation and every read it asked for ended, whichever ends last`, async () => {
@@ -644,6 +632,26 @@ describe('another connection or profile', () => {
     expect([(await run()).ok, await run(), mine(), posts]).toEqual([true, { ok: false, skipped: true }, true, ['one', 'two']])
     to('one')
     expect([mine(), await run(), posts.length]).toEqual([true, { ok: false, skipped: true }, 2])
+  }))
+
+  for (const result of ['saved', 'refused']) test(`decide ${result} after a switch never notifies or checks the other scope`, () => inScopes(async to => {
+    const gate = deferred<unknown>()
+    const sent: string[] = []
+    const ctx = { rest: () => { sent.push(profile); return gate.promise } } as unknown as PluginContext
+    const client = makeClient()
+    const first = actionExecutorFor(ctx)
+    const choice = design('one', 'One')
+    const count = env.notifications.length
+    const sending = first.run(choice, {}, client)
+    to('two')
+    expect(await first.run(design('other', 'Two'), {}, client)).toEqual({ ok: false, skipped: true })
+    if (result === 'saved') gate.resolve({ decision_id: 'e_123456789abc' })
+    else gate.reject({ status: 409, body: { detail: { code: 'conflict', message: 'Replaced.' } } })
+    await sending
+    expect([sent, client.invalidated, env.notifications.length]).toEqual([['one'], [], count])
+    expect(actionExecutorFor(ctx).questionPress('e_aa1234567890')).toBeUndefined()
+    to('one')
+    expect(actionExecutorFor(ctx).questionPress('e_aa1234567890')?.recorded).toBe(result === 'saved' ? 'One' : null)
   }))
 
   test('a request answered after the switch settles where it was sent', () => inScopes(async to => {

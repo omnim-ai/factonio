@@ -8,7 +8,7 @@ import unittest
 
 from tests._env import isolated_hermes_home
 from tests._repeat_fixtures import BLOCKER, CONTROLS, FIXED, LINKED, repeat_facts
-from tests.test_findings_ledger import REPO, WS, _bodies, _register, _seed, card, run
+from tests.test_findings_ledger import REPO, WS, _bodies, _register, _seed, run
 from tests.test_orchestrator_unit_guards import _tools
 
 
@@ -18,19 +18,16 @@ class TestRepeatVerdictParity(unittest.TestCase):
         source, latest = "t_v1", "t_v2"
         for case, outcomes, expected in (
             ("explicit rejects", (), "wait"),
-            ("source outcome", (source,), "wait"),
-            ("latest outcome", (latest,), "wait"),
-            ("both outcomes", (source, latest), "wait"),
-            ("behavior", (source, latest), "wait"),
+            ("behavior", (), "wait"),
             ("source explicit pass", (source,), "build"),
             ("latest explicit inconclusive", (latest,), "build"),
             ("older explicit pass", (latest,), "build"),
-            ("no rejection", (latest,), "build"),
+            ("no rejection", (latest,), "unfinished"),
             ("cancelled source", (source,), "build"),
             ("unfinished", (latest,), "unfinished"),
-            ("superseded", (latest,), "build"),
-            ("panel superseded in code only", (latest,), "build"),
-            ("split panel", (latest,), "wait"),
+            ("superseded", (), "build"),
+            ("panel superseded in code only", (), "build"),
+            ("split panel", (), "wait"),
         ):
             with self.subTest(case=case), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
@@ -39,11 +36,11 @@ class TestRepeatVerdictParity(unittest.TestCase):
                 lane = "behavior" if case == "behavior" else "code"
                 cards, meta = repeat_facts(*edits.get(case, ()), lane=lane)
                 if case == "panel superseded in code only":
-                    # Behavior still uses the original panel; its sibling Code rejection no longer governs Code.
-                    panel = "- Verification panel: `vp_abc` (rigor=`high`, vendor=`v`, model=`m`)\n"
-                    for cid, kind in ((latest, "code"), ("t_behavior", "behavior")):
-                        cards[cid] = {**card(cid, kind, 3, header=panel), "parents": ("t_b2",)}
-                    meta["t_behavior"] = {"verdict": "pass", "head_sha": meta[latest]["head_sha"], "findings": []}
+                    # Insert the entire older panel before the superseding review.
+                    newer = cards.pop("t_v3")
+                    for edit in LINKED["a split panel"]:
+                        edit((cards, meta))
+                    cards["t_v3"] = newer
                 runs = {cid: [run(**data)] for cid, data in meta.items()}
                 explicit = {"source explicit pass": "pass", "latest explicit inconclusive": "inconclusive"}
                 for cid in outcomes:

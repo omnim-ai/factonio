@@ -71,6 +71,8 @@ def archive_workstream(workstream: str, payload: Any) -> Any:
 
 def mark_workstream_done(workstream: str, payload: Any) -> Any:
     """`POST /workstreams/{workstream}/done`: the owner's manual Done (`orchestrator.workstream_done`, actor human)."""
+    if _config.in_worker_context():
+        raise validation.forbidden("Only the owner can mark work Done here.")
     workstream, body = validation.confirmed_workstream_request(workstream, payload, ("confirmed", "why", "idempotency_key"))
     why = validation.require_clean_str(body, "why", max_len=_workstream_done.WHY_MAX_CHARS)
     key = validation.require_clean_str(body, "idempotency_key")
@@ -103,11 +105,11 @@ def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dic
     Workstream and ``409`` with ``blocked_by`` (``state_unknown``, ``other_board`` or ``resume_incomplete``, the
     last carrying the full resume result) when it is refused; a repeat is a ``200``."""
     if _config.in_worker_context():
-        raise validation.forbidden(f"Workstream {verb} is owner-only: it cannot run from a worker.")
+        raise validation.forbidden(_pause_owner.OWNER_ONLY.format(action=verb))
     workstream, body = validation.confirmed_workstream_request(workstream, payload, ("confirmed", "why"))
     why = validation.require_clean_str(body, "why", max_len=_pause_owner.WHY_MAX_CHARS, multiline=True)
     try:
-        res = action(workstream, why=why, actor="human")
+        res = action(workstream, why=why, actor="owner")
     except _store_kanban.WorkstreamOnOtherBoard as exc:
         res = {"ok": False, "workstream": workstream, "blocked_by": exc.blocked_by, "error": str(exc),
                "workstream_board": exc.recorded, "board": exc.here}
@@ -192,6 +194,8 @@ def get_repo_harness_approval(slug: str) -> Any:
     repo_slug, _ = _registered_checkout(slug)
     try:
         res = _harness.get_harness_approval_status(repo_slug)
+    except _harness.approval.ledger.LedgerUnavailable:
+        return {"ok": False, "approved": False, "error": "Cannot read the command approvals."}
     except ValueError as exc:
         raise validation.unprocessable(validation.scrub_public(str(exc))) from exc
     return _approval_public(res, repo_slug)
@@ -210,7 +214,10 @@ def approve_repo_harness(slug: str, payload: Any) -> Any:
             "Send exactly one of expected_digest (the live digest you reviewed) or revoke: true.")
     repo_slug, _ = _registered_checkout(slug)
     try:
-        res = _harness.approve_harness(repo_slug, revoke=bool(revoke), expected_digest=digest, actor="human")
+        owner = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.command_owner")
+        owners = importlib.import_module(f"{bootstrap.PKG_NAME}.verification.decision_host")
+        caller = owners.Caller("desktop", False, (), True)
+        res = owner.approve_harness(repo_slug, revoke=bool(revoke), expected_digest=digest, caller=caller)
     except _harness.approval.HarnessOwnerOnlyError as exc:
         raise validation.forbidden(validation.scrub_public(str(exc))) from exc
     except ValueError as exc:
@@ -277,8 +284,8 @@ _watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermar
 _epoch_ms = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.workstream_units").epoch_ms
 _RECHECK_GIT_TIMEOUT_S = 10
 # Serializes this process's re-checks from the throttle read to the append: a concurrent loser waits here, then reads
-# the winner's committed row as `throttled`, so it never runs git or waits on (and can time out on) trail.db's write
-# lock. Every holder's work is bounded (git timeout, trail.db lock budget). Other processes still dedupe through the
+# the winner's committed row as `throttled`, so it never runs git or waits on (and can time out on) the ledger's write
+# lock. Every holder's work is bounded (git timeout, the ledger lock budget). Other processes still dedupe through the
 # append's `BEGIN IMMEDIATE`.
 _RECHECK_LOCK = threading.Lock()
 
@@ -306,11 +313,12 @@ def _modified_now(path: str, slug: str, registry: dict[str, Any]) -> Optional[tu
         return None
 
 
-def _latest_in_trail(card_id: str, request_id: str) -> Callable[[sqlite3.Connection], Optional[str]]:
-    """`trail.log_decision_once` ``existing``: inside the append's ``BEGIN IMMEDIATE``, the id of a re-check of
-    ``request_id`` recorded less than the throttle window ago (a concurrent caller won), else ``None``."""
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
-        latest = _interventions.latest_recheck(_intervention_reads.card_trail_rows(conn, card_id), request_id)
+def _latest_in_trail(card_id: str, request_id: str) -> Callable[[list[dict[str, Any]]], Optional[str]]:
+    """Check the throttle window again inside the ledger append."""
+    def existing(history: list[dict[str, Any]]) -> Optional[str]:
+        rows = [dict(r, ts_ms=_projection_ledger.ts_ms(r["ts"]), superseded=r["is_superseded"])
+                for r in reversed(history) if r["card_id"] == card_id]
+        latest = _interventions.latest_recheck(rows, request_id)
         throttled = _interventions.recheck_throttled(latest, int(time.time() * 1000))
         return str(latest["id"]) if throttled and latest is not None else None
     return existing
@@ -343,7 +351,7 @@ def recheck_blocker(item_id: str, payload: Any, load_item: Callable[[str], Optio
 
 
 def _recheck_once(card_id: str, item: dict[str, Any], brief: dict[str, Any], registry: dict[str, Any]) -> dict[str, Any]:
-    facts = _intervention_reads.load_recheck(card_id)
+    facts = _intervention_reads.load_recheck(card_id, registry)
     target = _interventions.recheck_target(facts["event"], facts["rows"])
     if target is None:
         raise RecheckRefused(409, "not_recheckable", "This item has no condition that can be checked again.")
@@ -358,9 +366,9 @@ def _recheck_once(card_id: str, item: dict[str, Any], brief: dict[str, Any], reg
             _interventions.RECHECK_DECISION, existing=_latest_in_trail(card_id, request_id), actor="human",
             card_id=card_id, workstream=item.get("workstream"), result="recorded",
             why=f"Blocker re-checked: {check}.", evidence=_interventions.recheck_evidence(request_id, check, files))
-    except (sqlite3.Error, OSError) as exc:
-        raise _watermark.StoreUnavailableError("trail.db is unavailable: the re-check was not recorded.") from exc
+    except (sqlite3.Error, OSError, _vocabulary.StateUnknown) as exc:
+        raise _watermark.StoreUnavailableError("The ledger is unavailable: the re-check was not recorded.") from exc
     stored = _interventions.latest_recheck([{**row, "ts_ms": _epoch_ms(row.get("ts"))}], request_id)
     if stored is None:
-        raise _watermark.StoreUnavailableError("trail.db is unavailable: the re-check cannot be read back.")
+        raise _watermark.StoreUnavailableError("The ledger is unavailable: the re-check cannot be read back.")
     return _interventions.recheck_result(stored, throttled=status != "written")

@@ -1,3 +1,4 @@
+import { openReview, reviewItem } from './reviewFixture'
 // The Work tab's workstreams and the routed Unit Inspector beside them: the 5-status seg (taxonomy labels, served
 // counts), repo select and keyset "Load more" without duplicates; workstream cards with unit spines (no need lines,
 // DESIGN V4); the Inspector's breadcrumb, header, stepper, all five stage panels with their served stage actions, merged
@@ -70,7 +71,8 @@ const UNIT = {
   actions: [action()], active_seconds: 660, wall_seconds: 900, anchor_epoch_ms: null, live_anchors_ms: [],
 }
 const MERGED = { ...UNIT, key: 'pr:40', title: 'Old unit', state: 'merged', badge: 'Merged', tone: 'ok', actions: [] }
-const DESIGN = action({ kind: 'approve_design', label: 'Approve design', endpoint: '/trail/decisions', pins: { workstream: WS, card_id: 't_design' } })
+const DESIGN = action({ kind: 'decide', label: 'Approve design', endpoint: '/v2/decide', pins: { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' } })
+const REVISE = action({ kind: 'decide', label: 'Request revision', endpoint: '/v2/decide', pins: { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'change_design' } })
 const detailOf = (over: Rec = {}) => ({ ...summary(WS), arenas: [], actions: [DESIGN], units: [UNIT, MERGED], ...over })
 const ledgerItem = (id: string, cardId: string | null, ts: number, over: Rec = {}) => ({
   id, ts: new Date(ts).toISOString(), ts_ms: ts, code: 'accept_risk', canonical_code: 'accept_risk', label: 'Accepted risk', category: 'human', importance: 'key',
@@ -267,8 +269,8 @@ describe('Workstreams list', () => {
     fire(find(filtered, byAttr('data-action', 'clear-filters')))
     expect([normText(get(filtered, hasCls('fc2-calm-title'))), env.navigations.at(-1)]).toEqual(['No workstreams match', '/factonio?tab=work'])
     expect(get(view({}), hasCls('fc2-state')).props['data-state']).toBe('loading')
-    const err = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } } as QueryResult
-    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('trail.db is unreadable. Retry')
+    const err = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'The ledger is unreadable.' } } } } as QueryResult
+    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('The ledger is unreadable. Retry')
     expect(normText(get(view({ workstreams: ok(listOf([])) }, undefined, ['v2_inbox']), byAttr('data-state', 'unsupported')))).toStartWith('Workstreams needs a newer Factonio backend.')
   })
 })
@@ -332,7 +334,7 @@ describe('Unit Inspector', () => {
     const show = (s: string) => stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=${s}`))
     expect([normText(show('define')), findAll(show('define'), hasCls('fc2-act')).length]).toEqual(['Define Mode: feature', 0])
     const design = show('design')
-    expect([normText(get(design, hasCls('fc2-stage-title'))), findAll(design, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['Design', ['approve_design']])
+    expect([normText(get(design, hasCls('fc2-stage-title'))), findAll(design, hasCls('fc2-act')).map(h => normText(h.node))]).toEqual(['Design', ['Approve design']])
     const build = show('build')
     expect(findAll(build, hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_build1', 't_build2'])
     const live = findAll(build, hasCls('fc2-timer')).map(h => [h.node.props['data-live'], normText(h.node)])
@@ -471,22 +473,25 @@ describe('Unit Inspector', () => {
 
   test('a design awaiting approval: its decision sits in the Design step (filled Approve); other steps point there', () => {
     const design = { ...INBOX.items[0], id: 'approve_design-1', kind: 'approve_design', title: 'Approve design', sentence: 'The design waits for your approval.', unit_key: null, actions: [DESIGN] }
-    v2Env({ workstream: ok(detailOf()), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [...INBOX.items, design] }) })
+    const framing_steps = [STEP('define', 'Define', 'pass'), STEP('design', 'Design', 'awaiting', { need: { item_id: design.id, kind: design.kind } })]
+    v2Env({ workstream: ok(detailOf({ framing_steps, actions: [] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [...INBOX.items, design] }) })
     const m = mountArea('page')
     let tree = at(m, INSPECT)
     expect([stagePanel(tree).props['data-stage'], find(tree, byAttr('aria-label', 'Owner action')), find(tree, hasCls('fc2-insp-calm'))]).toEqual(['design', null, null])
     const decide = get(stagePanel(tree), byAttr('data-lane', 'needs_you'))
-    expect([normText(sentence(decide)), get(decide, hasCls('fc2-acts')).props['data-emphasis'], findAll(decide, hasCls('fc2-act')).map(h => h.node.props['data-kind'])])
-      .toEqual(['The design waits for your approval.', 'primary', ['approve_design']])
+    expect([normText(sentence(decide)), get(decide, hasCls('fc2-acts')).props['data-emphasis'], findAll(decide, hasCls('fc2-act')).map(h => normText(h.node))])
+      .toEqual(['The design waits for your approval.', 'primary', ['Approve design']])
     tree = at(m, `${INSPECT}&stage=define`)
     const pointer = get(tree, byAttr('aria-label', 'Owner action'))
     expect([normText(pointer), findAll(tree, hasCls('fc2-act')).length]).toEqual(['The design waits for your approval. Open the Design step', 0])
     fire(find(pointer, byAttr('data-action', 'open-design')))
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&stage=design`)
     // No served workstream action: the Design step offers its item's served actions.
-    v2Env({ workstream: ok(detailOf({ actions: [] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [{ ...design, actions: [DESIGN, { ...DESIGN, kind: 'request_design_revision', label: 'Request revision' }] }] }) })
-    const own = get(stagePanel(at(mountArea('page'), INSPECT)), byAttr('data-lane', 'needs_you'))
-    expect(findAll(own, hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['approve_design', 'request_design_revision'])
+    v2Env({ workstream: ok(detailOf({ actions: [], framing_steps })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [{ ...design, actions: [DESIGN, REVISE] }] }) })
+    const single = at(mountArea('page'), INSPECT)
+    expect(findAll(single, hasCls('fc2-act')).map(h => normText(h.node))).toEqual(['Approve design', 'Request revision'])
+    const own = get(stagePanel(single), byAttr('data-lane', 'needs_you'))
+    expect(findAll(own, hasCls('fc2-act')).map(h => normText(h.node))).toEqual(['Approve design', 'Request revision'])
   })
 
   test('V3: a being-handled unit shows its served actions only (each disabled reason once); without one, its sentence once; a maintenance item its reason first', () => {
@@ -527,28 +532,29 @@ describe('Unit Inspector', () => {
 
   test('a Design worker\u2019s question is answered only on its card, each Send named; the Design step keeps its own decision', () => {
     const ID = 'reply_blocked-0000000000000001'
-    const answer = (kind: string, label: string, over: Rec) => action({ kind, label, endpoint: `/v2/inbox/${ID}/answer`, pins: { request_key: 'k1', ...over } })
-    const sends = ['one', 'two'].map(o => answer('answer_worker', 'Send', { op: 'answer', option_id: o, intent: o }))
+    const sends = ['one', 'two'].map(option => action({ kind: 'decide', label: `Layout ${option}`, confirmation: 'confirm', endpoint: '/v2/decide',
+      pins: { stream: WS, question: 'e_dd1234567890', option, digest: 'c'.repeat(64) } }))
     const asked = (saved: boolean) => ({
-      ...INBOX.items[0], id: ID, kind: 'reply_blocked', title: '[design] Look', sentence: 'A worker asks.', unit_key: null, card_id: 't_des', actions: saved ? [answer('resume_worker', 'Retry resume', { op: 'resume', intent: 'r' })] : sends,
+      ...INBOX.items[0], id: ID, kind: 'reply_blocked', title: '[design] Look', sentence: 'A worker asks.', unit_key: null, card_id: 't_des', actions: saved ? [] : sends,
       intervention: {
         type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which layout?', why: 'W.', goal: null, answer: saved ? { option_id: 'one', label: 'Layout one' } : null, request_key: 'k1', who_can_act: 'Owner', condition: null,
         recommendation: null, parked: null, replies_since: 0, message_clipped: false, responses: [], options: ['one', 'two'].map(id => ({ id, label: `Layout ${id}`, consequence: `Uses ${id}.`, recommended: false })) },
     })
-    const revise = action({ kind: 'request_design_revision', label: 'Request revision', endpoint: '/trail/decisions' })
     const show = (item: Rec, actions: unknown[]) => {
       const framing_steps = [STEP('define', 'Define', 'pass'), STEP('design', 'Design', 'blocked', { card_count: 1, need: { item_id: item['id'], kind: item['kind'] } })]
       v2Env({ workstream: ok(detailOf({ framing: { define: 'done', design: 'blocked' }, framing_steps, framing_cards: [card('t_des', 'design', { status: 'blocked' })], actions, units: [] })),
-        trail: ok(TRAIL), inbox: (o: Opts) => (o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items: [item] })) }, [...CAPS, 'v2_interventions'])
+        trail: ok(TRAIL), inbox: (o: Opts) => (o.queryKey[3] === 'question' ? ok(asked(false)) : o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items: [item] })) }, [...CAPS, 'v2_interventions', 'v2_question'])
       const tree = at(mountArea('page'), `${INSPECT}&stage=design`)
-      const inStep = findAll(stagePanel(tree), n => n.type === 'button' && (n.props['data-action'] === 'run' || /_worker$/.test(String(n.props['data-action'])))).map(h => normText(h.node))
-      return [inStep, findAll(tree, n => /_worker$/.test(String(n.props['data-action']))).map(h => h.node.props['aria-label'])]
+      const inStep = findAll(stagePanel(tree), n => n.type === 'button' && ['run', 'open-confirm'].includes(String(n.props['data-action']))).map(h => normText(h.node))
+      expect(findAll(tree, n => n.type === 'button' && n.props['data-action'] === 'run').map(h => normText(h.node))).toEqual(inStep)
+      if ((item['intervention'] as Rec)['answer']) expect(normText(tree)).toContain('Recorded answer: Layout one')
+      return [inStep, findAll(tree, byAttr('data-action', 'open-confirm')).map(h => normText(h.node))]
     }
-    const named = ['Send: Layout one', 'Send: Layout two']
+    const named = ['Layout one', 'Layout two']
     expect(show(asked(false), [])).toEqual([[], named])
-    expect(show(asked(true), [])).toEqual([[], ['Retry resume: Layout one']])
-    expect(show(asked(false), [DESIGN, revise])).toEqual([['Approve design', 'Request revision'], named])
-    expect(show({ ...asked(false), actions: [...sends, DESIGN, revise] }, [])).toEqual([['Approve design', 'Request revision'], named])
+    expect(show(asked(true), [])).toEqual([[], []])
+    expect(show(asked(false), [DESIGN, REVISE])).toEqual([['Approve design', 'Request revision'], named])
+    expect(show({ ...asked(false), actions: [...sends, DESIGN, REVISE] }, [])).toEqual([['Approve design', 'Request revision'], named])
   })
 
   test('served framing_steps: Define and Design are two steps (a running Define never reads queued; its time ticks); each panel lists its cards and Arenas', () => {
@@ -747,30 +753,28 @@ describe('Unit Inspector', () => {
 const HEAD_A = '4c1d9e27a0b35f6e8d21c0a947be3315f2d6a8c4'
 const HEAD_B = '9e07b51c3d48a2f17b6059ce4d1a8f03e7c2b596'
 const REV = '3fa94c18e7b2d05a6c4f19b83e7d2a10c5f6b9e847d3a2c1b0f9e8d7c6b5a493'
-const SR_CAPS = [...CAPS, 'specialist_reviewers']
+const SR_CAPS = [...CAPS, 'specialist_reviewers', 'v2_question']
 const reviewer = (id: string, name: string, role: string, state: string, label: string, tone: string, over: Rec = {}) => ({
   id, name, role, state, label, tone, verdict: null, reason: null, findings: [], model: { provider: 'anthropic', model: 'claude-sonnet-4-5', reasoning_effort: null, source: 'inherit:global' },
   card_id: null, head_sha: HEAD_A, brief_sha256: `${id.slice(0, 2)}${'0'.repeat(62)}`, action: null, ...over,
 })
 const SDK_REJECT = reviewer('sdk-compat', 'SDK compatibility', 'required', 'reject', 'Rejected', 'bad', {
   verdict: 'reject', card_id: 't_8c41f0a2', reason: 'A public method was removed without a deprecation entry.',
-  findings: ['LegacyClient.fetch_all() is gone; the base branch exports it.', '<b>CHANGELOG.md</b> has no deprecation entry.'], action: 'Countersign it as an intended break, or restore the method and verify again.',
+  findings: ['LegacyClient.fetch_all() is gone; the base branch exports it.', '<b>CHANGELOG.md</b> has no deprecation entry.'], action: 'Accept it as an intended break, or restore the method and verify again.',
 })
 const MAINT_RUNNING = reviewer('maintainability', 'Maintainability', 'advisory', 'pending', 'Running', 'info', { card_id: 't_b7e2d915', model: { provider: 'openai', model: 'gpt-5.1-codex', reasoning_effort: null, source: 'specialist:maintainability' } })
-const WHY = { name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }
-const SR_PINS = { repo: 'acme-api', change_id: 42, expected_head_sha: HEAD_A, specialist_reviewer_ids: ['sdk-compat'], policy_revision: REV, base_branch: 'main' }
-const COUNTERSIGN_SR = action({ kind: 'countersign_specialists', label: 'Countersign 1 specialist review', consequence_label: 'Accepts the failing required specialist reviews (sdk-compat) of change 42.', endpoint: '/countersign', pins: SR_PINS, inputs: [WHY], confirmation: 'hold_or_sha', accepts_idempotency_key: true })
 const roundOf = (index: number | null, head: string | null) => ({ id: `d_r${String(index)}`, index, ts: null, head_sha: head, base_branch: 'main', policy_revision: REV, pr_number: 42, branch: null, workstream: WS, rostered: true })
 const review = (over: Rec = {}) => ({
   state: 'blocked', label: 'Blocked', tone: 'bad', reason: 'SDK compatibility rejected this Change.', policy_revision: REV, head_sha: HEAD_A, base_branch: 'main',
-  round: roundOf(2, HEAD_A), countersignable: true, failing_reviewer_ids: ['sdk-compat'], countersign_id: null, reviewers: [SDK_REJECT, MAINT_RUNNING], history: [], actions: [COUNTERSIGN_SR], ...over,
+  round: roundOf(2, HEAD_A), countersignable: true, failing_reviewer_ids: ['sdk-compat'], countersign_id: null, reviewers: [SDK_REJECT, MAINT_RUNNING], history: [], actions: [], ...over,
 })
-const SR_ITEM = { id: 'specialist_rejection-1', kind: 'specialist_rejection', needs_you: true, title: 'Retry budget', sentence: 'A required specialist reviewer rejected this unit or was inconclusive; countersign the failing reviews or fix the Change.',
-  context: 'SDK compatibility rejected this Change.', workstream: WS, unit_key: 'pr:42', repo: 'acme-api', card_id: null, created_ms: null, deep_link: '', actions: [COUNTERSIGN_SR] }
+const SR_ITEM = reviewItem(WS, 'specialists')
+const reviewInbox = (items: unknown[]) => (o: Opts) => o.queryKey[3] === 'question' ? ok(openReview(items, o.queryKey[5])) : ok({ ...INBOX, items })
+const choices = (tree: unknown) => findAll(tree, byAttr('data-action', 'open-confirm')).map(h => normText(h.node))
 
 describe('Unit Inspector: Specialist reviews', () => {
   const envSr = (rv: unknown, { caps = SR_CAPS, items = [] as unknown[], unit = {} as Rec } = {}) => v2Env({
-    workstream: ok(detailOf({ units: [{ ...UNIT, actions: [], specialist_review: rv, ...unit }, MERGED] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items }),
+    workstream: ok(detailOf({ units: [{ ...UNIT, actions: [], specialist_review: rv, ...unit }, MERGED] })), trail: ok(TRAIL), inbox: reviewInbox(items),
   }, caps)
   const open = (m = mountArea('page')) => at(m, `${INSPECT}&unit=pr%3A42`)
   const section = (tree: unknown) => find(tree, byAttr('data-section', 'specialist-reviews'))?.node ?? null
@@ -815,36 +819,34 @@ describe('Unit Inspector: Specialist reviews', () => {
     expect(find(must(section(tree)), hasCls('fc2-act'))).toBeNull()
   })
 
-  test('the served countersign is the one filled control: its review requires Why and posts the served pins once', async () => {
-    envSr(review())
+  test('the one specialist question requires a note and posts exactly the served pins once', async () => {
+    envSr(review(), { items: [SR_ITEM] })
     const m = mountArea('page', { rest: () => ({ ok: true }) })
-    let tree = open(m)
-    const acts = get(must(section(tree)), hasCls('fc2-sr-acts'))
-    expect([get(acts, hasCls('fc2-acts')).props['data-emphasis'], findAll(acts, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['primary', ['countersign_specialists']])
-    fire(find(acts, byAttr('data-action', 'open-confirm')))
-    fire(find(must(section(open(m))), byAttr('data-action', 'type-sha')))
-    const edit = (name: string, value: string) => (get(must(section(open(m))), n => n.props['name'] === name || n.props['data-action'] === name).props['onChange'] as (e: unknown) => void)({ target: { value } })
-    const confirm = async () => {
-      fire(find(must(section(open(m))), byAttr('data-action', 'confirm-sha')))
-      await tick()
-    }
-    edit('sha', HEAD_A.slice(0, 7))
+    const question = () => get(open(m), hasCls('fc2-question'))
+    expect(choices(open(m))).toEqual(['Accept review', 'Leave it'])
+    expect(choices(section(open(m)))).toEqual([])
+    fire(find(question(), byAttr('data-action', 'open-confirm')))
+    const confirm = async () => { fire(find(question(), byAttr('data-action', 'confirm'))); await tick() }
     await confirm()
-    tree = open(m)
-    const signs = () => m.posts().filter(p => p.path === '/countersign')
-    expect([signs(), normText(get(must(section(tree)), byAttr('role', 'alert')))]).toEqual([[], 'Why is required.'])
-    edit('why', 'Intended break.')
+    const writes = () => m.posts().filter(p => p.path !== '/v2/refresh')
+    expect([writes(), normText(get(question(), byAttr('role', 'alert')))]).toEqual([[], 'Note is required.'])
+    const edit = get(question(), byAttr('name', 'note')).props['onChange'] as (e: unknown) => void
+    edit({ target: { value: 'Intended break.' } })
     await confirm()
-    const sent: unknown[] = signs().map(p => [p.path, { ...(p.opts?.body as Rec), idempotency_key: 'k' }])
-    expect(sent).toEqual([['/countersign', { ...SR_PINS, why: 'Intended break.', confirmed: true, idempotency_key: 'k' }]])
+    expect(writes().map(p => [p.path, p.opts?.body])).toEqual([['/v2/decide', { ...SR_ITEM.actions[0]!.pins, note: 'Intended break.', confirmed: true }]])
   })
 
-  test('countersigned: the record line and the served Revoke countersign, never a countersign', () => {
-    const revoke = action({ kind: 'revoke_countersign', label: 'Revoke countersign', endpoint: '/countersign', pins: { repo: 'acme-api', change_id: 42, revoke: 'd_5e2a91c07b3f' }, inputs: [WHY], confirmation: 'confirm' })
-    envSr(review({ state: 'countersigned', label: 'Countersigned', tone: 'info', countersignable: false, countersign_id: 'd_5e2a91c07b3f', actions: [revoke] }))
-    const sec = must(section(open()))
-    expect(normText(get(sec, byAttr('data-countersign', 'd_5e2a91c07b3f')))).toBe('Countersigned by the owner · record d_5e2a91c07b3f')
-    expect([findAll(sec, hasCls('fc2-act')).map(h => h.node.props['data-kind']), get(sec, hasCls('fc2-acts')).props['data-emphasis']]).toEqual([['revoke_countersign'], undefined])
+  test('Accepted stays on the Unit with who, when and why, the rejection and only the served take-back until landing', () => {
+    const stamp = 'Accepted by Tony · 23 Dec 2026, 11:32 UTC. Intended break.'
+    const accepted = review({ state: 'countersigned', label: 'Accepted', tone: 'info', countersignable: false, countersign_id: 'd_5e2a91c07b3f' })
+    for (const landed of [false, true]) {
+      envSr(accepted, { unit: { review_acceptance: stamp, state: landed ? 'merged' : 'gate_wait' }, items: landed ? [] : [reviewItem(WS, 'specialists', 'accepted')] })
+      const tree = open()
+      expect(normText(tree)).toContain(stamp)
+      expect(normText(get(must(section(tree)), byAttr('data-countersign', 'd_5e2a91c07b3f')))).toBe('Accepted by the owner')
+      expect(normText(must(section(tree)))).toContain('Rejected SDK compatibility')
+      expect(choices(tree)).toEqual(landed ? [] : ['Take back acceptance'])
+    }
   })
 
   test('a late result sits under the round and head it reviewed, never among the current rows; no round reads No round', () => {
@@ -866,10 +868,13 @@ describe('Unit Inspector: Specialist reviews', () => {
     envSr(review(), { items: [SR_ITEM] })
     const m = mountArea('page')
     let tree = open(m)
-    const block = get(tree, byAttr('aria-label', 'Owner action'))
-    expect([block.props['data-lane'], normText(block), findAll(block, hasCls('fc2-act'))]).toEqual(['needs_you', `${SR_ITEM.sentence} Go to Specialist reviews`, []])
+    const block = get(tree, byAttr('data-gate', 'decision'))
+    expect([block.props['data-lane'], choices(block), choices(section(tree))]).toEqual(['needs_you', ['Accept review', 'Leave it'], []])
+    expect(normText(block)).toContain(SR_ITEM.sentence)
     env.scrolls.length = 0
-    fire(find(block, byAttr('data-action', 'open-specialist-reviews')))
+    const jump = get(tree, byAttr('data-action', 'open-specialist-reviews'))
+    expect(normText(jump)).toBe('Go to Specialist reviews')
+    fire(find(tree, byAttr('data-action', 'open-specialist-reviews')))
     tree = open(m)
     expect([env.scrolls.at(-1), m.focusLog.at(-1)]).toEqual(['fc2-sr', 'fc2-sr'])
     // Running reviews alone are no needs-you item: the block stays calm.
@@ -1106,74 +1111,65 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
   })
 })
 
-describe('Unit Inspector: a rejected round the owner does not accept', () => {
-  const CAPS_R = [...SR_CAPS, 'rejection_dismissal']
-  const choiceOf = (id: string, choice: 'dismiss' | 'undo') => ({
-    review_path: `/factonio?rejection=${id}&version=v1`, review: 'Round 1', terms: 'Failures:\n- Rejected',
-    action: action({ kind: choice === 'undo' ? 'undo_rejection_dismissal' : 'dismiss_rejection', label: choice === 'undo' ? 'Undo dismissal' : "Don't accept this round", consequence_label: `Effect of ${choice}.`, pins: { workstream: WS, choice, version: 'v1', intent: 'i' } }),
-  })
-  const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
-  const off = (a: Rec) => ({ ...a, enabled: false, disabled_reason: 'You dismissed this round.' })
-  const CHECK = { ...SR_ITEM, id: 'review_rejection-1', kind: 'review_rejection', context: 'Rejected', actions: [SIGN], rejection_choice: choiceOf('review_rejection-1', 'dismiss') }
-  const SPEC = { ...SR_ITEM, rejection_choice: choiceOf(SR_ITEM.id, 'dismiss') }
-  const dismissed = (i: Rec) => ({ ...i, needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · 23 Dec 2026, 11:32 UTC.', sentence: 'Not accepted. Landing remains blocked.', rejection_choice: choiceOf(String(i['id']), 'undo') })
-  const openWith = (items: Rec[], sign: unknown[], reviewActions: unknown[] = [COUNTERSIGN_SR], need: string | null = null) => {
-    v2Env({ workstream: ok(detailOf({ units: [{ ...UNIT, actions: sign, specialist_review: review({ actions: reviewActions }), need: need === null ? null : { item_id: need, kind: 'x' } }] })), trail: ok(TRAIL),
-      inbox: o => (o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items })) }, CAPS_R)
+describe('Unit Inspector: rejected rounds', () => {
+  const check = reviewItem(WS)
+  const left = reviewItem(WS, 'checks', 'left')
+  const pair = ['Accept review', 'Leave it']
+  const land = action({ kind: 'land_change', label: 'Land', endpoint: '/land', enabled: false, disabled_reason: 'The unit is not ready to land (Rejected).' })
+  const openWith = (items: Rec[], actions: unknown[] = []) => {
+    const need = items.find(i => i['needs_you'])
+    const unit = { ...UNIT, actions, specialist_review: review(), need: need && { item_id: need['id'], kind: need['kind'] } }
+    v2Env({ workstream: ok(detailOf({ units: [unit] })), trail: ok(TRAIL), inbox: reviewInbox(items) }, SR_CAPS)
     const tree = at(mountArea('page'), `${INSPECT}&unit=pr%3A42`)
-    const block = get(tree, byAttr('aria-label', 'Owner action'))
-    const section = get(tree, byAttr('data-section', 'specialist-reviews'))
-    const seenIn = (n: HostNode) => [findAll(n, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(n, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
-    return { block, section, owner: seenIn(block), specialist: seenIn(section) }
+    const blocks = findAll(tree, byAttr('data-gate', 'decision')).map(h => h.node)
+    return { tree, blocks, offers: blocks.map(choices) }
   }
-  const DISMISS = "Don't accept this round"
 
-  test('both failing: each pair sits at its own review, none filled', () => {
-    const r = openWith([CHECK, SPEC], [SIGN])
-    expect([r.owner, r.specialist]).toEqual([[[DISMISS], ['countersign']], [[DISMISS], ['countersign_specialists']]])
-    expect([...findAll(r.block, byAttr('data-emphasis', 'primary')), ...findAll(r.section, byAttr('data-emphasis', 'primary'))]).toEqual([])
+  test('both failing: each pair names its own review, none preselected', () => {
+    const r = openWith([check, SR_ITEM])
+    expect(r.offers).toEqual([pair, pair])
+    expect(r.blocks.map(b => normText(get(b, n => n.type === 'h3')))).toEqual([check.title, SR_ITEM.title])
+    for (const b of r.blocks) expect(findAll(b, byAttr('data-emphasis', 'primary'))).toEqual([])
+    expect(choices(get(r.tree, byAttr('data-section', 'specialist-reviews')))).toEqual([])
   })
 
-  test('Countersign alone is paired with the choice; Land and its reason stay outside, whichever item leads', () => {
-    const land = off(action({ kind: 'land_change', label: 'Land', endpoint: '/land' }))
-    for (const items of [[CHECK], [CHECK, SPEC], [SPEC, CHECK]]) {
-      const { block, owner } = openWith(items, [land, SIGN], [COUNTERSIGN_SR], String(items[0]?.['id']))
-      const pair = get(get(block, byAttr('data-rejection', CHECK.id)), hasCls('fc2-rej-row'))
-      expect([findAll(pair, n => n.type === 'button').map(h => normText(h.node)), owner]).toEqual([[DISMISS, 'Countersign'], [[DISMISS], ['countersign', 'land_change']]])
-      expect(normText(block)).toContain('You dismissed this round.')
+  test('Land and its reason stay outside each pair whichever item leads', () => {
+    for (const items of [[check], [check, SR_ITEM], [SR_ITEM, check]]) {
+      const r = openWith(items, [land])
+      expect(r.offers).toEqual(items.map(() => pair))
+      expect(normText(get(r.tree, byAttr('data-kind', 'land_change')))).toContain('The unit is not ready to land (Rejected).')
     }
   })
 
-  test('a dismissal drops only the disabled Countersign: Land stays, disabled, with its reason', () => {
-    const land = { ...off(action({ kind: 'land_change', label: 'Land', endpoint: '/land' })), disabled_reason: 'The unit is not ready to land (Rejected).' }
-    for (const items of [[dismissed(CHECK)], [dismissed(CHECK), SPEC]]) {
-      const { block, owner } = openWith(items, [land, off(SIGN)], [COUNTERSIGN_SR], items.length > 1 ? SPEC.id : null)
-      expect(owner).toEqual([['Undo dismissal'], ['land_change']])
-      expect(normText(block)).toContain('The unit is not ready to land (Rejected).')
-      expect(normText(block)).not.toContain('You dismissed this round.')
+  test('after Leave it, Land stays disabled with the reason', () => {
+    for (const items of [[left], [left, SR_ITEM]]) {
+      const r = openWith(items, [land])
+      expect(r.offers[0]).toEqual(['Accept review'])
+      const control = get(r.tree, byAttr('data-kind', 'land_change'))
+      expect([control.props['data-state'], normText(control)]).toEqual(['disabled', expect.stringContaining('The unit is not ready to land (Rejected).')])
     }
   })
 
-  test('one dismissed: its undo replaces its Countersign and the other prompt stays', () => {
-    const check = openWith([dismissed(CHECK), SPEC], [off(SIGN)], [COUNTERSIGN_SR], SPEC.id)
-    expect([check.owner, check.specialist]).toEqual([[['Undo dismissal'], []], [[DISMISS], ['countersign_specialists']]])
-    expect(normText(check.block)).toContain('SDK compatibility rejected this Change. Effect of dismiss. Go to Specialist reviews')
-    const spec = openWith([CHECK, dismissed(SPEC)], [SIGN], [off(COUNTERSIGN_SR)], CHECK.id)
-    expect([spec.owner, spec.specialist]).toEqual([[[DISMISS], ['countersign']], [['Undo dismissal'], []]])
+  test('one left: its follow-up replaces the pair and the other question stays', () => {
+    const r = openWith([left, SR_ITEM])
+    expect(r.offers).toEqual([['Accept review'], pair])
+    expect(normText(r.tree)).toContain('Go to Specialist reviews')
+    expect(normText(r.tree)).toContain(SR_ITEM.context)
+    expect(openWith([check, reviewItem(WS, 'specialists', 'left')]).offers).toEqual([pair, ['Accept review']])
   })
 
   test('another item shown first: the rejection keeps its unfilled pair', () => {
-    const reply = { ...SR_ITEM, id: 'reply_blocked-1', kind: 'reply_blocked', actions: [], rejection_choice: null }
-    const r = openWith([reply, CHECK], [SIGN], [], reply.id)
-    expect(r.owner).toEqual([[DISMISS], ['countersign']])
-    expect(findAll(get(r.block, byAttr('data-rejection', CHECK.id)), hasCls('fc2-act'))).toHaveLength(1)
-    expect(findAll(r.block, byAttr('data-emphasis', 'primary'))).toEqual([])
+    const reply = { ...SR_ITEM, id: 'reply_blocked-1', kind: 'reply_blocked', actions: [], intervention: null }
+    const r = openWith([reply, check])
+    expect(r.offers).toEqual([pair])
+    expect(findAll(must(r.blocks[0]), byAttr('data-emphasis', 'primary'))).toEqual([])
   })
 
-  test('a sole dismissal keeps its stamp and undo at the decision site, with no stale prompt', () => {
-    const check = openWith([dismissed(CHECK)], [off(SIGN)], [])
-    expect([check.owner, normText(get(check.block, byAttr('data-part', 'rejection-line')))]).toEqual([[['Undo dismissal'], []], 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked.'])
-    const spec = openWith([dismissed(SPEC)], [], [off(COUNTERSIGN_SR)])
-    expect([spec.owner, spec.specialist, normText(spec.block)]).toEqual([[[], []], [['Undo dismissal'], []], 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked. Go to Specialist reviews'])
+  test('a sole Leave it keeps the served stamp and a way to accept later, without a stale prompt', () => {
+    for (const scope of ['checks', 'specialists'] as const) {
+      const r = openWith([reviewItem(WS, scope, 'left')])
+      expect([r.offers, normText(get(r.tree, hasCls('fc2-lane-reason')))]).toEqual([[['Accept review']], 'Left by owner · 23 Dec 2026, 11:32 UTC.'])
+      expect(must(r.blocks[0]).props['data-lane']).toBe('handled')
+    }
   })
 })

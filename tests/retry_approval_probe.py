@@ -1,4 +1,4 @@
-"""Sensitivity probe of the Retry-decision preflight (#584). Run explicitly from the checkout root:
+"""Sensitivity probe of the repair question's one-answer rule. Run explicitly from the checkout root:
 
     python3 -B -m tests.retry_approval_probe decided      # exits 0
     python3 -B -m tests.retry_approval_probe undecided    # the same proposal and assertion must fail
@@ -9,19 +9,21 @@ Only the fixture differs: whether the assessment already has a recorded decision
 import sys
 import unittest
 
-from tests.test_v2_retry_limit import TestDecidedAssessment
+from tests.test_v2_retry_limit import _Case, _events, _pins
 
 
-class RetryApprovalProbe(TestDecidedAssessment):
+class RetryApprovalProbe(_Case):
     fixture = ""
 
     def runTest(self) -> None:
-        session, propose = self._proposal()
-        if self.fixture == "decided":
-            self._decide(session)
-        directive = propose()
-        self.assertEqual(directive["action"], "block", f"the owner was asked: {directive['message']}")
-        self.assertIn("the owner already decided on assessment Card", directive["message"])
+        with self.home():
+            self.ready()
+            offer = self.api.offers()["different_approach"]
+            if self.fixture == "decided":
+                self.record("verification_problem")
+            self.refused(_pins(offer))
+            self.assertEqual([e.data["option"] for e in _events("decision.made")], ["verification_problem"])
+            self.assertEqual(self.api.inbox(), [])
 
 
 if __name__ == "__main__":

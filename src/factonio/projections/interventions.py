@@ -8,7 +8,7 @@ superseded, so a request raised in an earlier run never becomes the current inte
 validates (`validate_request`), else ``unavailable``; no bound row is a ``legacy`` ``message`` (nothing is inferred
 from the reason text). Gate items are ``projected`` from the facts the inbox already holds. Responses are drafts:
 nothing here sends, comments on, unblocks or edits a Card (the owner's one-click answer to a ``decision`` is a served
-action of `worker_answers`, never a draft). Every ``decision`` and ``message`` of
+ledger action, never a draft). Every ``decision`` and ``message`` of
 a card serves one ``generic`` draft naming the card, after any option draft; a ``blocker`` (no one waits for an
 answer) and a gate serve none. Each item's `request_key` tells clients whether two reads describe one request
 without comparing served wording.
@@ -32,7 +32,7 @@ from .served import RUNS_MARKER, ServedLines, path_bytes, path_markers, serve_pa
 TYPES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INTERVENTION_TYPES)
 
 REQUEST_DECISION = "intervention_request"
-ANSWER_DECISION = "worker_answer"
+ANSWER_DECISION = "decision.made"
 RECHECK_DECISION = "blocker_recheck"
 ROLE_DRIFT_DECISION = "role_drift"
 BOUND_DECISIONS: tuple[str, ...] = (REQUEST_DECISION, ROLE_DRIFT_DECISION)
@@ -48,8 +48,6 @@ GATE_WHO: dict[str, str] = {
     "approve_design": OWNER,
     "publish_change": "The Repository owner. The publish policy of {repo} is \u201cask\u201d.",
     "land_change": "The Repository owner. The landing policy of {repo} is \u201cask\u201d.",
-    "review_rejection": "The Repository owner, by countersigning the round.",
-    "specialist_rejection": "The Repository owner, by countersigning the failing specialist reviews.",
     "approve_harness": "The Repository owner. Workers cannot approve a harness.",
 }
 ROLE_DRIFT_TEXT: dict[bool, tuple[str, str]] = {  # copies reported -> (headline, why), both about the past report
@@ -230,6 +228,13 @@ def request_from_args(args: Any, run_id: int) -> tuple[Optional[Request], list[s
         errors += [f"{path}: names a restricted scenario term; rephrase it" for path, text in _request_strings(request)
                    if contains_holdout_reference(text)]
     return (request, []) if request is not None and not errors else (None, errors)
+
+
+def never_shown(request: Request, roots: Sequence[str]) -> list[str]:
+    """What names a place on this computer. The owner would not be shown the request, so its Card would wait for an answer that
+    nobody was asked for."""
+    return [f"{path}: names a place on this computer, which the owner is not shown; say what it is, or use a path in the repository"
+            for path, text in _request_strings(request) if _served_all([text], roots) is None]
 
 
 def current_request_id(rows: Sequence[Mapping[str, Any]], card_id: str, run_id: int) -> Optional[str]:

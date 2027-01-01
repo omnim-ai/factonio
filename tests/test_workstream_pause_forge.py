@@ -21,6 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from tests._repo_fixtures import (  # noqa: E402
+    _trail_rows,
     PublishFixture,
     PublishGh,
     _cli,
@@ -45,8 +46,16 @@ def _built(conn: Any, title: str, *, ws: str = WS, **handoff: Any) -> str:
     from hermes_cli import kanban_db as kb
 
     card = _create(conn, title, ws=ws)
+    _record(conn, card, ws, handoff)
     kb.complete_task(conn, card, result="ok", summary="built", force=True, metadata={"repo": REPO, **handoff})
     return card
+
+
+def _record(conn: Any, card: str, ws: str, handoff: dict[str, Any]) -> None:
+    from tests._repo_fixtures import seed_build
+
+    seq, created = conn.execute("SELECT rowid, created_at FROM tasks WHERE id=?", (card,)).fetchone()
+    seed_build(ws, card, None, repository=REPO, created=created, seq=seq, handoff=handoff)
 
 
 def _forbidden(args: list[str], **_: Any) -> subprocess.CompletedProcess:
@@ -78,7 +87,7 @@ def _published_then_paused() -> Iterator[tuple[PublishFixture, str]]:
     """A local-first Build records only its branch; publishing it (no explicit Workstream: the row names none) links
     Change #99 to that branch, and one published with ``workstream`` (no Build) links #100 by name; then ``WS`` is
     paused. Yields the publish fixture and the pause decision id."""
-    from factonio import repos, trail
+    from factonio import repos
     from factonio.orchestrator.pause_actions import pause_workstream
 
     with isolated_hermes_home(stores=True) as home, _git_env(), mock.patch.dict(os.environ):
@@ -88,16 +97,21 @@ def _published_then_paused() -> Iterator[tuple[PublishFixture, str]]:
         _git(fx.local, "checkout", "-q", "-b", "feat/y", "main")
         sha_y = _commit(fx.local, {"y.txt": "y\n"}, "feat y")
         _git(fx.local, "checkout", "-q", "main")
-        seed_local_verification(REPO, "feat/y", sha_y, workstream=WS)
+        from tests._repo_fixtures import seed_review
         with _board() as conn:
-            _built(conn, "[build] x", branch="feat/x", head_sha=fx.sha, base_branch="main")
+            build = _built(conn, "[build] x", branch="feat/x", head_sha=fx.sha, base_branch="main")
+        seed_review(WS, {"code": "t_cx", "behavior": "t_bx"}, repository=REPO, branch="feat/x", head=fx.sha,
+                    build=build, verdicts={"code": "pass", "behavior": "pass"})
+        seed_review(WS, {"code": "t_cy", "behavior": "t_by"}, repository=REPO, branch="feat/y", head=sha_y,
+                    unit="y", verdicts={"code": "pass", "behavior": "pass"})
         for branch, sha, number, workstream in (("feat/x", fx.sha, 99, None), ("feat/y", sha_y, 100, WS)):
             with mock.patch("factonio.repos._run_gh", PublishGh(head=sha, number=number)):
                 res = repos.publish_pr(REPO, branch, expected_head_sha=sha, title="t", workstream=workstream,
                                        actor="cli")
             assert (res["published"], res["change_id"]) == (True, number), res
-        assert [r["workstream"] for r in trail.query_decisions(limit=50)
-                if r["decision"] == "publish_change"] == [WS, ""]
+        from factonio.ledger.publications import publications
+        assert [r["workstream"] for r in publications()] == [WS, ""]
+        assert [r["evidence"]["change_id"] for r in publications()] == [100, 99]
         paused = pause_workstream(WS)
         assert paused["ok"], paused
         yield fx, str(paused["decision_id"])
@@ -159,9 +173,26 @@ class TestPausedForgeGates(unittest.TestCase):
                     self.assertIn(f"is paused (decision {decision_id})", r.json()["detail"]["error"])
             self.assertIsNone(fx.origin_ref("feat/x"))
             refused = {(r["decision"], r["result"]) for name in ("publish_change", "land_change", "restack_change")
-                       for r in _rows(name)}
+                       for r in (_trail_rows(name) if name in ("publish_change", "land_change") else _rows(name))}
             self.assertEqual(refused, {("publish_change", "refused"), ("land_change", "refused"),
                                        ("restack_change", "refused")})
+
+    def test_deleted_build_and_a_second_claim_do_not_release_the_pause(self):
+        from factonio import ledger
+        from factonio.repos.pause_gate import forge_pause_refusal
+
+        with _paused() as (fx, decision_id):
+            with _board() as conn:
+                conn.execute("DELETE FROM tasks WHERE tenant=? AND status='done'", (WS,))
+                conn.commit()
+                _built(conn, "[build] rival", ws=OTHER, branch="feat/z", head_sha=fx.sha, pr_number=PR)
+            for change in (PR, "feat/z", "feat/x"):
+                for name in (None, OTHER):
+                    blocked = forge_pause_refusal(name, REPO, change, "landing")
+                    self.assertIn(decision_id, (blocked or {})["error"])
+            with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("unreadable")):
+                blocked = forge_pause_refusal(OTHER, REPO, "feat/x", "landing")
+                self.assertEqual((blocked or {}).get("blocked_by"), "state_unknown")
 
     def test_another_workstream_keeps_publishing_while_this_one_is_paused(self):
         from factonio import repos
@@ -170,9 +201,9 @@ class TestPausedForgeGates(unittest.TestCase):
             _git(fx.local, "checkout", "-q", "-b", "feat/y", "main")
             sha = _commit(fx.local, {"y.txt": "y\n"}, "feat y")
             _git(fx.local, "checkout", "-q", "main")
-            fx.verify(branch="feat/y", sha=sha)
             with _board() as conn:
                 _built(conn, "[build] y", ws=OTHER, branch="feat/y", head_sha=sha, base_branch="main")
+            seed_local_verification(REPO, "feat/y", sha, workstream=OTHER)
             gh = PublishGh(head=sha)
             with mock.patch("factonio.repos._run_gh", gh):
                 res = repos.publish_pr(REPO, "feat/y", expected_head_sha=sha, title="Add y", actor="cli")
@@ -182,21 +213,22 @@ class TestPausedForgeGates(unittest.TestCase):
     def test_unknown_state_refuses_with_state_unknown_and_writes_nothing(self):
         from hermes_cli import kanban_db as kb
 
-        from factonio import repos, trail
+        from factonio import ledger, repos
 
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home)
             with _board() as conn:  # a Build Card of a Workstream the Trail has never seen
                 card = kb.create_task(conn, title="[build] x", assignee="factonio", tenant="acme-lost",
                                       skills=["factonio:build"])
+                _record(conn, card, "acme-lost", dict(branch="feat/x", head_sha=fx.sha))
                 kb.complete_task(conn, card, result="ok", summary="x", force=True,
                                  metadata={"repo": REPO, "branch": "feat/x", "head_sha": fx.sha})
             with mock.patch("factonio.repos._run_gh", _forbidden):
                 res = repos.publish_pr(REPO, "feat/x", expected_head_sha=fx.sha, title="Add x", actor="cli")
                 self.assertEqual((res["refused"], res["blocked_by"], res["check"], res["pushed"]),
                                  (True, "state_unknown", "state_unknown", False), res)
-                self.assertIn("has Cards but no Decision Trail entries", res["error"])
-                db = trail.trail_db_path()
+                self.assertIn("has Cards but no recorded start", res["error"])
+                db = ledger.ledger_path()
                 db.write_bytes(b"not a sqlite database")
                 for res in (repos.land_change(REPO, PR, expected_head_sha=fx.sha, workstream=WS),
                             repos.restack_pr(REPO, PR, workstream=WS)):
@@ -240,7 +272,7 @@ class TestPausedForgeGates(unittest.TestCase):
             self.assertEqual(listing.call_count, 1)
 
     def test_a_change_published_from_a_branch_only_build_refuses_by_number_on_every_surface(self):
-        from factonio import repos, trail
+        from factonio import ledger, repos
         from factonio.repos.pause_gate import recording_workstreams
 
         with _published_then_paused() as (fx, decision_id):
@@ -274,20 +306,85 @@ class TestPausedForgeGates(unittest.TestCase):
                         self.assertEqual(r.status_code, 409, r.text)
                         self.assertIn(f"is paused (decision {decision_id})", r.json()["detail"]["error"])
             self.assertEqual(recording_workstreams(REPO, 123), [])  # never published by Factonio: unchanged
-            trail.trail_db_path().write_bytes(b"not a sqlite database")
+            ledger.ledger_path().write_bytes(b"not a sqlite database")
             with mock.patch("factonio.repos._run_gh", _forbidden):
                 res = repos.restack_pr(REPO, 99, actor="cli")
             self.assertEqual((res["ok"], res["refused"], res["blocked_by"]), (False, True, "state_unknown"), res)
 
+    def test_live_source_checks_its_build_and_verification_owners(self):
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos.pause_gate import live_source_refusal
+
+        from tests.test_merge_method_and_ask_defaults import _register
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, REPO, checkout=False)
+            with _board() as conn:
+                _built(conn, "[build] source", branch="feat/built", head_sha="a" * 40)
+                _create(conn, "[build] unrelated", ws=OTHER)
+            seed_local_verification(REPO, "feat/checked", "b" * 40, workstream=WS)
+            paused = pause_workstream(WS)
+            self.assertTrue(paused["ok"], paused)
+            for named in (None, OTHER):
+                self.assertIsNone(live_source_refusal(named, REPO, PR, "landing", {"head_branch": "feat/else"}))
+                for branch in ("feat/built", "feat/checked"):
+                    with self.subTest(named=named, branch=branch):
+                        gate = {"head_branch": branch, "head_repository": REPO}
+                        blocked = live_source_refusal(named, REPO, PR, "landing", gate)
+                        self.assertEqual((blocked or {}).get("workstream"), WS, blocked)
+                        self.assertIn(paused["decision_id"], (blocked or {})["error"])
+
+    def test_numbered_change_checks_its_verifier_without_a_build(self):
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos.pause_gate import forge_pause_refusal
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _register
+
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, REPO, checkout=False)
+            with _board() as conn:
+                _create(conn, "[build] unrelated", ws=OTHER)
+                code = _create(conn, "[verify:code] check", skill="factonio:verify-code",
+                               body=f"- Pull Request: `{REPO}#{PR}`\n- Expected HEAD SHA: `{'a' * 40}`\n")
+            seed_review(WS, {"code": code, "behavior": "t_behavior"}, repository=REPO, change=PR, head="a" * 40)
+            seed_review(WS, {"code": "t_second", "behavior": "t_other"}, repository=REPO, change=PR + 1, head="b" * 40)
+            paused = pause_workstream(WS)
+            self.assertTrue(paused["ok"], paused)
+            for named in (None, OTHER):
+                self.assertIsNone(forge_pause_refusal(named, REPO, PR + 2, "landing"))
+                for number in (PR, PR + 1):
+                    with self.subTest(named=named, number=number):
+                        self.assertIsNone(forge_pause_refusal(named, "acme/else", number, "landing"))
+                        blocked = forge_pause_refusal(named, REPO, number, "landing")
+                        self.assertEqual((blocked or {}).get("workstream"), WS, blocked)
+                        self.assertIn(paused["decision_id"], (blocked or {})["error"])
+
+    def test_missing_workstream_history_is_allowed_only_for_a_verifier(self):
+        from hermes_cli import kanban_db as kb
+        from factonio.repos.pause_gate import forge_pause_refusal
+
+        with isolated_hermes_home(stores=True), _board() as conn:
+            _create(conn, "[build] unrelated", ws=OTHER)
+            kb.create_task(conn, title="[verify:code] check", assignee="factonio", tenant=WS,
+                           skills=["factonio:verify-code"],
+                           body=f"- Pull Request: `{REPO}#{PR}`\n- Expected HEAD SHA: `{'a' * 40}`\n")
+            self.assertIsNone(forge_pause_refusal(None, REPO, PR, "landing"))
+            card = kb.create_task(conn, title="[build] source", assignee="factonio", tenant=WS,
+                                  skills=["factonio:build"])
+            _record(conn, card, WS, dict(pr_number=PR, head_sha="a" * 40))
+            kb.complete_task(conn, card, result="ok", summary="built", force=True,
+                             metadata={"repo": REPO, "pr_number": PR, "head_sha": "a" * 40})
+            blocked = forge_pause_refusal(None, REPO, PR, "landing")
+            self.assertEqual((blocked or {}).get("blocked_by"), "state_unknown", blocked)
+
     def test_a_missing_or_schema_less_trail_refuses_a_published_change_by_number_and_stays_uncreated(self):
         """Without a healthy Trail the publish row linking #99 to its branch-only Build cannot be read, so land and
         restack by number refuse ``state_unknown`` on every surface before any Git or forge call, never creating or
-        initializing `trail.db` (a healthy Trail without a row for the Change is unaffected: the test above)."""
-        from factonio import repos, trail
+        initializing the ledger (a healthy ledger without an entry for the Change is unaffected: the test above)."""
+        from factonio import ledger, repos
 
         with _published_then_paused() as (fx, _), mock.patch("factonio.repos._run_gh", _forbidden), \
                 mock.patch("factonio.repos._run_git", side_effect=AssertionError(NO_FORGE)):
-            db = trail.trail_db_path()
+            db = ledger.ledger_path()
             tools, run = _tools(), _cli()
             client = _client(_load_plugin_api("factonio_pause_lost_trail_routes"))
             land_args = {"repo": REPO, "change_id": 99, "expected_head_sha": fx.sha}
@@ -295,6 +392,7 @@ class TestPausedForgeGates(unittest.TestCase):
                 db.unlink(missing_ok=True)
                 if mode == "schema-less":
                     db.write_bytes(b"")  # a SQLite file with no schema at all
+                    db.chmod(0o600)
                 with auto_policy_gate():
                     outs = {"tool-land": json.loads(tools["factonio_land_change"]["handler"](land_args)),
                             "tool-restack": json.loads(tools["factonio_restack_change"]["handler"](
@@ -321,7 +419,7 @@ class TestPausedForgeGates(unittest.TestCase):
     def test_state_unknown_refusals_record_no_history_so_every_repeat_still_refuses(self):
         from hermes_cli import kanban_db as kb
 
-        from factonio import repos, trail
+        from factonio import ledger, repos
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator.pause import read_state
 
@@ -331,8 +429,11 @@ class TestPausedForgeGates(unittest.TestCase):
             with _board() as conn:  # Build Cards of a Workstream the (healthy) Trail has never seen
                 for title, handoff in (("[build] x", {"branch": "feat/x"}), ("[build] z", {"pr_number": PR})):
                     card = kb.create_task(conn, title=title, assignee="factonio", tenant=lost, skills=["factonio:build"])
+                    _record(conn, card, lost, dict(head_sha=fx.sha, **handoff))
                     kb.complete_task(conn, card, result="ok", summary="x", force=True,
                                      metadata={"repo": REPO, "head_sha": fx.sha, **handoff})
+            before = ledger.read(lost)
+            self.assertFalse(any(e.type == "request.accepted" for e in before))
             for attempt in (1, 2):
                 for name, res in (
                         ("publish", repos.publish_pr(REPO, "feat/x", expected_head_sha=fx.sha, title="x", actor="cli")),
@@ -342,7 +443,7 @@ class TestPausedForgeGates(unittest.TestCase):
                     with self.subTest(attempt=attempt, surface=name):
                         self.assertEqual((res["ok"], res["refused"], res["blocked_by"], res["workstream"]),
                                          (False, True, "state_unknown", lost), res)
-                        self.assertEqual(trail.query_decisions(workstream=lost, limit=5), [])
+                        self.assertEqual(ledger.read(lost), before)
                         with _board() as conn, self.assertRaises(StateUnknown):
                             read_state(conn, lost)
             self.assertIsNone(fx.origin_ref("feat/x"))
@@ -416,7 +517,7 @@ class TestPausedWorkerPushGuard(unittest.TestCase):
         return resolve_pre_tool_block(tool, args)
 
     def test_push_and_forge_writes_are_blocked_with_the_keep_your_commit_message(self):
-        decision = _rows("pause_workstream")[0]["id"]
+        decision = _rows("pause")[0]["id"]
         calls = [("terminal", {"command": "git push -u origin HEAD"}),
                  ("terminal", {"command": "git commit -qm x && 'git' -C . push --force"}),
                  ("terminal", {"command": "git send-pack origin HEAD"}),
@@ -451,14 +552,14 @@ class TestPausedWorkerPushGuard(unittest.TestCase):
         self.assertIsNone(self._block(*push))  # not a Kanban worker: the owner's own shell
 
     def test_unknown_state_or_any_guard_error_blocks(self):
-        from factonio import trail
+        from factonio import ledger
 
         push = ("terminal", {"command": "git push"})
         with _worker_env(self.card), mock.patch("factonio.verification.pause.forge_write_intent",
                                                 side_effect=RuntimeError("boom")):
             self.assertIn("push guard failed closed: boom", self._block(*push))
         with _worker_env(self.card):
-            trail.trail_db_path().unlink()
+            ledger.ledger_path().unlink()
             message = self._block(*push)
         self.assertIn("state_unknown", message)
         self.assertIn("keep that local commit", message)

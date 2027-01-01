@@ -525,7 +525,7 @@ def _set_required_hooks(repo: Path, hooks: list[dict[str, Any]]) -> None:
 
 
 def _private_parent(home: Path) -> Path:
-    """Make ``<P>`` (``plugin-data/factonio``, where the installed `trail.db` already lives) ``0700`` before
+    """Make ``<P>`` (``plugin-data/factonio``, where the installed ledger already lives) ``0700`` before
     anything else uses it, independent of the umask."""
     parent = home / "plugin-data" / "factonio"
     parent.parent.mkdir(parents=True, exist_ok=True)

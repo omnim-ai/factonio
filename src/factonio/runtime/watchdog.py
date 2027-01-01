@@ -26,14 +26,13 @@ from ..config.config import (
 )
 from ..foundation.store_kanban import (
     open_kanban_ro,
-    query_workstream_cards,
-    resolve_kanban_db_path,
     select_list,
     table_columns,
 )
 from ..summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
 from ..metrics.card_scope import read_retry_records
-from ..verification.panel import classify_phase, parse_unit_slug
+from ..metrics.kpi import default_kanban_db_path
+from ..verification.panel import classify_phase
 from ..verification.retry_charges import unit_retries
 from ..foundation.vocabulary import scrub_public
 from ..metrics.card_activity import (
@@ -317,7 +316,7 @@ def scan_stuck_cards(
     try:
         with closing(conn):
             rows, activity = _load_watched_cards(conn, assignee)
-            opts["unit_retries"] = _blocked_unit_retries(db_path, rows, assignee)
+            opts["unit_retries"] = _blocked_unit_retries(rows)
             for row in rows:
                 _evaluate_card(dict(row), activity, opts, findings, ambiguous)
     except sqlite3.Error as exc:
@@ -339,34 +338,25 @@ def scan_stuck_cards(
     return [scrub_public(f) for f in findings]
 
 
-def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
-    """``{workstream: [(task_id, unit)]}`` for blocked Build cards stamped with a valid Unit."""
-    out: dict[str, list[tuple[Any, str]]] = {}
+def _blocked_unit_retries(rows: list[Any]) -> dict[Any, Optional[int]]:
+    """Join blocked ids to admitted Builds. One unreadable history cannot hide another Unit's charge."""
+    from .. import ledger
+
+    blocked: dict[str, set[str]] = {}
     for row in rows:
-        task = dict(row)
-        unit = parse_unit_slug(task.get("body")) if task.get("status") == "blocked" and task.get("workstream") else None
-        if unit is not None and classify_phase(task) == "build":
-            out.setdefault(str(task["workstream"]), []).append((task["id"], unit))
-    return out
-
-
-def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, Optional[int]]:
-    """Unified Unit retries (``task_runs`` + repeat Build cards) per blocked Unit-stamped Build card, read-only.
-
-    ``None``: unknown, because the recorded specialist reruns cannot be read. A workstream whose cards cannot be read
-    contributes nothing (``consecutive_failures`` still applies).
-    """
+        if row["status"] == "blocked" and row["workstream"]:
+            blocked.setdefault(row["workstream"], set()).add(row["id"])
     out: dict[Any, Optional[int]] = {}
-    records = read_retry_records()
-    for workstream, targets in _blocked_unit_targets(rows).items():
-        if records.reruns is None:
-            out.update((task_id, None) for task_id, _ in targets)
+    for stream, ids in blocked.items():
+        try:
+            records = read_retry_records(events={stream: ledger.read(stream)}, deciding=stream)
+            charges = unit_retries([], {}, records, workstream=stream)["by_unit"]
+        except ledger.LedgerUnavailable:
+            out.update((i, None) for i in ids)
             continue
-        status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)
-        by_unit = unit_retries(tasks, runs, records)["by_unit"] if status == "ok" else {}
-        for task_id, unit in targets:
-            if unit in by_unit:
-                out[task_id] = by_unit[unit]["retries"]
+        for entry in charges.values():
+            for i in ids.intersection(entry["card_ids"]):
+                out[i] = entry["retries"]
     return out
 
 
@@ -837,15 +827,16 @@ def run_watchdog_tick(
     interval_s = max(30, int(settings.get("watchdog_interval_minutes") or 5) * 60)
     now_ts = float(now if now is not None else time.time())
 
-    last_ts = float(ctx.state.get(STATE_KEY_LAST_SCAN, 0.0) or 0.0)
+    suffix = f":{board}" if board and board != "default" else ""
+    last_ts = float(ctx.state.get(STATE_KEY_LAST_SCAN + suffix, 0.0) or 0.0)
     if last_ts and (now_ts - last_ts) < interval_s:
         return {"ran": False, "reason": "throttled", "alerts": []}
 
-    ctx.state.set(STATE_KEY_LAST_SCAN, now_ts)
+    ctx.state.set(STATE_KEY_LAST_SCAN + suffix, now_ts)
 
-    db_path = db_path_override if db_path_override is not None else resolve_kanban_db_path(board)
+    db_path = db_path_override if db_path_override is not None else default_kanban_db_path(board)
 
-    cooldowns: dict[str, Any] = dict(ctx.state.get(STATE_KEY_TRIAGE_COOLDOWNS, {}) or {})
+    cooldowns: dict[str, Any] = dict(ctx.state.get(STATE_KEY_TRIAGE_COOLDOWNS + suffix, {}) or {})
     findings = scan_stuck_cards(
         db_path,
         now=now_ts,
@@ -859,9 +850,9 @@ def run_watchdog_tick(
         runs_root=runs_root,
         llm=getattr(ctx, "llm", None),
     )
-    ctx.state.set(STATE_KEY_TRIAGE_COOLDOWNS, cooldowns)
+    ctx.state.set(STATE_KEY_TRIAGE_COOLDOWNS + suffix, cooldowns)
 
-    reported: dict[str, str] = dict(ctx.state.get(STATE_KEY_ALERTS, {}) or {})
+    reported: dict[str, str] = dict(ctx.state.get(STATE_KEY_ALERTS + suffix, {}) or {})
     emitted: list[dict[str, Any]] = []
     active_ids = {f["task_id"] for f in findings}
 
@@ -886,5 +877,5 @@ def run_watchdog_tick(
         if notify_fn is not None:
             notify_fn(item)
 
-    ctx.state.set(STATE_KEY_ALERTS, reported)
+    ctx.state.set(STATE_KEY_ALERTS + suffix, reported)
     return {"ran": True, "scanned": len(findings), "alerts": emitted}

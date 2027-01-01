@@ -247,6 +247,7 @@ class TestImportGraph(unittest.TestCase):
             "foundation.vocabulary": set(),
             "foundation.git_cli": set(),
             "foundation.validators": {"foundation.vocabulary"},
+            "foundation.private_text": {"foundation.vocabulary"},
             "foundation.kanban_subscribe": set(),
             "foundation.store_kanban": {"foundation.kanban_subscribe", "foundation.vocabulary"},
             "foundation.journey_contract": set(),
@@ -358,11 +359,18 @@ class TestImportGraph(unittest.TestCase):
 
 
 class TestSingleSources(unittest.TestCase):
+    def test_only_the_ledger_knows_its_file_or_obtains_its_path(self):
+        owners = {m for m in MODULES if m.split(".")[0] == "ledger"}
+        self.assertIn("ledger", owners)
+        self.assertEqual(sorted(m for m in MODULES if "ledger.db" in _source(m)), ["ledger.store"])
+        self.assertEqual(sorted(m for m in MODULES.keys() - owners if "ledger_path" in _source(m)), [])
+        for mod in owners:
+            self.assertFalse(any(dep.split(".")[0] == "trail" for dep in (*SCANS[mod].top, *SCANS[mod].lazy)))
+
     def test_single_kanban_read_only_opener(self):
-        # `trail/store.py` / `summaries/store.py` open their own `trail.db` / `summaries.db` read-only; every
-        # `kanban.db` opener is `store_kanban.py`.
+        # Only the board and summary readers use a literal read-only URI. The ledger selects its mode.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
-        self.assertEqual(holders, ["foundation.store_kanban", "summaries.store", "trail.store"])
+        self.assertEqual(holders, ["foundation.store_kanban", "summaries.store"])
         self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.store_kanban"))
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
@@ -446,20 +454,20 @@ class TestSingleSources(unittest.TestCase):
                           and any(n.rsplit(".", 1)[-1] == name for _, n in _resolved_calls(_source(m))))
 
         self.assertEqual(callers("specialist_gate"), ["repos.specialist_gate"])
-        self.assertEqual(callers("specialist_reviewer_state"), ["repos.specialist_gate"])
-        self.assertEqual(callers("specialist_review"), ["repos.bound_proof", "repos.countersign", "repos.publish_change",
+        self.assertEqual(callers("specialist_reviewer_state"), [], "no result can be inferred from a Card or run")
+        self.assertEqual(callers("specialist_errors"), ["entrypoints.agent_tools_verify_handoff", "verification.review_record"])
+        self.assertEqual(callers("specialist_review"), ["orchestrator.review_questions", "repos.publish_change",
                                                          "repos.publish_merge", "repos.specialist_gate"])
         self.assertEqual(callers("specialist_status"), ["entrypoints.commands_specialists"])
         # The `/v2` projection serves the same decision through the same reader (lent read snapshots).
         self.assertEqual(callers("specialist_reviews"), ["projections.specialists"])
-        self.assertEqual(callers("countersign_expectation"), ["repos.countersign", "repos.specialist_gate"])
-        self.assertEqual(callers("covering_specialist_countersign_id"), ["repos.countersign",
-                                                                          "repos.specialist_gate"])
+        self.assertEqual(callers("specialist_evidence"), ["orchestrator.review_questions", "repos.specialist_gate"])
+        self.assertEqual(callers("review_acceptance_id"), ["repos.publish_verify", "repos.specialist_gate"])
         merge = _source("repos.publish_merge")
-        for shell in ("_merge_pr", "_authorization_refusal"):
+        for shell, required in (("_prepare", "_check"), ("perform", "_check"), ("_check", "_authorize_gate"),
+                                ("_authorize_gate", "_authorization_refusal"), ("_authorization_refusal", "specialist_review")):
             body = next(n for n in _walk(_parse(merge)) if isinstance(n, ast.FunctionDef) and n.name == shell)
-            self.assertIn("specialist_review", {_dotted(c.func) for c in _walk(body) if isinstance(c, ast.Call)},
-                          shell)
+            self.assertIn(required, {_dotted(c.func) for c in _walk(body) if isinstance(c, ast.Call)}, shell)
 
 
 def _catches_recursion_error(handler: ast.ExceptHandler) -> bool:
@@ -686,7 +694,7 @@ LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Pure Core", "
 LAYER_RANK: dict[str, int] = {name: i for i, name in enumerate(LAYER_ORDER)}
 MODULE_LAYERS: dict[str, str] = {
     "foundation": "Foundation",
-    **dict.fromkeys(("config", "trail", "summaries"), "Config & Storage"),
+    **dict.fromkeys(("config", "trail", "ledger", "summaries"), "Config & Storage"),
     **dict.fromkeys(("verification", "harness", "metrics", "setup", "arena", "evals"), "Pure Core"),
     **dict.fromkeys(("repos", "orchestrator", "runtime", "projections"), "Domain Operations"),
     **dict.fromkeys(("entrypoints", "adapters", "dashboard", ""), "Adapters"),
@@ -881,12 +889,9 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.retry_charges": frozenset(),
     "verification.specialist_rerun": frozenset(),
     "verification.rerun_proof": frozenset(),
-    "verification.retry_wake_notice": frozenset(),
     "verification.review_correction": frozenset(),
     "verification.merge_only": frozenset(),
     "verification.plan_review": frozenset(),
-    "verification.preview_material": frozenset(),
-    "verification.preview": frozenset(),
     "verification.definition.decode": frozenset(),
     "verification.definition.model": frozenset(),
     "verification.definition.rules": frozenset(),
@@ -1085,7 +1090,8 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
     def test_v2_get_routes_reach_no_write_or_kick_helper(self):
         violations = _v2_route_violations(_source("dashboard.plugin_api"))
         self.assertTrue({"v2_events", "v2_meta_taxonomy", "v2_repos", "v2_repo", "v2_repo_harness", "v2_policy",
-                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox", "v2_inbox_item", "v2_resources"}
+                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox", "v2_inbox_item",
+                         "v2_question", "v2_resources"}
                         <= set(violations), violations)
         self.assertEqual({k: v for k, v in violations.items() if v}, {})
         self.assertEqual(_v2_denied_refs([_parse(_source("dashboard.work"))]), set())  # a mounted read-only part
@@ -1094,7 +1100,7 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
         src = ('@router.get("/v2/x")\ndef a(request):\n    return _helper()\n\n'
                'def _helper():\n    _kick_summary_drainer()\n    return _trail.log_decision_idempotent\n\n'
                '@router.get("/v2/y")\ndef b(request):\n    return _repos.refresh_change_gate(1)\n\n'
-               '@router.get("/cards")\ndef c():\n    _kick_gate_refresh()\n\n'
+               '@router.get("/status")\ndef c():\n    _kick_gate_refresh()\n\n'
                '@router.post("/v2/z")\ndef d():\n    record_transition()\n')
         self.assertEqual(_v2_route_violations(src), {"a": {"_kick_summary_drainer", "log_decision_idempotent"},
                                                      "b": {"refresh_change_gate"}})
@@ -1283,10 +1289,8 @@ class TestQualityFloor(unittest.TestCase):
     # in production Python (shrink-only ratchet; zero noqa suppressions allowed anywhere).
     TYPE_IGNORE_RATCHET: dict[str, int] = {
         "config.config": 1,
-        "harness.approval": 1,
         "harness.runtime": 1,
         "summaries.store": 1,
-        "trail.store": 1,
     }
 
     @staticmethod
@@ -1363,6 +1367,7 @@ def _domain(name: str, *files: str) -> dict[str, str]:
 
 TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
+    **_domain("foundation", "ledger", "ledger_storage", "storage_edges", "ledger_backups", "owner_commands"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e", "decision_host",
               "decision_host_page", "decision_host_dashboard", "decision_host_desktop", "resource_status", "orchestrator_tool_calls"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
@@ -1372,20 +1377,20 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause", "v2_live_reads", "recheck_snapshot",
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies", "ci_snapshot_freshness", "v2_ci_freshness",
               "rejection_retry", "rejection_retry_fresh", "rejection_retry_mixed", "rejection_retry_repos",
-              "rejection_retry_stamps", "v2_rejection_retirement", "v2_stack_run_evidence", "rejection_dismissal",
-               "rejection_dismissal_owner", "v2_sidebar", "v2_resources", "v2_owner_gates", "worker_answers", "work_active", "work_detail", "work_all", "work_visits", "work_done_review", "work_done_owner", "work_done_page"),
+              "rejection_retry_stamps", "v2_rejection_retirement", "v2_stack_run_evidence", "leave_review",
+               "v2_sidebar", "v2_resources", "v2_owner_gates", "worker_answers", "worker_choice", "work_active", "work_detail", "work_all", "work_visits", "work_done_review", "work_done_owner", "work_done_page"),
     **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium", "desktop_rerun_chromium",
               "desktop_resources_chromium", "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium",
               "desktop_countersign_chromium", "desktop_countersign_dispatch", "desktop_worker_answer_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
-    **_domain("foundation", "architecture_invariants", "foundation_layer", "definition_format", "store_health_wal", "store_health_files",
+    **_domain("foundation", "architecture_invariants", "facts_from_the_ledger", "rebuild_from_events", "switch", "switch_safety", "foundation_layer", "definition_format", "store_health_wal", "store_health_files",
               "glossary_canonical_writers",
               "glossary_read_compat", "round_charge", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports",
               "mutation_hardening_arch_rules", "mutation_hardening_land_gate", "mutation_hardening_cold_read",
               "mutation_hardening_panel"),
-    **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_approval_coexistence", "harness_approval_provenance", "harness_batches", "hook_accounting", "hook_reporting", "harness_gates_and_baselines",
+    **_domain("harness", "commands_choice", "ci_approve_commands", "code_health_and_profiles", "harness_approval", "harness_approval_coexistence", "harness_approval_provenance", "harness_batches", "hook_accounting", "hook_reporting", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
@@ -1397,30 +1402,33 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "harness_init_declared_starters", "host_contention", "mv_failure_evidence", "checked_directory",
               "resource_queue", "waiter_progress", "job_lifetime", "hook_demand", "managed_hooks", "harness_signal_exits"),
     **_domain("issue-intake", "issue_intake"),
+    **_domain("orchestrator", "pause_and_done_record"),
+    **_domain("repos", "restack_record"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
-              "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
+              "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trace_record", "ledger_measurements", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
-    **_domain("orchestrator", "fork_land", "fork_publish", "upstream_release", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
-              "plan_receipt", "plan_receipt_stages", "plan_review",
+    **_domain("orchestrator", "promises", "limit_choice", "repair_questions", "repair_start", "start_repairs", "owner_questions", "question_card", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
+              "build_record", "landed_record", "private_terms", "private_addresses", "decision_edges", "switch_list", "each_on_its_own", "board_turns", "review_record", "review_history", "checks_record", "any_finished_card", "worker_results", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",
+              "pause_and_done_record", "restack_record",
               "workstream_modes", "workstream_done", "done_duplicate_side_card", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge", "intervention_resume_environment", "guarded_resume",
               "guarded_resume_host", "status_native", "sdk_native_reads", "sdk_host_native",
               "native_isolation", "native_boundaries", "worker_execution",
               "archived_workstream_creation", "archived_workstream_admission",
-              "findings_ledger", "first_attempt_handoff", "verify_reports", "verify_identity", "behavior_assignment", "verify_reuse", "amendment_history", "retry_limit", "retry_continuation", "retry_continuation_binding", "retry_continuation_owner", "retry_continuation_proof", "replacement_pr_repeat", "correction_source_run", "repeat_verdict_parity", "quick_retry_decision", "non_code_findings",
+              "findings_ledger", "first_attempt_handoff", "verify_reports", "verify_identity", "behavior_assignment", "verify_reuse", "amendment_history", "retry_limit", "replacement_pr_repeat", "correction_source_run", "repeat_verdict_parity", "quick_retry_decision", "non_code_findings",
               "design_decision_wake",
               "design_decision_continuation", "design_decision_driver"),
     **_domain("plugin", "plugin_registration", "plugin_first_use", "bench_discovery", "handoff_rediscovery", "plugin_load_deadline"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "direct_unittest", "timing_fallback", "journey_dogfood", "owner_release_policy", "suite_isolation", "git_maintenance_isolation",
               "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory", "sdk_inspection", "sdk_host_evidence", "sdk_host_reads", "sdk_host_observers"),
-    **_domain("repos", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
-              "fork_registration", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
-              "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
-              "rebase_only", "merge_only_build", "preview_material", "preview_state", "preview_host", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
-              "specialist_examples", "specialist_attempts", "specialist_rerun", "specialist_rerun_api"),
+    **_domain("repos", "land_choice", "accept_choice", "specialist_choice", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
+              "landing_repairs", "landing_edges", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
+              "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_asked", "publish_once", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
+              "rebase_only", "merge_only_build", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
+              "specialist_examples", "specialist_record", "specialist_attempts", "specialist_rerun", "specialist_rerun_api"),
     **_domain("setup", "config_settings_save", "profile_and_models", "specialist_reviewers"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code", "skill_outcome_guidance"),
     **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),
@@ -1442,7 +1450,7 @@ LARGE_TEST_FILE_RATCHET: dict[str, int] = {
     "tests/test_eval_skills.py": 2045,
     "tests/test_harness_gates_and_baselines.py": 3924,
     "tests/test_mechanical_verify_gate.py": 2312,
-    "tests/test_mutation_hardening_core.py": 3478,
+    "tests/test_mutation_hardening_core.py": 3459,
     "tests/test_verify_harness.py": 2117,
     "tests/test_watchdog_metrics_api.py": 3618,
 }

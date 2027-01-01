@@ -37,15 +37,16 @@ function useBeaconView(ctx: PluginContext): BeaconView {
     const timer = setInterval(() => { if (visible()) ask() }, REFRESH_WORKSTREAM_MS)
     return () => clearInterval(timer)
   }, [ctx, refreshable])
-  const attention = data?.attention ?? null
   if (data === undefined) {
     if (!status.isError) return { state: 'loading', text: 'Factonio', title: 'Loading Factonio status…', attention: null }
     return { state: 'error', text: 'Factonio unavailable', title: `Factonio status unavailable: ${parseV2Error(status.error).message}`, attention: null }
   }
+  if (data.warning !== undefined) return { state: 'unavailable', text: 'Totals incomplete', title: data.warning, attention: null }
   if (!hasCapability(data, 'v2_inbox')) {
     return { state: 'unsupported', text: 'Factonio', title: 'The Beacon needs a newer Factonio backend.', attention: null }
   }
   // An advertised `v2_inbox` with no summary: the store could not be read for this snapshot.
+  const attention = data.attention
   if (attention === null || typeof attention !== 'object') {
     return { state: 'unavailable', text: 'Factonio', title: 'Factonio counts are temporarily unavailable; retrying.', attention: null }
   }

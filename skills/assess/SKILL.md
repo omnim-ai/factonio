@@ -6,7 +6,7 @@ license: MIT
 
 # Factonio Retry Assessment
 
-Decide why the Unit's Retries did not converge and what the owner should choose next. Read-only: no commit, push, Change, Card or Decision Trail row.
+Decide why the Unit's Retries did not converge and what the owner should choose next. Factonio shows your reasons and recommendation in the owner question at handoff. A further Build to fix everything is offered only with a complete inventory. Read-only: no commit, push, Change, Card or Decision Trail row.
 
 ## Information Barrier
 

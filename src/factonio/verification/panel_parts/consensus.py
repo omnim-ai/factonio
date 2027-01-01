@@ -136,22 +136,3 @@ def require_whole_roster(agg: dict[str, Any], problem: str) -> None:
     note = f"the recorded panel roster is incomplete or malformed: {problem}; the panel cannot pass"
     _apply_panel_refusal(agg, note)
     agg["disclosed_limits"].append({"lane": None, "vendor": None, "phase": None, "item": note})
-
-
-def lane_matches_filters(lane: dict[str, Any], *, pr_number: Optional[int], branch: Optional[str]) -> bool:
-    if pr_number is not None and int((lane.get("pr") or {}).get("number") or -1) != int(pr_number):
-        return False
-    if branch is None:
-        return True
-    local = lane.get("local_target") or {}
-    return lane.get("pr") is None and local.get("source") == "card" and local.get("branch") == branch
-
-
-def group_panels(
-    matched: list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]],
-) -> dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]]:
-    panels: dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]] = {}
-    for task, runs, lane in matched:
-        if lane["panel_id"]:
-            panels.setdefault(lane["panel_id"], []).append((task, runs))
-    return panels

@@ -1,4 +1,4 @@
-"""Confirmation-gated Change and decision actions: human decisions, publish, Merge Gate refresh, land, countersign."""
+"""Confirmation-gated Change and decision actions: human decisions, publish, Merge Gate refresh, land."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from fastapi import HTTPException, Request, Response
 from . import bootstrap, validation
 
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
-_design = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics.design_decision")
-_design_op = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.design_decision")
-_metrics = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics")
+_decisions = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.decisions")
+_verify = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.publish_verify")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.forge")
+_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.ledger")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
 _validators = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.validators")
 _vocabulary = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary")
@@ -26,17 +26,6 @@ HUMAN_DECISION_FIELDS = (
     "decision", "phase", "why", "confirmed", "workstream", "repo", "card_id", "result", "supersedes_id", "evidence",
     "idempotency_key",
 )
-
-
-def _record_human_decision(decision: str, kwargs: dict[str, Any]) -> tuple[dict[str, Any], bool, Optional[bool]]:
-    """A Design decision on an actual Design Card of its Workstream (`design_choice`) is recorded once and may wake;
-    any other decision is a generic append with ``notified`` ``None``."""
-    choice = _design_op.design_choice(decision, phase=kwargs["phase"], workstream=kwargs["workstream"],
-                                      card_id=kwargs["card_id"], supersedes_id=kwargs["supersedes_id"])
-    if choice is None:
-        row, replayed = _trail.log_decision_idempotent(decision, **kwargs)
-        return row, replayed, None
-    return _design_op.record_owner_design_decision(decision, choice, **kwargs)
 
 
 def log_human_decision(request: Request, response: Response, payload: Any) -> Any:
@@ -60,32 +49,21 @@ def log_human_decision(request: Request, response: Response, payload: Any) -> An
               "supersedes_id": fields["supersedes_id"], "reject_reserved": True, "idempotency_key": idempotency_key}
     try:
         _trail.validate_user_decision(str(decision))
-        row, replayed, notified = _record_human_decision(str(decision), kwargs)
-    except (_trail.IdempotencyConflictError, _design.DesignDecisionConflict) as exc:
+        _decisions.refuse_owner_decision(str(decision))
+        row, replayed = _trail.log_decision_idempotent(str(decision), **kwargs)
+    except _trail.IdempotencyConflictError as exc:
         raise HTTPException(status_code=409, detail=validation.scrub_public(str(exc))) from exc
-    except _design.DesignCardFactsUnavailable as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except _trail.DecisionNotFoundError as exc:
         raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.") from exc
     except ValueError as exc:
         raise validation.unprocessable(validation.scrub_public(str(exc))) from exc
-    except (sqlite3.Error, OSError) as exc:
-        raise HTTPException(status_code=503, detail="trail.db unavailable: the decision was not recorded.") from exc
+    except (_ledger.LedgerUnavailable, sqlite3.Error, OSError) as exc:
+        raise HTTPException(status_code=503, detail="The ledger is unavailable. The note was not recorded.") from exc
     out: dict[str, Any] = {"ok": True, "decision": validation.scrub_public(row)}
-    if notified is not None:  # a Design decision: whether this request asked the Workstream's session to continue
-        out |= {"notified": notified, "message": DESIGN_REPLAYED if replayed else DESIGN_WOKEN if notified
-                else DESIGN_NOT_WOKEN}
     if not replayed:
         return out
     response.status_code = 200
     return {**out, "replayed": True}
-
-
-DESIGN_WOKEN = "Decision recorded. The Workstream's chat was asked to continue with it."
-DESIGN_NOT_WOKEN = ("Decision recorded, but Factonio could not reach the Workstream's chat: continue in that "
-                    "Workstream's chat so it acts on this decision.")
-DESIGN_REPLAYED = ("This Design decision was already recorded; no new wake was sent. If the Workstream has not "
-                   "continued, continue in its chat.")
 
 
 PUBLISH_FIELDS = (
@@ -107,7 +85,7 @@ def _kick_published_gate(entry: dict[str, Any], full_repo: str, repo_slug: str, 
         return
 
 
-def publish_change(payload: Any) -> Any:
+def publish_change(caller: Any, payload: Any) -> Any:
     body = validation.require_json_object(payload)
     validation.reject_unknown_keys(body, PUBLISH_FIELDS)
     validation.require_confirmed(body)
@@ -128,32 +106,23 @@ def publish_change(payload: Any) -> Any:
     if not isinstance(entry, dict) or not entry.get("repo"):
         raise HTTPException(status_code=404, detail=validation.scrub_public(f"Repository {repo!r} is not registered."))
     full_repo, repo_slug = str(entry["repo"]), str(entry.get("slug") or "")
-    status = _metrics.local_branch_verification_status(
-        validation.kanban_db(), repo=full_repo, branch=str(branch), head_sha=sha, workstream=workstream
-    )
+    _, status = _verify.local_verification_refusal(full_repo, str(branch), sha, None, workstream)
     refusal: Optional[str] = None
-    if status.get("verified") is not True:
-        refusal = f"Not locally verified at {sha}: {status.get('reason')}"
-    elif base_branch is not None and base_branch != status.get("base_branch"):
+    if base_branch is not None and status.get("base_branch") and base_branch != status["base_branch"]:
         refusal = f"base_branch {base_branch!r} differs from the verified base {status.get('base_branch')!r}"
+    elif status.get("verified") is not True:
+        refusal = _verify.local_gate_refusal(full_repo, str(branch), sha, status.get("base_branch"), workstream, card_id)
+        if refusal:
+            refusal = f"Not locally verified at {sha[:12]}: {refusal}"
     verification = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
     if refusal is not None:
-        _trail.record_transition(
-            "publish_change",
-            workstream=workstream or "",
-            repo_slug=repo_slug,
-            phase="publish",
-            card_id=card_id or "",
-            actor="human",
-            why=refusal[:500],
-            evidence={
-                "repo": full_repo, "branch": branch, "base_branch": base_branch, "head_sha": None,
-                "expected_head_sha": sha, "change_id": None, "url": None, "draft": draft,
-                "gate": {"check": "local_verification", "pushed": False, "created": False, "published": False},
-                "verification": verification,
-            },
-            result="refused",
-        )
+        publish = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.decisions").deliver
+
+        publish(dict(kind="publish", workstream=workstream or "", slug=repo_slug, surface="human", card_id=card_id or "",
+                     initial=dict(repo=full_repo, branch=branch, base_branch=base_branch, expected_head_sha=sha,
+                                  ok=False, pushed=False, created=False, published=False, draft=draft, head_sha=None,
+                                  change_id=None, url=None, refused=True, error=refusal, check="local_verification",
+                                  verification=verification)), caller)
         raise HTTPException(
             status_code=409,
             detail=validation.scrub_public({
@@ -164,7 +133,7 @@ def publish_change(payload: Any) -> Any:
     res = _repos.publish_pr(
         full_repo, str(branch), expected_head_sha=sha, title=str(title), body=pr_body,
         base_branch=base_branch or status.get("base_branch"), draft=bool(draft), remote="origin",
-        workstream=workstream, card_id=card_id, actor="human",
+        workstream=workstream, card_id=card_id, actor="human", caller=caller,
     )
     public = validation.scrub_public({**res, "verification": verification})
     if res.get("ok") and res.get("published"):
@@ -239,7 +208,7 @@ def _require_remote_forge(entry: dict[str, Any]) -> None:
             "Merge Gate refresh needs a GitHub or GitLab repository; local Changes have no remote CI.")
 
 
-def land_change(payload: Any) -> Any:
+def land_change(caller: Any, payload: Any) -> Any:
     body = validation.require_json_object(payload)
     validation.reject_unknown_keys(body, LAND_FIELDS)
     validation.require_confirmed(body)
@@ -261,7 +230,7 @@ def land_change(payload: Any) -> Any:
     try:
         res = _repos.land_change(
             str(entry["slug"]), change_id, expected_head_sha=str(sha_raw).lower(), method=method,
-            workstream=workstream, card_id=card_id, actor="human", **flags,
+            workstream=workstream, card_id=card_id, actor="human", caller=caller, **flags,
         )
     except ValueError as exc:
         raise validation.unprocessable(str(exc)) from None
@@ -270,94 +239,3 @@ def land_change(payload: Any) -> Any:
         return public
     refused = res.get("refused") or res.get("local_only")
     raise HTTPException(status_code=409 if refused else 502, detail=public)
-
-
-COUNTERSIGN_FIELDS = (
-    "repo", "change_id", "expected_head_sha", "verify_card_ids", "panel_id", "why", "confirmed", "workstream", "revoke",
-    "idempotency_key", "specialist_reviewer_ids", "policy_revision", "base_branch", "specialist_generation",
-)
-_SPECIALIST_FIELDS = ("specialist_reviewer_ids", "policy_revision", "base_branch", "specialist_generation")
-
-
-def _specialist_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
-    """A specialist countersign or revocation target. On the local forge every Change is a branch, so this is
-    `_require_change_id` (a digit-only branch included). On a numbered forge a JSON integer is a Change and a string
-    a branch, never digits only, so the two never alias; the domain validates both."""
-    if _is_local(entry) or not isinstance(body.get("change_id"), str):
-        return _require_change_id(body, entry)
-    branch = validation.require_clean_str(body, "change_id", required=True)
-    if str(branch).isdigit():
-        raise validation.unprocessable("change_id: a Change number must be a JSON integer; a string names a branch.")
-    return branch
-
-
-def _specialist_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[str]) -> dict[str, Any]:
-    why = validation.require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
-    if any(k in body for k in ("verify_card_ids", "panel_id", "workstream")):
-        raise validation.unprocessable("specialist_reviewer_ids excludes verify_card_ids, panel_id and workstream: a "
-                                       "specialist countersign never covers a built-in check.")
-    sha = validation.require_clean_str(body, "expected_head_sha", required=True)
-    base = validation.require_clean_str(body, "base_branch") if "base_branch" in body else None
-    return _repos.countersign_specialists(
-        str(entry["slug"]), _specialist_change_id(body, entry), expected_head_sha=sha,
-        specialist_reviewer_ids=body.get("specialist_reviewer_ids"), policy_revision=body.get("policy_revision"),
-        base_branch=base, specialist_generation=body.get("specialist_generation"), why=why, actor="human",
-        idempotency_key=key,
-    )
-
-
-def _countersign_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[str]) -> dict[str, Any]:
-    """The domain call for a validated body (``revoke`` excludes the failing-set and head fields; the specialist
-    fields exclude the built-in ones)."""
-    if "revoke" not in body and any(k in body for k in _SPECIALIST_FIELDS):
-        return _specialist_call(body, entry, key)
-    change_id = _specialist_change_id(body, entry) if "revoke" in body else _require_change_id(body, entry)
-    why = validation.require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
-    if "revoke" in body:
-        if any(k in body for k in ("verify_card_ids", "panel_id", "expected_head_sha", *_SPECIALIST_FIELDS)):
-            raise validation.unprocessable("revoke excludes verify_card_ids, panel_id, expected_head_sha and the "
-                                           "specialist fields.")
-        revoke = validation.require_clean_str(body, "revoke", required=True)
-        return _repos.revoke_countersign(str(entry["slug"]), change_id, revoke, why=why, actor="human",
-                                                     idempotency_key=key)
-    sha = validation.require_clean_str(body, "expected_head_sha", required=True)
-    if "panel_id" in body and body["panel_id"] is not None:
-        validation.require_clean_str(body, "panel_id")
-    workstream = validation.validate_workstream_slug(body["workstream"]) if "workstream" in body else None
-    return _repos.countersign_change(
-        str(entry["slug"]), change_id, expected_head_sha=sha, verify_card_ids=body.get("verify_card_ids", []),
-        panel_id=body.get("panel_id"), why=why, actor="human", workstream=workstream, idempotency_key=key,
-    )
-
-
-def countersign(request: Request, response: Response, payload: Any) -> Any:
-    if _config.in_worker_context():
-        raise validation.forbidden(_repos.COUNTERSIGN_OWNER_ONLY_ERROR)
-    body = validation.require_json_object(payload)
-    if "actor" in body:
-        raise validation.unprocessable("actor is set by the server (always 'human') and must not be supplied.")
-    validation.reject_unknown_keys(body, COUNTERSIGN_FIELDS)
-    validation.require_confirmed(body)
-    key = validation.human_decision_idempotency_key(request, body)
-    repo = validation.require_clean_str(body, "repo", required=True)
-    entry = validation.registered_repo(str(repo))
-    if not isinstance(entry, dict) or not entry.get("slug"):
-        raise HTTPException(status_code=404, detail=validation.scrub_public(f"Repository {repo!r} is not registered."))
-    try:
-        res = _countersign_call(body, entry, key)
-    except _repos.CountersignOwnerOnlyError as exc:
-        raise validation.forbidden(validation.scrub_public(str(exc))) from exc
-    except _repos.CountersignConflictError as exc:
-        message = str(exc) if str(exc).strip() else "The countersign conflicts with the Change's live state."
-        raise HTTPException(status_code=409, detail=validation.scrub_public(
-            {"ok": False, "error": str(exc), "code": "conflict", "message": message, "expected": exc.expected})) from exc
-    except _repos.CountersignForgeError as exc:
-        raise HTTPException(status_code=502, detail=validation.scrub_public(str(exc))) from exc
-    except _repos.CountersignUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=validation.scrub_public(str(exc))) from exc
-    except ValueError as exc:
-        raise validation.unprocessable(validation.scrub_public(str(exc))) from exc
-    if res.get("replayed") or res.get("already_countersigned"):
-        response.status_code = 200
-    return validation.scrub_public(
-        {k: validation.scrub_host_paths(v) if k in ("countersign", "revoked") else v for k, v in res.items()})

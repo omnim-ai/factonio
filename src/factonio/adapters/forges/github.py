@@ -11,7 +11,6 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
-from urllib.parse import quote
 
 from ...foundation.git_cli import run_gh
 from ...foundation.ports import (
@@ -52,18 +51,16 @@ from .common import (
     command_error,
     creation_mismatch,
     cross_source,
-    days_around,
     dict_field,
     forge_sha,
     json_list,
     json_object,
     json_output,
-    list_field,
     land_refusal,
+    list_field,
     require_ok,
     same_repo_path,
     shell_command,
-    sole_start,
     text_field,
     validated_close,
     validated_land,
@@ -94,7 +91,7 @@ _VIEW_FIELDS = ("number,state,isDraft,headRefOid,headRefName,baseRefName,mergeab
                 f"isCrossRepository,{_SOURCE_FIELDS}")
 _SUMMARY_FIELDS = f"number,headRefName,baseRefName,headRefOid,title,url,isDraft,{_SOURCE_FIELDS}"
 _LISTED_FIELDS = f"{_SUMMARY_FIELDS},state,isCrossRepository"
-_MERGE_FIELDS = f"number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergedAt,mergeCommit,url,{_SOURCE_FIELDS}"
+_MERGE_FIELDS = "number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergedAt,mergeCommit,url"
 _STATES = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}
 _MERGEABLE = {"MERGEABLE": True, "CONFLICTING": False}
 _REVIEW_DECISIONS = {"APPROVED": True, "CHANGES_REQUESTED": False, "REVIEW_REQUIRED": False}
@@ -102,7 +99,6 @@ _RUN_CONCLUSIONS = {"SUCCESS": "pass", "NEUTRAL": "pass", "SKIPPED": "skipped"}
 _CONTEXT_STATES = {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail"}
 MAX_THREAD_PAGES = 50
 MAX_LIST = 1000
-_NEXT_CURSOR = re.compile(r'^link:.*[?&](after=[^&>]+)[^>]*>;\s*rel="next"', re.IGNORECASE | re.MULTILINE)
 
 
 def check_from_rollup(item: Mapping[str, Any]) -> ChangeCheck:
@@ -147,7 +143,6 @@ def merge_from_view(data: Mapping[str, Any]) -> ChangeMerge:
         merged_at=(text_field(data, "mergedAt") or None) if merged else None,
         merge_sha=full_sha_or_none(dict_field(data, "mergeCommit").get("oid")) if merged else None,
         is_cross_repository=cross if isinstance(cross, bool) else None, url=text_field(data, "url") or None,
-        source_repo=_source_repo(data),
     )
 
 
@@ -281,43 +276,12 @@ class GitHubForgeAdapter:
             target_repo=_target_repo(repo, text_field(data, "url"), number),
         )
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = False,
-                      timeout: Optional[float] = None) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, timeout: Optional[float] = None) -> ChangeMerge:
         number = validate_change_id(change_id)
         found = merge_from_view(self._pr_view(repo, str(number), _MERGE_FIELDS, timeout=timeout or 30))
         if found.change_id != number:
             raise ForgeError(f"gh pr view returned #{found.change_id}, not #{number}")
-        return replace(found, base_sha=self._base_before(repo, found)) if full and found.merge_sha else found
-
-    def _base_before(self, repo: RepoIdentity, merged: ChangeMerge) -> Optional[str]:
-        """Where the base branch was right before ``merged``, of the pull requests merged into it, newest first back to that
-        day, however many came later; ``None`` when GitHub does not name it there, or a page cannot be read or leads back to
-        an earlier one. The pull request's own ``baseRefOid`` can be older."""
-        ref = quote(f"refs/heads/{merged.base_branch}", safe="")
-        path = f"repos/{repo.path}/activity?ref={ref}&activity_type=pr_merge&per_page=100"
-        day_before, cursor = days_around(merged.merged_at)[0], ""
-        seen_cursors: set[str] = set()
-        while cursor not in seen_cursors:
-            seen_cursors.add(cursor)
-            try:
-                rows, cursor = self._activity_page(repo, path + cursor)
-            except ForgeError:
-                return None
-            starts = [r.get("before") for r in rows if r.get("after") == merged.merge_sha]
-            if starts:
-                return sole_start(starts)
-            if not cursor or all("" < text_field(r, "timestamp")[:10] <= day_before for r in rows):
-                return None
-        return None
-
-    def _activity_page(self, repo: RepoIdentity, path: str) -> tuple[list[dict[str, Any]], str]:
-        """The rows of one page and what to add to the query for the next one (empty: the last). This endpoint ignores
-        ``page``: only the ``Link`` header names the next cursor."""
-        proc = self._gh(repo, ["api", path, "--include"])
-        head, _, body = require_ok(proc, "gh api activity").replace("\r\n", "\n").partition("\n\n")
-        link = _NEXT_CURSOR.search(head)
-        rows = json_list(subprocess.CompletedProcess(proc.args, 0, body, ""), "gh api activity", strict=True)
-        return rows, f"&{link[1]}" if link else ""
+        return found
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
         pull = self._queried_pull(repo, change_id, _BASE_QUERY)
@@ -511,7 +475,6 @@ class GitHubForgeAdapter:
 
     def list_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
-        name_sources: bool = False,
     ) -> tuple[ChangeSummary, ...]:
         args = ["pr", "list", "--repo", self._repo_arg(repo), "--state", "all", "--limit", str(MAX_LIST + 1),
                 "--json", _LISTED_FIELDS,

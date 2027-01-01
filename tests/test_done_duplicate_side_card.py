@@ -9,11 +9,9 @@ import unittest
 from typing import Any, Optional
 
 from tests._env import isolated_hermes_home
-from tests._repeat_fixtures import unpinned_decisions
-from tests.test_orchestrator_unit_guards import _board, _run_cli
-from tests.test_workstream_done import API, REPO, WS, _client, _home, _merged, _rows, _seed, _status
+from tests.test_orchestrator_unit_guards import _board
+from tests.test_workstream_done import API, REPO, WS, _client, _done, _home, _merged, _request, _seed as _cards, _status
 
-setUpModule = unpinned_decisions
 RECORD: dict[str, Any] = {
     "duplicate_of": "https://github.com/acme/svc/pull/560", "fix_commit": "32859f64",
     "verified_at": "origin/main 78afce81", "changed_files": [], "pr_opened": False,
@@ -22,6 +20,23 @@ DELIVERY = ("t_delivery", "[build] Delivery", WS, "done", {"repo": REPO, "pr_num
 SHA = "c" * 40
 PROSE = "Duplicate of #560, already fixed; no PR."
 Run = tuple[str, Optional[int], Any] | tuple[str, Optional[int], Any, str]  # outcome, ended_at, metadata, summary
+
+
+def _seed(cards: list[Any]) -> None:
+    _cards(cards)
+    for cid, _, _, _, meta in cards:
+        if meta and "duplicate_of" in meta:
+            _duplicate(cid, meta)
+
+
+def _duplicate(cid: str = "t_side", meta: dict[str, Any] = RECORD) -> None:
+    from factonio import ledger
+    from factonio.ledger.builds import report
+    from factonio.metrics.workstream_closure import records_duplicate
+
+    assert records_duplicate(meta)
+    data = dict(head=None, branch=None, change_id=None, base="main", corrections=[], duplicate_of=meta["duplicate_of"])
+    ledger.append(WS, lambda rows: report(rows, cid, data, closed=False))
 
 
 def _without(key: str) -> dict[str, Any]:
@@ -49,6 +64,9 @@ def _spawned(workstream: str, **kw: Any) -> tuple[str, str]:
     from factonio.orchestrator import spawn_build_card
     from factonio.verification.panel_parts.stamps import card_header_block
 
+    from tests._env import record_start
+
+    record_start(workstream, REPO)
     card_id = spawn_build_card(REPO, workstream, "Again", "Fix it", allow_closed_workstream=True, **kw)["task_id"]
     with contextlib.closing(sqlite3.connect(_board())) as conn:
         (body,), = conn.execute("SELECT body FROM tasks WHERE id = ?", (card_id,))
@@ -57,6 +75,8 @@ def _spawned(workstream: str, **kw: Any) -> tuple[str, str]:
 
 def _record_done(card_id: str, **meta: Any) -> None:
     """Complete ``card_id`` with the whole duplicate record."""
+    from tests._repo_fixtures import handoff_build
+    handoff_build(card_id, {**RECORD, **meta})
     with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
         conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (card_id,))
         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) VALUES "
@@ -65,11 +85,17 @@ def _record_done(card_id: str, **meta: Any) -> None:
 
 def _reviewed(*findings: dict[str, Any]) -> None:
     """The delivery Build and its Code Check, which rejected it for ``findings`` or passed it; its Change is merged."""
-    _seed([DELIVERY, ("t_v", "[verify:code] Delivery", WS, "done", {
-        "repo": REPO, "pr_number": 5, "head_sha": SHA, "verdict": "reject" if findings else "pass",
-        "findings": list(findings)})])
+    _seed([("t_delivery", "[build] Delivery", WS, "done", {"repo": REPO, "pr_number": 5, "head_sha": SHA})])
     with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
-        conn.execute("UPDATE tasks SET skills = ? WHERE id = 't_v'", (json.dumps(["factonio:verify-code"]),))
+        conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at) "
+                     "VALUES ('t_v', '[verify:code] Delivery', 'factonio', 'done', ?, ?, 101)",
+                     (WS, json.dumps(["factonio:verify-code"])))
+        meta = dict(repo=REPO, pr_number=5, head_sha=SHA, verdict="reject" if findings else "pass", findings=list(findings))
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                     "VALUES ('t_v', 'factonio', 'completed', 101, 102, 'completed', ?)", (json.dumps(meta),))
+    from tests._repo_fixtures import seed_review
+    seed_review(WS, {"code": "t_v", "behavior": "t_behavior"}, repository=REPO, change=5, head=SHA, build="t_delivery",
+                verdicts={"code": "reject" if findings else "pass", "behavior": "pass"}, findings={"code": list(findings)})
     _merged(5)
 
 
@@ -93,15 +119,15 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             again = client.post(endpoint, json={"confirmed": True})
             self.assertIs(again.json()["already_done"], True)
             self.assertEqual(again.json()["decision_id"], response.json()["decision_id"])
-            row, = _rows("close_workstream", WS)
-            self.assertEqual(row["evidence"]["card_ids"], ["t_delivery", "t_side"])
+            row, = _done(WS)
+            self.assertEqual(row.data["card_ids"], ["t_delivery", "t_side"])
 
     def _refused(self, client: Any, units: list[str], live: Optional[list[str]] = None, workstream: str = WS) -> None:
         res = client.post(f"{API}/workstreams/{workstream}/done", json={"confirmed": True})
         self.assertEqual(res.status_code, 409, res.text)
         detail = res.json()["detail"]
         self.assertEqual((detail["open_unit_keys"], detail["live_card_ids"]), (units, live or []))
-        self.assertEqual(_rows("close_workstream", workstream), [])
+        self.assertEqual(_done(workstream), [])
 
     def test_anything_short_of_one_complete_record_refuses(self) -> None:
         side = ["card:t_side"]
@@ -129,9 +155,14 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             "unusable own Change": ({**RECORD, "pr_number": "none"}, side),
             "unusable own URL": ({**RECORD, "published_pr": ""}, side),
             "partial branch handoff": ({**RECORD, "branch": "fix/types"}, side),
-            "lost Change": ({**RECORD, "repo": REPO, "pr_number": 9}, ["pr:acme/svc#9"]),
-            "unpublished branch": ({**RECORD, "branch": "fix/types", "head_sha": SHA}, ["local:fix/types"]),
+            # No delivery receipt for this target: a run cannot turn a missing handoff into a Change.
+            "lost Change": ({**RECORD, "repo": REPO, "pr_number": 9}, side),
+            "unpublished branch": ({**RECORD, "branch": "fix/types", "head_sha": SHA}, side),
         }
+        from factonio.metrics.workstream_closure import records_duplicate
+        for name, (meta, _) in metas.items():
+            if isinstance(meta, dict):
+                self.assertFalse(records_duplicate(meta), name)
         cases: dict[str, tuple[list[Run], dict[str, Any], list[str]]] = {
             **{name: ([_completed(meta)], {}, units) for name, (meta, units) in metas.items()},
             "no run": ([], {}, side),
@@ -139,8 +170,7 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             "unproven completion then record": ([_completed({}), _completed(RECORD)], {}, side),
             "earlier branch handoff": ([("blocked", 101, {"branch": "fix/types"}), _completed(RECORD)], {}, side),
             "earlier opened PR": ([("crashed", 101, {"pr_opened": True}), _completed(RECORD)], {}, side),
-            "earlier Change": ([("blocked", 101, {"repo": REPO, "pr_number": 9}), _completed(RECORD)], {},
-                               ["pr:acme/svc#9"]),
+            "earlier Change": ([("blocked", 101, {"repo": REPO, "pr_number": 9}), _completed(RECORD)], {}, side),
             "run still open": ([("completed", None, RECORD)], {}, side),
             "earlier run still open": ([("crashed", None, {}), _completed(RECORD)], {}, side),
             "run not completed": ([("blocked", 101, RECORD)], {}, side),
@@ -168,6 +198,8 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             # Only the fixture's record made the difference: an interrupted first run and full revisions are fine.
             _side(("crashed", 100, None), _completed({**RECORD, "fix_commit": SHA, "verified_at": f"main {SHA}",
                                                      "checks_run": ["mypy"]}), body="Check the types.\n")
+            _duplicate()
+            _request("feature")  # The single landing would complete a quick request.
             self.assertNotEqual(_status(client)[0], "done")  # never closed automatically
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
@@ -176,13 +208,14 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
         with _home():
             _seed([DELIVERY, ("t_side", "[build] Check types", WS, "done", None)])
             _merged(5)
+            _duplicate()
             _side(_completed(RECORD), result=f"Opened {REPO}#9")
             res = _client().post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
-            row, = _rows("close_workstream", WS)
-            self.assertEqual({u["key"]: u["state"] for u in row["evidence"]["units"]},
+            row, = _done(WS)
+            self.assertEqual({u["key"]: u["state"] for u in row.data["units"]},
                              {"pr:acme/svc#5": "merged", "card:t_side": "unknown"})
-            self.assertNotIn(f"{REPO}#9", json.dumps(row["evidence"]))
+            self.assertNotIn(f"{REPO}#9", json.dumps(row.data))
 
     def test_a_generated_retry_that_owes_a_correction_is_not_excused(self) -> None:
         with _home():
@@ -190,6 +223,9 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             retry, header = _spawned(WS)
             self.assertIn("\n- Mandatory findings: `t_v#1`\n", header)
             _record_done(retry, corrections=[{"finding_ids": ["t_v#1"], "scope": "s", "proof": "p"}])
+            self._refused(_client(), [f"card:{retry}"])
+            with contextlib.closing(sqlite3.connect(_board())) as db, db:
+                self.assertEqual(db.execute("UPDATE tasks SET body = '' WHERE id = ?", (retry,)).rowcount, 1)
             self._refused(_client(), [f"card:{retry}"])
 
     def test_a_later_generated_build_that_owes_nothing_is_excused(self) -> None:
@@ -200,7 +236,7 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _record_done(later)
             res = _client().post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
-            self.assertEqual(len(_rows("close_workstream", WS)), 1)
+            self.assertEqual(len(_done(WS)), 1)
 
     def test_every_generated_header_line_is_delivery_work_or_known_neutral(self) -> None:
         """Each line real Builds are generated with, alone on the side Card: a new stamp must be classified here."""
@@ -209,34 +245,33 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
         with isolated_hermes_home() as home:
             ledger._register(home, max_retries=1)
             limit.at_limit(unit=None)
+            from tests._repo_fixtures import record_board
+            record_board(_board(), limit.WS, REPO)
             tools = limit._tools()
             assessed = limit._call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=limit.WS, title="Again",
                                         body="Fix")["retry_limit"]["assessment_task_id"]
             limit._complete(assessed, limit._full_fix(assessed))
-            code, out = _run_cli("retry-decision", REPO, "--workstream", limit.WS, "--assessment", assessed,
-                                 "--choice", "complete_fix", "--why", "owner says", "--confirm", "--json")
-            self.assertEqual(code, 0, out)
-            retry, header = _spawned(limit.WS)
-            _record_done(retry)
+            from factonio.verification.panel_parts.stamps import card_header_block
+            started = limit._answer(assessed, "complete_fix")
+            self.assertFalse(started["replayed"])
+            retry = started["task_id"]
+            header = card_header_block(limit._cards()[retry]["body"])
+            from factonio.verification.review_correction import parse_mandatory_findings
+            owed = parse_mandatory_findings(header)
+            self.assertTrue(owed)
+            _record_done(retry, corrections=[{"finding_ids": owed, "scope": "s", "proof": "p"}])
             _merged(7, limit.WS)
             self._refused(_client(), [f"card:{retry}"], workstream=limit.WS)
         with _home():
             _seed([DELIVERY, ("t_side", "[build] Check types", WS, "done", None)])
             _merged(5)
             header += _spawned("acme-svc-other", unit="types", base_branch="feat/parent", stack_parent_pr=4)[1]
-            client, refused = _client(), set()
+            _duplicate()
+            client = _client()
             for line in dict.fromkeys(line for line in header.split("\n") if line.startswith("- ")):
                 _side(_completed(RECORD), body=f"## Factonio Build Card\n{line}\n")
                 res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
-                label = line[2:].partition(":")[0]
-                if res.status_code == 409:
-                    refused.add(label)
-                else:
-                    self.assertEqual(res.status_code, 200, res.text)
-                    self.assertIn(label, {"Repository", "Workstream", "Specification", "Default branch",
-                                          "Publish policy", "Max retries"})
-            self.assertEqual(refused, {"Unit", "Mandatory findings", "Prior finding sources", "Retry decision",
-                                       "Target base branch", "Stack parent Change"})
+                self.assertEqual(res.status_code, 200, res.text)  # later stamps cannot create a debt
 
     def test_a_shared_fallback_unit_is_not_excused(self) -> None:
         with _home():
@@ -245,7 +280,8 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _merged(5)
             with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
                 conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_side', 't_next')")
-            self._refused(_client(), ["card:t_side"])
+            # A link added on the board cannot transfer the follow-up's debt to a finished duplicate.
+            self._refused(_client(), ["card:t_next"])
 
     def test_only_the_genuine_unsettled_unit_blocks_beside_a_duplicate(self) -> None:
         with _home():
@@ -263,15 +299,17 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 2}), DELIVERY,
                    ("t_side", "[build] Check types", WS, "done", RECORD)])
             _merged(5)
+            from tests._repo_fixtures import definition, seed_plan
+            seed_plan(WS, definition("a", "b"), repository=REPO, card="t_plan")
             client = _client()
             self.assertNotEqual(_status(client)[0], "done")  # one merge of two planned: no credit for the side Card
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
-            row, = _rows("close_workstream", WS)
-            self.assertEqual({u["key"]: u["state"] for u in row["evidence"]["units"]},
+            row, = _done(WS)
+            self.assertEqual({u["key"]: u["state"] for u in row.data["units"]},
                              {"pr:acme/svc#5": "merged", "card:t_side": "unknown"})
             self.assertEqual(_status(client), ("done", None))
-            spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
+            spawn_build_card(REPO, WS, "Late", "Late unit", unit="b", allow_closed_workstream=True)
             self.assertNotEqual(_status(client)[0], "done")
 
 

@@ -20,8 +20,27 @@ from tests._env import isolated_hermes_home
 def _no_raw_open() -> contextlib.ExitStack:
     """Fail the test if validation opens any file outside SQLite: closing such a descriptor drops SQLite's locks."""
     stack = contextlib.ExitStack()
-    for target in ("os.open", "builtins.open", "io.open"):
-        stack.enter_context(mock.patch(target, side_effect=AssertionError(f"{target} during store validation")))
+    from factonio import ledger
+    import io
+    marker, original, wrap = ledger.ledger_path().with_suffix(".lock"), os.open, io.open
+    locks: set[int] = set()
+
+    def guarded(path: Any, *args: Any, **kw: Any) -> int:
+        if Path(path) != marker:
+            raise AssertionError(f"raw open during validation: {path}")
+        fd = original(path, *args, **kw)
+        locks.add(fd)
+        return fd
+
+    def fdopen(fd: Any, *args: Any, **kw: Any) -> Any:
+        if fd not in locks:
+            raise AssertionError(f"io.open during validation: {fd}")
+        locks.remove(fd)
+        return wrap(fd, *args, **kw)
+
+    stack.enter_context(mock.patch("os.open", guarded))
+    stack.enter_context(mock.patch("io.open", fdopen))
+    stack.enter_context(mock.patch("builtins.open", side_effect=AssertionError("raw open during validation")))
     return stack
 
 
@@ -98,9 +117,19 @@ def _read_only(p: Path) -> None:
 class TestStoreHealthFiles(unittest.TestCase):
     @contextlib.contextmanager
     def _stores(self) -> Iterator[dict[str, tuple[Path, Callable[[], Optional[str]]]]]:
-        from factonio import trail
+        from factonio import ledger
         from factonio.foundation.store_kanban import BoardUnavailable, board_health
-        from factonio.trail.store import trail_health
+
+        def check_ledger(probe: bool = False) -> Optional[str]:
+            try:
+                if probe:
+                    with ledger.held_history("factory"):
+                        pass
+                else:
+                    ledger.store.require_ready()
+            except ledger.LedgerUnavailable as exc:
+                return str(exc)
+            return None
 
         def board() -> Optional[str]:
             try:
@@ -111,11 +140,14 @@ class TestStoreHealthFiles(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home, \
                 mock.patch.dict(os.environ, {"HERMES_KANBAN_BUSY_TIMEOUT_MS": "100"}), \
-                mock.patch.object(trail, "_BUSY_TIMEOUT_MS", 100):
-            path = trail.trail_db_path()
+                mock.patch.object(ledger.store, "_WAIT", 0.1):
+            path = ledger.ledger_path()
+            # The first-use Card check reads the board read-only. Let SQLite retire its idle WAL.
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             yield {"kanban.db": (home / "kanban.db", board),
-                   "trail.db": (path, lambda: trail_health(path, write_probe=False)),
-                   "trail.db+probe": (path, lambda: trail_health(path))}
+                   "ledger.db": (path, check_ledger),
+                   "ledger.db+probe": (path, lambda: check_ledger(True))}
 
     def _snapshot(self, path: Path) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -140,15 +172,14 @@ class TestStoreHealthFiles(unittest.TestCase):
             for name, (path, check) in stores.items():
                 with self.subTest(store=name), contextlib.closing(sqlite3.connect(path)) as writer:
                     writer.execute("PRAGMA journal_mode=WAL")
-                    writer.execute("CREATE TABLE IF NOT EXISTS probe(x)")
-                    writer.commit()
-                    writer.execute("BEGIN")
+                    writer.execute("BEGIN IMMEDIATE")
+                    writer.execute("CREATE TABLE probe(x)")
                     writer.execute("INSERT INTO probe VALUES (1)")
                     shm = os.stat(f"{path}-shm")
                     with _no_raw_open():
                         problem = check()
                     # the board's own write probe finds the live writer's lock: busy, never healthy
-                    if name in ("kanban.db", "trail.db+probe"):
+                    if name in ("kanban.db", "ledger.db+probe"):
                         self.assertIsNotNone(problem)
                     else:
                         self.assertIsNone(problem)
@@ -233,23 +264,24 @@ class TestStoreHealthFiles(unittest.TestCase):
                     saved = path.read_bytes()
                     path.write_bytes(b"")
                     with _no_raw_open():
-                        self.assertIn("uninitialized", str(check()))
+                        self.assertIn("uninitialized" if name == "kanban.db" else "ledger is empty", str(check()))
                     path.unlink()
                     with _no_raw_open():
                         self.assertIn("missing", str(check()))
                     self.assertFalse(os.path.lexists(path))
                     path.write_bytes(saved)
+                    path.chmod(0o600)
 
 
 class TestNamedStatusOnALinkedSidecar(unittest.TestCase):
     def test_status_reports_unknown_naming_the_store_and_repairs_nothing(self) -> None:
-        from factonio import trail
+        from factonio import ledger
         from tests.test_workstream_pause import WS
         from tests.test_workstream_pause_stores import _cli, _workstream
 
-        for store in ("kanban.db", "trail.db"):
+        for store in ("kanban.db", "ledger.db"):
             with self.subTest(store=store), _workstream() as ctx:
-                path = ctx["home"] / "kanban.db" if store == "kanban.db" else trail.trail_db_path()
+                path = ctx["home"] / "kanban.db" if store == "kanban.db" else ledger.ledger_path()
                 self.assertEqual(_cli("status", "--workstream", WS)["paused"], False)
                 sidecar = Path(f"{path}-journal")
                 _link_to_copy(sidecar)

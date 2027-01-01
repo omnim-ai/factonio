@@ -120,8 +120,6 @@ if TYPE_CHECKING:
         walk_scenarios as walk_scenarios,
     )
     from .mechanical_verify import (
-        build_checkout as build_checkout,
-        guarded_setup as guarded_setup,
         run_mechanical_verify_local as run_mechanical_verify_local,
         scenario_inventory as scenario_inventory,
     )
@@ -146,7 +144,6 @@ if TYPE_CHECKING:
     from .gaps import gap_report as gap_report
     from .approval import (
         HarnessApprovalError as HarnessApprovalError,
-        approve_harness as approve_harness,
         compute_harness_command_digest as compute_harness_command_digest,
         enforce_harness_approval as enforce_harness_approval,
         evaluate_approval_match as evaluate_approval_match,
@@ -185,14 +182,10 @@ if TYPE_CHECKING:
     from .runtime import (
         CACHE_SLOTS as CACHE_SLOTS,
         INUSE_LOCK as INUSE_LOCK,
+        SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
         cache_root_path as cache_root_path,
         effective_stack_metadata as effective_stack_metadata,
-        execution_approval_kwargs as execution_approval_kwargs,
-        git_common_dir as git_common_dir,
-        open_runner_session as open_runner_session,
-        snapshot_cache_env as snapshot_cache_env,
         fchmod_nofollow as fchmod_nofollow,
-        SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
         minimal_subprocess_env as minimal_subprocess_env,
         run_git as run_git,
     )
@@ -258,8 +251,7 @@ else:
         "_parse_md_hooks=parse_md_hooks",
         ".runtime": "discover_harness harness_env harness_setup resolve_cache_env resolve_parallel_hooks "
         "run_harness_hooks run_setup_steps show_harness summarize_harness_readonly summarize_hook_results CACHE_SLOTS "
-        "execution_approval_kwargs git_common_dir open_runner_session "
-        "snapshot_cache_env INUSE_LOCK cache_root_path effective_stack_metadata fchmod_nofollow SUBPROCESS_ENV_ALLOWLIST "
+        "INUSE_LOCK cache_root_path effective_stack_metadata fchmod_nofollow SUBPROCESS_ENV_ALLOWLIST "
         "minimal_subprocess_env run_git _runtime= _changed_files=changed_files _git_ro=git_ro_default "
         "_list_repo_files=list_repo_files _run_command=run_command_default _run_doctor=run_doctor_default "
         "_snapshot_tree=snapshot_tree _walk_files=walk_files",
@@ -275,14 +267,14 @@ else:
         ".check": "check_harness list_journeys",
         ".mechanical_checks": "MECHANICAL_CHECKS_MAX_ENTRIES remove_temp_dir resolve_holdout_scope "
         "run_mechanical_checks walk_scenarios _mechanical_checks= _remove_temp_dir=remove_temp_dir",
-        ".mechanical_verify": "run_mechanical_verify_local scenario_inventory build_checkout guarded_setup",
+        ".mechanical_verify": "run_mechanical_verify_local scenario_inventory",
         ".prove": "bootstrap_verify_harness migrate_harness prove_probe_sensitivity prove_red_before_green "
         "scaffold_arch_starter scaffold_structure_starter scaffold_formal_starter scaffold_flag_starter "
         "scaffold_o11y_starter verify_formal_model verify_formal_trace _prove= "
         "_ARCHITECTURE_TEMPLATE=ARCHITECTURE_TEMPLATE _toolchain_prober=toolchain_prober",
         ".audit": "audit_harness classify_harness_drift",
         ".gaps": "gap_report",
-        ".approval": "HarnessApprovalError approve_harness compute_harness_command_digest enforce_harness_approval "
+        ".approval": "HarnessApprovalError compute_harness_command_digest enforce_harness_approval "
         "evaluate_approval_match extract_harness_commands get_harness_approval_status read_harness_at_ref "
         "require_harness_approved resolve_approval_key",
         ".reports": "canonical_report evaluate_report report_loosening",

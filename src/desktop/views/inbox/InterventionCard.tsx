@@ -7,24 +7,22 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
-import { ANSWER_ACTIONS, actionId, useActionExecutor } from '../../api/actions'
+import { actionId, useActionExecutor } from '../../api/actions'
 import { onPage, useCarried } from '../../api/carried'
 import type { Settled } from '../../api/settlement'
-import { answerActions, useCurrentItem } from '../../api/workerAnswer'
-import { laneOf } from '../../api/lanes'
+import { hasFollowUp, laneOf } from '../../api/lanes'
 import { useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
 import { marked } from '../../components/Marked'
 import { plural } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, InterventionConditionV2, InterventionResponseV2, InterventionV2, TaxonomyResponse } from '../../types/api.generated'
+import { DecisionCard, questionId } from '../directives/DecisionCard'
 import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
 import { itemSig, useDiscs, useSnapshot } from './snapshot'
 import type { CardSnapshot, DetailState } from './snapshot'
-import { RejectionChoice, isDismissed, pairOf, rejectionChoice } from './RejectionChoice'
 import { FileName, Tone, createdAgo } from './text'
-import { WorkerAnswer } from './WorkerAnswer'
 import type { Keep } from '../../components/Disclosure'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
@@ -220,17 +218,15 @@ function Decision({ iv, slot }: { iv: InterventionV2; slot: DecisionSlot | undef
   </>
 }
 
-interface ActsProps { ctx: PluginContext; actions: readonly ActionV2[]; fill: boolean; onDone: (result: unknown) => void; compact: boolean; target: string; focus: unknown }
+interface ActsProps { ctx: PluginContext; actions: readonly ActionV2[]; fill: boolean; onDone: (result: unknown) => void; compact: boolean; item: InboxItemV2; focus: unknown }
 
 /** The served actions (`Check again`, a gate's action); with `fill` the first is the card's one filled button;
- * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. An answer is
- * sent only beside its option (`WorkerAnswer`). */
-function ServedActions({ ctx, actions: served, fill, onDone, compact, target, focus }: ActsProps) {
-  const actions = served.filter(a => !ANSWER_ACTIONS.has(a.kind))
+ * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. */
+function ServedActions({ ctx, actions, fill, onDone, compact, item, focus }: ActsProps) {
   if (actions.length === 0) return null
   return <div className="fc2-item-act" data-part="actions" data-emphasis={fill ? 'primary' : undefined}>
     {actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} onDone={onDone} explain density={compact ? 'compact' : 'regular'}
-      target={compact ? target : undefined} focus={i === 0 ? focus : undefined} />)}
+      topic={item.kind} target={compact ? item.title : undefined} focus={i === 0 ? focus : undefined} />)}
   </div>
 }
 
@@ -303,7 +299,7 @@ function Lead({ iv, detail, openComments }: { iv: InterventionV2 | null; detail:
 /** A quiet lane's reason (Maintenance: its served `lane_reason`; Being handled: its sentence). */
 function QuietReason({ item }: { item: InboxItemV2 }) {
   const lane = laneOf(item)
-  if (lane === 'needs_you' || isDismissed(item)) return null  // a dismissal's stamp sits beside its undo
+  if (lane === 'needs_you') return null
   return <p className="fc2-lane-reason">
     {lane === 'maintenance' ? <Tone key="g" tone="muted" kind="dash" label="Maintenance" /> : <Tone key="g" tone="muted" kind="ring" label="Being handled" />}
     <span key="t">{marked(item.lane_reason || item.sentence)}</span>
@@ -360,18 +356,13 @@ function Loaded({ item, detail, disc, label }: { item: InboxItemV2; detail: Read
 function emphasis(item: InboxItemV2, actions: readonly ActionV2[]) {
   const needs = laneOf(item) === 'needs_you'
   const cleared = ivOf(item)?.condition?.check === 'cleared'
-  // A rejection's choice and its Countersign are equals: neither is filled.
-  return { cleared, acts: needs && !cleared && rejectionChoice(item) === null, drafts: needs && (cleared || actions.length === 0) }
+  return { cleared, acts: needs && !cleared, drafts: needs && (cleared || actions.length === 0) }
 }
 
-/** Whether the served sentence is said here: a rejection with an open choice says that choice's effect instead. */
-const saysSentence = (item: InboxItemV2) => laneOf(item) === 'needs_you' && rejectionChoice(item) === null
+const saysSentence = (item: InboxItemV2) => laneOf(item) === 'needs_you'
 
-/** A gate's served context, a rejection's under its review and round. */
 function GateContext({ item }: { item: InboxItemV2 }) {
-  const review = rejectionChoice(item)?.review
   return <>
-    {review === undefined ? null : <p key="r" className="fc2-item-context fc2-item-review" data-part="review">{marked(review)}</p>}
     {item.context === null ? null : <p key="ctx" className="fc2-item-context">{marked(item.context)}</p>}
   </>
 }
@@ -401,8 +392,7 @@ const offersDrafts = (item: InboxItemV2, compact: boolean) => {
   return lane !== 'handled' && (!compact || lane === 'needs_you') && responsesOf(item).length > 0
 }
 
-/** Whether the owner answers this question in the card itself: its served answer (or resume) actions, enabled or not. */
-const answerable = (item: InboxItemV2) => ivOf(item)?.provenance === 'structured' && ivOf(item)?.type === 'decision' && answerActions(item).length > 0
+const answerable = (item: InboxItemV2) => item.kind === 'reply_blocked' && (questionId(item) != null || item.intervention?.answer != null)
 
 /** Which control of an opened card a sidebar reveal focuses: its first draft button, else its first action (else
  * none: the row's head takes it). */
@@ -416,29 +406,31 @@ type RespondProps = Omit<BodyProps, 'detail' | 'slot'>
 
 /** The actions and draft buttons, in order (a cleared blocker's resume draft first); the sidebar has no filled button
  * and a reveal's `focus` goes to `revealControl`'s pick. */
-function Respond({ ctx, item, actions, compact, onDone, focus, own }: RespondProps) {
+function Respond({ ctx, item, actions, compact, onDone, focus }: RespondProps) {
   const fill = emphasis(item, actions)
   const takes = revealControl(item, actions, compact)
-  const [pair, rest] = pairOf(item, laneOf(item) === 'handled' ? [] : actions)
-  const acts = <ServedActions key="acts" ctx={ctx} actions={pair} fill={fill.acts && !compact} onDone={onDone} compact={compact}
-    target={item.title} focus={takes === 'action' ? focus : undefined} />
+  const acts = <ServedActions key="acts" ctx={ctx} actions={laneOf(item) === 'handled' ? [] : actions} fill={fill.acts && !compact} onDone={onDone} compact={compact}
+    item={item} focus={takes === 'action' ? focus : undefined} />
   const drafts = offersDrafts(item, compact)
     ? <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} focus={takes === 'draft' ? focus : undefined} />
     : null
-  const choice = own ? <RejectionChoice key="acts" ctx={ctx} item={item} compact={compact}>{acts}</RejectionChoice> : acts
-  const others = <ServedActions key="rest" ctx={ctx} actions={rest} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
-  return fill.cleared ? [drafts, choice, others] : [choice, others, drafts]
+  return fill.cleared ? [drafts, acts] : [acts, drafts]
 }
 
 /** An answerable question: the goal it serves and why it is asked now, the answers, then any other served action. */
-function AnswerBody({ ctx, item, iv, actions, compact, onDone }: { iv: InterventionV2 } & Pick<BodyProps, 'ctx' | 'item' | 'actions' | 'compact' | 'onDone'>) {
+function AnswerBody({ ctx, item, iv, compact, own, actions, onDone }: { iv: InterventionV2 } & Omit<BodyProps, 'detail' | 'slot'>) {
+  const question = questionId(item)
+  const others = actions.filter(a => a.kind !== 'decide' || a.pins['question'] !== question)
   return <>
     <div key="work" className="fc2-wa-work" data-part="work">
       {iv.goal == null ? null : <p key="g" data-part="goal">{marked(`Goal: ${iv.goal}`)}</p>}
-      {iv.why === null ? null : <p key="w" data-part="why" data-by="worker">{marked(iv.why)}</p>}
+      {iv.why ? <p key="why" className="fc2-iv-text">{marked(iv.why)}</p> : null}
     </div>
-    <WorkerAnswer key="answer" ctx={ctx} item={item} />
-    <ServedActions key="acts" ctx={ctx} actions={actions} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
+    {iv.answer ? <p key="saved" role="status">{marked(`Recorded answer: ${iv.answer.label}. ${item.sentence}`)}</p> : <>
+      <p key="effect" data-part="effect">{'Factonio records your answer, adds it as a comment and resumes only this Card when it can.'}</p>
+      <DecisionCard key="answer" ctx={ctx} question={question} place={compact ? 'rail' : 'page'} />
+    </>}
+    {own ? <ServedActions key="rest" ctx={ctx} actions={others} fill={false} onDone={onDone} compact={compact} item={item} focus={undefined} /> : null}
   </>
 }
 
@@ -498,12 +490,29 @@ const useChecked = (ctx: PluginContext, id: string, variant: Variant) =>
  * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
  * part renders from one snapshot (`useSnapshot`): the list's item, with the detail's supporting material only while
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
- * After an answer, the item read since stands in for whatever its own list still holds (`useCurrentItem`).
  */
-export function InterventionCard({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere, keep }: CardProps) {
+export function InterventionCard(props: CardProps) {
+  const { ctx, item, variant, focus } = props
+  if (item.kind !== 'decision' && item.kind !== 'merge_only_limit') return <Intervention {...props} />
+  const context = decisionContext(item, variant)
+  return <>
+    <QuietReason key="lane" item={item} />
+    {variant === 'rail' ? null : <p key="meta" className="fc2-iv-meta">{marked(['Decision', item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' · '))}</p>}
+    {context ? <p key="ctx" className="fc2-item-context fc2-iv-pre">{marked(context, true)}</p> : null}
+    {item.needs_you || hasFollowUp(item)
+      ? <DecisionCard key="question" ctx={ctx} question={questionId(item)} place={variant ?? 'page'} focus={focus} keep={props.keep} /> : null}
+  </>
+}
+
+function decisionContext(item: InboxItemV2, variant: Variant | undefined) {
+  const reason = variant === 'rail' && item.needs_you ? item.reason : null
+  return item.context === reason || item.context === item.lane_reason ? null : item.context
+}
+
+function Intervention({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere, keep }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
   const executor = useActionExecutor(ctx)
-  const listed = useCurrentItem(ctx, given)
+  const listed = given
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
   const { fold, onFold } = useDiscs(ctx, listed.id, keep)

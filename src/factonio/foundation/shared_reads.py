@@ -1,15 +1,31 @@
-"""Read-only access to a SQLite store that leaves no ``-wal`` / ``-shm`` behind (stdlib only)."""
+"""Bounded store locks and read-only access that leaves no SQLite sidecars behind (stdlib only)."""
 
 from __future__ import annotations
 
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+
+def lock_store(fd: int, *, exclusive: bool, deadline: float) -> None:
+    """Lock a separate guard file until close. Never open SQLite's own files to lock them."""
+    import fcntl
+
+    while True:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise sqlite3.OperationalError("database is locked") from None
+            time.sleep(min(0.01, remaining))
 
 
 @dataclass

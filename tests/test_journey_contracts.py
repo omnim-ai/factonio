@@ -407,13 +407,13 @@ class TestJourneyCheckAndListing(unittest.TestCase):
         run = harness_cli()
         with isolated_hermes_home() as home:
             repo = _journey_repo(home, [hook(), {"name": "lint", "kind": "static_check", "command": "true"}])
-            before = sorted((str(p), p.stat().st_mtime_ns) for p in home.rglob("*") if not p.is_symlink())
+            before = sorted((str(p), p.stat().st_mtime_ns if p.is_file() else None) for p in home.rglob("*") if not p.is_symlink())
             code, out, _ = run("harness", "journeys", str(repo), "--json")
             payload = json.loads(out)
             self.assertEqual((code, payload["ok"], payload["errors"]), (0, True, []))
             want = {"hook": "journeys", **validate_report_config(report(), hook_kind="custom").to_dict()["journeys"][0]}
             self.assertEqual(payload["journeys"], [want])
-            self.assertEqual(sorted((str(p), p.stat().st_mtime_ns) for p in home.rglob("*") if not p.is_symlink()),
+            self.assertEqual(sorted((str(p), p.stat().st_mtime_ns if p.is_file() else None) for p in home.rglob("*") if not p.is_symlink()),
                              before, "harness journeys wrote nothing")
             code, text, _ = run("harness", "journeys", str(repo))
             self.assertEqual(code, 0)

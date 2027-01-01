@@ -59,7 +59,7 @@ def canonical_artifact_path(workstream: str, target: str, canonical: Any = None)
     """The file the judge writes: a Design judge's is in the ``design_dir`` its manifest's ``canonical`` names."""
     runs = runs_root() / safe_workstream(workstream)
     if target == "define":
-        return runs / "spec.md"
+        return runs / "definition.json"
     named = canonical.get("design_dir") if isinstance(canonical, dict) else None
     return (Path(named) if isinstance(named, str) and named else runs / "design") / "DESIGN.md"
 
@@ -67,7 +67,7 @@ def canonical_artifact_path(workstream: str, target: str, canonical: Any = None)
 def arena_canonical(workstream: str, canon_target: str, design_dir: Optional[Path] = None) -> dict[str, Any]:
     canonical: dict[str, Any] = {"spec_path": str(spec_file_path(workstream))}
     if canon_target == "define":
-        canonical["holdout_dir"] = str(holdout_dir_path(workstream))
+        return {"definition_path": str(run_data_dir(workstream) / "definition.json"), "holdout_dir": str(holdout_dir_path(workstream))}
     else:
         canonical["design_dir"] = str(design_dir or design_dir_path(workstream))
     return canonical
@@ -205,7 +205,8 @@ def candidate_state(
     status = str(task["status"]) if task else "missing"
     extra: dict[str, Any] = {}
     if target == "define":
-        artifact = file_info(Path(str(c.get("spec_path") or Path(str(c.get("dir"))) / "spec.md")))
+        path = c.get("definition_path")
+        artifact: dict[str, Any] = file_info(Path(path)) if path else {"exists": False, "size_bytes": 0, "path": ""}
         if include_paths:
             extra["holdout_files"] = _count_files(Path(str(c.get("holdout_dir") or Path(str(c.get("dir"))) / "holdout")))
     else:

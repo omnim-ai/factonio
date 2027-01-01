@@ -45,7 +45,6 @@ if TYPE_CHECKING:
         single_line,
     )
     from ..foundation.git_cli import git_err, parse_status_z, run_gh, run_git
-    from ..metrics import capture_metrics_snapshot
     from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
     from ..foundation.validators import (
         OWNER_REPO_RE,
@@ -62,33 +61,25 @@ if TYPE_CHECKING:
     from .close_archive import archive_workstream, close_pr
     from .base_refresh import kick_base_refresh
     from .delivery_target import (
-        bind_live_branches, deliver_bound, inspect_bound, inspect_fork_change, publish_pr, require_push_target,
+        live_repair_head as live_repair_head, require_push_target,
         resolve_delivery_route,
     )
-    from .integration_fork import integration_view, resolve_integration_fork
+    from .publish_change import Publication as Publication, publish_pr
     from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
     from .git_ops import (
         assess_trunk_drift,
         compute_patch_id,
         ensure_worktrees_excluded,
+        read_remote_branch as read_remote_branch,
         seed_stacked_branch,
         verify_patch_continuity,
     )
     from .pr_gate import inspect_pr_gate, inspect_stack_gate
-    from .publish_merge import inspect_change_gate, land_change, merge_pr
-    from .countersign import (
-        COUNTERSIGN_OWNER_ONLY_ERROR,
-        CountersignConflictError,
-        CountersignForgeError,
-        CountersignOwnerOnlyError,
-        CountersignUnavailableError,
-        countersign_change,
-        countersign_specialists,
-        revoke_countersign,
-    )
+    from .publish_merge import FinishLand as FinishLand, Landing as Landing, inspect_change_gate, land_change, merge_pr
+    from . import rerun_evidence
+    specialist_rerun_evidence = rerun_evidence.rerun_evidence
     from .registry import (
         SPECIALIST_POLICY_OWNER_ONLY_ERROR,
-        OwnerOnlyFieldError,
         RegistryUnavailableError,
         RepoNotFoundError,
         SpecialistPolicyConflictError,
@@ -102,12 +93,13 @@ if TYPE_CHECKING:
     from .repo_fields import (
         AGENT_EDITABLE_REPO_FIELDS,
         EDITABLE_REPO_FIELDS,
-        INTEGRATION_FIELDS,
         OWNER_ONLY_REPO_FIELDS,
         owner_only_fields_error,
     )
     from .repo_github import inspect_github_repo
     from .rebase_only import rebase_change
+    from . import moves
+    reconcile_move = moves.reconcile
     from .restack import inspect_pr_patch_id, restack_pr, restack_stack
     from .worktrees import audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
 
@@ -133,7 +125,6 @@ else:
         "..config.config": "DESIGN_APPROVAL_POLICIES DESIGN_PROVIDERS MERGE_POLICIES PUBLISH_POLICIES RIGOR_LEVELS "
         "get_repo list_repos load_settings repos_store_lock resolve_publish_policy save_settings single_line",
         "..foundation.git_cli": "git_err parse_status_z run_gh run_git",
-        "..metrics": "capture_metrics_snapshot",
         "..foundation.store_kanban": "open_kanban_ro resolve_kanban_db_path",
         "..foundation.validators": "OWNER_REPO_RE normalize_repo require_clean_str validate_branch_field "
         "validate_default_branch validate_full_sha validate_git_ref_name validate_pr_number "
@@ -141,27 +132,25 @@ else:
         "..foundation.vocabulary": "INACTIVE_CARD_STATUSES WORKTREE_BUCKETS scrub_loosening_hints",
         ".close_archive": "archive_workstream close_pr",
         ".base_refresh": "kick_base_refresh",
-        ".delivery_target": "bind_live_branches deliver_bound inspect_bound inspect_fork_change publish_pr "
-        "require_push_target resolve_delivery_route",
+        ".delivery_target": "live_repair_head require_push_target resolve_delivery_route",
+        ".publish_change": "publish_pr Publication",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
-        ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
+        ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded read_remote_branch seed_stacked_branch "
         "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
-        ".integration_fork": "integration_view resolve_integration_fork",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
-        ".publish_merge": "inspect_change_gate land_change merge_pr",
-        ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
-        "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "
-        "revoke_countersign",
-        ".registry": "SPECIALIST_POLICY_OWNER_ONLY_ERROR OwnerOnlyFieldError RegistryUnavailableError "
+        ".publish_merge": "inspect_change_gate land_change merge_pr Landing FinishLand",
+        ".rerun_evidence": "specialist_rerun_evidence=rerun_evidence",
+        ".registry": "SPECIALIST_POLICY_OWNER_ONLY_ERROR RegistryUnavailableError "
         "RepoNotFoundError SpecialistPolicyConflictError "
         "SpecialistPolicyOwnerOnlyError SpecialistPolicyUnavailableError add_repo remove_repo update_repo "
         "write_specialist_policy",
-        ".repo_fields": "AGENT_EDITABLE_REPO_FIELDS EDITABLE_REPO_FIELDS INTEGRATION_FIELDS OWNER_ONLY_REPO_FIELDS "
+        ".repo_fields": "AGENT_EDITABLE_REPO_FIELDS EDITABLE_REPO_FIELDS OWNER_ONLY_REPO_FIELDS "
         "owner_only_fields_error _CLEARABLE_REPO_FIELDS=CLEARABLE_REPO_FIELDS "
         "_validate_publish_policy=validate_publish_policy",
         ".repo_github": "inspect_github_repo",
         ".rebase_only": "rebase_change",
+        ".moves": "reconcile_move=reconcile",
         ".restack": "inspect_pr_patch_id restack_pr restack_stack",
         ".worktrees": "audit_worktrees prune_safe_worktrees strip_regenerable_worktrees "
         "_dirty_inventory=dirty_inventory _guarded_cleanup=guarded_cleanup _branch_housekeeping=housekeep_branch "
@@ -169,25 +158,12 @@ else:
     })
 
 __all__ = [
-    "COUNTERSIGN_OWNER_ONLY_ERROR",
-    "CountersignConflictError",
-    "CountersignForgeError",
-    "CountersignOwnerOnlyError",
-    "CountersignUnavailableError",
-    "countersign_change",
-    "countersign_specialists",
-    "revoke_countersign",
     "AGENT_EDITABLE_REPO_FIELDS",
     "EDITABLE_REPO_FIELDS",
-    "INTEGRATION_FIELDS",
     "OWNER_ONLY_REPO_FIELDS",
-    "integration_view",
-    "bind_live_branches",
     "require_push_target",
     "resolve_delivery_route",
-    "resolve_integration_fork",
     "WORKTREE_BUCKETS",
-    "OwnerOnlyFieldError",
     "RegistryUnavailableError",
     "RepoNotFoundError",
     "SPECIALIST_POLICY_OWNER_ONLY_ERROR",
@@ -201,11 +177,8 @@ __all__ = [
     "audit_worktrees",
     "close_pr",
     "compute_patch_id",
-    "deliver_bound",
     "ensure_worktrees_excluded",
-    "inspect_bound",
     "inspect_change_gate",
-    "inspect_fork_change",
     "inspect_github_repo",
     "inspect_pr_gate",
     "inspect_pr_patch_id",
@@ -236,7 +209,6 @@ __all__ = [
     "OWNER_REPO_RE",
     "PUBLISH_POLICIES",
     "RIGOR_LEVELS",
-    "capture_metrics_snapshot",
     "get_repo",
     "git_err",
     "list_repos",
@@ -257,5 +229,3 @@ __all__ = [
     "validate_git_ref_name",
     "validate_pr_number",
 ]
-
-

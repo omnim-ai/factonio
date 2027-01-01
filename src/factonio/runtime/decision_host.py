@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 import sqlite3
 import sys
 from dataclasses import dataclass
@@ -31,10 +30,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import ancestor_environs, in_worker_context
-from ..foundation.validators import validate_idempotency_key
+from ..foundation.validators import valid_session, validate_idempotency_key
 from ..summaries import get_plugin_host, inject_session_notice
 from ..trail import decision_host as store
-from ..trail import scrub_public
+from ..trail import StateUnknown, scrub_public
 from ..verification.decision_host import (
     DESKTOP_TEST,
     HTTP_SURFACES,
@@ -72,7 +71,6 @@ PROBE_EFFECTS = {False: "Records your choice on the Decision Trail. No session i
                  True: ("Records your choice on the Decision Trail, then makes one attempt to queue a fixed notice for "
                         "the session named when the probe was opened (delivery is not guaranteed and is never "
                         "retried). Nothing else changes.")}
-_SESSION_KEY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,255}\Z")
 class DecisionRefused(Exception):
     """A refused decision-host request: nothing was written. ``status`` follows the public error contract."""
 
@@ -162,7 +160,7 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-_UNREADABLE_STORE = (sqlite3.Error, OSError, RecursionError)  # the last: stored evidence nested too deeply to decode
+_UNREADABLE_STORE = (sqlite3.Error, OSError, RecursionError, StateUnknown)
 _UNAVAILABLE = "The Decision Trail is unavailable; nothing was recorded."
 _UNVERIFIED = "The Decision Trail could not be read, so this probe and any recorded choice could not be checked."
 _INCONSISTENT = ("The stored opening, reservation or receipt of this Desktop test is inconsistent, so the test cannot be "
@@ -171,12 +169,6 @@ _UNCHECKED = ("The Decision Trail is unavailable, so this choice could not be ch
               "submission of it may already be recorded. Check the probe's status before choosing again.")
 _UNRESERVED = ("The Decision Trail is unavailable, so this attempt could not be checked or reserved now; an earlier "
                "request may already have reserved it.")
-
-
-def _valid_session(driver_session: Optional[str]) -> bool:
-    """A well-formed key the Trail stores verbatim (a key its public scrub would rewrite could never be notified)."""
-    return driver_session is None or (bool(_SESSION_KEY_RE.fullmatch(driver_session))
-                                      and scrub_public(driver_session) == driver_session)
 
 
 def _probe_evidence(driver_session: Optional[str], expires: str) -> dict[str, Any]:
@@ -188,13 +180,13 @@ def _open(driver_session: Optional[str], desktop_test: bool, actor: str, surface
           now: Callable[[], datetime]) -> dict[str, Any]:
     if desktop_test and driver_session is not None:
         raise DecisionRefused(422, "invalid_request", "A Desktop test takes no session; nothing was recorded.")
-    if not _valid_session(driver_session):
+    if not valid_session(driver_session):
         raise DecisionRefused(422, "invalid_request", "The session key is malformed; nothing was recorded.")
     expires = (now() + PROBE_TTL).isoformat()
     try:
         row = store.open_probe(desktop_test_evidence(expires) if desktop_test else _probe_evidence(driver_session, expires),
                                actor=actor)
-    except (sqlite3.Error, OSError):
+    except _UNREADABLE_STORE:
         raise DecisionRefused(503, "store_unavailable", _UNAVAILABLE) from None
     probe_id = str(row["id"])
     return _view(_load(probe_id, _UNREAD_OPEN.format(probe_id=probe_id)), surface, now())
@@ -331,7 +323,7 @@ def result_text(probe_id: str, receipt: Mapping[str, Any]) -> str:
             "test; no action is needed.")
 
 
-def _keyed_route(key: str) -> Optional[str]:
+def keyed_route(key: str) -> Optional[str]:
     """``key`` when the host routes an injection by it, else ``None`` (no attempt; recorded not delivered). A classic
     CLI host queues every injection into its own REPL whatever key it names, and reports ``session_surface()``
     ``cli``; a host that cannot say is treated the same."""
@@ -345,7 +337,7 @@ def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> Optional[dict[str, Any]]
     key = probe.evidence.get("driver_session")
     if key is None:
         return None
-    accepted = inject_session_notice(lambda: _keyed_route(key), lambda: result_text(probe.id, receipt))
+    accepted = inject_session_notice(lambda: keyed_route(key), lambda: result_text(probe.id, receipt))
     with contextlib.suppress(sqlite3.Error, OSError):  # the choice stands; its outcome then reads unknown
         return store.record_continuation(probe.id, receipt, accepted=accepted)
     return None
@@ -398,7 +390,7 @@ def _finish(probe: _Probe, row: Mapping[str, Any], replayed: bool) -> Mapping[st
     outcome = None if replayed else _wake(probe, row)
     try:
         record = store.read_probe(probe.id)
-    except (sqlite3.Error, OSError):
+    except _UNREADABLE_STORE:
         record = None
     if record is None or record["choice"] is None:
         # The choice committed but the Trail could not be read back: answer from the commit itself, so a recorded
@@ -442,7 +434,7 @@ def reserve(probe_id: str, caller: Caller, *, version: str, digest: str, attempt
                                     still_current=_unchanged(probe))
     except store.ProbeChoiceConflict as exc:
         raise DecisionRefused(409, "conflict", str(exc)) from None
-    except (sqlite3.Error, OSError):
+    except _UNREADABLE_STORE:
         raise DecisionRefused(503, "store_unavailable", _UNRESERVED) from None
     held = _Probe({**probe.record, "reservations": [row]})
     # The snapshot of the commit itself: a later read could fail or find the test expired.

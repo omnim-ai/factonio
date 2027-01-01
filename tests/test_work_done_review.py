@@ -7,14 +7,14 @@ import contextlib
 import json
 import sqlite3
 import unittest
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import WORKER_ORIGINS, worker_origin
-from tests.test_v2_trail_ledger import _untype_workstreams
+from tests.test_v2_trail_ledger import _eid
 from tests.test_v2_workstreams import API, _client
+from tests._repo_fixtures import seed_plan
 from tests.test_work_active import DAG, _build, _entry, _insert, _item, _merge, _start, _store
 
 from factonio.config import config  # isort: skip
@@ -24,7 +24,6 @@ from factonio.projections import memo, pins, work, work_done  # isort: skip
 
 REVIEW, DONE = f"{API}/v2/work/done-review", f"{API}/v2/work/done"
 IN_WORKER = config.in_worker_context  # the real check: `_store` answers it for an owner
-LATER = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()  # one moment, after every row a writer adds: a later merge settles an escalation
 EMPTY = "No finished Workstream waits to be marked Done."
 
 
@@ -197,24 +196,23 @@ class TestReviewRoute(Route):
 
     def test_nothing_finished_or_a_part_unread_gives_no_review_and_says_why(self) -> None:
         with self.store() as home:
-            spec = home / "plugin-data" / "factonio" / "runs" / "ws-fin" / "spec.md"
-            spec.mkdir(parents=True)
+            spec = seed_plan("ws-fin", DAG)
+            saved = spec.rename(home / "saved.md")
             body = self.review()
             self.assertEqual((body["entries"], body["review"], body["disabled_reason"]), ([], None, work_done.PARTIAL_REASON))
-            spec.rmdir()
-            spec.write_text(DAG, encoding="utf-8")  # read, and not finished
+            saved.rename(spec)  # read, and not finished
             body = self.review()
             self.assertEqual((body["count"], body["review"], body["disabled_reason"]), (0, None, EMPTY))
-            spec.unlink()
+        with self.store():
             with mock.patch("factonio.summaries.store.open_summaries_ro", return_value=None), \
-                    mock.patch("factonio.trail.store.busy_timeout_ms", return_value=20):
+                    mock.patch("factonio.ledger.store._WAIT", 0.02):
                 from factonio import summaries
 
                 summaries.put_ready_sync("workstream_name", "ws-fin", {"title": "x"}, {"name": "Lantern"})
                 body = self.review()
                 self.assertEqual((body["count"], body["review"], body["disabled_reason"]), (1, None, work_done.PARTIAL_REASON))
             body = self.review()
-            self.assertEqual((body["entries"][0]["title"], body["disabled_reason"]), ("Lantern", None))
+            self.assertEqual((body["entries"][0]["title"], body["disabled_reason"]), ("ws-fin", None))
 
     def test_a_bad_query_and_an_unreadable_store_are_never_an_empty_review(self) -> None:
         with self.store() as home:
@@ -222,7 +220,7 @@ class TestReviewRoute(Route):
                 with self.subTest(url=url):
                     res = self.client.get(f"{REVIEW}?{url}")
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
-            for name in ("kanban.db", "plugin-data/factonio/trail.db"):
+            for name in ("kanban.db", "plugin-data/factonio/ledger.db"):
                 path = home / name
                 path.chmod(0)
                 try:
@@ -236,6 +234,7 @@ class TestReviewRoute(Route):
         from factonio import trail
 
         with self.store() as home:
+            _start("hid")
             trail.record_transition("start_workstream", workstream="hid", phase="build", why="Read holdout/kestrel.md first", result="spawned")
             _insert(home, "hid", [_build("t_h", 77)])
             _merge("hid", 77)
@@ -252,7 +251,7 @@ class TestWorker(Route):
         with self.store() as home:
             served = self.review()
             real = json.dumps({"review": served["review"], "entries": served["entries"], "confirmed": True}).encode()
-            stores = [home / "kanban.db", home / "plugin-data" / "factonio" / "trail.db"]
+            stores = [home / "kanban.db", home / "plugin-data" / "factonio" / "ledger.db"]
             before = [p.read_bytes() for p in stores]
             shell = _client()[0]._v2_writes
             for origin in WORKER_ORIGINS:
@@ -273,13 +272,14 @@ class TestWorker(Route):
                     self.assertEqual((body["count"], body["review"], body["disabled_reason"]), (1, None, work_done.WORKER_REASON))
 
 
-def _row(home: Path, name: str, workstream: Any, *, decision: str = "note", phase: str = "build", result: str = "", evidence: str = '{"note": "y"}',
-         supersedes: Optional[str] = None, count: int = 1) -> None:
-    """``count`` Decision Trail rows ``name``-0.. as stored, whatever a writer would refuse."""
-    with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
-        conn.executemany("INSERT INTO decisions(id, ts, workstream, repo_slug, phase, actor, decision, why, evidence_json, result, supersedes_id) "
-                         "VALUES (?, ?, ?, 'acme-api', ?, 'orchestrator', ?, 'w', ?, ?, ?)",
-                         [(f"{name}-{i}", LATER, workstream, phase, decision, evidence, result, supersedes) for i in range(count)])
+def _action(workstream: str, name: str, *, settles: Optional[str] = None) -> None:
+    from factonio import ledger
+
+    if settles:
+        event = ledger.New("action.settled", "system", {"outcome": "done"}, cause=_eid(settles), identity=_eid(name))
+    else:
+        event = ledger.New("action.requested", "system", {"kind": "audit_test"}, identity=_eid(name))
+    ledger.append(workstream, lambda _: [event])
 
 
 class TestOneWorkstreamsRead(Route):
@@ -292,16 +292,17 @@ class TestOneWorkstreamsRead(Route):
             _start(name)
             _insert(home, name, [_build(f"t_{name}", 400 + i)])
             _merge(name, 400 + i)
-        weak = {"decision": "approve", "phase": "verify"}  # no artifact: an open finding
-        _row(home, "own-open", "own", **weak)
-        _row(home, "own-escalated", "own", result="blocked")
-        _row(home, "settled-was", "settled", result="blocked")
-        _row(home, "settled-now", "settled", result="resolved")
-        _row(home, "elsewhere-was", "elsewhere", **weak)
-        _row(home, "elsewhere-fix", "own", supersedes="elsewhere-was-0")  # another Workstream's row closes it
-        _row(home, "corrected-was", "corrected", **weak)
-        _row(home, "corrected-fix", "corrected", supersedes="corrected-was-0", **weak)  # and has the finding itself
-        _row(home, "styled-was", "styled\x1b[0m", **weak)  # served as "styled"
+        with mock.patch("factonio.ledger.store.now_iso", return_value=vocabulary.now_iso()):
+            _action("own", "own-open")
+            _action("own", "own-escalated")
+        _action("settled", "settled-was")
+        _action("settled", "settled-now", settles="settled-was")
+        _action("elsewhere", "elsewhere-was")
+        _action("elsewhere", "elsewhere-fix", settles="elsewhere-was")
+        _action("corrected", "corrected-was")
+        _action("corrected", "corrected-now", settles="corrected-was")
+        _action("corrected", "corrected-fix")
+        _action("styled", "styled-was")
         memo.clear()
 
     def test_it_says_what_the_read_of_everything_says(self) -> None:
@@ -323,23 +324,23 @@ class TestOneWorkstreamsRead(Route):
                     with mock.patch.object(scope, "load_scope", whole):
                         self.assertEqual(one, api._reviewed.standing(name))
                     self.assertEqual(views, whole(name).views)  # its open audit rows and everything else it serves
-                    shown[name] = [a["id"] for v in views for a in v[1]["audit"] if not a["id"].startswith("d_")]  # a recorded start is one too
+                    shown[name] = [a["id"] for v in views for a in v[1]["audit"]]
             self.assertEqual({n: shown[n] for n in self.AUDITED}, {
-                "own": ["own-escalated-0", "own-open-0"], "settled": [], "elsewhere": [], "corrected": ["corrected-fix-0"], "styled": ["styled-was-0"], "clean": []})
+                "own": sorted((_eid("own-escalated"), _eid("own-open"))), "settled": [], "elsewhere": [],
+                "corrected": [_eid("corrected-fix")], "styled": [_eid("styled-was")], "clean": []})
             self.assertEqual({e["workstream"]: e["pin"] for e in self.review()["entries"]}, {
                 n: api._reviewed.standing(n).pin for n in (*self.AUDITED, "ws-fin")})
 
     def test_a_row_under_any_stored_name_leaves_each_read_as_the_read_of_everything(self) -> None:
         """The detail route, and the check of a target inside its write transaction, with one more such row each time."""
-        stored = (b"plain", b"\xff\x00bad", b"own", 7, 1.5, None, "", "OWN", " own", "own ", "own\x1b[0m", "ow\x00n")
+        stored = ("plain", "own-1", "OWN", "7", "1.5", "own.1", "own_1", "oWn", "own0", "own2", "own", "own")
         with self.store() as home:
-            _untype_workstreams()
             self.seed(home)
             api = _client()[0]
             load = api._projection_workstreams.load_scope
             for i, value in enumerate(stored):
-                _row(home, f"odd{i}", value, decision="approve", phase="verify")
-                _row(home, f"odd{i}-stopped", value, result="blocked")
+                _action(value, f"odd{i}")
+                _action(value, f"odd{i}-stopped")
                 memo.clear()
                 whole = {v[0]["workstream"]: v for v in load(None).views}
                 for name in ("own", "clean"):
@@ -349,14 +350,15 @@ class TestOneWorkstreamsRead(Route):
                         self.assertEqual(res.status_code, 200, res.text)
                         self.assertEqual(res.json()["audit_count"], len(whole[name][1]["audit"]))
                         self.assertEqual(load(only=name).views, [whole[name]])
-                        with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db", isolation_level=None)) as conn:
+                        with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "ledger.db", isolation_level=None)) as conn:
                             conn.row_factory = sqlite3.Row
                             conn.execute("BEGIN IMMEDIATE")
-                            self.assertIsNotNone(workstream_done._snapshot(name, home / "kanban.db", conn))
-                            self.assertEqual(api._reviewed.standing(name, trail_conn=conn).group, "finished")
+                            self.assertIsNotNone(workstream_done._snapshot(name, home / "kanban.db"))
+                            self.assertEqual(api._reviewed.standing(name).group, "finished")
                             conn.execute("ROLLBACK")
-            shown = {a["id"] for a in whole["own"][1]["audit"] if a["id"].startswith("odd")}
-            self.assertEqual(shown, {f"odd{i}{s}-0" for i in (10, 11) for s in ("", "-stopped")})  # only redaction turns these into "own"
+            shown = {a["id"] for a in whole["own"][1]["audit"]}
+            self.assertEqual(shown, {_eid("own-open"), _eid("own-escalated")} |
+                             {_eid(f"odd{i}{s}") for i in (10, 11) for s in ("", "-stopped")})
 
     def test_its_audit_rows_are_never_taken_for_all_of_them(self) -> None:
         with self.store() as home:
@@ -367,24 +369,25 @@ class TestOneWorkstreamsRead(Route):
                 self.assertIsNone(scope.load_scope(only="own").flagged)
                 self.assertEqual(([k for k in memo._ENTRIES if k[0] == scope.FLAGGED], [e.key for e in kept if e.key[0] == scope.FLAGGED]), ([], []))
                 everything = scope.load_scope(None).flagged
-                self.assertLessEqual({"own-open-0", "own-escalated-0", "corrected-fix-0", "styled-was-0"}, {r["id"] for r in everything})
+                self.assertLessEqual({_eid(n) for n in ("own-open", "own-escalated", "corrected-fix", "styled-was")}, {r["id"] for r in everything})
                 self.assertIsNone(scope.load_scope(only="own").flagged)
                 self.assertEqual(scope.load_scope(None).flagged, everything)
             self.assertEqual(self.client.get(f"{API}/v2/inbox").json()["summary"]["audit_count"], len(everything))
 
     def test_the_done_decision_it_names_is_the_one_in_force(self) -> None:
-        from factonio import trail
 
         with self.store() as home:
             standing = _client()[0]._reviewed.standing
-            ids = [r["id"] for r in trail.query_decisions(workstream="ws-done") if r["decision"] == "close_workstream"]
+            from factonio import ledger
+            from factonio.orchestrator.decisions import record_command
+            ids = [event.id for event in ledger.commands(["done"], ["ws-done"])]
             self.assertEqual((standing("ws-done").done_id, standing("ws-fin").done_id), (ids[0], None))
             _insert(home, "ws-done", [_build("t_more", 15)])
             _merge("ws-done", 15)
             self.assertEqual(work_done.judge_repeat(standing("ws-done")), ("changed", work_done.REOPENED, None))
-            again = trail.log_decision("close_workstream", workstream="ws-done", phase="merge", why="done", result="done", evidence={"card_ids": ["t_d", "t_more"]})
-            self.assertNotEqual(again["id"], ids[0])
-            self.assertEqual(work_done.judge_repeat(standing("ws-done")), ("already_done", None, again["id"]))
+            again = record_command("ws-done", "done", "owner", {"card_ids": ["t_d", "t_more"]}, note="done")
+            self.assertNotEqual(again["decision_id"], ids[0])
+            self.assertEqual(work_done.judge_repeat(standing("ws-done")), ("already_done", None, again["decision_id"]))
 
 
 class _Counted(sqlite3.Cursor):
@@ -423,6 +426,11 @@ def rows_read() -> Iterator[list[int]]:
     out[0] = _Counted.rows - before
 
 
+def _other_notes(count: int) -> None:
+    from factonio import ledger
+    ledger.append("ws-run", lambda _: [ledger.New("note.recorded", "owner", {"text": f"other-{i}"}) for i in range(count)])
+
+
 class TestScale(Route):
     def test_what_a_confirm_reads_of_each_target_does_not_grow_with_the_trail(self) -> None:
         """The reads of a target inside its write transaction, with an ordinary row where its closure would be written."""
@@ -431,23 +439,29 @@ class TestScale(Route):
         def cost(others: int) -> tuple[int, int]:
             with self.store() as home:
                 self._seed(home, 12)
-                _row(home, "other", "ws-run", count=others)
+                _other_notes(others)
                 api, names = _client()[0], [e["workstream"] for e in self.review()["entries"]]
                 self.assertEqual(len(names), 13)
 
                 def confirm(targets: list[str]) -> int:
                     with rows_read() as rows:
                         for name in targets:
-                            with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db", isolation_level=None)) as conn:
+                            with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "ledger.db", isolation_level=None)) as conn:
                                 conn.row_factory = sqlite3.Row
                                 conn.execute("BEGIN IMMEDIATE")
-                                self.assertIsNotNone(workstream_done._snapshot(name, home / "kanban.db", conn))
-                                self.assertEqual(api._reviewed.standing(name, trail_conn=conn).group, "finished")
+                                self.assertIsNotNone(workstream_done._snapshot(name, home / "kanban.db"))
+                                self.assertEqual(api._reviewed.standing(name).group, "finished")
                                 conn.execute("ROLLBACK")
-                            trail.log_decision("note", workstream="ws-run", why="Another row.")
+                            # Append to the target, as Done would, not the unrelated stream whose size varies.
+                            trail.log_decision("note", workstream=name, why="Another row.")
                     return rows[0]
 
-                return confirm(names[:3]), confirm(names[3:12])
+                # Compare like targets: the pre-existing Workstream has a different history.
+                peers = [name for name in names if name.startswith("fin-")]
+                self.assertEqual(len(peers), 12)
+                # Invalidate the page's cached read before the first measurement too.
+                trail.log_decision("note", workstream="ws-run", why="Another row.")
+                return confirm(peers[:3]), confirm(peers[3:])
 
         small, large = cost(300), cost(6_000)
         self.assertEqual(small, large)

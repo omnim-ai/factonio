@@ -1,8 +1,8 @@
-"""Pure core of the workstream-first sidebar summary (`GET /workstreams`): zero I/O.
+"""Pure core of the workstream-first sidebar summary: zero I/O.
 
 Mirrors the Desktop sidebar's collapsed-workstream projection (`src/desktop/pure/workstreams.ts`, `panels.ts`,
 `publish.ts`, `checks.ts`, `summaries.ts`, `sidebar.ts`) over one workstream's serialized Thread Cards, its
-`GET /cards` ``workstreams[workstream]`` meta and its `trail.db` rows, so a collapsed workstream renders exactly as
+``workstreams[workstream]`` meta and its ledger rows, so a collapsed workstream renders exactly as
 it would from its full card set. It also owns the delivery-unit key and unit-scoped attention rules shared
 with `metrics.cards`.
 
@@ -16,7 +16,6 @@ from __future__ import annotations
 from ...foundation.vocabulary import clip_line
 from .core import (
     Card as Card,
-    EMPTY_COUNTS,
     LandingIndex as LandingIndex,
     MAX_HEADLINE_CHARS as MAX_HEADLINE_CHARS,
     MAX_NAME_CHARS as MAX_NAME_CHARS,
@@ -56,7 +55,6 @@ from .units import (
     block_display as block_display,
     build_unit,
     card_needs_attention,
-    countersign_target as countersign_target,
     countersigned_card_ids,
     is_superseded_block,
     is_superseded_verdict,
@@ -71,23 +69,21 @@ from .projection import (
     design_awaiting,
     has_live_checks,
     initiative_state,
-    order_workstreams,
     served_line,
-    session_counts,
     strip_tags as strip_tags,
     summarize_workstream,
     workstream_fallback_name as workstream_fallback_name,
     workstream_projection as workstream_projection,
 )
-from .governing import empty_session, public_governing_row
+from .governing import public_governing_row
 
 # Legacy private name (tests).
 _Scope = Scope
 
 __all__ = [
-    "EMPTY_COUNTS", "UNIT_PHASES", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
-    "card_unit_key", "chrono_key", "clip_line", "completion_durations", "compute_panels", "countersigned_card_ids", "design_awaiting", "empty_session",
-    "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
-    "positive_int", "public_governing_row", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
+    "UNIT_PHASES", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
+    "card_unit_key", "chrono_key", "clip_line", "completion_durations", "compute_panels", "countersigned_card_ids", "design_awaiting",
+    "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "parse_pr_unit_key",
+    "positive_int", "public_governing_row", "served_line", "summarize_workstream", "workstream_unresolved_attention",
     "unit_checks", "unit_change", "PANEL_SEVERITY",
 ]

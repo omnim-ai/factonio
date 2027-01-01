@@ -13,14 +13,14 @@ import threading
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests.test_v2_workstreams import API, _client
-from tests.test_work_active import DAG, REPO, _build, _insert, _merge, _start, _store
-from tests.test_work_done_review import _row, rows_read
+from tests._repo_fixtures import seed_plan
+from tests.test_work_active import DAG, ONE, REPO, _build, _forge, _insert, _merge, _start, _store
+from tests.test_work_done_review import _other_notes, rows_read
 
 from factonio import trail  # isort: skip
 from factonio.config import config  # isort: skip
@@ -41,7 +41,7 @@ def _finish(home: Path, name: str, number: int, **row: Any) -> None:
 
 
 def _trail_db(home: Path) -> Path:
-    return home / "plugin-data" / "factonio" / "trail.db"
+    return home / "plugin-data" / "factonio" / "ledger.db"
 
 
 def _dump(home: Path) -> tuple[list[str], ...]:
@@ -60,18 +60,8 @@ def _bytes(home: Path) -> dict[str, bytes]:
 
 def _closures(home: Path) -> Counter[str]:
     """The Done decisions by Workstream."""
-    with contextlib.closing(sqlite3.connect(_trail_db(home))) as conn:
-        col = "workstream" if any(r[1] == "workstream" for r in conn.execute("PRAGMA table_info(decisions)")) else "epic"
-        return Counter(r[0] for r in conn.execute(f"SELECT {col} FROM decisions WHERE decision = 'close_workstream'"))
-
-
-def _forge(workstream: str, number: int, state: str) -> None:
-    """What the forge last said of the Change of ``workstream``."""
-    from factonio.trail.gate_snapshots import capture_gate_snapshot
-
-    url = f"https://github.com/{REPO}/pull/{number}"
-    gate = {"ok": True, "repo": REPO, "url": url, "state": state, "head_sha": "a" * 40, "head_rollup_state": "SUCCESS", "check_details": []}
-    assert capture_gate_snapshot(gate, repo_slug="acme-api", forge="github", change_id=number, url=url, now=datetime.now(timezone.utc)), workstream
+    from factonio import ledger
+    return Counter(event.stream for event in ledger.commands(["done"]))
 
 
 def _api() -> Any:
@@ -134,9 +124,10 @@ class TestConfirm(Owner):
             self.assertEqual(set(self.outcomes(self.confirm(review)).values()), {("done", None)})
             self.assertEqual(_closures(home), Counter({"ws-done": 1, "ws-fin": 1, **dict.fromkeys(NAMES, 1)}))
             for name in NAMES:
-                [row] = [r for r in trail.query_decisions(workstream=name) if r["decision"] == "close_workstream"]
-                self.assertEqual((row["actor"], row["phase"], row["result"], row["repo_slug"], row["evidence"]["card_ids"]),
-                                 ("human", "merge", "done", "acme-api", [f"t_{name}"]))
+                from factonio import ledger
+                [row] = ledger.commands(["done"], [name])
+                self.assertEqual((row.actor, row.type, row.data["kind"], row.data["repo"], row.data["card_ids"]),
+                                 ("owner", "decision.made", "done", "acme/api", [f"t_{name}"]))
             active = self.client.get(f"{API}/v2/work/active").json()
             self.assertEqual([g["count"] for g in active["groups"] if g["kind"] == "finished"], [0])
             done = self.client.get(f"{API}/v2/work/all", params={"status": "done"}).json()
@@ -159,7 +150,8 @@ class TestConfirm(Owner):
             add_repo("acme/web", local_path=str(home / "dev" / "web"), clone=False, inspect_remote=False)
             _start("web-one")
             _insert(home, "web-one", [{**_build("t_web", 7), "meta": {"repo": "acme/web", "pr_number": 7}}])
-            trail.log_decision("land_change", workstream="web-one", repo_slug="acme/web", phase="merge", why="merged",
+            from tests._landing import landing
+            landing(workstream="web-one", repo_slug="acme/web", phase="merge", why="merged",
                                evidence={"change_id": 7}, result="merged")
             memo.clear()
             whole, web = self.review(), self.review(repo="acme-web")
@@ -173,9 +165,16 @@ class TestConfirm(Owner):
 class TestChangedSince(Owner):
     """One change between the review and the write each: its own outcome and reason, and every peer still closed."""
 
-    def after(self, change: Callable[[Path], Any], outcome: str, reason: Optional[str], *, count: int = 0) -> None:
+    def after(self, change: Callable[[Path], Any], outcome: str, reason: Optional[str], *, count: int = 0,
+              planned: bool = False) -> None:
         """``count``: the Done decisions of ``fin-b`` afterwards."""
-        with self.store() as home:
+        with self.store(*(("fin-a", "fin-c") if planned else NAMES)) as home:
+            if planned:
+                # Settled but not merged: a merged last planned Unit is already Done without a review.
+                _start("fin-b")
+                _insert(home, "fin-b", [_build("t_fin-b", 903, body="- Unit: `core`\n")])
+                _forge("fin-b", 903, "CLOSED")
+                seed_plan("fin-b", ONE)
             review = self.review()
             undo = change(home)
             try:
@@ -186,7 +185,7 @@ class TestChangedSince(Owner):
             said = self.outcomes(body)
             self.assertEqual(said.pop("fin-b"), (outcome, reason))
             self.assertEqual(set(said.values()), {("done", None)})
-            self.assertEqual(body["complete"], outcome == "already_done")
+            self.assertEqual(body["complete"], outcome in ("done", "already_done"))
             self.assertEqual(_closures(home), Counter({k: n for k, n in {"ws-done": 1, "ws-fin": 1, "fin-a": 1, "fin-c": 1, "fin-b": count}.items() if n}))
 
     def test_a_new_card(self) -> None:
@@ -196,7 +195,15 @@ class TestChangedSince(Owner):
         self.after(lambda home: _card(home, "fin-b", **DEFINE), "changed", f"It changed since the review. {STILL}")
 
     def test_a_pending_decision(self) -> None:
-        self.after(lambda home: _card(home, "fin-b", **DESIGN), "changed", "A decision waits for you.")
+        from factonio.orchestrator.decisions import ask
+
+        def pending(home: Path) -> None:
+            _card(home, "fin-b", **DESIGN)
+            facts = dict(stream="fin-b", slug="acme-api", repository=REPO, unit=None, card_id="t_new",
+                         run_id=1, key="abcdef123456", names=["DESIGN.md"], version=None)
+            self.assertTrue(ask("fin-b", "design", facts, None)["ok"])
+
+        self.after(pending, "changed", "A decision waits for you.")
 
     def test_a_card_that_no_cached_view_knows_of_yet(self) -> None:
         for row in (DEFINE, DESIGN):
@@ -206,24 +213,20 @@ class TestChangedSince(Owner):
         from factonio import orchestrator
 
         def pause(_home: Path) -> None:
-            self.assertTrue(orchestrator.pause_workstream("fin-b", actor="human")["ok"])
+            self.assertTrue(orchestrator.pause_workstream("fin-b", actor="owner")["ok"])
 
         self.after(pause, "changed", "It is paused.")
 
-    def _plan(self, text: str) -> Callable[[Path], Any]:
-        def write(home: Path) -> None:
-            spec = home / "plugin-data" / "factonio" / "runs" / "fin-b" / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text(text, encoding="utf-8")
-        return write
-
     def test_a_plan_with_more_to_do_or_only_other_words(self) -> None:
-        self.after(self._plan(DAG), "changed", "Its plan does not match the started Units.")
-        self.after(self._plan("# Goals\nNo list of Units.\n"), "changed", f"It changed since the review. {STILL}")
+        self.after(lambda _: seed_plan("fin-b", DAG), "changed", "Its plan does not match the started Units.")
+        for revised in ({**ONE, "units": [{**ONE["units"][0], "title": "The revised core"}]},
+                        {**ONE, "non_goals": ["No import."]}):
+            with self.subTest(revised=revised):
+                self.after(lambda _, spec=revised: seed_plan("fin-b", spec),
+                           "changed", f"It changed since the review. {STILL}", planned=True)
 
     def test_a_plan_that_cannot_be_read(self) -> None:
-        self.after(lambda home: (home / "plugin-data" / "factonio" / "runs" / "fin-b" / "spec.md").mkdir(parents=True),
-                   "unreadable", "Its plan could not be read.")
+        self.after(lambda _: seed_plan("fin-b", ONE).unlink(), "unreadable", "Its plan could not be read.", planned=True)
 
     def test_a_change_that_reopens(self) -> None:
         with self.store() as home:
@@ -233,6 +236,8 @@ class TestChangedSince(Owner):
             review = self.review()
             self.assertIn("shut", [e["workstream"] for e in review["entries"]])
             _forge("shut", 970, "OPEN")
+            # Reopened and handed over again, not just an old gate snapshot.
+            _insert(home, "shut", [_build("t_reopened", 970)])
             said = self.outcomes(self.confirm(review))
             self.assertEqual(said.pop("shut"), ("refused", "1 Unit has a Change that is neither merged nor closed."))
             self.assertEqual((set(said.values()), _closures(home)["shut"]), ({("done", None)}, 0))
@@ -240,11 +245,11 @@ class TestChangedSince(Owner):
     def test_a_new_unit_whose_change_is_open(self) -> None:
         self.after(lambda home: _insert(home, "fin-b", [_build("t_again", 977)]), "refused", "1 Unit has a Change that is neither merged nor closed.")
 
-    def test_a_rename(self) -> None:
+    def test_a_generated_name_does_not_change_the_reviewed_title(self) -> None:
         from factonio import summaries
 
         self.after(lambda _home: self.assertIsNotNone(summaries.put_ready_sync("workstream_name", "fin-b", {"title": "x"}, {"name": "Lantern census"})),
-                   "changed", f"It was renamed since the review. {STILL}")
+                   "done", None, count=1)
 
     def test_already_marked_done_by_hand(self) -> None:
         self.after(lambda _home: self.assertTrue(workstream_done.mark_workstream_done("fin-b", actor="human")["done"]), "already_done", None, count=1)
@@ -311,7 +316,7 @@ class TestStoresAndRaces(Owner):
             review = self.review()
             before = _dump(home)
             with contextlib.closing(sqlite3.connect(_trail_db(home), isolation_level=None)) as held, \
-                    mock.patch("factonio.trail.store.busy_timeout_ms", return_value=20):
+                    mock.patch("factonio.ledger.store._WAIT", 0.02):
                 held.execute("BEGIN IMMEDIATE")
                 body = self.confirm(review)
                 held.execute("ROLLBACK")
@@ -320,17 +325,17 @@ class TestStoresAndRaces(Owner):
             self.assertTrue(self.confirm(self.review())["complete"])
 
     def test_a_change_after_the_review_was_checked_and_before_the_targets_own_transaction(self) -> None:
-        real = workstream_done.log_decision_once
+        real = workstream_done.look
         for change, outcome in ((lambda home: _insert(home, "fin-b", [_build("t_race", None, status="todo")]), "refused"),
                                 (lambda _home: trail.log_decision("note", workstream="fin-b", why="Wait."), "changed")):
             with self.subTest(outcome=outcome), self.store() as home:
                 def raced(*args: Any, change: Any = change, **kw: Any) -> Any:
-                    if kw["workstream"] == "fin-b":
+                    if args[0] == "fin-b":
                         change(home)
                     return real(*args, **kw)
 
                 review = self.review()
-                with mock.patch.object(workstream_done, "log_decision_once", raced):
+                with mock.patch.object(workstream_done, "look", raced):
                     said = self.outcomes(self.confirm(review))
                 self.assertEqual(said.pop("fin-b")[0], outcome)
                 self.assertEqual(set(said.values()), {("done", None)})
@@ -428,7 +433,7 @@ class TestRepeats(Owner):
             for name, number in (("fin-b", 978), ("fin-c", 979)):  # both reopened, and the plan of the second is unreadable
                 _insert(home, name, [_build(f"t_more_{name}", number)])
                 _merge(name, number)
-            (home / "plugin-data" / "factonio" / "runs" / "fin-c" / "spec.md").mkdir(parents=True)
+            seed_plan("fin-c", DAG).unlink()
             before = _dump(home)
             with mock.patch.object(api._projection_workstreams, "load_scope", read):
                 body = self.confirm(review)
@@ -597,8 +602,8 @@ class TestManyNames(Owner):
 
     def test_a_confirm_reads_no_more_of_a_longer_trail(self) -> None:
         def cost(finished: int, others: int) -> int:
-            with self.store(*(f"fin-{i}" for i in range(finished))) as home:
-                _row(home, "other", "ws-run", count=others)
+            with self.store(*(f"fin-{i}" for i in range(finished))):
+                _other_notes(others)
                 review = self.review()
                 with rows_read() as rows:
                     self.assertTrue(self.confirm(review)["complete"])
@@ -610,6 +615,9 @@ class TestManyNames(Owner):
 
     def test_a_title_a_response_hides_part_of_is_confirmed_as_it_was_served(self) -> None:
         with self.store() as home:
+            from factonio.orchestrator.run_documents import record_request
+            record_request("hid", None, mode=None, first_card=True, title="hid", request="Read holdout/kestrel.md first",
+                           repo="acme-api", repository=REPO)
             trail.record_transition("start_workstream", workstream="hid", phase="build", why="Read holdout/kestrel.md first", result="spawned")
             _insert(home, "hid", [_build("t_h", 77)])
             _merge("hid", 77)

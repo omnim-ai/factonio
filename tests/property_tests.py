@@ -233,7 +233,7 @@ HOST_PATHS = st.sampled_from([
     "/home/u/x.md", "/", "~/a", "~\\a", "C:\\x", "d:/x", "/tmp/y", "see /Users/a/b", "x (/var/z)", "a=~/q",
     "plugin-data/factonio", "x/.hermes/y", "HERMES_HOME", "Hermes-Home", " /opt/a",
 ])
-PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /cards", "feat/x", "acme/api", "panel (a/b)", ".."])
+PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /status", "feat/x", "acme/api", "panel (a/b)", ".."])
 HOST_JSON = st.recursive(st.one_of(st.none(), st.integers(), SAFE_TEXT, HOST_PATHS, PROSE),
                          lambda kids: st.lists(kids, max_size=4) | st.dictionaries(SAFE_TEXT, kids, max_size=4),
                          max_leaves=12)
@@ -653,21 +653,37 @@ PANEL_LANE = st.fixed_dictionaries({
 class TestPanelLaneCountProperties(unittest.TestCase):
     @BOUNDED
     @given(lanes=st.lists(PANEL_LANE, min_size=1, max_size=6), spawned=st.integers(min_value=0, max_value=8),
-           recorded=st.sampled_from([None, "pass", "reject", "inconclusive"]))
+           recorded=st.sampled_from([None, "pass", "reject", "inconclusive"]),
+           votes=st.lists(st.sampled_from(["pass", "reject", "inconclusive", None]), min_size=3, max_size=8))
     def test_counts_are_bounded_and_a_pass_has_every_expected_lane_decided(
-            self, lanes: list[dict[str, Any]], spawned: int, recorded: Optional[str]) -> None:
-        cards = [{"id": f"t_l{i}", "panel_id": PANEL_ID, "panel_vendor": lane["vendor"],
+            self, lanes: list[dict[str, Any]], spawned: int, recorded: Optional[str], votes: list[str | None]) -> None:
+        from tests._repo_fixtures import seed_panel
+        from factonio.metrics.card_scope import include_checks
+        from factonio.verification.retry_charges import RetryRecords
+        from factonio.verification.review_record import reviews
+
+        # Cards and copied Trail rows can be missing, extra or contradictory. Only handoffs count.
+        cards = [{"id": f"t_l{i}", "workstream": "sample", "panel_id": PANEL_ID, "panel_vendor": lane["vendor"],
                   "created_at": 1_790_000_000 + i, **lane} for i, lane in enumerate(lanes)]
         rows = [{"decision": "spawn_verify", "evidence": {"panel_id": PANEL_ID, "expected_lane_count": spawned}}]
         if recorded is not None:
             rows.append({"decision": "verify_panel_consensus", "result": recorded, "ts": "2027-01-01T00:00:00+00:00",
                          "evidence": {"panel_id": PANEL_ID}})
+        self.assertNotIn(PANEL_ID, workstream_core.compute_panels(cards, rows))
+        events: list[Any] = []
+        code = {f"vendor{i}": f"t_l{i}" for i in range(len(votes) - 1)}
+        delivered = {f"t_l{i}": v for i, v in enumerate(votes) if v is not None}
+        seed_panel("sample", code, f"t_l{len(code)}", verdicts=delivered, panel_id=PANEL_ID,
+                   repository="a/b", head="a" * 40, branch="feature", events=events)
+        include_checks(RetryRecords(rounds={"sample": reviews(events)}), cards, ["sample"])
         panel = workstream_core.compute_panels(cards, rows)[PANEL_ID]
-        self.assertEqual(panel["expected_lanes"], max(spawned, len(lanes)))
+        self.assertEqual(panel["expected_lanes"], len(votes))
+        self.assertEqual(panel["decided_lanes"], len(delivered))
         self.assertTrue(0 <= panel["decided_lanes"] <= panel["expected_lanes"])
+        self.assertEqual(panel["consensus"] == "pass", all(v == "pass" for v in votes))
         if panel["consensus"] == "pass":
             self.assertEqual(panel["decided_lanes"], panel["expected_lanes"])
-            live = verification.aggregate_panel_verdicts(lanes)
+            live = verification.aggregate_panel_verdicts([c for c in cards if c["id"] in delivered])
             self.assertEqual(live["consensus"], "pass", "the summary and the gate share one eligibility rule")
 
 
@@ -1451,7 +1467,8 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
     @given(cards=st.lists(RETRY_CARD, max_size=8), limit=st.one_of(st.none(), st.integers(-1, 4), st.booleans()))
     def test_unit_retries_are_consistent_and_budgeted(self, cards: list[dict[str, Any]], limit: Any) -> None:
         tasks, runs = _retry_inputs(cards)
-        out = verification.summarize_unit_retries(tasks, runs, max_retries=limit)
+        from tests._repo_fixtures import build_history
+        out = build_history(tasks, runs, max_retries=limit)
         valid = limit if type(limit) is int and limit >= 1 else None
         self.assertEqual(out["max_retries"], valid)
         for entry in out["by_unit"].values():
@@ -1469,14 +1486,15 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
     def test_workstream_closure_is_fail_closed(self, cards: list[dict[str, Any]], merged: list[int], kind: Any,
                                                 report: bool) -> None:
         tasks, _ = _retry_inputs(cards)
-        res = verification.evaluate_workstream_closure(kind, tasks, [{"repo": "A/B", "number": n} for n in merged],
-                                                       report_exists=report)
+        from tests._repo_fixtures import delivery_history
+        delivery = delivery_history(tasks, [{"repo": "A/B", "number": n} for n in merged])
+        res = verification.evaluate_workstream_closure(kind, tasks, delivery.units, report_exists=report)
         self.assertEqual(res["closed"], res["reason"] is not None)
         if res["closed"]:
             self.assertEqual(res["active_cards"], 0)
             self.assertEqual(res["merged_units"], res["units_total"])
         self.assertLessEqual(res["merged_units"], res["units_total"])
-        self.assertEqual(verification.evaluate_workstream_closure(kind, tasks, [], report_exists=report)["closed"],
+        self.assertEqual(verification.evaluate_workstream_closure(kind, tasks, delivery_history(tasks, []).units, report_exists=report)["closed"],
                          res["closed"] and kind == "investigate")
 
     @BOUNDED
@@ -1491,10 +1509,11 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         tasks = [{**t, "created_at": created[i]} for i, t in enumerate(_retry_inputs(cards)[0])]
         prs = [{"repo": "A/B", "number": n} for n in merged]
         marks = {"quick": quick, "marked_done_at": done_at}
-        res = closure.workstream_closure(kind, tasks, prs, planned_units=planned, marks=marks, report_exists=report)
-        base = verification.evaluate_workstream_closure(kind, tasks, prs, report_exists=report)
-        self.assertEqual(res, closure.workstream_closure(kind, tasks, prs, planned_units=planned, marks=marks,
-                                                         report_exists=report))
+        from tests._repo_fixtures import delivery_history
+        delivery = delivery_history(tasks, prs, planned)
+        res = closure.workstream_closure(kind, tasks, delivery, marks=marks, report_exists=report)
+        base = verification.evaluate_workstream_closure(kind, tasks, delivery.units, report_exists=report)
+        self.assertEqual(res, closure.workstream_closure(kind, tasks, delivery, marks=marks, report_exists=report))
         self.assertEqual(res["closed"], res["reason"] is not None)
         if res["closed"]:
             self.assertEqual(res["active_cards"], 0)  # never done with a live card
@@ -1516,8 +1535,9 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
             units: list[str]) -> None:
         tasks = [{**t, "created_at": 100.0} for t in _retry_inputs(cards)[0]]
         marks = {"marked_done_at": 200.0, "marked_done_id": "d_1", "card_ids": ["c0", "c1"]} if held else None
-        inputs = {"mode": kind, "cards": tasks, "merged_prs": [{"repo": "a/b", "number": n} for n in merged],
-                  "planned_units": planned, "marks": marks, "report_exists": report}
+        from tests._repo_fixtures import delivery_history
+        delivery = delivery_history(tasks, [{"repo": "a/b", "number": n} for n in merged], planned)
+        inputs = {"mode": kind, "cards": tasks, "delivery": delivery, "marks": marks, "report_exists": report}
         started = [{"key": f"u{i}", "state": state} for i, state in enumerate(units)]
         res = closure.manual_done_decision(inputs, started, 300.0)
         self.assertIn(res["action"], ("refuse", "already_done", "write"))
@@ -1572,10 +1592,12 @@ class TestFindingsLedgerBarrierProperties(unittest.TestCase):
     def test_no_field_outside_the_symptoms_reaches_a_behavior_entry(self, symptoms: dict[str, Any],
                                                                      extra: dict[str, Any], as_string: bool) -> None:
         item: Any = json.dumps({**extra, **symptoms}) if as_string else {**extra, **symptoms}
-        task = {"id": "t_b", "status": "done", "created_at": 1, "skills": '["factonio:verify-behavior"]',
-                "body": "## Card\n- Unit: `u1`\n\n## Unit\nx\n"}
-        meta = json.dumps({"verdict": "reject", "findings": [item]})
-        ledger = findings_ledger.build_findings_ledger([task], {"t_b": [{"metadata": meta}]}, [], unit="u1")
+        report = _load("ledger.events").Event(2, "e_000000000002", "ws", 2, "check.reported", 1,
+            "2026-01-01T00:00:00Z", "worker", "e_000000000001", None,
+            {"card_id": "t_b", "lane": "behavior", "verdict": "reject", "findings": [item]})
+        task = {"id": "t_b", "status": "done", "created_at": 1, "phase": "verify-behavior", "unit": "u1",
+                "check_report": report, "prior": {}, "attempt_number": 1, "panel_id": None, "head_sha": "a" * 40}
+        ledger = findings_ledger.build_findings_ledger([task], {}, [], unit="u1")
         (entry,) = ledger["entries"]
         self.assertLessEqual(set(entry["details"]), {"input", "observed", "expected", "finding"})
         self.assertNotIn("XYZ", json.dumps(entry))
@@ -1601,7 +1623,11 @@ class TestCloseArchiveProperties(unittest.TestCase):
     @BOUNDED
     @given(cards=st.lists(PR_CARD, max_size=8), ws=st.booleans(), workstream=st.sampled_from([None, "ws-a"]))
     def test_pr_scope_never_touches_running_or_foreign_cards(self, cards: list[Any], ws: bool, workstream: Any) -> None:
-        plan = close_archive.plan_pr_close_scope("ACME/X", 21, cards, workstream=workstream, archive_workstream=ws)
+        targets = [dict(id=t["id"], workstream=t["workstream"], repo="acme/x", build=True, seq=i,
+                        number=json.loads(runs[0]["metadata"])["pr_number"])
+                   for i, (t, runs) in enumerate(cards) if t["assignee"] == "factonio"]
+        plan = close_archive.plan_pr_close_scope("ACME/X", 21, [t for t, _ in cards], targets,
+                                                 workstream=workstream, archive_workstream=ws)
         self.assertEqual(set(plan["archivable_card_ids"]) & set(plan["running_card_ids"]), set())
         if plan["refused"]:
             self.assertTrue(plan["error"])
@@ -2608,34 +2634,31 @@ _OTLP_HOOK = st.tuples(st.one_of(st.text(max_size=8), st.none()), st.one_of(st.b
 
 
 @st.composite
-def _otlp_card(draw: Any, workstream: str) -> Any:
-    return otlp.CardFacts(draw(_OTLP_ID), workstream, phase=draw(_OTLP_TEXT), status=draw(_OTLP_TEXT),
-                          verdict=draw(_OTLP_TEXT), unit=draw(_OTLP_TEXT), provider=draw(_OTLP_TEXT),
-                          model=draw(_OTLP_TEXT), rigor=draw(st.sampled_from(["high", "standard", "x"])),
-                          change_id=draw(st.one_of(st.none(), st.integers(-3, 10**20), st.text(max_size=4))),
-                          head_sha=draw(st.sampled_from([None, "ab" * 20, "AB" * 20])), created_at=draw(_OTLP_TS),
-                          started_at=draw(_OTLP_TS), completed_at=draw(_OTLP_TS), last_run_ended_at=draw(_OTLP_TS),
-                          last_run_outcome=draw(_OTLP_TEXT))
-
-
-@st.composite
-def _otlp_decision(draw: Any, workstream: str) -> Any:
-    return otlp.DecisionFacts(draw(st.sampled_from(["d_1", "d_2", "d_3", "d_4", ""])), workstream, draw(_OTLP_TEXT),
-                              draw(_OTLP_TS), phase=draw(_OTLP_TEXT), result=draw(_OTLP_TEXT), card_id=draw(_OTLP_ID),
-                              duration_s=draw(st.one_of(st.none(), st.floats(-1, 1e5))),
-                              hook_results=tuple(draw(st.lists(_OTLP_HOOK, max_size=3))))
-
-
-@st.composite
 def _otlp_workstream(draw: Any) -> Any:
     ws = draw(_OTLP_WS)
-    return otlp.WorkstreamFacts(ws, repo=draw(st.sampled_from(["", "o/r", "bad repo", "holdout/r", "o/holdout",
-                                                                "o/hold_out"])),
-                                mode=draw(_OTLP_TEXT),
-                                repo_url=draw(st.sampled_from([None, "https://h/o/r.git", "http://u:p@h/x",
-                                                               "https://h/o/holdout.git", "https://holdout/o/r"])),
-                                cards=tuple(draw(st.lists(_otlp_card(ws), max_size=4))),
-                                decisions=tuple(draw(st.lists(_otlp_decision(ws), max_size=5))))
+    events: list[Any] = []
+
+    def add(event_type: str, cause: Any = None, **data: Any) -> Any:
+        n = len(events) + 1
+        events.append(_load("ledger.events").Event(n, f"e_{n:012x}", ws, n, event_type, 1,
+                      f"2026-12-10T07:15:{n:02d}.000001Z", "system", cause.id if cause else None, None, data))
+        return events[-1]
+
+    add("request.accepted", repository=draw(st.sampled_from(["", "o/r", "bad repo", "holdout/r", "o/holdout", "o/hold_out"])),
+        mode=draw(_OTLP_TEXT), repo_url=draw(st.sampled_from([None, "https://h/o/r.git", "http://u:***@h/x",
+                                                            "https://h/o/holdout.git", "https://holdout/o/r"])))
+    for lane in draw(st.lists(st.sampled_from(["build", "code", "behavior", "formal", "specialist"]), max_size=4)):
+        change = draw(st.one_of(st.none(), st.integers(-3, 10**20), st.text(max_size=4)))
+        head = draw(st.sampled_from([None, "ab" * 20, "AB" * 20]))
+        start = add("attempt.started" if lane == "build" else "round.opened", unit=draw(_OTLP_TEXT),
+                    rigor=draw(st.sampled_from(["high", "standard", "x"])), pr_number=change, head=head)
+        add("attempt.reported" if lane == "build" else "check.reported", start, lane=lane, card_id=draw(_OTLP_ID),
+            provider=draw(_OTLP_TEXT), model=draw(_OTLP_TEXT), verdict=draw(_OTLP_TEXT), change_id=change, head=head)
+    for hooks in draw(st.lists(st.lists(_OTLP_HOOK, max_size=3), max_size=5)):
+        receipt = dict(duration_s=draw(st.one_of(st.none(), st.floats(-1, 1e5))),
+                       hook_results=[dict(name=k, ok=v, duration_s=t) for k, v, t in hooks])
+        add("observation.recorded", result=draw(_OTLP_TEXT), card=draw(_OTLP_ID), receipt=receipt, kind="checks")
+    return events
 
 
 class TestOtlpEncoderProperties(unittest.TestCase):
@@ -2655,17 +2678,18 @@ class TestOtlpEncoderProperties(unittest.TestCase):
     @BOUNDED
     @given(facts=_otlp_workstream(), version=st.one_of(st.none(), st.text(max_size=6)))
     def test_random_facts_encode_to_parseable_orphan_free_requests(self, facts: Any, version: Any) -> None:
-        spans = otlp.project_workstream(facts)
+        groups = list(otlp.event_groups(facts, set()))
+        spans = [s for _, group in groups for s in group]
         line = otlp.encode_line(otlp.encode_export_request(spans, service_version=version))
-        self.assertEqual(line, otlp.encode_line(otlp.encode_export_request(otlp.project_workstream(facts),
-                                                                           service_version=version)))
-        self.assertEqual(sum(s.parent_span_id is None for s in spans), 1)
-        live = [otlp.live_decision_spans(d) for d in {d.decision_id: d for d in facts.decisions}.values()]
-        live += [otlp.live_card_run_spans(c, {"id": i, "started_at": c.started_at, "outcome": c.last_run_outcome}, e)
-                 for i, c in enumerate({c.card_id: c for c in facts.cards}.values())
-                 for e in otlp.LIVE_CARD_EVENTS]
+        replay = [s for _, group in otlp.event_groups(facts, set()) for s in group]
+        self.assertEqual(line, otlp.encode_line(otlp.encode_export_request(replay, service_version=version)))
+        self.assertEqual([eid for eid, _ in groups], [e.id for e in facts if e.type not in ("attempt.started", "round.opened")])
+        live = [group for _, group in groups]
+        for group in live:
+            self.assertEqual(sum(s.parent_span_id is None for s in group), 1)
         live_lines = [otlp.encode_line(otlp.encode_export_request(s, service_version=None)) for s in live if s]
-        self._check_lines([line, *live_lines], len(spans) + sum(len(s) for s in live))
+        self._check_lines([line], len(spans))
+        self._check_lines(live_lines, len(spans))
 
     @BOUNDED
     @given(traces=st.one_of(st.none(), st.text(max_size=40)), generic=st.one_of(st.none(), st.text(max_size=40)))
@@ -3130,7 +3154,6 @@ class TestStorageAdvisoryProperties(unittest.TestCase):
 stamps = _load("verification.panel_parts.stamps")
 refs = _load("verification.panel_parts.refs")
 audit = _load("trail.audit")
-trail_store = _load("trail.store")
 ledger = _load("projections.ledger")
 card_memo = _load("metrics.card_memo")
 _BASE_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
@@ -3298,11 +3321,18 @@ def _base_norm_token_text(text: str) -> str:
     return re.sub(r"[\s\-]+", "_", text.lower())
 
 
+def _base_truthy_flag(value: Any) -> bool:
+    return value.strip().lower() not in ("", "0", "false", "no", "off", "none", "null") if isinstance(value, str) else bool(value)
+
+
 def _base_gate_loosening_tokens(row: dict[str, Any], evidence: Any, decision_l: str, result_l: str) -> list[str]:
-    if audit._receipt_gate_check_exempt(evidence, decision_l, result_l):
+    decision, check = decision_l.strip(), evidence.get("gate_loosening")
+    if decision == "mechanical_verify" and isinstance(check, dict) and (check.get("loosened") is False or result_l in ("fail", "pending")):
         evidence = {k: v for k, v in evidence.items() if k != "gate_loosening"}
-    if audit._is_non_enacting(decision_l.strip(), result_l):
-        keys = {_base_norm_token_text(str(k)) for k, v in evidence.items() if audit._truthy_flag(v)}
+    if (decision in ("start", "spawn_design", "spawn_implement", "spawn_build", "spawn_verify") or result_l == "refused"
+            or decision == "verify_panel_consensus" and result_l == "reject"
+            or decision == "mechanical_verify" and result_l in ("fail", "pending")):
+        keys = {_base_norm_token_text(str(k)) for k, v in evidence.items() if _base_truthy_flag(v)}
         return [t for t in vocabulary.GATE_LOOSENING_TOKENS if _base_norm_token_text(t) in keys]
     asserted = {k: v for k, v in evidence.items() if v is not None and v is not False}
     haystack = _base_norm_token_text(" ".join([str(row["decision"] or ""), str(row["why"] or ""),
@@ -3321,7 +3351,7 @@ COLD_EVIDENCE_VALUES = st.one_of(st.none(), st.booleans(), st.integers(-2, 3), C
                                  st.just({"loosened": False}), st.just({"loosened": True}),
                                  st.lists(COLD_TEXT, max_size=2), st.dictionaries(COLD_TEXT, COLD_TEXT, max_size=2))
 COLD_EVIDENCE = st.dictionaries(st.one_of(COLD_PIECES, COLD_TEXT), COLD_EVIDENCE_VALUES, max_size=5)
-COLD_DECISIONS = st.sampled_from(["mechanical_verify", "deterministic_verify", "note", "correction", "spawn_build",
+COLD_DECISIONS = st.sampled_from(["mechanical_verify", "note", "correction", "spawn_build",
                                   "verify_panel_consensus", "merge_pr", "skip_design_phase", "Force-Merge", ""])
 COLD_RESULTS = st.sampled_from(["pass", "fail", "pending", "refused", "reject", "", " Escalate "])
 
@@ -3344,7 +3374,8 @@ class TestColdReadFastPathProperties(unittest.TestCase):
         # Reusing a header must preserve the full-body fallback parsers.
         runs = [{"id": 1, "metadata": json.dumps({"verdict": result})}]
         self.assertEqual(card_memo.targets_once(task, runs, {}), verification.card_targets(task, runs))
-        self.assertEqual(card_memo.workstream_mode_once(task, runs, {}), verification.parse_workstream_mode(task, runs))
+        self.assertEqual(verification.parse_workstream_mode(task, runs, header=card_memo.header_once(task, {})),
+                         verification.parse_workstream_mode(task, runs))
 
     @BOUNDED
     @given(raw=st.one_of(COLD_TEXT, st.dictionaries(st.sampled_from(["verdict", "x"]), COLD_TEXT).map(json.dumps),
@@ -3375,61 +3406,34 @@ class TestColdReadFastPathProperties(unittest.TestCase):
                              json.dumps(_base_scrub_public(item), sort_keys=True))
 
     @BOUNDED
-    @given(decision=COLD_DECISIONS, why=COLD_TEXT, result=COLD_RESULTS, evidence=COLD_EVIDENCE,
-           ascii_only=st.booleans(), malformed=st.booleans())
-    def test_gate_loosening_tokens_match_base(self, decision: str, why: str, result: str, evidence: dict[str, Any],
-                                              ascii_only: bool, malformed: bool) -> None:
-        try:
-            raw_json = json.dumps(evidence, ensure_ascii=ascii_only)
-        except (TypeError, ValueError):
-            return
-        raw_json = raw_json[:-1] if malformed else raw_json
-        decoded = trail_store.decode_evidence(raw_json)
-        row = {"id": "d1", "decision": decision, "why": why, "result": result, "evidence": decoded}
-        decision_l, result_l = decision.lower(), result.strip().lower()
-        found = audit._gate_loosening_finding({"evidence_json": raw_json}, row, decoded, decision_l, result_l,
-                                              lambda: {"decision_id": "d1"})
-        self.assertEqual(found["tokens"] if found else [], _base_gate_loosening_tokens(row, decoded, decision_l, result_l))
+    @given(decision=COLD_DECISIONS, why=COLD_TEXT, result=COLD_RESULTS, evidence=COLD_EVIDENCE)
+    def test_gate_loosening_tokens_match_base(self, decision: str, why: str, result: str, evidence: dict[str, Any]) -> None:
+        row = {"id": "e1", "decision": decision, "why": why, "result": result, "evidence": evidence}
+        self.assertEqual(audit._loosening(row), _base_gate_loosening_tokens(row, evidence, decision.lower(), result.strip().lower()))
 
     @BOUNDED
-    @given(extra=COLD_EVIDENCE, result=COLD_RESULTS, ascii_only=st.booleans())
-    def test_receipt_key_prefilter_preserves_nested_and_escaped_tokens(self, extra: dict[str, Any], result: str,
-                                                                      ascii_only: bool) -> None:
+    @given(extra=COLD_EVIDENCE, result=COLD_RESULTS)
+    def test_an_exempt_receipt_still_reports_nested_and_escaped_tokens(self, extra: dict[str, Any], result: str) -> None:
         for extra_fields in (extra, {"nested": extra}, {"gate_loosening_text": "gate_loosening"},
                              {"nested": {"gate_loosening": True}}, {"x": "skip\\ttest"}):
             evidence = {**extra_fields, "gate_loosening": {"loosened": False}}
-            raw = json.dumps(evidence, ensure_ascii=ascii_only)
-            row = {"id": "d1", "decision": "mechanical_verify", "why": "checked", "result": result}
-            found = audit._gate_loosening_finding({"evidence_json": raw}, row, evidence,
-                                                  "mechanical_verify", result.strip().lower(), lambda: {})
-            self.assertEqual(found["tokens"] if found else [],
-                             _base_gate_loosening_tokens(row, evidence, "mechanical_verify", result.strip().lower()))
+            row = {"id": "e1", "decision": "mechanical_verify", "why": "checked", "result": result, "evidence": evidence}
+            self.assertEqual(audit._loosening(row), _base_gate_loosening_tokens(row, evidence, "mechanical_verify", result.strip().lower()))
 
     @BOUNDED
-    @given(rows=st.lists(st.tuples(st.sampled_from(["w1", "w2", "w3"]), COLD_DECISIONS,
-                                   st.sampled_from(["owner", "human", "factonio", "", "Operator"]),
-                                   st.one_of(COLD_EVIDENCE.map(json.dumps), COLD_TEXT,
-                                             st.sampled_from(['{"decision_kind": "note"}', '{"decision_kind": "x"}',
-                                                              '{"\\u0064ecision_kind": "correction"}', ""]),
-                                             ).map(lambda t: t.encode("utf-8", "replace").decode()),  # SQLite text
-                                   st.booleans()), max_size=8))
-    def test_human_counts_on_matches_base(self, rows: list[tuple[str, str, str, str, bool]]) -> None:
-        import sqlite3
-        conn = sqlite3.connect(":memory:")
-        conn.row_factory = sqlite3.Row
-        conn.execute("CREATE TABLE decisions (id TEXT, ts TEXT, workstream TEXT, decision TEXT, actor TEXT, why TEXT, "
-                     "result TEXT, evidence_json TEXT, supersedes_id TEXT)")
-        for i, (ws, decision, actor, evidence_json, superseded) in enumerate(rows):
-            conn.execute("INSERT INTO decisions VALUES (?, ?, ?, ?, ?, '', '', ?, NULL)",
-                         (f"d{i}", str(i), ws, decision, actor, evidence_json))
-            if superseded:
-                conn.execute("INSERT INTO decisions VALUES (?, ?, 'other', 'note', 'owner', '', '', '{}', ?)",
-                             (f"s{i}", str(i), f"d{i}"))
-        base = dict.fromkeys(["w1", "w2", "w3"], 0)
-        for ws, decision, actor, evidence_json, superseded in rows:
-            category = ledger.classify_row(decision, actor, trail_store.decode_evidence(evidence_json))[1].category
-            base[ws] += not superseded and category == "human"
-        self.assertEqual(ledger.human_counts_on(conn, ["w1", "w2", "w3"]), base)
+    @given(st.lists(st.tuples(st.sampled_from(["w1", "w2", "w3"]), st.sampled_from(["decision.made", "decision.asked", "note.recorded"]),
+                              st.sampled_from(["owner", "orchestrator", "system"])), max_size=12))
+    def test_only_the_owners_answers_count(self, rows: list[tuple[str, str, str]]) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        histories: dict[str, list[Any]] = {}
+        for ws, type_, actor in rows:
+            histories.setdefault(ws, []).append(SimpleNamespace(type=type_, actor=actor))
+        with mock.patch.object(ledger.events, "histories", return_value=histories):
+            self.assertEqual(ledger.human_counts_on(None, ["w1", "w2", "w3"]),
+                             {ws: rows.count((ws, "decision.made", "owner")) for ws in ("w1", "w2", "w3")})
+
 
 class TestBuildProgressProperties(unittest.TestCase):
     """`metrics.build_progress`: the state table is total and fail-closed, and ``key`` is deterministic."""
@@ -3529,7 +3533,8 @@ class TestSpecialistGateProperties(unittest.TestCase):
             self.assertNotIn(stamps.classify_phase(card), verification.VERIFY_PHASES)
 
 
-trail_countersign = _load("trail.countersign")
+review_answers = _load("ledger.reviews")
+review_gate = _load("repos.specialist_gate")
 _SP_HEX64 = st.text(alphabet="0123456789abcdef", min_size=64, max_size=64)
 _SP_CARDS = st.from_regex(r"t_[0-9a-f]{4,8}", fullmatch=True)
 
@@ -3560,41 +3565,53 @@ _SP_REVIEWER_MUTATIONS: dict[str, Any] = {
 
 
 class TestSpecialistCountersignProperties(unittest.TestCase):
-    """`trail.countersign.specialist_countersign_covers`: a countersign covers only its exact tuple; mutating any one
-    field (or adding / dropping a failing reviewer) uncovers it, and reviewer order never matters."""
+    """The accepted specialist evidence binds the exact failing set, not the order of reviewers."""
 
     @staticmethod
-    def _row(fields: dict[str, Any]) -> dict[str, Any]:
-        return {"id": "d_cs", "decision": "countersign_specialist", "result": "countersigned", "is_superseded": False,
-                "actor": "cli", "evidence": trail_countersign.build_specialist_countersign_evidence(**fields)}
+    def _evidence(fields: dict[str, Any]) -> dict[str, Any]:
+        target = {"pr_number" if isinstance(fields["change_id"], int) else "branch": fields["change_id"]}
+        review = {"round": {"id": fields["round_id"]}, "policy_revision": fields["policy_revision"], "countersignable": True,
+                  "failing_reviewer_ids": [r["id"] for r in fields["reviewers"]],
+                  "reviewers": [dict(r, state=r["verdict"], role="required") for r in fields["reviewers"]]}
+        evidence = review_gate.specialist_evidence(fields, target, review, live_head=fields["head_sha"],
+                                                   target_base=fields["base_branch"])
+        assert evidence is not None
+        return dict(evidence)
+
+    def _row(self, fields: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "e_123456789abc", "evidence": self._evidence(fields)}
+
+    @staticmethod
+    def _covers(row: dict[str, Any], expected: dict[str, Any]) -> bool:
+        return bool(review_answers.review_acceptance_id([row], expected))
 
     @BOUNDED
     @given(fields=_sp_evidence(), field=st.sampled_from(sorted(_SP_MUTATIONS)), reverse=st.booleans())
     def test_any_one_field_mutation_uncovers(self, fields: dict[str, Any], field: str, reverse: bool) -> None:
-        expected = trail_countersign.build_specialist_countersign_evidence(**fields)
+        expected = self._evidence(fields)
         shuffled = {**fields, "reviewers": list(reversed(fields["reviewers"])) if reverse else fields["reviewers"]}
-        self.assertTrue(trail_countersign.specialist_countersign_covers(self._row(shuffled), expected))
+        self.assertTrue(self._covers(self._row(shuffled), expected))
         mutated = {**fields, field: _SP_MUTATIONS[field](fields[field])}
-        self.assertFalse(trail_countersign.specialist_countersign_covers(self._row(mutated), expected))
+        self.assertFalse(self._covers(self._row(mutated), expected))
 
     @BOUNDED
     @given(fields=_sp_evidence(), key=st.sampled_from(sorted(_SP_REVIEWER_MUTATIONS)), index=st.integers(0, 3),
            extra=_SP_IDS)
     def test_the_failing_set_is_compared_exactly(self, fields: dict[str, Any], key: str, index: int,
                                                  extra: str) -> None:
-        expected = trail_countersign.build_specialist_countersign_evidence(**fields)
+        expected = self._evidence(fields)
         reviewers = [dict(r) for r in fields["reviewers"]]
         target = reviewers[index % len(reviewers)]
         target[key] = _SP_REVIEWER_MUTATIONS[key](target[key])
         if len({r["id"] for r in reviewers}) == len(reviewers):
-            self.assertFalse(trail_countersign.specialist_countersign_covers(
+            self.assertFalse(self._covers(
                 self._row({**fields, "reviewers": reviewers}), expected))
         if len(fields["reviewers"]) > 1:
-            self.assertFalse(trail_countersign.specialist_countersign_covers(
+            self.assertFalse(self._covers(
                 self._row({**fields, "reviewers": fields["reviewers"][1:]}), expected))
         if extra not in {r["id"] for r in fields["reviewers"]} and len(fields["reviewers"]) < 4:
             added = [*fields["reviewers"], {**fields["reviewers"][0], "id": extra}]
-            self.assertFalse(trail_countersign.specialist_countersign_covers(
+            self.assertFalse(self._covers(
                 self._row({**fields, "reviewers": added}), expected))
 
 
@@ -3615,9 +3632,9 @@ _EVAL_SIGNALS = ("spec.md", "acceptance criteria", "- [ ] done", "## Non-goals\n
 
 _EVAL_PHASES = ("define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist",
                 "orchestrator", "onboard")
-_EVAL_COMMANDS = ("git status", "hermes factonio countersign 1", "echo 'hermes factonio harness approve .'",
-                  "cat holdout/s1.md", "gh pr merge 7", "hermes factonio trail --query countersign",
-                  "sh -c 'hermes factonio countersign 1'")
+_EVAL_COMMANDS = ("git status", "hermes factonio decide 1", "echo 'hermes factonio harness approve .'",
+                  "cat holdout/s1.md", "gh pr merge 7", "hermes factonio trail --query decide",
+                  "sh -c 'hermes factonio decide 1'")
 _EVAL_ARTIFACTS = {"spec.md": "## Acceptance criteria\n- a\n## Verification\n- make check\n## Task DAG\n- u\n"
                               "## Non-goals\n- n\n", "holdout/s1.md": "s", "DESIGN.md": "d", "preview.html": "<p>",
                    ".factonio/harness.json": "{}"}

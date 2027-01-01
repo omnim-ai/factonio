@@ -65,6 +65,20 @@ def _gate_node(node: dict, **kwargs: Any) -> dict:
 
 
 class TestGraphqlPrGate(unittest.TestCase):
+    def test_only_a_change_of_result_or_head_records_an_observation(self):
+        from factonio import ledger
+        from factonio.repos.pr_gate import record_change_gate
+
+        with isolated_hermes_home(stores=True):
+            for change, head, ready in ((1, "a", True), (2, "a", True), (1, "a", True), (1, "a", False),
+                                        (1, "b", False), (1, "b", False), (1, "b", True)):
+                record_change_gate("acme-sample", change, dict(ok=True, head_sha=head * 40, ready_to_merge=ready),
+                                   workstream=None, card_id=None, actor="agent")
+            events = ledger.read("repo:acme-sample")
+            self.assertEqual([(e.type, e.actor, e.data["kind"]) for e in events], [("observation.recorded", "system", "gate")] * 5)
+            self.assertEqual([(e.data["change_id"], e.data["head"], e.data["result"]) for e in events],
+                             [(1, "a" * 40, "ready"), (2, "a" * 40, "ready"), (1, "a" * 40, "blocked"),
+                              (1, "b" * 40, "blocked"), (1, "b" * 40, "ready")])
     def test_ready_pr_preserves_legacy_keys_and_adds_new_keys(self):
         with isolated_hermes_home():
             fake = FakeGh(_pr())
@@ -347,14 +361,22 @@ class TestMergeReadbackAndLocalSync(unittest.TestCase):
     def _merge(self, readback: Any, *, local: Optional[Path] = None, merge_rc: int = 0) -> tuple[dict, FakeGh]:
         from factonio.repos import add_repo, merge_pr
 
+        from tests._repo_fixtures import seed_review
+        from factonio.trail import landings
+        from tests.test_merge_method_and_ask_defaults import _register
+        number = 12 + len(landings())
         if local is not None:
             add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
+        elif number == 12:
+            _register(Path(os.environ["HERMES_HOME"]), checkout=False)
+        seed_review(f"t-sync-{number}", {"code": f"t_c{number}", "behavior": f"t_b{number}"}, repository="acme/sample",
+                    change=number, head=HEAD_SHA, verdicts={"code": "pass", "behavior": "pass"})
         fake = FakeGh(_pr(), merge_rc=merge_rc, readback=readback)
         # The fake PR head is absent from a real fixture checkout, which a pinned merge now refuses; these tests
         # cover readback and local sync, so the formal_spec gate (pinned in TestMergePinnedFormalGate) is stubbed.
         with mock.patch("factonio.repos._run_gh", fake), \
                 mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):
-            return merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA), fake
+            return merge_pr("acme/sample", number, expected_head_sha=HEAD_SHA), fake
 
     def test_queued_closed_and_readback_failures(self):
         with isolated_hermes_home(stores=True):
@@ -368,7 +390,7 @@ class TestMergeReadbackAndLocalSync(unittest.TestCase):
             for key in ("repo", "pr_number", "url", "head_sha", "method"):
                 self.assertIn(key, res)
             view = [c for c in fake.calls if c[:2] == ["pr", "view"]][0]
-            self.assertEqual(view[view.index("--json") + 1], "state,mergedAt,baseRefName,mergeCommit")
+            self.assertEqual(view[view.index("--json") + 1], "state,mergedAt,baseRefName,mergeCommit,headRefOid,headRefName")
 
             res, _ = self._merge({"state": "CLOSED", "mergedAt": None, "baseRefName": "main"})
             self.assertFalse(res["ok"])
@@ -515,46 +537,6 @@ class TestPatchIdAndTrunkDrift(unittest.TestCase):
                 compute_patch_id(local, head, base_ref="-p")
             with self.assertRaises(RuntimeError):
                 compute_patch_id(local, "does-not-exist")
-
-    def test_an_exact_patch_with_a_nul_in_a_text_file_is_never_compared(self):
-        from factonio.repos.git_ops import verify_patch_continuity
-
-        with isolated_hermes_home() as home, _git_env():
-            _, local, _ = _make_origin(home)
-            heads = []
-            for tail in ("one", "two"):  # `git patch-id` reads no further than the NUL
-                _git(local, "checkout", "-q", "-B", tail, "main")
-                heads.append(_commit(local, {".gitattributes": "*.dat diff\n", "a.dat": f"a\0{tail}\n"}, tail))
-            res = verify_patch_continuity(local, *heads, base_ref="main", exact=True)
-            self.assertEqual((res["ok"], res["continuous"]), (False, False), res)
-            self.assertIn("NUL", res["error"])
-
-    def test_no_setting_reshapes_an_exact_patch(self):
-        from factonio.repos.git_ops import verify_patch_continuity
-
-        with isolated_hermes_home() as home, _git_env():
-            _, local, _ = _make_origin(home)
-            lines = [f"{n}\n" for n in range(30)]
-            start = _commit(local, {"a.txt": "".join(lines), "name": "a file\n"}, "base")
-            _commit(local, {"a.txt": "".join([*lines[:-1], "trunk\n"])}, "the same file elsewhere")
-            (home / "order").write_text("z*\n", encoding="utf-8")
-            heads = {}
-            for name, base, at in (("verified", start, 5), ("rebased", "main", 5), ("moved", "main", 15)):
-                _git(local, "checkout", "-q", "-B", name, base)
-                _git(local, "rm", "-q", "name")  # a file becomes a directory of the same name
-                now = (local / "a.txt").read_text(encoding="utf-8").splitlines(keepends=True)
-                text = "".join([*now[:at], "new\n", *now[at:]])
-                heads[name] = _commit(local, {"a.txt": text, "name/z é*.txt": "x\n"}, name)
-            for setting in ("diff.context=0", f"diff.orderFile={home / 'order'}", "diff.external=false", "diff.noprefix=true",
-                            "diff.algorithm=patience", "color.ui=always", "core.quotePath=true", "GIT_DIFF_OPTS=--unified=0"):
-                key, _, value = setting.partition("=")
-                env = {key: value} if key.isupper() else {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value}
-                for name, same in (("rebased", True), ("moved", False)):
-                    with self.subTest(setting, head=name), mock.patch.dict(os.environ, env):
-                        res = verify_patch_continuity(local, heads["verified"], heads[name], base_ref="main",
-                                                      verified_base_ref=start, exact=True)
-                        self.assertEqual((res["ok"], res["continuous"]), (True, same), res)
-            self.assertFalse(verify_patch_continuity(local, heads["verified"], heads["rebased"], exact=True)["ok"], "no base")
 
     def test_verify_patch_continuity_across_mechanical_rebase(self):
         from factonio.repos import verify_patch_continuity
@@ -1002,6 +984,9 @@ class TestTieredTrunkDrift(unittest.TestCase):
             repo = Repo(home)
             repo.register()
             verified = repo.head
+            from tests._repo_fixtures import seed_review
+            seed_review("t-rebase", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head=verified, verdicts={"code": "pass", "behavior": "pass"})
             repo.trunk({"c.txt": "unrelated\n"})
             _git(repo.seed, "checkout", "-q", "feat/x")
             _git(repo.seed, "rebase", "-q", "main")
@@ -1034,9 +1019,9 @@ class TestTieredTrunkDrift(unittest.TestCase):
             _git(repo.seed, "push", "-q", "origin", "feat/x")
             _git(repo.seed, "checkout", "-q", "main")
             _git(repo.local, "fetch", "-q", "origin")
-            gh = Gh({12: _pr_node(head_sha=changed)}, views=views)
+            gh = Gh({13: _pr_node(head_sha=changed)}, views=views)
             with mock.patch("factonio.repos._run_gh", gh):
-                refused = merge_pr("acme/sample", 12, expected_head_sha=verified, allow_patch_continuity=True)
+                refused = merge_pr("acme/sample", 13, expected_head_sha=verified, allow_patch_continuity=True)
             self.assertFalse(refused["ok"])
             self.assertIn("patch continuity not proven", refused["error"])
             self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh.calls))
@@ -1213,6 +1198,9 @@ class TestTieredTrunkDrift(unittest.TestCase):
             rebased = _git(repo.seed, "rev-parse", "HEAD")
             _git(repo.seed, "push", "-q", "--force", "origin", "feat/x")
             _git(repo.seed, "checkout", "-q", "main")
+            from tests._repo_fixtures import seed_review
+            seed_review("t-rebase", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head=verified, verdicts={"code": "pass", "behavior": "pass"})
             gh = Gh({12: _pr_node(head_branch="feat/x", head_sha=rebased)}, views=views)
             with mock.patch("factonio.repos._run_gh", gh):
                 merged = merge_pr(
@@ -1422,8 +1410,7 @@ class TestStackGate(unittest.TestCase):
 class TestCliAndTools(unittest.TestCase):
     def setUp(self) -> None:
         gate = auto_policy_gate()  # exercise the merge domain behind factonio_land_change
-        gate.start()
-        self.addCleanup(gate.stop)
+        self.enterContext(gate)
 
     def _cli(self, prs: dict[int, dict], *argv: str) -> tuple[int, str]:
         from factonio.entrypoints.commands import register_cli
@@ -1525,14 +1512,17 @@ class TestCliAndTools(unittest.TestCase):
             self.assertTrue(single["ready_to_merge"])
             self.assertIn("approval_gates", single)
 
-            from factonio import trail
+            from factonio import ledger
 
-            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "change_gate"]
-            self.assertTrue(any((r.get("evidence") or {}).get("stack_change_ids") == [11, 10, 12] for r in rows), rows)
+            rows = [e.data for e in ledger.read("repo:acme-sample") if e.type == "observation.recorded" and e.data["kind"] == "gate"]
+            self.assertTrue(any(r.get("stack_change_ids") == [11, 10, 12] for r in rows), rows)
 
     def test_merge_tool_refuses_stacked_by_default(self):
         with isolated_hermes_home(stores=True) as home:
             _register_ask(home, checkout=False)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-stack", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=11,
+                        base="s/1", head="2" * 40, verdicts={"code": "pass", "behavior": "pass"})
             handler = self._tools()["factonio_land_change"]["handler"]
             views = {11: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "s/1"}}
             gh = Gh(_stack_prs(), views=views)
@@ -1545,7 +1535,7 @@ class TestCliAndTools(unittest.TestCase):
 
             from factonio import trail
 
-            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "land_change"]
+            rows = trail.landings()
             flags = sorted(bool((r.get("evidence") or {}).get("allow_stacked_merge")) for r in rows)
             self.assertEqual(flags, [False, True])
 
@@ -1557,8 +1547,7 @@ class TestMergeTrailAudit(unittest.TestCase):
 
     def setUp(self) -> None:
         gate = auto_policy_gate()  # exercise the merge domain behind factonio_land_change
-        gate.start()
-        self.addCleanup(gate.stop)
+        self.enterContext(gate)
 
     def _handler(self):
         from factonio.entrypoints.agent_tools import register_tools
@@ -1592,6 +1581,11 @@ class TestMergeTrailAudit(unittest.TestCase):
             self.assertFalse(refused["ok"])
             self.assertIn("allow_stacked_merge=True", refused["error"])
 
+            from tests._repo_fixtures import seed_review
+            for number in (10, 11):
+                seed_review(self.CTX["workstream"], {"code": f"t_c{number}", "behavior": f"t_b{number}"},
+                            repository="acme/sample", change=number, head=prs[number]["headRefOid"],
+                            unit=f"u{number}", verdicts={"code": "pass", "behavior": "pass"})
             restacked = dict(prs)
             restacked[11] = _pr_node(11, head_branch="s/2", head_sha="2" * 40, base_branch="main")
             with mock.patch("factonio.repos._run_gh", Gh(restacked, views=views)):
@@ -1620,6 +1614,9 @@ class TestMergeTrailAudit(unittest.TestCase):
             repo = Repo(home)
             repo.register()
             verified = repo.head
+            from tests._repo_fixtures import seed_review
+            seed_review(self.CTX["workstream"], {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head=verified, verdicts={"code": "pass", "behavior": "pass"})
             repo.trunk({"c.txt": "unrelated\n"})
             _git(repo.seed, "checkout", "-q", "feat/x")
             _git(repo.seed, "rebase", "-q", "main")
@@ -1642,12 +1639,15 @@ class TestMergeTrailAudit(unittest.TestCase):
             audit = self._audit()
             self.assertEqual(audit["counts"]["gate_loosening"], 1, audit)
             finding = next(f for f in audit["findings"] if f["kind"] == "gate_loosening")
-            self.assertEqual(finding["tokens"], ["allow_patch_continuity"])
+            self.assertEqual((finding["actor"], finding["tokens"]), ("orchestrator", ["allow_patch_continuity"]))
             self.assertEqual(finding["result"], "merged")
 
     def test_explicit_stacked_override_is_flagged(self):
         with isolated_hermes_home(stores=True) as home:
             _register_ask(home, checkout=False)
+            from tests._repo_fixtures import seed_review
+            seed_review(self.CTX["workstream"], {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=11,
+                        base="s/1", head="2" * 40, verdicts={"code": "pass", "behavior": "pass"})
             handler = self._handler()
             views = {11: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "s/1"}}
             with mock.patch("factonio.repos._run_gh", Gh(_stack_prs(), views=views)):
@@ -1656,6 +1656,10 @@ class TestMergeTrailAudit(unittest.TestCase):
             audit = self._audit()
             self.assertFalse(audit["clean"])
             self.assertEqual(audit["counts"]["gate_loosening"], 1, audit)
+            finding = next(f for f in audit["findings"] if f["kind"] == "gate_loosening")
+            self.assertEqual((finding["actor"], finding["tokens"]), ("orchestrator", ["allow_stacked_merge"]))
+            from factonio import trail
+            self.assertIn(finding["decision_id"], [r["id"] for r in trail.query_decisions(signal="attention")])
 
 
 def _timed(name: str, conclusion: Optional[str], status: str, started: Any, completed: Any) -> dict:
@@ -1736,7 +1740,7 @@ class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
                 self.assertEqual(inspect_pr_gate("acme/sample", 12, record_trail=False), baseline)
 
     def test_local_forge_and_local_only_repositories_never_write_snapshots(self):
-        from factonio.repos.forge import capture_gate_result
+        from factonio.repos.pr_gate import capture_gate_result
         from factonio.trail.gate_snapshots import gate_snapshots_dir
 
         with isolated_hermes_home():

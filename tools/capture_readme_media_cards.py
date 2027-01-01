@@ -19,7 +19,7 @@ const CW_DRAFT = 'omnim-ai-factonio-assisted-evidence-drafting';
 const CW_SEARCH = 'omnim-ai-factonio-search-history';
 const CW_KEYS = 'omnim-ai-factonio-keyboard-shortcuts';
 const CARDS_LAND_ID = `land_change:${V2_REPO}:521`;
-const CARDS_REJECT_ID = `review_rejection:${V2_REPO}:511`;
+const CARDS_REJECT_ID = `decision:${V2_REPO}:511`;
 const cChange = (n, merged = null) => ({ forge: 'github', change_id: n, url: `https://github.com/omnim-ai/factonio/pull/${n}`, head_sha: V2_HEAD,
   state: merged === null ? 'open' : 'merged', merged_ms: merged === null ? null : V2_NOW - merged * 86400000 });
 /** A unit with its served badge, tone, Merge Gate readiness and activity written out (served as is). */
@@ -29,9 +29,6 @@ const cMerged = (key, title, days) => cUnit(key, title, 'merged', ['pass', 'pass
   { change: cChange(Number(key.split(':')[1]), days) });
 const cSteps = (define, design) => [frameStep('define', define, [], { wall_seconds: define === 'pass' ? 754 : null }),
   frameStep('design', design, [], { wall_seconds: design === 'pass' ? 495 : null })];
-const COUNTERSIGN_511 = v2Action({ kind: 'countersign', label: 'Countersign', consequence_label: 'Records your countersignature; the Merge Gate may proceed.',
-  endpoint: '/countersign', confirmation: 'hold_or_sha', accepts_idempotency_key: true, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }],
-  pins: { repo: 'omnim-ai/factonio', workstream: CW_EXPORTS, change_id: 511, expected_head_sha: V2_HEAD, verify_card_ids: ['t_511c'] } });
 const CARDS_LIST = railList('session', [
   railWs(CW_BILLING, 'Billing webhooks', 'needs_you', [
     cMerged('pr:519', 'Store delivery log', 2),
@@ -43,11 +40,11 @@ const CARDS_LIST = railList('session', [
     needs: [{ item_id: CARDS_LAND_ID, kind: 'land_change', title: 'Verify webhook signatures', unit_key: 'pr:521' }] }),
   railWs(CW_EXPORTS, 'Report exports', 'needs_you', [
     cUnit('pr:511', 'Check export permissions', 'needs_input', ['pass', 'pass', 'fail', 'pending'], 'Rejected', 'bad', 'held', 'needs_you',
-      { status_line: 'Rejected', need: { item_id: CARDS_REJECT_ID, kind: 'review_rejection' } }),
+      { status_line: 'Rejected', need: { item_id: CARDS_REJECT_ID, kind: 'decision' } }),
     cUnit('pr:524', 'Sign payloads', 'running', ['pass', 'pass', 'running', 'pending'], 'Held', 'warn', 'held', 'running',
       { live: 75, active_seconds: 1310, status_line: 'AI Verification \u00b7 Code 1/1 \u00b7 Behavior 0/1' }),
   ], { framing_steps: cSteps('pass', 'pass'), planned_units: 3, done_units: 1, needs_you_count: 1, human_decision_count: 0,
-    needs: [{ item_id: CARDS_REJECT_ID, kind: 'review_rejection', title: 'Check export permissions', unit_key: 'pr:511' }] }),
+    needs: [{ item_id: CARDS_REJECT_ID, kind: 'decision', title: 'Check export permissions', unit_key: 'pr:511' }] }),
   railWs(CW_UPLOADS, 'Retry failed uploads', 'attention', [
     cUnit('pr:514', 'Retry on timeout', 'attention', ['pass', 'pass', 'fail', 'pending'], 'Rejected', 'bad', 'held', 'attention', { status_line: 'Rejected \u00b7 Code Check' }),
   ], { mode: 'quick', framing: { define: 'skipped', design: 'skipped' }, framing_steps: cSteps('skipped', 'skipped'), human_decision_count: null }),
@@ -58,9 +55,8 @@ const CARDS_LIST = railList('session', [
   railWs(CW_KEYS, 'Keyboard shortcuts', 'done', [cMerged('pr:475', 'Map shortcuts', 7), cMerged('pr:476', 'Show shortcut help', 6)],
     { framing_steps: cSteps('pass', 'pass'), human_decision_count: 1 }),
 ]);
-const CARDS_DETAILS = Object.fromEntries(CARDS_LIST.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w, {
-  'pr:511': { served: { actions: [COUNTERSIGN_511] } },
-}, w.workstream === CW_DRAFT ? { framing_cards: RF_EVID_CARDS } : {})]));
+const CARDS_DETAILS = Object.fromEntries(CARDS_LIST.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w, {},
+  w.workstream === CW_DRAFT ? { framing_cards: RF_EVID_CARDS } : {})]));
 const CARDS_INBOX = railInbox('session', [{ ...railItem(CARDS_LAND_ID, 'land_change', true, 'Verify webhook signatures', { workstream: CW_BILLING, unit_key: 'pr:521',
   context: 'Billing webhooks', sentence: 'A verified Change with a green Merge Gate waits for you to land it.' }), lane: 'needs_you',
   reason: 'Merge Gate ready: land #521', actions: [{ ...LAND, label: 'Land #521', consequence_label: `Merges change 521 of omnim-ai/factonio at ${V2_HEAD.slice(0, 7)} (squash).`,

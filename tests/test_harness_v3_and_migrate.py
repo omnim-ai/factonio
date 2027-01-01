@@ -20,7 +20,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
-    _commit_all, _git, _harnessed_repo, _make_repo, _write, approval_stub, approve_test_repo, as_v2_manifest,
+    approve_harness, _commit_all, _git, _harnessed_repo, _make_repo, _write, approval_stub, approve_test_repo, as_v2_manifest,
     fake_env_runner, harness_cli,
 )
 
@@ -957,7 +957,6 @@ class TestProveRedSetup(unittest.TestCase):
             self.assertEqual(res["head_result"]["exit_code"], 0)
             self.assertIn("setup failed at the base (setup_steps[0]: exited with code 1): a setup failure is no red "
                           "proof", res["errors"])
-            from factonio.harness import approve_harness
 
             approve_harness(str(repo), revoke=True)  # grants coexist: clear the base's, then approve only HEAD's
             approve_test_repo(repo)  # approving only HEAD's harness leaves the base's setup unapproved
@@ -1225,7 +1224,7 @@ class TestEnvRunnerExecution(unittest.TestCase):
             self.assertEqual(_markers(marks), [])
 
     def test_prove_red_runs_head_and_base_in_their_own_approved_sessions(self) -> None:
-        from factonio.harness import approve_harness, prove_red_before_green
+        from factonio.harness import prove_red_before_green
 
         with isolated_hermes_home() as home:
             marks = home / "m"
@@ -1780,7 +1779,7 @@ class TestStandaloneSetupSteps(unittest.TestCase):
                              (1, 1, [steps[0]["argv"]], 0))
             self.assertEqual(_markers(marks), ["setup"])  # written by the runner session's command
             (marks / "setup").unlink()
-            ha.approve_harness(str(repo), revoke=True)
+            approve_harness(str(repo), revoke=True)
             res, rec, host_runs = self._run(repo, steps)
             self.assertEqual((res["ok"], res["status"], hs.normalize_setup_receipt(res)["status"]), (False, "fail", "fail"))
             self.assertTrue(res["error"].startswith(hr.STANDALONE_SETUP_ERROR.format("")), res["error"])

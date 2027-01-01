@@ -18,18 +18,19 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests import test_v2_owner_gates as gates
+from tests._repo_fixtures import seed_mode
 from tests._env import isolated_hermes_home
 from tests.test_plan_review import WS, _owner
 from tests.test_summary_api_enrichment import OTHER, WORKSTREAM, _seed_cards
 from tests.test_v2_inbox import _seed_mixed
 from tests.test_v2_workstreams import API, _client, _home
 
-from factonio import metrics, trail
+from factonio import ledger, metrics, trail
 from factonio.foundation.store_kanban import read_snapshot
-from factonio.orchestrator import desktop_gates, pause, pause_owner, plan_review
+from factonio.orchestrator import pause, pause_owner, plan_review, repair_questions
 from factonio.projections import memo, watermark
 from factonio.projections.workstream_grains import VIEW
-from factonio.trail import store as trail_store
+from factonio.ledger import store as event_store
 
 
 class TestLiveReads(unittest.TestCase):
@@ -45,12 +46,14 @@ class TestLiveReads(unittest.TestCase):
         # Never prime the read under test with a successful response for its stores.
         with isolated_hermes_home() as control:
             _seed_cards(control, time.time())
+            ledger.append(OTHER, lambda _: [])
             _, client = _client()
             before = state(client.get(route))
             self.assertEqual(before, (OTHER, "k0.t0", "waiting", 0))
 
         with isolated_hermes_home() as home:
             _seed_cards(home, time.time())
+            ledger.append(OTHER, lambda _: [])
             _, client = _client()
             board = home / "kanban.db"
             for suffix in ("-wal", "-shm"):
@@ -131,12 +134,12 @@ class TestCommitsDuringReads(unittest.TestCase):
                 holder.execute("SELECT 1 FROM tasks").fetchone()
                 _rename(board, "[define] In the WAL")
                 before = rows(client.get(f"{API}/v2/workstreams"))
-                self.assertEqual(before[OTHER]["title"], "In the WAL")
+                self.assertEqual(before[OTHER]["framing_steps"][0]["latest"]["title"], "In the WAL")
                 self.assertGreater(os.stat(f"{board}-wal").st_size, 0)
             during, fetches = self._get_during(client, "/v2/workstreams", lambda: _rename(board, "[define] Renamed"))
         self.assertEqual((rows(during), fetches), (before, 1))
         after = rows(client.get(f"{API}/v2/workstreams"))
-        self.assertEqual((after[OTHER]["title"], after[OTHER]["status"], after[OTHER]["running_count"]),
+        self.assertEqual((after[OTHER]["framing_steps"][0]["latest"]["title"], after[OTHER]["status"], after[OTHER]["running_count"]),
                          ("Renamed", "in_progress", 1))
         self.assertEqual(after[WORKSTREAM], before[WORKSTREAM])
         self.assertEqual(_files(home), files)
@@ -146,9 +149,19 @@ class TestCommitsDuringReads(unittest.TestCase):
             _seed_mixed(home)
             _, client = _client()
             before, files = client.get(f"{API}/v2/inbox").json(), _files(home)
-            during, fetches = self._get_during(client, "/v2/inbox", lambda: trail.log_decision(
-                "approve_design", workstream="ws-in", phase="design", card_id="t_ds", actor="human", why="ok"))
-            self.assertEqual((during.status_code, fetches), (200, 1), during.text)
+            from factonio.projections import ledger
+            from tests.test_v2_foundation import _design_question
+
+            read = ledger.read_questions
+
+            def answer_after_snapshot() -> Any:
+                snapshot = read()
+                _design_question("ws-in", approve=True)
+                return snapshot
+
+            with mock.patch.object(ledger, "read_questions", side_effect=answer_after_snapshot) as reads:
+                during = client.get(f"{API}/v2/inbox")
+            self.assertEqual((during.status_code, reads.call_count), (200, 1), during.text)
             self.assertEqual(during.json(), before)
             after = client.get(f"{API}/v2/inbox").json()
             self.assertEqual([i for i in before["items"] if i not in after["items"]],
@@ -164,7 +177,7 @@ class TestCommitsDuringReads(unittest.TestCase):
             res, _ = self._get_during(client, "/v2/inbox", mock.Mock(side_effect=sqlite3.OperationalError("disk I/O")))
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
             self.assertEqual((_files(home), _views()), (files, []))
-            for store in (home / "kanban.db", trail.trail_db_path()):
+            for store in (home / "kanban.db", ledger.ledger_path()):
                 with closing(sqlite3.connect(store, timeout=0)) as conn:
                     conn.execute("BEGIN EXCLUSIVE")
 
@@ -190,24 +203,32 @@ class TestCommitsDuringReads(unittest.TestCase):
         self.assertEqual((res.status_code, fetches), (status, 2 if status == 200 else 3), res.text)
         if status == 503:
             self.assertEqual((res.json()["detail"]["code"], _views()), ("store_unavailable", []))
-        self.assertEqual(client.get(f"{API}{route}").json()["title"], f"Board {times - 1}")
+        self.assertEqual(client.get(f"{API}{route}").json()["framing_steps"][0]["latest"]["title"], f"Board {times - 1}")
 
 
 # Another process: a real reader held after its last query until told to finish.
 _READER = """
 import sys
 from unittest import mock
-from factonio.orchestrator import desktop_gates, plan_review
+from factonio import ledger as events_db
+from factonio.ledger import store as event_store
+from factonio.orchestrator import repair_questions
 from factonio.projections import events, intervention_reads, ledger, watermark
-from factonio.trail import store
+
+def promise():
+    try:
+        repair_questions.read_facts("acme-api-other", "promise_change", "t_other", None)
+    except repair_questions.Changed:
+        return  # the board was read; this Define Card is not a waiting amendment
+    raise AssertionError("the ordinary Define Card cannot offer a changed promise")
 
 module, seam, read = {
     "events": (watermark, "watermark_on", lambda: events.changes_since(None)),
-    "trail": (ledger, "_audit_flags", lambda: ledger.load_ledger(ledger.parse_query({}), {})),
+    "trail": (event_store, "_history", lambda: ledger.load_ledger(ledger.parse_query({}), {})),
     "card": (intervention_reads, "watermark_on", lambda: intervention_reads._card_facts("t_other", {})),
-    "plan": (plan_review, "query_workstream_cards", lambda: plan_review._read_stores("acme-api-other")),
-    "promise": (desktop_gates, "query_workstreams_cards", lambda: desktop_gates._live_pins({}, "acme-api-other", "t_other")),
-    "rows": (store, "workstream_rows_on_conn", lambda: store.read_workstream_rows("acme-api-other", ("approve",))),
+    "plan": (event_store, "_events", lambda: events_db.read("acme-api-other")),
+    "promise": (repair_questions, "query_workstreams_cards", promise),
+    "rows": (event_store, "_history", lambda: events_db.histories("note.recorded")),
 }[sys.argv[1]]
 query = getattr(module, seam)
 
@@ -231,11 +252,11 @@ with mock.patch.object(module, seam, side_effect=held):
 
 class TestOverlappingReads(unittest.TestCase):
     def test_a_reader_in_another_process_that_outlasts_a_detail_read_leaves_at_most_what_the_next_read_removes(self) -> None:
-        both = ("kanban.db", "trail.db")
+        both = ("kanban.db", "ledger.db")
         for reader, end, joined, commit, then in (
-                ("events", "serves", both, None, "read"), ("trail", "serves", ("trail.db",), None, "read"),
-                ("card", "serves", both, None, "read"), ("plan", "serves", ("kanban.db",), None, "read"),
-                ("promise", "serves", ("kanban.db",), None, "read"), ("rows", "serves", ("trail.db",), None, "read"),
+                ("events", "serves", both, None, "read"), ("trail", "serves", ("ledger.db",), None, "read"),
+                ("card", "serves", both, None, "read"), ("plan", "serves", ("ledger.db",), None, "read"),
+                ("promise", "serves", ("kanban.db",), None, "read"), ("rows", "serves", ("ledger.db",), None, "read"),
                 ("card", "fails", both, None, "read"), ("events", "serves", both, "joined", "read"),
                 ("events", "serves", both, "first", "read"), ("events", "serves", both, "joined", "write")):
             with self.subTest(reader=reader, end=end, commit=commit, then=then), _home() as home, \
@@ -249,7 +270,9 @@ class TestOverlappingReads(unittest.TestCase):
         _seed_cards(home, time.time())
         _, client = _client()
         route = f"{API}/v2/workstreams/{OTHER}"
-        stores = {path.name: path for path in (home / "kanban.db", trail.trail_db_path())}
+        stores = {path.name: path for path in (home / "kanban.db", ledger.ledger_path())}
+        seed_mode(OTHER, "feature", "t_other")
+        ledger.append(OTHER, lambda _: [ledger.New("note.recorded", "owner", {"text": "Other work"})])
         files, fetch, data = _files(home), metrics.thread_cards, [path.read_bytes() for path in stores.values()]
         self.assertEqual([f for f in files if f.endswith(("-wal", "-shm"))], [])
         others: list[subprocess.Popen[str]] = []
@@ -274,7 +297,7 @@ class TestOverlappingReads(unittest.TestCase):
         with mock.patch.object(metrics, "thread_cards", side_effect=start_then_fetch):
             detail = client.get(route)
         self.assertEqual((detail.status_code, len(others)), (200, 1), detail.text)
-        self.assertEqual(detail.json()["title"], "Other work")
+        self.assertEqual(detail.json()["framing_steps"][0]["latest"]["title"], "Other work")
         out, _ = others[0].communicate("\n", timeout=30)
         self.assertEqual((out, others[0].returncode), ("SERVED\n" if end == "serves" else "FAILED\n", 0))
         # SQLite removes the pair only on a close that may write; the other process's ``mode=ro`` one may not.
@@ -286,13 +309,13 @@ class TestOverlappingReads(unittest.TestCase):
             self.assertEqual(_files(home), files)
         title = "Newest" if then == "write" else "Newer" if commit else "Other work"
         after = client.get(route)
-        self.assertEqual((after.status_code, after.json()["title"]), (200, title), after.text)
+        self.assertEqual((after.status_code, after.json()["framing_steps"][0]["latest"]["title"]), (200, title), after.text)
         self.assertEqual(_files(home), files)
         if not commit:
             self.assertEqual([path.read_bytes() for path in stores.values()], data)
         notes = [why for why in ("Newer", "Newest") if commit and (why == "Newer" or then == "write")]
         for name, sql, rows in (("kanban.db", "SELECT title FROM tasks WHERE id = 't_other'", [f"[define] {title}"]),
-                                ("trail.db", "SELECT why FROM decisions WHERE decision = 'note' ORDER BY rowid", notes)):
+                                ("ledger.db", "SELECT json_extract(data, '$.text') FROM events WHERE json_extract(data, '$.code') = 'note' ORDER BY seq", notes)):
             with closing(sqlite3.connect(f"{stores[name].as_uri()}?immutable=1", uri=True)) as conn:
                 self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual([row[0] for row in conn.execute(sql)], rows)
@@ -351,11 +374,11 @@ class TestOverlappingReads(unittest.TestCase):
                     event.set()
         left = _files(home)  # before any other read
         self.assertEqual({n: r.status_code for n, r in responses.items()}, {"detail": 200, "events": 200})
-        self.assertEqual(responses["detail"].json()["title"], "Other work")
+        self.assertEqual(responses["detail"].json()["framing_steps"][0]["latest"]["title"], "Other work")
         self.assertEqual(left, files)
 
     def test_the_pause_reads_of_a_list_or_detail_that_outlast_a_scope_read_leave_no_sidecar(self) -> None:
-        for pin, module, last_read in ((watermark.pin_trail, pause, "histories_on"),
+        for pin, module, last_read in ((watermark.open_ledger_snapshot, ledger, "streams_with"),
                                        (watermark.pin_kanban, pause_owner, "board_file")):
             with self.subTest(last_read=last_read), isolated_hermes_home() as home, contextlib.ExitStack() as scope:
                 _seed_cards(home, time.time())
@@ -432,30 +455,38 @@ class TestCheckpointsDuringGuardedReads(unittest.TestCase):
             writer.commit()
 
     def test_plan_status_stays_available_and_a_genuine_error_does_not(self) -> None:
-        for name in ("kanban.db", "trail.db"):
-            with self.subTest(store=name), _owner() as fx:
-                card = fx.defined()
-                fx.policy("ask")
-                quiet = fx.status()
-                self.assertEqual((quiet["ok"], quiet["state"]), (True, "awaiting"), quiet)
-                module, seam, path, commit = {
-                    "kanban.db": (plan_review, "query_workstream_cards", Path(os.environ["HERMES_KANBAN_DB"]),
-                                  lambda card=card: self._heartbeat(card)),
-                    "trail.db": (trail_store, "workstream_rows_on_conn", trail.trail_db_path(),
-                                 lambda: trail.log_decision("note", workstream=WS, why="Unrelated note")),
-                }[name]
-                with self._checkpoint_after(module, seam, path, commit):
+        with _owner() as fx:
+            card = fx.defined()
+            fx.policy("ask")
+            quiet = fx.status()
+            self.assertEqual((quiet["ok"], quiet["state"]), (True, "awaiting"), quiet)
+            query = event_store._events
+
+            def note(unrelated: bool = False) -> None:
+                # The writer also reads the stream. Hold only the reader's snapshot.
+                with mock.patch.object(event_store, "_events", query):
+                    if unrelated:
+                        trail.log_decision("note", workstream=WS, why="Unrelated note")
+                    else:
+                        ledger.append(WS, lambda _: [ledger.New("note.recorded", "owner", {"text": "Note"})])
+
+            for path, commit in (
+                (Path(os.environ["HERMES_KANBAN_DB"]), lambda: self._heartbeat(card)),
+                (ledger.ledger_path(), lambda: note(True)),
+                (ledger.ledger_path(), note),
+            ):
+                with self.subTest(store=path.name), self._checkpoint_after(event_store, "_events", path, commit):
                     self.assertEqual(fx.status(), quiet)
                 self.assertEqual(fx.status(), quiet)
-                with mock.patch.object(module, seam, side_effect=sqlite3.OperationalError("disk I/O error")):
-                    self.assertFalse(fx.status()["ok"])
+            with mock.patch.object(event_store, "_events", side_effect=sqlite3.OperationalError("disk I/O error")):
+                self.assertFalse(fx.status()["ok"])
 
     def test_an_approval_is_recorded_once_and_reported_with_its_decision(self) -> None:
         with _owner() as fx:
             card = fx.defined()
             fx.policy("ask")
             version = fx.status()["version"]
-            with self._checkpoint_after(plan_review, "query_workstream_cards", Path(os.environ["HERMES_KANBAN_DB"]),
+            with self._checkpoint_after(plan_review, "observe_plan", Path(os.environ["HERMES_KANBAN_DB"]),
                                         lambda: self._heartbeat(card), due=fx.decisions):
                 result = fx.choose("approve")
             [row] = fx.decisions()
@@ -468,13 +499,14 @@ class TestCheckpointsDuringGuardedReads(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         with case.waiting():
-            sent = gates.body(case.offers()[""], "Approved as shown.")
-            with mock.patch.object(desktop_gates, "query_workstreams_cards", side_effect=sqlite3.OperationalError("disk I/O")):
+            sent = dict(gates.body(case.offers()["approve_promise"]), note="Approved as shown.")
+            with mock.patch.object(repair_questions, "query_workstreams_cards", side_effect=sqlite3.OperationalError("disk I/O")):
                 case.refused(case.api.post(gates.PROMISE, sent), 503, "store_unavailable")
-            with self._checkpoint_after(desktop_gates, "query_workstreams_cards", Path(os.environ["HERMES_KANBAN_DB"]),
-                                        lambda: self._heartbeat("t_am")):
+            self.assertEqual(case.made(), [])
+            with self._checkpoint_after(repair_questions, "query_workstreams_cards", Path(os.environ["HERMES_KANBAN_DB"]),
+                                        lambda: self._heartbeat("t_am"), due=lambda: not case.made()):
                 done = case.recorded(case.api.post(gates.PROMISE, sent))
-            self.assertEqual([row["id"] for row in gates._rows("promise_approval")], [done["decision_id"]])
+            self.assertEqual([row.id for row in case.made()], [done["decision_id"]])
 
 
 class TestPinnedStore(unittest.TestCase):

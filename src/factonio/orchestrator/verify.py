@@ -8,8 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, WORKER_PROFILE, resolve_verify_panel, spec_file_path
-from ..config.config.specialists import SpecialistReviewer
+from ..config.config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_verify_panel, spec_file_path
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..foundation.store_kanban import (
     CardStateUnknown,
@@ -21,18 +20,15 @@ from ..foundation.store_kanban import (
     require_reasoning_effort_support,
     resolve_calling_session_id,
 )
-from .. import trail
 from ..trail import scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
-from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
-from ..verification.delivery_target import VerifyRound, VerifyStage
 from ..verification.use_cases import assignment_evidence
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
 from .common import (
     facade,
     mapping_or_empty,
-    optional_unit,
+    meant_unit,
     phase_model_kwargs,
     require_supplied_unit_stamp,
     require_unit_stamp,
@@ -117,7 +113,7 @@ def _parents(ctx: Mapping[str, Any], conn: Any) -> list[str]:
     holds = open_holds(workstream_tasks(conn, ctx["workstream"]))
     if not holds:
         raise CardStateUnknown("the pause hold Card is missing; run resume again", ctx["workstream"])
-    return [*ctx["parents"], holds[0]]
+    return [holds[0]]  # the admission, not a possibly missing Build Card, identifies this round
 
 
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
@@ -158,8 +154,8 @@ def _create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str
         board=ctx["board"],
         completion_contract="local-only",
         resume_of=ctx.get("resume_of"),
-        idempotency_key=ctx.get("held_key") or _resume_key(ctx, lane),
-        initial_status="blocked" if ctx.get("held_key") else "running",  # held until its rerun is recorded
+        idempotency_key=_resume_key(ctx, lane),
+        initial_status="running",
     )
 
 
@@ -169,6 +165,16 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
                    gate: Optional[dict[str, Any]] = None, unit: Optional[str] = None,
                    mode: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """Everything both card bodies, the `spawn_verify` row and the result share for one verification target."""
+    from .plan_checkpoint import recorded_plan
+    from ..config.config import contract_version_path
+    plan = recorded_plan(repo, workstream, "Verify", board)
+    if plan.direct:
+        spec, acceptance = spec_file_path(workstream), plan.request
+    elif plan.adopted and (digest := plan.documents[0].sha256):
+        spec = contract_version_path(workstream, digest)
+        acceptance = plan.behavior_acceptance(unit)
+    else:
+        raise ValueError("Verify must wait for the newest requested plan to be finished and adopted.")
     full_repo, repo_path = str(repo["repo"]), str(repo["path"])
     pr_ref = f"{full_repo}@{local['branch']}" if local else f"{full_repo}#{pr}"
     zero = scope_is_zero(workstream, unit, mode)
@@ -176,11 +182,6 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
     proven = bool(stamps[0]) and mapping_or_empty((gate or {}).get("receipt")).get("harness_present") is True
     hint_section, harness_section = verify_harness_hint(repo_path, local, run_hint, proven, zero)
     journeys = format_journey_section(repo_path)
-    target_why = (
-        f"Local branch {local['branch']} (base {local['base_branch']}) at {local['head_sha'][:12]}"
-        if local
-        else f"PR #{pr} opened" + (f" at {head_sha[:12]}" if head_sha else "")
-    )
     return {
         "workstream": workstream,
         "slug": str(repo["slug"]),
@@ -193,11 +194,11 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "board": board,
         "holdout_dir": scoped_holdout_dir(workstream, unit),
         "zero_scope": zero,
+        "acceptance": acceptance.encode(), "direct": plan.direct, "version": plan.version,
         "contract": None,  # set for a new round with a Behavior Check (`assign_contract`)
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
         "harness_path": str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None,
-        "target_why": target_why,
         "unit": unit,
         "round": verify_round_inputs(workstream, board, unit),
         "mv_stamps": stamps,
@@ -211,7 +212,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
             "pr_number": pr,
             "sha_line": f"- Expected HEAD SHA: `{head_sha}`\n" if head_sha else "",
             "workstream": workstream,
-            "spec_path": spec_file_path(workstream),
+            "spec_path": spec,
             "design_dir": design_for_verify(repo, workstream, board, impl_card_id),
             "local": local,
             "unit_line": unit_line(unit),
@@ -225,25 +226,29 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
     }
 
 
-def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, Any]) -> dict[str, Any]:
-    """Record the round's durable receipt and return its evidence: a Trail that refuses it fails the round (an ordinary
-    round's Cards roll back). A Behavior Check without its assigned contract, or the reverse, is refused the same way."""
+def record_spawn_verify(ctx: dict[str, Any], conn: Any, *, evidence: dict[str, Any]) -> dict[str, Any]:
+    """Admit the round and its assigned checks together; failure rolls back the ordinary round's Cards."""
     contract = ctx["contract"]
     recorded = {"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("mv_evidence", {}),
                 "harness_present": ctx["harness_present"],
                 **assignment_evidence(evidence, contract and contract.source, contract and contract.sha256),
                 **ctx["provenance"], **unit_field(ctx.get("unit"))}
-    trail.log_decision(
-        "spawn_verify",
-        workstream=ctx["workstream"],
-        repo_slug=ctx["slug"],
-        phase="verify",
-        card_id=ctx["impl_card_id"] or "",
-        why=why,
-        evidence=recorded,
-        result="spawned",
-        row_id=ctx["provenance"]["round_id"],
-    )
+    from .. import ledger
+    from ..foundation.store_kanban import board_id, board_mark
+    from ..verification.pause import round_lane_ids
+    from ..verification.review_record import admit
+
+    prior = {lane: None if items is None else {e["id"]: [e["kind"], e["severity"]] for e in items}
+             for lane, items in ctx["round"].items() if lane in ("code", "behavior") or lane.startswith("specialist:")}
+    vendors = {lane: behavior_entry(model)["vendor"] for lane in prior if (model := recorded.get(f"{lane}_model"))}
+    repository = ctx["review_target"].repository
+    data = dict(recorded, repo=ctx["full_repo"], slug=ctx["slug"], forge=repository.forge, host=repository.host,
+                unit=ctx["unit"], head=recorded["head_sha"],
+                base=ctx["review_target"].base_branch, parent=ctx["impl_card_id"], version=ctx["version"],
+                prior=prior, lane_vendors=vendors, board_mark=board_mark(conn))
+    board = board_id(ctx["board"])
+    ctx["delivery"] = ledger.append(ctx["workstream"], lambda events: admit(
+        events, data, board=board, cards=round_lane_ids(recorded), automatic=ctx.get("resume_of") is not None))[-1]
     return recorded
 
 
@@ -261,14 +266,17 @@ def specialist_round(ctx: dict[str, Any], conn: Any, plan: Optional[dict[str, An
 
 @contextmanager
 def staged_round(ctx: dict[str, Any], conn: Any) -> Iterator[None]:
-    """An ordinary round's Cards and its ``spawn_verify`` receipt commit together in one board transaction, so a
-    refused or failed Card, reviewer or receipt leaves none of them. The owner's resume (``resume_of``) creates its
-    round under the hold Card instead: a partial round stays held there and the next resume replaces it."""
-    if ctx.get("resume_of") is not None:
-        yield
-        return
-    with board_txn(conn):
-        yield
+    """Assign ids inside one transaction; record the obligation before any Card becomes visible."""
+    from .review_delivery import confirm_round
+
+    try:
+        with board_txn(conn):
+            yield
+    finally:
+        if request := ctx.get("delivery"):
+            confirmed = confirm_round(request, ctx["board"])
+    if not request or not confirmed:
+        raise CardStateUnknown("The review could not be confirmed.", ctx["workstream"])
 
 
 def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
@@ -298,7 +306,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
                 bb_id = create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']}", body=bb_body,
                                            skill="factonio:verify-behavior", model=behavior_lane_model,
                                            lane="behavior")
-            created = record_spawn_verify(ctx, why=ctx["target_why"], evidence={
+            created = record_spawn_verify(ctx, conn, evidence={
                 **verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **blackbox_fields(bb_id, receipt),
                 **diff_mode, **review_key_evidence(ctx, policy), **specialist_round(ctx, conn, specialists),
             })
@@ -411,8 +419,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
             lane_ids = [lane[k] for lane in lanes for k in LANE_ID_KEYS if lane[k]]
             first, behavior = lanes[0], lanes[-1]
             behavior_id = behavior["verify_behavior_task_id"]
-            created = record_spawn_verify(ctx, why=ctx["target_why"] + f"; high-rigor panel {panel_id} "
-                                          f"({', '.join(panel['vendors'])})", evidence={
+            created = record_spawn_verify(ctx, conn, evidence={
                 **verify_task_ids(first["verify_code_task_id"], behavior_id),
                 **verify_models(first["code_model"], behavior["behavior_model"]),
                 **blackbox_fields(behavior_id, None),
@@ -426,18 +433,6 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
                 **specialist_round(ctx, conn, specialists),
             })
         return round_result(ctx, conn, created, mode=mode, panel=panel, reused=False)
-
-
-def owed_reviewers(repo: Mapping[str, Any], stage: VerifyStage) -> list[SpecialistReviewer]:
-    """The specialist reviewers a round of ``stage`` starts: none for a fork Unit, whose combined round has them all, else
-    the Repository's (an invalid stored policy stops Verify before anything runs)."""
-    return [] if stage.stage == "unit" else policy_reviewers(repo)
-
-
-def require_stage(repo: Mapping[str, Any], workstream: str, stage: VerifyStage) -> None:
-    moved = stage_moved(repo, workstream, stage)
-    if moved is not None:
-        raise ValueError(f"Verify created no Cards: {moved}. Verify again.")
 
 
 def spawn_verification_pair(
@@ -499,12 +494,6 @@ def spawn_verification_pair(
     and recorded in the ``spawn_verify`` row additively. It also scopes Mechanical Verification and points every Black-Box card's
     hidden scenario directory at ``holdout/<unit>`` when that directory exists (Diff cards stay holdout-blind).
 
-    A Workstream with an integration branch verifies exactly one of two local stages (`repos.verify_stage`): a Unit
-    branch against the local integration branch, or that branch against a default branch at the live upstream tip, for the
-    whole Workstream. Any other pair is a ``ValueError`` and an unknown binding ``CardStateUnknown``, before anything runs.
-    Both keep the Repository's rigor as a floor; only the Unit stage has no specialist reviewers. Every round and receipt
-    records its ``stage``, ``scope``, ``base_sha``, ``binding_revision`` and ``round_id`` (the ``spawn_verify`` row's id).
-
     The Repository's specialist reviewer policy is validated first (invalid: ``ValueError``, nothing runs). After a
     passing Mechanical Verification and the built-in Cards, every round (any rigor, fast path or not) creates one
     `factonio:verify-specialist` Card per configured reviewer, required first (`orchestrator.specialists`): the
@@ -527,8 +516,10 @@ def spawn_verification_pair(
     Verification and the Card instructions check that commit, never the branch tip).
     """
     validate_workstream_slug(workstream)
+    from .pause_history import require_writable
+    require_writable(workstream)
     require_known_state(workstream, board)
-    clean_unit = optional_unit(unit)
+    clean_unit = meant_unit(workstream, unit)
     require_supplied_unit_stamp(clean_unit, workstream, run_hint)
     repo = facade().get_repo(repo_spec)
     if repo is None:
@@ -538,10 +529,9 @@ def spawn_verification_pair(
     if local is not None and resume_of is not None:  # the owner's resume verifies the recorded commit, not the tip
         local = {**local, "exact_commit": "true"}
     slug = str(repo["slug"])
-    verify_round = VerifyRound(resolve_stage(repo, workstream, local, clean_unit),
-                               None if mechanical_only else trail.new_decision_id())
-    reviewers = owed_reviewers(repo, verify_round.stage)
-    effective_rigor = stage_rigor(verify_round.stage, slug, rigor)
+    round_id = None if mechanical_only else f"d_{uuid.uuid4().hex[:12]}"
+    reviewers = policy_reviewers(repo)
+    effective_rigor = resolve_rigor(repo_slug=slug, override=rigor)
     if fast_path is not None:
         verification_mode(fast_path, effective_rigor)
     panel: Optional[dict[str, Any]] = None
@@ -554,7 +544,8 @@ def spawn_verification_pair(
     gate = facade().run_mechanical_verify(
         repo_spec, workstream, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
         rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_mechanical_checks_fn=run_mechanical_checks_fn,
-        pr_gate_fn=pr_gate_fn, unit=clean_unit, verify_round=verify_round, **({"exact_commit": True} if resume_of is not None else {}),
+        session_id=resolve_calling_session_id(session_id),
+        pr_gate_fn=pr_gate_fn, unit=clean_unit, round_id=round_id, **({"exact_commit": True} if resume_of is not None else {}),
     )
     if (mechanical_only or not gate["ok"]) and resume_of is None:
         with board_lock(board):  # the creation gate's own check: a paused Workstream is refused naming its pause
@@ -566,7 +557,7 @@ def spawn_verification_pair(
                 "spawned_cards": [], **verify_task_ids(None, None)}
     if not gate["ok"]:
         return mv_blocked(gate)
-    local = pin_review_base(repo, local, verify_round)
+    local = pin_review_base(repo, local)
     pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])
     mode, evidence = mv_spawn_inputs(gate, fast_path, effective_rigor)
     ctx = verify_context(repo, workstream, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
@@ -576,13 +567,11 @@ def spawn_verification_pair(
     ctx["resume_of"], ctx["resume_nonce"] = resume_of, uuid.uuid4().hex[:12]
     ctx["resume_decision"] = resume_decision_id(workstream, resume_of) if resume_of is not None else None
     base = local["base_branch"] if local is not None else gate.get("base_branch")
-    ctx["verify_round"] = verify_round
     ctx["review_target"] = review_target(ctx, repo, base, pin_change_base(repo, pr, pinned, base))
-    ctx["provenance"] = verify_round.provenance(ctx["review_target"].base_commit)
+    ctx["provenance"] = {"round_id": round_id, "base_sha": ctx["review_target"].base_commit}
     ctx["review_checks"] = review_checks(ctx, gate, mode, rigor=effective_rigor, has_ui=ui)
     plan = specialist_plan(ctx, reviewers, base)
     with board_lock(board):
-        require_stage(repo, workstream, verify_round.stage)  # an owner's binding change takes this lock too
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
         require_specification(ctx["common"]["spec_path"])
         ctx["review_inputs"] = review_input_digests(ctx)

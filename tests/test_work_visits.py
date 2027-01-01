@@ -15,7 +15,7 @@ from tests.test_work_active import ERRORS_JS
 from tests.test_work_detail import FOLLOW_JS, HEAD, ORCHARD, REFRESH_JS, REPO_JS, REPORTS
 
 PANE = "fc2-work-detail"
-SIGN = "#fc2-ask-review_rejection-orchard-8200 [data-action=open-confirm]"
+SIGN = "#fc2-ask-decision-0000000000008201 [data-action=open-confirm]"
 DONE_UNIT = "fc2-wunit-pr%3A7114"
 FOLDS = {"done": "[data-section=done-units]", "define": "[data-section=define]", "design": "[data-section=design]", "rounds": "[data-section=history]"}
 # Every control of the detail that can take focus.

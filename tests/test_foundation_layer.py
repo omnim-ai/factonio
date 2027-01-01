@@ -48,6 +48,7 @@ class TestVocabulary(unittest.TestCase):
         from factonio.config import config
         from factonio.evals import eval_skills
         from factonio import harness, repos, trail
+        from factonio.trail import closure_marks
         from factonio.repos import issues
         from factonio.foundation import vocabulary
 
@@ -69,7 +70,7 @@ class TestVocabulary(unittest.TestCase):
             (trail._GATE_LOOSENING_TOKENS, vocabulary.GATE_LOOSENING_TOKENS),
             (trail.scrub_public, vocabulary.scrub_public),
             (trail.contains_holdout_reference, vocabulary.contains_holdout_reference),
-            (trail._parse_iso, vocabulary.parse_iso),
+            (closure_marks.parse_iso, vocabulary.parse_iso),
         ]
         for legacy, canonical in pairs:
             self.assertIs(legacy, canonical)
@@ -983,9 +984,8 @@ class TestVerificationExtract(unittest.TestCase):
         from factonio.verification import panel as verification
 
         for name in ("classify_phase", "parse_panel_tag", "parse_arena_tag", "parse_workstream_mode",
-                     "aggregate_panel_verdicts", "summarize_panel", "load_panel_lanes", "expected_panel_lane_ids",
-                     "local_branch_verification_status", "card_targets", "extract_local_target",
-                     "local_target_from_metadata", "card_verdict"):
+                     "aggregate_panel_verdicts", "summarize_panel", "card_targets", "extract_local_target",
+                     "local_target_from_metadata"):
             self.assertIs(getattr(metrics, name), getattr(verification, name), name)
         self.assertIs(orchestrator.aggregate_panel_verdicts, verification.aggregate_panel_verdicts)
         self.assertIs(metrics._card_targets, verification.card_targets)
@@ -1005,7 +1005,7 @@ class TestVerificationExtract(unittest.TestCase):
     def test_tags_targets_and_verdicts(self):
         from factonio.verification.panel import (
             card_targets,
-            card_verdict,
+            non_review_verdict,
             classify_phase,
             local_target_from_metadata,
             parse_arena_tag,
@@ -1025,8 +1025,8 @@ class TestVerificationExtract(unittest.TestCase):
         self.assertEqual((local["branch"], local["head_sha"], local["repo"], local["source"]), ("feat/x", SHA40, "o/r", "card"))
         upper = body.replace(SHA40, SHA40.upper())
         self.assertIsNone(card_targets({**task, "body": upper}, [])[1], "stamps are written lowercase")
-        self.assertEqual(card_verdict("verify-diff", "done", []), "pass")
-        self.assertEqual(card_verdict("verify-diff", "done", [{"outcome": "changes_requested"}]), "reject")
+        self.assertIsNone(non_review_verdict("verify-diff", []))
+        self.assertIsNone(non_review_verdict("verify-diff", [{"outcome": "changes_requested", "metadata": {"verdict": "reject"}}]))
         meta = {"branch": "b", "head_sha": SHA64.upper()}
         self.assertEqual(local_target_from_metadata(meta)["head_sha"], SHA64)
         arena = "- Arena: `ar_abcdef` (role=`judge`, target=`holdout`, vendor=`x`, model=`m`)"
@@ -1058,7 +1058,12 @@ class TestVerificationExtract(unittest.TestCase):
             )
             conn.commit()
             conn.close()
-            result = compute_metrics(db, range_key="all", trail_db=home / "trail.db", now=now)
+            from tests._repo_fixtures import seed_build
+            for i in (0, n - 1):
+                seed_build("ten", f"t{i}", "one", repository="acme/api", created=int(now - 100), seq=i + 1)
+            result = compute_metrics(db, range_key="all", now=now)
+            self.assertEqual(result["rework"]["total_retries"], 1)
+            self.assertEqual(result["phases"]["build"]["median_seconds"], 30.0)
         self.assertEqual(result["phases"]["build"]["count"], n)
         self.assertEqual(result["rework"]["cards_with_rework"], 1)
         self.assertEqual(result["rework"]["avg_runs_per_build_card"], round((n + 1) / n, 2))
@@ -1191,11 +1196,12 @@ class TestNamedRowId(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            named = trail.new_decision_id()
+            from factonio import ledger
+            named = ledger.new_id()
             row, status = trail.log_decision_once("note", existing=lambda conn: None, why="named", row_id=named)
             self.assertEqual((row["id"], status), (named, "written"))
-            for bad in ("", " d_0123456789ab", "d_0123456789AB", "d_0123456789a", "d_0123456789ab\x00", 7):
-                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "row_id must be a decision id"):
+            for bad in ("", " e_0123456789ab", "e_0123456789AB", "e_0123456789a", "e_0123456789ab\x00", 7):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "row_id must be an event id"):
                     trail.log_decision_once("note", existing=lambda conn: None, row_id=bad)
             self.assertEqual([r["id"] for r in trail.query_decisions(limit=10)], [named])
 

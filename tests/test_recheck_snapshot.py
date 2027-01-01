@@ -16,7 +16,7 @@ from tests import test_v2_inbox as ti
 from tests import test_v2_interventions as iv
 from tests import test_v2_workstreams as fx
 
-from factonio import trail
+from factonio import ledger, trail
 
 CALLERS = 6
 
@@ -32,7 +32,7 @@ def _seed(home: Path) -> str:
     with connect_closing(db_path=home / "kanban.db") as conn:
         for offset, card in enumerate(("t_rc", "t_other")):
             iv._drift(home, conn, card, [local], offset=offset)
-    for store in (home / "kanban.db", trail.trail_db_path()):  # an open WAL would hide the overlap
+    for store in (home / "kanban.db", ledger.ledger_path()):  # an open WAL would hide the overlap
         assert not store.with_name(f"{store.name}-wal").exists(), store
     return str(iv._items()["t_rc"]["id"])
 
@@ -60,7 +60,7 @@ def _notes(_home: Path) -> int:
 class TestRecheckSnapshot(unittest.TestCase):
     def test_a_commit_during_the_target_read_leaves_six_callers_one_recorded_result(self) -> None:
         cases: dict[str, tuple[Callable[[Path], None], Callable[[Path], int]]] = {
-            "trail.db": (_note, _notes), "kanban.db": (_comment, _comments)}
+            "ledger.db": (_note, _notes), "kanban.db": (_comment, _comments)}
         for store, (commit, committed) in cases.items():
             with self.subTest(store=store), fx._home() as home:
                 self._six_callers(home, commit, committed)
@@ -98,12 +98,12 @@ class TestRecheckSnapshot(unittest.TestCase):
         self.assertEqual(committed(home), 1)
 
     def test_a_store_corrupt_at_the_target_read_is_unavailable_and_nothing_is_checked(self) -> None:
-        for name in ("trail.db", "kanban.db"):
+        for name in ("ledger.db", "kanban.db"):
             with self.subTest(store=name), fx._home() as home:
                 item_id = _seed(home)
                 api = fx._client()[0]
                 ctl = api._control_actions
-                store = trail.trail_db_path() if name == "trail.db" else home / name
+                store = ledger.ledger_path() if name == "ledger.db" else home / name
                 saved = store.read_bytes()
 
                 def load_then_corrupt(*args: Any, load: Callable[..., Any] = api._load_inbox, store: Path = store) -> Any:

@@ -1,4 +1,4 @@
-"""Release the exact worker wait one saved answer addressed, at most once (`orchestrator.worker_answer` is its caller).
+"""Release the exact worker wait one saved answer addressed, at most once (`orchestrator.worker_questions` is its caller).
 
 `resume_saved_wait` makes one attempt through Hermes's public ``unblock_task`` on its own single-use connection. A TEMP
 trigger on that connection vetoes every update of ``tasks`` unless `projections.guarded_resume` proves the original
@@ -8,8 +8,8 @@ request tool takes them in the same order, so a correction is either visible to 
 
 Only the pinned Hermes sources and board schema are supported; anything else is refused before Hermes opens the board,
 because its open may create, migrate or repair one.
-shortcut: a board file is known by path, device and inode, so an in-place restore that keeps all three and the same
-rows is not detected, and a board removed between the checks and Hermes's open is re-created empty and then refused
+A backup continuing the board's event history is the same board. A board removed between the checks and
+Hermes's open is re-created empty and then refused
 (issue #532); upgrade when Hermes gives a board an immutable id and an open that never creates.
 """
 
@@ -28,20 +28,19 @@ from pathlib import Path
 from types import CodeType, FunctionType, ModuleType
 from typing import Any, Callable, Iterator, NamedTuple, Optional
 
-from ..config.config import kanban_spawn_lock
 from ..foundation.store_kanban import (
     WORKSTREAM_SELECT,
-    BoardUnavailable,
     board_file,
-    board_generation,
+    board_mark,
+    continues_from,
     board_health,
     board_txn,
     open_kanban_ro,
     read_snapshot,
     resolve_kanban_db_path,
 )
-from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_answer` writes on `answer_board`
-from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
+from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_questions` writes on `answer_board`
+from .. import ledger
 from ..projections.guarded_resume import (
     Grant,
     ResumeOutcome,
@@ -52,15 +51,9 @@ from ..projections.guarded_resume import (
     trail_refusal,
 )
 from ..projections.interventions import BOUND_DECISIONS
-from ..trail.store import (
-    SCHEMA_VERSION,
-    enrich,
-    query_trail_ro,
-    read_trail_snapshot,
-    resolve_db_path,
-    trail_health,
-    workstream_rows_on_conn,
-)
+from contextlib import ExitStack
+from ..ledger.store import held_history
+from ..trail.history import stream_rows
 from ..verification.panel_parts.stamps import parse_json_list
 
 # SHA-256 of every Hermes source that opens the board or runs `unblock_task`, as exercised by
@@ -86,10 +79,8 @@ QUALIFIED_HOSTS: tuple[dict[str, str], ...] = (
 # `_schema_shape` of a board those sources initialize.
 QUALIFIED_SCHEMA = "42d29ec4609dcd3aa6fe8aa6198289e9a9d542350f1c996bba5b1356e48e50ee"
 
+WAIT_FOR_HOST = "To deliver your answer, the worker must wait until you update Factonio to a version that recognizes this Hermes."
 _WAIT_MS = 5000  # one lock wait on the board or the Trail; Hermes retries its own ``BEGIN`` a fixed number of times
-# The whole `trail_health` verdict when another connection still kept readers out after its wait (SQLITE_BUSY). Matched
-# exactly: any other text, even one that mentions a lock, is not proof of one.
-_TRAIL_LOCKED = "unreadable (database is locked)"
 _GUARD = "factonio_exact_wait"
 _GUARD_ARGS = ("OLD.id", "NEW.id", "NEW.status", "NEW.current_run_id", "NEW.scheduled_until")
 _TRIGGER = (f"{_GUARD} BEFORE UPDATE ON main.tasks BEGIN SELECT RAISE(ABORT, 'factonio: not the saved wait') "
@@ -111,7 +102,7 @@ class _Refused(Exception):
     """Refused before or inside the attempt; ``str()`` is the outcome's reason code."""
 
 
-Refused = _Refused  # the name `worker_answer` catches
+Refused = _Refused  # the name `worker_questions` catches
 
 
 class BoardFile(NamedTuple):
@@ -152,10 +143,14 @@ def _qualified_host() -> tuple[Callable[..., Any], Unblock]:
     return connect_closing, unblock_task
 
 
-def _require_same_file(wait: SavedWait | BoardFile) -> None:
+def _require_same_file(wait: SavedWait | BoardFile, conn: sqlite3.Connection | None = None) -> None:
     st = os.lstat(wait.board)
-    if (os.path.realpath(wait.board), board_generation(wait.board), st.st_dev, st.st_nlink) != (
-            wait.board, wait.generation, wait.device, 1):
+    try:
+        mark = json.loads(wait.generation)
+    except (ValueError, TypeError):
+        raise _Refused("board_replaced") from None
+    if (os.path.realpath(wait.board) != wait.board or st.st_dev != wait.device or st.st_nlink != 1
+            or conn is not None and not continues_from(conn, mark)):
         raise _Refused("board_replaced")
 
 
@@ -236,6 +231,7 @@ def _board_snapshot(identity: SavedWait | BoardFile, *, qualify: bool = False) -
     with closing(conn), read_snapshot(conn):
         if qualify:
             _require_sound(conn)
+        _require_same_file(identity, conn)
         yield conn
     _require_same_file(identity)
 
@@ -245,27 +241,17 @@ def _read_board(wait: SavedWait, *, qualify: bool = False) -> dict[str, Any]:
         return _board_facts(conn, wait)
 
 
-def _require_trail(conn: sqlite3.Connection, wait: SavedWait) -> None:
-    """Raise unless the Decision Trail on ``conn`` has the current schema and proves the wait's request."""
-    version = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
-    if version is None or version[0] != SCHEMA_VERSION:
-        raise _Refused("trail_unsupported")
-    marks = ", ".join("?" for _ in BOUND_DECISIONS)
-    requests = conn.execute(f"SELECT * FROM decisions WHERE card_id = ? AND decision IN ({marks}) ORDER BY rowid",
-                            (wait.card_id, *BOUND_DECISIONS)).fetchall()
+def _require_trail(history: list[ledger.Event], wait: SavedWait) -> None:
+    requests = [r for r in stream_rows(history) if r["type"] == "observation.recorded"
+                and r["card_id"] == wait.card_id and r["decision"] in BOUND_DECISIONS]
+    stamp = hashlib.sha256(os.fsencode(wait.board)).hexdigest()
+    boards = [e.data.get("board") for e in history if e.type == "request.accepted"]
     refusal = trail_refusal(wait, {
-        "boards": workstream_rows_on_conn(conn, wait.workstream, (*ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS)),
-        "requests": enrich(conn, requests)})
+        "boards": [{"decision": "request.accepted", "evidence": {"board": wait.board if board == stamp else None}}
+                   for board in boards],
+        "requests": requests})
     if refusal is not None:
         raise _Refused(refusal)
-
-
-def _trail_path() -> Path:
-    path = resolve_db_path(None)
-    problem = trail_health(path, write_probe=False)
-    if problem is not None:
-        raise _Refused("trail_locked" if problem == _TRAIL_LOCKED else "trail_unsupported")
-    return path
 
 
 def _preflight(wait: SavedWait) -> tuple[Callable[..., Any], Unblock]:
@@ -276,23 +262,30 @@ def _preflight(wait: SavedWait) -> tuple[Callable[..., Any], Unblock]:
     refusal = board_refusal(wait, _read_board(wait, qualify=True))
     if refusal is not None:
         raise _Refused(refusal)
-    with closing(query_trail_ro(_trail_path())) as trail, read_trail_snapshot(trail):
-        _require_trail(trail, wait)
+    _proof(wait)
     return host
 
 
-# --- saving the answer a later release needs ---------------------------------------------------------------------------
-
-
-@contextmanager
-def submission_lock() -> Iterator[None]:
-    """The board's spawn lock, which every pause and resume of a Workstream also takes: a pause is either seen by a read
-    inside or waits until the block ends. `Refused` when it cannot be taken."""
+def _proof(wait: SavedWait, locks: ExitStack | None = None) -> None:
+    """Distinguish a reader lock from damaged proof, and a contended correction from either."""
     try:
-        with kanban_spawn_lock(resolve_kanban_db_path()):
-            yield
-    except BoardUnavailable:
-        raise _Refused("board_unavailable") from None
+        _require_trail(ledger.read(wait.workstream), wait)
+    except ledger.LedgerUnavailable as exc:
+        raise _Refused(_ledger_refusal(exc)) from exc
+    if locks is not None:
+        _require_trail(locks.enter_context(held_history(wait.workstream)), wait)
+
+
+def _ledger_refusal(exc: ledger.LedgerUnavailable) -> str:
+    code = getattr(exc.__context__, "sqlite_errorcode", 0) & 255
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return "trail_locked"
+    if exc.damaged or code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        return "ledger_damaged"
+    return "trail_unsupported"
+
+
+# --- saving the answer a later release needs ---------------------------------------------------------------------------
 
 
 @contextmanager
@@ -301,11 +294,15 @@ def answer_board() -> Iterator[tuple[sqlite3.Connection, BoardFile]]:
     back. Host, file and schema are proven as for a release (`Refused`), before Hermes opens the board."""
     connect, _ = _qualified_host()
     real = os.path.realpath(resolve_kanban_db_path())
-    file = BoardFile(real, board_generation(real), os.lstat(real).st_dev)
+    reader = open_kanban_ro(real, strict=True)
+    if reader is None:
+        raise _Refused("board_replaced")
+    with closing(reader):
+        file = BoardFile(real, json.dumps(board_mark(reader)), os.lstat(real).st_dev)
     with _board_snapshot(file, qualify=True):
         pass
     with connect(db_path=Path(real)) as conn, board_txn(conn):
-        _require_same_file(file)
+        _require_same_file(file, conn)
         _require_storage(conn)
         yield conn, file
 
@@ -316,8 +313,7 @@ def wait_refusal(conn: sqlite3.Connection, wait: SavedWait) -> Optional[str]:
     refusal = board_refusal(wait, _board_facts(conn, wait))
     if refusal is None:
         try:
-            with closing(query_trail_ro(_trail_path())) as trail:
-                _require_trail(trail, wait)
+            _require_trail(ledger.read(wait.workstream), wait)
         except _Refused as exc:
             return str(exc)
     return refusal
@@ -335,14 +331,14 @@ class _Guard:
         self.grant: Optional[Grant] = None
         self.refusal: Optional[str] = None
         self._conn: Optional[sqlite3.Connection] = None
-        self._trail: Optional[sqlite3.Connection] = None
+        self._trail = ExitStack()
 
     def arm(self, conn: sqlite3.Connection) -> None:
         """Install the trigger on a fresh connection to the saved board and prove it is exactly in force."""
         attached = {str(r[1]) for r in conn.execute("PRAGMA database_list").fetchall()} - {"main", "temp"}
         if conn.in_transaction or attached or board_file(conn) != self.wait.board:
             raise _Refused("board_replaced")
-        _require_same_file(self.wait)
+        _require_same_file(self.wait, conn)
         _require_storage(conn)
         conn.execute(f"PRAGMA busy_timeout={_WAIT_MS}")
         conn.create_function(_GUARD, len(_GUARD_ARGS), self._allow)  # never deterministic: SQLite may not cache it
@@ -373,23 +369,19 @@ class _Guard:
             raise _Refused("guard_unproven")
         if (old_id, new_id, run_pointer, schedule) != (wait.card_id, wait.card_id, None, None):
             raise _Refused("unexpected_update")
-        _require_same_file(wait)
+        _require_same_file(wait, conn)
         board = _board_facts(conn, wait)
         refusal = board_refusal(wait, board)
         if refusal is not None:
             raise _Refused(refusal)
         if not landing_allowed(wait, board, landing):
             raise _Refused("unexpected_update")
-        self._trail = sqlite3.connect(f"{_trail_path().resolve().as_uri()}?mode=rw", uri=True, timeout=_WAIT_MS / 1000)
-        self._trail.row_factory = sqlite3.Row
-        self._trail.execute("BEGIN IMMEDIATE")  # excludes a correction from any other board too, until released
-        _require_trail(self._trail, wait)
+        _proof(wait, self._trail)
         last = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'task_events'").fetchone()
         self.grant = Grant(landing=landing, event_id=int(last[0]) + 1)
 
     def release_trail(self) -> None:
-        if self._trail is not None:
-            self._trail.close()  # rolls back: nothing was written
+        self._trail.close()
 
 
 # --- the attempt -----------------------------------------------------------------------------------------------------
@@ -415,6 +407,9 @@ def resume_saved_wait(wait: SavedWait) -> ResumeOutcome:
         answered = _attempt(wait, guard)
     except _Refused as exc:
         failure = str(exc)
+    except ledger.LedgerUnavailable as exc:
+        # Opening the board also reads the ledger's switch cutoff, before the proof.
+        failure = _ledger_refusal(exc)
     except Exception:  # Hermes, SQLite or the filesystem: whether anything committed is settled below, never assumed
         failure = "unavailable"
     if guard.grant is None:  # the guard let no update through, so nothing was released

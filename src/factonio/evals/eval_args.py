@@ -35,9 +35,9 @@ def add_eval_arguments(parser: argparse.ArgumentParser, *, json_default: Any = F
     parser.add_argument("--strict-vendor", action="store_true",
                         help="ab: fail closed when any candidate or judge vendor is unknown or the judge shares a candidate vendor.")
     parser.add_argument("--record", "--record-trail", dest="record", action="store_true",
-                        help="ab: log a skill_eval decision (phase=eval) to trail.db.")
+                        help="ab: record the evaluation summary in the ledger.")
     parser.add_argument("--dry-run", action="store_true",
-                        help="ab: evaluate and print only; never write trail.db (overrides --record).")
+                        help="ab: evaluate and print only; do not record an event (overrides --record).")
     parser.add_argument("--baseline", default=None, help="bloat: baseline SKILL.md path for a size delta.")
     parser.add_argument("--soft-tokens", type=int, default=DEFAULT_SOFT_TOKENS, help="bloat: warn above this many tokens.")
     parser.add_argument("--hard-tokens", type=int, default=DEFAULT_HARD_TOKENS, help="bloat: over_budget above this many tokens.")

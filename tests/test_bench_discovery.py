@@ -341,9 +341,11 @@ class TestRealHost(unittest.TestCase):
         """The probe's own oracle against real Hermes, without a scope: only the load stays unverified."""
         with tempfile.TemporaryDirectory(prefix="bd-", dir=profile_free_temp_root(), ignore_cleanup_errors=True) as tmp:
             root = Path(tmp).resolve()
-            files = subprocess.run(["git", "-C", str(PLUGIN_ROOT), "ls-files", "-z", "--", "__init__.py", "plugin.yaml", "src", "skills"],
+            files = subprocess.run(["git", "-C", str(PLUGIN_ROOT), "ls-files", "-co", "--exclude-standard", "-z", "--", "__init__.py", "plugin.yaml", "src", "skills"],
                                    capture_output=True, text=True, check=True).stdout.split("\0")
             for name in filter(None, files):
+                if not (PLUGIN_ROOT / name).is_file():  # unstaged deletion in the working tree
+                    continue
                 target = root / "rev" / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((PLUGIN_ROOT / name).read_bytes())

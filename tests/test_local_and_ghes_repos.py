@@ -501,7 +501,7 @@ class TestLocalRegistration(unittest.TestCase):
             _set_repo_field("local-app", local_only=None)
             with self.assertRaises(ValueError):  # the `local/` name alone still forbids auto
                 update_repo("local/app", publish_policy="auto", merge_policy="auto")
-            self.assertEqual(update_repo("local-app", publish_policy="ask", default_branch="dev")["updated_fields"],
+            self.assertEqual(update_repo("local-app", publish_policy="ask", default_branch="dev", actor="human")["updated_fields"],
                              ["default_branch", "publish_policy"])
 
     def test_cli_and_tool(self):
@@ -763,6 +763,12 @@ class TestForgeRouting(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             add_repo("https://gitlab.com/grp/sub/app", local_path=str(_local_git(home, "gl")), clone=False,
                      inspect_remote=False)
+            from tests._repo_fixtures import seed_build, seed_review
+            # Both reviews are of the same delivered Build, so the retry has the same landing identity.
+            seed_build("t-gitlab", "t_build", None, repository="grp-sub-app", created=1, seq=1,
+                       handoff={"pr_number": 3, "head_sha": sha})
+            seed_review("t-gitlab", {"code": "t_c", "behavior": "t_b"}, repository="grp-sub-app", change=3,
+                        head=sha, build="t_build", verdicts={"code": "pass", "behavior": "pass"})
             with mock.patch("factonio.repos.publish_merge.inspect_forge_gate", return_value=gate) as gates, \
                     mock.patch.object(GitLabForgeAdapter, "land_change", side_effect=ForgeError("network down")) as lands:
                 errored = land_change("grp-sub-app", 3, expected_head_sha=sha, fetch=True, check_trunk_drift=False)
@@ -774,6 +780,8 @@ class TestForgeRouting(unittest.TestCase):
                            for kind in ("code", "behavior")]
                 _complete(ids[0], "reject", head_sha=sha)
                 _complete(ids[1], "pass", head_sha=sha)
+                seed_review("t-gitlab", {"code": ids[0], "behavior": ids[1]}, repository="grp-sub-app", change=3,
+                            head=sha, build="t_build", verdicts={"code": "reject", "behavior": "pass"})
                 rejected = land_change("grp-sub-app", 3, expected_head_sha=sha)
             self.assertEqual(lands.call_count, 1)  # the rejected Verify card never reaches the adapter
             self.assertEqual({k: errored[k] for k in ("ok", "merged", "refused", "error")},
@@ -781,7 +789,12 @@ class TestForgeRouting(unittest.TestCase):
             self.assertEqual((rejected["merged"], rejected["refused"]), (False, True))
             self.assertIn(f"Verify card {ids[0]} is done with verdict reject", rejected["error"])
             rows = _trail_rows("land_change")
-            self.assertEqual(len(rows), 2)
+            self.assertEqual(len(rows), 1)  # the refused retry settles the same waiting action
+            self.assertEqual(rows[0]["result"], "refused")
+            from factonio import ledger
+            waits = [e for events in ledger.histories("action.requested").values() for e in events
+                     if e.type == "observation.recorded" and e.data["kind"] == "waiting"]
+            self.assertEqual([e.data["progress"]["error"] for e in waits], [errored["error"]])
             self.assertEqual({r["evidence"]["change_id"] for r in rows}, {3})
 
     def test_gitlab_gate_applies_the_overlap_rebase_policy(self):
@@ -832,6 +845,9 @@ class TestForgeRouting(unittest.TestCase):
                 return subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=checkout).returncode == 0
 
             add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-fork", {"code": "t_c", "behavior": "t_b"}, repository="grp-sub-app", change=7,
+                        head=sha, verdicts={"code": "pass", "behavior": "pass"})
             entry = get_repo("grp-sub-app")
             self.assertEqual(change_head_refspec(entry, 7), "+refs/merge-requests/7/head:refs/factonio/change/7/head")
             live = ChangeState(forge="gitlab", change_id=7, state="open", head_sha=sha, head_branch="fork-feature",
@@ -844,7 +860,7 @@ class TestForgeRouting(unittest.TestCase):
                 gate = inspect_change_gate("grp-sub-app", 7, fetch=True, verified_head_sha=sha, record_trail=False)
                 fetched.append(head_available())
                 self.assertFalse(head_available(drop=True))
-                out = land_change("grp-sub-app", 7, expected_head_sha=sha, fetch=True, record_trail=False)
+                out = land_change("grp-sub-app", 7, expected_head_sha=sha, fetch=True)
             fetched.append(head_available())
             self.assertFalse(head_available(drop=True))
             fetch_pr_commit(str(checkout), change_head_refspec(entry, 7), sha, "main")  # Mechanical Verification
@@ -894,6 +910,26 @@ class TestForgeRouting(unittest.TestCase):
         seed_local_verification("grp/sub/app", "feat/x", sha, "main")
         return checkout, remote, sha
 
+    def test_gitlab_recovers_the_created_number_after_a_failed_read_and_edit(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.foundation.ports import ChangeCreatedError
+        from factonio.ledger.publications import publications
+        from factonio.repos import publish_pr
+
+        with isolated_hermes_home(stores=True) as home:
+            _, remote, sha = self._gitlab_publish_fixture(home)
+            url = "https://gitlab.com/grp/sub/app/-/merge_requests/4"
+            mr = dict(state="opened", source_project_id=12, target_project_id=12, source_branch="feat/x",
+                      target_branch="main", sha=sha, draft=False, web_url=url, iid=4, description="Edited")
+            with mock.patch.object(GitLabForgeAdapter, "_paged", side_effect=[[], [], [], [mr], [mr]]), \
+                    mock.patch.object(GitLabForgeAdapter, "create_change", side_effect=ChangeCreatedError("lost", url=url)) as create:
+                results = [publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme") for _ in range(3)]
+            self.assertEqual([r["published"] for r in results], [False, True, True], results)
+            create.assert_called_once()
+            self.assertIn("Publication: ", create.call_args.args[0].body)
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/feat/x").strip(), sha)
+            self.assertEqual([r["evidence"]["url"] for r in publications(complete=True)], [url])
+
     def test_gitlab_publish_reports_a_created_mr_whose_readback_failed(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
         from factonio.foundation.ports import ChangeCreatedError
@@ -904,17 +940,20 @@ class TestForgeRouting(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _checkout, remote, sha = self._gitlab_publish_fixture(home)
             failure = ChangeCreatedError("glab mr create succeeded, but glab api failed: 503", url=url)
-            with mock.patch.object(GitLabForgeAdapter, "create_change", side_effect=failure) as create:
+            with mock.patch.object(GitLabForgeAdapter, "list_changes", return_value=()), \
+                    mock.patch.object(GitLabForgeAdapter, "create_change", side_effect=failure) as create:
                 pub = publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", body="B\n",
                                  remote="pushme")
             create.assert_called_once()
             self.assertEqual({k: pub[k] for k in ("ok", "pushed", "created", "published", "refused", "url")},
                              {"ok": False, "pushed": True, "created": True, "published": False, "refused": False,
                               "url": url})
-            self.assertEqual(pub["error"], f"change created, but its readback failed: {failure}")
+            self.assertEqual(pub["error"], "Live readback failed: no pull requests found or the forge could not be read. "
+                                           "Factonio will check again automatically.")
+            self.assertEqual(pub["change_id"], 4)
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/feat/x").strip(), sha)
             (row,) = _trail_rows("publish_change")
-            self.assertEqual(row["result"], "error")
+            self.assertEqual(row["result"], "pending")
             self.assertEqual(row["evidence"]["gate"],
                              {"check": "readback_failed", "pushed": True, "created": True, "published": False})
 
@@ -925,7 +964,7 @@ class TestForgeRouting(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _checkout, remote, sha = self._gitlab_publish_fixture(home)
             _set_repo_field("grp-sub-app", forge="bitbucket")
-            with mock.patch("factonio.repos.publish_change._publish_push") as push:
+            with mock.patch("factonio.repos.publish_change.push_commit") as push:
                 pub = publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
             push.assert_not_called()
             self.assertEqual((pub["ok"], pub["refused"], pub["pushed"], pub["check"]),
@@ -963,7 +1002,7 @@ class TestForgeRouting(unittest.TestCase):
         denied = glab(1, "Creating merge request for feat/x into main in grp/sub/app\n\n   ERROR  \n\n  POST https://gitlab.com/api/v4/"
                          "projects/grp%2Fsub%2Fapp/merge_requests: 403 {message: 403   \n  Forbidden} glpat-s3cret /home/me/.netrc")
         missing = "Base branch 'main' does not exist on grp/sub/app. Nothing was pushed."
-        failed = "Could not check base branch 'main' on grp/sub/app. Nothing was pushed."
+        failed = "Could not check base branch 'main' on grp/sub/app, so nothing was sent this time."
         no_access = "Kept pushme/feat/x. GitLab denied permission to open a merge request on grp/sub/app."
         cases: dict[str, tuple[Any, Any, str, str]] = {
             "only a tag": (tag_only, None, "base_missing", missing),
@@ -987,7 +1026,8 @@ class TestForgeRouting(unittest.TestCase):
                 if prepare:
                     prepare(remote, checkout)
                 kept = check == "create_failed"
-                with mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=forge or AssertionError("no creation")), \
+                with mock.patch("factonio.adapters.forges.gitlab.GitLabForgeAdapter.list_changes", return_value=()), \
+                        mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=forge or AssertionError("no creation")), \
                         mock.patch.object(repos, "_run_git", wraps=repos._run_git) as git:
                     pub = repos.publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
                 self.assertEqual((pub["check"], pub["refused"], pub["pushed"], pub["created"], pub["ok"], pub["error"]),
@@ -1062,17 +1102,17 @@ class TestForgeRouting(unittest.TestCase):
         for base, repo, want in (
             ("main", "acme/app", [
                 "Base branch 'main' does not exist on acme/app. Nothing was pushed.",
-                "Could not check base branch 'main' on acme/app. Nothing was pushed.",
+                "Could not check base branch 'main' on acme/app, so nothing was sent this time.",
                 "Base branch 'main' does not exist on acme/app", f"Base branch 'main' {unnamed} on acme/app.",
                 f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
             ("holdout-v2", "acme/app", [
                 "The base branch does not exist on acme/app. Nothing was pushed.",
-                "Could not check the base branch on acme/app. Nothing was pushed.",
+                "Could not check the base branch on acme/app, so nothing was sent this time.",
                 "The base branch does not exist on acme/app", f"The base branch {unnamed} on acme/app.",
                 f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
             ("main", "acme/holdout-tools", [
                 "Base branch 'main' does not exist on the Repository. Nothing was pushed.",
-                "Could not check base branch 'main' on the Repository. Nothing was pushed.",
+                "Could not check base branch 'main' on the Repository, so nothing was sent this time.",
                 "Base branch 'main' does not exist on the Repository", f"Base branch 'main' {unnamed} on the Repository.",
                 f"This{local}", f"The verified base branch for the Repository {unnamed}."]),
         ):
@@ -1086,6 +1126,7 @@ class TestForgeRouting(unittest.TestCase):
         argv = ["publish-change", "acme/sample", "feat/x", "--title", "T", "--expected-head-sha"]
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home)
+            _set_repo_field("acme-sample", publish_policy="auto")
             with auto_policy_gate(), mock.patch.object(repos, "_run_gh", PublishGh(head=fx.sha, create_rc=1)):
                 code, out, err = _cli()(*argv, fx.sha)
                 json_code, json_out, _ = _cli()(*argv, fx.sha, "--json")
@@ -1130,9 +1171,11 @@ class TestForgeRouting(unittest.TestCase):
                     raise subprocess.TimeoutExpired(["git", *args], kw["timeout"])
                 return real(args, **kw)
 
-            with mock.patch.object(repos, "_run_git", git):
+            with mock.patch("factonio.adapters.forges.gitlab.GitLabForgeAdapter.list_changes", return_value=()), \
+                    mock.patch.object(repos, "_run_git", git):
                 pub = repos.publish_pr("grp/sub/app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
             self.assertEqual((pub["check"], pub["error"]), ("push_failed", "git push failed: timed out after 120 seconds"))
+            self.assertIn("automatically", pub["next_step"])
 
     def test_a_background_lookup_never_asks_for_credentials(self):
         from factonio.foundation.git_cli import run_git_lookup
@@ -1220,22 +1263,29 @@ class TestForgeRouting(unittest.TestCase):
             add_repo("local/app", local_path=str(repo))
             seed_local_verification("local/app", "feat/x", sha, "main")
             main = _git(repo, "rev-parse", "main").strip()
-            self.assertTrue(trail.trail_writable())
-            with closing(sqlite3.connect(trail.trail_db_path())) as holder:
-                holder.execute("BEGIN IMMEDIATE")  # another writer holds trail.db's write lock
-                self.assertFalse(trail.trail_writable())
+            from factonio import ledger
+            from factonio.ledger.store import ledger_path
+            with ledger.held_history("t-pub"):
+                self.assertTrue(ledger.present())
+            ledger.append("t-pub", lambda _: [ledger.New("observation.recorded", "system", {"kind": "fixture"})])
+            with closing(sqlite3.connect(ledger_path())) as holder:
+                holder.execute("BEGIN IMMEDIATE")  # no landing without a durable request
                 with _git_env():
                     locked = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False)
                 holder.rollback()
-            self.assertEqual((locked["ok"], locked["merged"], locked["refused"], locked["trail_recorded"]),
+            self.assertEqual((locked["ok"], locked["merged"], locked["refused"], locked["recorded"]),
                              (False, False, True, False), locked)
-            self.assertIn("trail.db is not writable", locked["error"])
-            self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)  # refused before any Git update
-            with _git_env(), mock.patch("factonio.repos.publish_merge.record_gate_row", return_value=None):
+            self.assertIn("Could not record landing", locked["error"])
+            self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)
+            with _git_env(), mock.patch("factonio.orchestrator.actions._settle", side_effect=SystemExit), self.assertRaises(SystemExit):
+                land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False)
+            moved = _git(repo, "rev-parse", "main").strip()
+            self.assertNotEqual(moved, main)
+            self.assertEqual(trail.landings(), [])
+            with _git_env():
                 landed = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False)
-            self.assertEqual((landed["ok"], landed["merged"], landed["trail_recorded"]), (False, True, False), landed)
-            self.assertEqual(landed["error"], "local git update succeeded, but its land_change trail row could not "
-                                              "be recorded: settlement is pending; do not land it again")
+            self.assertEqual((landed["ok"], landed["merged"], landed["landed_sha"]), (True, True, moved), landed)
+            self.assertEqual(len(trail.landings()), 1)
             self.assertEqual(_git(repo, "rev-parse", "main").strip(), landed["landed_sha"])
             self.assertNotEqual(landed["landed_sha"], main)
 
@@ -1260,7 +1310,7 @@ class TestForgeRouting(unittest.TestCase):
                                          workstream="t-pub")
             self.assertEqual((drift["merged"], drift["refused"]), (False, True))
             self.assertIn("HEAD mismatch", drift["error"])
-            self.assertIn("Not locally verified", unverified["error"])
+            self.assertIn("No local verification cards found for feat/x at this commit", unverified["error"])
             self.assertTrue(landed["merged"], landed)
             main = _git(repo, "rev-parse", "refs/heads/main").strip()
             self.assertEqual(landed["landed_sha"], main)
@@ -1334,7 +1384,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _repo, shas = self._fixture(home)
             seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", workstream="ws-a")
-            seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", verdict="reject", workstream="ws-b")
+            seed_local_verification("local/app", "feat/other", "c" * 40, "main", verdict="reject", workstream="ws-b")
             seed_local_verification("local/app", "feat/other", "c" * 40, "main", workstream="ws-c")
             out = self._land("feat/x", shas["feat/x"])
             self.assertEqual((out["ok"], out["merged"], out["workstream"]), (True, True, "ws-a"), out)
@@ -1344,8 +1394,25 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
                 {"repo": "local/app", "number": None, "change_id": "feat/x", "head_sha": shas["feat/x"],
                  "base_branch": "main", "ts": ANY}])
 
+    def test_a_rejected_review_of_the_same_unbuilt_branch_blocks_even_an_explicit_pass(self):
+        from tests._repo_fixtures import _trail_rows
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, shas = self._fixture(home)
+            main = self._main(repo)
+            sha = shas["feat/x"]
+            seed_local_verification("local/app", "feat/x", sha, workstream="ws-a")
+            rejected = seed_local_verification("local/app", "feat/x", sha, verdict="reject", workstream="ws-b")
+            for name in (None, "ws-a", "ws-b"):
+                result = self._land("feat/x", sha, workstream=name)
+                self.assertEqual((result["merged"], result["refused"]), (False, True), result)
+                if name:
+                    self.assertIn(rejected[0], result["error"])
+            self.assertEqual(self._main(repo), main)
+            self.assertEqual([row["result"] for row in _trail_rows("land_change")], ["refused"] * 3)
+
     def test_omitted_workstream_refuses_before_git_when_ambiguous_or_split_across_workstreams(self):
-        from hermes_cli.kanban_db_connect import connect_closing
+        from tests._repo_fixtures import seed_review
 
         with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y", "feat/z"))
@@ -1357,16 +1424,17 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
             self.assertIn("verified in several workstreams (ws-a, ws-b); pass workstream explicitly",
                           ambiguous["error"])
             # Code Check passed in ws-a, Behavior Check in ws-b: no single delivery unit verified it.
-            _code, behavior = seed_local_verification("local/app", "feat/y", shas["feat/y"], "main", workstream="ws-a")
-            with connect_closing() as conn:
-                conn.execute("UPDATE tasks SET tenant = 'ws-b' WHERE id = ?", (behavior,))
+            for ws, lane in (("ws-a", "code"), ("ws-b", "behavior")):
+                seed_review(ws, {"code": f"t_c_{ws}", "behavior": f"t_v_{ws}"}, repository="local/app", unit="y",
+                            branch="feat/y", head=shas["feat/y"], verdicts={lane: "pass"})
             split = self._land("feat/y", shas["feat/y"])
             self.assertEqual((split["merged"], split["refused"]), (False, True), split)
             self.assertIn("not verified within any single workstream; pass workstream explicitly", split["error"])
-            seed_local_verification("local/app", "feat/z", shas["feat/z"], "main", verdict="reject", workstream="ws-a")
+            seed_review("ws-a", {"code": "t_c_z", "behavior": "t_v_z"}, repository="local/app", unit="z",
+                        branch="feat/z", head=shas["feat/z"], verdicts={"code": "reject", "behavior": "pass"})
             unverified = self._land("feat/z", shas["feat/z"])
             self.assertEqual((unverified["merged"], unverified["refused"]), (False, True), unverified)
-            self.assertIn("Not locally verified", unverified["error"])
+            self.assertIn("is done with verdict reject", unverified["error"])
             self.assertEqual(self._main(repo), main)
             explicit = self._land("feat/x", shas["feat/x"], workstream="ws-b")
             self.assertEqual((explicit["merged"], explicit["workstream"]), (True, "ws-b"), explicit)
@@ -1376,8 +1444,11 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y"))
+            from tests._repo_fixtures import seed_review
             for branch in ("feat/x", "feat/y"):
-                seed_local_verification("local/app", branch, shas[branch], "main", workstream="ws-a")
+                unit = branch.split("/")[1]
+                seed_review("ws-a", {"code": f"t_c{unit}", "behavior": f"t_b{unit}"}, unit=unit, repository="local/app",
+                            branch=branch, head=shas[branch], verdicts={"code": "pass", "behavior": "pass"})
             out = self._land("feat/x", shas["feat/x"], method=" Fast-Forward ")
             self.assertEqual((out["ok"], out["merged"], out["method"]), (True, True, "fast-forward"), out)
             self.assertEqual((self._main(repo), out["landed_sha"]), (shas["feat/x"], shas["feat/x"]))
@@ -1424,11 +1495,15 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y", "feat/z"))
+            from tests._repo_fixtures import seed_review
             for branch in shas:
                 for ws in ("ws-a", "ws-b") if branch == "feat/z" else ("ws-a",):
-                    seed_local_verification("local/app", branch, shas[branch], "main", workstream=ws)
+                    unit = branch.split("/")[1]
+                    seed_review(ws, {"code": f"t_c{unit}_{ws}", "behavior": f"t_b{unit}_{ws}"}, unit=unit,
+                                repository="local/app", branch=branch, head=shas[branch],
+                                verdicts={"code": "pass", "behavior": "pass"})
             with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
-                code, out, _ = _cli()("land-change", "local-app", "feat/x", "--expected-head-sha", shas["feat/x"],
+                code, out, _ = _cli(owner=True)("land-change", "local-app", "feat/x", "--expected-head-sha", shas["feat/x"],
                                       "--method", "fast-forward", "--keep-branch", "--json")
                 post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
                 body = {"confirmed": True, "repo": "local-app", "expected_head_sha": shas["feat/z"],
@@ -1453,7 +1528,8 @@ class TestOfflineLocalFlow(unittest.TestCase):
         from factonio.foundation import git_cli
         from factonio.orchestrator import run_mechanical_verify, spawn_build_card, spawn_verification_pair
         from factonio.repos import add_repo
-        from factonio.trail import mechanical_verify_from_trail
+        from factonio.trail import check_summaries
+        from factonio import ledger
 
         with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
@@ -1480,7 +1556,7 @@ class TestOfflineLocalFlow(unittest.TestCase):
                 gate = run_mechanical_verify("local-app", "t-off", branch="feat/x", head_sha=sha)
                 self.assertTrue(gate["ok"], gate)
                 self.assertEqual(gate["receipt"]["ci_gate"]["status"], "skipped")
-                [row] = mechanical_verify_from_trail(["t-off"])["t-off"]  # its size, measured against its base, display only
+                [row] = check_summaries(["t-off"], histories={"t-off": ledger.read("t-off")})["t-off"]  # its size, measured against its base, display only
                 self.assertEqual(row["diff"], {"added": 1, "removed": 0, "files": 1, "generated": 0, "head_sha": sha,
                                                "base_sha": _git(repo, "rev-parse", "trunk").strip()})
                 self.assertNotIn("change_diff", gate["receipt"])
@@ -1507,6 +1583,8 @@ class _RecordingGh:
         self.calls.append((list(args), dict(kw)))
         for key, value in self.responses.items():
             if key in " ".join(args):
+                if key == "pr create" and "number,url,headRefOid" in self.responses:
+                    self.responses["pr list"] = [self.responses["number,url,headRefOid"]]
                 return _proc(json.dumps(value)) if not isinstance(value, subprocess.CompletedProcess) else value
         return _proc("{}")
 
@@ -1721,6 +1799,9 @@ class TestGhesPropagation(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             sha = _git(_ghes_entry(home), "rev-parse", "HEAD")  # a local head: the pinned gate never fetches
+            from tests._repo_fixtures import seed_review
+            seed_review("t-ghes", {"code": "t_c", "behavior": "t_b"}, repository="acme-app", change=4,
+                        head=sha, base="trunk", verdicts={"code": "pass", "behavior": "pass"})
             pr = {"number": 4, "state": "OPEN", "headRefOid": sha, "headRefName": "feat", "baseRefName": "trunk",
                   "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False, "url": "u", "title": "t",
                   "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}},
@@ -1734,7 +1815,7 @@ class TestGhesPropagation(unittest.TestCase):
                     mock.patch("factonio.repos.pr_gate._fetch_gate_refs", side_effect=AssertionError("network fetch")):
                 gate = inspect_pr_gate("acme-app", 4, check_trunk_drift=False, record_trail=False)
                 self.assertTrue(gate["ok"], gate)
-                merged = merge_pr("acme-app", 4, expected_head_sha=sha, check_trunk_drift=False, record_trail=False,
+                merged = merge_pr("acme-app", 4, expected_head_sha=sha, check_trunk_drift=False,
                                   method="squash")
             self.assertTrue(merged["merged"], merged)
             self._assert_all_routed(gh)
@@ -1759,9 +1840,11 @@ class TestGhesPropagation(unittest.TestCase):
             _ghes_entry(home, repo_dir=repo)
             gh = _RecordingGh({
                 "pr create": _proc(f"https://{GHE}/acme/app/pull/9\n"),
-                "number,url,headRefOid": {"number": 9, "url": "u", "headRefOid": sha, "baseRefName": "trunk",
-                                          "state": "OPEN", "isDraft": False},
                 "pr list": [],
+                "number,url,headRefOid": {"number": 9, "url": f"https://{GHE}/acme/app/pull/9", "headRefOid": sha,
+                                          "baseRefName": "trunk", "headRefName": "feat/x", "isCrossRepository": False,
+                                          "headRepository": {"nameWithOwner": "acme/app"}, "body": "edited",
+                                          "state": "OPEN", "isDraft": False},
                 "issues/5": {"number": 5, "title": "x", "state": "open"},
                 "issues?state": [],
                 "graphql": {"data": {"repository": {"pullRequests": {
@@ -1775,6 +1858,7 @@ class TestGhesPropagation(unittest.TestCase):
                 self.assertNotIn("local-only", str(closed.get("error")))
                 self.assertEqual(close_archive._gh_pr_view("acme/app", 9, GHE), ({}, ""))
                 self.assertEqual(close_archive._gh_pr_close("acme/app", 9, True, GHE), "")
+                gh.responses["pr list"] = []  # the open list after close
                 self.assertTrue(restack_stack("acme-app", from_branch="feat/x")["ok"])
                 self.assertEqual(_list_prs_by_branch("acme/app"), ({}, None))
                 self.assertEqual(fetch_issue("acme/app", 5, host=GHE)["number"], 5)

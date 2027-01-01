@@ -14,18 +14,18 @@ from typing import Any, Optional, cast
 
 from ..config.config.specialists import SpecialistReviewer, resolve_reviewer_model, reviewer_facts
 from ..foundation.store_kanban import chunked_in_query
-from ..trail.store import enrich
+from ..ledger import checks, LedgerUnavailable
 from ..verification.rerun_proof import landing_problem, published_as, published_problem, receipt_problem
 from ..verification.specialist_rerun import deleted_build_problem, pins_problem, recorded_pins_of, reviewer_problem
 from .roster_index import GoverningRound, repo_spellings
 
 Row = Mapping[str, Any]
 UNREADABLE = "the records a rerun must prove cannot be read"
-_CLOSING_SQL = ("SELECT * FROM decisions WHERE decision IN ('land_change', 'publish_change') "
-                "AND result IN ('merged', 'queued', 'published') AND repo_slug IN (?, ?, ?) ORDER BY ts DESC, rowid DESC")
+
 
 
 def rerun_evidence(asked: Mapping[str, GoverningRound], *, trail_conn: Optional[sqlite3.Connection],
+                   publications: Callable[[Iterable[str]], list[dict[str, Any]]],
                    kanban_conn: Optional[sqlite3.Connection], code_model: Callable[[str], Row]) -> dict[str, dict[str, Any]]:
     """``{key: {binding, problem, reviewers}}``: the round's `round_binding`, why none of its reviewers can be rerun
     (``None``: nothing recorded says so) and the same for each current rostered reviewer. Records that cannot be read are a
@@ -37,23 +37,18 @@ def rerun_evidence(asked: Mapping[str, GoverningRound], *, trail_conn: Optional[
     try:
         if trail_conn is None or kanban_conn is None:
             raise sqlite3.OperationalError("a store is absent")
-        receipts = _receipts(trail_conn, bindings.values())
+        receipts = {e.id: checks.summary(e) for e in checks.all_runs(lambda _: False)}
         parents = {str(b["parent"]) for b in bindings.values() if b["parent"]}
         builds = {str(r[0]) for r in chunked_in_query(
             kanban_conn, "SELECT id FROM tasks WHERE id IN ({placeholders})", sorted(parents))}
-        closing = {s: [r for r in enrich(trail_conn, trail_conn.execute(_CLOSING_SQL, s).fetchall()) if not r["is_superseded"]]
+        from ..trail import landings
+        closing = {s: publications(s) + landings(s)
                    for s in {repo_spellings(a.entry) for a in asked.values()}}
-    except (sqlite3.Error, OSError, ValueError):
+    except (sqlite3.Error, OSError, ValueError, LedgerUnavailable):
         return {k: {"binding": b, "problem": UNREADABLE, "reviewers": {}} for k, b in bindings.items()}
     models: dict[str, Optional[Row]] = {}
     return {k: {"binding": bindings[k], "problem": _problem(a, bindings[k], builds, closing[repo_spellings(a.entry)], receipts),
                 "reviewers": _reviewers(a, models, code_model)} for k, a in asked.items()}
-
-
-def _receipts(conn: sqlite3.Connection, bindings: Iterable[Row]) -> dict[str, dict[str, Any]]:
-    ids = sorted({str(b["mechanical_verify_decision_id"]) for b in bindings if b["mechanical_verify_decision_id"]})
-    return {str(r["id"]): r for r in enrich(conn, chunked_in_query(
-        conn, "SELECT * FROM decisions WHERE id IN ({placeholders})", ids))}
 
 
 def _problem(asked: GoverningRound, binding: Row, builds: set[str], closing: Sequence[Row], receipts: Row) -> Optional[str]:

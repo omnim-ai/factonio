@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
-from tests._repo_fixtures import assigned_contract
+from tests._repo_fixtures import _complete, _set_repo_field, assigned_contract, complete_define, seed_design
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -70,7 +70,6 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 clone=False,
                 inspect_remote=False,
             )
-            write_spec("acme-sample-i42")
             self.assertTrue(added["ok"])
             self.assertEqual(added["repo"]["merge_policy"], "ask")
 
@@ -86,6 +85,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertEqual(started["workstream"], "acme-sample-i42")
             self.assertTrue(Path(started["holdout_dir"]).is_dir())
 
+            complete_define(started["workstream"], started["task_id"], example=True, has_ui=False)
             # 2. Spawn implementation unit -> never references holdout
             impl = spawn_build_card(
                 "acme/sample",
@@ -167,10 +167,15 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 "  factonio_build:\n    reasoning_effort: none\n  factonio_define:\n    reasoning_effort: fast\n",
                 encoding="utf-8",
             )
+            _set_repo_field("acme-eff", design_approval="auto")
             define = start_workstream("acme/eff", "Define with an invalid effort", session_id="s")
+            complete_define(define["workstream"], define["task_id"], example=True, has_ui=True)
             direct = start_workstream("acme/eff", "Quick fix", mode="quick", session_id="s")
             design = spawn_design_card("acme/eff", define["workstream"], title="UI", brief="b", session_id="s")
-            build = spawn_build_card("acme/eff", define["workstream"], "Unit", "Body", session_id="s")
+            (Path(design["design_dir"]) / "DESIGN.md").write_text("# Settings\n")
+            seed_design(design["task_id"])
+            _complete(design["task_id"], None)
+            build = spawn_build_card("acme/eff", define["workstream"], "Unit", "Body", unit="count", session_id="s")
             repos = list_repos()
             repos["acme-eff"]["models"] = {"build": {"model": "repo-build", "reasoning_effort": "low"}}
             save_repos_store(repos)
@@ -193,7 +198,6 @@ class TestOrchestratorAndRepos(unittest.TestCase):
         from hermes_cli.kanban_db_connect import connect_closing
         from factonio.metrics import classify_phase
         from factonio.orchestrator import (
-            design_dir_path,
             spawn_design_card,
             spawn_build_card,
             spawn_verification_pair,
@@ -207,7 +211,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             (local_repo / ".git").mkdir()
 
             add_repo("acme/uiapp", local_path=str(local_repo), clone=False, inspect_remote=False)
-            write_spec("acme-uiapp-i9")
+            _set_repo_field("acme-uiapp", design_approval="auto")
             started = start_workstream(
                 "acme/uiapp",
                 "Redesign the dashboard cards and sidebar layout",
@@ -217,6 +221,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             )
             workstream = started["workstream"]
 
+            complete_define(workstream, started["task_id"], example=True, has_ui=True)
             # 1. design_provider=off skips cleanly
             skipped = spawn_design_card("acme/uiapp", workstream, provider="off", session_id="sess_ui")
             self.assertFalse(skipped["ok"])
@@ -262,22 +267,25 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertTrue(cd_res["ok"])
             self.assertEqual(cd_res["design_provider"]["effective"], "claude-design")
 
-            # 5. Once design/ has artifacts, Implement and Verification cards auto-link it without leaking holdout/
-            ddir = design_dir_path(workstream)
+            # 5. Once handed over, the Design is linked without leaking holdout/.
+            ddir = Path(cd_res["design_dir"])
             (ddir / "DESIGN.md").write_text("# Approved Design\n", encoding="utf-8")
+            seed_design(cd_res["task_id"])
+            _complete(cd_res["task_id"], None)
 
             impl = spawn_build_card(
                 "acme/uiapp",
                 workstream,
                 "Implement refreshed dashboard",
                 "Apply approved design tokens.",
+                unit="count",
                 parents=[cd_res["task_id"]],
                 session_id="sess_ui",
             )
             ver = spawn_verification_pair(
                 "acme/uiapp",
                 workstream,
-                pr_number=3,
+                pr_number=3, head_sha="a" * 40,
                 impl_card_id=impl["task_id"],
                 session_id="sess_ui",
             )
@@ -296,9 +304,9 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             instructions = (des_task.body or "").split("## Instructions\n", 1)[1]
             with connect_closing() as conn:
                 hermes_body = (kb.get_task(conn, auto_res["task_id"]).body or "").split("## Instructions\n", 1)[1]
-            for body in (instructions, hermes_body):
+            for body, output in ((instructions, ddir), (hermes_body, Path(auto_res["design_dir"]))):
                 for needle in ("smallest faithful design", "without guessing a material UX decision",
-                               "scale it to visual impact and uncertainty", f"binding `{ddir}/DESIGN.md`",
+                               "scale it to visual impact and uncertainty", f"binding `{output}/DESIGN.md`",
                                "changed interactions", "meaningful states", "responsive and accessibility behavior",
                                "design system fit", "owner constraints and measurements",
                                "Acceptance Criteria -> Behavior Map", "desktop and narrow for responsive UI",
@@ -356,7 +364,12 @@ class TestOrchestratorAndRepos(unittest.TestCase):
         def _proc(stdout: str, rc: int = 0):
             return subprocess.CompletedProcess(args=["gh"], returncode=rc, stdout=stdout, stderr="")
 
-        with isolated_hermes_home(stores=True):
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _register
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, checkout=False)
+            seed_review("t-checks", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head="a" * 40, verdicts={"code": "pass", "behavior": "pass"})
             with mock.patch("factonio.repos._run_gh", return_value=_proc(red_payload)):
                 gate = inspect_pr_gate("acme/sample", 12)
                 self.assertTrue(gate["ok"])
@@ -370,7 +383,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
 
             with mock.patch(
                 "factonio.repos._run_gh",
-                side_effect=[_proc(green_payload), _proc(""), _proc(merged_readback)],
+                side_effect=[_proc(green_payload)] * 3 + [_proc(""), _proc(merged_readback)],
             ):
                 merged = merge_pr("acme/sample", 12, expected_head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                 self.assertTrue(merged["ok"])
@@ -379,10 +392,10 @@ class TestOrchestratorAndRepos(unittest.TestCase):
 
 
 class TestAcceptanceIsolation(unittest.TestCase):
-    """`acceptance.md` replaces `spec.md` on Black-Box cards only; `spec.md` stays for implement / diff."""
+    """Only Behavior sees the pinned Unit contract or direct request; Code sees the Specification."""
 
     _BB_ACCEPTANCE_NOTE = "(public Goals, Acceptance Criteria, Non-goals & Verification commands only)"
-    _BB_SPEC_NOTE = "(read ONLY the Goals & Acceptance Criteria sections)"
+    _BB_REQUEST_NOTE = "(the owner's recorded request)"
 
     def _bodies(self, ver: dict) -> tuple[list[str], list[str]]:
         from hermes_cli import kanban_db as kb
@@ -403,7 +416,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
         add_repo("acme/acc", local_path=str(repo), clone=False, inspect_remote=False)
         return repo
 
-    def test_definition_cards_name_acceptance_output_except_investigate_and_direct(self):
+    def test_definition_cards_name_the_source_and_leave_both_views_to_factonio(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
         from factonio.orchestrator import acceptance_file_path, start_workstream
@@ -416,9 +429,10 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     self.assertEqual(res["acceptance_path"], str(acceptance_file_path(res["workstream"])))
                     with connect_closing() as conn:
                         body = kb.get_task(conn, res["task_id"]).body or ""
-                    self.assertIn(f"- Acceptance Contract output path: `{res['acceptance_path']}`", body)
-                    self.assertIn("ONLY the Goals & Acceptance Criteria, the Non-goals", body)
-                    self.assertIn("zero Technical approach", body)
+                    source = Path(res["spec_path"]).with_name("definition.json")
+                    self.assertIn(f"- Definition output path: `{source}`", body)
+                    self.assertIn("Factonio makes `spec.md` and `acceptance.md`", body)
+                    self.assertNotIn(res["acceptance_path"], body)
                     self.assertFalse(Path(res["acceptance_path"]).exists())
             for kwargs in ({"mode": "investigate"}, {"mode": "quick"}, {"mode": "bug", "skip_define": True}):
                 with self.subTest(**kwargs):
@@ -427,9 +441,11 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     with connect_closing() as conn:
                         self.assertNotIn("acceptance.md", kb.get_task(conn, res["task_id"]).body or "")
 
-    def test_blackbox_reads_acceptance_md_for_pr_local_and_panel_targets(self):
-        from factonio.orchestrator import acceptance_file_path, spawn_verification_pair, spec_file_path
-        from factonio.trail import query_decisions
+    def test_blackbox_reads_unit_contract_for_pr_local_and_panel_targets(self):
+        from factonio.orchestrator import acceptance_file_path, spawn_verification_pair
+        from factonio.verification.definition import decode_definition, unit_acceptance_view
+        from tests._repo_fixtures import definition, seed_plan
+        from tests._recorded import recorded
 
         with isolated_hermes_home(stores=True) as home:
             repo = self._repo(home)
@@ -439,21 +455,24 @@ class TestAcceptanceIsolation(unittest.TestCase):
             sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
                                  check=True).stdout.strip()
             workstream = "acme-acc-i3"
-            write_spec(workstream)
+            draft = definition("rows", "header")
+            spec = seed_plan(workstream, draft, repository="acme/acc")
+            expected = unit_acceptance_view(decode_definition(json.dumps(draft).encode()), "rows").encode()
+            self.assertNotIn(b"header", expected)
             acceptance = acceptance_file_path(workstream)
             acceptance.write_text("## Goals and acceptance criteria\n- works\n", encoding="utf-8")
             panel = ["openai/gpt-5", "anthropic/claude-sonnet-4"]
             targets = {
-                "pr": {"pr_number": 5},
+                "pr": {"pr_number": 5, "head_sha": sha},
                 "local": {"branch": "feat/x", "head_sha": sha},
-                "panel": {"pr_number": 6, "rigor": "high", "panel_models": panel},
+                "panel": {"pr_number": 6, "head_sha": sha, "rigor": "high", "panel_models": panel},
                 "panel-local": {"branch": "feat/x", "head_sha": sha, "rigor": "high", "panel_models": panel},
             }
             for label, kwargs in targets.items():
                 with self.subTest(target=label):
-                    ver = spawn_verification_pair("acme/acc", workstream, session_id="s", **kwargs)
-                    target = assigned_contract(self, ver, b"## Goals and acceptance criteria\n- works\n", "acceptance_document")
-                    ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
+                    ver = spawn_verification_pair("acme/acc", workstream, unit="rows", session_id="s", **kwargs)
+                    target = assigned_contract(self, ver, expected, "acceptance_document")
+                    ev = recorded("spawn_verify", workstream)[0]["evidence"]
                     self.assertEqual((ev.get("acceptance_contract"), "acceptance_path" in ev), (True, False))
                     diffs, bbs = self._bodies(ver)
                     self.assertEqual((len(diffs), len(bbs)), (2 if "panel" in label else 1, 1))
@@ -461,12 +480,12 @@ class TestAcceptanceIsolation(unittest.TestCase):
                         self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_ACCEPTANCE_NOTE}\n", bb)
                         self.assertNotIn("spec.md", bb)
                     for diff in diffs:
-                        self.assertIn(str(spec_file_path(workstream)), diff)
+                        self.assertIn(str(spec), diff)
                         self.assertNotIn("acceptance.md", diff)
 
-    def test_blackbox_falls_back_to_spec_md_byte_identically(self):
+    def test_direct_blackbox_only_receives_the_recorded_request(self):
         from factonio.orchestrator import acceptance_file_path, spawn_verification_pair
-        from factonio.trail import query_decisions
+        from tests._recorded import recorded
 
         with isolated_hermes_home(stores=True) as home:
             self._repo(home)
@@ -475,12 +494,12 @@ class TestAcceptanceIsolation(unittest.TestCase):
             path = acceptance_file_path(workstream)
             real = home / "real-acceptance.md"
             real.write_text("## Goals\n- real\n", encoding="utf-8")
-            baseline = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+            baseline = spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
             self.assertNotIn("acceptance_path", baseline)
-            ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
+            ev = recorded("spawn_verify", workstream)[0]["evidence"]
             self.assertNotIn("acceptance_contract", ev)
-            goals = b"## Goals and acceptance criteria\n\n- The fixture's change behaves.\n"  # of `write_spec`, whole
-            assigned_contract(self, baseline, goals, "spec_goals")
+            request = b"The fixture's change behaves."
+            assigned_contract(self, baseline, request, "request")
             base_bb = self._bodies(baseline)[1][0]
             cases = {
                 "empty": lambda: path.write_text("", encoding="utf-8"),
@@ -493,12 +512,14 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 with self.subTest(case=label):
                     make()
                     try:
-                        ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+                        ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
                         self.assertNotIn("acceptance_path", ver)
-                        self.assertEqual(set(ver), set(baseline))
+                        self.assertEqual(set(ver), {*baseline, "round_reused"})
+                        self.assertTrue(ver["round_reused"])
+                        self.assertEqual(ver["spawned_cards"], baseline["spawned_cards"])
                         bb = self._bodies(ver)[1][0]
-                        target = assigned_contract(self, ver, goals, "spec_goals")
-                        self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_SPEC_NOTE}\n", bb)
+                        target = assigned_contract(self, ver, request, "request")
+                        self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_REQUEST_NOTE}\n", bb)
                         self.assertNotIn("acceptance.md", bb)
                         self.assertEqual(bb, base_bb)
                     finally:
@@ -510,29 +531,27 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 path.write_text("## Goals\n", encoding="utf-8")
                 path.chmod(0)
                 try:
-                    ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+                    ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
                     self.assertNotIn("acceptance_path", ver)
                 finally:
                     path.chmod(0o600)
 
-    def test_acceptance_in_symlinked_run_dir_or_malformed_path_falls_back(self):
-        from factonio.orchestrator import _has_acceptance_file, acceptance_file_path, run_data_dir
+    def test_symlinked_run_directory_never_supplies_a_contract(self):
+        from factonio.orchestrator import run_data_dir, spawn_verification_pair
+        from tests._repo_fixtures import definition, seed_plan, _task_count
 
         with isolated_hermes_home(stores=True) as home:
+            self._repo(home)
             workstream = "acme-acc-i6"
-            self.assertIsNone(_has_acceptance_file(workstream))
+            seed_plan(workstream, definition(), repository="acme/acc")
             run_dir = run_data_dir(workstream)
             real = home / "elsewhere"
-            real.mkdir()
-            (real / "acceptance.md").write_text("## Goals\n- leaked\n", encoding="utf-8")
-            run_dir.rmdir()
+            run_dir.rename(real)
             run_dir.symlink_to(real, target_is_directory=True)
-            self.assertTrue(acceptance_file_path(workstream).is_file())
-            self.assertIsNone(_has_acceptance_file(workstream))
-            for bad in (Path("/tmp/acc\x00eptance.md"), Path("/tmp/\ud800/acceptance.md")):
-                with self.subTest(path=ascii(str(bad))), \
-                        mock.patch("factonio.orchestrator.acceptance_file_path", return_value=bad):
-                    self.assertIsNone(_has_acceptance_file(workstream))
+            before = _task_count()
+            with self.assertRaises(ValueError):
+                spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
+            self.assertEqual(_task_count(), before)
 
     def test_implementation_cards_keep_spec_md_when_acceptance_exists(self):
         from hermes_cli import kanban_db as kb
@@ -542,6 +561,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             self._repo(home)
             workstream = "acme-acc-i5"
+            write_spec(workstream)
             acceptance_file_path(workstream).write_text("## Goals\n- x\n", encoding="utf-8")
             impl = spawn_build_card("acme/acc", workstream, "Unit", "Body", session_id="s")
             with connect_closing() as conn:
@@ -599,7 +619,7 @@ class TestRepoUpdate(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             self._register(home)
-            res = update_repo("acme/sample", merge_policy=" ASK ", max_retries=5)
+            res = update_repo("acme/sample", actor="human", merge_policy=" ASK ", max_retries=5)
             self.assertTrue(res["ok"])
             self.assertEqual(res["updated_fields"], ["max_retries", "merge_policy"])
             self.assertEqual(res["repo"]["merge_policy"], "ask")
@@ -609,7 +629,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertEqual(stored["max_retries"], 5)
             self.assertEqual(stored["default_branch"], "main")
 
-            res2 = update_repo("acme-sample", default_branch="develop", design_provider="Hermes", design_approval="auto")
+            res2 = update_repo("acme-sample", actor="human", default_branch="develop", design_provider="Hermes", design_approval="auto")
             self.assertEqual(res2["repo"]["default_branch"], "develop")
             repo = get_repo("acme-sample")
             assert repo is not None
@@ -655,7 +675,7 @@ class TestRepoUpdate(unittest.TestCase):
             for kwargs in bad_cases:
                 with self.subTest(kwargs=kwargs):
                     with self.assertRaises(ValueError):
-                        update_repo("acme/sample", **kwargs)
+                        update_repo("acme/sample", actor="human", **kwargs)
             self.assertEqual(self._store(home), before)
 
     def test_clearing_design_overrides_inherits_global_defaults(self):
@@ -665,14 +685,14 @@ class TestRepoUpdate(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             self._register(home)
             save_settings({"design_provider": "off", "design_approval": "auto"})
-            update_repo("acme/sample", design_provider="hermes", design_approval="ask")
+            update_repo("acme/sample", actor="human", design_provider="hermes", design_approval="ask")
             d = resolve_design_provider(repo_slug="acme-sample")
             self.assertEqual((d["configured"], d["approval"]), ("hermes", "ask"))
 
             for token in (None, "", "inherit", "DEFAULT"):
                 with self.subTest(token=token):
-                    update_repo("acme/sample", design_provider="hermes", design_approval="ask")
-                    update_repo("acme/sample", design_provider=token, design_approval=token)
+                    update_repo("acme/sample", actor="human", design_provider="hermes", design_approval="ask")
+                    update_repo("acme/sample", actor="human", design_provider=token, design_approval=token)
                     stored = self._store(home)["acme-sample"]
                     self.assertNotIn("design_provider", stored)
                     self.assertNotIn("design_approval", stored)
@@ -688,7 +708,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
             original = list_repos()["acme-legacy"]
 
-            res = update_repo("acme/legacy", max_retries=7, design_provider="inherit")
+            res = update_repo("acme/legacy", actor="human", max_retries=7, design_provider="inherit")
             self.assertEqual(res["updated_fields"], ["design_provider", "max_retries"])
             stored = self._store(home)["acme-legacy"]
             expected = {k: v for k, v in original.items() if k not in ("design_provider", "max_fix_rounds")}
@@ -726,7 +746,7 @@ class TestRepoUpdate(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             self._register(home)
             update_repo(
-                "acme/sample",
+                "acme/sample", actor="human",
                 merge_policy="ask",
                 max_retries=6,
                 default_branch="develop",
@@ -790,7 +810,7 @@ def _mp_update_worker(barrier, kwargs, queue):
         from factonio.repos import update_repo
 
         barrier.wait(timeout=30)
-        res = update_repo("acme/sample", **kwargs)
+        res = update_repo("acme/sample", actor="human", **kwargs)
         queue.put(("ok", bool(res.get("ok"))))
     except BaseException as exc:  # noqa: BLE001 - report every failure to the parent
         queue.put(("error", f"{type(exc).__name__}: {exc}"))
@@ -838,7 +858,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
             def run(i, repo, kwargs):
                 barrier.wait(timeout=10)
                 try:
-                    results[i] = update_repo(repo, **kwargs)
+                    results[i] = update_repo(repo, actor="human", **kwargs)
                 except BaseException as exc:  # noqa: BLE001
                     results[i] = exc
 
@@ -967,11 +987,11 @@ class TestDesignProviderResolution(unittest.TestCase):
             store.write_text(json.dumps(data), encoding="utf-8")
             with mock.patch("factonio.config.config.detect_claude_design_support") as probe:
                 d = resolve_design_provider(repo_slug="acme-sample")
-                update_repo("acme/sample", max_retries=4)
+                update_repo("acme/sample", actor="human", max_retries=4)
             probe.assert_not_called()
             self.assertEqual((d["configured"], d["effective"]), ("auto", "hermes"))
             with self.assertRaises(ValueError):
-                update_repo("acme/sample", design_provider="auto")
+                update_repo("acme/sample", actor="human", design_provider="auto")
 
     def test_claude_design_probes_only_the_cli(self):
         from factonio.config.config import resolve_design_provider

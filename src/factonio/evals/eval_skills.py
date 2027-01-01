@@ -350,7 +350,7 @@ def evaluate_blind_ab(
     evaluator-owned expectation applied to both candidates' rubrics. ``strict_vendor=True`` fails closed with ``ValueError`` *before*
     ``judge_fn`` runs when any candidate's vendor family (from ``model`` or ``provider``)
     is unknown, or when a judge is in play (``judge_fn`` or a judge model/provider) and
-    its family is unknown or matches a candidate's. ``dry_run=True`` never writes trail.db.
+    its family is unknown or matches a candidate's. ``dry_run=True`` never records an outcome.
     """
     canon = normalize_phase(phase)
     if isinstance(expect, Mapping) and "checks" in expect:
@@ -435,32 +435,13 @@ def evaluate_blind_ab(
         "trail_decision_id": None,
     }
     if record_trail and not dry_run:
-        from ..trail import record_transition
+        from .. import ledger
 
-        row = record_transition(
-            "skill_eval",
-            workstream=workstream,
-            repo_slug=repo,
-            phase="eval",
-            actor="eval",
-            why=f"Blind A/B ({canon}, {result['mode']}): winner {winner} -> {result['winner_label'] or winner} ({decided_by})",
-            evidence={
-                "pair_id": result["pair_id"],
-                "seed": result["seed"],
-                "eval_phase": canon,
-                "winner": winner,
-                "winner_label": result["winner_label"],
-                "verdict": winner,
-                "decided_by": decided_by,
-                "scores": result["scores"],
-                "verdicts": verdicts,
-                "disqualified": disqualified,
-                "key": key,
-                "judge_vendor": judge_vendor,
-            },
-            result="no_winner" if winner == "none" else ("tie" if winner == "tie" else "decided"),
-        )
-        result["trail_decision_id"] = row.get("id") if row else None
+        facts = dict(kind="skill_eval", repo=repo, pair_id=result["pair_id"], eval_phase=canon, winner=winner,
+                     scores=result["scores"], decided_by=decided_by, judge_vendor=judge_vendor,
+                     winner_label=result["winner_label"], verdicts=verdicts)
+        result["trail_decision_id"] = ledger.append(workstream or "factory", lambda _: [
+            ledger.New("observation.recorded", "system", facts)])[0].id
     return result
 
 
@@ -625,7 +606,7 @@ def _render_ab(res: Mapping[str, Any]) -> str:
     ]
     lines.extend(f"  Advisory: {a}" for a in res.get("advisories") or [])
     if res.get("dry_run"):
-        lines.append("  Dry run: trail.db not written.")
+        lines.append("  Dry run: no event recorded.")
     return "\n".join(lines)
 
 

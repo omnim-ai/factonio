@@ -544,6 +544,7 @@ export interface Mounted {
 }
 
 export interface MountOptions {
+  attrs?: Record<string, string>
   focused?: string | null
   storage?: Storage
   rest?: RestHandler
@@ -588,13 +589,13 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
  * client; they share the context's REST log. */
 export function mountAreas(ids: readonly string[], opts: MountOptions = {}): Mounted[] {
   const { regs, rests } = registerPlugin(opts)
-  return ids.map(id => mountRegistered(regs, rests, id))
+  return ids.map(id => mountRegistered(regs, rests, id, opts.attrs))
 }
 
-function mountRegistered(regs: readonly PluginContribution[], rests: RestCall[], id: string): Mounted {
+function mountRegistered(regs: readonly PluginContribution[], rests: RestCall[], id: string, attrs: MountOptions['attrs']): Mounted {
   const area = regs.find(r => r.id === id)
-  // A transcript directive renders from its data, with the attributes the transcript parsed (here none).
-  const areaRender = area?.render ?? (area?.data as { render?: (props: object) => unknown } | undefined)?.render?.bind(null, {})
+  // A transcript directive renders from its data, with the attributes the transcript parsed.
+  const areaRender = area?.render ?? (area?.data as { render?: (props: object) => unknown } | undefined)?.render?.bind(null, { attrs })
   if (areaRender === undefined) throw new Error(`${id} not registered`)
   const hooks = new Hooks()
   // Runs after the current test, or at the end of the describe / file that mounted it.

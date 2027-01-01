@@ -250,16 +250,16 @@ class StoreLossRefusal(unittest.TestCase):
     the board no longer holds its Verification cards; an untracked Change with healthy stores is never refused."""
 
     def test_any_lost_store_refuses_every_change_and_names_the_store(self):
-        self.assertEqual(LAND_STORES, ("kanban.db", "trail.db"))
+        self.assertEqual(LAND_STORES, ("kanban.db",))  # ledger failures raise before the board health check
         for store in LAND_STORES:
             for state in ("missing", "unreadable or corrupt"):
                 for tracked in (False, True):
                     with self.subTest(store=store, state=state, tracked=tracked):
                         why = store_loss_refusal({**HEALTHY, store: state}, tracked=tracked, bound_on_board=True)
                         self.assertIn(f"{store} is {state}", str(why))
-        both = store_loss_refusal({"kanban.db": "missing", "trail.db": "missing"})
+        both = store_loss_refusal({"kanban.db": "missing", "ledger.db": "missing"})
         self.assertIn("kanban.db is missing", str(both))
-        for health in ({}, {"kanban.db": None}, {"trail.db": None}):  # an unreported store is never healthy
+        for health in ({}, {"ledger.db": None}):  # an unreported store is never healthy
             with self.subTest(health=health):
                 self.assertIn("unreadable", str(store_loss_refusal(health)))
 
@@ -317,7 +317,11 @@ class SkillVocabularyParity(unittest.TestCase):
         """Each documented deferral parses with ``deferred_kinds``, and no ``forge_checks`` example names a specific
         workflow or check: the gates enforce only the aggregate, named checks are the forge's branch protection (the
         named-check example records one only as a deferral-only ``inconclusive``, `NamedCheckRecovery`)."""
-        entries: list[dict[str, Any]] = []
+        from factonio.verification.definition.model import FORGE_OUTCOMES
+
+        examples = re.findall(r"^- `(forge_checks|forge_review)`: (.+)$", _reference("define"), re.M)
+        self.assertCountEqual(examples, FORGE_OUTCOMES.items())
+        entries: list[dict[str, Any]] = [{"kind": k, "criterion": c, "at": "definition"} for k, c in examples]
         for path in sorted((PLUGIN_ROOT / "skills").glob("*/**/*.md")) + sorted((PLUGIN_ROOT / "docs").glob("*.md")):
             text = path.read_text(encoding="utf-8")
             entries += [{"kind": k, "criterion": c, "at": path.name}
@@ -332,7 +336,8 @@ class SkillVocabularyParity(unittest.TestCase):
                 self.assertEqual(deferred_kinds(meta), frozenset({entry["kind"]}))
                 if entry["kind"] == "forge_checks":
                     self.assertNotRegex(entry["criterion"], r"(?i)\.ya?ml|workflow|named")
-                    self.assertRegex(entry["criterion"], r"SUCCESS.*none failed or pending")
+                    if entry["at"] != "definition":
+                        self.assertRegex(entry["criterion"], r"SUCCESS.*none failed or pending")
 
 
     def test_named_check_rule_reuses_the_deferral_path(self):
@@ -406,10 +411,10 @@ class NamedCheckRecovery(unittest.TestCase):
                 self.assertEqual(superseded_card_ids(self._lanes(earlier, later)), frozenset())
 
     def test_local_branch_status_is_verified_only_after_the_superseding_pass(self):
-        """End to end through `local_branch_verification_status` on a real (isolated) `kanban.db`."""
-        from factonio.verification.panel import local_branch_verification_status
+        """A later Behavior pass cannot borrow a Code pass, even for a properly deferred criterion."""
+        from factonio.repos.publish_verify import local_verification_refusal
         from tests._env import isolated_hermes_home
-        from tests._repo_fixtures import _complete
+        from tests._repo_fixtures import _complete, seed_check, seed_review
 
         sha, branch = "a" * 40, "feat/named"
         cases = {"recovered": (named_check_example(), aggregate_pass_example(), True),
@@ -418,7 +423,7 @@ class NamedCheckRecovery(unittest.TestCase):
                  "later pass defers nothing": (named_check_example(), {k: v for k, v in aggregate_pass_example().items()
                                                                      if k != DEFERRED_CRITERIA_FIELD}, False)}
         for name, (earlier, later, verified) in cases.items():
-            with self.subTest(name), isolated_hermes_home() as home:
+            with self.subTest(name), isolated_hermes_home(stores=True):
                 from hermes_cli import kanban_db as kb
                 from hermes_cli.kanban_db_connect import connect_closing
 
@@ -436,11 +441,19 @@ class NamedCheckRecovery(unittest.TestCase):
                     _complete(task_id, verdict, phase=f"verify-{kind}", head_sha=sha,
                               **{k: v for k, v in _meta(meta).items() if k not in ("phase", "head_sha")})
                     ids.append(task_id)
-                status = local_branch_verification_status(home / "kanban.db", repo="acme/sample", branch=branch,
-                                                          head_sha=sha)
-                self.assertIs(status["verified"], verified, status["reason"])
-                if not verified:
-                    self.assertIn(ids[1], status["reason"])
+                args = ("acme/sample", branch, sha, "main", "t-pub")
+                seed_review("t-pub", dict(code=ids[0], behavior=ids[1]), repository=args[0], branch=branch, head=sha,
+                            verdicts=dict(code="pass"))
+                seed_check("t-pub", ids[1], "inconclusive", **_meta(earlier))
+                refusal, status = local_verification_refusal(*args)
+                self.assertFalse(status["verified"])
+                self.assertIn(ids[1], refusal)
+                if verified:
+                    seed_review("t-pub", dict(code="new-code", behavior=ids[2]), repository=args[0], branch=branch, head=sha)
+                    seed_check("t-pub", ids[2], "pass", **_meta(later))
+                    self.assertFalse(local_verification_refusal(*args)[1]["verified"])
+                    seed_check("t-pub", "new-code", "pass")
+                self.assertIs(local_verification_refusal(*args)[1]["verified"], verified)
 
 
 if __name__ == "__main__":

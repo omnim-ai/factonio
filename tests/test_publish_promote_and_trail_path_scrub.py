@@ -2,14 +2,14 @@
 
 Public boundaries only (`GET /api/plugins/factonio/cards`, `GET /api/plugins/factonio/workstreams`,
 `GET /api/plugins/factonio/trail`, `GET /api/plugins/factonio/trail/{decision_id}`) against isolated
-`kanban.db`, `trail.db` and `repos.json` fixtures:
+`kanban.db`, `ledger.db` and `repos.json` fixtures:
 
 1. A locally verified Build (`publish_policy: ask`) with a non-superseded `publish_change` row
    (``result="published"``) at its exact ``(repo, branch, head_sha)`` promotes to ``pr:<repo>#<change_id>``:
    no ``Ready to publish`` badge, a numbered ``pr`` / forge-neutral ``change`` on the card, and the
    ``publish_change`` row in the workstream's ``governing_trail``. A row at a different head never promotes.
 2. A historical ``spawn_verify`` row whose evidence carries an absolute host path (``acceptance_path``) is
-   served by ``GET /trail`` and ``GET /trail/{id}`` without any host filesystem path, while its safe
+   served by ``GET /v2/trail`` and ``GET /trail/{id}`` without any host filesystem path, while its safe
    evidence keys survive.
 """
 
@@ -59,12 +59,9 @@ def _register(home: Path) -> None:
 
 
 def _stamp(skill: str) -> str:
-    return (
-        f"## Factonio {skill} Card\n"
-        f"- Repository: `{REPO}`\n"
-        f"- Local branch target: `{BRANCH}` (base=`main`, head=`{SHA}`)\n"
-        "- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n"
-    )
+    return (f"## Factonio {skill} Card\n- Repository: `{REPO}`\n"
+            f"- Local branch target: `{BRANCH}` (base=`main`, head=`{SHA}`)\n"
+            "- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n")
 
 
 def _insert_verified_local_unit(db_path: Path) -> None:
@@ -97,13 +94,15 @@ def _insert_verified_local_unit(db_path: Path) -> None:
         for child in ("t_pub_code", "t_pub_beh"):
             conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_pub_build', ?)", (child,))
         conn.commit()
+    from tests._repo_fixtures import record_board, seed_review
+    record_board(db_path, WS, REPO)
+    seed_review(WS, {"code": "t_pub_code", "behavior": "t_pub_beh"}, repository=REPO, head=SHA,
+                branch=BRANCH, build="t_pub_build", verdicts={"code": "pass", "behavior": "pass"})
 
 
 def _publish_row(head_sha: str) -> None:
-    from factonio import trail
-
-    trail.log_decision(
-        "publish_change",
+    from tests._publication import publication
+    publication(
         workstream=WS,
         repo_slug="api",
         phase="publish",
@@ -121,9 +120,10 @@ def _publish_row(head_sha: str) -> None:
 
 
 def _units(client) -> tuple[list[dict[str, Any]], Any]:
-    r = client.get(f"/api/plugins/factonio/workstreams?session_id={SESSION}")
-    assert r.status_code == 200, r.text
-    entry = next(w for w in r.json()["workstreams"] if w["workstream"] == WS)
+    from tests.test_tenant_first_cards_pagination import _summaries
+    r = client.get(f"/api/plugins/factonio/v2/workstreams?scope=session&session_id={SESSION}")
+    assert r.status_code == 200 and WS in {w["workstream"] for w in r.json()["workstreams"]}, r.text
+    entry = _summaries(SESSION)[WS]
     return entry["units"], entry["human_badge"]
 
 
@@ -162,12 +162,11 @@ class TestPublishPromoteAndTrailPathScrub(unittest.TestCase):
             self.assertEqual([(u["key"], u["kind"]) for u in units], [(f"pr:{REPO}#{CHANGE_ID}", "pr")])
             self.assertNotEqual(badge, "Ready to publish")
 
-            r = client.get(f"/api/plugins/factonio/cards?workstream={WS}")
-            self.assertEqual(r.status_code, 200, r.text)
-            body = r.json()
+            from tests.test_watchdog_metrics_api import _cards
+            body = _cards(workstream=WS)
             build = next(c for c in body["cards"] if c["id"] == "t_pub_build")
             self.assertEqual((build["pr"] or {}).get("number"), CHANGE_ID)
-            self.assertEqual((build["change"] or {}).get("change_id"), CHANGE_ID)
+            self.assertEqual(build["pr"]["change_id"], CHANGE_ID)
             governing = body["workstreams"][WS]["governing_trail"] or []
             published = [d for d in governing if d.get("decision") == "publish_change" and d.get("result") == "published"]
             self.assertTrue(published, "publish_change rows missing from governing_trail")
@@ -190,7 +189,7 @@ class TestPublishPromoteAndTrailPathScrub(unittest.TestCase):
                 result="spawned",
             )
             client = _client(_load_plugin_api("factonio_repro_trail_paths"))
-            listing = client.get(f"/api/plugins/factonio/trail?workstream={WS}")
+            listing = client.get(f"/api/plugins/factonio/v2/trail?workstream={WS}")
             self.assertEqual(listing.status_code, 200, listing.text)
             single = client.get(f"/api/plugins/factonio/trail/{row['id']}")
             self.assertEqual(single.status_code, 200, single.text)

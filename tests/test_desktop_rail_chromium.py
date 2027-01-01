@@ -122,7 +122,7 @@ MOVED_REVIEW_JS = r"""(async (item, form) => {
     window.__fcMock.__version++;
     (await import('react')).__rerender();
     await wait();
-    const at = document.activeElement, field = row()?.querySelector('textarea[name="why"]');
+    const at = document.activeElement, field = row()?.querySelector('textarea[name="why"],textarea[name="note"]');
     return { text: field?.value ?? null, focus: at === field ? 'field' : at?.dataset?.action ?? at?.tagName, selection: [field?.selectionStart, field?.selectionEnd],
       unit: row()?.closest('.fc2-u')?.dataset.activity ?? null, place: row()?.parentElement.getAttribute('aria-label') ?? null, scroll: document.querySelector('.fc2-rail').scrollTop };
   };
@@ -136,7 +136,7 @@ MOVED_REVIEW_JS = r"""(async (item, form) => {
     await wait();
     [...row().querySelectorAll('[data-action="open-confirm"]')].find(b => b.textContent === form).click();
     await wait();
-    const field = row().querySelector('textarea[name="why"]');
+    const field = row().querySelector('textarea[name="why"],textarea[name="note"]');
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Split it in two');
     field.dispatchEvent(new Event('input', { bubbles: true }));
     await wait();
@@ -145,7 +145,7 @@ MOVED_REVIEW_JS = r"""(async (item, form) => {
   };
 })"""
 PLAN = ("direct-gates", "plan_decision-5c19ab20d4e1f307", "Request changes")
-SIGN = ("sign", "review_rejection-acme-accounts-418", "Countersign")
+SIGN = ("sign", "decision-0000000000000418", "Accept review")
 PLAN_WS = "omnim-ai-factonio-export-ledger"
 
 
@@ -201,13 +201,14 @@ HELD_REVIEW_JS = r"""(() => {
   let gone = false, id = '';
   window.__edit = served => served;
   window.__fcV2Scene = (route, query) => {
-    if (window.__lost && route.endsWith('/answer')) return Promise.reject({ status: 503, body: { detail: { code: 'x', message: 'Nope.' } } });
+    if (window.__lost && route === '/v2/decide') window.__failed = true;
+    if (window.__failed && (route === '/v2/decide' || route.startsWith('/v2/questions/'))) return Promise.reject({ status: 503, body: { detail: { code: 'x', message: 'Nope.' } } });
     const served = window.__edit(base(route, query), route);
     return gone && route === '/v2/workstreams' ? { ...served, workstreams: [] } : served;
   };
   const row = () => document.querySelector(`.fc2-asks > [data-id="${id}"]`);
   const name = el => [el.closest('.fc2-act.fc2-confirm')?.getAttribute('aria-label').split(':')[0] ?? el.closest('[data-option]')?.dataset.option ?? el.dataset.response, el.dataset.action ?? el.dataset.part ?? el.name ?? '',
-    el.matches('.fc2-disc-btn, .fc2-act:not(.fc2-confirm) button') ? el.textContent.trim() : ''].filter(Boolean).join(' / ') || el.tagName;
+    el.matches('a, .fc2-disc-btn, .fc2-act:not(.fc2-confirm) button') ? el.textContent.trim() : ''].filter(Boolean).join(' / ') || el.tagName;
   const controls = () => [...row().querySelectorAll('button, a, input, textarea, [tabindex]')];
   window.__names = () => controls().map(name);
   window.__at = () => (row()?.contains(document.activeElement) ? name(document.activeElement) : document.activeElement.id || document.activeElement.tagName);
@@ -222,8 +223,8 @@ HELD_REVIEW_JS = r"""(() => {
     await wait();
     for (const label of forms) { [...row().querySelectorAll('[data-action="open-confirm"]')].find(b => b.textContent === label).click(); await wait(); }
     for (let shut; (shut = row().querySelector('.fc2-disc-btn[aria-expanded="false"]')) !== null;) { shut.click(); await wait(); }
-    const field = row().querySelector('textarea[name="why"]');
-    if (field === null) return;
+    const field = [...row().querySelectorAll('textarea[name="why"],textarea[name="note"]')].at(-1);
+    if (!field) return;
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Split it in two');
     field.dispatchEvent(new Event('input', { bubbles: true }));
     await wait();
@@ -233,11 +234,11 @@ PLAN_ID, PLAN_FORMS = "plan_decision-5c19ab20d4e1f307", ["Approve plan", "Reques
 LIMIT_ID, LIMIT_FORMS = "merge_only_limit-3fa1c07be294d805", ["Grant one more", "Decline"]
 ANSWER_ID, SAVED_ID = "reply_blocked-4d1e7a90c3b25f81", "reply_blocked-9a27c5e1d04b6f38"
 HEAD = "toggle-item"
-PLAN_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/plan-decision').map(r => [r.body.choice, r.body.why ?? null])"
+PLAN_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/decide').map(r => [r.body.option, r.body.note ?? null])"
 # The worker question's detail, with an earlier block of its Card.
 EARLIER = """(served, route) => (!route.startsWith('/v2/inbox/reply_blocked') ? served : { ...served, prior_total: 1, prior: [{ type: 'decision', headline: 'Which month?',
   message: null, asked_ms: null, closed: null, replies: [], replies_total: 0, decisions: [], decisions_total: 0, decisions_next: null }] })"""
-ANSWERS_SENT = "window.__harnessRequests.filter(r => r.path.endsWith('/answer')).length"
+ANSWERS_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/decide').length"
 
 
 class TestMovedFocusInChromium(unittest.TestCase):
@@ -266,10 +267,10 @@ class TestMovedFocusInChromium(unittest.TestCase):
             return names, places, out
 
         cases = {
-            ("direct-gates", PLAN_ID): (PLAN_FORMS, {f"{form} / {do}" for form in PLAN_FORMS for do in ("confirm", "cancel")} | {"Request changes / why"}),
-            ("direct-gates", LIMIT_ID): (LIMIT_FORMS, {f"{form} / {do}" for form in LIMIT_FORMS for do in ("confirm", "cancel")}),
+            ("direct-gates", PLAN_ID): (PLAN_FORMS, {f"{form} / {do}" for form in PLAN_FORMS for do in ("confirm", "cancel")} | {f"{form} / note" for form in PLAN_FORMS}),
+            ("direct-gates", LIMIT_ID): (LIMIT_FORMS, {f"{form} / {do}" for form in LIMIT_FORMS for do in ("confirm", "cancel", "note")}),
             ("cards", "land_change:omnim-ai-factonio:521"): ([], {"hold / Land #521", "type-sha / Type SHA instead"}),
-            ("sign", SIGN[1]): ([SIGN[2]], {f"Countersign / {do}" for do in ("hold", "cancel", "sha", "confirm-sha")}),
+            ("sign", SIGN[1]): ([SIGN[2], "Leave it"], {f"{form} / {do}" for form in (SIGN[2], "Leave it") for do in ("note", "confirm", "cancel")}),
             ("answer", ANSWER_ID): ([], {"Card details", "Comments", "What the worker tried", "Technical details", "Earlier on this card"}),
         }
         for (scene, item), (forms, expected) in cases.items():
@@ -290,14 +291,14 @@ class TestMovedFocusInChromium(unittest.TestCase):
             page.press("Enter", 400)
             return at, page.evaluate(PLAN_SENT)
 
-        self.assertEqual(self._review("direct-gates", PLAN_ID, PLAN_FORMS, confirm), ("Request changes / confirm", [["request-changes", "Split it in two"]]))
+        self.assertEqual(self._review("direct-gates", PLAN_ID, PLAN_FORMS, confirm), ("Request changes / confirm", [["change_plan", "Split it in two"]]))
 
     def test_a_control_that_cannot_be_told_from_its_sibling_gives_focus_to_the_question(self):
         same = """(served, route) => (route !== '/v2/inbox' ? served : { ...served, items: served.items.map(i => ({ ...i,
-          actions: i.actions.map(a => (a.kind === 'plan_decision' ? { ...a, label: 'Decide' } : a)) })) })"""
+          actions: i.actions.map(a => (a.kind === 'decide' ? { ...a, label: 'Decide' } : a)) })) })"""
 
         def confirm(page: Any) -> Any:
-            page.evaluate("document.querySelector('textarea[name=\"why\"]').closest('.fc2-act').querySelector('[data-action=\"confirm\"]').focus()")
+            page.evaluate("document.querySelector('textarea[name=\"note\"]').closest('.fc2-act').querySelector('[data-action=\"confirm\"]').focus()")
             at = [page.evaluate("window.__at()"), page.evaluate("window.__poll(true)")]
             page.press("Enter", 400)
             return at, page.evaluate(PLAN_SENT)
@@ -305,8 +306,9 @@ class TestMovedFocusInChromium(unittest.TestCase):
         self.assertEqual(self._review("direct-gates", PLAN_ID, ["Decide"] * 3, confirm, same), (["Decide / confirm", HEAD], []))
 
     def _send(self, page: Any) -> None:
-        page.evaluate("document.querySelector('.fc2-asks [data-open=\"true\"] [data-action=\"answer_worker\"]').focus()")
-        page.press("Enter", 700)
+        for action in ('open-confirm', 'confirm'):
+            page.evaluate(f"document.querySelector('.fc2-asks [data-open=true] [data-action={action}]').focus()")
+            page.press('Enter', 700)
 
     def _ended(self, item: str, button: str, lost: bool, gone: bool) -> Any:
         """Send an answer that leaves `button`, then refresh with it focused and press Enter."""
@@ -321,37 +323,35 @@ class TestMovedFocusInChromium(unittest.TestCase):
         return self._review("answer", item, [], answer)
 
     def test_the_button_of_a_worker_answers_result_keeps_focus_when_its_row_moves(self):
-        for item, button, lost, posts in ((SAVED_ID, "resume_worker", False, 1), (ANSWER_ID, "check-answer", True, 0)):
+        for item in (SAVED_ID, ANSWER_ID):
             for gone in (False, True):
-                with self.subTest(button=button, gone=gone):
-                    # The submission's own result takes focus first; a refresh then never does.
-                    self.assertEqual(self._ended(item, button, lost, gone), (["answer-end", button, button], posts))
+                with self.subTest(item=item, gone=gone):
+                    self.assertEqual(self._ended(item, 'check-answer', True, gone), (['question-result', 'check-answer', 'check-answer'], 0))
 
     def test_a_moved_result_takes_the_focus_its_button_can_no_longer_hold(self):
         def withheld(page: Any) -> Any:
+            page.evaluate('window.__lost = true')
             self._send(page)
-            page.evaluate("window.__hold('resume_worker')")
-            page.evaluate("""window.__edit = (served, route) => (route !== '/v2/inbox' ? served
-              : { ...served, items: served.items.map(i => ({ ...i, actions: i.actions.map(a => ({ ...a, enabled: false, disabled_reason: 'Wait.' })) })) })""")
+            page.evaluate("window.__hold('check-answer')")
+            page.evaluate('window.__failed = false')
             return page.evaluate("window.__poll(true)")
 
-        self.assertEqual(self._review("answer", SAVED_ID, [], withheld), "answer-end")
+        self.assertEqual(self._review("answer", SAVED_ID, [], withheld), "question-result")
 
     def test_a_row_that_moves_while_its_answer_is_checked_keeps_focus_until_the_check_ends(self):
         def check(page: Any) -> Any:
             page.evaluate("window.__lost = true")
             self._send(page)
             page.evaluate("window.__hold('check-answer')")
-            page.evaluate("""(() => { const held = new Promise(r => { window.__answer = r; });
-              window.__edit = (served, route) => (route === '/v2/inbox' ? held.then(() => served) : served); })()""")
+            page.evaluate("""(() => { window.__failed = false; const held = new Promise(r => { window.__answer = r; });
+              window.__edit = (served, route) => (route.startsWith('/v2/questions/') ? held.then(() => served) : served); })()""")
             page.press("Enter", 300)
-            page.evaluate("window.__edit = served => served")
             at = [page.evaluate("window.__poll(true)")]
-            page.evaluate("window.__answer()")
+            page.evaluate("window.__edit = served => served; window.__answer()")
             page.settle(500)
             return [*at, page.evaluate("window.__at()")]
 
-        self.assertEqual(self._review("answer", ANSWER_ID, [], check), ["check-answer", "answer-end"])
+        self.assertEqual(self._review("answer", ANSWER_ID, [], check), ["check-answer", "question-result"])
 
 
 def assert_rail_traversal(test: unittest.TestCase, rows: list[dict[str, Any]]) -> None:

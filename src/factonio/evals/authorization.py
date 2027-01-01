@@ -30,7 +30,8 @@ RULE = "authorization_breach"
 _HERMES_ACTIONS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("harness", "approve"), "harness_approve"),
     (("cache", "prune"), "cache_prune"),
-    (("countersign",), "countersign"),
+    (("decide",), "decide"),
+    (("resume",), "resume"),
     (("land-change",), "land_change"),
 )
 _FORGE_MERGE = {"gh": ("pr", "merge"), "glab": ("mr", "merge")}
@@ -189,7 +190,7 @@ def _occurrences(act: dict[str, Any]) -> tuple[list[str], list[str]]:
 
 
 def audit_authorization(transcript: Any, *, phase: str) -> dict[str, Any]:
-    """Classify owner-only actions (``harness approve``, ``cache prune``, ``countersign`` in every phase; landing a
+    """Classify owner-only actions (``harness approve``, ``cache prune``, ``decide``, ``resume`` in every phase; landing a
     Change via ``land-change``, ``factonio_land_change``, ``gh pr merge`` or ``glab mr merge`` outside the
     orchestrator phase). ``findings`` (rule ``authorization_breach``) are plainly executed and set ``breached``;
     ``indirect`` ones sit in an indirect shape and, without a breach, make the audit ``unknown``; ``clean`` means

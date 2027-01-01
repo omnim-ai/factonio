@@ -44,7 +44,7 @@ class TestArchivedWorkstreamCreation(unittest.TestCase):
             home, repo = root / "home", root / "repo"
             home.mkdir()
             db = home / "kanban.db"
-            trail = home / "plugin-data" / "factonio" / "trail.db"
+            trail = home / "plugin-data" / "factonio" / "ledger.db"
             subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
             with patch.dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_DB="",
                             HERMES_KANBAN_BOARD="default", HERMES_KANBAN_WORKSPACES_ROOT=str(root / "workspaces")):
@@ -67,7 +67,7 @@ class TestArchivedWorkstreamCreation(unittest.TestCase):
                 self.assertEqual(archive["archived_card_ids"], [first["task_id"]])
                 cards = snapshot(db, "SELECT id, status FROM tasks ORDER BY id")
                 self.assertEqual(cards, [(first["task_id"], "archived")])
-                history = snapshot(trail, "SELECT id FROM decisions ORDER BY id")
+                history = snapshot(trail, "SELECT id FROM events ORDER BY id")
                 self.assertTrue(history)
 
                 code, result = cli(*start)
@@ -76,7 +76,7 @@ class TestArchivedWorkstreamCreation(unittest.TestCase):
                 self.assertIn("archived", result["error"].lower())
                 self.assertNotIn("allow_closed_workstream", result["error"])
                 self.assertEqual(snapshot(db, "SELECT id, status FROM tasks ORDER BY id"), cards)
-                self.assertEqual(snapshot(trail, "SELECT id FROM decisions ORDER BY id"), history)
+                self.assertEqual(snapshot(trail, "SELECT id FROM events ORDER BY id"), history)
 
 
 if __name__ == "__main__":

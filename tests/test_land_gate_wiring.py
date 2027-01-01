@@ -18,14 +18,15 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_land_stores, isolated_hermes_home
-from tests._repo_fixtures import PublishFixture, PublishGh, _commit, _git, _git_env, _trail_rows, seed_local_verification
+from tests._repo_fixtures import PublishFixture, PublishGh, _commit, _git, _git_env, seed_local_verification
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests.test_local_and_ghes_repos import _local_git, _NoGh
-from tests.test_merge_method_and_ask_defaults import REPO, SHA, FakeGh, _tool
+from tests.test_merge_method_and_ask_defaults import REPO, SHA, FakeGh
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio import trail  # noqa: E402
 from factonio.verification import land_gate  # noqa: E402
 from factonio.verification.land_gate import GateDecision, VerifyOutcome  # noqa: E402
 
@@ -67,7 +68,7 @@ class TestMergePrObeysLandAuthorization(unittest.TestCase):
         self.assertTrue(res["merged"], res)
         self.assertEqual(len(_merges(gh)), 1)
         self.assertEqual(spy.call_args.kwargs, {
-            "head_status": "exact", "ci_status": "green", "conflict": False, "verify_state": "untracked",
+            "head_status": "exact", "ci_status": "green", "conflict": False, "verify_state": "pass",
             "rigor": "standard", "panel_consensus": "none", "specialist_state": "not_applicable",
             "merge_policy": "auto", "approval": "none"})
 
@@ -154,56 +155,57 @@ class TestMergePrObeysLandAuthorization(unittest.TestCase):
 
 
 class TestUntrackedChangesAreNeverPass(unittest.TestCase):
-    """No Verify cards and no active ``spawn_verify`` round is ``untracked`` (never ``pass``): it lands only at
-    ``standard`` rigor with a green gate and, under ``ask``, the exact-head approval."""
+    """R22: approval grants permission to land; it cannot substitute for a review."""
 
-    setUp = ask_suite.TestMergePrMethod.setUp
+    setUp = ask_suite.TestMergePrMethod.setup_repo
 
-    def test_no_cards_and_no_round_is_untracked_and_lands_only_at_standard_rigor(self):
+    def test_no_cards_and_no_round_never_satisfy_verification(self):
         from factonio.repos.publish_verify import verify_state_outcome
 
         outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
-        self.assertEqual((outcome.refusal, outcome.untracked), (None, True))
+        self.assertTrue(outcome.untracked)
+        self.assertIn("no review was recorded", outcome.refusal)
         facts = land_gate.verify_facts(outcome, countersigned=False)
-        self.assertEqual(facts, {"verify_state": "untracked", "rigor": "standard", "panel_consensus": "none"})
+        self.assertEqual(facts, {"verify_state": "missing", "rigor": "standard", "panel_consensus": "none"})
         gate = {"ci_status": "green", "conflict": False, "head_status": "exact", "specialist_state": "not_applicable"}
 
         def check(**kw: Any) -> str:
             return land_gate.land_authorization(**{**gate, **facts, "merge_policy": "auto", "approval": "none", **kw}).check
 
-        self.assertEqual(check(), "ok")
-        self.assertEqual(check(merge_policy="ask"), "merge_policy")
-        self.assertEqual(check(merge_policy="ask", approval="stale_head"), "merge_policy")
-        self.assertEqual(check(merge_policy="ask", approval="exact_head"), "ok")
+        self.assertEqual(check(), "verify_state")
+        for approval in land_gate.APPROVALS:
+            self.assertEqual(check(merge_policy="ask", approval=approval), "verify_state")
         for consensus in ("pass", "none"):
-            self.assertEqual(check(rigor="high", panel_consensus=consensus), "panel_consensus")
+            self.assertEqual(check(rigor="high", panel_consensus=consensus), "verify_state")
         self.assertEqual(check(ci_status="failing"), "merge_gate")
 
-    def test_merge_pr_lands_an_untracked_change_only_with_the_ask_approval(self):
+    def test_merge_pr_refuses_an_untracked_change_even_with_approval(self):
         from factonio.repos import merge_pr
 
-        for kw, merged in (({}, True), ({"merge_policy": "ask"}, False),
-                           ({"merge_policy": "ask", "approved_head_sha": SHA}, True)):
+        for kw in ({}, {"merge_policy": "ask"}, {"merge_policy": "ask", "approved_head_sha": SHA}):
             gh = FakeGh()
             with self.subTest(**kw), mock.patch("factonio.repos._run_gh", gh), \
                     _spy(PM, "land_authorization") as spy:
-                res = merge_pr(REPO, 21, expected_head_sha=SHA, **kw)
-                self.assertEqual((res["merged"], len(_merges(gh))), (merged, int(merged)), res)
-                self.assertEqual(spy.call_args.kwargs["verify_state"], "untracked")
+                res = merge_pr(REPO, 21 + len(kw), expected_head_sha=SHA, **kw)
+                self.assertEqual((res["refused"], res["merged"], _merges(gh)), (True, False, []), res)
+                self.assertIn("no review was recorded", res["error"])
+                self.assertEqual(spy.call_args.kwargs["verify_state"], "missing")
 
     def test_passing_verify_cards_are_pass_and_a_round_without_cards_is_not_untracked(self):
         from factonio.repos.publish_verify import verify_state_outcome
         from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        _spawn_row(verify_code_task_id="t_gone", verify_behavior_task_id="t_lost", head_sha=SHA)
+        seed_review("t-m", {"code": "t_gone", "behavior": "t_lost"}, repository=REPO, head=SHA, change=21)
         outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
         self.assertEqual((outcome.untracked, land_gate.verify_facts(outcome, countersigned=False)["verify_state"]),
                          (False, "missing"))
         code, behavior = _verify_card("code"), _verify_card("behavior")
         _complete(code, "pass")
         _complete(behavior, "pass")
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA)
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, head=SHA, change=21,
+                    verdicts={"code": "pass", "behavior": "pass"})
         outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
         self.assertEqual((outcome.refusal, outcome.untracked), (None, False))
         self.assertEqual(land_gate.verify_facts(outcome, countersigned=False)["verify_state"], "pass")
@@ -377,68 +379,91 @@ class TestVerifiedHeadRefusalNeedsFullShas(unittest.TestCase):
 
 class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
     setUp = ask_suite.TestPolicyGate.setUp
-    _session = ask_suite.TestPolicyGate._session
-    _approve = ask_suite.TestPolicyGate._approve
 
     def test_consent_kwargs(self):
         from factonio.entrypoints.agent_tools_policy import consent_kwargs
 
-        self.assertEqual(consent_kwargs(None), {})
+        from factonio.entrypoints.agent_tools_policy import undecided_consent
+        self.assertEqual(undecided_consent("factonio_land_change"), {"merge_policy": "ask"})
         land = self.gate._resolved("factonio_land_change", self.merge_args).decision
         publish = self.gate._resolved("factonio_publish_change",
                                       {**self.publish_args, "expected_head_sha": OTHER}).decision
-        self.assertEqual(consent_kwargs(land), {"merge_policy": "ask", "approved_head_sha": SHA})
-        self.assertEqual(consent_kwargs(publish), {"publish_policy": "ask", "approved_head_sha": OTHER})
+        self.assertEqual(land.head_sha, SHA)
+        self.assertEqual(consent_kwargs(land), {"merge_policy": "ask"})
+        self.assertEqual(publish.head_sha, OTHER)
+        self.assertEqual(consent_kwargs(publish), {"publish_policy": "ask"})
         auto = dataclasses.replace(land, route=dataclasses.replace(land.route, policy="auto"))
         self.assertEqual(consent_kwargs(auto), {})
 
     def test_policy_gate_and_clearance_ask_land_gate_whether_approval_is_needed(self):
         from factonio.entrypoints import agent_tools_policy
 
-        decide = agent_tools_policy.decide_policy_gate
-        base = {"is_worker": False, "approvals_off": False, "yolo": False, "interactive_human": True}
+        tool = "factonio_land_change"
+        decision = self.gate._resolved(tool, self.merge_args).decision
+        auto = dataclasses.replace(decision, route=dataclasses.replace(decision.route, policy="auto"))
         with mock.patch.object(agent_tools_policy, "needs_approval", return_value=True):
-            self.assertEqual(decide(policy="auto", **base), "approve")
+            self.assertEqual(agent_tools_policy.consent_kwargs(auto), {"merge_policy": "ask"})
         with mock.patch.object(agent_tools_policy, "needs_approval", return_value=False):
-            self.assertEqual(decide(policy="ask", **base), "allow")
-        with mock.patch.object(self.gate, "needs_approval", return_value=False), \
-                mock.patch.object(self.gate, "consume_authorized_escalation") as consume:
-            cleared = self.gate.require_policy_clearance("factonio_land_change", self.merge_args)
-        self.assertEqual(cleared, self.gate._resolved("factonio_land_change", self.merge_args).decision)
-        consume.assert_not_called()
+            self.assertEqual(agent_tools_policy.consent_kwargs(decision), {})
+        self.assertEqual(self.gate.require_policy_clearance(tool, self.merge_args), decision)
 
+
+class TestLivePolicyGate(unittest.TestCase):
     def test_an_approved_tool_call_lands_under_the_approved_exact_head(self):
-        self._approve("factonio_land_change", self.merge_args)
-        gh = FakeGh()
-        with mock.patch("factonio.repos._run_gh", gh), _spy(PM, "land_authorization") as spy:
-            res = _tool("factonio_land_change")(self.merge_args)
-        self.assertTrue(res["merged"], res)
+        from tests._promise_world import world
+
+        with world(hosted=True) as w, _spy(PM, "land_authorization") as spy:
+            j = w.start()
+            j.build()
+            j.review()
+            self.assertTrue(j.publish()["published"])
+            question = j.agent("land")
+            self.assertEqual(w.owner_types("decide", question["question_id"], "--option", "land")["exit"], 0)
+            self.assertTrue(j.land()["merged"])
         self.assertEqual({k: spy.call_args.kwargs[k] for k in ("merge_policy", "approval")},
                          {"merge_policy": "ask", "approval": "exact_head"})
 
     def test_an_approved_tool_call_still_obeys_a_land_gate_refusal(self):
-        self._approve("factonio_land_change", self.merge_args)
-        gh = FakeGh()
-        refusal = GateDecision(False, "merge_policy", "the human approval to land names another head")
-        with mock.patch("factonio.repos._run_gh", gh), mock.patch(f"{PM}.land_authorization", return_value=refusal):
-            res = _tool("factonio_land_change")(self.merge_args)
-        self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "merge_policy", []), res)
+        from tests._promise_world import world
 
+        refusal = GateDecision(False, "merge_policy", "the human approval to land names another head")
+        with world(hosted=True) as w:
+            j = w.start()
+            j.build()
+            j.review()
+            self.assertTrue(j.publish()["published"])
+            question = j.agent("land")
+            assert w.forge is not None
+            before = w.forge.branch("main")
+            with mock.patch(f"{PM}.land_authorization", return_value=refusal) as gate:
+                res = w.owner_types("decide", question["question_id"], "--option", "land")
+            gate.assert_called()
+            self.assertNotEqual(res["exit"], 0, res)
+            self.assertEqual(w.forge.branch("main"), before)
+
+
+class TestPublicationConsent(unittest.TestCase):
     def test_an_approved_publish_passes_the_approved_head(self):
-        self._approve("factonio_publish_change", self.publish_args)
-        with mock.patch("factonio.repos.publish_pr", return_value={"ok": True}) as fake:
-            _tool("factonio_publish_change")(self.publish_args)
-        self.assertEqual({k: fake.call_args.kwargs[k] for k in ("publish_policy", "approved_head_sha")},
-                         {"publish_policy": "ask", "approved_head_sha": SHA})
+        from tests._promise_world import world
+
+        with world(hosted=True) as w, _spy("factonio.repos.publish_change", "publish_authorization") as spy:
+            j = w.start()
+            j.build()
+            j.review()
+            question = j.agent("publish")
+            self.assertEqual(spy.call_args.kwargs["approval"], "none")
+            self.assertEqual(w.owner_types("decide", question["question_id"], "--option", "publish")["exit"], 0)
+            self.assertEqual({k: spy.call_args.kwargs[k] for k in ("publish_policy", "approval")},
+                             {"publish_policy": "ask", "approval": "exact_head"})
+            assert w.forge is not None
+            self.assertEqual(w.forge.branch(j.branch), j.head)
 
 
 class TestPublishMergeFacadeCompat(unittest.TestCase):
     def test_main_public_type_aliases_stay_importable_from_publish_merge(self):
         from factonio.repos import publish_merge, publish_verify
 
-        for name in ("TaskRuns", "HeadBinding", "CardRuns", "VerifyOutcome"):
-            with self.subTest(name=name):
-                self.assertIs(getattr(publish_merge, name), getattr(publish_verify, name))
+        self.assertIs(publish_merge.VerifyOutcome, publish_verify.VerifyOutcome)
 
 
 POLICY = [{"id": "sdk", "name": "SDK compatibility", "role": "required", "brief": "Flag removed methods.", "model": None},
@@ -474,17 +499,23 @@ def _local_lines(branch: Any, base: Any = "main", head: str = SHA) -> str:
 
 
 def _finish(card_id: str, verdict: str, reviewer_id: str, head: str = SHA, **meta: Any) -> None:
-    from tests._repo_fixtures import _complete
+    from tests._repo_fixtures import _complete, _get_task
+    from factonio import ledger
+    from factonio.verification.review_record import assigned_check, specialist_errors
 
-    _complete(card_id, verdict, **{"reviewer_id": reviewer_id, "head_sha": head, "reason": "checked the diff",
-                                   "findings": [], **meta})
+    facts = {"verdict": verdict, "reviewer_id": reviewer_id, "head_sha": head, "reason": "checked the diff",
+             "findings": ["A defect"] if verdict == "reject" else [], **meta}
+    stream = _get_task(card_id).tenant
+    assignment = assigned_check(ledger.read(stream), card_id)
+    valid = assignment is not None and not specialist_errors(assignment[1].lane, assignment[0].opened.data["head"], facts)
+    _complete(card_id, check=valid, **facts)
 
 
 def _round(policy: list[dict[str, Any]], *, head: str = SHA, base: Any = "main", pr: Any = 21,
            branch: Any = None, ids: dict[str, Any] | None = None, revision: Any = "auto", repo: str = REPO,
-           slug: str = "acme-sample", workstream: str = "t-sp", **evidence: Any) -> dict[str, str]:
+           slug: str = "acme-sample", workstream: str = "t-sp", builtins: dict[str, str] | None = None,
+           **evidence: Any) -> dict[str, str]:
     """A ``spawn_verify`` row carrying a roster of ``policy`` (one specialist Card per reviewer unless ``ids``)."""
-    from factonio import trail
     from factonio.config.config.specialists import brief_sha256
 
     rev = _revision(policy) if revision == "auto" else revision
@@ -493,16 +524,23 @@ def _round(policy: list[dict[str, Any]], *, head: str = SHA, base: Any = "main",
                                          for r in policy}
     roster = {"schema_version": 1, "policy_revision": rev, "base_branch": base, "reviewers": [
         {"id": r["id"], "name": r["name"], "role": r["role"], "brief_sha256": brief_sha256(r["brief"]),
-         "model_selection": "inherit", "model": {}, "card_id": cards.get(r["id"]), "start_error": None}
+         "model_selection": "inherit", "model": {}, "card_id": cards.get(r["id"]),
+         "start_error": None if cards.get(r["id"]) else "The reviewer could not start."}
         for r in policy]}
-    trail.log_decision("spawn_verify", workstream=workstream, repo_slug=slug, phase="verify", why="spawned",
-                       evidence={"pr_number": pr, "branch": branch, "base_branch": base if branch else None,
-                                 "head_sha": head, "specialists": roster, **evidence}, result="spawned")
+    from tests._repo_fixtures import seed_review
+    from tests.test_merge_method_and_ask_defaults import _verify_card
+
+    lanes = {kind: evidence.pop(f"verify_{kind}_task_id", None) or _verify_card(kind, workstream)
+             for kind in ("code", "behavior")}
+    seed_review(workstream, lanes, repository=repo, change=pr, branch=branch, head=head, base=base,
+                specialists=roster, verdicts=builtins, **evidence)
     return cards
 
 
 def _round_id() -> str:
-    return str(_trail_rows("spawn_verify")[0]["id"])
+    from factonio import ledger
+    return str(max((e for events in ledger.histories("round.opened").values() for e in events if e.type == "round.opened"),
+                   key=lambda e: e.seq).data["round_id"])
 
 
 def _review(target: dict[str, Any], head: str = SHA, base: str = "main", **kw: Any) -> dict[str, Any]:
@@ -512,11 +550,11 @@ def _review(target: dict[str, Any], head: str = SHA, base: str = "main", **kw: A
 
 
 class TestSpecialistReviewEvidence(unittest.TestCase):
-    """`repos.specialist_gate.specialist_review` over real `trail.db` / `kanban.db` rows: the newest round of the
+    """`repos.specialist_gate.specialist_review` over real ledger events and board rows: the newest round of the
     exact target decides, bound to the current required revision, the live head and the target base."""
 
     def setUp(self) -> None:
-        ask_suite.TestMergePrMethod.setUp(self)  # type: ignore[arg-type]  # shared fixture setUp
+        ask_suite.TestMergePrMethod.setup_repo(self)  # type: ignore[arg-type]  # shared fixture setUp
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
@@ -589,26 +627,24 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         _finish(cards["sdk"], "pass", "sdk")
         review = _review({"pr_number": 21})
         self.assertEqual((review["state"], review["reviewers"][0]["state"]), ("blocked", "stale"))
-        from factonio import trail
-
-        trail.log_decision("spawn_verify", workstream="t-sp", repo_slug="acme-sample", phase="verify", why="bad",
-                           evidence={"pr_number": 21, "head_sha": SHA, "specialists": {"schema_version": 9}})
-        self.assertIn("roster is malformed", _review({"pr_number": 21})["reason"])
+        with mock.patch("factonio.config.config.specialists.parse_roster", return_value=None):
+            self.assertIn("roster is incomplete", _review({"pr_number": 21})["reason"])
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=[{"id": "BAD"}])
-        self.assertIn("policy is invalid", _review({"pr_number": 21})["reason"])
-        with mock.patch("factonio.repos.specialist_gate.query_trail_ro", side_effect=OSError("disk")):
-            _set_repo_field("acme-sample", specialist_reviewers=POLICY)
-            self.assertEqual(_review({"pr_number": 21})["reason"],
-                             "specialist review evidence is unusable: trail.db could not be read")
+        invalid = _review({"pr_number": 21})
+        self.assertEqual(invalid["state"], "blocked")
+        self.assertIn("policy is invalid", invalid["reason"])
+        _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+        with mock.patch("factonio.ledger.histories", side_effect=OSError("disk")):
+            self.assertEqual(_review({"pr_number": 21})["reason"], "Specialist review evidence is unusable: disk")
 
     def test_a_failed_card_read_blocks_only_the_batched_requests_that_roster_cards(self):
         # PR #516 review: one batch must decide each request exactly as its independent review does.
         from factonio.config.config import list_repos
         from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
         from factonio.repos import specialist_gate as sg
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from factonio.ledger import page_snapshot
 
         _round(POLICY)
         requests: dict[str, dict[str, Any]] = {
@@ -616,21 +652,22 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
             "b": {"repo": "other/repository", "target": {"pr_number": 7}, "live_head": SHA, "target_base": "main"}}
         kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         assert kconn is not None
-        with mock.patch.object(sg, "_card_rows", side_effect=sqlite3.DatabaseError("malformed")), \
-                closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):
-            batch = sg.specialist_reviews(requests, list_repos(), trail_conn=tconn, kanban_conn=kconn)
+        with mock.patch("factonio.foundation.store_kanban.continues_from", side_effect=sqlite3.DatabaseError("malformed")), \
+                page_snapshot(), closing(kconn):
+            batch = sg.specialist_reviews(requests, list_repos(), kanban_conn=kconn)
             alone = {k: sg.specialist_review(r["repo"], r["target"], live_head=SHA, target_base="main")
                      for k, r in requests.items()}
         self.assertEqual(batch, alone)
         self.assertEqual((batch["a"]["state"], batch["b"]["state"]), ("blocked", "not_applicable"))
-        self.assertIn("kanban.db could not be read", batch["a"]["reason"])
+        self.assertIn("sdk is pending: wait for its Card to complete", batch["a"]["reason"])
+        self.assertIsNone(batch["a"]["reviewers"][0]["verdict"])
 
     def test_a_batch_rostering_more_cards_than_the_bind_limit_decides_each_target_as_alone(self):
         # PR #516 review: the cross-target Card read must chunk its ids, never exceed SQLite's bind-variable limit.
         from factonio.config.config import list_repos
         from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
         from factonio.repos import specialist_gate as sg
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from factonio.ledger import page_snapshot
 
         limit, rounds = 500, 140  # per target 2 * 140 = 280 ids fit the limit; both targets (560) exceed it
         for pr in (21, 22):
@@ -643,8 +680,8 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         assert kconn is not None
         kconn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
-        with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):
-            batch = sg.specialist_reviews(requests, list_repos(), trail_conn=tconn, kanban_conn=kconn)
+        with page_snapshot(), closing(kconn):
+            batch = sg.specialist_reviews(requests, list_repos(), kanban_conn=kconn)
         alone = {k: sg.specialist_review(REPO, r["target"], live_head=SHA, target_base="main")
                  for k, r in requests.items()}
         self.assertEqual([(r["state"], len(r["history"])) for r in batch.values()], [("pass", rounds - 1)] * 2)
@@ -662,7 +699,7 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
             self.assertEqual(_review({"pr_number": 21})["reviewers"][0]["state"], "malformed", card)
 
     def test_local_first_round_counts_only_through_a_published_link(self):
-        from factonio import trail
+        from tests._publication import publication
 
         cards = _round(POLICY, pr=None, branch="feat/a")
         _finish(cards["sdk"], "pass", "sdk")
@@ -670,11 +707,11 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         self.assertEqual(_review({"pr_number": 21})["state"], "blocked")
         for head, base, result in ((OTHER, "main", "published"), (SHA, "release", "published"),
                                    (SHA, "main", "refused")):
-            trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link",
+            publication(repo_slug="acme-sample", phase="publish", why="link",
                                evidence={"branch": "feat/a", "change_id": 21, "head_sha": head, "base_branch": base},
                                result=result)
             self.assertEqual(_review({"pr_number": 21})["state"], "blocked", (head, base, result))
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link",
+        publication(repo_slug="acme-sample", phase="publish", why="link",
                            evidence={"branch": "feat/a", "change_id": 21, "head_sha": SHA, "base_branch": "main"},
                            result="published")
         self.assertEqual(_review({"pr_number": 21})["state"], "pass")
@@ -701,8 +738,8 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         self.assertEqual(_review({"pr_number": 21})["state"], "pass")
         _round(POLICY, ids=fresh)  # a later round at the same head reuses the passing Card
         review = _review({"pr_number": 21})
-        self.assertEqual((review["state"], review["reviewers"][0]["state"]), ("blocked", "malformed"))
-        self.assertEqual(review["history"][0]["reviewers"][0]["state"], "malformed")  # no round owns a reused Card
+        self.assertEqual((review["state"], review["reviewers"], review["history"]), ("blocked", [], []))
+        self.assertIn("handoff disagree", review["reason"])  # no round owns a reused Card
 
     def test_removing_reviewers_keeps_recorded_verdicts_in_history(self):
         from factonio.config.config.specialists import brief_sha256
@@ -794,20 +831,30 @@ class TestRepoRoundsIndex(unittest.TestCase):
         for change, result, base in product((21, 1, 22, [21], None), ("published", "refused"), ("main", "release")):
             rows.append({"id": f"d_{len(rows)}", "decision": "publish_change", "result": result, "evidence": {
                 "change_id": change, "branch": "feat/a", "head_sha": SHA, "base_branch": base}})
-        rows.insert(9, {"id": "d_cs", "decision": "countersign_specialist", "evidence": {}})
-        index = sg.RepoRounds(rows)
+        rows.insert(9, {"id": "e_cs", "decision": "review_rejected", "evidence": {"round_id": rows[0]["id"]}})
+        from types import SimpleNamespace
+        from factonio import ledger
+        opened = [SimpleNamespace(type="round.opened")]
+        rounds = [SimpleNamespace(opened=SimpleNamespace(data=dict(row["evidence"], slug="acme-sample", repo=REPO), seq=-i), row=row)
+                  for i, row in enumerate(rows) if row["decision"] == "spawn_verify"]
+        links = [dict(row, repo_slug="acme-sample") for row in rows if row["decision"] == "publish_change"]
+        with mock.patch.object(ledger, "histories", return_value={"t-sp": opened}), mock.patch.object(sg, "reviews", return_value={None: rounds}), \
+                mock.patch.object(sg, "accepted", return_value={1: dict(rows[9], evidence=dict(rows[9]["evidence"], reviewers=[]))}), \
+                mock.patch.object(sg, "publication_rows", return_value=links):
+            index = sg._Records()
         targets: list[dict[str, Any]] = [{"pr_number": 21}, {"pr_number": 1}, {"pr_number": 22}, {"pr_number": 23},
                                          {"branch": "feat/a"}, {"branch": "feat/b"}, {"branch": "feat/a", "pr_number": 21}]
         found, by_id = {}, {r["id"]: r for r in rows}
         for target in targets:
             links = published_branches(rows, target["pr_number"]) if "pr_number" in target else {}
             expected = [r["id"] for r in rows if r["decision"] == "spawn_verify"
-                        and sg._round_matches(r["evidence"], target, links)]
-            self.assertEqual([r["id"] for r, _ in index.rounds_of(target)], expected, target)
+                        and sg.round_matches(r["evidence"], target, links)]
+            self.assertEqual([r.row["id"] for r in index.matching(dict(repo=REPO, slug="acme-sample"), target)], expected, target)
             found[json.dumps(target)] = [by_id[i]["evidence"]["pr_number"] for i in expected]
         self.assertEqual(sorted(set(map(str, found['{"pr_number": 21}']))), ["21", "21.0", "None"])  # linked too
         self.assertEqual(set(map(str, found['{"branch": "feat/a"}'])), {"None"})
-        self.assertEqual([r["id"] for r in index.countersigns], ["d_cs"])
+        self.assertEqual([r["id"] for r in index.answers[rows[0]["id"]]], ["e_cs"])
+        self.assertNotIn(rows[1]["id"], index.answers)
 
 
 class TestGatesObeyTheSpecialistReview(unittest.TestCase):
@@ -822,22 +869,23 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", gh):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
-        self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "specialist_review", []), res)
-        self.assertIn("PR #21: specialist review blocks landing: no tracked Verify round", res["error"])
-        self.assertIn("sdk is missing", res["error"])
-        row = _merge_rows()[-1]
-        self.assertEqual(row["evidence"]["specialist_review"]["state"], "blocked")
+        self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "verify_state", []), res)
+        self.assertIn("no review was recorded", res["error"])
         from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         code, behavior = _verify_card("code"), _verify_card("behavior")
         _complete(code, "pass")
         _complete(behavior, "pass")
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA)
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, head=SHA, change=21,
+                    verdicts={"code": "pass", "behavior": "pass"})
         with mock.patch("factonio.repos._run_gh", gh):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
-        self.assertEqual((res["merged"], res["check"]), (False, "specialist_review"), res)  # a round without roster
-        cards = _round(POLICY, workstream="t-m", verify_code_task_id=code, verify_behavior_task_id=behavior)
+        self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "specialist_review", []), res)
+        self.assertIn("sdk is stale: run a fresh full Verify of this exact head and base", res["error"])
+        self.assertEqual(_merge_rows()[-1]["evidence"]["specialist_review"]["state"], "blocked")
+        cards = _round(POLICY, workstream="t-m", builtins={"code": "pass", "behavior": "pass"})
         _finish(cards["sdk"], "pass", "sdk")
         with mock.patch("factonio.repos._run_gh", gh):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
@@ -880,16 +928,18 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         from factonio.repos import merge_pr
         from factonio.repos import publish_verify
         from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         code, behavior = _verify_card("code"), _verify_card("behavior")
         _complete(code, "pass")
         _complete(behavior, "pass")
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA)
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, head=SHA, change=21,
+                    verdicts={"code": "pass", "behavior": "pass"})
         older = publish_verify.read_landing_round(REPO, {"pr_number": 21})  # round A: built-in checks pass, no roster
         code_b = _verify_card("code")
         _complete(code_b, "reject")
-        cards = _round(POLICY, workstream="t-m", verify_code_task_id=code_b)  # round B at the same head: specialist pass
+        cards = _round(POLICY, workstream="t-m", verify_code_task_id=code_b, builtins={"code": "reject", "behavior": "pass"})
         _finish(cards["sdk"], "pass", "sdk")
         gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", gh), \
@@ -911,9 +961,9 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
 
             _set_repo_field("local-app", specialist_reviewers=POLICY)
             code, behavior = seed_local_verification("local/app", "feat/y", sha, "main")
-            older = publish_verify.read_landing_round("local/app", {"branch": "feat/y"})  # no round recorded yet
+            older = publish_verify.read_landing_round("local/app", {"branch": "feat/y"})
             cards = _round(POLICY, pr=None, branch="feat/y", head=sha, repo="local/app", slug="local-app",
-                           workstream="t-pub")
+                           workstream="t-pub", builtins={"code": "pass", "behavior": "pass"})
             _finish(cards["sdk"], "pass", "sdk", head=sha)
             with mock.patch("factonio.repos._run_gh", _NoGh()), \
                     mock.patch.object(publish_verify, "read_landing_round", return_value=older):  # it lands in between
@@ -922,7 +972,7 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
             self.assertEqual((refused["merged"], refused["check"]), (False, "specialist_review"), refused)
             self.assertIn("not the Verify round the built-in checks judged", refused["error"])
             cards = _round(POLICY, pr=None, branch="feat/y", head=sha, repo="local/app", slug="local-app",
-                           workstream="t-pub", verify_code_task_id=code, verify_behavior_task_id=behavior)
+                           workstream="t-pub", builtins={"code": "pass", "behavior": "pass"})
             _finish(cards["sdk"], "pass", "sdk", head=sha)
             with mock.patch("factonio.repos._run_gh", _NoGh()):
                 landed = land_change("local-app", "feat/y", expected_head_sha=sha, delete_branch=False,
@@ -973,24 +1023,29 @@ FORGE_CHECKS = [{"kind": "forge_checks", "criterion": "CI concludes success at t
 FORGE_REVIEW = [{"kind": "forge_review", "criterion": "No unresolved review threads."}]
 
 
-def _deferring_card(body: str, verdict: str = "pass", *, kind: str = "behavior", **meta: Any) -> str:
-    """A done Verification card of ``kind`` with ``body`` (its trusted target header) and run ``meta``."""
+def _deferring_card(body: str, verdict: str = "pass", *, repo: str = REPO, change: int = 21,
+                    branch: str | None = None, head: str = SHA, **meta: Any) -> str:
+    """The Behavior handoff binds to the admitted target even when its Card or run says otherwise."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
-    from tests._repo_fixtures import _complete
+    from tests._repo_fixtures import _complete, seed_check, seed_review
 
     with connect_closing() as conn:
-        card = kb.create_task(conn, title=f"[verify:{kind}] deferral", body=body, assignee="factonio",
-                              tenant="t-def", skills=[f"factonio:verify-{kind}"])
-    _complete(card, verdict, **meta)
-    return card
+        cards = {kind: kb.create_task(conn, title=f"[verify:{kind}] deferral", body=body, assignee="factonio",
+                                      tenant="t-def", skills=[f"factonio:verify-{kind}"]) for kind in ("code", "behavior")}
+    seed_review("t-def", cards, repository=repo, head=head, change=None if branch else change, branch=branch,
+                verdicts={"code": "pass"})
+    seed_check("t-def", cards["behavior"], verdict, **meta)
+    _complete(cards["code"], "pass")
+    _complete(cards["behavior"], verdict, **meta)
+    return cards["behavior"]
 
 
 def _publish_link(change_id: int = 21, branch: str = "feat/a", head: str = SHA) -> None:
     """A ``published`` ``publish_change`` row linking ``branch`` at ``head`` (base ``main``) to Change ``change_id``."""
-    from factonio import trail
+    from tests._publication import publication
 
-    trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+    publication(repo_slug="acme-sample", phase="publish", why="link", result="published",
                        evidence={"branch": branch, "change_id": change_id, "head_sha": head, "base_branch": "main"})
 
 
@@ -1027,9 +1082,9 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
     PR_CARD = f"- Repository: `{REPO}`\n- Pull Request: `{REPO}#21`\n- Expected HEAD SHA: `{SHA}`\n"
 
     def setUp(self) -> None:
-        ask_suite.TestMergePrMethod.setUp(self)
-        for kind in ("code", "behavior"):  # a passing PR-target round without any deferral
-            _deferring_card(self.PR_CARD, kind=kind)
+        ask_suite.TestMergePrMethod.setup_repo(self)
+        trail.record_transition("start_workstream", workstream="t-def", phase="verify", why="seed", result="spawned")
+        _deferring_card(self.PR_CARD)
 
     def _merge(self, contexts: Any = None, **gate_over: Any) -> tuple[dict[str, Any], FakeGh, Any]:
         from factonio.repos import inspect_pr_gate, merge_pr
@@ -1040,7 +1095,8 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
                                                                 **gate_over.get("blocker_categories", {})}}
 
         gh = _ContextsGh(contexts)
-        with mock.patch("factonio.repos._run_gh", gh), mock.patch(f"{PM}.inspect_pr_gate", side_effect=gate), \
+        with mock.patch("factonio.ledger.landings.previous", return_value=None), \
+                mock.patch("factonio.repos._run_gh", gh), mock.patch(f"{PM}.inspect_pr_gate", side_effect=gate), \
                 _spy(PM, "land_authorization") as spy:
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
         return res, gh, spy
@@ -1090,54 +1146,82 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
                 res, gh, _ = self._merge(contexts)
                 self.assertEqual((res["merged"], len(_merges(gh))), (True, 1), res)
 
-    def test_a_lost_store_refuses_every_change_before_any_merge_and_creates_nothing(self):
-        from factonio import trail
+    def test_corrupt_ledger_refuses_both_land_paths_without_replacing_the_record(self):
+        from factonio import ledger
 
-        board, db = Path(os.environ["HERMES_KANBAN_DB"]), trail.trail_db_path()
-        for name, lose in (("kanban.db", board.unlink), ("trail.db", db.unlink),
-                           ("both", lambda: (board.unlink(), db.unlink()))):
+        db = ledger.ledger_path()
+        original = db.read_bytes()
+        broken = b"not a database" * 100
+        db.write_bytes(broken)
+        try:
+            for path, land in (("merge_pr", lambda: self._merge()[:2]), ("land_change", self._land_tool)):
+                with self.subTest(path=path):
+                    res, gh = land()
+                    self._refused(res, gh, "corrupt")
+                    self.assertEqual((res["check"], res["recorded"]), ("record_failed", False), res)
+                    self.assertEqual(db.read_bytes(), broken)
+        finally:
+            db.write_bytes(original)
+        self.assertTrue(self._merge()[0]["merged"])
+
+    def test_a_lost_store_refuses_every_change_before_any_merge_and_creates_nothing(self):
+        from factonio import ledger
+
+        board, db = Path(os.environ["HERMES_KANBAN_DB"]), ledger.ledger_path()
+        saved = db.with_suffix(".saved")
+        for name in ("kanban.db", "ledger.db", "both"):
             for path, land in (("merge_pr", lambda: self._merge()[:2]), ("land_change", self._land_tool)):
                 with self.subTest(store=name, path=path):
-                    lose()
-                    res, gh = land()
-                    self._refused(res, gh, "is missing; refusing to land any Change")
-                    self.assertEqual(res.get("check"), "verify_state", res)
-                    self.assertEqual((board.exists(), db.exists()), (name == "trail.db", name == "kanban.db"))
-                    for store in (board, db):
-                        store.unlink(missing_ok=True)
-                    init_land_stores()
-        res, gh, _ = self._merge()  # control: both stores healthy again
+                    if name != "ledger.db":
+                        board.unlink()
+                    if name != "kanban.db":
+                        db.rename(saved)
+                    try:
+                        res, gh = land()
+                        if name == "kanban.db":
+                            self._refused(res, gh, "kanban.db is missing; refusing to land any Change")
+                            self.assertEqual(res.get("check"), "verify_state", res)
+                        else:
+                            self._refused(res, gh, "The event ledger is missing.")
+                            self.assertEqual((res["check"], res["recorded"]), ("record_failed", False), res)
+                        self.assertEqual((board.exists(), db.exists()), (name == "ledger.db", name == "kanban.db"))
+                    finally:
+                        if saved.exists():
+                            saved.replace(db)
+                        init_land_stores()
+        # Reinitializing the files cannot restore an earlier review's stores.
+        self._refused(*self._merge()[:2], "lost or recreated board")
+        self.setUp()  # control: a fresh review with intact stores
+        res, gh, _ = self._merge()
         self.assertTrue(res["merged"], res)
 
     def test_a_tracked_change_refuses_once_its_cards_leave_a_readable_board(self):
-        from factonio import trail
 
         board = Path(os.environ["HERMES_KANBAN_DB"])
-        trail.log_decision("mechanical_verify", repo_slug="acme-sample", phase="verify", why="mv", result="pass",
-                           evidence={"pr_number": 21, "head_sha": SHA, "target_mode": "pr"})
+        from tests._repo_fixtures import seed_checks
+        seed_checks("t-pr", {"repo": "acme/sample", "status": "pass", "pr_number": 21, "head_sha": SHA, "target_mode": "pr"})
         self.assertTrue(self._merge()[0]["merged"])  # control: the board still holds its bound cards
         board.unlink()
-        with closing(sqlite3.connect(board)) as conn:
-            conn.execute("CREATE TABLE tasks (id TEXT, title TEXT, status TEXT, skills TEXT, body TEXT, result TEXT)")
+        init_land_stores()
         res, gh, _ = self._merge()
-        self._refused(res, gh, "none of its Verification cards is on kanban.db")
+        self._refused(res, gh, "lost or recreated board", "kanban.db")
         self.assertEqual(res.get("check"), "verify_state", res)
 
     def test_a_board_recreated_empty_refuses_a_published_local_first_round(self):
         from factonio import trail
 
         board = Path(os.environ["HERMES_KANBAN_DB"])
-        card = _deferring_card(LOCAL_A, deferred_criteria=FORGE_CHECKS)
+        card = _deferring_card(LOCAL_A, branch="feat/a", deferred_criteria=FORGE_CHECKS)
         trail.log_decision("spawn_verify", repo_slug="acme-sample", phase="verify", why="local round", result="spawned",
                            evidence={"pr_number": None, "branch": "feat/a", "base_branch": "main", "head_sha": SHA,
                                      "verify_behavior_task_id": card})
         _publish_link()
         self._refused(*self._merge([])[:2], "forge_checks")  # control: the intact board names the deferred kind
         board.unlink()
-        with closing(sqlite3.connect(board)) as conn:
-            conn.execute("CREATE TABLE tasks (id TEXT, title TEXT, status TEXT, skills TEXT, body TEXT, result TEXT)")
+        init_land_stores()
         res, gh, _ = self._merge([])
-        self._refused(res, gh, f"card(s) {card} are", "a lost or recreated board")
+        self._refused(res, gh, "a lost or recreated board", "kanban.db")
+        self._refused(*self._merge()[:2], "a lost or recreated board", "kanban.db")
 
     def test_github_forge_review_refuses_until_the_review_rules_clear(self):
         _deferring_card(self.PR_CARD, deferred_criteria=FORGE_REVIEW)
@@ -1151,9 +1235,10 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertTrue(res["merged"], res)  # forge_review alone never asks for a check
 
     def test_only_bound_well_formed_cards_count(self):
-        _deferring_card(self.PR_CARD.replace("#21", "#22"), deferred_criteria=FORGE_CHECKS)  # another Change
-        _deferring_card(LOCAL_A, deferred_criteria=FORGE_CHECKS)  # no published publish_change row links it to #21
+        _deferring_card(self.PR_CARD.replace("#21", "#22"), change=22, deferred_criteria=FORGE_CHECKS)  # another Change
+        _deferring_card(LOCAL_A, branch="feat/a", deferred_criteria=FORGE_CHECKS)  # no published publish_change row links it to #21
         _publish_link(change_id=22)  # the only link names another Change
+        _deferring_card(self.PR_CARD)
         res, gh, _ = self._merge([])
         self.assertTrue(res["merged"], res)
         _publish_link()  # once linked to #21 the local-first card binds it
@@ -1164,8 +1249,8 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
 
     def test_a_pr_card_binds_only_at_the_landed_head(self):
         old = self.PR_CARD.replace(SHA, OTHER)
-        self._age(_deferring_card(old, deferred_criteria=["CI concludes success."]),  # malformed, superseded head
-                  _deferring_card(old, deferred_criteria=FORGE_CHECKS))
+        self._age(_deferring_card(old, head=OTHER, deferred_criteria=["CI concludes success."]),  # malformed, superseded head
+                  _deferring_card(old, head=OTHER, deferred_criteria=FORGE_CHECKS))
         _deferring_card(self.PR_CARD)  # the exact-head re-verification defers nothing
         res, gh, _ = self._merge([])
         self.assertTrue(res["merged"], res)
@@ -1179,7 +1264,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         from factonio.repos.land_evidence import bound_deferral
 
         unstamped = self.PR_CARD.split("- Expected")[0]
-        _deferring_card(unstamped, head_sha=OTHER, deferred_criteria=["x"])  # the run's head is proven superseded
+        _deferring_card(unstamped, head=OTHER, head_sha=OTHER, deferred_criteria=["x"])  # the run's head is proven superseded
         self.assertEqual(bound_deferral(REPO, {"pr_number": 21}, SHA), frozenset())
         for body, meta in ((self.PR_CARD, {"head_sha": OTHER}),  # the orchestrator stamp wins over the run
                            (unstamped, {}), (unstamped, {"head_sha": SHA.upper()}),
@@ -1194,10 +1279,10 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
     def test_a_local_branch_card_binds_only_at_the_landed_head_as_before(self):
         from factonio.repos.land_evidence import bound_deferral
 
-        _deferring_card(LOCAL_A.replace(SHA, OTHER), deferred_criteria=["malformed"])
-        _deferring_card(LOCAL_A.replace("feat/a", "feat/b"), deferred_criteria=FORGE_REVIEW)
+        _deferring_card(LOCAL_A.replace(SHA, OTHER), branch="feat/a", head=OTHER, deferred_criteria=["malformed"])
+        _deferring_card(LOCAL_A.replace("feat/a", "feat/b"), branch="feat/b", deferred_criteria=FORGE_REVIEW)
         self.assertEqual(bound_deferral(REPO, {"branch": "feat/a"}, SHA), frozenset())
-        _deferring_card(LOCAL_A, deferred_criteria=FORGE_CHECKS)
+        _deferring_card(LOCAL_A, branch="feat/a", deferred_criteria=FORGE_CHECKS)
         self.assertEqual(bound_deferral(REPO, {"branch": "feat/a"}, SHA.upper()), frozenset({"forge_checks"}))
         self.assertIsNone(bound_deferral(REPO, {"branch": "feat/a"}, OTHER))
 
@@ -1206,8 +1291,9 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         from factonio.repos.land_evidence import bound_deferral, land_store_refusal
 
         old_local = LOCAL_A.replace(SHA, OTHER)
-        _deferring_card(old_local, deferred_criteria=["forge_review"])  # malformed, at the older published head
+        _deferring_card(old_local, branch="feat/a", head=OTHER, deferred_criteria=["forge_review"])
         _publish_link(head=OTHER)
+        _deferring_card(self.PR_CARD)
         self.assertEqual(bound_deferral(REPO, {"pr_number": 21}, SHA), frozenset())
         self.assertIsNone(bound_deferral(REPO, {"pr_number": 21}, OTHER))  # at its own head it still binds
         res, gh, _ = self._merge([])
@@ -1217,7 +1303,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertIsNone(land_store_refusal(REPO, {"pr_number": 21}))  # store loss stays broad: the card counts
 
     def test_an_older_published_local_card_never_relaxes_a_current_requirement(self):
-        _deferring_card(LOCAL_A.replace(SHA, OTHER), deferred_criteria=[{"kind": "forge_checks", "criterion": "\x00"}])
+        _deferring_card(LOCAL_A.replace(SHA, OTHER), branch="feat/a", head=OTHER, deferred_criteria=[{"kind": "forge_checks", "criterion": "\x00"}])
         _publish_link(head=OTHER)
         _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)
         res, gh, _ = self._merge([])
@@ -1227,7 +1313,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertTrue(res["merged"], res)
 
     def test_a_malformed_published_local_card_at_the_landed_head_refuses_beside_a_pass(self):
-        _deferring_card(LOCAL_A, deferred_criteria=None)  # explicit null at the landed head
+        _deferring_card(LOCAL_A, branch="feat/a", deferred_criteria=None)  # explicit null at the landed head
         _publish_link()
         _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)  # a clean pass at the same head
         self._refused(*self._merge()[:2], "deferred_criteria is malformed")
@@ -1258,8 +1344,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         add_repo("https://gitlab.com/grp/svc", local_path=str(_local_git(self.home, "gl")), clone=False,
                  inspect_remote=False)
         mr = "- Repository: `grp/svc`\n- Pull Request: `grp/svc#3`\n"
-        _deferring_card(mr, kind="code")
-        _deferring_card(mr, deferred_criteria=FORGE_CHECKS)
+        _deferring_card(mr, repo="grp/svc", change=3, deferred_criteria=FORGE_CHECKS)
 
         def land(*jobs: tuple[str, str, bool]) -> tuple[dict[str, Any], Any]:
             checks = tuple(check_from_job({"name": n, "status": st, "allow_failure": opt}, SHA) for n, st, opt in jobs)
@@ -1268,6 +1353,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
             landed = LandResult(ok=True, change_id=3, method="squash", merged=True, landed_sha="c" * 40)
             with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
                     mock.patch("factonio.repos.pr_gate._local_gates", return_value=(None, None, None)), \
+                    mock.patch("factonio.ledger.landings.previous", return_value=None), \
                     mock.patch.object(GitLabForgeAdapter, "land_change", return_value=landed) as lands:
                 res = land_change("grp-svc", 3, expected_head_sha=SHA, check_trunk_drift=False, delete_branch=False)
             return res, lands
@@ -1303,7 +1389,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         seed_local_verification("local/dapp", "feat/d", sha, "main", workstream="t-def")
         base = _git(repo, "rev-parse", "refs/heads/main").strip()
         card = _deferring_card(f"- Repository: `local/dapp`\n- Local branch target: `feat/d` (base=`main`, head=`{sha}`)\n",
-                               deferred_criteria=FORGE_REVIEW)
+                               repo="local/dapp", branch="feat/d", head=sha, deferred_criteria=FORGE_REVIEW)
         with mock.patch("factonio.repos._run_gh", _NoGh()), _git_env():
             res = land_change("local-dapp", "feat/d", expected_head_sha=sha, delete_branch=False, workstream="t-def")
         self.assertEqual((res["merged"], res["refused"]), (False, True), res)
@@ -1316,7 +1402,9 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
             self.assertTrue(kb.archive_task(conn, card))
         with mock.patch("factonio.repos._run_gh", _NoGh()), _git_env():
             res = land_change("local-dapp", "feat/d", expected_head_sha=sha, delete_branch=False, workstream="t-def")
-        self.assertTrue(res["merged"], res)
+        self.assertEqual((res["merged"], res["refused"]), (False, True), res)
+        self.assertIn("forge_review", res["error"], "archiving a Card cannot remove its recorded deferral")
+        self.assertEqual(_git(repo, "rev-parse", "refs/heads/main").strip(), base)
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@ class TestSuiteIsolation(unittest.TestCase):
             for key in ("HOME", "TMPDIR"):
                 self.assertFalse(_within(env[key], real), (key, env[key]))
             self.assertFalse(_within(out["temp"], real))
-            self.assertEqual(out["stores"], ["kanban.db", "trail.db"])  # fixture stores open read-write
+            self.assertEqual(out["stores"], ["kanban.db", "ledger.db"])  # fixture stores open read-write
             self.assertTrue(_within(out["factonio"], PLUGIN_ROOT / "src"))
             self.assertEqual(sorted(p.name for p in real.rglob("*")), ["cache", "factonio", "profiles", "scratch"])
             self.assertFalse(Path(env["HOME"]).parent.exists())  # removed at exit

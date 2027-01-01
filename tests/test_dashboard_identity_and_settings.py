@@ -1,4 +1,4 @@
-"""Dashboard package identity (no split `config`/`trail` locks), `_kanban_db()` resolution, and
+"""Dashboard package identity (shared config locks and Trail readers), `_kanban_db()` resolution, and
 atomic, lock-serialized `config.save_settings()` writes."""
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ class TestDashboardPackageIdentity(unittest.TestCase):
         self.assertIs(mod._config._REPOS_STORE_THREAD_LOCK, config._REPOS_STORE_THREAD_LOCK)
         self.assertIs(mod._config._REPOS_STORE_LOCK_STATE, config._REPOS_STORE_LOCK_STATE)
         self.assertIs(mod._config._SETTINGS_THREAD_LOCK, config._SETTINGS_THREAD_LOCK)
-        self.assertIs(mod._trail._INIT_LOCK, trail._INIT_LOCK)
+        self.assertIs(mod._trail.query_decisions, trail.query_decisions)
         self.assertIs(mod._repos.inspect_pr_gate, sys.modules["factonio.repos"].inspect_pr_gate)
         self.assertNotIn("factonio_dashboard_pkg", sys.modules)
 
@@ -116,7 +116,7 @@ class TestDashboardPackageIdentity(unittest.TestCase):
             mod = _load_plugin_api("factonio_test_identity_host")
             self.assertEqual(mod._PKG_NAME, f"{name}.src.factonio")
             self.assertIs(mod._config, sys.modules[f"{name}.src.factonio.config.config"])
-            self.assertIs(mod._trail._INIT_LOCK, sys.modules[f"{name}.src.factonio.trail"]._INIT_LOCK)
+            self.assertIs(mod._trail.query_decisions, sys.modules[f"{name}.src.factonio.trail"].query_decisions)
             self.assertNotIn("factonio", sys.modules)
 
     def test_path_keyed_fallback_only_for_a_different_checkout(self):
@@ -439,11 +439,10 @@ class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
                         add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False,
                                  inspect_remote=False)
                     self.assertEqual(store.read_bytes(), corrupt.encode("latin-1"))
-                    for route in ("/status", "/repos", "/repos/acme-app", "/models?repo=acme-app"):
+                    for route in ("/status", "/repos", "/repos/acme-app"):
                         res = client.get(f"/api/plugins/factonio{route}")
                         self.assertEqual(res.status_code, 503, (route, res.text))
                         self.assertNotIn(str(home), res.text)
-                    self.assertEqual(client.get("/api/plugins/factonio/models").status_code, 200)
             with mock.patch("factonio.setup.profile_setup._cmd_check", return_value={"name": "x", "ok": True, "detail": ""}):
                 res = client.get("/api/plugins/factonio/doctor")
             self.assertEqual(res.status_code, 200, res.text)
@@ -488,7 +487,8 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
             app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
             client = TestClient(app)
             base = "/api/plugins/factonio/repos/acme-svc/harness"
-            store = home / "plugin-data" / "factonio" / "harness_approvals.json"
+            store = home / "plugin-data" / "factonio" / "ledger.db"
+            before = store.read_bytes()
             status = client.get(f"{base}/approval").json()
             self.assertEqual((status["approved"], status["approval_key"], status["commands"]["hooks"]),
                              (False, "repo:acme-svc", ["true"]))
@@ -502,7 +502,7 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
                 with self.subTest(body=body):
                     self.assertEqual(client.post(f"{base}/approve", json=body).status_code, 422)
             stale = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": "b" * 64})
-            self.assertEqual((stale.status_code, stale.json()["detail"]["refused"], store.exists()), (409, True, False))
+            self.assertEqual((stale.status_code, stale.json()["detail"]["refused"], store.read_bytes()), (409, True, before))
             ok = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": live}).json()
             self.assertEqual((ok["approved"], ok["actor"], ok["digest"], ok["approved_digest"]),
                              (True, "human", live, live))
@@ -567,8 +567,17 @@ class TestLandChangeRoute(unittest.TestCase):
                 self.assertEqual(gh.calls, [])
                 drift = post(url, json={**good, "expected_head_sha": "b" * 40})
                 self.assertEqual((drift.status_code, drift.json()["detail"]["refused"]), (409, True))
-            with mock.patch("factonio.repos._run_gh", FakeGh(_pr(), merge_rc=1)):
-                self.assertEqual(post(url, json=good).status_code, 502)
+            from tests._repo_fixtures import seed_review
+            for change in (12, 13):
+                row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream=f"ws-{change}",
+                                         phase="verify", why="review", result="spawned", evidence=dict(pr_number=change, head_sha=HEAD_SHA))
+                seed_review(f"ws-{change}", dict(code=f"c{change}", behavior=f"b{change}"), repository="acme/sample",
+                            round_id=row["id"], head=HEAD_SHA, change=change, verdicts=dict(code="pass", behavior="pass"))
+            # A failed send is still outstanding; the successful rebase below must be a different PR.
+            failed = FakeGh(_pr(number=13, url="https://github.com/acme/sample/pull/13"), merge_rc=1)
+            with mock.patch("factonio.repos._run_gh", failed):
+                self.assertEqual(post(url, json={**good, "change_id": 13}).status_code, 502)
+                self.assertTrue(any(c[:2] == ["pr", "merge"] for c in failed.calls))
             merged_view = {"state": "MERGED", "mergedAt": "2026-12-01T12:00:00Z", "baseRefName": "main"}
             gh = FakeGh(_pr(), readback=merged_view)
             with mock.patch("factonio.repos._run_gh", gh):
@@ -578,7 +587,7 @@ class TestLandChangeRoute(unittest.TestCase):
             merge_call = next(c for c in gh.calls if c[:2] == ["pr", "merge"])
             self.assertIn("--rebase", merge_call)
             self.assertNotIn("--delete-branch", merge_call)
-            rows = [r for r in trail.query_decisions(limit=20) if r["decision"] == "land_change"]
+            rows = trail.landings()
             self.assertEqual(rows[0]["actor"], "human")
             self.assertEqual(rows[0]["evidence"]["expected_head_sha"], HEAD_SHA)
             self.assertEqual(res.json()["child_protection"]["branch_action"], "kept")
@@ -621,294 +630,215 @@ class TestLandChangeRoute(unittest.TestCase):
             self.assertEqual((lost_gh.calls, board.exists()), ([], False))
 
 
-class TestCountersignRoute(unittest.TestCase):
-    """Owner `POST /countersign` (actor human): 403 first, strict 422s, 404 / 409 / 502 / 503, 201 / 200."""
+class TestReviewDecisionRoute(unittest.TestCase):
+    """The caller answers the question, never supplies the review evidence or its target."""
 
-    def test_status_codes_and_owner_only_write(self):
-        import sqlite3
-
+    def setUp(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
-
         from dashboard import plugin_api
-        from factonio import trail
-        from factonio.repos import add_repo
-        from factonio.repos import countersign as cs
-        from tests.test_countersign import _FakeForge
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests import test_decision_host as host
+        from tests.test_land_gate_wiring import SHA
 
-        sha = "a" * 40
-        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HERMES_KANBAN_TASK", None)
-            (home / "dev" / "sample").mkdir(parents=True)
-            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+        self.home = self.enterContext(host.owner_home())
+        self.client = TestClient(FastAPI(routes=plugin_api.router.routes), headers=host.headers())
+        self.forge = self.enterContext(mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=SHA))
+
+    def post(self, body):
+        return self.client.post("/v2/decide", json=body)
+
+    def question(self, specialist=False, option="accept_review"):
+        from tests import _review
+
+        self.stream = "t-sp" if specialist else "t-m"
+        [asked] = _review.pending(self.stream, "specialist" if specialist else "built_in")
+        self.facts = asked.data["facts"]
+        return {"stream": self.stream, "question": asked.id, "digest": asked.data["digest"],
+                "option": option, "confirmed": True, "note": "Owner reviewed the uncertainty."}
+
+    def seed(self, specialist=False):
+        from factonio.repos import add_repo
+        from tests._repo_fixtures import _complete, _set_repo_field
+        from tests.test_land_gate_wiring import POLICY, SHA, _finish, _round
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
+
+        root = self.home / "dev" / "sample"
+        root.mkdir(parents=True)
+        add_repo("acme/sample", local_path=str(root), clone=False, inspect_remote=False)
+        if specialist:
+            _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+            cards = _round(POLICY, reviewed_base_branch="main", builtins=dict(code="pass", behavior="pass"))
+            _finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
+        else:
             code, behavior = _verify_card("code"), _verify_card("behavior")
             _complete(code, "pass")
             _complete(behavior, "inconclusive")
-            _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=sha)
-            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
-            good = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "expected_head_sha": sha,
-                    "verify_card_ids": [behavior], "why": "owner accepts the inconclusive Behavior Check"}
+            seed_review("t-m", dict(code=code, behavior=behavior), repository="acme/sample", change=21,
+                        head=SHA, verdicts=dict(code="pass", behavior="inconclusive"))
+        return self.question(specialist)
 
-            def rows() -> list[dict]:
-                return [r for r in trail.query_decisions(limit=50) if r["decision"] == "countersign_rejection"]
+    def rows(self):
+        from factonio import ledger
+        return [e for e in ledger.read(self.stream) if e.type == "decision.made"]
 
-            forge = _FakeForge()
-            with mock.patch.object(cs, "repo_forge", forge):
-                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
-                    self.assertEqual(post("/countersign", json=["not", "an", "object"]).status_code, 403)
-                for kind in WORKER_ORIGINS:
-                    with self.subTest(origin=kind), worker_origin(kind):
-                        self.assertEqual(post("/countersign", json=["not", "an", "object"]).status_code, 403)
-                for bad in ([1], {**good, "actor": "human"}, {**good, "confirmed": "true"}, {**good, "extra": 1},
-                            {k: v for k, v in good.items() if k != "confirmed"}, {**good, "change_id": "21"},
-                            {**good, "expected_head_sha": "abc"}, {**good, "verify_card_ids": "t_1"},
-                            {**good, "verify_card_ids": []}, {**good, "verify_card_ids": ["a b"]},
-                            {**good, "panel_id": 7}, {**good, "why": "   "}, {**good, "why": "x" * 4001},
-                            {**good, "revoke": "d_1"}, {**good, "workstream": "../x"},
-                            {**good, "idempotency_key": "has space"}):
-                    with self.subTest(bad=bad):
-                        self.assertEqual(post("/countersign", json=bad).status_code, 422)
-                self.assertEqual(post("/countersign", json={**good, "repo": "nope/missing"}).status_code, 404)
-                self.assertEqual(forge.calls, 0)
-                conflict = post("/countersign", json={**good, "verify_card_ids": [code]})
-                self.assertEqual(conflict.status_code, 409, conflict.text)
-                detail = conflict.json()["detail"]
-                self.assertEqual({k: detail[k] for k in ("ok", "code", "expected")},
-                                 {"ok": False, "code": "conflict",
-                                  "expected": {"verify_card_ids": [behavior], "panel_id": None}})
-                self.assertTrue(detail["error"].strip())
-                self.assertEqual(detail["message"], detail["error"])
-                with mock.patch.object(cs, "repo_forge", _FakeForge(error=True)):
-                    self.assertEqual(post("/countersign", json=good).status_code, 502)
-                with mock.patch.object(cs, "log_decision_once", side_effect=sqlite3.OperationalError("ro")):
-                    self.assertEqual(post("/countersign", json=good).status_code, 503)
-                self.assertEqual(rows(), [])
-                created = post("/countersign", json=good, headers={"Idempotency-Key": "k-1"})
-                self.assertEqual(created.status_code, 201, created.text)
-                body = created.json()
-                self.assertEqual((body["ok"], body["countersign"]["actor"], body["reconciled"]), (True, "human", None))
-                replay = post("/countersign", json=good, headers={"Idempotency-Key": "k-1"})
-                self.assertEqual((replay.status_code, replay.json()["replayed"]), (200, True))
-                other = post("/countersign", json={**good, "why": "changed"}, headers={"Idempotency-Key": "k-1"})
-                self.assertEqual(other.status_code, 409)
-                again = post("/countersign", json={**good, "idempotency_key": "k-2"})
-                self.assertEqual((again.status_code, again.json()["already_countersigned"]), (200, True))
-                self.assertEqual(len(rows()), 1)
-                decision_id = body["countersign"]["id"]
-                revoke = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "revoke": decision_id, "why": "no"}
-                gone = post("/countersign", json=revoke)
-                self.assertEqual((gone.status_code, gone.json()["revoked"]["supersedes_id"]), (201, decision_id))
-                self.assertEqual(post("/countersign", json=revoke).status_code, 409)
-                registry = home / "plugin-data" / "factonio" / "repos.json"
-                registry.write_text("{corrupt", encoding="utf-8")
-                self.assertEqual(post("/countersign", json=good).status_code, 503)
+    def accept(self, good):
+        created = self.post(good)
+        self.assertEqual(created.status_code, 201, created.text)
+        [row] = self.rows()
+        self.assertEqual((row.id, row.actor, row.cause), (created.json()["decision_id"], "owner", good["question"]))
+        replay = self.post(good)
+        self.assertEqual((replay.status_code, replay.json()["replayed"], replay.json()["decision_id"]), (200, True, row.id))
+        self.assertEqual(self.post(dict(good, note="changed")).status_code, 409)
+        self.assertEqual(self.rows(), [row])
+
+    def take_back(self, specialist=False):
+        body = self.question(specialist, "take_back")
+        [first] = self.rows()
+        from factonio import ledger
+        self.assertEqual(next(e.cause for e in ledger.read(self.stream) if e.id == body["question"]), first.id)
+        self.assertEqual(self.post(body).status_code, 201)
+        self.assertEqual(self.post(body).status_code, 200)
+        self.assertEqual([(r.actor, r.data["option"]) for r in self.rows()], [("owner", "accept_review"), ("owner", "take_back")])
+
+    def test_status_codes_and_owner_only_write(self):
+        good = self.seed()
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+            self.assertEqual(self.post(["not", "an", "object"]).status_code, 403)
+        for kind in WORKER_ORIGINS:
+            with self.subTest(origin=kind), worker_origin(kind):
+                self.assertEqual(self.post([1]).status_code, 403)
+        for bad in ([1], {**good, "actor": "human"}, {**good, "confirmed": "true"}, {**good, "extra": 1},
+                    {k: v for k, v in good.items() if k != "confirmed"}, {**good, "change_id": "21"},
+                    {**good, "expected_head_sha": "abc"}, {**good, "verify_card_ids": "t_1"},
+                    {**good, "verify_card_ids": []}, {**good, "verify_card_ids": ["a b"]},
+                    {**good, "panel_id": 7}, {**good, "note": "  "}, {**good, "note": "x" * 4001},
+                    {**good, "revoke": "d_1"}, {**good, "stream": "../x"}, {**good, "idempotency_key": "has space"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.post(bad).status_code, 422)
+        self.assertEqual(self.post(dict(good, digest="f" * 64)).status_code, 409)
+        self.forge.assert_not_called()
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", side_effect=OSError("/home/forge")):
+            failure = self.post(good)
+            self.assertEqual(failure.status_code, 503)
+            self.assertIn("try again", failure.text.lower())
+            self.assertNotIn("/home", failure.text)
+        self.assertEqual(self.rows(), [])
+        self.accept(good)
+        self.take_back()
+        next_question = self.question()
+        (self.home / "plugin-data" / "factonio" / "repos.json").write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(self.post(next_question).status_code, 503)
+        self.assertEqual(len(self.rows()), 2)
 
     def test_specialist_countersign_fields_are_strict_and_owner_only(self):
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
+        from tests.test_land_gate_wiring import POLICY, _review, _revision
 
-        from dashboard import plugin_api
-        from factonio import trail
-        from factonio.repos import add_repo
-        from factonio.repos import countersign as cs
-        from tests._repo_fixtures import _set_repo_field
-        from tests.test_countersign import _FakeForge
-        from tests.test_land_gate_wiring import POLICY, _finish, _review, _revision, _round
-
-        sha = "a" * 40
-        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HERMES_KANBAN_TASK", None)
-            (home / "dev" / "sample").mkdir(parents=True)
-            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
-            _set_repo_field("acme-sample", specialist_reviewers=POLICY)
-            cards = _round(POLICY)
-            _finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
-            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
-            good = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "expected_head_sha": sha,
-                    "specialist_reviewer_ids": ["sdk"], "policy_revision": _revision(POLICY),
-                    "why": "owner accepts the missing baseline"}
-
-            def rows() -> list[dict]:
-                return [r for r in trail.query_decisions(limit=50) if r["decision"] == "countersign_specialist"]
-
-            forge = _FakeForge()
-            with mock.patch.object(cs, "repo_forge", forge):
-                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
-                    self.assertEqual(post("/countersign", json=good).status_code, 403)
-                for bad in ({**good, "verify_card_ids": [cards["sdk"]]}, {**good, "panel_id": "vp_1"},
-                            {**good, "workstream": "t-sp"}, {**good, "change_id": "21"}, {**good, "change_id": True},
-                            {**good, "specialist_reviewer_ids": []}, {**good, "specialist_reviewer_ids": ["sdk", "sdk"]},
-                            {**good, "policy_revision": "x"}, {**good, "revoke": "d_1"},
-                            {**good, "specialist_generation": "x"}, {**good, "specialist_generation": 1},
-                            {k: v for k, v in good.items() if k != "expected_head_sha"}):
-                    with self.subTest(bad=bad):
-                        self.assertEqual(post("/countersign", json=bad).status_code, 422)
-                self.assertEqual(forge.calls, 0)
-                stale = post("/countersign", json={**good, "specialist_generation": "sg1_" + "0" * 32})
-                self.assertEqual(stale.status_code, 409, stale.text)
-                conflict = post("/countersign", json={**good, "specialist_reviewer_ids": ["maint"]})
-                self.assertEqual(conflict.status_code, 409, conflict.text)
-                expected = conflict.json()["detail"]["expected"]
-                self.assertEqual((expected["specialist_reviewer_ids"], expected["policy_revision"]),
-                                 (["sdk"], _revision(POLICY)))
-                self.assertEqual(rows(), [])
-                created = post("/countersign", json=good, headers={"Idempotency-Key": "sk-1"})
-                self.assertEqual(created.status_code, 201, created.text)
-                row = created.json()["countersign"]
-                self.assertEqual((row["actor"], row["evidence"]["reviewers"][0]["verdict"]), ("human", "inconclusive"))
-                replay = post("/countersign", json=good, headers={"Idempotency-Key": "sk-1"})
-                self.assertEqual((replay.status_code, replay.json()["replayed"]), (200, True))
-                self.assertEqual(_review({"pr_number": 21})["state"], "countersigned")
-                revoke = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "revoke": row["id"],
-                          "why": "baseline found"}
-                gone = post("/countersign", json=revoke)
-                self.assertEqual((gone.status_code, gone.json()["revoked"]["supersedes_id"]), (201, row["id"]))
-                self.assertEqual(post("/countersign", json=revoke).status_code, 409)
-                self.assertEqual(_review({"pr_number": 21})["state"], "blocked")
-                self.assertEqual(len(rows()), 2)
+        good = self.seed(True)
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+            self.assertEqual(self.post(good).status_code, 403)
+        for extra in ({"verify_card_ids": [self.facts["card_id"]]}, {"panel_id": "vp_1"}, {"workstream": "t-sp"},
+                      {"change_id": "21"}, {"change_id": True}, {"specialist_reviewer_ids": []},
+                      {"specialist_reviewer_ids": ["sdk", "sdk"]}, {"policy_revision": "x"}, {"revoke": "d_1"},
+                      {"specialist_generation": "x"}, {"specialist_generation": 1}):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.post({**good, **extra}).status_code, 422)
+        self.assertEqual(self.post({k: v for k, v in good.items() if k != "digest"}).status_code, 422)
+        self.assertEqual(self.post(dict(good, digest="f" * 64)).status_code, 409)
+        self.forge.assert_not_called()
+        review = self.facts["review"]
+        self.assertEqual(review["policy_revision"], _revision(POLICY))
+        self.assertEqual(review["reviewers"][0]["verdict"], "inconclusive")
+        self.assertEqual(self.rows(), [])
+        self.accept(good)
+        self.assertEqual(_review({"pr_number": 21})["state"], "countersigned")
+        self.take_back(True)
+        self.assertEqual(_review({"pr_number": 21})["state"], "blocked")
 
     def test_a_digit_only_branch_is_a_specialist_target_only_on_the_local_forge(self):
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from dashboard import plugin_api
         from factonio.repos import add_repo
         from tests._repo_fixtures import _commit, _git, _git_env, _set_repo_field
-        from tests.test_land_gate_wiring import POLICY, _finish, _revision, _round
+        from tests.test_land_gate_wiring import POLICY, _finish, _round
         from tests.test_local_and_ghes_repos import _local_git
 
-        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {}, clear=False), _git_env():
-            os.environ.pop("HERMES_KANBAN_TASK", None)
+        with _git_env():
+            home = self.home
             repo = _local_git(home, branch="main")
             _git(repo, "checkout", "-q", "-b", "123")
             sha = _commit(repo, {"sdk.py": "def close(): ...\n"}, "drop close")
             _git(repo, "checkout", "-q", "main")
             add_repo("local/app", local_path=str(repo))
             _set_repo_field("local-app", specialist_reviewers=POLICY)
-            cards = _round(POLICY, pr=None, branch="123", head=sha, repo="local/app", slug="local-app")
+            cards = _round(POLICY, pr=None, branch="123", head=sha, repo="local/app", slug="local-app",
+                           builtins=dict(code="pass", behavior="pass"))
             _finish(cards["sdk"], "reject", "sdk", head=sha)
-            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
-            good = {"confirmed": True, "repo": "local/app", "change_id": "123", "expected_head_sha": sha,
-                    "specialist_reviewer_ids": ["sdk"], "policy_revision": _revision(POLICY), "why": "accepted"}
+            good = self.question(True)
+            self.assertEqual((self.facts["repository"], self.facts["change_id"]), ("local/app", "123"))
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
-                self.assertEqual(post("/countersign", json=good).status_code, 403)
-            self.assertEqual(post("/countersign", json={**good, "change_id": 123}).status_code, 422)
-            created = post("/countersign", json=good)
-            self.assertEqual(created.status_code, 201, created.text)
-            row = created.json()["countersign"]
-            self.assertEqual((row["evidence"]["change_id"], row["evidence"]["forge"]), ("123", "local"))
-            revoke = {"confirmed": True, "repo": "local/app", "change_id": "123", "revoke": row["id"], "why": "no"}
-            self.assertEqual(post("/countersign", json={**revoke, "change_id": 123}).status_code, 422)
-            gone = post("/countersign", json=revoke)
-            self.assertEqual((gone.status_code, gone.json()["revoked"]["supersedes_id"]), (201, row["id"]), gone.text)
-            (home / "dev" / "sample").mkdir(parents=True)
-            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
-            numbered = {**good, "repo": "acme/sample", "change_id": "21"}
-            self.assertEqual(post("/countersign", json=numbered).status_code, 422)  # a numbered forge: never Change 21
-            self.assertEqual(post("/countersign", json={**revoke, "repo": "acme/sample", "change_id": "21"}).status_code,
-                             422)
+                self.assertEqual(self.post(good).status_code, 403)
+            self.assertEqual(self.post(dict(good, change_id=123)).status_code, 422)
+            self.accept(good)
+            revoke = self.question(True, "take_back")
+            self.assertEqual(self.post(dict(revoke, change_id=123)).status_code, 422)
+            self.take_back(True)
+            self.forge.assert_not_called()
+            for body in (good, revoke):
+                self.assertEqual(self.post(dict(body, repo="acme/sample", change_id="21")).status_code, 422)
 
     def test_unreadable_specialist_evidence_stores_are_503_not_a_review_conflict(self):
         import sqlite3
         from contextlib import closing
-
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from dashboard import plugin_api
-        from factonio import trail
         from factonio.foundation.store_kanban import resolve_kanban_db_path
-        from factonio.repos import add_repo
-        from factonio.repos import countersign as cs
         from factonio.repos import specialist_gate as sg
-        from tests._repo_fixtures import _set_repo_field
-        from tests.test_countersign import _FakeForge
-        from tests.test_land_gate_wiring import POLICY, _finish, _revision, _round
 
-        sha = "a" * 40
-        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HERMES_KANBAN_TASK", None)
-            (home / "dev" / "sample").mkdir(parents=True)
-            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
-            _set_repo_field("acme-sample", specialist_reviewers=POLICY)
-            cards = _round(POLICY)
-            _finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
-            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
-            good = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "expected_head_sha": sha,
-                    "specialist_reviewer_ids": ["sdk"], "policy_revision": _revision(POLICY),
-                    "why": "owner accepts the missing baseline"}
-            board = resolve_kanban_db_path()
-            with closing(sqlite3.connect(board)) as conn:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            healthy = board.read_bytes()
+        good = self.seed(True)
+        board = resolve_kanban_db_path()
+        with closing(sqlite3.connect(board)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        healthy = board.read_bytes()
+        def corrupt_board() -> contextlib.AbstractContextManager:
+            for suffix in ("-wal", "-shm"):
+                board.with_name(board.name + suffix).unlink(missing_ok=True)
+            board.write_bytes(b"not a sqlite database" * 64)
+            return contextlib.nullcontext()
+        broken = {
+            "kanban.db": corrupt_board,
+            "registry": lambda: mock.patch.object(sg, "get_repo", side_effect=ValueError("corrupt registry")),
+            "record": lambda: mock.patch.object(sg, "_Records", side_effect=sg.ledger.LedgerUnavailable("locked")),
+        }
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), corrupt_board():
+            self.assertEqual(self.post(good).status_code, 403, "worker origin first")
+        board.write_bytes(healthy)
+        for store, breakage in broken.items():
+            with self.subTest(store=store), breakage():
+                refused = self.post(good)
+                self.assertEqual(refused.status_code, 503, refused.text)
+                self.assertNotIn("expected", refused.text)
+            board.write_bytes(healthy)
+            self.assertEqual(self.rows(), [])
+            self.forge.assert_not_called()
+        self.accept(good)
 
-            def rows() -> list[dict]:
-                return [r for r in trail.query_decisions(limit=50) if r["decision"] == "countersign_specialist"]
-
-            def corrupt_board() -> contextlib.AbstractContextManager:
-                for suffix in ("-wal", "-shm"):
-                    board.with_name(board.name + suffix).unlink(missing_ok=True)
-                board.write_bytes(b"not a sqlite database" * 64)
-                return contextlib.nullcontext()
-
-            broken = {
-                "kanban.db": corrupt_board,
-                "registry": lambda: mock.patch.object(sg, "get_repo", side_effect=ValueError("corrupt registry")),
-                "trail.db": lambda: mock.patch.object(sg, "_trail_rows", side_effect=sqlite3.DatabaseError("locked")),
-            }
-            with mock.patch.object(cs, "repo_forge", _FakeForge()):
-                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), corrupt_board():
-                    self.assertEqual(post("/countersign", json=good).status_code, 403, "worker origin first")
-                board.write_bytes(healthy)
-                for store, breakage in broken.items():
-                    with self.subTest(store=store), breakage():
-                        refused = post("/countersign", json=good)
-                        self.assertEqual(refused.status_code, 503, refused.text)
-                        self.assertNotIn("expected", refused.text)
-                    board.write_bytes(healthy)
-                    self.assertEqual(rows(), [])
-                created = post("/countersign", json=good)
-                self.assertEqual(created.status_code, 201, created.text)
-                self.assertEqual(len(rows()), 1)
-
-    def test_unavailable_trail_storage_is_503_before_any_forge_read(self):
+    def test_an_unavailable_ledger_is_503_before_any_forge_read(self):
         import shutil
+        from factonio.ledger.store import ledger_path
 
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from dashboard import plugin_api
-        from factonio import trail
-        from factonio.repos import add_repo
-        from factonio.repos import countersign as cs
-        from tests.test_countersign import _FakeForge
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
-
-        sha = "a" * 40
-        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HERMES_KANBAN_TASK", None)
-            (home / "dev" / "sample").mkdir(parents=True)
-            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
-            code, behavior = _verify_card("code"), _verify_card("behavior")
-            _complete(code, "pass")
-            _complete(behavior, "reject")
-            _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=sha)
-            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
-            good = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "expected_head_sha": sha,
-                    "verify_card_ids": [behavior], "why": "owner accepts the rejected Behavior Check"}
-            db = trail.trail_db_path()
-            for broken in ("directory", "corrupt"):
-                for path in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
-                    shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
-                db.mkdir() if broken == "directory" else db.write_bytes(b"not a sqlite database" * 64)
-                forge = _FakeForge()
-                with self.subTest(trail_db=broken), mock.patch.object(cs, "repo_forge", forge):
-                    unavailable = post("/countersign", json={**good, "idempotency_key": f"k-{broken}"})
-                    self.assertEqual(unavailable.status_code, 503, unavailable.text)
-                    self.assertEqual(forge.calls, 0, "storage is checked before the forge read")
+        good = self.seed()
+        from factonio.ledger import LedgerUnavailable
+        for reader in ("all_runs", "latest"):
+            with self.subTest(reader=reader), mock.patch("factonio.ledger.checks." + reader, side_effect=LedgerUnavailable("unavailable")):
+                unavailable = self.post(good)
+                self.assertEqual(unavailable.status_code, 503, unavailable.text)
+                self.forge.assert_not_called()
+        db = ledger_path()
+        for broken in ("directory", "corrupt"):
+            for path in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
+                shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
+            db.mkdir() if broken == "directory" else db.write_bytes(b"not a sqlite database" * 64)
+            with self.subTest(ledger=broken):
+                unavailable = self.post(good)
+                self.assertEqual(unavailable.status_code, 503, unavailable.text)
+                self.forge.assert_not_called()
 
 
 class TestSpecialistPolicyPatchRoute(unittest.TestCase):
@@ -919,7 +849,7 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         from dashboard import plugin_api
-        from factonio import trail
+        from factonio import ledger
         from factonio.config.config import specialists as sp
         from factonio.repos import add_repo, registry
 
@@ -936,8 +866,8 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
             advisory = [reviewer("maint", "advisory")]
             good = {"confirmed": True, "specialist_reviewers": advisory, "expected_specialist_policy_digest": empty}
 
-            def rows() -> list[dict]:
-                return [r for r in trail.query_decisions(limit=50) if r["decision"] == "update_specialist_policy"]
+            def rows() -> list[ledger.Event]:
+                return [e for e in ledger.commands(["policy"], ["repo:acme-sample"]) if e.data["field"] == "specialist_reviewers"]
 
             before = store.read_bytes()
             with mock.patch.object(registry, "list_repos", side_effect=AssertionError("read")) as read:
@@ -977,7 +907,7 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
                              (True, "acme-sample", None))
             self.assertEqual(body["repo"]["merge_policy"], json.loads(before)["acme-sample"]["merge_policy"])
             (row,) = rows()
-            self.assertEqual((row["id"], row["actor"]), (body["decision_id"], "human"))
+            self.assertEqual((row.id, row.actor), (body["decision_id"], "owner"))
             digest = body["specialist_policy"]["policy_digest"]
 
             stale = patch("/repos/acme-sample", json=good)
@@ -994,14 +924,15 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
             store.write_text("{not json", encoding="utf-8")
             self.assertEqual(patch("/repos/acme-sample", json=required).status_code, 503)
             store.write_bytes(written)
-            db = trail.trail_db_path()
-            db.unlink()
+            db = ledger.ledger_path()
+            saved = db.rename(db.with_suffix(".saved"))
             db.mkdir()
             clear = {**good, "specialist_reviewers": [], "expected_specialist_policy_digest": after["specialist_policy"][
                 "policy_digest"]}
             self.assertEqual(patch("/repos/acme-sample", json=clear).status_code, 503)
             self.assertEqual(store.read_bytes(), written)
-            db.rmdir()  # a Repository-level owner write recreates the missing Trail (owner decision d_7dfac9ffd32a)
+            db.rmdir()
+            saved.rename(db)  # a missing ledger cannot be recreated in place of its history
             rows_before = rows()
             if os.name == "posix" and os.geteuid() != 0:
                 for mode in (0, 0o500):  # an inaccessible, then a readable but unwritable, registry directory
@@ -1018,7 +949,7 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
 
 
 class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
-    """`GET /cards` scrubs its whole payload, `GET /metrics/history` errors are opaque, `panel_id` is strict."""
+    """The panel id is strict."""
 
     def _client(self):
         from fastapi import FastAPI
@@ -1029,34 +960,6 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
         app = FastAPI()
         app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
         return plugin_api, TestClient(app)
-
-    def test_cards_scrubs_every_raw_kanban_field_and_keeps_ints(self):
-        tainted = "see /runs/x/hold-out/case.md"
-        card = {"id": "t_1", "title": tainted, "block_reason": tainted, "summary": tainted, "last_error": tainted,
-                "pr": {"repo": "o/r", "number": 7, "url": f"https://github.com/o/r/pull/7?{tainted}"},
-                "local_target": {"branch": tainted, "head_sha": "a" * 40}, "runs": 2, "duration": float("nan")}
-        payload = {"cards": [card], "counts": {"running": 1, "total": 3}, "arenas": [{"arena_id": "ar_1", "target": tainted}],
-                   "workstreams": {"ws": {"kind": "feature", "report_exists": False, "holdout_dir": "/x", "note": tainted}}}
-        with isolated_hermes_home():
-            api, client = self._client()
-            with mock.patch.object(api._metrics, "thread_cards", return_value=payload):
-                body = client.get("/api/plugins/factonio/cards").json()
-        self.assertNotIn("hold", json.dumps(body).lower())
-        self.assertEqual({k: body["cards"][0][k] for k in ("title", "block_reason", "summary", "last_error")},
-                         dict.fromkeys(("title", "block_reason", "summary", "last_error"), "[redacted]"))
-        self.assertEqual((body["cards"][0]["pr"]["url"], body["cards"][0]["local_target"]["branch"]), ("[redacted]", "[redacted]"))
-        self.assertEqual((body["counts"], body["cards"][0]["runs"], body["cards"][0]["duration"]), ({"running": 1, "total": 3}, 2, None))
-        self.assertEqual((body["arenas"][0]["target"], body["workstreams"]["ws"]), ("[redacted]", {"kind": "feature", "report_exists": False, "note": "[redacted]"}))
-
-    def test_metrics_history_failures_are_an_opaque_503(self):
-        import sqlite3
-
-        with isolated_hermes_home():
-            api, client = self._client()
-            for exc in (sqlite3.OperationalError("unable to open /home/u/.hermes/trail.db"), PermissionError("/secret/trail.db")):
-                with self.subTest(exc=type(exc).__name__), mock.patch.object(api._trail, "metrics_history_payload", side_effect=exc):
-                    r = client.get("/api/plugins/factonio/metrics/history")
-                    self.assertEqual((r.status_code, r.json()), (503, {"detail": "trail.db metric history unavailable"}))
 
     def test_panel_id_must_be_vp_and_lowercase_hex(self):
         with isolated_hermes_home():
@@ -1076,12 +979,12 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
 class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
 
-    CAPABILITIES = ("arena_evaluate", "countersign", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
-                    "merge_only_limit", "metrics_history", "panel_evaluate", "plan_decision", "promise_approval", "publish_change", "record_decision", "refresh_gate",
-                    "rejection_dismissal", "repo_settings", "rerun_specialist", "retry_decision", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox", "v2_inbox_answer",
-                    "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
+    CAPABILITIES = ("arena_evaluate", "change_plan", "decide", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
+                    "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
+                    "repo_settings", "rerun_specialist", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
+                    "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_question", "v2_recheck_blocker",
                     "v2_refresh", "v2_repos", "v2_resources", "v2_resources_write", "v2_trail", "v2_trail_decisions", "v2_work_active", "v2_work_all", "v2_work_done", "v2_work_done_review", "v2_workstreams",
-                    "workstream_archive", "workstream_done", "workstream_integration", "workstream_pause", "workstream_report", "workstream_resume")
+                    "workstream_archive", "workstream_done", "workstream_pause", "workstream_report", "workstream_resume")
 
     def _client(self):
         from fastapi import FastAPI
@@ -1193,7 +1096,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         import sqlite3
         import time
 
-        from factonio import metrics, trail
+        from factonio import metrics
         from hermes_cli.kanban_db_connect import connect_closing
 
         with isolated_hermes_home() as home:
@@ -1209,25 +1112,28 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
                              (now, now + 1, json.dumps({"repo": "omnim-ai/factonio", "pr_number": 7})))
                 conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_b', 't_v')")
                 conn.commit()
-            trail.log_decision("land_change", workstream="ws-merged", repo_slug="omnim-ai/factonio",
+            from tests._landing import landing
+            landing(workstream="ws-merged", repo_slug="omnim-ai/factonio",
                                evidence={"repo": "omnim-ai/factonio", "change_id": 7}, result="merged")
             url, db = "/api/plugins/factonio/status", home / "kanban.db"
             healthy = client.get(url).json()["counts"]
             self.assertEqual((healthy["blocked"], healthy["unresolved_attention"]), (1, 0), "merged unit settles")
-            locked = mock.patch.object(trail, "_open_trail_ro", side_effect=sqlite3.OperationalError("database is locked"))
+            locked = mock.patch.object(metrics, "merged_prs_from_trail", side_effect=sqlite3.OperationalError("database is locked"))
             with locked:
-                self.assertEqual(metrics.status_counts(db)["unresolved_attention"], 1, "legacy read degrades")
+                self.assertIsNone(metrics.status_counts(db)["unresolved_attention"])
                 with self.assertRaises(sqlite3.OperationalError):
                     metrics.status_counts_or_raise(db)
             api._projection_memo.clear()
             real = api._metrics.status_counts_or_raise
 
             def fault_after_watermark(*args, **kwargs):
-                with locked:
-                    return real(*args, **kwargs)
+                # Force a fresh nested read, not a count already proven by the sidebar snapshot.
+                with mock.patch.object(metrics, "merged_prs_from_trail", side_effect=sqlite3.OperationalError("locked")):
+                    return real(*args, **{**kwargs, "shares": None})
 
             with mock.patch.object(api._metrics, "status_counts_or_raise", side_effect=fault_after_watermark) as core:
-                self.assertEqual(client.get(url).status_code, 200)
+                with locked:
+                    self.assertEqual(client.get(url).status_code, 503)
             self.assertEqual(core.call_count, 1)
             with mock.patch.object(api._metrics, "status_counts_or_raise", wraps=real) as recovered:
                 self.assertEqual(client.get(url).json()["counts"], healthy)

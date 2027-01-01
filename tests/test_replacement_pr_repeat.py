@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import contextlib
 import unittest
 from typing import Any
 
 from tests._env import isolated_hermes_home
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, WS, _register, _seed, card, run
 from tests.test_orchestrator_unit_guards import _call_tool, _tools
-from tests.test_retry_limit import _cards, _complete, _db, _rows
+from tests.test_retry_limit import _cards, _complete, _rows
 
 FID = "t_v1#1"
 BLOCKER = {"kind": "code", "severity": "blocking", "rule": "reject empty names", "location": "names.py:5",
@@ -20,30 +19,22 @@ BLOCKER = {"kind": "code", "severity": "blocking", "rule": "reject empty names",
 
 
 def history(heads: tuple[str, ...]) -> None:
-    """One Unit, a rejected PR #7 and then PR #8, with both later checks pinned to the original finding run."""
-    source = "none"
+    """One Unit, a rejected PR #7 and then PR #8, with both later checks asked about the original finding."""
     for n, head in enumerate(heads, 1):
         pr = 7 if n == 1 else 8
         build_id, check_id = f"t_b{n}", f"t_v{n}"
         prior = [] if n == 1 else [{"id": FID, "status": "open", "evidence": "save('') still succeeds"}]
         required = f"`{FID}`" if prior else "none"
         build = card(build_id, "build", 4 * n, header=f"- Mandatory findings: {required}\n")
-        check = card(check_id, "code", 4 * n + 2, header=(
-            f"- Pull Request: `{REPO}#{pr}`\n- Expected HEAD SHA: `{head}`\n"
-            f"- Prior findings: {required + '=code/blocking' if prior else 'none'}\n"
-            f"- Prior finding sources: {source}\n- Verdict report contract: `repro_detail`\n"
-            "- Review contract: `coverage.checked`, `cause`, `regression`\n"))
+        check = card(check_id, "code", 4 * n + 2)
         check["parents"] = (build_id,)
+        check["prior"] = {FID: ("code", "blocking")} if prior else {}
         built: dict[str, Any] = {"repo": REPO, "pr_number": pr, "head_sha": head}
         if prior:
             built["corrections"] = [{"finding_ids": [FID], "scope": "name validation", "proof": "name tests pass"}]
         review = run("reject", [] if prior else [BLOCKER], head_sha=head, prior_findings=prior,
                      coverage={"checked": ["empty name probe failed"], "unchecked": []})
         _seed([build, check], {build_id: [run(**built)], check_id: [review]})
-        if n == 1:
-            with contextlib.closing(_db()) as conn:
-                rid = conn.execute("SELECT id FROM task_runs WHERE task_id = ?", (check_id,)).fetchone()[0]
-            source = f"`{FID}`=`{rid}`@`{head}`"
 
 
 class TestReplacementRepeat(unittest.TestCase):

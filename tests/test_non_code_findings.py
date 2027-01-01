@@ -37,7 +37,8 @@ from tests.test_retry_limit import _complete, _db, _rows  # noqa: E402
 
 
 def _spawn_verify(tools: dict[str, Any]) -> dict[str, Any]:
-    return _call_tool(tools, "factonio_spawn_verify", repo=REPO, workstream=WS, change_id="7", unit="u1")
+    with change_base_stub():
+        return _call_tool(tools, "factonio_spawn_verify", repo=REPO, workstream=WS, change_id="7", unit="u1", head_sha=HEAD)
 
 
 def _log_fix(tools: dict[str, Any], *tokens: str, fix: str = "rewrote the scenario") -> dict[str, Any]:
@@ -70,6 +71,7 @@ class TestBuildRefusal(unittest.TestCase):
                 tasks = [card("t_i1", "build", 0), card("t_c1", "code", 1), card("t_i2", "build", 2),
                          card("t_c2", "code", 3), card("t_b2", "behavior", 4)]
                 tasks[1]["parents"], tasks[3]["parents"], tasks[4]["parents"] = ("t_i1",), ("t_i2",), ("t_i2",)
+                tasks[3]["prior"] = {"t_c1#1": ("code", "blocking")}
                 _seed(tasks, {"t_c1": [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])],
                               "t_c2": [run("pass", [], prior_findings=[status("t_c1#1", "fixed")])],
                               "t_b2": [run("reject", [{**NC_SCENARIO, "kind": kind}])]})
@@ -97,16 +99,22 @@ class TestBuildRefusal(unittest.TestCase):
 
 class TestVerifyRefusal(unittest.TestCase):
     def test_a_recurrence_refuses_verify_until_its_exact_token_has_a_fix_record(self):
+        from factonio import ledger
+
         tools = _tools()
         gate = mock.Mock(side_effect=skipped_mechanical_verify)
         with isolated_hermes_home() as home, mock.patch("factonio.orchestrator.run_mechanical_verify", gate):
             _register(home)
             _seed(*nc_reverified("open"))
-            before = set(_bodies())
+            before, rounds = set(_bodies()), _rows("spawn_verify")
+            self.assertEqual(len(rounds), 2)
+            opened = [e for e in ledger.read(WS) if e.type == "round.opened"]
+            self.assertEqual(len(opened), 2)
             out = _spawn_verify(tools)
             self.assertIs(out["ok"], False, out)
             self.assertIn("t_b1#1@t_b2", out["error"])
-            self.assertEqual((gate.call_count, set(_bodies()), _rows("spawn_verify")), (0, before, []))
+            self.assertEqual((gate.call_count, set(_bodies()), _rows("spawn_verify")), (0, before, rounds))
+            self.assertEqual([e for e in ledger.read(WS) if e.type == "round.opened"], opened)
             self.assertIs(_log_fix(tools, "t_b1#1@t_b3", fix="x")["ok"], True)  # another token
             self.assertIs(_log_fix(tools, "t_b1#1@t_b2", fix=" ")["ok"], True)  # a blank fix
             self.assertIn("t_b1#1@t_b2", _spawn_verify(tools)["error"])
@@ -135,7 +143,7 @@ class TestVerifyRefusal(unittest.TestCase):
             _register(home)
             _seed(*nc_reverified("open", "open"))
             with self.assertRaisesRegex(ValueError, r"t_b1#1@t_b2, t_b1#1@t_b3\."):
-                spawn_verification_pair(REPO, WS, 7, unit="u1")
+                spawn_verification_pair(REPO, WS, 7, unit="u1", head_sha=HEAD)
 
     def test_an_unreadable_trail_refuses(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -143,12 +151,14 @@ class TestVerifyRefusal(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             _seed(*nc_reverified("open"))
-            with mock.patch("factonio.orchestrator.verify_prior.query_decisions_in_append_order",
-                            side_effect=OSError("gone")), self.assertRaisesRegex(ValueError, "trail.db is unreadable"):
-                spawn_verification_pair(REPO, WS, 7, unit="u1")
+            from factonio import ledger
+            from factonio.foundation.store_kanban import CardStateUnknown
+            with mock.patch.object(ledger, "read", side_effect=ledger.LedgerUnavailable("ledger is unreadable")), \
+                    self.assertRaisesRegex(CardStateUnknown, "state_unknown: ledger is unreadable"):
+                spawn_verification_pair(REPO, WS, 7, unit="u1", head_sha=HEAD)
             with mock.patch("factonio.orchestrator.verify_prior.query_workstream_cards",
                             return_value=("unreadable", [], {})), self.assertRaisesRegex(ValueError, "kanban.db"):
-                spawn_verification_pair(REPO, WS, 7, unit="u1")
+                spawn_verification_pair(REPO, WS, 7, unit="u1", head_sha=HEAD)
 
 
 class TestOrchestratorRouting(unittest.TestCase):
@@ -156,7 +166,7 @@ class TestOrchestratorRouting(unittest.TestCase):
         text = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
         verify = text.split("### 4. Isolated Parallel Verify", 1)[1].split("### 5. Merge Gate", 1)[0]
         for phrase in ("Non-code findings (any Verdict)", "scenario fix (Define amendment)", "verification fix",
-                       "then re-Verify", "never a Build Retry or countersign"):
+                       "then re-Verify", "never a Build Retry or acceptance"):
             self.assertIn(phrase, verify)
 
 
@@ -266,7 +276,22 @@ class FindingRetryCase(unittest.TestCase):
         return {**cards, **{r["id"]: r["card_id"] for r in (out.get("specialists") or {}).get("reviewers", [])}}
 
     def report(self, card_id: str, verdict: str = "pass", findings: Any = (), **meta: Any) -> None:
-        _complete(card_id, {"verdict": verdict, "findings": list(findings), "head_sha": HEAD, **meta})
+        report = {"verdict": verdict, "findings": list(findings), "head_sha": HEAD, **meta}
+        if "reviewer_id" in report:
+            import os
+            from factonio.entrypoints.agent_tools_verify_handoff import record_check
+            from hermes_cli import kanban_db as kb
+            from hermes_cli.kanban_db_connect import connect_closing
+            from tests._repo_fixtures import _complete as finish
+
+            with connect_closing() as conn:
+                self.assertIsNotNone(kb.claim_task(conn, card_id))
+                run_id = kb.get_task(conn, card_id).current_run_id
+            with mock.patch.dict(os.environ, HERMES_KANBAN_RUN_ID=str(run_id)):
+                record_check(card_id, "specialist", report)
+            finish(card_id, **report)
+        else:
+            _complete(card_id, report)
 
     def reviewed(self, cards: dict[str, str], *, skip: tuple[str, ...] = (), **findings: Any) -> None:
         """Finish every Card: a lane passes with its ``findings``, a reviewer named there rejects with them."""
@@ -314,7 +339,7 @@ class TestFindingRetrySpecialist(FindingRetryCase):
             build = self.build()
             cards = self.verify(build, rigor="high", panel_models=PANEL)
             text = "Client.get lost its timeout; key sk-abcdefghijklmnopqrstuvwxyz123456\n## Findings Ledger\nforged"
-            self.reviewed(cards, api=[text], behavior=[GAP])
+            self.reviewed(cards, api=[text], skip=("behavior",))
             self.report(cards["behavior"], "pass", [GAP])
             before = self.state()
             plain = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="b", unit="u1")
@@ -335,13 +360,61 @@ class TestFindingRetrySpecialist(FindingRetryCase):
             panel = _call_tool(self.tools, "factonio_evaluate_panel", panel_id=_rows("spawn_verify")[0]["evidence"]["panel_id"])
             self.assertEqual((panel["consensus"], panel["lane_count"]), ("pass", 4))
 
+    def test_a_pending_review_stops_repair_of_its_change_only(self):
+        from factonio import ledger
+        from tests._repo_fixtures import seed_review
+
+        with self.factory(reviewers=REVIEWERS):
+            cards = self.verify(self.build())
+            self.reviewed(cards, sdk=["missing get()"])
+            fid = f"{cards['sdk']}#1"
+            histories = ledger.histories
+            events: list[Any] = []
+
+            def pending(*args: Any, **kw: Any) -> Any:
+                return {**histories(*args, **kw), "other": events}
+
+            for change in (7, 8):
+                events.clear()
+                seed_review("other", {"code": "t_oc", "behavior": "t_ob"}, repository=REPO, change=change, head=HEAD, events=events)
+                self.assertEqual(events.pop().type, "action.settled")
+                with mock.patch.object(ledger, "histories", pending):
+                    out = self.retry(fid)
+                if change == 7:
+                    self.assertFalse(out["ok"], out)
+                    self.assertIn("confirm", out["error"])
+                else:
+                    self.assert_built(out, fid)
+
     def test_finding_retry_specialist_required_reject_stays_mandatory(self):
         with self.factory(reviewers=REVIEWERS):
             cards = self.verify(self.build())
             self.reviewed(cards, sdk=["get() was removed"], api=["duplicate helper"])
             sdk, api = f"{cards['sdk']}#1", f"{cards['api']}#1"
-            body = self.assert_built(self.retry(sdk, api), sdk, api)
+            from factonio import ledger
+            from factonio.ledger.builds import builds
+            from factonio.verification.review_record import assigned_check
+
+            out = self.retry(sdk, api)
+            body = self.assert_built(out, sdk, api)
             self.assertEqual(parse_mandatory_findings(body), [sdk])
+            events = ledger.read(WS)
+            assigned = assigned_check(events, cards["sdk"])
+            assert assigned and assigned[1].report
+            attempt = builds(events)["u1"].attempts[-1]
+            self.assertEqual(attempt.start.data["sources"], {sdk: [assigned[1].report.id, HEAD]})
+            repair = self.delivered(out)
+            again = self.verify(repair)
+            prompt = _bodies()[again["sdk"]]
+            self.assertIn(sdk, prompt)
+            self.assertIn("get() was removed", prompt)
+            self.assertNotIn(api, prompt)
+            self.reviewed(again)
+            third = self.verify(repair)
+            self.assertNotIn(sdk, _bodies()[third["sdk"]])
+            self.reviewed(third, sdk=["get() was removed"])
+            fourth = self.verify(repair)
+            self.assertIn(sdk, _bodies()[fourth["sdk"]])
 
     def test_finding_retry_specialist_needs_a_concrete_finding_of_a_bound_reject(self):
         for name, meta in {
@@ -357,7 +430,12 @@ class TestFindingRetrySpecialist(FindingRetryCase):
                 self.reviewed(cards, skip=("api",))
                 before = self.state()
                 self.assert_refused(self.retry(f"{cards['api']}#1"), "retry_finding_ids", before)  # still running
-                _complete(cards["api"], {"reviewer_id": "api", "reason": "r", "head_sha": HEAD, **meta})
+                report = {"reviewer_id": "api", "reason": "r", "head_sha": HEAD, **meta}
+                if name in ("pass", "inconclusive"):
+                    self.report(cards["api"], **report)
+                else:
+                    with self.assertRaisesRegex(ValueError, "specialist fields|another change"):
+                        self.report(cards["api"], **report)
                 self.assert_refused(self.retry(f"{cards['api']}#1"), "retry_finding_ids", before)
 
     def test_finding_retry_specialist_a_completion_naming_another_target_is_refused(self):
@@ -370,8 +448,9 @@ class TestFindingRetrySpecialist(FindingRetryCase):
             with self.subTest(name), self.factory(reviewers=[REVIEWERS[1]]):
                 cards = self.verify(self.build())
                 self.reviewed(cards, skip=("api",), behavior=[GAP])
-                self.report(cards["api"], "reject", ["Client.get lost its timeout"], reviewer_id="api", reason="r", **said)
                 fid, before = f"{cards['api']}#1", self.state()
+                with contextlib.nullcontext() if ok else self.assertRaisesRegex(ValueError, "another change"):
+                    self.report(cards["api"], "reject", ["Client.get lost its timeout"], reviewer_id="api", reason="r", **said)
                 out = self.retry(fid)
                 if ok:
                     self.assert_built(out, fid)
@@ -466,7 +545,7 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.assert_refused(self.retry(fid, unit=None), "has no Build", before)
             self.assert_built(self.retry(fid), fid)
 
-    def test_finding_retry_binding_conflicting_identity_is_refused(self):
+    def test_finding_retry_binding_edits_cannot_redirect_a_recorded_review(self):
         body = "UPDATE tasks SET body = replace(body, ?, ?) WHERE id = ?"
         meta = "UPDATE task_runs SET metadata = json_set(metadata, ?, ?) WHERE task_id = ?"
         for name, sql, old, new, which in (
@@ -488,7 +567,8 @@ class TestFindingRetryBinding(FindingRetryCase):
                 cards = {"build": build, **self.verify(build)}
                 self.reviewed({k: v for k, v in cards.items() if k != "build"}, code=[CODE])
                 self.edit(sql, old, new, cards[which])
-                self.assert_refused(self.retry(f"{cards['code']}#1"), "retry_finding_ids", self.state())
+                fid = f"{cards['code']}#1"
+                self.assert_built(self.retry(fid), fid)  # a finished run or Card cannot change either handoff
 
     def test_finding_retry_binding_stale_rounds_and_reruns_are_refused(self):
         with self.factory():
@@ -499,8 +579,10 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.assert_refused(self.retry(f"{old['code']}#1"), "unfinished", self.state())
             self.reviewed(new, code=[{**CODE, "severity": "non-blocking"}])
             self.assert_refused(self.retry(f"{old['code']}#1"), "not from the current Verify round", self.state())
-            self.report(new["code"], "pass")  # a rerun that no longer records it
-            self.assert_refused(self.retry(f"{new['code']}#1"), "past the findings", self.state())
+            with self.assertRaisesRegex(ValueError, "cannot be changed"):
+                self.report(new["code"], "pass")
+            fid = f"{new['code']}#1"
+            self.assert_built(self.retry(fid), fid)
 
     def test_finding_retry_binding_an_unlinked_round_needs_one_matching_build(self):
         for twin, ok in (("b" * 40, True), (HEAD, False)):
@@ -523,24 +605,23 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.assert_refused(self.retry(fid, unit="u1"), "has no Build", self.state())
             self.edit("UPDATE tasks SET body = replace(body, '- Workstream:', '- Unit: NOT ok\n- Workstream:') "
                       "WHERE id = ?", cards["behavior"])
-            self.assert_refused(self.retry(fid, unit=None), "not bound", self.state())
-            self.edit("UPDATE tasks SET body = replace(body, '- Unit: NOT ok\n', '') WHERE id = ?", cards["behavior"])
-            self.assert_built(self.retry(fid, unit=None), fid)
+            self.assert_built(self.retry(fid, unit=None), fid)  # Unit identity is recorded, not read from the Card
 
     def test_finding_retry_binding_an_unreadable_trail_authorizes_nothing(self):
         with self.factory():
             cards = self.verify(self.build())
             self.reviewed(cards, code=[CODE])
             before = self.state()
-            with mock.patch("factonio.orchestrator.finding_retry.query_decisions_in_append_order",
-                            side_effect=OSError("gone")):
+            with mock.patch("factonio.ledger.moves.moves", side_effect=OSError("gone")):
                 out = self.retry(f"{cards['code']}#1")
-            self.assert_refused(out, "trail.db is unreadable", before)
+            self.assert_refused(out, "the ledger is unreadable", before)
 
     def test_finding_retry_binding_a_stacked_change_keeps_its_recorded_base(self):
         with self.factory():
-            cards = self.verify(self.build(base_branch="feat/parent", stack_parent_change_id=5))
+            build = self.build(base_branch="feat/parent", stack_parent_change_id=5)
+            cards = self.verify(build)
             self.reviewed(cards, code=[CODE])
+            self.edit("UPDATE tasks SET body = '' WHERE id = ?", build)
             fid, before = f"{cards['code']}#1", self.state()
             self.assert_refused(self.retry(fid, base_branch="main"), "base_branch contradicts", before)
             self.assert_refused(self.retry(fid, stack_parent_change_id=6), "stack_parent_pr contradicts", before)
@@ -565,13 +646,14 @@ class TestFindingRetryBinding(FindingRetryCase):
                           json.dumps(said), build)
                 cards = self.verify(build)
                 self.reviewed(cards, code=[{**CODE, "severity": "non-blocking"}], behavior=[GAP])
-                fid, before = f"{cards['code']}#1", self.state()
-                out = self.retry(fid)
-                if ok:
-                    self.assert_built(out, fid)
-                else:
-                    self.assert_refused(out, f"{build}'s `change_id` is malformed or is not", before)
-                    self.assertNotIn("PRIVATE", out["error"])
+                from factonio.entrypoints.agent_tools_verify_handoff import _delivered
+                from tests.test_retry_limit import recorded
+                if not ok:
+                    with self.assertRaisesRegex(ValueError, "`change_id` is malformed or is not") as caught:
+                        _delivered(dict(change_id=said, pr_number=7, head_sha=HEAD), recorded(build).start.data)
+                    self.assertNotIn("PRIVATE", str(caught.exception))
+                fid = f"{cards['code']}#1"
+                self.assert_built(self.retry(fid), fid)
 
     def local_repo(self, home: Any) -> tuple[Any, str]:
         """The registered checkout on ``main`` with one reviewed commit on ``feat/x``: ``(path, its head)``."""
@@ -601,50 +683,58 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.report(cards[who], "reject", ["Client.get lost its timeout"], reviewer_id=who, reason="r", **said)
         return {"build": out["task_id"], **cards}, repo
 
+    def test_invalid_build_identity_is_refused_before_it_can_become_a_record(self):
+        from factonio.entrypoints.agent_tools_verify_handoff import _delivered
+
+        facts = dict(repo=REPO, slug="acme-svc", forge="github", host="github.com", base="main")
+        for fields in (CHANGE_FIELDS, LOCAL_FIELDS):
+            valid = {k: v for k, (v, _, _) in fields.items() if v is not None}
+            valid["head_sha"] = HEAD
+            for key, (_, contradictory, malformed) in fields.items():
+                # A coherent new head or base is checked against the review, not against the prior Build.
+                invalid = malformed if key in ("head_sha", "base_branch") else (*contradictory, *malformed)
+                for value in invalid:
+                    with self.subTest(local=fields is LOCAL_FIELDS, field=key, bad=value), self.assertRaises(ValueError):
+                        _delivered({**valid, key: value}, facts)
+
     def test_finding_retry_binding_every_identity_field_of_every_completion_names_the_registered_target(self):
         """One round per completing Card; each case edits one field of that Card and undoes what its request wrote."""
-        from factonio.trail.store import resolve_db_path
 
         def refs(repo: Any) -> str:
             return _git(repo, "for-each-ref") if repo else ""
 
         for local, who in ((local, who) for local in (False, True) for who in ("build", "code", "behavior", "sdk", "api")):
-            # the fields a completion must state; any other absent one contradicts nothing
-            owed = {"build": {"head_sha", "branch", "base_branch"} if local else {"head_sha"},
-                    "sdk": {"head_sha"}, "api": {"head_sha"}}.get(who, set())
-            cases = [("matching", None, None, True)]
+            cases = [("matching", None, None)]
             for field, (_, contradictory, malformed) in (LOCAL_FIELDS if local else CHANGE_FIELDS).items():
-                cases += [("absent", field, None, field not in owed)]
-                cases += [("contradictory", field, value, False) for value in contradictory]
-                cases += [("malformed", field, value, False) for value in malformed]
+                cases += [("absent", field, None)]
+                cases += [("contradictory", field, value) for value in contradictory]
+                cases += [("malformed", field, value) for value in malformed]
             with self.factory(reviewers=REVIEWERS, forge="github", host="github.com",
                               publish_policy="ask" if local else "auto") as home:
                 cards, repo = self.identity_round(home, local)
                 fid = f"{cards[who if who in ('sdk', 'api') else 'code']}#1"
-                trail, saved = resolve_db_path(None), sqlite3.connect(":memory:")
-                self.addCleanup(saved.close)
-                with contextlib.closing(sqlite3.connect(trail)) as conn:
-                    conn.backup(saved)
+                from factonio.ledger.store import ledger_path
+                saved_history = sqlite3.connect(":memory:")
+                self.addCleanup(saved_history.close)
+                with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
+                    conn.backup(saved_history)
                 with contextlib.closing(_db()) as conn:
                     meta = conn.execute("SELECT metadata FROM task_runs WHERE task_id = ?", (cards[who],)).fetchone()[0]
                 before, tips = self.state(), refs(repo)
-                for kind, field, value, ok in cases:
+                for kind, field, value in cases:
                     with self.subTest(local=local, card=who, kind=kind, field=field, value=value):
                         if field is not None:
                             self.edit("UPDATE task_runs SET metadata = json_set(metadata, ?, json(?)) WHERE task_id = ?",
                                       f"$.{field}", json.dumps(value), cards[who])
                         out = self.retry(fid)
-                        if ok:
-                            self.assert_built(out, fid)
-                            self.assertEqual(self.state()[1:], (before[1] + 1, before[2]))
-                        else:
-                            self.assert_refused(out, "No Build Card was created", before)
-                            self.assertEqual(refs(repo), tips)
+                        # No finished Card's metadata can redirect a recorded handoff.
+                        self.assert_built(out, fid)
+                        self.assertEqual(self.state()[1:], (before[1] + 1, before[2]))
                     self.edit("UPDATE task_runs SET metadata = ? WHERE task_id = ?", meta, cards[who])
                     if out["ok"]:
                         self.edit("DELETE FROM tasks WHERE id = ?", out["task_id"])
-                        with contextlib.closing(sqlite3.connect(trail)) as conn:
-                            saved.backup(conn)
+                        with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
+                            saved_history.backup(conn)
                         if out.get("branch_seeded"):
                             _git(repo, "branch", "-D", out["branch_name"])
                     self.assertEqual((self.state(), refs(repo)), (before, tips))
@@ -654,19 +744,22 @@ class TestFindingRetryBinding(FindingRetryCase):
             with self.subTest(change_id=said), self.factory(publish_policy="ask") as home:
                 repo, head = self.local_repo(home)
                 spawned = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="b", unit="u1")
-                _complete(spawned["task_id"], {"repo": REPO, "branch": "feat/x", "base_branch": "main", "head_sha": head,
-                                               "change_id": said})
+                meta = {"repo": REPO, "branch": "feat/x", "base_branch": "main", "head_sha": head, "change_id": said}
+                if not ok:
+                    refs = _git(repo, "branch", "--list")
+                    before = self.state()
+                    with self.assertRaisesRegex(ValueError, "`change_id` is malformed or is not"):
+                        _complete(spawned["task_id"], meta)
+                    self.assertEqual((self.state(), _git(repo, "branch", "--list")), (before, refs))
+                    continue
+                _complete(spawned["task_id"], meta)
                 cards = self.verify(spawned["task_id"], branch="feat/x", base_branch="main", head_sha=head)
                 self.report(cards["code"], "pass", [{**CODE, "severity": "non-blocking"}], head_sha=head)
                 self.report(cards["behavior"], "inconclusive", [GAP], head_sha=head)
-                fid, before, refs = f"{cards['code']}#1", self.state(), _git(repo, "branch", "--list")
+                fid = f"{cards['code']}#1"
                 out = self.retry(fid)
-                if ok:
-                    self.assert_built(out, fid)
-                    self.assertEqual((out["branch_seeded"], _git(repo, "rev-parse", out["branch_name"])), (True, head))
-                else:
-                    self.assert_refused(out, "`change_id` is malformed or is not", before)
-                    self.assertEqual(_git(repo, "branch", "--list"), refs)
+                self.assert_built(out, fid)
+                self.assertEqual((out["branch_seeded"], _git(repo, "rev-parse", out["branch_name"])), (True, head))
 
     def test_finding_retry_binding_local_work_continues_the_reviewed_branch(self):
         with self.factory(publish_policy="ask") as home:
@@ -735,12 +828,9 @@ class TestFindingRetryLimits(FindingRetryCase):
             self.assertEqual(self.state()[0] - before[0], {out["retry_limit"]["assessment_task_id"]})
 
     def next_round(self, build_id: str, **findings: Any) -> list[str]:
-        """Verify ``build_id`` and report ``findings``: their ids. Every earlier Card gets an older creation second, so
-        the board order of the rounds is their creation order."""
-        self.edit("UPDATE tasks SET created_at = created_at - 10")
+        """Verify in creation order. The receipt and the board share a rowid even within one second."""
         cards = self.verify(build_id)
         self.reviewed(cards, **findings)
-        self.edit("UPDATE tasks SET created_at = created_at - 10")
         return [f"{cards[name]}#{n}" for name, found in findings.items() for n, f in enumerate(found, start=1)
                 if f is not GAP]
 
@@ -842,18 +932,26 @@ class TestSelectedRetryBase(unittest.TestCase):
                 self.assertIn("`acme/svc#7` is already open against `main`", case.assert_built(retry, finding))
 
     def reviewed_change(self, case: FindingRetryCase, row: Any = None, **build: Any) -> tuple[str, str]:
-        """``(Build Card id, selectable finding id)`` of a Change built and reviewed while the default was `main`, its
-        ``spawn_build`` row recorded with the fields of ``row`` instead (an older or damaged Trail, whose round names no
-        base either)."""
+        """A reviewed Change. Vary the attempt's base, or add an unrelated Trail row that cannot decide it."""
+        from factonio.ledger.builds import admit
         from factonio.trail import record_transition
 
-        changed = row or {}
+        def start(events: Any, **kw: Any) -> Any:
+            if row and "base_branch" in row.get("evidence", {}):
+                kw["facts"] = dict(kw["facts"], base=row["evidence"]["base_branch"])
+            return admit(events, **kw)
 
-        def write(decision: str, **kw: Any) -> Any:
-            return record_transition(decision, **{**kw, **changed, "evidence": {**kw["evidence"], **changed.get("evidence", {})}})
+        from tests._repeat_fixtures import _complete as handoff
 
-        with mock.patch("factonio.orchestrator.build.record_transition", side_effect=write):
+        def complete(card_id: str, data: dict[str, Any]) -> None:
+            handoff(card_id, dict(data, base_branch=case.live_base))
+
+        with mock.patch("factonio.orchestrator.build_delivery.admit", side_effect=start), \
+                mock.patch(__name__ + "._complete", side_effect=complete):
             build_id = case.build(**build)
+        if row:
+            record_transition("spawn_build", **{**dict(workstream=WS, repo_slug=REPO, card_id=build_id,
+                              phase="build", why="x", result="spawned", evidence={}), **row})
         with mock.patch("factonio.orchestrator.verify_identity.REVIEWED_BASE", "unknown") if row else contextlib.nullcontext():
             cards = case.verify(build_id)
         case.reviewed(cards, code=[CODE])
@@ -947,15 +1045,14 @@ class TestSelectedRetryBase(unittest.TestCase):
     def land_parent(self, base: Optional[str], *, repo: str = REPO, child: int = 7) -> None:
         """Record the landing of Change #5 that left ``child`` on ``base`` (``None``: not read back)."""
         from factonio.repos.child_protection import branch_kept
-        from factonio.repos.publish_merge import record_land
+        from tests._landing import landing
 
         moved = {"change_id": child, "outcome": "retargeted", "base_branch": base, "reason": "confirmed"}
         protection = {"branch_action": "kept", "reason": "x", "discovery": "complete",
                       "children": [moved if base else branch_kept(child, "its result could not be read")]}
-        self.assertIsNotNone(record_land(
-            repo, 5, {"merged": True, "repo": repo, "head_sha": "d" * 40, "child_protection": protection},
-            expected_head_sha="d" * 40, method="squash", delete_branch=True, allow_patch_continuity=False,
-            allow_stacked_merge=False, workstream="another-stream", card_id="", actor="orchestrator"))
+        self.assertIsNotNone(landing(repo_slug=repo, workstream="another-stream", evidence={
+            "change_id": 5, "repo": repo, "head_sha": "d" * 40, "child_protection": protection,
+            "expected_head_sha": "d" * 40, "method": "squash", "delete_branch": True}))
 
     def test_a_landed_stack_parent_never_leaves_the_retry_on_its_branch(self):
         case = self.case()
@@ -977,12 +1074,12 @@ class TestSelectedRetryBase(unittest.TestCase):
                 self.assertNotIn("feat/parent", body)
 
     def test_a_restack_after_the_review_never_leaves_the_retry_on_the_old_parent(self):
-        from factonio.repos.restack import _record_restack
+        from tests._repo_fixtures import seed_move
 
         case = self.case()
         with case.factory(), self.forge("main", OTHER_HEAD):
             _, finding = self.reviewed_change(case, base_branch="feat/parent", stack_parent_change_id=5)
-            _record_restack({"ok": True, "pr_number": 7, "old_head_sha": HEAD, "new_head_sha": OTHER_HEAD, "retargeted": True,
+            seed_move({"ok": True, "pr_number": 7, "old_head_sha": HEAD, "new_head_sha": OTHER_HEAD, "retargeted": True,
                              "old_base_branch": "feat/parent", "target_base": "main", "verdict_continuous": True},
                             repo_slug="acme-svc", workstream=None, card_id=None, actor=None)
             self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
@@ -1055,7 +1152,7 @@ class TestSelectedRetryBase(unittest.TestCase):
         with self.restacked(case, "feat/parent", timeout=True) as (finding, head, row):
             ev = row["evidence"]
             self.assertEqual((row["result"], ev["old_base_branch"], ev["target_base"], ev["retargeted"], ev["pushed"]),
-                             ("error", "feat/parent", "main", False, True))
+                             ("pending", "feat/parent", "main", False, True))
             with self.forge("main", ev["new_head_sha"]) as read:
                 self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
                 read.assert_called_once()
@@ -1068,7 +1165,6 @@ class TestSelectedRetryBase(unittest.TestCase):
             read.assert_not_called()
 
     def test_every_base_decision_naming_another_base_asks_the_forge_however_it_ended(self):
-        from factonio.trail import record_transition
         from factonio.verification.review_correction import BASE_DECISIONS
 
         change = {"pr_number": 7, "change_id": 7}
@@ -1083,11 +1179,30 @@ class TestSelectedRetryBase(unittest.TestCase):
         case = self.case()
         for decision in BASE_DECISIONS:
             with self.subTest(decision), case.factory():
-                build, finding = self.reviewed_change(case)
-                own = {"workstream": WS, "card_id": build} if decision == "spawn_build" else {"workstream": "another-stream"}
-                self.assertIsNotNone(record_transition(
-                    decision, repo_slug="acme-svc", phase="gate", why="x", result="failed", **own,
-                    evidence={"unit": "u1", "head_sha": OTHER_HEAD, **shapes.get(decision, {**change, "base_branch": "release"})}))
+                variant = {"evidence": {"base_branch": "release"}} if decision == "spawn_build" else None
+                build, finding = self.reviewed_change(case, variant)
+                own = {"workstream": "another-stream"}
+                evidence = {"unit": "u1", "head_sha": OTHER_HEAD, **shapes.get(decision, {**change, "base_branch": "release"})}
+                if decision in ("restack_change", "rebase_change"):
+                    from tests._repo_fixtures import seed_move
+                    row = seed_move(dict(evidence, ok=False), repo_slug="acme-svc", kind=decision.removesuffix("_change"), **own)
+                elif decision == "merge_only_request":
+                    from factonio import ledger
+                    facts = dict(evidence, slug="acme-svc", card_id=build, repository=REPO)
+                    request = ledger.New("decision.asked", "orchestrator", dict(kind="merge_only", facts=facts,
+                                         question="Another Build?", why="At cap", options=[], recommended="decline",
+                                         blocks=REPO, digest="d" * 64, session="", repo="acme-svc"))
+                    row = ledger.append(own["workstream"], lambda _, event=request: [event])[0].id
+                elif decision == "publish_change":
+                    from tests._publication import publication
+                    row = publication(repo_slug="acme-svc", evidence=evidence, result="error", **own)
+                elif decision == "land_change":
+                    from tests._landing import landing
+                    row = landing(repo_slug="acme-svc", evidence=evidence, result="refused", **own)
+                else:
+                    from factonio import ledger
+                    row = next(e.id for e in ledger.read(WS) if e.type == "attempt.started" and e.data["base"] == "release")
+                self.assertIsNotNone(row)
                 with self.forge():
                     self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
                 with self.forge("main") as read:
@@ -1108,16 +1223,15 @@ class TestSelectedRetryBase(unittest.TestCase):
                 read.assert_not_called()
 
     def test_a_change_retargeted_and_then_verified_continues_on_its_new_base(self):
-        from factonio.trail import record_transition
 
         case, stacked = self.case(), {"base_branch": "feat/parent", "stack_parent_change_id": 5}
         for name, build, base in (("the default moved with the Change", {}, "release"), ("the parent landed", stacked, "main")):
             with self.subTest(name), case.factory():
                 build_id = case.build(**build)
                 _set_repo_field("acme-svc", default_branch=base)
-                record_transition("mechanical_verify", workstream=WS, repo_slug="acme-svc", phase="verify", card_id=build_id,
-                                  why="x", result="pass", evidence={"repo": REPO, "pr_number": 7, "head_sha": HEAD,
-                                                                     "base_branch": base, "unit": "u1"})
+                from tests._repo_fixtures import seed_checks
+                seed_checks(WS, {"status": "pass", "repo": REPO, "pr_number": 7, "head_sha": HEAD,
+                                 "base_branch": base, "unit": "u1"}, card_id=build_id, repo_slug="acme-svc")
                 cards = case.verify(build_id)
                 case.reviewed(cards, code=[CODE])
                 finding = f"{cards['code']}#1"
@@ -1166,7 +1280,10 @@ class TestSelectedRetryBase(unittest.TestCase):
             "no base": {"evidence": {"base_branch": None}},
         }.items():
             with self.subTest(name), case.factory():
+                # An unrelated Trail row cannot unset a known base. A conflicting
+                # move still requires live evidence at the reviewed head.
                 _, finding = self.reviewed_change(case, row)
+                self.land_parent("release")
                 for answer in ((None,), ("main", OTHER_HEAD), ("a b",)):
                     with self.forge(*answer):
                         for options in ({}, {"base_branch": "main"}):  # not even the caller naming the default
@@ -1199,13 +1316,14 @@ class TestSelectedRetryBase(unittest.TestCase):
             self.assertEqual(again["task_id"], build, again)
             self.assertEqual(case.retry(finding)["base_branch"], "main")
 
-    def test_a_replay_of_a_card_without_a_base_is_refused(self):
+    def test_replay_needs_the_recorded_base_not_a_card_stamp(self):
         case = self.case()
         with case.factory():
             _, finding = self.reviewed_change(case)
             out = case.retry(finding, idempotency_key="k")
-            case.edit("UPDATE tasks SET body = replace(body, '- Default branch: `main`', '') WHERE id = ?", out["task_id"])
-            self.assert_unspent(case, "records no base branch", finding, idempotency_key="k")
+            case.edit("UPDATE tasks SET body = '' WHERE id = ?", out["task_id"])
+            again = case.retry(finding, idempotency_key="k")
+            self.assertEqual((again["task_id"], again["base_branch"]), (out["task_id"], "main"))
 
 
 if __name__ == "__main__":

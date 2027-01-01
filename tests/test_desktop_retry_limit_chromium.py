@@ -117,6 +117,35 @@ class TestRetryHeadLineInChromium(unittest.TestCase):
 class TestRetryLimitSceneInboxLinks(unittest.TestCase):
     """Every Retry inbox item of every `retry-limit-<name>` scene opens the Unit of its own Case (#616)."""
 
+    def test_the_owner_sees_why_one_more_build_is_missing_and_can_choose_an_amendment(self):
+        def run(mod: Any, page: Any, base: str) -> dict[str, Any]:
+            page.goto(f"{base}/__harness/dashboard.html?scene=retry-limit-disabled")
+            return page.evaluate(r"""(async () => {
+              const card = () => document.querySelector('.fc2-question');
+              const wait = async check => {
+                for (let i = 0; i < 100; ++i) { if (check()) return; await new Promise(r => setTimeout(r, 25)); }
+                throw Error(document.body.innerText);
+              };
+              await wait(() => card()?.querySelector('[data-action="open-confirm"]'));
+              const why = card().innerText;
+              const buttons = [...card().querySelectorAll('[data-action="open-confirm"]')];
+              const labels = buttons.map(b => b.textContent.trim());
+              buttons[0].click();
+              await wait(() => card()?.querySelector('textarea'));
+              const form = card().innerText;
+              card().querySelector('[data-action="confirm"]').click();
+              await wait(() => document.body.innerText.includes('You chose a different approach.'));
+              return { why, labels, form, result: document.body.innerText,
+                posts: window.__harnessRequests.filter(r => r.path === '/v2/decide').map(r => r.body) };
+            })()""")
+
+        seen = _probe("real", run)
+        self.assertIn("One more Build is not offered: the assessment lists no complete fix inventory.", seen["why"])
+        self.assertEqual(seen["labels"], ["Try another approach", "Change the request", "Fix the check"])
+        self.assertIn("Note (optional)", seen["form"])
+        self.assertIn("You chose a different approach. No Build starts until its amendment is done.", seen["result"])
+        self.assertEqual([body["option"] for body in seen["posts"]], ["different_approach"])
+
     def test_each_retry_item_names_a_unit_of_its_scene_in_the_same_case(self):
         from tests.test_desktop_plugin import _HAS_NODE, _shim_probe
         if not _HAS_NODE:
@@ -129,17 +158,27 @@ class TestRetryLimitSceneInboxLinks(unittest.TestCase):
             units = {(p.rsplit("/", 1)[1], u["key"]): u for p, (model, payload) in v2.items()
                      if p.startswith(f"{scene} ") and model == "WorkstreamDetailResponse" for u in payload["units"]}
             for item in v2[f"{scene} /v2/inbox?scope=session"][1]["items"]:
-                if item["kind"] != "retry_limit_decision":
-                    continue
+                self.assertIn(item["kind"], ("decision", "retry_assessment"))
                 unit = units.get((item["workstream"], item["unit_key"]))
                 self.assertIsNotNone(unit, (scene, item["id"], item["unit_key"]))
                 assert unit is not None
                 if item["needs_you"]:  # Case 2: the owner decides on the Unit that needs this item
-                    self.assertEqual((unit["need"] or {}).get("item_id"), item["id"], (scene, item["unit_key"]))
+                    self.assertEqual(item["kind"], "decision")
+                    self.assertEqual(unit["need"], {"item_id": item["id"], "kind": "decision"})
+                    self.assertEqual(unit["retry_limit"]["state"], "owner_decision")
+                    self.assertNotIn("decide", [a["kind"] for a in unit["actions"]])
+                    options = item["intervention"]["options"]
+                    self.assertEqual([o["id"] for o in options if o["recommended"]], [unit["retry_limit"]["assessment"]["outcome"]])
+                    self.assertEqual([a["pins"]["option"] for a in item["actions"]], [o["id"] for o in options])
+                    for action in item["actions"]:
+                        self.assertEqual((action["kind"], action["endpoint"], action["enabled"]), ("decide", "/v2/decide", True))
+                        self.assertEqual(set(action["pins"]), {"stream", "question", "option", "digest"})
+                        self.assertEqual(action["pins"]["stream"], item["workstream"])
                 else:  # Case 1: the running assessment's Unit
+                    self.assertEqual((item["kind"], item["lane"], item["actions"]), ("retry_assessment", "handled", []))
                     self.assertEqual((unit["need"], unit["retry_limit"]["state"]), (None, "assessment"), (scene, item["unit_key"]))
                 checked += 1
-        self.assertGreaterEqual(checked, 2)
+        self.assertEqual(checked, 6)
 
 
 if __name__ == "__main__":

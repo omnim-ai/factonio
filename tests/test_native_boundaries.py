@@ -68,8 +68,6 @@ ROUTING_HELPERS = ("_session_env", "_notifier_profile", "_subscriptions")
 OUTSIDE = re.compile(rf"{ROUTING.pattern}|\b(?:{'|'.join(ROUTING_HELPERS)})\b")
 # Reads that are not routing: what each function may spell, and why it keeps its own access.
 ROUTING_READERS = {
-    "src/factonio/entrypoints/agent_tools.py": {
-        "_session_reader": {"session_context", "get_session_env"}},  # consent: a failed read blocks, routing swallows it
     "src/factonio/config/config/workers.py": {
         "_current_profile_name": {"current_profile_name"}},  # worker detection: no name is "", not the notifier default
     "src/factonio/metrics/card_scope.py": {
@@ -89,12 +87,6 @@ SETTINGS_READERS = {
         "_read_aux_slot": {"active_config_reader"}},  # read once per batch of slots; either failure falls back
     ROUTING_OWNER: {  # its own import: foundation sits below config, and a failure here leaves notifications on
         "_auto_subscribe_enabled": {"hermes_cli.config", "load_config_readonly"}},
-    CONSENT: {  # the shared reader, but its own answer: whatever cannot be read refuses
-        "_approvals_off": {"active_config_reader"}, "_session_reader": {"_session_reader"},
-        "_yolo_active": {"session_finite", "unattended_turn", "tools.approval", "is_current_session_yolo_enabled"},
-        "_unattended_session": {"_session_reader", "session_finite", "finite_turn_required"},
-        "_interactive_human": {"_session_reader", "tools.approval_context", "is_local_interactive_session",
-                               "is_viewer_turn_with_approver"}},
 }
 # `guarded_resume` keys its source fingerprints by module name.
 MODULE_NAME_KEYS = {"src/factonio/orchestrator/guarded_resume.py": "hermes_cli.kanban_db_connect"}
@@ -627,7 +619,7 @@ class TestTransactionOwner(unittest.TestCase):
 
 
 class TestRoutingOwner(unittest.TestCase):
-    CALLER = "src/factonio/orchestrator/retry_wake.py"
+    CALLER = "src/factonio/orchestrator/driver.py"
 
     def flagged(self, path: str, source: str) -> list[str]:
         return _flagged(_routing_violations, path, source)
@@ -664,14 +656,10 @@ class TestRoutingOwner(unittest.TestCase):
                     extra = f"def {name}():\n    from hermes_cli.kanban_db_notify import list_notify_subs"
                     self.assertEqual(self.flagged(path, extra), [path], "another fact")
 
-    def test_routing_consent_reader_takes_only_get_session_env_from_the_session_context(self) -> None:
-        path, approved = CONSENT, CONSENT_IN_BOUND[0]
-        for reader in ROUTING_READERS[path]:
-            for body, found in [*((body, []) for body in CONSENT_IN_BOUND),
-                                *((prefix + body, [path]) for body in CONSENT_OUT_OF_BOUND for prefix in ("", approved + "\n"))]:
-                with self.subTest(reader=reader, body=body):
-                    # A star import is legal only in a module, but the scan parses it anywhere.
-                    self.assertEqual(self.flagged(path, f"def {reader}():\n" + textwrap.indent(body, "    ")), found)
+    def test_routing_consent_reader_cannot_read_the_session_context(self) -> None:
+        for body in (*CONSENT_IN_BOUND, *CONSENT_OUT_OF_BOUND):
+            with self.subTest(body=body):
+                self.assertEqual(self.flagged(CONSENT, "def read():\n" + textwrap.indent(body, "    ")), [CONSENT])
 
     def test_routing_helpers_are_reached_only_by_their_owner(self) -> None:
         for path in (self.CALLER, "src/factonio/x.py", *ROUTING_READERS):
@@ -682,7 +670,7 @@ class TestRoutingOwner(unittest.TestCase):
 
 
 class TestRoutingWakeReads(unittest.TestCase):
-    """The order in which the wake reads a driver's facts, on a real board (`retry_wake._driver_key`)."""
+    """The order in which the wake reads a driver's facts, on a real board (`driver._driver_key`)."""
 
     @contextlib.contextmanager
     def driver(self) -> Iterator[tuple[str, list[str]]]:
@@ -690,10 +678,10 @@ class TestRoutingWakeReads(unittest.TestCase):
         from hermes_cli import kanban_db, kanban_db_notify, profiles
         from hermes_cli.kanban_db_connect import connect_closing
 
-        from factonio.orchestrator import retry_wake
+        from factonio.orchestrator import driver
 
         events: list[str] = []
-        list_subs, open_board = kanban_db_notify.list_notify_subs, retry_wake.open_kanban_ro
+        list_subs, open_board = kanban_db_notify.list_notify_subs, driver.open_kanban_ro
 
         def opened(*args: Any, **kwargs: Any) -> Any:
             events.append("open")
@@ -716,37 +704,37 @@ class TestRoutingWakeReads(unittest.TestCase):
                 card = str(kanban_db.create_task(conn, title="[define] Pin", session_id="driver"))
                 kanban_db_notify.add_notify_sub(conn, task_id=card, platform="tui", chat_id="driver",
                                                 notifier_profile="default")
-            with mock.patch.object(retry_wake, "open_kanban_ro", opened), \
+            with mock.patch.object(driver, "open_kanban_ro", opened), \
                     mock.patch.object(kanban_db_notify, "list_notify_subs", listed), \
                     mock.patch.object(profiles, "current_profile_name", profile):
                 yield card, events
 
     def test_routing_wake_reads_subscriptions_then_closes_then_the_profile(self) -> None:
-        from factonio.orchestrator import retry_wake
+        from factonio.orchestrator import driver
 
         with self.driver() as (card, events):
-            self.assertEqual(retry_wake._driver_key(card), "driver")
+            self.assertEqual(driver._driver_key(card), "driver")
             self.assertEqual(events, ["open", "subscriptions", "profile or default"])
             events.clear()
-            self.assertIsNone(retry_wake._driver_key("t_missing"))
+            self.assertIsNone(driver._driver_key("t_missing"))
             self.assertEqual(events, ["open", "subscriptions"], "no Card, no profile read")
 
     def test_routing_wake_on_an_unsupported_host_opens_no_board(self) -> None:
         import hermes_cli
 
-        from factonio.orchestrator import retry_wake
+        from factonio.orchestrator import driver
 
         for module in ("hermes_cli.kanban_db_notify", "hermes_cli.profiles"):
             with self.subTest(module), self.driver() as (card, events), mock.patch.dict(sys.modules, {module: None}), \
                     mock.patch.object(hermes_cli, module.rpartition(".")[2]):
                 delattr(hermes_cli, module.rpartition(".")[2])
                 with self.assertRaises(ImportError):
-                    retry_wake._driver_key(card)
+                    driver._driver_key(card)
                 self.assertEqual(events, [])
 
 
 class TestSettingsOwner(unittest.TestCase):
-    CALLER = "src/factonio/orchestrator/retry_wake.py"
+    CALLER = "src/factonio/orchestrator/driver.py"
 
     def flagged(self, path: str, source: str) -> list[str]:
         return _flagged(_settings_violations, path, source)
@@ -776,8 +764,7 @@ class TestSettingsOwner(unittest.TestCase):
                     function = next(node for node in _parse(source).body if getattr(node, "name", "") == name)
                     spelled = {found for _, text in _settings_reach(function) for found in _names(SETTINGS_OUTSIDE, text)}
                     self.assertEqual(spelled, allowed, "a stale or missing exception")
-                    if allowed != {name}:  # what `_session_reader` reads is for the routing rule
-                        self.assertEqual(self.flagged(path, source.replace(f"def {name}(", "def renamed(")), [path])
+                    self.assertEqual(self.flagged(path, source.replace(f"def {name}(", "def renamed(")), [path])
                     for extra in ("from hermes_cli.config import save_config", "from tools.approval import approve_session"):
                         self.assertEqual(self.flagged(path, f"def {name}():\n    {extra}"), [path], "another fact")
 
@@ -787,7 +774,6 @@ class TestSettingsReads(unittest.TestCase):
 
     def test_settings_one_failed_read_is_answered_by_each_reader(self) -> None:
         from factonio.config.config import load_settings
-        from factonio.entrypoints.agent_tools import _approvals_off
         from factonio.foundation.kanban_subscribe import _auto_subscribe_enabled
 
         def rigor() -> str:
@@ -801,31 +787,27 @@ class TestSettingsReads(unittest.TestCase):
                   "kanban": {"auto_subscribe_on_create": False}}
         with suite.homes(json.dumps(active), pins._settings_yaml(default_rigor="root")):
             for name, fault, expected in (
-                    ("readable", contextlib.nullcontext(), ("active", False, False)),
-                    ("unreadable", mock.patch(suite.READER, side_effect=OSError("unreadable")), ("root", True, True)),
-                    ("empty", mock.patch(suite.READER, return_value=None), ("root", True, True)),
-                    ("no reader", mock.patch.dict(sys.modules, {"hermes_cli.config": None}), ("no reader", True, True)),
-                    ("readable again", contextlib.nullcontext(), ("active", False, False))):
+                    ("readable", contextlib.nullcontext(), ("active", False)),
+                    ("unreadable", mock.patch(suite.READER, side_effect=OSError("unreadable")), ("root", True)),
+                    ("empty", mock.patch(suite.READER, return_value=None), ("root", True)),
+                    ("no reader", mock.patch.dict(sys.modules, {"hermes_cli.config": None}), ("no reader", True)),
+                    ("readable again", contextlib.nullcontext(), ("active", False))):
                 with self.subTest(name), fault:
-                    self.assertEqual((rigor(), _auto_subscribe_enabled(), _approvals_off()), expected,
-                                     "(settings, notifications on, approvals off)")
+                    self.assertEqual((rigor(), _auto_subscribe_enabled()), expected, "(settings, notifications on)")
 
-    def test_settings_a_session_that_can_be_notified_is_no_human_to_ask(self) -> None:
-        from factonio.entrypoints import agent_tools
+    def test_settings_notification_routing_is_independent_of_interactivity(self) -> None:
         from factonio.foundation.kanban_subscribe import resolve_calling_session_id
 
         quiet = dict.fromkeys(("HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK"), "")
         with pins.isolated_hermes_home(), mock.patch.dict("os.environ", {**quiet, "HERMES_SESSION_KEY": "driver"}):
-            self.assertEqual((resolve_calling_session_id(), agent_tools._interactive_human()), ("driver", False))
+            self.assertEqual(resolve_calling_session_id(), "driver")
             with mock.patch.dict("os.environ", {"HERMES_INTERACTIVE": "1"}):
-                self.assertIs(agent_tools._interactive_human(), True)
+                self.assertEqual(resolve_calling_session_id(), "driver")
                 with mock.patch("gateway.session_context.get_session_env", side_effect=RuntimeError("host")):
-                    self.assertEqual((resolve_calling_session_id(), agent_tools._interactive_human()), (None, False))
-                    with self.assertRaises(RuntimeError):
-                        agent_tools._unattended_session()
+                    self.assertIsNone(resolve_calling_session_id())
 
 
-RERUN, ANSWER = "src/factonio/orchestrator/specialist_rerun.py", "src/factonio/orchestrator/worker_answer.py"
+RERUN, ANSWER = "src/factonio/orchestrator/specialist_rerun.py", "src/factonio/orchestrator/worker_questions.py"
 COUNTED = (ADAPTER, RERUN, ANSWER, *SETTINGS_READERS)
 
 
@@ -880,9 +862,10 @@ _unchanged_imports = cache(_host_imports)  # each control changes one or two fil
 
 
 def _inspected() -> dict[str, str]:
-    """``{path: source}`` of the tracked Python files Hermes's validator reads: none of a test or a hidden directory."""
-    listed = subprocess.run(["git", "ls-files", "-z", "--", "*.py"], cwd=ROOT, capture_output=True, text=True, check=True)
-    paths = [PurePosixPath(name) for name in listed.stdout.split("\0") if name]
+    """Inspect the working tree, including new modules and excluding unstaged deletions."""
+    listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z", "--", "*.py"],
+                            cwd=ROOT, capture_output=True, text=True, check=True)
+    paths = [PurePosixPath(name) for name in listed.stdout.split("\0") if name and (ROOT / name).is_file()]
     return {str(path): (ROOT / path).read_text(encoding="utf-8") for path in paths
             if not any(part == "tests" or part.startswith(".") for part in path.parts[:-1])}
 

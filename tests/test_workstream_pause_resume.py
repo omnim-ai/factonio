@@ -91,14 +91,6 @@ def _git(repo: Any, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
 
-def _spawn_row(ctx: dict[str, Any], **evidence: Any) -> None:
-    from factonio import trail
-
-    trail.record_transition("spawn_verify", workstream=WS, repo_slug=ctx["entry"]["slug"], phase="verify",
-                            why="round", result="spawned", evidence={"branch": "feat", "head_sha": ctx["head"],
-                                                                     **evidence})
-
-
 def _done(*cards: str) -> None:
     from hermes_cli import kanban_db as kb
 
@@ -130,7 +122,7 @@ class TestReleaseOnlyWithTheHold(unittest.TestCase):
             second = _cli("resume", WS)
             self.assertEqual((second["rc"], second["ok"], second["already_resumed"]), (0, True, False))
             self.assertEqual((_status(ctx["stopped"]), _status(ctx["queued"]), _open_holds()), ("ready", "ready", []))
-            self.assertEqual(len(_rows("resume_workstream")), 1)
+            self.assertEqual(len(_rows("resume")), 1)
 
     def test_the_pause_output_and_the_cli_guide_state_the_external_unblock_limit(self):
         from factonio.entrypoints.commands import handle_cli, setup_parser
@@ -347,7 +339,7 @@ class TestTheHoldMarksAFinishedResume(unittest.TestCase):
             with _commit_denied():
                 res = _cli("resume", WS)
             self.assertEqual((res["rc"], res["ok"], res["blocked_by"]), (1, False, "state_unknown"))
-            self.assertEqual((_open_holds(), _rows("resume_workstream"), _verify_cards()), ([], [], []))
+            self.assertEqual((_open_holds(), _rows("resume"), _verify_cards()), ([], [], []))
 
     def test_a_hold_archived_after_an_interrupted_resume_keeps_it_unfinished(self):
         from hermes_cli import kanban_db as kb
@@ -363,7 +355,7 @@ class TestTheHoldMarksAFinishedResume(unittest.TestCase):
             res = _cli("resume", WS)
             self.assertEqual((res["ok"], res["already_resumed"]), (True, False), res)
             self.assertEqual(_lanes(), [("[verify:behavior]", "ready"), ("[verify:code]", "ready")])
-            self.assertEqual((_open_holds(), len(_rows("resume_workstream")), _paused_status()), ([], 1, False))
+            self.assertEqual((_open_holds(), len(_rows("resume")), _paused_status()), ([], 1, False))
 
 
 class TestResumeVerifiesTheRecordedCommit(unittest.TestCase):
@@ -420,9 +412,7 @@ class TestTargetsFromStructuredFacts(unittest.TestCase):
                                                                      "`acme/svc#42`\n")
                 kb.claim_task(conn, build)
             _cli("pause", WS)
-            with _board() as conn:
-                kb.complete_task(conn, build, result="ok", summary="ok", force=True,
-                                 metadata={"repo": entry["repo"], "branch": "feat", "base_branch": "main"})
+            _finish_build(build, entry, "feat", head)
             res = _cli("resume", WS)
             self.assertEqual((res["rc"], res["ok"]), (0, True), res)
             [row] = _rows("spawn_verify")
@@ -434,17 +424,19 @@ class TestTargetsFromStructuredFacts(unittest.TestCase):
         with isolated_hermes_home(stores=True):
             with _board() as conn:
                 build = _create(conn, "[build] no target")
+                from tests._repo_fixtures import seed_build
+                seed_build(WS, build, None, repository="acme/sample", created=1, seq=1)
                 kb.claim_task(conn, build)
             _cli("pause", WS)
             _done(build)
             res = _cli("resume", WS)
             self.assertEqual((res["rc"], res["blocked_by"]), (1, "state_unknown"))
             self.assertIn(f"build {build} recorded no target", res["error"])
-            self.assertEqual((_rows("resume_workstream"), _paused_status()), ([], True))
+            self.assertEqual((_rows("resume"), _paused_status()), ([], True))
 
     def test_an_unscoped_restack_of_the_same_change_moves_the_recorded_head(self):
         from factonio.orchestrator import pause_resume as R
-        from factonio.repos.restack import _record_restack
+        from tests._repo_fixtures import seed_move
 
         with isolated_hermes_home(stores=True):
             with _board() as conn:
@@ -454,8 +446,11 @@ class TestTargetsFromStructuredFacts(unittest.TestCase):
 
                 kb.complete_task(conn, build, result="ok", summary="done", force=True,
                                  metadata={"repo": "acme/sample", "pr_number": 42, "head_sha": SHA_A})
-            _record_restack({"ok": True, "pr_number": 42, "new_head_sha": SHA_B, "dry_run": False, "pushed": True},
-                            repo_slug="acme/sample", workstream=None, card_id=None, actor="cli")
+            from tests._repo_fixtures import seed_build
+            seed_build(WS, build, "abc", repository="acme/sample", created=1, seq=1,
+                       handoff={"pr_number": 42, "head_sha": SHA_A})
+            seed_move({"repo": "acme/sample", "pr_number": 42, "old_head_sha": SHA_A, "new_head_sha": SHA_B, "pushed": True},
+                      repo_slug="acme-sample", workstream=None, actor="cli")
             with _board() as conn:
                 plan = R._plan(conn, WS, "d_x", None)
             self.assertEqual([(s["card_id"], s["pr_number"], s["head_sha"]) for s in plan["start"]],
@@ -478,16 +473,17 @@ class TestEveryVerifyCardIsInvalidated(unittest.TestCase):
 
 
 class TestRoundAccounting(unittest.TestCase):
-    """Finding 22: completed rounds are read from canonical and legacy evidence, a malformed roster never counts,
-    and a partial round's finished lane is retired so no lane keeps two unarchived Cards."""
+    """Only a complete recorded round counts. Retire both lanes when replacing a partial round."""
 
-    def test_a_completed_legacy_round_is_not_rerun(self):
+    def test_a_completed_recorded_round_is_not_rerun(self):
         with _paused() as ctx:
             with _board() as conn:
                 code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
                 behavior = _create(conn, "[verify:behavior] feat", skill="factonio:verify-behavior")
+            from tests._repo_fixtures import seed_review
+            seed_review(WS, {"code": code, "behavior": behavior}, repository=ctx["entry"]["repo"],
+                        head=ctx["head"], branch="feat", build=ctx["build"], verdicts={"code": "pass", "behavior": "pass"})
             _done(code, behavior)
-            _spawn_row(ctx, verify_diff_task_id=code, verify_blackbox_task_id=behavior)
             res = _cli("resume", WS)
             self.assertEqual((res["ok"], res["started"]), (True, []), res)
             self.assertEqual(_lanes(), [("[verify:behavior]", "done"), ("[verify:code]", "done")])
@@ -497,8 +493,10 @@ class TestRoundAccounting(unittest.TestCase):
             with _board() as conn:
                 code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
                 behavior = _create(conn, "[verify:behavior] feat", skill="factonio:verify-behavior")
+            from tests._repo_fixtures import seed_review
+            seed_review(WS, {"code": code, "behavior": behavior}, repository=ctx["entry"]["repo"],
+                        head=ctx["head"], branch="feat", build=ctx["build"], verdicts={"code": "pass"})
             _done(code)
-            _spawn_row(ctx, verify_code_task_id=code, verify_behavior_task_id=behavior)
             res = _cli("resume", WS)
             self.assertTrue(res["ok"], res)
             self.assertEqual((_status(code), _status(behavior)), ("archived", "archived"))
@@ -506,10 +504,12 @@ class TestRoundAccounting(unittest.TestCase):
 
     def test_a_malformed_high_rigor_roster_never_counts_as_completed(self):
         with _paused() as ctx:
-            with _board() as conn:
-                code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
-            _done(code)
-            _spawn_row(ctx, rigor="high", panel_lanes=[], verify_code_task_id=code, verify_behavior_task_id=code)
+            from factonio.ledger import LedgerUnavailable
+            from tests._repo_fixtures import seed_review
+
+            with self.assertRaisesRegex(LedgerUnavailable, "panel"):
+                seed_review(WS, {"code": "t_duplicate", "behavior": "t_duplicate"}, repository=ctx["entry"]["repo"],
+                            head=ctx["head"], branch="feat", build=ctx["build"], rigor="high", panel_lanes=[])
             res = _cli("resume", WS)
             self.assertTrue(res["ok"], res)
             self.assertEqual(_lanes(), [("[verify:behavior]", "ready"), ("[verify:code]", "ready")])
@@ -549,7 +549,9 @@ class TestFinalBoardRead(unittest.TestCase):
     def test_a_round_whose_build_was_superseded_is_archived_not_released(self):
         with _paused():
             def newer_build(conn: Any) -> None:
-                _create(conn, "[build] newer attempt")
+                from tests._repo_fixtures import seed_build
+                newer = _create(conn, "[build] newer attempt")
+                seed_build(WS, newer, None, repository="acme/sample", created=2, seq=2)
 
             with self._around_finish(newer_build):
                 res = _cli("resume", WS)
@@ -576,6 +578,9 @@ class TestFinalPlanUnknown(unittest.TestCase):
                 for card in (build, late):
                     assert kb.claim_task(conn, card)
                 queued = _create(conn, "[define] queued", skill="factonio:define")
+                seq, created = conn.execute("SELECT rowid, created_at FROM tasks WHERE id=?", (late,)).fetchone()
+            from tests._repo_fixtures import seed_build
+            seed_build(WS, late, "second", repository=entry["repo"], created=created, seq=seq)
             A.pause_workstream(WS)
             _finish_build(build, entry, "feat", head)
             real = R._start
@@ -596,10 +601,12 @@ class TestFinalPlanUnknown(unittest.TestCase):
             self.assertEqual((_status(queued), len(_open_holds()), _paused_status(), _dispatch(3)),
                              ("todo", 1, True, []))
             self.assertEqual(_lanes(), [("[verify:behavior]", "todo"), ("[verify:code]", "todo")])
-            late_head = _branch(repo, "gone", "g.txt")  # the evidence is repaired: the branch resolves
+            late_head = _branch(repo, "gone", "g.txt")
+            seed_build(WS, late, "second", repository=entry["repo"], created=created, seq=seq,
+                       handoff={"branch": "gone", "head_sha": late_head})
             second = _cli("resume", WS)
             self.assertEqual((second["rc"], second["ok"], second["paused"]), (0, True, False), second)
-            self.assertEqual((_status(queued), _open_holds(), len(_rows("resume_workstream"))), ("ready", [], 1))
+            self.assertEqual((_status(queued), _open_holds(), len(_rows("resume"))), ("ready", [], 1))
             with _board() as conn:  # one round per Build at its own head: no duplicate lane
                 bodies = [(c["title"].split()[0], kb.get_task(conn, c["id"]).body or "") for c in _verify_cards()]
             self.assertEqual(sorted((lane, head in body, late_head in body) for lane, body in bodies), [
@@ -630,7 +637,7 @@ class TestOneIncompleteResult(unittest.TestCase):
                              (1, True, True, "state_unknown"))
             self.assertIn("The behavior Card for build", res["error"])
             self.assertIn("kanban.db locked", res["error"])
-            self.assertEqual([c["phase"] for c in res["started"]], ["verify-code"])
+            self.assertEqual((res["started"], _verify_cards()), ([], []), "a failed pair rolls back together")
 
     def test_an_archive_failure_after_the_row_is_an_incomplete_result(self):
         from hermes_cli import kanban_db as kb
@@ -643,7 +650,7 @@ class TestOneIncompleteResult(unittest.TestCase):
             self.assertEqual((res["rc"], res["ok"], res["paused"], res["resume_incomplete"], res["blocked_by"]),
                              (1, False, True, True, "state_unknown"))
             self.assertIn("archiving the unfinished Verify Cards failed", res["error"])
-            self.assertEqual((_status(earlier), len(_rows("resume_workstream"))), ("ready", 1))
+            self.assertEqual((_status(earlier), len(_rows("resume"))), ("ready", 1))
             self.assertTrue(_cli("resume", WS)["ok"])
 
     def test_a_required_reviewer_that_was_not_created_is_named_with_its_cause(self):
@@ -668,7 +675,6 @@ class TestPendingDecisionsOnTheGoverningBoard(unittest.TestCase):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_boards import create_board
 
-        from factonio import trail
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.orchestrator import pause_actions as A
         from factonio.orchestrator import pause_resume as R
@@ -676,9 +682,10 @@ class TestPendingDecisionsOnTheGoverningBoard(unittest.TestCase):
         with isolated_hermes_home(stores=True):
             create_board("other")
             board = os.path.realpath(resolve_kanban_db_path("other"))
-            trail.record_transition("start_workstream", workstream=WS, phase="build", why="seed", result="spawned",
-                                    evidence={"board": board})
+            self.assertTrue(os.path.isfile(board))
             with _board("other") as conn:
+                from tests.test_workstream_pause import _known
+                _known(WS, conn)
                 asks = kb.create_task(conn, title="[define] asks", assignee="factonio", tenant=WS,
                                       skills=["factonio:define"])
                 kb.create_task(conn, title="[define] queued", assignee="factonio", tenant=WS,
@@ -758,7 +765,7 @@ class TestResumeRecordsFirstAsIntent(unittest.TestCase):
                     first = _cli("resume", WS)
                 self.assertEqual((first["rc"], first["ok"], first["paused"], first["resume_incomplete"]),
                                  (1, False, True, True), first)
-                [row] = _rows("resume_workstream")
+                [row] = _rows("resume")
                 self.assertEqual((row["result"], row["evidence"]["pause_decision_id"]), ("resuming", ctx["decision"]))
                 self.assertFalse({"released", "invalidated", "started", "unblocked"} & set(row["evidence"]))
                 self.assertEqual(sorted(row["evidence"]["intent"]), ["archive", "release", "start", "unblock"])
@@ -771,7 +778,9 @@ class TestResumeRecordsFirstAsIntent(unittest.TestCase):
                 second = _cli("resume", WS)
                 self.assertEqual((second["rc"], second["ok"], second["paused"], second["decision_id"],
                                   second["resume_decision_id"]), (0, True, False, row["id"], row["id"]), second)
-                self.assertEqual(_rows("resume_workstream"), [row])  # the same row, never rewritten
+                self.assertEqual(_rows("resume"), [{**row, "result": "resumed"}])
+                from factonio import ledger
+                self.assertEqual([e.data["result"] for e in ledger.commands(["resume"], [WS])], ["resuming"])
                 self.assertEqual((_paused_status(), pause_snapshot(WS), _status(ctx["queued"])),
                                  (False, None, "ready"))
                 self.assertEqual(sorted(self._linked(row["id"])), sorted(c["card_id"] for c in second["started"]))
@@ -796,7 +805,8 @@ class TestPauseEvidenceListsSentOperations(unittest.TestCase):
                 kb.claim_task(conn, verify)
                 _create(conn, "[define] queued", skill="factonio:define")
             _done(done)
-            trail.log_decision("publish_change", workstream=WS, card_id=done, result="published",
+            from tests._publication import publication
+            publication(workstream=WS, card_id=done, result="published",
                                evidence={"url": "https://example.test/pull/1", "head_sha": SHA_A})
             trail.log_decision("restack_change", workstream=WS, result="continuous",
                                evidence={"change_id": 1, "new_head_sha": SHA_B, "dry_run": True})
@@ -805,7 +815,8 @@ class TestPauseEvidenceListsSentOperations(unittest.TestCase):
                                                            "url": "https://example.test/pull/1", "head_sha": SHA_A}])
             [running] = paused["running"]
             self.assertEqual((running["card_id"], running["branch"], running["head_sha"]), (verify, "feat", SHA_B))
-            trail.log_decision("land_change", workstream=WS, card_id=done, result="queued",
+            from tests._landing import landing
+            landing(workstream=WS, card_id=done, result="queued",
                                evidence={"url": "https://example.test/pull/1"})
             status = workstream_status(workstream=WS)["pause"]
             self.assertEqual([op["kind"] for op in status["forge_operations"]], ["land_change", "publish_change"])
@@ -816,19 +827,19 @@ class TestPauseEvidenceListsSentOperations(unittest.TestCase):
         pause stays in force its sent forge operations stay listed; a finished resume ends the window."""
         from hermes_cli import kanban_db as kb
 
-        from factonio import trail
         from factonio.orchestrator.pause import pause_snapshot
 
         sent = [{"card_id": None, "kind": "publish_change", "url": "https://example.test/pull/7", "head_sha": SHA_B}]
         real = kb.complete_task
         with _paused():
             [hold] = _open_holds()
-            trail.log_decision("publish_change", workstream=WS, result="published",
+            from tests._publication import publication
+            publication(workstream=WS, result="published",
                                evidence={"url": "https://example.test/pull/7", "head_sha": SHA_B})
             with mock.patch.object(kb, "complete_task",
                                    side_effect=lambda c, t, **kw: False if t == hold else real(c, t, **kw)):
                 self.assertTrue(_cli("resume", WS)["resume_incomplete"])
-            self.assertEqual(len(_rows("resume_workstream")), 1)
+            self.assertEqual(len(_rows("resume")), 1)
             self.assertEqual((pause_snapshot(WS) or {}).get("forge_operations"), sent)
             self.assertEqual(_cli("pause", WS)["forge_operations"], sent)
             self.assertTrue(_cli("resume", WS)["ok"])

@@ -91,44 +91,6 @@ class TestAttemptFold(unittest.TestCase):
                 self.assert_breaks(first, bad)
                 self.assert_breaks(first, bad, record(3, 2, "t_2", "t_3"))  # nothing after it repairs the chain
 
-    def test_only_an_unbroken_chain_of_the_rounds_own_repository_replaces_a_reviewer(self):
-        row = {**ROW, "repo_slug": "acme-svc"}
-        first, second = (record(n, n, f"t_{n}", f"t_{n + 1}", repo_slug="acme-svc") for n in (1, 2))
-        advisory = record(3, 1, None, "t_m", reviewer=1, repo_slug="acme-svc")
-
-        def replaced(*records: dict[str, Any], of: Any = row, roster: Any = ROSTER) -> list[tuple[str, tuple[str, ...]]]:
-            return [(r.reviewer_id, r.card_ids) for r in sa.replaced_reviewers([(of, roster)], records)]
-
-        sdk = ("sdk", ("t_1", "t_2", "t_3"))
-        self.assertEqual(replaced(first, second, advisory), [sdk, ("maint", ("", "t_m"))])
-        [one] = sa.replaced_reviewers([(row, ROSTER)], [first])
-        self.assertEqual((one.repo, one.head_sha, one.card_ids), (REPO.lower(), SHA.lower(), ("t_1", "t_2")))
-        self.assertEqual(one.admitted_at, (1767225600, 1767225600))
-        for ts, at in (("2026-01-01T00:00:07.999999Z", 1767225607), ("", None), ("soon", None), (None, None), (7, None)):
-            [one] = sa.replaced_reviewers([(row, ROSTER)], [{**first, "ts": ts}])
-            self.assertEqual(one.admitted_at, (1767225600, at), ts)
-        [one] = sa.replaced_reviewers([({**row, "ts": None}, ROSTER)], [first])
-        self.assertEqual(one.admitted_at, (None, 1767225600))
-        elsewhere = {**copy.deepcopy(first), "workstream": "other", "evidence": None}
-        self.assertEqual(replaced(first, second, elsewhere), [sdk], "another Workstream's record says nothing here")
-        foreign = copy.deepcopy(second)
-        foreign["evidence"]["round"]["repo"] = "acme/other"
-        nobody = copy.deepcopy(second)
-        nobody["evidence"]["reviewer"]["id"] = "nobody"
-        for name, got in {
-            "no record": replaced(), "a gap": replaced(second), "a contradiction": replaced(first, first),
-            "another Repository": replaced(first, foreign), "another registration": replaced(first, {**second, "repo_slug": "x"}),
-            "an unknown reviewer": replaced(first, nobody), "a malformed roster": replaced(first, roster=None),
-            "a record that names no round": replaced(first, {**second, "evidence": None}),
-            "one that names no Workstream either": replaced(first, {**second, "evidence": None, "workstream": None}),
-            "another round": replaced(first, of={**row, "id": "d_other"}),
-            "an unreadable round": replaced(first, of={**row, "evidence": None}),
-        }.items():
-            with self.subTest(name):
-                self.assertEqual(got, [])
-        self.assertEqual(replaced(first, {**advisory, "why": None}), [("sdk", ("t_1", "t_2"))],
-                         "a broken chain is that reviewer's alone")
-
     def test_every_pin_of_the_record_must_be_the_rounds_own(self):
         good = record(1, 1, "t_1", "t_2")
         changes: dict[str, Any] = {
@@ -177,8 +139,8 @@ class TestAttemptFold(unittest.TestCase):
 
     def test_only_an_accepted_record_retires_a_card(self):
         good = record(1, 1, "t_1", "t_2")
-        self.assertEqual(sa.replaced_card_ids([good, record(2, 1, None, "t_m", reviewer=1)]), {"t_1"})
-        self.assertEqual(sa.replaced_card_ids([{**good, "is_superseded": True}, {**good, "evidence": {}}]), frozenset())
+        self.assertEqual([r["card_id"] for r in fold(good, record(2, 1, None, "t_m", reviewer=1))["reviewers"]], ["t_2", "t_m"])
+        self.assertEqual(fold({**good, "evidence": {}})["reviewers"][0]["card_id"], "t_1")
 
     def test_a_landing_keeps_the_attempts_up_to_the_card_it_recorded(self):
         roster = fold(record(1, 1, "t_1", "t_2"), record(2, 2, "t_2", "t_3"), record(3, 9, "t_3", "t_4"))
@@ -197,18 +159,6 @@ class TestAttemptFold(unittest.TestCase):
         self.assertEqual((now["unit"], stored["specialists"]["reviewers"][0]["card_id"]), ("one", "t_1"))
         self.assertEqual(sa.with_controlling_cards(stored, None), stored)
         self.assertEqual(sa.with_controlling_cards({"unit": "one"}, []), {"unit": "one"})
-
-    def test_a_result_record_is_explicit_about_a_run_that_reported_nothing(self):
-        attempt = {"attempt": 2, "card_id": "t_2", "decision_id": "d_1"}
-        base = {"round_id": "d_round", "reviewer_id": "sdk", "attempt": attempt, "run_id": 7}
-        linked = {"schema_version": 1, "round_id": "d_round", "reviewer_id": "sdk", "attempt": 2, "request_id": "d_1",
-                  "card_id": "t_2", "run_id": 7}
-        self.assertEqual(sa.build_result_evidence(**base, outcome="crashed", state="crashed", reported={}),
-                         {**linked, "outcome": "crashed", "state": "crashed", "verdict": None, "reason": None,
-                          "head_sha": None, "findings": []})
-        said = {"verdict": "reject", "reason": "r", "head_sha": SHA, "findings": ["f"]}
-        self.assertEqual(sa.build_result_evidence(**base, outcome="completed", state="reject", reported={**said, "x": 1}),
-                         {**linked, "outcome": "completed", "state": "reject", **said})
 
     def test_the_generation_names_every_required_attempt_and_no_advisory_one(self):
         def decided(*attempts: int, advisory: int = 1) -> list[dict[str, Any]]:
@@ -268,32 +218,37 @@ class TestAttemptFold(unittest.TestCase):
 
 
 def rounds() -> list[dict[str, Any]]:
-    from factonio.trail import query_decisions_in_append_order
+    from factonio import ledger
+    from factonio.verification.review_record import reviews
 
-    return query_decisions_in_append_order(("spawn_verify",), workstream=None)
+    return sorted((r.row for stream in ledger.histories(("round.opened",)).values() for group in reviews(stream).values()
+                   for r in group), key=lambda r: r["seq"])
 
 
 def rerun(reviewer: str, card_id: Optional[str] = None, *, of: Optional[dict[str, Any]] = None, repo: str = REPO,
           target: Optional[str] = None, why: str = "second look", change_id: Any = 21, **row: Any) -> str:
     """Record one accepted rerun of ``reviewer`` in the round ``of`` (default: the newest); returns its new Card id."""
-    from factonio import trail
-    from factonio.config.config.specialists import parse_roster
-    from factonio.trail.reserved_rows import specialist_reruns
+    from factonio import ledger
+    from factonio.verification.review_record import reviews
 
+    from tests._repo_fixtures import _record
     recorded = of or rounds()[-1]
-    roster = parse_roster(recorded["evidence"]["specialists"])
-    assert roster is not None
-    now = sa.effective_roster(recorded, roster, [r for r in specialist_reruns()
-                                                 if sa.rerun_round_id(r) == recorded["id"]], repo=repo)
-    entry = next(r for r in now["reviewers"] if r["id"] == reviewer)
+    stream = recorded["workstream"]
+    events = row.get("events")
+    history = reviews(ledger.read(stream) if events is None else events)
+    review = next(r for group in history.values() for r in group if r.row["id"] == recorded["id"])
+    roster = review.roster
+    entry = next(r for r in roster["reviewers"] if r["id"] == reviewer)
     card = card_id or lg._specialist_card(next(p for p in TWO if p["id"] == reviewer), roster["policy_revision"],
-                                          target or lg._pr_lines(), repo=repo, workstream=recorded["workstream"])
+                                          target or lg._pr_lines(), repo=repo, workstream=stream)
     evidence = sa.build_rerun_evidence(
         binding=sa.round_binding(recorded, roster, repo), reviewer=entry, change_id=change_id,
         prior_attempt=entry["attempts"][-1]["attempt"], prior_card_id=entry["card_id"], card_id=card)
-    trail.log_decision("rerun_specialist", **{
-        "workstream": recorded["workstream"], "repo_slug": recorded["repo_slug"], "phase": "verify", "card_id": card,
-        "actor": "cli", "why": why, "evidence": evidence, "result": "admitted", **row})
+    data = dict(kind="specialist_card", unit=recorded["evidence"]["unit"], cards=[card], origin=row.get("actor", "cli"),
+                why=why, key=None, attempt=row.get("evidence", evidence))
+    outcome = "refused" if row.get("result") == "refused" else "done"
+    _record(stream, events, lambda _: [ledger.New("action.requested", "owner", data, cause=review.opened.id),
+                                       ledger.New("action.settled", "system", {"outcome": outcome}, cause=ledger.PREVIOUS)])
     return card
 
 
@@ -335,13 +290,28 @@ class _Home(cst._SpecialistFixture):
         _set_repo_field("acme-sample", specialist_reviewers=TWO)
 
     def round(self, sdk: str = "pass", api: str = "pass", **kw: Any) -> dict[str, str]:
-        cards = lg._round(TWO, **kw)
+        from tests._review import specialist_round
+        cards = specialist_round(TWO, reviewed_base_branch="main", **kw)
         for rid, verdict in (("sdk", sdk), ("api", api)):
             lg._finish(cards[rid], verdict, rid, findings=[] if verdict == "pass" else [f"{rid} finding"])
         return cards
 
-    def sign(self, *ids: str, **kw: Any) -> dict[str, Any]:
-        return self._sign(specialist_reviewer_ids=list(ids), policy_revision=lg._revision(TWO), **kw)
+    def offered(self) -> Any:
+        from tests._review import pending
+        [asked] = pending("t-sp", "specialist")
+        return asked
+
+    def sign(self, *ids: str) -> dict[str, Any]:
+        from tests._review import answer
+        from factonio.ledger.reviews import review_rows
+        asked = self.offered()
+        ev = asked.data["facts"]["review"]
+        self.assertEqual(ev["policy_revision"], lg._revision(TWO))
+        self.assertCountEqual([r["id"] for r in ev["reviewers"]], ids)
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=SHA):
+            receipt = answer(asked)
+        self.assertFalse(receipt["replayed"])
+        return next(r for r in review_rows(specialists=True) if r["id"] == receipt["decision_id"])
 
     def state(self) -> str:
         return str(lg._review(CHANGE)["state"])
@@ -387,7 +357,7 @@ class TestControllingAttemptGates(_Home):
 
     def test_an_advisory_replacement_shows_and_never_blocks_or_unsigns(self):
         self.round(sdk="reject")
-        signed = self.sign("sdk")["countersign"]["id"]
+        signed = self.sign("sdk")["id"]
         for verdict in (None, "reject"):
             card = rerun("maint")
             if verdict:
@@ -399,7 +369,7 @@ class TestControllingAttemptGates(_Home):
         self.assertEqual((row_of(review, "maint")["controlling_attempt"], row_of(review, "maint")["findings"]),
                          (3, ["duplicated parser"]))
 
-    def test_a_replacement_card_must_be_this_rounds_own(self):
+    def test_a_handoff_belongs_to_the_recorded_assignment_not_the_cards_text(self):
         rev = lg._revision(TWO)
         for name, card in {
             "another reviewer's": lambda: lg._specialist_card(TWO[1], rev, lg._pr_lines()),
@@ -413,10 +383,10 @@ class TestControllingAttemptGates(_Home):
                 self.setUp()
                 self.round()
                 lg._finish(rerun("sdk", card()), "pass", "sdk")
-                self.assertEqual((row_of(lg._review(CHANGE), "sdk")["state"], self.state()), ("malformed", "blocked"))
+                expected = ("malformed", "blocked") if name == "another Workstream" else ("pass", "pass")
+                self.assertEqual((row_of(lg._review(CHANGE), "sdk")["state"], self.state()), expected)
 
-    def test_a_replacement_card_keeps_the_rounds_build_as_its_only_parent(self):
-        from factonio import trail
+    def test_mutable_parent_links_do_not_reassign_a_specialist(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
@@ -424,20 +394,18 @@ class TestControllingAttemptGates(_Home):
             build, other = (kb.create_task(conn, title="[build]", body="b", assignee="factonio", tenant="t-sp") for _ in "ab")
         for card in (build, other):
             _complete(card, None)
-        for parents, state in (([build], "pass"), ([other], "malformed"), ([], "malformed"), ([build, other], "malformed")):
-            with self.subTest(parents=len(parents), state=state):
-                with mock.patch("factonio.trail.log_decision", functools.partial(trail.log_decision, card_id=build)):
-                    self.round()
+        for parents in ([build], [other], [], [build, other]):
+            with self.subTest(parents=parents):
+                self.round()
                 card = lg._specialist_card(TWO[0], lg._revision(TWO), lg._pr_lines())
                 with connect_closing() as conn:
                     conn.executemany("INSERT INTO task_links(parent_id, child_id) VALUES (?, ?)", [(p, card) for p in parents])
                     conn.commit()
-                lg._finish(card, "pass", "sdk")
                 rerun("sdk", card)
-                self.assertEqual(row_of(lg._review(CHANGE), "sdk")["state"], state)
+                lg._finish(card, "pass", "sdk")
+                self.assertEqual(row_of(lg._review(CHANGE), "sdk")["state"], "pass")
 
-    def test_contradictory_or_unreadable_records_block_until_a_fresh_verify(self):
-        from factonio import trail
+    def test_refused_delivery_changes_nothing_but_a_contradictory_record_blocks(self):
 
         self.round()
         good = rerun("sdk")
@@ -446,18 +414,16 @@ class TestControllingAttemptGates(_Home):
         rerun("sdk", lg._specialist_card(TWO[0], lg._revision(TWO), lg._pr_lines()), result="refused")
         sdk = row_of(lg._review(CHANGE), "sdk")
         self.assertEqual((self.state(), sdk["state"], sdk["controlling_attempt"], len(sdk["attempts"])),
-                         ("blocked", "malformed", None, 2))
-        self.round()
-        self.assertEqual(self.state(), "pass")
-        for evidence in ({"round": {"round_id": rounds()[-1]["id"]}}, {"note": "no round named"}):
-            with self.subTest(evidence=evidence):
-                trail.log_decision("rerun_specialist", workstream="t-sp", repo_slug="acme-sample", why="?", result="admitted",
-                                   evidence=evidence)
-                review = lg._review(CHANGE)
-                self.assertEqual(review["state"], "blocked")
-                self.assertIn("a recorded specialist rerun cannot be read", review["reason"])
+                         ("pass", "pass", 2, 2))
+        for torn in (True, False):
+            with self.subTest(torn=torn):
+                self.setUp()
                 self.round()
                 self.assertEqual(self.state(), "pass")
+                rerun("sdk", evidence={"round": {"round_id": rounds()[-1]["id"]}} if torn else {"note": "no round named"})
+                review = lg._review(CHANGE)
+                self.assertEqual(review["state"], "blocked")
+                self.assertIn("Cannot confirm the specialist attempts", review["reason"])
 
     def test_every_landing_and_publication_path_refuses_a_pending_replacement(self):
         from factonio.repos import merge_pr
@@ -479,7 +445,8 @@ class TestControllingAttemptGates(_Home):
 
     def test_publication_and_local_landing_refuse_a_pending_replacement(self):
         from factonio import repos
-        from tests._repo_fixtures import _set_repo_field, seed_local_verification
+        from tests._repo_fixtures import _set_repo_field
+        from tests._review import specialist_round
 
         with isolated_hermes_home() as home, lg._git_env():
             fx = lg.PublishFixture(home)
@@ -496,10 +463,7 @@ class TestControllingAttemptGates(_Home):
             for (repo, slug, head), act in calls.items():
                 with self.subTest(repo=repo), mock.patch("factonio.repos._run_gh", gh):
                     _set_repo_field(slug, specialist_reviewers=TWO)
-                    code, behavior = seed_local_verification(repo, "feat/x", head, "main")
-                    where = {"repo": repo, "workstream": "t-pub"}
-                    cards = lg._round(TWO, pr=None, branch="feat/x", head=head, slug=slug, verify_code_task_id=code,
-                                      verify_behavior_task_id=behavior, **where)
+                    cards = specialist_round(TWO, pr=None, branch="feat/x", head=head, slug=slug, repo=repo, workstream="t-pub")
                     for rid in ("sdk", "api"):
                         lg._finish(cards[rid], "pass", rid, head=head)
                     card = rerun("sdk", repo=repo, target=lg._local_lines("feat/x", head=head), change_id="feat/x")
@@ -515,15 +479,20 @@ class TestControllingAttemptGates(_Home):
         whose review passed, each running ``admit(**rerun arguments)`` after its last other check."""
         from factonio import repos
         from factonio.repos import publish_change as pc, publish_merge as pm
-        from tests._repo_fixtures import _set_repo_field, seed_local_verification
+        from tests._repo_fixtures import _set_repo_field
+        from tests._review import specialist_round
         from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        def after(module: Any, name: str, **kw: Any) -> Any:
+        def after(module: Any, name: str, *, call: int = 1, **kw: Any) -> Any:
             real = getattr(module, name)
+            calls = 0
 
             def checked(*a: Any, **k: Any) -> Any:
+                nonlocal calls
                 out = real(*a, **k)
-                admit(**kw)
+                calls += 1
+                if calls == call:  # exactly one replacement, however many times the gate rechecks
+                    admit(**kw)
                 return out
             return mock.patch.object(module, name, checked)
 
@@ -533,7 +502,7 @@ class TestControllingAttemptGates(_Home):
         _complete(behavior, "pass")
         self.round(workstream="t-m", verify_code_task_id=code, verify_behavior_task_id=behavior)
         gh = FakeGh()
-        with mock.patch("factonio.repos._run_gh", gh), after(pm, "land_store_refusal"):
+        with mock.patch("factonio.repos._run_gh", gh), after(pm, "land_store_refusal", call=2):
             out["merge"] = repos.merge_pr(REPO, 21, expected_head_sha=SHA), bool(lg._merges(gh))
         with isolated_hermes_home() as home, lg._git_env():
             fx = lg.PublishFixture(home)
@@ -545,9 +514,7 @@ class TestControllingAttemptGates(_Home):
             repos.add_repo("local/app", local_path=str(app))
             for repo, slug, head in ((REPO, "acme-sample", fx.sha), ("local/app", "local-app", sha)):
                 _set_repo_field(slug, specialist_reviewers=TWO)
-                code, behavior = seed_local_verification(repo, "feat/x", head, "main")
-                cards = lg._round(TWO, pr=None, branch="feat/x", head=head, slug=slug, verify_code_task_id=code,
-                                  verify_behavior_task_id=behavior, repo=repo, workstream="t-pub")
+                cards = specialist_round(TWO, pr=None, branch="feat/x", head=head, slug=slug, repo=repo, workstream="t-pub")
                 for rid in ("sdk", "api"):
                     lg._finish(cards[rid], "pass", rid, head=head)
                 at = {"repo": repo, "target": lg._local_lines("feat/x", head=head), "change_id": "feat/x",
@@ -557,7 +524,7 @@ class TestControllingAttemptGates(_Home):
                         res = repos.publish_pr(repo, "feat/x", expected_head_sha=head, title="t")
                     out["publish"] = res, fx.origin_ref("feat/x") is not None
                 else:
-                    with after(pm, "land_store_refusal", **at):
+                    with after(pm, "land_store_refusal", call=2, **at):  # the first and the last check of an authorization
                         res = repos.land_change(slug, "feat/x", expected_head_sha=head, delete_branch=False,
                                                 workstream="t-pub")
                     out["local"] = res, lg._git(app, "rev-parse", "main") != base
@@ -645,13 +612,12 @@ class TestControllingAttemptGates(_Home):
                                  (True, True, None, "d_1") if landed else (False, False, "specialist_review", None))
 
     def test_a_local_branch_and_the_change_it_became_share_the_replacement(self):
-        from factonio import trail
-
         lines = lg._local_lines("feat/a")
         cards = lg._round(TWO, pr=None, branch="feat/a")
         for rid in ("sdk", "api"):
             lg._finish(cards[rid], "pass", rid)
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+        from tests._publication import publication
+        publication(repo_slug="acme-sample", phase="publish", why="link", result="published",
                            evidence={"branch": "feat/a", "change_id": 21, "head_sha": SHA, "base_branch": "main"})
         targets: tuple[dict[str, Any], ...] = ({"branch": "feat/a"}, CHANGE)
         self.assertEqual([lg._review(t)["state"] for t in targets], ["pass", "pass"])
@@ -673,24 +639,42 @@ class TestControllingAttemptGates(_Home):
     def test_a_landed_review_stays_on_the_attempt_it_landed_on(self):
         from contextlib import closing
 
-        from factonio import trail
         from factonio.config.config import list_repos
         from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
         from factonio.repos import specialist_gate as sg
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from factonio.ledger import page_snapshot
 
         cards = self.round()
-        trail.log_decision("land_change", workstream="t-sp", repo_slug="acme-sample", phase="merge", why="landed", result="merged",
+        from tests._landing import landing
+        landing(workstream="t-sp", repo_slug="acme-sample", phase="merge", why="landed", result="merged",
                            evidence={"change_id": 21, "head_sha": SHA, **sg.specialist_row_evidence(lg._review(CHANGE))})
         rerun("sdk")
         kanban = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         assert kanban is not None
-        with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kanban) as kconn:
-            request = {"repo": REPO, "target": CHANGE, "live_head": None, "target_base": None, "landed": True}
-            review = sg.specialist_reviews({"u": request}, list_repos(), trail_conn=tconn, kanban_conn=kconn)["u"]
+        with page_snapshot(), closing(kanban) as kconn:
+            request = {"repo": REPO, "target": CHANGE, "change_id": 21, "live_head": None, "target_base": None, "landed": True}
+            review = sg.specialist_reviews({"u": request}, list_repos(), kanban_conn=kconn)["u"]
         sdk = row_of(review, "sdk")
         self.assertEqual((review["state"], sdk["card_id"], sdk["state"], sdk["controlling_attempt"]),
                          ("pass", cards["sdk"], "pass", 1))
+
+
+    def test_landed_change_keeps_each_units_own_specialists(self):
+        from factonio.config.config import list_repos
+        from factonio.repos import specialist_gate as sg
+        from tests._landing import landing
+
+        one = self.round(unit="one")
+        prior = sg.specialist_summary(lg._review(CHANGE))
+        two = self.round(unit="two")
+        saved = sg.specialist_row_evidence(dict(lg._review(CHANGE), others=[prior]))
+        landing(workstream="t-sp", repo_slug="acme-sample", phase="merge", why="landed", result="merged",
+                evidence={"change_id": 21, "head_sha": SHA, **saved})
+        rerun("sdk")
+        req = dict(repo=REPO, target=CHANGE, change_id=21, landed=True)
+        review = sg.specialist_reviews({"change": req}, list_repos(), kanban_conn=None)["change"]
+        self.assertEqual([(r["card_id"], r["action"]) for r in review["reviewers"] if r["id"] == "sdk"],
+                         [(two["sdk"], None), (one["sdk"], None)])
 
 
 class TestCountersignGeneration(_Home):
@@ -703,9 +687,9 @@ class TestCountersignGeneration(_Home):
         lg._finish(card, "pass", "api")  # pass -> pass: the failing set, Cards and Verdicts are those the owner signed
         review = lg._review(CHANGE)
         self.assertEqual((review["state"], review["countersign_id"], review["failing_reviewer_ids"]), ("blocked", None, ["sdk"]))
-        again = self.sign("sdk", specialist_generation=review["generation"])["countersign"]
+        again = self.sign("sdk")
         self.assertEqual([(a["id"], a["attempt"]) for a in again["evidence"]["attempts"]], [("api", 2), ("sdk", 1)])
-        self.assertEqual((again["evidence"]["schema_version"], self.state()), (2, "countersigned"))
+        self.assertEqual((again["decision"], self.state()), ("review_rejected", "countersigned"))
         lg._finish(rerun("api"), "pass", "api")
         self.assertEqual(self.state(), "blocked")  # and the new signature covers only the attempts it names
 
@@ -716,87 +700,87 @@ class TestCountersignGeneration(_Home):
         self.assertEqual(self.state(), "blocked")
 
     def test_a_confirmation_never_carries_over_to_replacement_evidence(self):
-        from factonio.repos.countersign import CountersignConflictError
+        from tests._review import answer
+        from factonio.ledger.questions import Conflict
+        from factonio.ledger.reviews import review_rows
+        from factonio.orchestrator.decisions import decide
+        from factonio.verification.decision_host import Caller
 
         self.round(sdk="reject")
-        with self.assertRaises(CountersignConflictError):
-            self.sign("sdk", specialist_generation="sg1_" + "0" * 32)  # nothing was rerun
-        lg._finish(rerun("sdk"), "reject", "sdk")
-        current = lg._review(CHANGE)["generation"]
-        for seen in (None, "sg1_" + "0" * 32):
-            with self.subTest(seen=seen), self.assertRaisesRegex(CountersignConflictError, "was rerun") as ctx:
-                self.sign("sdk", specialist_generation=seen)
-            self.assertEqual(ctx.exception.expected["specialist_generation"], current)
-        for bad in ("sg1_x", "", 5, True):
+        old = self.offered()
+        caller = Caller("desktop", False, (), True)
+        for bad in ("sg1_" + "0" * 32, "sg1_x", "", 5, True):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                self.sign("sdk", specialist_generation=bad)
-        self.assertEqual(cst.TestCountersignLandFlow._rows("countersign_specialist"), [])
-        self.assertTrue(self.sign("sdk", specialist_generation=current)["ok"])
+                decide(old.stream, old.id, "accept_review", "ok", bad, caller)
+        lg._finish(rerun("sdk"), "reject", "sdk")
+        current = self.offered()
+        self.assertNotEqual(current.id, old.id)
+        with self.assertRaises(Conflict):
+            answer(old)
+        self.assertEqual(review_rows(specialists=True), [])
+        self.assertEqual(self.sign("sdk")["evidence"], current.data["facts"]["review"])
 
     def test_a_rerun_accepted_while_the_countersign_is_checked_refuses_it(self):
-        from factonio.repos import countersign
+        from tests._review import answer
+        from factonio.ledger.questions import Conflict
+        from factonio.ledger.reviews import review_rows
+        from factonio.orchestrator import review_questions
 
-        real = countersign.countersign_expectation
+        real = review_questions.specialist_review
         for reviewer, refused in (("maint", False), ("api", True)):
             with self.subTest(reviewer=reviewer):
                 self.setUp()
                 self.round(sdk="reject")
+                asked = self.offered()
 
                 def raced(*args: Any, rid: str = reviewer, **kw: Any) -> Any:
                     rerun(rid)
                     return real(*args, **kw)
 
-                with mock.patch.object(countersign, "countersign_expectation", raced), \
-                        self.assertRaisesRegex(countersign.CountersignConflictError, "while this countersign was checked") \
-                        if refused else contextlib.nullcontext():
-                    self.assertTrue(self.sign("sdk")["ok"])
-                self.assertEqual(len(cst.TestCountersignLandFlow._rows("countersign_specialist")), 0 if refused else 1)
+                with (mock.patch.object(review_questions, "specialist_review", raced),
+                      mock.patch.object(review_questions, "live_repair_head", return_value=SHA),
+                      self.assertRaises(Conflict)):
+                    answer(asked)  # either write changes the stream during the check
+                with mock.patch.object(review_questions, "live_repair_head", return_value=SHA), \
+                        self.assertRaises(Conflict) if refused else contextlib.nullcontext():
+                    self.assertFalse(answer(asked)["replayed"])  # only a required change invalidates the question
+                self.assertEqual(len(review_rows(specialists=True)), 0 if refused else 1)
 
     def test_every_owner_surface_carries_the_generation_it_showed(self):
-        from factonio.projections import specialists
+        from factonio.ledger.questions import Conflict
+        from tests._review import answer
 
         self.round(sdk="reject")
-
-        def pins() -> dict[str, Any]:
-            request = {"live_head": SHA, "change_id": 21, "target_base": "main"}
-            [action] = specialists.review_actions(lg._review(CHANGE), request, slug="acme-sample")
-            return dict(action["pins"])
-
-        self.assertNotIn("specialist_generation", pins())  # an earlier client keeps the pins it knows
-        old = lg._review(CHANGE)
+        prior, old = self.offered(), lg._review(CHANGE)
+        self.assertIsNone(old["generation"])
         new = rerun("sdk")
         lg._finish(new, "reject", "sdk")
-        now = lg._review(CHANGE)
-        self.assertEqual(pins()["specialist_generation"], now["generation"])
-        self.assertLessEqual({row_of(old, "sdk")["card_id"], new}, specialists._roster_cards(now))
-        cli = functools.partial(cst.TestSpecialistCountersignCli._cli, self)  # type: ignore[arg-type]
-        argv = (REPO, "21", "--expected-head-sha", SHA, "--specialist", "sdk", "--policy-revision", lg._revision(TWO),
-                "--why", "ok", "--confirm")
-        code, res = cli(*argv)
-        self.assertEqual(code, 1)
-        self.assertIn(f"specialist_generation '{now['generation']}'", res["error"])
-        code, res = cli(*argv, "--specialist-generation", now["generation"])
-        self.assertEqual((code, self.state()), (0, "countersigned"), res)
-        code, res = cli(REPO, "21", "--revoke", res["countersign"]["id"], "--specialist-generation", now["generation"],
-                        "--why", "x", "--confirm")
-        self.assertIn("--revoke takes only", res["error"])
+        now, current = lg._review(CHANGE), self.offered()
+        self.assertNotEqual(now["generation"], old["generation"])
+        self.assertLessEqual({row_of(old, "sdk")["card_id"], new}, {a["card_id"] for a in row_of(now, "sdk")["attempts"]})
+        self.assertEqual(current.data["facts"]["review"]["reviewers"][0]["card_id"], new)
+        with self.assertRaises(Conflict):
+            answer(prior)
+        self.sign("sdk")
+        self.assertEqual(self.state(), "countersigned")
+        self.assertEqual([o["id"] for o in self.offered().data["options"]], ["take_back"])
 
     def test_evidence_with_attempts_is_strict(self):
-        from factonio.trail import countersign as cs
+        from factonio.ledger.reviews import review_acceptance_id
 
-        reviewers = cst._SP_EVIDENCE["reviewers"]
-        first = reviewers[0]
-        named = [{"id": first["id"], "attempt": 2, "card_id": first["card_id"]}, {"id": "zz", "attempt": 1, "card_id": "t_zz"}]
-        good = cs.build_specialist_countersign_evidence(**{**cst._SP_EVIDENCE, "reviewers": [first], "attempts": named})
-        self.assertTrue(cs.specialist_countersign_covers(cst._sp_row(evidence=good), good))
-        old = cs.build_specialist_countersign_evidence(**{**cst._SP_EVIDENCE, "reviewers": [first]})
-        self.assertFalse(cs.specialist_countersign_covers(cst._sp_row(evidence=old), good))
-        self.assertFalse(cs.specialist_countersign_covers(cst._sp_row(evidence={**good, "schema_version": 1}), good))
-        self.assertFalse(cs.specialist_countersign_covers(cst._sp_row(evidence={**good, "attempts": None}), good))
-        for bad in ([], named[1:], [named[0], named[0]], [{**named[0], "card_id": "t_other"}], [{**named[0], "attempt": True}],
-                    [{**named[0], "attempt": 0}], [{**named[0], "extra": 1}], "x"):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                cs.build_specialist_countersign_evidence(**{**cst._SP_EVIDENCE, "reviewers": [first], "attempts": bad})
+        self.round(sdk="reject")
+        lg._finish(rerun("sdk"), "reject", "sdk")
+        row = self.sign("sdk")
+        good = row["evidence"]
+        self.assertEqual(review_acceptance_id([row], good), row["id"])
+        named = good["attempts"]
+        self.assertIsNone(review_acceptance_id([row], {k: v for k, v in good.items() if k != "attempts"}))
+        self.assertIsNone(review_acceptance_id([row], dict(good, schema_version=1)))
+        for bad in (None, [], named[1:], [named[0], named[0]], [{**named[0], "card_id": "t_other"}, named[1]],
+                    [{**named[0], "attempt": True}, named[1]], [{**named[0], "attempt": 0}, named[1]],
+                    [{**named[0], "extra": 1}, named[1]], "x"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(review_acceptance_id([row], dict(good, attempts=bad)))
 
 
 class TestReservedRecords(_Home):
@@ -805,48 +789,41 @@ class TestReservedRecords(_Home):
 
         self.round()
         rerun("sdk")
-        [row] = [r for r in trail.query_decisions(limit=50) if r["decision"] == "rerun_specialist"]
-        for decision, extra in (("rerun_specialist", {}), (" Specialist_Result ", {}), ("note", {"supersedes_id": row["id"]})):
-            with self.subTest(decision=decision), self.assertRaisesRegex(ValueError, "reserved"):
-                trail.log_decision(decision, why="x", reject_reserved=True, **extra)
+        from factonio import ledger
+        from factonio.verification.review_record import replacements
+        [row] = replacements(ledger.read("t-sp"))
+        for decision in ("rerun_specialist", " Specialist_Result "):
+            trail.log_decision(decision, why="x", reject_reserved=True)
+        with self.assertRaises(ValueError):
+            trail.log_decision("note", why="x", reject_reserved=True, supersedes_id=row["id"])
+        self.assertEqual(replacements(ledger.read("t-sp")), [row])
         self.assertEqual(self.state(), "blocked")
 
 
 class TestAttemptResults(_Home):
     @staticmethod
     def _results() -> list[dict[str, Any]]:
-        from factonio.trail import query_decisions_in_append_order
-
-        return query_decisions_in_append_order(("specialist_result",), workstream=None)
-
-    @staticmethod
-    def _run(card_id: str) -> int:
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        with connect_closing() as conn:
-            return int(conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (card_id,)).fetchone()[0])
-
-    def _event(self, card_id: str, name: str = "on_task_completed", **kw: Any) -> Any:
-        from factonio.repos import specialist_results
-
-        return getattr(specialist_results, name)(**{"task_id": card_id, "assignee": "factonio", "board": None,
-                                                    "run_id": self._run(card_id), **kw})
+        from factonio import ledger
+        return [dict(e.data, id=e.id, cause=e.cause) for e in ledger.read("t-sp")
+                if e.type == "check.reported" and e.data["lane"] == "specialist:sdk"]
 
     def test_each_attempts_result_is_recorded_once_and_outlives_its_replacement(self):
         old = self.round(sdk="reject")
-        first = self._event(old["sdk"])
+        from tests._repo_fixtures import seed_check
+        [first] = self._results()
         new = rerun("sdk")
         lg._finish(new, "pass", "sdk")
-        second = self._event(new)
-        self.assertEqual((self._event(new), self._event(new, "on_worker_exited", run_id=None)), (second, second))
-        found = [(r["id"], r["card_id"], r["result"], *(r["evidence"][k] for k in ("attempt", "verdict", "findings", "outcome")))
-                 for r in self._results()]
-        self.assertEqual(found, [(first, old["sdk"], "reject", 1, "reject", ["sdk finding"], "completed"),
-                                 (second, new, "pass", 2, "pass", [], "completed")])
-        [request] = [r for r in lg._trail_rows("rerun_specialist")]
-        self.assertEqual([r["evidence"]["request_id"] for r in self._results()], [rounds()[-1]["id"], request["id"]])
+        seed_check("t-sp", new, "pass", reason="checked the diff")
+        with self.assertRaisesRegex(ValueError, "already ended"):
+            seed_check("t-sp", new, "reject", findings=["changed"])
+        saved, second = self._results()
+        self.assertEqual(first, saved)
+        self.assertEqual(first["cause"], second["cause"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual([(r["card_id"], r["verdict"], r["findings"]) for r in (first, second)],
+                         [(old["sdk"], "reject", ["sdk finding"]), (new, "pass", [])])
 
-    def test_a_run_without_a_usable_result_is_explicit_and_a_later_run_has_its_own_row(self):
+    def test_a_crash_and_a_wrong_head_neither_hand_over_a_verdict(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
         cards = lg._round(TWO)
@@ -854,21 +831,18 @@ class TestAttemptResults(_Home):
             conn.execute("INSERT INTO task_runs(task_id, status, outcome, started_at, ended_at) VALUES (?, 'crashed', 'crashed', 1, 2)",
                          (cards["sdk"],))
             conn.commit()
-        self._event(cards["sdk"], "on_worker_exited")  # the Card is ready again for its next run
+        self.assertEqual((self._results(), row_of(lg._review(CHANGE), "sdk")["state"]), ([], "pending"))
         lg._finish(cards["sdk"], "pass", "sdk", head=OTHER)
-        self._event(cards["sdk"])
-        self.assertEqual([(r["result"], r["evidence"]["outcome"], r["evidence"]["verdict"], r["evidence"]["findings"])
-                          for r in self._results()], [("crashed", "crashed", None, []), ("malformed", "completed", None, [])])
+        self.assertEqual((self._results(), row_of(lg._review(CHANGE), "sdk")["state"]), ([], "malformed"))
 
-    def test_a_missed_or_failed_notification_changes_no_decision(self):
+    def test_a_late_notification_cannot_restore_a_replaced_attempt(self):
+        from tests._repo_fixtures import seed_check
         cards = self.round()
-        self.assertEqual((self._results(), self.state()), ([], "pass"))
-        with mock.patch("factonio.repos.specialist_gate.query_trail_ro", side_effect=OSError("disk")), \
-                self.assertLogs("factonio.specialist_results", "WARNING"):
-            self.assertIsNone(self._event(cards["sdk"]))
+        [first] = self._results()
+        self.assertEqual(self.state(), "pass")
         rerun("sdk")
-        self._event(cards["sdk"])  # the replaced attempt's own late notification
-        self.assertEqual(([r["evidence"]["attempt"] for r in self._results()], self.state()), ([1], "blocked"))
+        seed_check("t-sp", cards["sdk"], "pass", reason="checked the diff")
+        self.assertEqual((self._results(), self.state()), ([first], "blocked"))
 
     def test_other_cards_are_ignored(self):
         from tests.test_merge_method_and_ask_defaults import _verify_card
@@ -878,9 +852,7 @@ class TestAttemptResults(_Home):
         loose = lg._specialist_card(TWO[0], lg._revision(TWO), lg._pr_lines())
         lg._finish(loose, "pass", "sdk")
         rostered = self.round()["sdk"]
-        self.assertEqual([self._event(code), self._event(loose), self._event(rostered, assignee="other"),
-                          self._event(rostered, run_id=999999)], [None] * 4)
-        self.assertEqual(self._results(), [])
+        self.assertEqual([r["card_id"] for r in self._results()], [rostered])
 
 
 # --- `specialists status` ----------------------------------------------------------------------------------------------
@@ -927,7 +899,7 @@ class TestStatusCli(_Home):
 
     def test_the_append_order_and_not_the_clock_picks_the_governing_round(self):
         self.round(sdk="reject", unit="one")
-        with mock.patch("factonio.trail.decisions.now_iso", return_value="2001-01-01T00:00:00Z"):
+        with mock.patch("factonio.ledger.store.now_iso", return_value="2001-01-01T00:00:00.000000Z"):
             self.round(unit="one")
         older, newer = (r["id"] for r in rounds())
         self.assertEqual(self._status("--workstream", "t-sp", "--unit", "one")["specialist_review"]["round"]["id"], newer)
@@ -949,7 +921,7 @@ class TestStatusCli(_Home):
                           for a in sdk["attempts"]],
                          [(1, "orchestrator", "reject", "reject", "checked the diff", ["sdk finding"]),
                           (2, "cli", "crashed", None, None, []), (3, "cli", "pass", "pass", "checked the diff", [])])
-        self.assertEqual([a["why"] for a in sdk["attempts"]], [None, why, "[redacted]\nkeep this line"])
+        self.assertEqual([a["why"] for a in sdk["attempts"]], [None, why, "see <path>\nkeep this line"])
         code, text, _ = _cli()("specialists", "status", REPO, "--change", "21", "--head-sha", SHA, "--base-branch", "main")
         self.assertEqual(code, 0)
         self.assertIn(f"Attempt 1: reject, Card {cards['sdk']}", text)
@@ -979,6 +951,10 @@ class TestStatusCli(_Home):
 
 
 class TestReplacedFindings(FindingRetryCase):
+    def report(self, card_id: str, verdict: str = "pass", findings: Any = (), **meta: Any) -> None:
+        from tests.test_non_code_findings import HEAD
+        _complete(card_id, verdict, check=True, findings=list(findings), head_sha=HEAD, **meta)
+
     def _rerun(self, reviewer: str, old: str, build: str) -> str:
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
@@ -998,7 +974,7 @@ class TestReplacedFindings(FindingRetryCase):
             before = self.state()
             for fid in (f"{cards['sdk']}#1", f"{cards['api']}#1"):
                 self.assert_refused(self.retry(fid), "unfinished", before)  # the required replacement is still running
-            self.report(new, "reject", ["new finding"], reviewer_id="sdk", reason="r")
+            lg._finish(new, "reject", "sdk", head=rounds()[-1]["evidence"]["head"], findings=["new finding"], reason="r")
             self.assert_refused(self.retry(f"{cards['sdk']}#1"), "not from the current Verify round", before)
             body = self.assert_built(self.retry(f"{new}#1"), f"{new}#1")
             self.assertIn("new finding", body)
@@ -1011,20 +987,19 @@ class TestReplacedFindings(FindingRetryCase):
             cards = self.verify(build)
             self.reviewed(cards, sdk=["old finding"], api=["duplicate helper"])
             new = self._rerun("sdk", cards["sdk"], build)
-            self.report(new, "pass", (), reviewer_id="sdk", reason="r")
+            lg._finish(new, "pass", "sdk", head=rounds()[-1]["evidence"]["head"], reason="r")
             self.assert_refused(self.retry(f"{cards['sdk']}#1"), "not from the current Verify round", self.state())
             body = self.assert_built(self.retry(f"{cards['api']}#1"), f"{cards['api']}#1")
             self.assertNotIn("old finding", body)
 
     def test_the_round_records_what_a_later_replacement_must_prove(self):
-        import hashlib
-
         from factonio.config.config import spec_file_path
+        from factonio.config.config.settings import private_digest
 
         with self.factory(reviewers=REVIEWERS):
             self.verify(self.build())
             pins = rounds()[-1]["evidence"]["review_pins"]
-            digest = hashlib.sha256(spec_file_path(WS).read_bytes()).hexdigest()
+            digest = private_digest(spec_file_path(WS).read_bytes())
         self.assertEqual((pins["schema_version"], pins["inputs"]), (1, {"specification": digest}))
         self.assertRegex(pins["base_commit"], r"\A[0-9a-f]{40}\Z")
 

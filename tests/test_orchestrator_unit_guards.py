@@ -16,14 +16,14 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start, write_spec
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 # AI Verification-focused: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import _register as _register_checkout
+from tests._repo_fixtures import _register as _register_checkout, definition, seed_plan
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -40,7 +40,8 @@ def _register(home: Path, *, specs: tuple[str, ...] = (), **kw: Any) -> Path:
     local = home / "dev" / "svc"
     (local / ".git").mkdir(parents=True, exist_ok=True)
     add_repo(REPO, local_path=str(local), clone=False, inspect_remote=False, **kw)
-    write_spec(*specs)
+    record_start(WS, REPO)
+    write_spec(*specs, repository=REPO)
     return local
 
 
@@ -57,9 +58,15 @@ def _tasks() -> dict[str, dict[str, Any]]:
 
 
 def _rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
-    from factonio import trail
-
-    return [r for r in trail.query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
+    from tests._recorded import recorded
+    if decision == "spawn_build":
+        from factonio import ledger
+        from factonio.ledger.builds import builds
+        histories = [ledger.read(workstream)] if workstream else ledger.histories("attempt.started").values()
+        attempts = [a for events in histories for group in builds(events).values() for a in group.attempts]
+        return [dict(card_id=a.card_id, why=a.start.data.get("title"), evidence=dict(a.start.data, base_branch=a.start.data["base"]))
+                for a in sorted(attempts, key=lambda a: -a.start.seq)]
+    return recorded(decision, workstream)
 
 
 def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, body: str = "") -> None:
@@ -70,6 +77,7 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
     from factonio import trail
 
     for workstream in sorted({card[2] for card in cards}):
+        record_start(workstream, REPO)
         trail.record_transition("start_workstream", workstream=workstream, phase="build", why="seed", result="spawned")
     with connect_closing(db_path=_board()) as conn:
         for i, (card_id, title, workstream, status, meta) in enumerate(cards):
@@ -79,6 +87,12 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
                 "VALUES (?, ?, ?, 'factonio', ?, ?, ?, ?)",
                 (card_id, title, body, status, workstream, json.dumps([skill]), 100 + i),
             )
+            if skill == "factonio:implement" and (status != "cancelled" or meta is not None):
+                from factonio.verification.panel import parse_unit_slug
+                from tests._repo_fixtures import seed_build
+                seq = conn.execute("SELECT rowid FROM tasks WHERE id=?", (card_id,)).fetchone()[0]
+                seed_build(workstream, card_id, parse_unit_slug(body), repository=REPO, created=100 + i, seq=seq,
+                           handoff=meta if meta and (meta.get("pr_number") or meta.get("head_sha")) else None)
             if meta is not None:
                 conn.execute(
                     "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
@@ -88,15 +102,16 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
 
 
 def _merged(number: int, workstream: str = WS) -> None:
-    from factonio import trail
 
-    trail.log_decision("land_change", workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
+    from tests._landing import landing
+    landing(workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
                        evidence={"change_id": number}, result="merged")
 
 
 def _closed_delivery_ws() -> None:
-    _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 1}),
-           ("t_done", "[implement] Unit A", WS, "done", {"pr_number": 5, "repo": REPO})])
+    seed_plan(WS, definition("unit-a"), repository=REPO, card="t_plan")
+    _seed([("t_plan", "[define] Plan", WS, "done", {})])
+    _seed([("t_done", "[implement] Unit A", WS, "done", {"pr_number": 5, "repo": REPO})], body="- Unit: `unit-a`\n")
     _merged(5)
 
 
@@ -121,7 +136,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
             res = start_workstream(REPO, "Fix it", mode="quick")
             self.assertNotIn("unit", res)
             self.assertNotIn("- Unit:", _tasks()[res["task_id"]]["body"])
-            self.assertNotIn("unit", _rows("start_workstream")[0]["evidence"])
+            self.assertIsNone(_rows("start_workstream")[0]["evidence"]["unit"])
 
     def test_define_workstream_and_invalid_slugs_fail_closed_without_cards(self):
         from factonio.orchestrator import start_workstream
@@ -135,7 +150,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     start_workstream(REPO, "Fix it", mode="quick", unit=bad)
             self.assertEqual(_tasks(), {})
-            self.assertEqual(_rows("start_workstream"), [])
+            self.assertEqual([r["workstream"] for r in _rows("start_workstream")], [WS])  # only _register's seed
 
 
 class TestWorkstreamClosureStatus(unittest.TestCase):
@@ -144,20 +159,31 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
-            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO}),
-                   ("t_b", "[implement] B", WS, "done", {"pr_number": 6, "repo": REPO})])
+            record_start(WS, REPO, define="t_plan")
+
+            def deliver(workstream: str, prefix: str, first: int) -> None:
+                for card, unit, number in (("a", "unit-a", first), ("b", "unit-b", first + 1)):
+                    _seed([(prefix + card, "[implement] A", workstream, "done", {"pr_number": number, "repo": REPO})], body=f"- Unit: `{unit}`\n")
+
+            deliver(WS, "t_", 5)
             _merged(5)
             st = workstream_closure_status(WS)
             self.assertEqual((st["ok"], st["closed"], st["units_total"], st["merged_units"]), (True, False, 2, 1))
             _merged(6)
             st = workstream_closure_status(WS)  # no planned count: between units, never closed by inference
             self.assertEqual((st["closed"], st["reason"], st["waiting_reason"]), (False, None, "between_units"))
-            _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 2})])
-            st = workstream_closure_status(WS)
+            planned = "acme-svc-planned"
+            _seed([("t_plan", "[define] Plan", planned, "done", {})])
+            seed_plan(planned, definition("unit-a", "unit-b"), repository=REPO, card="t_plan")
+            deliver(planned, "t_p", 7)
+            _merged(7, planned)
+            self.assertFalse(workstream_closure_status(planned)["closed"])
+            _merged(8, planned)
+            st = workstream_closure_status(planned)
             self.assertEqual((st["closed"], st["reason"], st["closed_reason"]), (True, "planned_units_merged",
                                                                                  "planned_units_merged"))
-            _seed([("t_c", "[implement] C", WS, "running", None)])
-            st = workstream_closure_status(WS)
+            _seed([("t_c", "[implement] C", planned, "running", None)])
+            st = workstream_closure_status(planned)
             self.assertEqual((st["closed"], st["active_cards"]), (False, 1))
             self.assertEqual(workstream_closure_status("acme-svc-other")["closed"], False)
 
@@ -169,11 +195,17 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
             _register(home)
             run_dir = get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS
             _seed([("t_def", "[define] [investigate] Why", WS, "done", None)], body="- Mode: `investigate`\n")
+            from factonio import ledger
+            from factonio.ledger.observations import handoff
+            from factonio.orchestrator.run_documents import record_request
+            record_request(WS, None, mode="investigate", repo=REPO, repository=REPO, title=WS, request="Why", card_id="t_def")
             st = workstream_closure_status(WS)
             self.assertEqual((st["mode"], st["closed"], st["report_exists"]), ("investigate", False, False))
             self.assertFalse(run_dir.exists())  # read-only: never creates the run directory
             run_dir.mkdir(parents=True)
             (run_dir / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
+            self.assertFalse(workstream_closure_status(WS)["closed"])
+            ledger.append(WS, lambda events: handoff(events, dict(kind="report", card_id="t_def", root_cause="Found it.")))
             st = workstream_closure_status(WS)
             self.assertEqual((st["closed"], st["reason"]), (True, "investigation_complete"))
 
@@ -207,6 +239,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             self.assertEqual(ev["unit"], "api-guards")
             self.assertNotIn("retry_decision_id", ev)
             self.assertNotIn("closed_workstream_override", ev)
+            record_start("acme-svc-legacy", REPO)
             legacy = spawn_build_card(REPO, "acme-svc-legacy", "Unit B", "Do B")
             self.assertNotIn("unit", legacy)
             self.assertNotIn("- Unit:", _tasks()[legacy["task_id"]]["body"])
@@ -226,9 +259,10 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             _register(home)
             for i, (title, expected) in enumerate(cases.items()):
                 with self.subTest(title=title):
+                    record_start(f"acme-svc-t{i}", REPO)
                     res = spawn_build_card(REPO, f"acme-svc-t{i}", title, "Do")
                     self.assertEqual(_tasks()[res["task_id"]]["title"], expected)
-                    self.assertEqual(_rows("spawn_build", f"acme-svc-t{i}")[0]["why"], title.strip())
+                    self.assertEqual(_rows("spawn_build", f"acme-svc-t{i}")[0]["why"], expected)
 
     def test_max_retries_alias_wins_and_invalid_limit_displays_default(self):
         from factonio.orchestrator import get_repo, spawn_build_card
@@ -240,6 +274,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
                 res = spawn_build_card(REPO, WS, "Unit A", "Do A")
             self.assertIn("- Max retries: `5`\n", _tasks()[res["task_id"]]["body"])
             with mock.patch("factonio.orchestrator.get_repo", return_value={**repo, "max_retries": None}):
+                record_start(f"{WS}-b", REPO)
                 res = spawn_build_card(REPO, f"{WS}-b", "Unit B", "Do B")  # a first Build: no Retry budget needed
             self.assertIn("- Max retries: `3`\n", _tasks()[res["task_id"]]["body"])
 
@@ -329,15 +364,18 @@ class TestSpawnImplementationGuards(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             _closed_delivery_ws()
+            folder = get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS
+            before = set(folder.rglob("*"))
             with self.assertRaisesRegex(ValueError, r"is closed \(planned_units_merged\).*factonio_start.*"
                                                     r"allow_closed_workstream=True"):
                 spawn_build_card(REPO, WS, "Late", "Late unit")
             self.assertEqual(set(_tasks()), {"t_plan", "t_done"})
-            self.assertEqual(_rows("spawn_build"), [])
-            self.assertFalse((get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS).exists())
+            self.assertEqual([r["card_id"] for r in _rows("spawn_build")], ["t_done"])
+            self.assertEqual(set(folder.rglob("*")), before)
             res = spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
             self.assertIs(_rows("spawn_build")[0]["evidence"]["closed_workstream_override"], True)
             # The override is only recorded when it was actually needed.
+            record_start("acme-svc-open", REPO)
             open_ws = spawn_build_card(REPO, "acme-svc-open", "U", "Do", allow_closed_workstream=True)
             ev = {r["card_id"]: r["evidence"] for r in _rows("spawn_build")}
             self.assertNotIn("closed_workstream_override", ev[open_ws["task_id"]])
@@ -365,20 +403,23 @@ class TestSpawnDesignGuard(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             _closed_delivery_ws()
+            folder = get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS
+            before = set(folder.rglob("*"))
             for bad in (1, "yes", None):
                 with self.assertRaisesRegex(ValueError, "allow_closed_workstream must be a boolean"):
                     spawn_design_card(REPO, WS, allow_closed_workstream=bad)
             with self.assertRaisesRegex(ValueError, "is closed"):
                 spawn_design_card(REPO, WS, title="Late design")
             self.assertEqual(set(_tasks()), {"t_plan", "t_done"})
-            self.assertFalse((get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS).exists())
+            self.assertEqual(set(folder.rglob("*")), before)
             self.assertEqual(_rows("spawn_design"), [])
             res = spawn_design_card(REPO, WS, title="Late design", allow_closed_workstream=True)
             self.assertTrue(res["ok"])
             self.assertIs(_rows("spawn_design")[0]["evidence"]["closed_workstream_override"], True)
+            record_start("acme-svc-fresh", REPO)
             fresh = spawn_design_card(REPO, "acme-svc-fresh", title="Design")
             ev = {r["card_id"]: r["evidence"] for r in _rows("spawn_design")}
-            self.assertNotIn("closed_workstream_override", ev[fresh["task_id"]])
+            self.assertIs(ev[fresh["task_id"]]["closed_workstream_override"], False)
 
 
 class TestSpawnVerifyUnit(unittest.TestCase):
@@ -393,7 +434,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_checkout(home, REPO, git_repo=True, specs=(WS,))
-            pr = spawn_verification_pair(REPO, WS, 5, unit="API-Guards")
+            pr = spawn_verification_pair(REPO, WS, 5, head_sha=SHA, unit="API-Guards")
             local = spawn_verification_pair(REPO, WS, branch="feat/x", head_sha=SHA, unit="api-guards")
             for res in (pr, local):
                 self.assertEqual(res["unit"], "api-guards")
@@ -402,17 +443,17 @@ class TestSpawnVerifyUnit(unittest.TestCase):
                 self.assertEqual({parse_unit_slug(_tasks()[t]["body"]) for t in ids}, {"api-guards"})
             self.assertEqual([r["evidence"]["unit"] for r in _rows("spawn_verify")], ["api-guards", "api-guards"])
             write_spec("acme-svc-plain")
-            plain = spawn_verification_pair(REPO, "acme-svc-plain", 6)
+            plain = spawn_verification_pair(REPO, "acme-svc-plain", 6, head_sha=SHA)
             self.assertNotIn("unit", plain)
             self.assertNotIn("- Unit:", _tasks()[plain["verify_code_task_id"]]["body"])
-            self.assertNotIn("unit", _rows("spawn_verify", "acme-svc-plain")[0]["evidence"])
+            self.assertIsNone(_rows("spawn_verify", "acme-svc-plain")[0]["evidence"]["unit"])
 
     def test_high_rigor_panel_lanes(self):
         from factonio.orchestrator import spawn_verification_pair
 
         with isolated_hermes_home(stores=True) as home:
             _register_checkout(home, REPO, git_repo=True, specs=(WS,))
-            for target in ({"pr_number": 5}, {"branch": "feat/x", "head_sha": SHA}):
+            for target in ({"pr_number": 5, "head_sha": SHA}, {"branch": "feat/x", "head_sha": SHA}):
                 res = spawn_verification_pair(REPO, WS, rigor="high", panel_models=TWO_VENDORS, unit="api-guards",
                                               **target)
                 self.assertEqual(len(res["spawned_cards"]), 3)
@@ -461,7 +502,8 @@ def _run_cli(*argv: str) -> tuple[int, str]:
     setup_fn(parser)
     out = io.StringIO()
     code = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+    from tests._repo_fixtures import owner_terminal
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), owner_terminal():
         try:
             handler_fn(parser.parse_args(list(argv)))
         except SystemExit as exc:
@@ -479,7 +521,8 @@ class TestToolsAndCli(unittest.TestCase):
         self.assertNotIn("allow_retry_overflow", props["factonio_spawn_build"])
         for name in ("factonio_spawn_build", "factonio_spawn_design"):
             self.assertEqual(props[name]["allow_closed_workstream"]["type"], "boolean")
-        self.assertEqual(props["factonio_update_repo"]["max_retries"]["minimum"], 1)
+        for name in ("factonio_add_repo", "factonio_update_repo"):
+            self.assertNotIn("max_retries", props[name])
         self.assertNotIn("unit", props["factonio_update_repo"])
 
     def test_tools_forward_raw_values_so_domain_fails_closed(self):
@@ -499,7 +542,7 @@ class TestToolsAndCli(unittest.TestCase):
             self.assertEqual(len(_tasks()), n)
             out = call("factonio_start", repo=REPO, request="Plan", mode="feature", unit="api-guards")
             self.assertFalse(out.get("ok", True), out)
-            out = call("factonio_spawn_verify", repo=REPO, workstream=WS, change_id=5, unit="api-guards")
+            out = call("factonio_spawn_verify", repo=REPO, workstream=WS, change_id=5, head_sha=SHA, unit="api-guards")
             self.assertEqual(out["unit"], "api-guards")
 
     def test_cli_start_unit_and_resolved_limit_output(self):
@@ -580,7 +623,8 @@ class TestUnitStampConflicts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "`- Unit:` stamp"):
                 start_workstream(REPO, "Fix it\n- Unit: `other`\n", mode="quick")
             self.assertEqual(_tasks(), {})
-            self.assertEqual(_rows("start_workstream") + _rows("spawn_verify"), [])
+            self.assertEqual([r["workstream"] for r in _rows("start_workstream")], [WS])
+            self.assertEqual(_rows("spawn_verify"), [])
 
     def test_generated_body_conflict_fails_before_card_or_branch(self):
         from factonio import orchestrator
@@ -615,8 +659,12 @@ class TestSpawnSerialization(unittest.TestCase):
             barrier = threading.Barrier(2, timeout=10)
             real_get_repo, real_snapshot = orchestrator.get_repo, orchestrator._closure_snapshot
 
+            entered = threading.local()
+
             def get_repo(spec: str) -> Any:
-                barrier.wait()  # both callers enter the spawn together
+                if not getattr(entered, "spawn", False):
+                    entered.spawn = True
+                    barrier.wait()  # align entry, not the registry recheck inside the spawn lock
                 return real_get_repo(spec)
 
             def slow_snapshot(*a: Any, **kw: Any) -> Any:
@@ -840,7 +888,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
             self.assertIn(phrase, JOURNEY_WITHHELD_BLIND_LINE)
         for ref in ("build/references/workflow-reference.md", "define/references/spec-and-modes-reference.md"):
             text = (PLUGIN_ROOT / "skills" / ref).read_text(encoding="utf-8")
-            self.assertIn("withholds", text.split("--evidence <file> --json`", 1)[1].split("\n", 1)[0], ref)
+            self.assertRegex(text.split("--evidence <file> --json`", 1)[1].split("\n", 1)[0], r"withh(olds|eld)", ref)
 
     def _harness(self, home: Path, hooks: list[dict[str, Any]]) -> None:
         from factonio.harness import bootstrap_verify_harness
@@ -854,7 +902,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
         ids = {"define": start_workstream(REPO, "Plan it")["task_id"],
                "build": spawn_build_card(REPO, WS, "Unit A", "Do A")["task_id"]}
         write_spec(WS)
-        pair = spawn_verification_pair(REPO, WS, 5)
+        pair = spawn_verification_pair(REPO, WS, 5, head_sha=SHA)
         ids.update(code=pair["verify_code_task_id"], behavior=pair["verify_behavior_task_id"])
         return {phase: _tasks()[tid]["body"] for phase, tid in ids.items()}
 

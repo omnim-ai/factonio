@@ -4,47 +4,39 @@ from __future__ import annotations
 
 import logging
 import re
-import shlex
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, Optional
 
-from ..config.config import resolve_phase_model, resolve_publish_policy, run_data_dir
+from .. import ledger
+from ..config.config import resolve_phase_model, resolve_publish_policy
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.store_kanban import completion_route, resolve_calling_session_id, subscribe_route
 from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..foundation.validators import validate_unit_slug
+from ..foundation.vocabulary import StateUnknown
 from ..verification.panel import parse_unit_slug, unit_slug_anywhere
+
+
+class OtherBoard(StateUnknown):
+    """This Workstream lives on another board. Nothing is wrong: its own board's turn looks after it."""
+
+
+def require_active_board(stream: str, events: list[ledger.Event], conn: Any = None) -> None:
+    """Absence is evidence only on the board that accepted this Workstream."""
+    from ..foundation.store_kanban import board_file, board_id, resolve_kanban_db_path
+    from ..ledger.plans import origin_of
+
+    origin = origin_of(events)
+    if (not origin or origin.data.get("board") != board_id() or
+            conn is not None and board_file(conn) != str(resolve_kanban_db_path().resolve())):
+        raise OtherBoard("Select the board where this Workstream started and try again.", stream)
 
 
 def facade() -> ModuleType:
     """The ``orchestrator`` package module, resolved at call time so `mock.patch` seams reach every caller."""
     return sys.modules[__name__.rpartition(".")[0]]
-
-
-class AutomaticStart(NamedTuple):
-    """The recorded decision that starts a Card without a calling session, the assessment Card it was made on and the
-    schedule row as the check ``claimed`` it. ``held``: the reason of a hold that is known; every other check then runs and
-    nothing is created."""
-
-    decision_id: str
-    source_card: str
-    claimed: Any
-    held: Optional[str] = None
-
-
-def card_reporter(conn: Any, session_id: Optional[str], start: Optional[AutomaticStart], source_card: Optional[str] = None
-                  ) -> tuple[Optional[str], Callable[[str], bool]]:
-    """``(the session a new Card belongs to, what subscribes that Card)``: the calling session, or, for an automatic
-    ``start`` and a decision's first action that no session asked for, the proven driver of its assessment Card
-    (``source_card``) and else nobody."""
-    session = resolve_calling_session_id(session_id) if start is None else None
-    if start is None and (session is not None or source_card is None):
-        return session, lambda task_id: facade().auto_subscribe_task(conn, task_id, session_id=session)
-    route = completion_route(conn, start.source_card if start else str(source_card))
-    return (route or {}).get("chat_id"), lambda task_id: subscribe_route(conn, task_id, route)
 
 
 logger = logging.getLogger("factonio.orchestrator")
@@ -72,18 +64,6 @@ BENCHMARK_MEASUREMENT_MANTRAS: tuple[str, ...] = (
 )
 
 
-def has_design_artifacts(workstream: str) -> Optional[Path]:
-    """Return the run's design/ directory if Design produced files there, else None."""
-    d = run_data_dir(workstream) / "design"
-    if d.is_dir():
-        try:
-            if any(p.name != ".gitkeep" for p in d.iterdir()):
-                return d
-        except OSError:
-            pass
-    return None
-
-
 def effective_ui(receipt: Mapping[str, Any], has_ui: Any) -> Optional[bool]:
     """The UI choice a round on ``receipt`` reviews under, shared by its earned mode and its ``review_key``: the
     request's ``has_ui``, else the receipt's own. ``None`` is unknown (a malformed value never defers to the receipt)."""
@@ -106,27 +86,11 @@ def phase_model_kwargs(phase: str, repo_slug: str, subphase: Optional[str] = Non
     }
 
 
-def generated_contract_rule(acceptance_path: Path) -> str:
-    """How the worker of a Card stamped `define_outputs.CONTRACT_STAMP` delivers its Acceptance Contract. The command names
-    the installed plugin and this interpreter, so it runs from any checkout."""
-    tool = Path(__file__).resolve().parents[3] / "tools" / "define_outcomes.py"
-    command = shlex.join([sys.executable or "python3", "-B", str(tool), "render", str(acceptance_path.parent)])
-    return (
-        f"`{acceptance_path}` is the public Acceptance Contract Behavior Check reads instead of `spec.md`. It is generated: "
-        "edit only `spec.md`, then after its last edit run\n\n"
-        f"```sh\n{command}\n```\n\n"
-        "It then contains ONLY the Goals & Acceptance Criteria, the Non-goals and the Verification commands, copied exactly "
-        "(zero Technical approach), so everything there is public: Verification commands holds only runnable public checks, and engineering checks and design reasoning go "
-        "under Technical approach. `kanban_complete` is refused while the two files disagree.\n"
-    )
-
-
 def verification_gap_section(escaped_from: str) -> str:
     """Required Define-card section for regressions that escaped a passed Verification."""
     return (
         f"## Verification Gap Analysis (required)\n"
-        f"This regression escaped Verification card `{escaped_from}`. Before the task DAG, `spec.md` MUST include a "
-        f"`## Verification Gap Analysis` section that analyzes BOTH independent verification lanes "
+        f"This regression escaped Verification card `{escaped_from}`. Use `gap_analysis` to analyze BOTH independent verification lanes "
         f"(naming a single gate, or CI alone, is not sufficient):\n"
         f"1. Why Code Check missed the bug: the code-level check, edge case, or blast-radius invariant that "
         f"failed to catch it.\n"
@@ -136,7 +100,7 @@ def verification_gap_section(escaped_from: str) -> str:
         f"Architecture -> Types -> Lint/CI check naming the fix -> Behavioral test -> Skill text last.\n"
         f"4. Proves the proposed check fails against the original escaped failure before the fix (and passes after), "
         f"recording the exact command, and adds a new hidden black-box scenario reproducing the escape "
-        f"(never referenced from `spec.md`).\n"
+        f"(never referenced from the definition).\n"
     )
 
 
@@ -149,11 +113,11 @@ def bug_repro_contract(repro_dir: Optional[Path]) -> str:
         "public boundary (CLI, HTTP API, or documented entrypoint). Never write to, commit in, or mutate the "
         "registered checkout or a tracked file of this Card's own worktree; experiments belong in scratch.\n"
         "2. Prove it fails on the current base checkout (this Card's worktree, read-only) and record the exit code.\n"
-        "3. Add `## Failing Regression Test` to `spec.md` with: the exact artifact path, the intended repo "
+        "3. Set `regression` in `definition.json` with: the exact artifact path, the intended repo "
         "destination path, the exact run command, and the observed failing exit code plus a 1-line error "
         "signature on base.\n"
         "4. This regression test is shared with Build and Code Check; keep the hidden black-box bug "
-        "checks distinct from it, and keep `spec.md` and the regression test free of `holdout/` references.\n"
+        "checks distinct from it, and keep `definition.json` and the regression test free of `holdout/` references.\n"
         "5. Complete with `repro_test_path`, `repro_command`, and `repro_base_exit_code` in metadata.\n"
     )
 
@@ -178,7 +142,7 @@ def mode_contract_section(mode: str, *, report_path: Optional[Path] = None, repr
         mantras = "\n".join(f"{i}. {m}" for i, m in enumerate(BENCHMARK_MEASUREMENT_MANTRAS, 1))
         return (
             "## Performance Contract (benchmark-checklist)\n"
-            "State in `spec.md` (or in the PR body when Definition is skipped): the user-visible operation and its "
+            "State in `definition.json` (or in the PR body when Definition is skipped): the user-visible operation and its "
             "metric, a representative workload, the measured baseline, the owner's target, the correctness "
             "constraints, and the exact reproducible before/after comparison command. Code Check compares "
             "before/after benchmarks on identical inputs, checks warmup and variance, and rejects any correctness "
@@ -249,31 +213,6 @@ def local_only_delivery_section(base_branch: str) -> str:
     )
 
 
-def publish_line(publish_policy: str, integration: Any) -> str:
-    """The Build Card header line of the publish policy; a bound Workstream's Build (``integration``, its base) is
-    local-only under any policy, and stamps that base."""
-    return f"- Publish policy: `{publish_policy}`\n" if integration is None else \
-        f"{integration.stamp}- Publish policy: `local-only` (integration branch)\n"
-
-
-def integration_delivery_section(branch: str) -> str:
-    """Build-card section of a bound Workstream, under either ``publish_policy``: a local branch on the local integration
-    branch, nothing published."""
-    return (
-        "## Local-Only Delivery (integration branch)\n"
-        f"This Workstream collects its Units on the integration branch `{branch}`. Follow the skill's Local-Only "
-        "Delivery rules whatever the Repository's publish policy is, with these terms:\n"
-        f"1. This worktree starts at the tip of the local branch `refs/heads/{branch}`, the real base of this Unit. Diff "
-        f"and rebase against that local branch only: a remote branch named `{branch}` is not this Unit's base.\n"
-        "2. Commit on this worktree branch and publish nothing: no remote branch and no Change on any forge.\n"
-        "3. The repository's local build, lint and test commands (and the `.factonio/` harness when present) pass at "
-        "the committed head.\n"
-        f"4. Report in `kanban_complete` metadata: `branch` (this worktree branch), `base_branch` (`{branch}`), "
-        "`head_sha` (the full `git rev-parse HEAD`), `pr_title` and `pr_body` (a concise briefing), plus `repo` and "
-        "`checks_run`.\n"
-    )
-
-
 # Stands in for the worker's worktree branch (unknown until Hermes creates the card); '+' never occurs in a
 # repository path, and the shell-quoted placeholder is swapped for a `git branch --show-current` substitution.
 _CURRENT_BRANCH_PLACEHOLDER = "factonio+branch"
@@ -305,6 +244,15 @@ def unit_line(unit: Optional[str]) -> str:
 
 def optional_unit(unit: Any) -> Optional[str]:
     return None if unit is None else validate_unit_slug(unit)
+
+
+def meant_unit(workstream: str, unit: Any) -> Optional[str]:
+    """The Unit a request is about. Only a plan of several Units has to be told which one. While a newer plan is being
+    written the last one still says so: whether work may start is decided elsewhere."""
+    if unit is not None:
+        return optional_unit(unit)
+    plans = [e.data["units"] for e in ledger.read(workstream) if e.type == "plan.submitted"]
+    return str(plans[-1][0]["id"]) if plans and len(plans[-1]) == 1 else None
 
 
 def unit_field(unit: Optional[str]) -> dict[str, Any]:
@@ -358,3 +306,20 @@ def shell_block(command: str) -> str:
 
 def mapping_or_empty(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def digest_of(data: dict[str, Any]) -> str:
+    """The fingerprint of ``data`` as the ledger will hold it (`ledger.events.recorded`)."""
+    from ..verification.decision_host import terms_digest
+
+    return terms_digest(ledger.events.recorded(data))
+
+
+def pinned(question: dict[str, Any], original: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A question as the ledger will hold it, with the digest of exactly those terms. Two questions can differ only in what
+    the ledger withholds: then ``original`` tells them apart."""
+    from ..config.config.settings import private_digest
+    from ..ledger.questions import bound_terms
+
+    data = ledger.events.recorded(question if original is None else {**question, "original": private_digest(original)})
+    return {**data, "digest": digest_of(bound_terms(data))}

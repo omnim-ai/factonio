@@ -5,18 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from ..foundation.validators import FULL_SHA_RE, IDEMPOTENCY_KEY_MAX_LEN, WORKSTREAM_RE
-from ..foundation.vocabulary import DELIVERY_TARGETS, HOOK_KINDS, LAND_METHODS, TRIAGE_ACTIONS
+from ..foundation.vocabulary import HOOK_KINDS, LAND_METHODS, TRIAGE_ACTIONS
 from .agent_tools_common import ALLOW_CLOSED_SCHEMA, CHANGE_ID_SCHEMA, UNIT_SCHEMA
-
-
-_TARGET_SCHEMA: dict[str, Any] = {
-    "type": "string",
-    "enum": list(DELIVERY_TARGETS),
-    "description": "Omit for direct delivery to the registered Repository. A Workstream with an integration branch must "
-    "name 'integration' (the configured fork, under the integration_* policies) or 'upstream' (under the Repository's "
-    "own policies). A verified Unit is published, gated and landed with 'integration', the combined release "
-    "of the integration branch with 'upstream'.",
-}
 
 
 SPAWN_BUILD_DESCRIPTION = (
@@ -153,13 +143,11 @@ RERUN_SPECIALIST_PARAMETERS: dict[str, Any] = {
 # What a gate selector takes: the visible help and the corrections of `agent_tools_delivery` share these words.
 GATE_CHANGE_ID = "one PR or MR number, or a branch of a local-forge Repository"
 GATE_STACK = "a nonempty list of positive PR numbers"
-GATE_TARGET = "integration for a Unit or upstream for the combined release"
 
 
 CHANGE_GATE_DESCRIPTION = (
     "Check a Change's gate: needs repo and change_id or stack_change_ids. "
-    f"Direct delivery: `change_id` is {GATE_CHANGE_ID}; `stack_change_ids` is {GATE_STACK}. A Workstream with an "
-    f"integration branch needs `workstream`, `target` ({GATE_TARGET}) and one `change_id`, never a stack. "
+    f"`change_id` is {GATE_CHANGE_ID}; `stack_change_ids` is {GATE_STACK}. "
     "Reads the live HEAD SHA, draft/mergeable status, review threads and CI checks through the forge. Always run before reporting a Change ready or landing it. Reports "
     "`blocker_category` (priority order `conflicts`, `review_threads`, `ci_failed`, `human_approval`, "
     "`ci_pending`), `human_approval` `approval_gates`, `review_automation_running`, `had_previous_passing_ci` "
@@ -173,12 +161,12 @@ CHANGE_GATE_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
         "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-        "change_id": {**CHANGE_ID_SCHEMA, "description": f"The Change: {GATE_CHANGE_ID}. Required unless a direct "
+        "change_id": {**CHANGE_ID_SCHEMA, "description": f"The Change: {GATE_CHANGE_ID}. Required unless "
                       "stack_change_ids is given."},
         "stack_change_ids": {
             "type": "array",
             "items": {"type": "integer"},
-            "description": f"The stack of Changes: {GATE_STACK}, in any order. Replaces change_id; direct delivery only.",
+            "description": f"The stack of Changes: {GATE_STACK}, in any order. Replaces change_id.",
         },
         "verified_head_sha": {
             "type": "string",
@@ -189,9 +177,7 @@ CHANGE_GATE_PARAMETERS: dict[str, Any] = {
             "default": False,
             "description": "Fetch the base branch and PR head into the registered checkout before drift checks.",
         },
-        "target": _TARGET_SCHEMA,
-        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream); "
-                       "required for one with an integration branch."},
+        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },
     "required": ["repo"],
@@ -245,7 +231,6 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
             "default": False,
             "description": "Fetch base/head into the registered checkout before drift and continuity checks.",
         },
-        "target": _TARGET_SCHEMA,
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream); when "
                        "several reviewed this Change, also the one whose Verify round must pass."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card); when several "
@@ -256,13 +241,8 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
 
 
 PUBLISH_CHANGE_DESCRIPTION = (
-    "Explicitly publish a verified local branch (publish_policy: ask): refuse unless refs/heads/<branch> "
-    "is exactly expected_head_sha and passed local verification, push that SHA, open the Change on the "
-    "Repository's forge (GitHub PR / GitLab MR), and confirm it live. With target=integration the verified Unit goes to "
-    "the configured fork instead, onto the Workstream's integration branch, which the first publication creates there; "
-    "repeating a call continues from what an earlier one left and never opens a second Change. With target=upstream and "
-    "from_integration=true it pushes nothing and opens one Change from the fork's integration branch, which must already "
-    "be at expected_head_sha, into the default branch."
+    "Publish a locally verified branch at exactly expected_head_sha. Under publish_policy: ask, "
+    "show the returned directive and end the turn. The owner's Publish answer pushes that SHA and opens the Change."
 )
 
 
@@ -279,16 +259,8 @@ PUBLISH_CHANGE_PARAMETERS: dict[str, Any] = {
         "body": {"type": "string", "description": "Change body text."},
         "base_branch": {"type": "string", "description": "Change base branch (defaults to the Repository default branch)."},
         "draft": {"type": "boolean", "default": False, "description": "Open the Change as a draft."},
-        "remote": {"type": "string", "description": "Git remote to push to (default: origin). Omit it, and base_branch, with "
-                   "target=integration: both come from the owner's settings."},
-        "target": _TARGET_SCHEMA,
-        "from_integration": {
-            "type": "boolean",
-            "default": False,
-            "description": "With target=upstream: publish the combined integration branch, named by `branch`.",
-        },
-        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream); "
-                       "required for one with an integration branch."},
+        "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
+        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },
     "required": ["repo", "branch", "expected_head_sha", "title"],
@@ -502,10 +474,10 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
 
 LOG_DECISION_DESCRIPTION = (
     "Log a decision: needs decision (short label) and why (the reason). "
-    "Appends to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
-    "verification fixes, gate countersigns, and corrections. Rows are immutable; to correct one, "
+    "Adds a note to the ledger. Notes grant no permission. Record forks, pivots, "
+    "verification fixes and corrections. Rows are immutable; to correct one, "
     "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (land_change, "
-    "spawn_verify, mechanical_verify, the owner's retry_limit_decision, ...) are reserved, and the actor comes from "
+    "spawn_verify, mechanical_verify, ...) are reserved, and the actor comes from "
     "the runtime context."
 )
 
@@ -513,7 +485,7 @@ LOG_DECISION_DESCRIPTION = (
 LOG_DECISION_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "decision": {"type": "string", "description": "Short decision label, e.g. 'pivot_to_wal' or 'countersign_merge'."},
+        "decision": {"type": "string", "description": "Short decision label, e.g. 'pivot_to_wal'."},
         "why": {"type": "string", "description": "Plain-language reason a reviewer can audit; evidence or a "
                 "result does not replace it."},
         "phase": {
@@ -528,7 +500,8 @@ LOG_DECISION_PARAMETERS: dict[str, Any] = {
         "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
         "workstream": {"type": "string", "description": "Workstream (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id (defaults to the worker's Card)."},
-        "supersedes_id": {"type": "string", "description": "Id (d_...) of an earlier decision this row corrects."},
+        "supersedes_id": {"type": "string", "description": "Event id of an earlier note this corrects."},
+        "idempotency_key": {"type": "string", "description": "Repeat this key to retry the same note."},
     },
     "required": ["decision", "why"],
 }

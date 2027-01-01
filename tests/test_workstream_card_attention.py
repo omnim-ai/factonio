@@ -8,6 +8,8 @@ from hermes_cli import kanban_db
 from hermes_cli.kanban_db_connect import connect_closing
 
 from tests._env import isolated_hermes_home
+from tests.test_tenant_first_cards_pagination import _summaries
+from tests.test_watchdog_metrics_api import _cards
 
 
 class TestWorkstreamCardAttention(unittest.TestCase):
@@ -26,15 +28,13 @@ class TestWorkstreamCardAttention(unittest.TestCase):
             prefix = "/api/plugins/factonio"
             app.include_router(router, prefix=prefix)
             with TestClient(app) as client:
-                cards = client.get(prefix + "/cards?workstream=ws-audit")
-                summaries = client.get(prefix + "/workstreams?session_id=ses-audit")
+                cards = _cards(workstream="ws-audit")
                 detail = client.get(prefix + "/v2/workstreams/ws-audit")
-                for response in (cards, summaries, detail):
-                    self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(detail.status_code, 200, detail.text)
                 self.assertIn(("other", "done", "reject"), [
-                    (c["phase"], c["status"], c["verdict"]) for c in cards.json()["cards"]
+                    (c["phase"], c["status"], c["verdict"]) for c in cards["cards"]
                 ])
-                summary, = summaries.json()["workstreams"]
+                summary, = _summaries("ses-audit").values()
                 self.assertEqual((summary["workstream"], summary["card_count"]), ("ws-audit", 2))
                 self.assertEqual(summary["framing"], {"define": "done", "design": None})
                 self.assertEqual(summary["units"], [])
@@ -89,6 +89,9 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
         home = cls._home.__enter__()
         from dashboard.plugin_api import router
 
+        from tests._repo_fixtures import _register, seed_build, seed_review
+
+        _register(home)
         cls.ids = {}
         with connect_closing(home / "kanban.db") as db:
             _add(db, "ws-control", "[define] Scope", "pass")
@@ -97,15 +100,34 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
                     ws = f"ws-{phase}-{signal}".replace("_", "-")
                     _add(db, ws, "[define] Scope", "pass")
                     cls.ids[ws] = _add(db, ws, title, signal, skills)
+                    if phase == "verify-specialist" and signal in ("reject", "inconclusive"):
+                        pair = {lane: _add(db, ws, ELIGIBLE[f"verify-{lane}"], "pass") for lane in ("code", "behavior")}
+                        reviewer = dict(id="security", name="Security", model={}, role="advisory", card_id=cls.ids[ws], brief_sha256="b" * 64)
+                        # A local round keeps a background forge refresh from raising unrelated CI Attention.
+                        seed_review(ws, pair, repository="acme/svc", branch=f"feat/{signal}", head="a" * 40,
+                                    specialists=dict(schema_version=1, policy_revision=None, base_branch="main", reviewers=[reviewer]),
+                                    verdicts={"code": "pass", "behavior": "pass", "specialist:security": signal},
+                                    findings={"specialist:security": ["Review finding"]})
             for phase, title in ELIGIBLE.items():
                 ws = f"ws-eligible-{phase}"
                 if phase != "define":
                     _add(db, ws, "[define] Scope", "pass")
                 cls.ids[ws] = _add(db, ws, title, "reject", ["factonio:" + phase] if phase != "define" else None)
+                if phase.startswith("verify-"):
+                    lane = phase.removeprefix("verify-")
+                    other = "behavior" if lane == "code" else "code"
+                    sibling = _add(db, ws, ELIGIBLE["verify-" + other], "pass")
+                    seed_review(ws, {lane: cls.ids[ws], other: sibling}, repository="acme/svc", change=7,
+                                head="a" * 40, verdicts={lane: "reject", other: "pass"})
             _add(db, "ws-mixed", "[define] Scope", "pass")
             build = _add(db, "ws-mixed", "[build] Unit", "pass")
-            cls.ids["ws-mixed"] = _add(db, "ws-mixed", "[verify:code] Check", "reject", summary="Unit failure",
+            seed_build("ws-mixed", build, None, repository="acme/svc", created=1, seq=1, handoff={"pr_number": 7})
+            cls.ids["ws-mixed"] = _add(db, "ws-mixed", "[verify:code] Check", "reject", summary="Edited summary",
                                        parents=[build])
+            behavior = _add(db, "ws-mixed", ELIGIBLE["verify-behavior"], "pass", parents=[build])
+            seed_review("ws-mixed", {"code": cls.ids["ws-mixed"], "behavior": behavior}, repository="acme/svc",
+                        change=7, head="a" * 40, build=build, verdicts={"code": "reject", "behavior": "pass"},
+                        findings={"code": [{"severity": "blocking", "issue": "Unit failure"}]})
             _add(db, "ws-mixed", "[review] Audit", "reject", summary="Audit finding")
             _add(db, "ws-mixed", "[specialist:security] Review", "hard_block", ["factonio:verify-specialist"],
                  summary="Specialist blocked")
@@ -127,8 +149,7 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
         return response.json()
 
     def summaries(self):
-        body = self.get(f"/workstreams?session_id={SESSION}")
-        return {row["workstream"]: row for row in body["workstreams"]}, body["counts"]
+        return _summaries(SESSION), _cards(session_id=SESSION)["counts"]
 
     def v2(self):
         return {row["workstream"]: row for row in self.get("/v2/workstreams")["workstreams"]}
@@ -144,7 +165,7 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
                 ws = f"ws-{phase}-{signal}".replace("_", "-")
                 with self.subTest(phase=phase, signal=signal):
                     cid, row = self.ids[ws], rows[ws]
-                    cards = self.get(f"/cards?workstream={ws}")
+                    cards = _cards(workstream=ws)
                     card, = [c for c in cards["cards"] if c["id"] == cid]
                     self.assertEqual((card["phase"], card["status"], card["verdict"]), (wire_phase, *CARD_STATE[signal]))
                     state, status = EXPECTED.get(signal, (control["state"], "waiting"))
@@ -179,7 +200,7 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
                 row = rows[ws]
                 self.assertEqual((row["state"], row["unresolved_attention"]), ("attention", 1))
                 self.assertEqual(row["shared_attention"], "reject" if phase in ("define", "design") else None)
-                self.assertEqual(self.get(f"/cards?workstream={ws}")["counts"]["unresolved_attention"], 1)
+                self.assertEqual(_cards(workstream=ws)["counts"]["unresolved_attention"], 1)
                 if phase not in ("design",):  # a done Design also awaits the owner's approval (needs_you)
                     self.assertEqual(self.get(f"/v2/workstreams/{ws}")["status"], "attention")
 
@@ -189,7 +210,7 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
         self.assertEqual((row["state"], row["unresolved_attention"], row["shared_attention"]), ("attention", 1, None))
         self.assertEqual(row["attention_subtitle"], {"text": "Unit failure", "tone": "bad"})
         self.assertEqual([u["state"] for u in row["units"]], ["attention"])
-        cards = self.get("/cards?workstream=ws-mixed")
+        cards = _cards(workstream="ws-mixed")
         self.assertEqual(cards["counts"]["unresolved_attention"], 1)
         self.assertEqual((cards["counts"]["rejected"], cards["counts"]["inconclusive"], cards["counts"]["blocked"]),
                          (2, 1, 1))
@@ -201,7 +222,7 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
         expected = len(ELIGIBLE) + 1  # each eligible rejection plus the mixed Unit failure
         self.assertEqual(counts["unresolved_attention"], expected)
         self.assertEqual(sum(r["unresolved_attention"] for r in rows.values()), expected)
-        self.assertEqual(sum(self.get(f"/cards?workstream={ws}")["counts"]["unresolved_attention"] for ws in rows),
+        self.assertEqual(sum(_cards(workstream=ws)["counts"]["unresolved_attention"] for ws in rows),
                          expected)
         status = self.get("/status")["counts"]
         self.assertEqual(status["unresolved_attention"], expected)

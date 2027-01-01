@@ -103,9 +103,9 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 ```
 
 - Also `factonio_update_repo` from chat, or `/factonio` (`PATCH /api/plugins/factonio/repos/<slug>`, which requires `"confirmed": true`).
-- Each update appends an immutable `update_repo` row to `trail.db` with the changed fields and the actor (`human` Dashboard, `cli`, `orchestrator` agent tool).
-- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check`, `flag_audit`, the `integration_*` [fork settings](#integration-fork-owner-only) and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not. `plan_approval` (`auto` default, or `ask`) is set only with `hermes factonio plan policy <repo> --set ask|auto` ([pipeline](pipeline.md#the-four-phases)).
-- **Retry limits:** only `--max-retries N` / `max_retries` (an integer `>= 1`) on `add`, `update` / `edit`, `factonio_add_repo`, `factonio_update_repo` and `PATCH /repos/{slug}`, persisted as `max_retries` in `repos.json`.
+- The ledger records each policy decision on `repo:<slug>` before `repos.json` changes. Repeating the same setting records nothing. Other settings still use `update_repo` in the Trail.
+- **Owner-only:** `merge_policy`, `publish_policy`, `max_retries`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check`, `flag_audit` and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Use your own interactive terminal, not an agent shell, or confirm in Desktop. `plan_approval` (`auto` default, or `ask`) is set only with `hermes factonio plan policy <repo> --set ask|auto` ([pipeline](pipeline.md#the-four-phases)).
+- **Retry limits:** `--max-retries N` / `max_retries` (an integer `>= 1`) on `add`, `update` / `edit` and `PATCH /repos/{slug}`, persisted as `max_retries` in `repos.json`.
 - The default is the global `default_max_retries` (3) Retries (repeat Build Cards) per Unit (scoped task). The first Build Card is free, and so is one that follows a passing Verify with no recorded rejection, unless it was requested for named findings (`retry_finding_ids`). Any other costs one Retry, which a later pass never refunds. Restarts, crashes, timeouts and handoffs of the same Card cost nothing.
 - The retired `--max-fix-rounds` / `max_fix_rounds` input and invalid values fail closed with no write (CLI exit `2` / `1`, tool `ok: false`, HTTP `422`).
 - **`overlap_rebase_policy`** (`strict` / `conflicts_only` / `inherit`): the Repository override, else the global default, else `strict`. `conflicts_only` reports trunk overlap as `overlap_allowed` only when GitHub reports the Change `MERGEABLE`.
@@ -116,196 +116,15 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 - An absent or invalid stored value reads as `off`. `/v2` reports them with `source` `repo`, `default` or `invalid`.
 - They are not clearable: `null`, `inherit` and other values fail with HTTP `422` and no write.
 
-## Integration fork (owner-only)
+`publish_policy: ask` (default) keeps the verified commit local. An agent or non-owner terminal asks once in the Inbox. The question survives a restart and does not expire. Publish sends that commit. Not now keeps it local and returns your note on a repeat. Your own interactive terminal can publish directly. `auto` allows publishing without asking. Neither choice permits landing.
 
-Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. A Workstream with an [integration branch](#integration-branch-of-a-workstream) [publishes its Units there](#publishing-a-unit-to-the-fork) and [lands them there](#landing-a-unit-on-the-fork). One [combined Change](#releasing-the-integration-branch-upstream) then takes them upstream. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
+`merge_policy: ask` (default) asks the owner to land a specific commit on a named target. An agent or a terminal that might belong to one opens a durable question, not a timed prompt. Not now leaves the change open and stops repeat requests for that commit. You can still land it yourself. `auto` skips the question, not the Merge Gate.
 
-```bash
-git -C ~/dev/app remote add fork git@github.com:me/app.git   # the remote must exist first
-hermes factonio update acme/app --integration-remote fork --integration-repo me/app
-hermes factonio update acme/app --integration-publish-policy auto   # merge stays ask
-hermes factonio update acme/app --clear-integration   # also --clear-integration-publish-policy / -merge-policy
-```
-
-| Field | Rule |
-|---|---|
-| `integration_remote` | Plain name of an existing remote of the registered checkout, never `origin`, a URL, path or ref |
-| `integration_repo` | The fork's `owner/repo` or nested GitLab path, different from the upstream in any letter case |
-| `integration_publish_policy`, `integration_merge_policy` | `ask` or `auto`, each `ask` by default. They never inherit the upstream or global policy |
-
-- The two names are set and cleared together. An omitted field keeps its value, `null` for either name clears both, and `null` for a policy resets only that policy.
-- Every fetch and push URL of the remote, after Git URL rewrites, must reach that one fork on the registered forge host and port.
-- `origin` must still fetch from and push to only the upstream.
-- A Git remote group (`remotes.<name>`) named like the fork remote or `origin` is refused, because Git would use the group instead of the remote.
-- SSH host aliases are not resolved, so they are refused. The check is offline and does not ask the forge whether the fork exists.
-- `local` Repositories cannot have these settings.
-- A change is saved only with its `update_repo` row in `trail.db`: if that row cannot be written, the change is rolled back (CLI exit `1`, HTTP `503`).
-
-### Integration branch of a Workstream
-
-A Workstream opts in by itself: start it with `--integration-branch` (or `integration_branch` in `factonio_start`), or
-let the owner attach one later. Everything else keeps delivering directly.
-
-```bash
-hermes factonio start acme/app "Rework billing" --integration-branch billing
-hermes factonio integration-branch <workstream> --set billing   # owner-only; --clear returns to direct delivery
-```
-
-- The branch must be a plain Git branch name, different from the default branch of both the upstream and the fork.
-- Nothing is pushed. A missing local branch is created from the fork's tip or, only when the fork is confirmed not to have
-  it, from the upstream default. One already at that commit is used as it is. If the request then cannot be recorded, for
-  example on a full disk, the branches it created are removed again. One that a worktree or another Git command took over
-  since, or may have, stays and the refusal names it.
-- A local branch that is behind is never moved, checked out or not, because a `git switch` just starting would end on the
-  old files. The request is refused (`409` on the Dashboard) and names the Git command that fast-forwards the branch:
-  `git merge --ff-only` in the worktree that has it checked out, or `git fetch` in the registered checkout. Run it while
-  the checkout and all its worktrees are idle, then try again.
-- Local commits, or uncommitted work or an unfinished operation in a worktree on the branch, refuse the change and stay as
-  they are. So does another Git command at work, such as a slow checkout (or an `index.lock` it left behind): run the
-  command again once it has finished. So do a worktree added, and fork settings or a default branch changed, meanwhile.
-- Every Build of the Workstream starts from that local branch and stays local under either `publish_policy`.
-  Another base branch or a stack parent is refused. The worker of a Build created before the branch was attached is
-  blocked from pushing or opening a Change too.
-- A repeated start keeps the branch. Every owner change is recorded and gets a new `binding_revision`, also when it returns
-  to an earlier branch: earlier approvals and Verification stop counting. A Change then lands only after a newer round
-  passes for exactly its live commit: a rebased one needs its own round, even with `allow_patch_continuity`, and a
-  countersigned rejection is not a pass.
-- An approval under `ask` names the binding it was given for. After any change it authorizes nothing: approve again.
-- A Change that comes from the integration branch or a Build branch of a bound Workstream, in the fork or the upstream,
-  never lands directly, even when it was opened by hand. After the binding is cleared or changed it needs fresh
-  Verification and approval like any other Change of that Workstream. The same holds for publishing the branch it was
-  bound to, whichever Workstream is named. While that Workstream is paused, neither goes through.
-- An owner change waits while a publish (from the CLI, the Dashboard or an agent), a landing or a restack writes, and they
-  wait for it. The branch is read once more right before a merge or a restack's push, so one attached during the earlier
-  checks stops it.
-- Restacking or updating the base of a Change follows the same ownership: one that comes from a bound or paused
-  Workstream's branch is refused, whichever Workstream is named.
-- Setting the same branch again repeats every check of the local branch against the fork and changes nothing.
-- Until a branch is recorded as seen on the fork, each start, owner's `--set` or publication writes an `integration_lookup`
-  row before it looks there. If the Decision Trail cannot take that row, the request is refused without looking
-  (`state_unknown`, for a publication `unrecorded`). Once a publication has its `publish_intent` row, that one stands in. The
-  answer is recorded before anything else is read or fetched: `integration_sighting` when the branch is there, else a second
-  `integration_lookup` row (`absent`, or `failed` when the fork could not be read). A lookup without a recorded answer counts
-  as a possible sighting, and a later lookup does not change that. These rows keep the `binding_revision`, approvals and
-  Verification, and only stop a later publication from creating the branch again. The first start of a new installation,
-  whose Trail is still empty, records no lookup.
-- Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
-  or clears it.
-
-### Landing a Unit on the fork
-
-```bash
-hermes factonio change-gate acme/app <number> --target integration --workstream <workstream>
-hermes factonio land-change acme/app <number> --target integration --workstream <workstream> \
-  --expected-head-sha <sha>   # or factonio_change_gate / factonio_land_change with target and workstream
-```
-
-- `<number>` is the Change on the fork. The gate only reads the fork and never counts as approval.
-- The agent tool follows `integration_merge_policy`, whatever the other policies say. The owner's own command is its approval.
-- The Change must be the published one: from the Unit's branch on the fork into exactly the integration branch, open, not a
-  draft, mergeable, with passing CI, clear reviews and no open thread. `--allow-stacked-merge` is refused.
-- The Unit needs its publication and a passing local round under the current binding. Without `--allow-patch-continuity` the
-  live commit must be the verified one and the integration branch still at the base it was verified against.
-- With `--allow-patch-continuity`, a clean rebase of the verified commit may land when both patches are equal. That covers
-  file names and modes, the place of each change, whitespace, line endings, binary contents and submodule commits. Your Git
-  settings do not change the comparison. `--expected-head-sha` and any approval must name the live commit, which the merge is pinned to.
-- Landing is refused while any Workstream that owns the Unit's branch is paused, not only the one you name. It is also refused
-  when the owners cannot be established.
-- The merge uses the Repository's `merge_method`. Both branches stay on the fork. Unless `--keep-branch` is given, only the
-  Unit's local branch and worktree are cleaned up.
-- A merge the forge does not confirm is `unconfirmed`, not landed. Run the command again: it reads the live state first and
-  never merges twice. A merge found that way does not settle the Unit when a newer round rejected its commit.
-- The local integration branch is never moved. When it is behind, the result has `merged: true`, `local_synced: false` and a
-  `hold` with the Git command that fast-forwards it. Run that, then land again to confirm
-  `local_synced: true`. Later Units need the updated branch.
-- A landing settles its Unit and leaves the Workstream open.
-
-### Publishing a Unit to the fork
-
-```bash
-hermes factonio publish-change acme/app <branch> --target integration --workstream <workstream> \
-  --expected-head-sha <sha> --title "Add invoices"   # or factonio_publish_change with target and workstream
-```
-
-- It needs a passing local round of that Unit at exactly this commit, against the current commit of the local integration
-  branch and under the current binding. The agent tool also follows `integration_publish_policy`. The owner's own command
-  is its approval. The destination, remote and base come from the settings, so another `--base` or `--remote` is refused.
-- The first publication creates the integration branch on the fork, at the verified base commit and only while it is
-  confirmed absent. If somebody creates it first, theirs stays and the call stops (`base_race`). A branch that cannot be read
-  is not absent (`base_check_failed`). One that was there before, or may have been, is not created again
-  (`base_disappeared`): restore it on the fork, or set an integration branch with a new name. Clearing and setting the same
-  branch again does not help, because its earlier records stay. The refusal covers every branch the Decision Trail records as
-  seen there, by a binding, a start, an owner's `--set` or a publication, even a failed one. It also covers a binding by an
-  older version, which did not record where the branch was read from, and a lookup without a recorded answer. A creation that
-  timed out or lost its connection (`base_unconfirmed`) counts too, because the branch may still arrive. Only a push that the
-  fork certainly refused may be repeated (`base_create_failed`). A publication records its lookup before it asks the fork, so
-  what it saw still counts when it is killed or its `publish_change` row cannot be written.
-- A `publish_intent` row is written before anything on the fork, and a second one before the Change is requested. If the
-  Decision Trail cannot take a row, that step is not made (`unrecorded`). While the attempt has no `publish_change` row (the
-  Trail failed later, or the command was interrupted), what its rows announced counts as possibly created.
-  When a refusal cannot be recorded, the result keeps its `check` and adds `recorded: false`.
-- Only the verified commit is pushed, to the Unit's branch on the fork, never forced and never to `origin`. Neither branch
-  may be the fork's or the upstream's default branch.
-- It counts as published once the Change was read back on the fork with the right repositories, branches and commit, and
-  the `publish_change` row was written. Otherwise the result says what was pushed or created, `residual_refs` lists the
-  branches left on the fork, and `unconfirmed` marks an effect whose outcome is unknown. Nothing is removed.
-- Run the same command again to continue. It uses the open Change of the branch and never opens a second one. If one
-  already delivered this commit and is closed or merged, the call is refused (`change_settled`), also when only an
-  unanswered creation can have opened it. `change_id` and `url` name a Change found after such a call. It is also refused
-  while a Change of the branch is open against another base (`change_conflict`), or when a recorded one is no longer a
-  Change of that branch on the fork (`change_unidentified`).
-- When the forge gave no clear answer to the request for a Change (a timeout, a lost connection, a server error), it may
-  still open it. Until one is listed, the call is refused (`change_unconfirmed`) instead of requesting a second one. If none
-  ever appears, open it by hand on the fork, from the Unit's branch to the integration branch, and publish again. A request
-  that the forge refused can simply be repeated.
-
-### Releasing the integration branch upstream
-
-```bash
-hermes factonio publish-change acme/app <integration-branch> --target upstream --from-integration \
-  --workstream <workstream> --expected-head-sha <sha> --title "Add invoicing"
-hermes factonio change-gate acme/app <number> --target upstream --workstream <workstream>
-hermes factonio land-change acme/app <number> --target upstream --workstream <workstream> --expected-head-sha <sha>
-```
-
-- This opens one Change from the fork's integration branch into the upstream default branch. Nothing is pushed, neither to
-  the fork nor to `origin`. The fork must already be at the verified commit (`fork_head`), and the upstream branch must exist
-  (`base_missing`).
-- It needs a passing combined local round: the integration branch at exactly this commit, against the current upstream
-  default branch, under the current binding. Passes of its Units do not add up to one. Every required
-  [specialist](#specialist-reviewers) must pass at that commit too. Its journey evidence must be [fresh](#receipt-freshness)
-  against the live upstream commit on the day of each publication, a repeated one included (`local_verification`).
-- The agent tools follow the Repository's own `publish_policy` and `merge_policy`, never the `integration_*` ones. Under `ask`,
-  publishing and landing each need their own approval. The owner's own command is its approval.
-- Both steps are refused while any Workstream that owns the integration branch is paused, or when the owners cannot be
-  established.
-- A repeated or interrupted publication continues as it does [on the fork](#publishing-a-unit-to-the-fork): it uses the open
-  Change and never requests a second one while the first may still appear. A Change from somebody else's fork is never used.
-- `<number>` is the upstream Change, which only its recorded publication identifies. A Change of the fork with the same
-  number counts for nothing here.
-- The combined round that the first recorded publication carried also proves the upstream Change, at that commit. No later
-  combined round takes its place, also not after publishing again. One of the same commit that does not pass blocks landing.
-- As soon as the Change has a Verify round of its own, only the newest of those counts, also when it rejects or is
-  unfinished. No combined round counts again then, so only a new Verify of the Change clears a rejection. A countersigned
-  rejection does not count.
-- After the live commit moved, verify the Change again. For a clean rebase with an equal patch, `--allow-patch-continuity`
-  is enough, unless specialists are required: they must pass at the live commit.
-- If Mechanical Verification ran for the Change at the verified or live commit, its latest result must pass. Journey evidence
-  must be measured against the current upstream commit: when upstream moved since, verify the Change again.
-- When somebody else merged the Change, landing only records it, by the same rules. Journey evidence of a merged Change is held
-  to the upstream commit right before the merge, and a journey ceiling's `review_by` to the UTC day of the merge. This also
-  applies to Factonio's own merge: if upstream moved just before it, the result is `merged: true` with `check: verify_state`
-  and the landing is not recorded as verified. Landing again never merges twice.
-- That commit comes from GitHub's branch activity (pull request merges) or GitLab's project push events, searched back to
-  the days around the merge. A merge or squash commit also shows it by its first parent. A GitHub rebase or GitLab
-  fast-forward that is not listed there (a merge queue, or not recorded yet) and has journey evidence stays unrecorded until
-  landing again finds it, and the refusal says so.
-- The merge is pinned to the live commit and confirmed as [on the fork](#landing-a-unit-on-the-fork). Every branch stays on
-  the fork and locally. The local default branch is fast-forwarded where that is safe.
+A named remote must push only to the registered Repository. A filesystem `origin` accepted at registration can also be used. Changing the destination invalidates the question.
 
 ## Specialist reviewers
 
-A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. Only the owner [writes it](#writing-the-policy-owner-only). Only an owner [specialist countersign](#owner-countersign-of-failing-specialist-reviewers) accepts a failing required result. Verify rounds spawn one Card per reviewer, and required reviewers gate publication and landing (below). Two [example briefs](examples/specialist-reviewers/README.md) come with an offline walkthrough.
+A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. Only the owner [writes it](#writing-the-policy-owner-only). Only an owner [specialist countersign](#owner-acceptance-of-failing-specialist-reviewers) accepts a failing required result. Verify rounds spawn one Card per reviewer, and required reviewers gate publication and landing (below). Two [example briefs](examples/specialist-reviewers/README.md) come with an offline walkthrough.
 
 Stored fields (the key is absent when there are no reviewers):
 
@@ -339,8 +158,8 @@ hermes factonio specialists remove <repo> <id> [--expected-policy-digest D] --co
 - A worker context, an agent tool (`factonio_update_repo` / `factonio_add_repo` refuse `specialist_reviewers`) and a worker-origin request (`403`) get an `owner-only` refusal before anything is read. `hermes factonio update` has no flag for it.
 - The whole new list is validated before any write (`422` / exit `1`). A different `policy_digest` is a stale or concurrent edit: `409` (exit `1`) naming the `expected` `policy_digest`. Edits run under the registry lock, so two edits from one read land exactly once.
 - Only the `specialist_reviewers` key changes. Every other Repository setting is kept. An edit that changes nothing writes nothing (`changed: false`).
-- Each change appends one reserved `update_specialist_policy` Decision Trail row (actor `cli` or `human`) with `changed_reviewers[]` (`id`, `change` `added` / `edited` / `removed`, old and new `role`, `brief_sha256` and model selection), the old and new `required_policy_revision` and `policy_digest`. Brief text and names are never recorded. The result also reports `decision_id`, `changed_reviewers`, both revisions and `specialist_policy`.
-- An unreadable registry or `trail.db` fails closed (`503` / exit `1`). When the trail row cannot be written, the registry is restored.
+- Each change records a `decision.made` in the Repository ledger (actor `owner`) with `changed_reviewers[]` (`id`, `change` `added` / `edited` / `removed`, old and new `role`, `brief_sha256` and model selection), the old and new `required_policy_revision` and `policy_digest`. Brief text and names are never recorded. The result also reports `decision_id`, `changed_reviewers`, both revisions and `specialist_policy`.
+- An unreadable registry or ledger fails closed (`503` / exit `1`). A choice that cannot be recorded never changes the registry.
 - A stored policy that is invalid can only be replaced as a whole with `PATCH /repos/{slug}`. `set` and `remove` refuse it.
 - Advisory-only edits keep `required_policy_revision`, so they never stale a round. Any required change makes earlier rounds `stale` until a fresh Verify.
 
@@ -359,7 +178,7 @@ hermes factonio specialists remove <repo> <id> [--expected-policy-digest D] --co
 
 One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) gates `publish-change` of a verified local branch and every landing path (`land-change`, `factonio_land_change` and the dashboard), and `hermes factonio specialists status` reports it. It reads only the stored policy and the target's **newest** `spawn_verify` round. An older passing round never counts. A landing reads only the rounds of the Unit it lands (see [choosing the Unit](cli-and-tools.md#which-verify-round-decides-a-landing)).
 
-- `state` is `not_applicable` (no required reviewer now and none on that round), `pass` (every required reviewer passed), `countersigned` (an owner countersign covers exactly the failing required reviewers, [below](#owner-countersign-of-failing-specialist-reviewers)) or `blocked`. Only `blocked` refuses, with `check: specialist_review` and a reason naming each blocking reviewer and its next action. Advisory reviewers never delay a gate.
+- `state` is `not_applicable` (no required reviewer now and none on that round), `pass` (every required reviewer passed), `countersigned` (an owner countersign covers exactly the failing required reviewers, [below](#owner-acceptance-of-failing-specialist-reviewers)) or `blocked`. Only `blocked` refuses, with `check: specialist_review` and a reason naming each blocking reviewer and its next action. Advisory reviewers never delay a gate.
 - The round must match the current `required_policy_revision`, the live head and the target base exactly. A round recorded with a `null` base never matches. Any change to the required set, including removing the last required reviewer, needs a fresh full Verify.
 - A required reviewer is `pass`, `reject`, `inconclusive`, `pending`, `not_started`, `stale` or `missing` (no round, as for an untracked Change, or no roster entry). It is `crashed` when its Card ended without a completed run. It is `malformed` when the Card is not that reviewer's `verify-specialist` Card and stamp, or its result lacks a valid `verdict`, `reviewer_id`, `head_sha`, `reason` or `findings`. It is also `malformed` when its trusted header names another Repository, Change or branch, base, head or Workstream than the round, or when more than one round rosters it. Titles are never read.
 - A gate reads the specialist review from the same round its built-in checks judged. A different newest round blocks until the rounds settle.
@@ -369,8 +188,8 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - `round` and `history[]` rows carry what the round recorded of itself: `unit`, `head_sha`, `base_branch`, `base_commit`, `diff_base_sha`, `policy_revision` and `mechanical_verify_decision_id`. A value the round did not record is `null`.
 - When a specialist run ends, one reserved `specialist_result` row records its attempt, Card, run, state, Verdict and findings. It is history only: the gates read the Card.
 - `history[]` keeps each recorded round with its reviewers' Verdicts, findings and reviewed `brief_sha256`, including the deciding round once a policy edit makes it stale or removes its reviewers. A shown Verdict reports the brief digest it reviewed.
-- A local-first round counts for a numbered Change only through a `published` `publish_change` row linking that branch, head and base to the Change.
-- An invalid stored policy, a malformed roster or an unreadable `trail.db` or `kanban.db` blocks both gates. It is never read as "no policy".
+- A local-first round counts for a numbered Change only through a completed publication in the ledger linking that branch, head and base to the Change.
+- An invalid stored policy, a malformed roster or an unreadable ledger or board blocks both gates. It is never read as "no policy".
 - With no policy and no roster, both gates are exactly as before. A round with an advisory-only roster is still recorded on the gate's trail row.
 - `specialists status` (JSON and text) withholds a review reason or reviewer name, reason or finding (history included) naming a host path, such as the Hermes home, as `[redacted]`, as the Dashboard API does. Ids, digests, heads and revisions are kept.
 
@@ -387,23 +206,15 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - While a rerun is active, a full Verify of the same target is refused with `blocked_by: state_unknown`.
 - `hermes factonio resume` treats a round whose required controlling attempt is unfinished as unfinished: it archives that Card and starts one fresh full round. The spent Retry stays spent.
 
-### Owner countersign of failing specialist reviewers
+### Owner acceptance of failing specialist reviewers
 
-`hermes factonio countersign <repo> <change_id> --expected-head-sha <sha> --specialist <id>... --policy-revision <rev> --why <text> --confirm` (or `POST /countersign` with `specialist_reviewer_ids` and `policy_revision`) records one owner `countersign_specialist` Decision Trail row. It is a reserved system decision: no agent tool, `factonio_log_decision` or `POST /trail/decisions` can write or supersede it.
+Factonio asks the owner when every required reviewer has finished and at least one rejected the change or was inconclusive. Answer in the Inbox or use `hermes factonio decide`. A note is required to accept or take an acceptance back. Leaving the review as it is quiets the question without clearing the gate.
 
-- Owner-only: a worker context is refused before anything is read or written.
-- `change_id` is a Change number for an open Change, or a branch name for an unlanded branch (any forge, read from the registered checkout against `--base-branch` or the default branch). On a `local` forge every Change is a branch, so a digits-only name such as `123` is a branch. On GitHub or GitLab the CLI reads digits as a Change number. Over HTTP there a JSON integer is a Change and a string a branch, and a digits-only string is refused.
-- A refusal exits `1` (HTTP `409`) and names the `expected` `specialist_reviewer_ids`, `policy_revision`, `head_sha` and `base_branch`.
-- With several Units on one target, it covers the one Unit whose governing round has that failing set. It is refused when more than one does.
-- It is refused unless that round is fresh at the live head and base and every required reviewer completed. At least one must be `reject` or `inconclusive`, and the named ids must equal that failing set exactly. `--policy-revision` must equal the current `required_policy_revision`.
-- Once a required reviewer of the round was rerun, `--specialist-generation` (`specialist_generation`) must name the review's current `generation`. A rerun of any required reviewer, even one that passes again, ends every earlier countersign of the round. A rerun of an advisory reviewer changes nothing here.
-- A merged Change, a landed branch, a pending, missing, stale, crashed or malformed required reviewer and an unreadable store are refused too.
-- Evidence: `schema_version`, `repo`, `forge`, `change_id` (an integer Change or a string branch), `base_branch`, `head_sha`, `policy_revision`, `round_id` and `reviewers[]` of `{id, card_id, verdict, brief_sha256}` sorted by `id`. After a rerun of a required reviewer, `schema_version` is `2` and `attempts[]` names every required reviewer's `{id, attempt, card_id}`.
-- It covers a review only while every one of those fields equals the target's current facts (the failing set compared as a set). A fresh Verify round, a moved head or base, a new required revision, another Card or Verdict, a revoked or superseded row each cover nothing.
-- On a `local` forge the branch is the Change: its countersign covers that branch's specialist check at landing. On GitHub or GitLab a countersign of an unpublished branch covers that branch's specialist check at publication only and never covers the Change opened from it: landing needs its own countersign of the Change. It is never publish approval.
-- It never covers a built-in Code Check, Behavior Check or Panel rejection, and a `countersign_rejection` never covers a specialist. `--specialist` excludes `--card` and `--panel`.
-- `--revoke <decision_id>` supersedes an active specialist countersign with a `revoked` row, as for a built-in one. A countersign already cited by a merged `land_change` or published `publish_change` row cannot be revoked.
-- `publish_change` and `land_change` rows record `specialist_review` and, when a countersign decided it, `specialist_countersign_decision_id`.
+- The answer covers only this Unit's governing round, live revision, base, required policy revision and exact failing set. A fresh required attempt ends earlier coverage even if it passes. An advisory attempt does not.
+- A fresh attempt for one reviewer costs one Retry. An unavailable attempt is left out of the question with a reason.
+- On a `local` forge the branch is the Change: acceptance covers that branch's specialist check at landing. On GitHub or GitLab acceptance on an unpublished branch covers publication only. Landing needs a separate acceptance on the numbered Change. Neither grants publish approval.
+- Accepting a specialist review never covers Code Check, Behavior Check or a Panel, or vice versa.
+- The publication and landing receipts in the ledger record `specialist_review` and, when a countersign decided it, `specialist_countersign_decision_id`.
 
 ### Specialist reviews in the Dashboard API
 
@@ -411,12 +222,11 @@ The `/v2` read models serve the same decision as the gates. They never decide it
 
 - `GET /v2/repos` items carry `specialist_policy_summary` (`required_count`, `advisory_count`, `required_policy_revision`, `valid`). An invalid stored policy counts nothing and reads `valid: false`.
 - `GET /v2/repos/{slug}` adds `specialist_policy`: the `specialists list` view (`valid`, `error`, `policy_digest`, `required_policy_revision`, `reviewers[]` with brief, digests, model selection and `resolved_model`) plus `editable` and `edit_disabled_reason` (`false` and the owner-only reason in a worker context).
-- `GET /v2/workstreams/{workstream}` Units carry `specialist_review`, the `specialists status` fields of the Unit's open Change or branch, read in the same snapshot as the rest of the Workstream. A numbered Change is judged at the head and base of its newest Merge Gate snapshot while that snapshot is `ok` and fresh for the Unit's head. Otherwise its base is unknown. A branch is judged at its current round: the newest Card its own Repository stamped at a new head. A late result for an earlier head never replaces it. Another Repository's stamp of the same branch name never counts. An unknown head or base blocks as `stale`. A merged Unit keeps the review it landed on, read-only: the round, state, revision and countersign its merged `land_change` row recorded. Never the merge SHA, the current policy or a later round: that round's results stay current, so an advisory result that arrives after landing is shown. A landing that recorded none is served as `not_recorded` with no round, reviewers or history: nothing is inferred from its head, the merge SHA, the current policy or a later round. A landing whose recorded round is missing, superseded or malformed is `blocked`, with no round, reviewers or history: no other round is shown in its place. Later rounds naming the same Cards never change the landed reviewers' results. A merged Unit's specialist review serves no action and no `specialist_rejection` inbox item. It is `null` when no policy is stored and no round recorded a roster. Then nothing extra is read.
+- `GET /v2/workstreams/{workstream}` Units carry `specialist_review`, the `specialists status` fields of the Unit's open Change or branch, read in the same snapshot as the rest of the Workstream. A numbered Change is judged at the head and base of its newest Merge Gate snapshot while that snapshot is `ok` and fresh for the Unit's head. Otherwise its base is unknown. A branch is judged at its current round: the newest Card its own Repository stamped at a new head. A late result for an earlier head never replaces it. Another Repository's stamp of the same branch name never counts. An unknown head or base blocks as `stale`. A merged Unit keeps the review it landed on, read-only: the round, state, revision and countersign its landing receipt recorded. Never the merge SHA, the current policy or a later round: that round's results stay current, so an advisory result that arrives after landing is shown. A landing that recorded none is served as `not_recorded` with no round, reviewers or history: nothing is inferred from its head, the merge SHA, the current policy or a later round. A landing whose recorded round is missing, superseded or malformed is `blocked`, with no round, reviewers or history: no other round is shown in its place. Later rounds naming the same Cards never change the landed reviewers' results. A merged Unit's specialist review serves no action and no review question. It is `null` when no policy is stored and no round recorded a roster. Then nothing extra is read.
 - The review carries a served `label` and `tone`: `Blocked`, `Passed`, `Countersigned`, `Not required` or (a merged Unit's unrecorded landing) `Not recorded`. Each reviewer row carries one too: `Running`, `Not started`, `No result`, `Stale`, `Crashed`, `Unreadable`, `Passed`, `Rejected` or `Inconclusive`. The `round` and each `history[]` round carry their 1-based `index`, head, base and required revision, and each `history[]` round keeps its reviewers' results as reviewed.
-- `actions[]` holds `countersign_specialists` only when the server judged the review countersignable. It is pinned to `change_id`, `expected_head_sha`, the exact `specialist_reviewer_ids`, `policy_revision` and `base_branch` and posts to `POST /countersign`. It is disabled while a Build retry runs. A countersigned review serves `revoke_countersign` instead.
 - Each reviewer carries `controlling_attempt` and every recorded attempt in `attempts[]`, oldest first. Its other fields describe the controlling one. `history[]` rounds carry them too.
 - A current reviewer has either `rerun_action`, pinned for `POST /specialists/rerun`, or a `rerun_disabled_reason`. An earlier round has neither. The action is only an offer: the request proves everything again, live.
-- `GET /v2/inbox` lists a `specialist_rejection` item (needs-you on a Change confirmed open, `handled` while a Build retry runs) with that same action. Pending, unfinished and advisory-only reviews are never items.
+- `GET /v2/inbox` lists the owner question as a `decision`. Pending, unfinished and advisory-only reviews are never questions.
 - `GET /status` `capabilities` includes `specialist_reviewers`. A client without it shows no editor or panel.
 
 ## Harness (schema v4)
@@ -434,7 +244,7 @@ hermes factonio harness approve owner/repo
 hermes factonio harness check owner/repo --run-doctor --run-hooks --json
 ```
 
-- `harness init` writes v4. A v3 manifest stays supported without `toolkit` / `gap_waivers` / `hook_batches` / `publish_preview` / the schema-v4-only kinds.
+- `harness init` writes v4. A v3 manifest stays supported without `toolkit` / `gap_waivers` / `hook_batches` / the schema-v4-only kinds.
 - **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`, see below).
 - **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`). Each runs with `HUSKY=0` so a `prepare` script cannot rewrite the checkout's `core.hooksPath`, and an `env HUSKY=1 ...` argv prefix overrides it.
 - **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`, one persistent per-repository root `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval key)[:16]>/` (mode `0700`), shared by setup, hooks, read-only probes and later runs.
@@ -585,7 +395,7 @@ An owner's accepted missing gate ([Manual](https://factonio.omnim.ai/docs/learn/
 - `stateful_core` never changes `drifted`, `severity`, `drift_classification`, `manifest_errors`, `warnings` or the exit code. The scan is read-only and deterministic and never follows a symlink.
 - With `gaps`, text output prints one `stateful_core_gaps:` line per file and an `Advisory (non-blocking):` recommendation: a model from `hermes factonio harness formal-starter` and a `formal_spec` hook, or an owner-approved `formal_spec` gap waiver.
 
-`harness audit` also always carries an advisory, non-blocking `gap_report` (schema v1). Like `stateful_core`, it never changes the drift verdict, exit code or `trail.db` evidence, and it writes nothing.
+`harness audit` also always carries an advisory, non-blocking `gap_report` (schema v1). Like `stateful_core`, it never changes the drift verdict, exit code or Decision Trail evidence, and it writes nothing.
 
 - The ten categories `static_check`, `tests`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec` (its fallback status follows `stateful_core`), `visual_diff`, `o11y_check` and `flag_audit`.
 - A `gated` / `waived` / `optional_only` / `gap` / `not_applicable` / `planned` status and `adopt` / `scaffold` / `migrate` / `waive` actions.
@@ -974,10 +784,8 @@ hermes factonio harness approve <repo> --ref <full head sha> --base <ref> --acce
   - The one exception is owner-named companion files: each repeatable `--allow-path <file>` names one exact, normalized repository-relative file (no glob, `.` / `..` segment, absolute path or trailing `/`).
   - The named set must equal the Change's files outside `.factonio/` and the journeys' `probe` / `fixtures` (`git diff base...head`). An unnamed file, or a named directory, unchanged file or yardstick path, refuses with zero writes.
   - `--allow-path` without `--accept-journey-loosening` exits 1.
-- It records one reserved `journey_contract_acceptance` row (`actor` `cli`) in `trail.db`.
-  - The row binds the Repository, base SHA, head SHA, the canonical journey-findings digest, the head's Harness approval digest and the rationale, plus `allowed_paths` (sorted) when files were named. A new head or base, and so any other file set, voids it.
-  - It then approves the head's Harness digest.
-- A repeat returns the existing row (`journey_acceptance.status: existing`) and writes no second row.
+- Desktop asks about a weakened journey in the Workstream. Acceptance needs a reason and applies only to the Repository, base SHA, head SHA and exact findings shown. A new head or base voids it.
+- The owner's terminal can answer the same question. The ledger records the decision, rationale, head's Harness digest and any explicitly named companion files. A repeat returns the existing decision (`journey_acceptance.status: existing`). The combined terminal command also approves that digest. Answering the journey question alone never approves commands.
 - Mechanical Verification treats the loosening as accepted only when every loosening finding is a journey finding and an active acceptance matches the Repository, base SHA, head SHA and digest exactly.
   - Its receipt then records `accepted_journey_loosening: {decision_id, findings_digest}`, keeps `gate_loosening.findings` and never earns the fast path.
   - Any other finding, another digest, base or head keeps the gate loosened.
@@ -1003,7 +811,6 @@ A journey receipt holds for its exact head and the base commit it was measured a
   - It records a failed journey.
 - The current base commit is `refs/heads/<base>` in the registered checkout for a local branch.
   - For reuse and landing of a numbered Change it is the forge's `<base>` read live (`git ls-remote origin`), so an unfetched `origin/<base>` never passes stale evidence.
-- Opening a [release upstream](#releasing-the-integration-branch-upstream) refuses in the same four cases.
 - A refused reuse simply runs Mechanical Verification again. A refused landing stays refused (no countersign covers it) until Mechanical Verification is rerun for the head and records a fresh passing journey receipt.
 - The check is scoped to the Change it judges.
   - A receipt row whose `evidence_json` is not a UTF-8 JSON object names no Change. It never counts as proof, never hides an older readable receipt and never blocks another Change or a legacy landing.
@@ -1045,29 +852,6 @@ A hook that cannot share the machine runs alone first ([Manual](https://factonio
 - The owner approval covers the schedule and each name's command and `optional` flag: regrouping or reordering needs `hermes factonio harness approve <repo>` again. It is not gate loosening, because every hook is still required as before.
 - `harness init --force` keeps the schedule, and refuses to write when it no longer matches the hooks. Without `hook_batches`, every hook runs even after a required failure.
 - Upgrade Factonio everywhere the Harness runs before adding the field: earlier versions reject it.
-
-### Publish preview recipe
-
-`publish_preview` (optional, schema v4 `harness.json` only) declares how the project prepares and removes a review of a verified local Change before publishing:
-
-```json
-{
-  "publish_preview": {
-    "kind": "live",
-    "start": ["tools/serve"],
-    "cleanup": ["tools/stop"],
-    "run_setup": true,
-    "start_timeout": 300,
-    "cleanup_timeout": 60
-  }
-}
-```
-
-- `kind` (`live` or `artifact`), `start` and `cleanup` are required. The commands are argv lists, never shell strings.
-- `run_setup` defaults to `true`, `start_timeout` to 300 and `cleanup_timeout` to 60 (integer seconds, 1 to 3600). `null`, an unknown key or an earlier schema version is a manifest error.
-- The owner approval covers the whole recipe as declared: adding, editing or removing it, or writing out a default, needs `hermes factonio harness approve <repo>` again. Approving it never approves its commands as hooks. A Harness without it keeps its digest.
-- `harness init --force` keeps a valid recipe verbatim and refuses to write over an invalid one.
-- This version validates and approves the recipe but does not run it yet.
 
 ### Hook resource requests
 
@@ -1288,7 +1072,7 @@ Silences: `setup_without_cache_env`, `cargo_target_dir_opt_in`, `sccache_not_wir
 
 Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https://factonio.omnim.ai/docs/guides/observability-tracing/#export-factonios-own-pipeline)).
 
-- Decision Trail (`trail.db` log) decisions, Mechanical Verification hook results and Card runs, as OTLP 1.12.0 `ExportTraceServiceRequest` documents in `http/json` encoding, with no SDK.
+- Recorded events become OTLP 1.12.0 `ExportTraceServiceRequest` documents in `http/json` encoding, with no SDK.
 - Global settings in root `config.yaml` `plugins.entries.factonio.settings`, edited in the host Agent settings or with the owner-only `hermes factonio telemetry`.
 
 | Setting | Values | Effect |
@@ -1297,29 +1081,35 @@ Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https:
 | `otlp_endpoint` | `http://` / `https://` URL with a host, optional port 1-65535 and path | Collector base URL; `/v1/traces` is appended unless the path already ends with it. User-info, query, fragment, whitespace and control characters are rejected; an invalid stored value disables the HTTP sink and is never echoed |
 | `otlp_file_path` | absolute path (default `<root HERMES_HOME>/plugin-data/factonio/traces/factory-traces.jsonl`) | JSONL file sink; an invalid stored value disables the file sink |
 
-- Each decision row actually written to `trail.db` for a Workstream (one request's run) emits one self-contained payload. An idempotent replay or an existing row emits nothing.
-- So does each `kanban_task_completed`, `kanban_task_blocked` and non-clean `on_kanban_worker_exited` event of a `factonio` Card with a Workstream. A `mechanical_verify` decision carries one span per hook.
+- Each dispatch tick checks the ledger for events without a delivery receipt. File and HTTP delivery run independently. The file can include earlier events. HTTP starts with events recorded after you enable it, not the existing history.
+- A request opens the Workstream trace. A completed Build, review, owner answer or action spans the interval from its recorded start. A project check run includes child spans for its hooks. Other events, including notes, have their own spans.
+- The root does not report `cicd.pipeline.result`: accepting a request says nothing about how it ends. `vcs.repository.url.full` is omitted unless the request itself records a safe URL. Current requests record a Repository name, not a URL.
 - Spans carry metadata only (ids, phases, results, model/provider, Change id, head SHA), never a decision's `why`, evidence, prompts, diffs or Card titles / bodies.
 - File sink: one `\n`-terminated JSON line per payload, appended under an exclusive `flock` with `O_APPEND`. Missing parent directories are created `0700` and the file `0600`.
 - A symlinked or non-regular final path component is refused (skipped with a warning), never written through.
 - **HTTP sink:** `POST <traces URL>` with `Content-Type: application/json`, a 2 s timeout and no redirect following (3xx is a failure).
-- It sends from one background sender thread with a bounded queue (256 payloads, overflow is dropped), and process exit waits at most 2 s.
-- Failures log one rate-limited warning on the `factonio.otlp` logger and never change a command's result, exit code or output.
+- The first connection failure ends the pass. Live retries wait 2 seconds, doubling to a minute. HTTP 401, 403 and 404 pause live delivery until the endpoint or settings change. HTTP 400, 413 and 422 skip only the refused event, which stays in the ledger. Check `factonio.otlp` for the status.
+- A 2xx reply ends delivery. If the collector reports rejected spans, Factonio logs their count without resending the accepted ones. If the reply is lost, the collector must deduplicate by `Idempotency-Key` (the event id).
 - **Auth headers:** only from the environment, `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (wins per case-insensitive key) over `OTEL_EXPORTER_OTLP_HEADERS`. Header values are never stored, logged, printed or served.
 - The format is W3C Baggage `key=value,key2=value2`: members trimmed, `;` properties ignored, values percent-decoded as UTF-8.
 - A member with an invalid key, a bad percent-escape, a control character, or a reserved header (`content-type`, `content-encoding`, `content-length`, `host`, `transfer-encoding`) is dropped with a warning naming the key only.
 - **Compression:** `Content-Encoding: gzip` when `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION`, else `OTEL_EXPORTER_OTLP_COMPRESSION`, is `gzip`. Anything else sends uncompressed.
-- `hermes factonio trail export-otlp` works whatever `otlp_export` is, and only reads `trail.db` and `kanban.db` (corrupt store: exit 1, nothing written or sent).
-- Each Workstream (sorted by slug, narrowed by `--workstream` / `--repo`) becomes one byte-stable trace line, with ids matching the live export.
-- The trace has a root span per Workstream, every Card (archived included) as its child, each `mechanical_verify` decision under its Card (else the root) with hook children, and decisions as span events. Blank-Workstream decisions are skipped.
+- `hermes factonio trail export-otlp` reads the ledger even when live export is off. It prints one trace line per stream in name order, including Repository and factory events. Use `--workstream` or `--repo` to narrow the selection. An unreadable selection stops the export before any output or delivery.
 - `--out PATH` atomically replaces `PATH` (`0600`, existing parent), refusing a directory or symlink target, a trailing `/` or a control character.
-- `--send` (owner only) POSTs each line to the configured `otlp_endpoint` with the headers and compression above, a 10 s timeout and no redirects. It exits 1 when any POST fails or no valid endpoint is set.
+- `hermes factonio trail export-otlp --send` (owner only) deliberately includes earlier history. It counts events still due at this endpoint and sends one request per event, including any hook spans, with a 10 s timeout and no redirects. Live and manual sends share receipts. If another send is in progress, retry after it finishes.
 
 ## Local storage
 
 Where Factonio keeps state ([Manual](https://factonio.omnim.ai/docs/guides/upgrade-and-uninstall/#what-stays-behind)).
 
-- Registered Repositories in `<HERMES_HOME>/plugin-data/factonio/repos.json`, per-Workstream Specifications (`spec.md`), designs and reports under `<HERMES_HOME>/plugin-data/factonio/runs/`, the append-only Decision Trail in `<HERMES_HOME>/plugin-data/factonio/trail.db`.
+- The event ledger lives in the root Hermes home's `plugin-data/factonio/ledger.db`. Once it exists, the first real dispatcher tick without a backup or with one older than 24 hours starts a background backup. A failure is logged and the next tick can retry. No dispatcher, no scheduled backups.
+- `backups/` beside the ledger holds the ten newest checked snapshots, including [manual backups](cli-and-tools.md). These are local files: keep a copy elsewhere for disk loss. Restore keeps the previous ledger beside the new one as `replaced-<id>.db`, outside that rotation. It does not rewind Cards, Git or messages already sent.
+- `hermes factonio doctor` reports the latest backup age and warns if none is available or it is older than 48 hours. Both doctor and the dispatcher ignore backups dated in the future when checking freshness. An unused home needs no backup.
+
+- Registered Repositories live in `<HERMES_HOME>/plugin-data/factonio/repos.json`. Per-Workstream Specifications (`spec.md`), designs and reports live under `<HERMES_HOME>/plugin-data/factonio/runs/`.
+- Before installing an update over a ledger installation, run `hermes factonio ledger backup` and stop if it fails. `hermes factonio init` also takes a checked backup before changing the worker installation, even if a daily backup exists.
+- A new installation needs no switch. An installation that still has the old `trail.db`, or only Cards from an earlier version, starts no work until you run `hermes factonio ledger switch`. [Upgrading](upgrading.md) says what changes, what to do first and how to go back.
+- The switch makes a checked snapshot immediately. Only backups from this switch count toward the daily check and rotation. If the ledger is lost, stop work and use `hermes factonio ledger restore <file>` with a checked backup from this same switch, never an earlier one. A backup in `backups/` can be given by its name alone.
 - `hermes factonio add` clones a Repository (unless `--no-clone`) to `--path` or `<repos_root>/<path>`, e.g. `<repos_root>/<owner>/<name>` or `<repos_root>/group/subgroup/repo` (default `~/dev`). Build works in git Worktrees under that checkout.
 - An existing `<repos_root>/<name>` checkout whose `origin` is the same Repository is reused. A path claimed by another registered Repository or occupied by an unrelated checkout fails closed.
 - Derived `/v2` sidebar projections in `${XDG_CACHE_HOME:-$HOME/.cache}/factonio/projections/<home digest>/` (`0700`, one `0600` strict-JSON file per Workstream view, never under `HERMES_HOME`), so a restarted dashboard reuses every unchanged Workstream's projection. Entries are used only at the exact source, Python, store schema, store files and home they were written for. Anything else is rejected, deleted and recomputed. Delete the directory to reset it.

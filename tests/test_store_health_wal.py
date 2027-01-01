@@ -39,7 +39,7 @@ if missing:
 
 conn = sqlite3.connect(path, timeout=0)
 try:
-    if conn.execute('SELECT value FROM wal_marker').fetchall() != [('before',)]:
+    if conn.execute('PRAGMA application_id').fetchall() != [(1,)]:
         sys.exit('peer did not read the previous commit')
     try:
         conn.execute('BEGIN IMMEDIATE')
@@ -77,20 +77,20 @@ class TestStoreHealthWal(unittest.TestCase):
             with patch.object(factonio, "set_plugin_host"), patch.object(factonio, "set_plugin_llm"):
                 factonio.register(ctx)
             guard = next(c.args[1] for c in ctx.register_hook.call_args_list if c.args[0] == "pre_tool_call")
-            # A real Card without Trail history distinguishes a successful Trail
-            # snapshot from a board refusal or a guard that never ran.
+            from factonio import trail
+            trail.log_decision("unrelated", workstream="other")
+            # A real Card without a start distinguishes a successful snapshot from a board refusal.
             with connect_closing() as board:
                 card = kanban_db.create_task(board, title="[build] WAL", tenant="acme-wal", assignee="factonio")
             worker = {"HERMES_KANBAN_TASK": card, "HERMES_TENANT": "acme-wal", "HERMES_KANBAN_BUSY_TIMEOUT_MS": "50"}
             for path, reason in ((home / "kanban.db", "kanban.db is unreadable (database is locked)"),
-                                 (home / "plugin-data/factonio/trail.db", "has Cards but no Decision Trail entries")):
+                                 (home / "plugin-data/factonio/ledger.db", "has Cards but no recorded start")):
                 with self.subTest(store=path.name), closing(sqlite3.connect(path)) as writer:
                     self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
-                    writer.execute("CREATE TABLE wal_marker(value TEXT)")
-                    writer.execute("INSERT INTO wal_marker VALUES ('before')")
+                    writer.execute("PRAGMA application_id=1")
                     writer.commit()
                     writer.execute("BEGIN IMMEDIATE")
-                    writer.execute("UPDATE wal_marker SET value = 'after'")
+                    writer.execute("PRAGMA application_id=2")
                     initial = Path(f"{path}-shm").stat()
                     self.assertGreater(initial.st_size, 128)
                     self._peer(path, initial)
@@ -103,7 +103,7 @@ class TestStoreHealthWal(unittest.TestCase):
                     self.assertTrue(writer.in_transaction)
                     writer.commit()
                     with closing(sqlite3.connect(path)) as reader:
-                        self.assertEqual(reader.execute("SELECT value FROM wal_marker").fetchall(), [("after",)])
+                        self.assertEqual(reader.execute("PRAGMA application_id").fetchall(), [(2,)])
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Callable
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -794,8 +794,8 @@ class TestFixRound1Cli(unittest.TestCase):
             self.assertEqual(trail.query_decisions(phase="eval"), [])
             code2, out2 = run(*argv, "--dry-run")
             self.assertEqual(json.loads(out2), res)
-            self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
+            self.assertFalse(list((home / "plugin-data" / "factonio").glob("*.db")))
+            self.assertFalse((home / "plugin-data" / "factonio" / "ledger.db").exists())
             code3, out3 = run(*argv, "--record-trail")
             self.assertEqual(code3, 0)
             self.assertFalse(json.loads(out3)["dry_run"])
@@ -1872,7 +1872,7 @@ class TestSkillContractRubric(unittest.TestCase):
     """Mechanical Verification, `.factonio/formal/` gate-integrity and executable-over-prose skill contracts."""
 
     CONTRACT_SKILLS = {
-        "define": ["executable_checks_over_prose", "planned_units_match_dag", "journey_contracts_inherited"], "verify-behavior": ["exploratory_checks_only", "journey_independent_evaluation", "journey_fidelity_review"],
+        "define": ["executable_checks_over_prose", "typed_units", "journey_contracts_inherited"], "verify-behavior": ["exploratory_checks_only", "journey_independent_evaluation", "journey_fidelity_review"],
         "build": ["complete_in_scope_change", "retry_continues_same_change", "executable_guards_over_prose",
                   "fail_closed_validation_and_keys", "journey_contracts_never_edited", "class_wide_correction"],
         "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity", "agent_prose_bloat_audit", "complete_report",

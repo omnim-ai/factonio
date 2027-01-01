@@ -132,7 +132,8 @@ class TestWitness(unittest.TestCase):
         self.assertEqual(host_witness.attempt("_thread.start_new_thread", (print,)), "thread unnamed")
 
     def test_it_records_what_leaves_no_trace_and_refuses_the_network(self) -> None:
-        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        from tests._env import isolated_hermes_home
+        home = self.enterContext(isolated_hermes_home())
         with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
             conn.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
             conn.execute("INSERT INTO tasks VALUES ('t', 'ready')")
@@ -397,6 +398,10 @@ class TestNativeHalf(unittest.TestCase):
         with host_reads.built(host_reads.Boards) as board:
             for read in (*host_reads._panel_reads(), *host_reads._arena_reads()):
                 self.answers(board, read)
+            candidate = board._dir("judged") / "candidates" / "c2-openai" / "definition.json"
+            candidate.unlink()
+            self.answers(board, host_reads.Read("missing definition", ARENA, {"arena_id": "<judged>"}, pins.MISSING_DEFINITION))
+            candidate.write_bytes(pins.CANDIDATE)
             board.sql("UPDATE tasks SET status = 'ready' WHERE id = ?", board.names["open-c1-anthropic"])
             self.refusals(board, host_reads.BOARD_REFUSALS)
             (board.home / "kanban.db").write_bytes(b"this is not a database\n" * 64)

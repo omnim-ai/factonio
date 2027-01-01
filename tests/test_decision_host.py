@@ -65,13 +65,14 @@ def owner_home(host: Optional[FakeHost] = None, facts: core.HostFacts = FULL) ->
 
 
 def trail_rows(home: Path) -> list[tuple[str, str]]:
-    db = home / "plugin-data" / "factonio" / "trail.db"
+    db = home / "plugin-data" / "factonio" / "ledger.db"
     if not db.exists():
         return []
     with contextlib.closing(sqlite3.connect(db)) as conn:
         marks = ",".join("?" * len(TRAIL_DECISIONS))
-        return conn.execute(f"SELECT decision, actor FROM decisions WHERE decision IN ({marks}) ORDER BY rowid",
-                            TRAIL_DECISIONS).fetchall()
+        return conn.execute("SELECT json_extract(data, '$.code'), json_extract(data, '$.evidence.recorded_by') "
+                            "FROM events WHERE type='observation.recorded' AND actor='owner' "
+                            f"AND json_extract(data, '$.code') IN ({marks}) ORDER BY seq", TRAIL_DECISIONS).fetchall()
 
 
 # The generic writers of a previous Factonio sharing the Trail, which did not reserve the probe names: the human
@@ -196,6 +197,15 @@ class TestCapabilityReport(unittest.TestCase):
 
 
 class TestAuthorityCore(unittest.TestCase):
+    def test_missing_origin_facts_cannot_confirm_an_owner_action(self):
+        report = core.support_report(FULL)
+        desktop = replace(owner_cli(), surface="desktop")
+        self.assertTrue(core.confirmed_desktop(desktop))
+        for field in ("worker", "automation", "interactive"):
+            with self.subTest(field=field):
+                self.assertFalse(core.confirmed_desktop(replace(desktop, **{field: None})))
+                self.assertFalse(core.caller_verdict(replace(owner_cli(), **{field: None}), report).allowed)
+
     def test_authority_worker_origin_is_refused_in_every_approval_mode(self):
         report = core.support_report(FULL)
         for mode in (None, "off", "smart", "manual", "yolo"):

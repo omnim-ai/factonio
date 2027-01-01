@@ -13,7 +13,7 @@ from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
 from ..metrics.workstream_closure import SETTLED_CHANGE_STATES
 from ..metrics.workstream_summary import change_lifecycle
 from ..metrics.workstream_summary.core import list_or_empty, norm_phase
-from .dependencies import names_task_dag, planned_entries
+from .dependencies import planned_entries
 from .pins import cards_digest, digest
 from .workstream_units import WorkstreamFacts, epoch_ms
 
@@ -21,13 +21,13 @@ Card = Mapping[str, Any]
 
 
 def plan_state(plan: Optional[Mapping[str, Any]], planned_units: Optional[int], started: int,
-               spec_text: Optional[str], readable: bool) -> str:
+               spec_text: list[dict[str, Any]] | None, readable: bool) -> str:
     """``unreadable`` (the specification exists but could not be read), ``left`` (a planned Unit has not started),
     ``complete`` (every planned Unit started), ``absent`` (no plan was ever written) or ``unproven`` (a plan exists
     but does not match the started Units, whatever a planned count says)."""
     if not readable:
         return "unreadable"
-    if plan is None and spec_text is not None and names_task_dag(spec_text):
+    if plan is None and spec_text is not None:
         return "unproven"
     unstarted = plan is not None and any(node["unit_key"] is None for node in plan["nodes"])
     if unstarted or (planned_units is not None and planned_units > started):
@@ -66,10 +66,10 @@ def last_activity(facts: WorkstreamFacts, summarized: Any) -> tuple[Optional[int
     its recorded decisions; and `_undated_ms`."""
     meta, retry = facts.meta, facts.retry
     merged = [epoch_ms(m.get("ts")) for m in list_or_empty(meta.get("merged_prs"))]
-    rows = [*list_or_empty(meta.get("governing_trail")), *facts.receipts, *list_or_empty(meta.get("mechanical_verifications")),
-            *facts.dismissals, *((retry.decisions or ()) if retry is not None else ())]
+    rows = [*list_or_empty(meta.get("governing_trail")), *facts.receipts, *list_or_empty(meta.get("mechanical_verifications"))]
+    decisions = (retry.decisions or ()) if retry is not None else ()
     blocks = [facts.block_reasons.get(str(c.get("id"))) or {} for c in facts.cards]
-    times = [epoch_ms(summarized), *merged, *(epoch_ms(row.get("ts")) for row in rows),
+    times = [epoch_ms(summarized), *merged, *(epoch_ms(event.at) for event in decisions), *(epoch_ms(row.get("ts")) for row in rows),
              *(epoch_ms(run.get(key)) for runs in facts.runs.values() for run in runs for key in ("started_at", "ended_at")),
              *((b.get("event") or {}).get("created_ms") for b in blocks), *(r.get("ts_ms") for b in blocks for r in b.get("rows") or ())]
     return max((t for t in times if t is not None), default=None), _undated_ms(facts, merged)
@@ -81,6 +81,8 @@ def search_text(detail: Mapping[str, Any], work: Mapping[str, Any], public: Call
     ``unread``: its plan or its name could not be read, so these may lack one. ``work``: its `work_facts`."""
     units = detail["units"]
     titles = [detail["title"], detail["workstream"], *(u["title"] for u in units), *(p["title"] for p in work["planned"])]
+    if work.get("alias"):
+        titles.append(work["alias"])  # A generated display name is searchable but cannot rename the request.
     ids = [(u["change"] or {}).get("change_id") for u in units]
     return {"texts": tuple(public(t).casefold() for t in titles), "numbers": tuple(str(n) for n in ids if type(n) is int),
             "unread": work["plan"] == "unreadable" or not work["name_readable"]}
@@ -91,12 +93,13 @@ def _is_started(unit: Mapping[str, Any]) -> bool:
 
 
 def work_facts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], snapshots: Any, live_checks: bool,
-               plan: Optional[Mapping[str, Any]], planned_units: Optional[int], spec_text: Optional[str],
+               plan: Optional[Mapping[str, Any]], planned_units: Optional[int], spec_text: list[dict[str, Any]] | None,
                spec_readable: bool) -> dict[str, Any]:
     """``{live, running, settled, unconfirmed, plan, planned, cards}`` of one Workstream. ``live``: a Card is not finished or a check
     runs; ``settled``: at least one Unit started, and every started Unit and every other Change is confirmed merged or
     closed; ``unconfirmed``: a published Change whose state no forge read confirmed; ``planned``: `planned_entries`; ``cards``: `cards_digest`."""
     started = sum(1 for u in units if _is_started(u))
+    # A Change that somebody merged or closed on the forge is offered here. Marking it done looks again and records it.
     states = [(u["kind"], change_lifecycle(u, snapshots)) for u in units if _is_started(u) or u["kind"] in ("pr", "local")]
     return {"live": live_checks or any(c.get("status") not in INACTIVE_CARD_STATUSES for c in cards),
             "running": live_checks or any(c.get("status") == "running" for c in cards),
@@ -112,7 +115,8 @@ def reviewed_digest(facts: WorkstreamFacts, units: Sequence[Mapping[str, Any]], 
     and its plan as written. Nothing of another Workstream, a Repository setting or the time of a read is in it."""
     runs = [[card, [[r.get(k) for k in ("id", "outcome", "ended_at", "head_sha", "verdict")] for r in own]] for card, own in facts.runs.items()]
     changes = [[u["key"], change_lifecycle(u, facts.meta.get("change_gates")), sorted(str(c.get("id")) for c in u["cards"])] for u in units]
-    return digest([facts.version, closed, facts.meta.get("mode"), facts.meta.get("planned_units"), facts.spec_text, facts.spec_readable,
+    return digest([facts.version, closed, facts.meta.get("mode"), facts.meta.get("planned_units"),
+                   facts.meta.get("plan_version"), facts.spec_text, facts.spec_readable,
                    cards_digest(facts.cards), sorted(runs, key=lambda r: r[0]), sorted(changes, key=lambda c: c[0])])
 
 

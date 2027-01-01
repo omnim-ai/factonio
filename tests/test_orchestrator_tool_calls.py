@@ -30,7 +30,6 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
-from tests import test_target_consent as bound_suite
 from tests._env import isolated_hermes_home, write_spec
 from tests._repo_fixtures import Gh, _tools
 from tests.test_pr_gate_and_git import _stack_prs
@@ -61,17 +60,18 @@ class World:
         return dict(json.loads(self.tools[tool]["handler"](dict(args))))
 
     def effects(self) -> dict[str, Any]:
-        """Cards, Trail rows, metric snapshots, forge calls, owner approvals and files (without SQLite sidecars)."""
-        from factonio import trail
-        from factonio.entrypoints import agent_tools
+        """Cards, recorded events, forge calls, owner questions and files (without SQLite sidecars)."""
+        from factonio import ledger, trail
 
         with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
             cards = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
         files = sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*")
                        if not p.name.endswith(("-wal", "-shm", "-journal", ".lock")))
-        return {"cards": cards, "trail": len(trail.query_decisions(limit=500)),
-                "snapshots": len(trail.query_metric_snapshots()), "forge": self.forge(),
-                "approvals": len(agent_tools._PENDING_ESCALATIONS) + len(agent_tools._AUTHORIZED_ESCALATIONS),
+        gates = sum(e.type == "observation.recorded" and e.data["kind"] == "gate"
+                    for rows in ledger.histories(("observation.recorded",)).values() for e in rows)
+        return {"cards": cards, "trail": len(trail.query_decisions(limit=500)), "gates": gates,
+                "forge": self.forge(),
+                "approvals": sum(e.type == "decision.asked" for events in ledger.histories("decision.asked").values() for e in events),
                 "files": files}
 
 
@@ -94,22 +94,7 @@ def _forge() -> Iterator[World]:
         yield World(_tools(), home, REPO, lambda: len(gh.calls))
 
 
-@contextlib.contextmanager
-def _bound() -> Iterator[World]:
-    """Workstream `bound_suite.WS` delivers through an integration branch; only the two inspections are scripted."""
-    seen: list[Any] = []
-
-    def inspect(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        seen.append(args)
-        return {"ok": True, "ready_to_merge": True}
-
-    with bound_suite._delivery() as fx, mock.patch("factonio.repos.inspect_bound", inspect), \
-            mock.patch("factonio.repos.inspect_change_gate", inspect), \
-            mock.patch("factonio.repos.inspect_stack_gate", inspect):
-        yield World(_tools(), Path(os.environ["HERMES_HOME"]), fx.fork.slug, lambda: len(seen))
-
-
-WORLDS = {"board": _board, "forge": _forge, "bound": _bound}
+WORLDS = {"board": _board, "forge": _forge}
 
 
 # --- the caller: blind to the wanted arguments ------------------------------------------------------------------------
@@ -217,7 +202,7 @@ class Task:
 
 
 _ONE_CARD = {"cards": 1, "trail": 1}
-_FIRST_BUILD = {"cards": 1, "trail": 2}  # a Workstream's first Card on a board also records that board
+_BUILD_CARD = {"cards": 1, "trail": 4}  # attempt, delivery request, board receipt and settlement
 TASKS = (
     Task("start-complete", "board", "Start a Workstream", START, {"repository": REPO, "goal": GOAL},
          {"repo": REPO, "request": GOAL}, _ONE_CARD),
@@ -225,29 +210,25 @@ TASKS = (
          {"repository": REPO, "short title": "Slow exports"},
          {"repo": REPO, "title": "Slow exports", "request": GOAL}, _ONE_CARD, {"goal": GOAL}),
     Task("log-complete", "board", "Log this decision", LOG, {"decision label": "page_exports", "reason": WHY},
-         {"decision": "page_exports", "why": WHY}, {"trail": 1, "snapshots": 0}),
+         {"decision": "page_exports", "why": WHY}, {"trail": 1}),
     Task("log-retro-without-reason", "board", "Log this decision", LOG,
          {"decision label": "page_exports", "phase": "retro", "evidence": {"slow": 3}},
          {"decision": "page_exports", "phase": "retro", "evidence": {"slow": 3}, "why": WHY},
-         {"trail": 1, "snapshots": 1}, {"reason": WHY}),
+         {"trail": 1}, {"reason": WHY}),
     Task("build-complete", "board", "Spawn a Build Card", BUILD,
          {"repository": REPO, "workstream": WS, "card title": "Page exports", "instructions": BRIEF},
-         {"repo": REPO, "workstream": WS, "title": "Page exports", "body": BRIEF}, _FIRST_BUILD),
+         {"repo": REPO, "workstream": WS, "title": "Page exports", "body": BRIEF}, _BUILD_CARD),
     Task("build-only-a-unit", "board", "Spawn a Build Card", BUILD,
          {"repository": REPO, "workstream": WS, "unit": "page-exports"},
-         {"repo": REPO, "workstream": WS, "unit": "page-exports", "title": "Page exports", "body": BRIEF}, _FIRST_BUILD,
+         {"repo": REPO, "workstream": WS, "unit": "page-exports", "title": "Page exports", "body": BRIEF}, _BUILD_CARD,
          {"card title": "Page exports", "instructions": BRIEF}),
     Task("gate-single", "forge", "Check the change gate", GATE, {"repository": REPO, "change": 10},
-         {"repo": REPO, "change_id": 10}, {"trail": 1}),
+         {"repo": REPO, "change_id": 10}, {"gates": 1, "trail": 1}),
     Task("gate-stack", "forge", "Check the change gate", GATE, {"repository": REPO, "stack of changes": [10, 11, 12]},
-         {"repo": REPO, "stack_change_ids": [10, 11, 12]}, {"trail": 1}),
+         {"repo": REPO, "stack_change_ids": [10, 11, 12]}, {"gates": 1, "trail": 1}),
     Task("gate-only-a-verified-head", "forge", "Check the change gate", GATE,
          {"repository": REPO, "verified head": "1" * 40},
-         {"repo": REPO, "verified_head_sha": "1" * 40, "change_id": 10}, {"trail": 1}, {"change": 10}),
-    Task("gate-bound-unit", "bound", "Check the change gate", GATE,
-         {"repository": "<repo>", "workstream": bound_suite.WS, "change": 7},
-         {"repo": "<repo>", "workstream": bound_suite.WS, "change_id": 7, "target": "integration"}, {"forge": 1},
-         {"target": "integration"}),
+         {"repo": REPO, "verified_head_sha": "1" * 40, "change_id": 10}, {"gates": 1, "trail": 1}, {"change": 10}),
 )
 
 
@@ -291,7 +272,7 @@ def replay(task: Task, hasty: bool, world: World, limit: int = 5) -> Trial:
             if not right:
                 trial.problems.append(f"accepted incomplete or altered arguments {sorted(args)}")
             elif any(change.get(k, 0) != n for k, n in task.adds.items()):
-                trial.problems.append(f"expected one normal effect, saw {sorted(change)}")
+                trial.problems.append(f"expected one normal effect, saw {change}")
             trial.first_valid = right and len(trial.calls) == 1
             trial.corrected = right and len(trial.calls) > 1
             break
@@ -323,7 +304,6 @@ class Control:
 
 _START, _LOG = {"repo": REPO, "request": GOAL}, {"decision": "note", "why": WHY}
 _BUILD = {"repo": REPO, "workstream": WS, "title": "Page exports", "body": BRIEF}
-_UNIT = {"repo": "<repo>", "workstream": bound_suite.WS, "target": "integration", "change_id": 7}
 
 
 def _without(args: dict[str, Any], *names: str, **over: Any) -> dict[str, Any]:
@@ -366,12 +346,6 @@ CONTROLS = (
     Control("gate fetch and selector", "forge", GATE, {"repo": REPO, "fetch": "yes"},
             ("change_id", "stack_change_ids", "fetch"), "must be"),
     Control("gate without repo", "forge", GATE, {"change_id": 10}, ("repo",), "required"),
-    Control("bound unit valid", "bound", GATE, _UNIT),
-    Control("bound release valid", "bound", GATE, {**_UNIT, "target": "upstream"}),
-    Control("bound stack in place of a Change", "bound", GATE, _without(_UNIT, "change_id", stack_change_ids=[7, 8]),
-            ("change_id",), "one Change"),
-    Control("bound without target or Change", "bound", GATE, _without(_UNIT, "change_id", "target"),
-            ("target", "change_id"), "one Change"),
 )
 
 
@@ -525,10 +499,11 @@ class TestRequiredText(unittest.TestCase):
         with _board() as world:
             note = {"decision": "page_exports", "phase": "retro", "evidence": {"slow": 3}}
             self.assertFalse(world.call(LOG, note)["ok"])
-            self.assertEqual((trail.query_decisions(), trail.query_metric_snapshots()), ([], []))
+            before = trail.query_decisions()
+            self.assertEqual([r["type"] for r in before], ["request.accepted"])
             row = world.call(LOG, {**note, "why": WHY})["decision"]
             self.assertEqual((row["why"], row["actor"], row["evidence"]), (WHY, "orchestrator", {"slow": 3}))
-            self.assertEqual((len(trail.query_decisions()), len(trail.query_metric_snapshots())), (1, 1))
+            self.assertEqual(trail.query_decisions(), [row, *before])
 
     def test_a_reserved_row_is_refused_as_such_even_without_a_reason(self) -> None:
         from factonio import trail
@@ -538,7 +513,7 @@ class TestRequiredText(unittest.TestCase):
             error = world.call(LOG, {"decision": "note", "supersedes_id": system})["error"]
             self.assertIn("reserved system decision", error)
             self.assertNotIn("why", error)
-            self.assertEqual(len(trail.query_decisions()), 1)
+            self.assertEqual([r["type"] for r in trail.query_decisions()], ["observation.recorded", "request.accepted"])
 
     def test_a_reserved_label_is_refused_without_repeating_it_or_asking_for_a_reason(self) -> None:
         from factonio import trail
@@ -587,7 +562,7 @@ class TestRequiredText(unittest.TestCase):
                     out = world.call(START, {"repo": REPO, "request": f"{n} {GOAL}", **({"mode": given} if given else {})})
                     self.assertTrue(out["ok"], out)
                     self.assertEqual(world.effects()["cards"], before + 1)
-                    self.assertEqual(trail.query_decisions_by_name("start_workstream")[0]["evidence"]["mode"], mode)
+                    self.assertEqual(trail.query_decisions_by_name("request.accepted")[0]["evidence"]["mode"], mode)
 
     def test_text_is_passed_on_unchanged(self) -> None:
         with _board() as world:
@@ -658,42 +633,6 @@ class TestGateSelectors(unittest.TestCase):
             self.assertNotIn(PRIVATE, out["error"])
             self.assertNotIn("merge_restriction", out)
 
-    def test_a_bound_workstream_is_told_to_remove_a_stack_with_everything_else(self) -> None:
-        """Every mix of target, id and stack: one refusal names exactly what is wrong, and the call it asks for works."""
-        targets = ({"target": "integration"}, {"target": "upstream"}, {}, {"target": None}, {"target": PRIVATE})
-        ids = ({"change_id": 7}, {"change_id": "7"}, {}, *({"change_id": bad} for bad in (None, "", PRIVATE, [PRIVATE])))
-        stacks: tuple[dict[str, Any], ...] = ({}, {"stack_change_ids": [7, 8]}, {"stack_change_ids": [PRIVATE]})
-        with _bound() as world:
-            before = world.effects()
-            for target, change, stack in ((t, i, s) for t in targets for i in ids for s in stacks):
-                args = {"repo": world.repo, "workstream": bound_suite.WS, **target, **change, **stack}
-                says = {"target is integration": not target, "target must be one of": target.get("target", "upstream") not in
-                        ("integration", "upstream"), "pass change_id": not change, "change_id must be":
-                        bool(change) and change["change_id"] not in (7, "7"), "omit stack_change_ids": bool(stack)}
-                if any(says.values()):
-                    self._refused(world, args, {**says, "or stack_change_ids": False, "pass stack_change_ids": False})
-            self.assertEqual(world.effects(), before)
-            for target, change in ((t, i) for t in targets[:2] for i in ids[:2]):
-                out = world.call(GATE, {"repo": world.repo, "workstream": bound_suite.WS, **target, **change})
-                self.assertEqual((out["ok"], out["merge_restriction"]["authorized"]), (True, False))
-            self.assertEqual(world.effects(), {**before, "forge": before["forge"] + 4})
-
-    def test_an_unusable_target_or_workstream_does_not_hide_the_route(self) -> None:
-        bad = {"target": PRIVATE}
-        with _bound() as world:
-            before, free = world.effects(), {"repo": world.repo, "workstream": bound_suite.FREE}
-            self._refused(world, {**free, **bad}, {"target must be one of": True, "omit target": True,
-                                                   "pass change_id or stack_change_ids": True, "not a stack": False})
-            self._refused(world, {**free, **bad, "stack_change_ids": [7, 8]}, {"omit target": True, "stack_change_ids": False})
-            self._refused(world, {**free, **bad, "change_id": 7, "stack_change_ids": [7, 8]},
-                          {"target must be one of": True, bound_suite.WS: True, "omit stack_change_ids": True})
-            for given, says in (({}, "workstream required"), ({"workstream": 7}, "workstream must be")):
-                self._refused(world, {"repo": world.repo, "target": "integration", "stack_change_ids": [7, 8], **given},
-                              {says: True, "pass change_id": True, "omit stack_change_ids": True})
-            self.assertEqual(world.effects(), before)
-            for selector in ({"change_id": 9}, {"stack_change_ids": [7, 8]}):
-                self.assertIs(world.call(GATE, {**free, **selector})["merge_restriction"]["authorized"], False)
-
     def test_a_missing_repo_does_not_hide_what_is_wrong_on_every_forge(self) -> None:
         wrong: list[dict[str, Any]] = [{"change_id": bad} for bad in ("", " ", None, 0, True, 1.5, [], [PRIVATE], {"x": PRIVATE})]
         depends: list[dict[str, Any]] = [{"change_id": ok} for ok in (10, "10", "feat/x")]
@@ -704,16 +643,8 @@ class TestGateSelectors(unittest.TestCase):
                     self._refused(world, {**repo, **selector}, {says: True, "change_id must be": selector in wrong})
                 self._refused(world, {**repo, "change_id": [], "stack_change_ids": [10, 11]}, {says: True, "change_id": False})
                 self._refused(world, {**repo, "stack_change_ids": [PRIVATE]}, {says: True, "stack_change_ids must be": True})
-                self._refused(world, {**repo, "target": PRIVATE, "change_id": [], "fetch": None},
-                              {says: True, "target must be": True, "change_id must be": True, "fetch must be": True})
-                self._refused(world, {**repo, "target": "integration", "change_id": "feat/x", "stack_change_ids": [10, 11]},
-                              {says: True, "workstream required": True, "omit stack_change_ids": True, "change_id must be": False})
-            unknown = {"repo": "acme/unknown", "target": "upstream"}
-            for selector in (*wrong, *depends):
-                self._refused(world, {**unknown, **selector}, {"repo is not registered": True, "change_id must be": selector in wrong})
-            self._refused(world, {**unknown, "target": "integration", "stack_change_ids": [10, 11]},
-                          {"repo is not registered": True, "workstream required": True, "pass change_id": True,
-                           "omit stack_change_ids": True})
+                self._refused(world, {**repo, "change_id": [], "fetch": None},
+                              {says: True, "change_id must be": True, "fetch must be": True})
             self.assertEqual(world.effects(), before)
             for selector in depends[:2]:
                 out = world.call(GATE, {"repo": REPO, **selector})

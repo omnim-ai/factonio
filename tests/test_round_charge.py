@@ -1,4 +1,4 @@
-"""`summarize_unit_retries` charges Build Cards, never runs: the first Build of a Unit is free and a later one is free
+"""`build_history` charges Build Cards, never runs: the first Build of a Unit is free and a later one is free
 only after a Verify pass of the Build Card before it, unless it was requested for selected findings. A charge is never
 refunded."""
 
@@ -14,8 +14,10 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.verification.panel import BuildCharge, check_unit_retry_budget, summarize_unit_retries  # noqa: E402
+from factonio.verification.panel import BuildCharge, check_unit_retry_budget  # noqa: E402
+from tests._repo_fixtures import build_history  # noqa: E402
 from factonio.verification.panel_parts.stamps import specialist_stamp_line  # noqa: E402
+from factonio.verification.retry_charges import RetryRecords  # noqa: E402
 from factonio.verification.review_correction import selected_findings_stamp  # noqa: E402
 
 CRASH = {"outcome": "crashed", "error": "pid 9 exited with code 1"}
@@ -29,12 +31,15 @@ TWELVE_RUNS: list[dict[str, Any]] = [
 
 def _card(cid: str, phase: str = "build", *, status: str = "done", unit: Optional[str] = "u", workstream: str = "ws",
           stamp: str = "") -> dict[str, Any]:
+    reviewer = ("security", "required" if "`required`" in stamp else "advisory")
     return {"id": cid, "title": f"[{phase}] {cid}", "status": status, "workstream": workstream,
+            **({"reviewer": reviewer, "pending_pair": True} if phase == "verify-specialist" else {}),
             "skills": [f"factonio:{phase}"], "body": (f"- Unit: `{unit}`\n" if unit else "") + stamp}
 
 
 def _said(verdict: str) -> list[dict[str, Any]]:
-    return [{"outcome": "completed", "metadata": json.dumps({"verdict": verdict})}]
+    meta = {"verdict": verdict, "findings": ["Review failed."]} if verdict == "reject" else {"verdict": verdict}
+    return [{"outcome": "completed", "metadata": json.dumps(meta)}]
 
 
 def _panel(vendor: str, panel: str = "vp_1") -> str:
@@ -43,7 +48,7 @@ def _panel(vendor: str, panel: str = "vp_1") -> str:
 
 def _retries(tasks: list[dict[str, Any]], runs: dict[str, Any], **kw: Any) -> int:
     unit = kw.pop("unit", "u")
-    return summarize_unit_retries(tasks, runs, max_retries=5, **kw)["by_unit"][unit]["retries"]
+    return build_history(tasks, runs, max_retries=5, **kw)["by_unit"][unit]["retries"]
 
 
 class TestRoundCharge(unittest.TestCase):
@@ -54,7 +59,7 @@ class TestRoundCharge(unittest.TestCase):
 
     def test_round_charge_twelve_runs_of_one_build_spend_nothing(self):
         for limit in (1, 5):
-            entry = summarize_unit_retries([_card("b1", status="running")], {"b1": TWELVE_RUNS},
+            entry = build_history([_card("b1", status="running")], {"b1": TWELVE_RUNS},
                                            max_retries=limit)["by_unit"]["u"]
             self.assertEqual((entry["run_count"], entry["card_count"], entry["executions"], entry["retries"]),
                              (12, 1, 1, 0))
@@ -74,6 +79,16 @@ class TestRoundCharge(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "1 of 1 retries used"):
                 spawn_build_card(REPO, WS, "A third", "Fix A", unit="api-guards")
 
+    def test_a_failed_start_leaves_a_required_review_unanswered_even_without_a_card(self):
+        for role, charge in (("required", 1), ("advisory", 0)):
+            with self.subTest(role):
+                reviewer = dict(id="security", role=role, name="Security", brief_sha256="a" * 64, model={},
+                                model_selection="inherit", card_id=None, start_error="not started")
+                roster = dict(schema_version=1, policy_revision="a" * 64, base_branch="main", reviewers=[reviewer])
+                review = dict(cards=dict(code="c", behavior="v"), head="a" * 40, build="b1", unit="u", change=7,
+                              verdicts=dict(code="pass", behavior="pass"), specialists=roster)
+                self.assertEqual(_retries([_card("b1"), dict(_card("b2"), review_start=review)], {}), charge)
+
     def test_round_charge_rejection_charges_the_next_build_once(self):
         code, behavior = _card("c", "verify-code"), _card("v", "verify-behavior")
         self.assertEqual(self._after((code, _said("reject"))), 1)
@@ -83,10 +98,10 @@ class TestRoundCharge(unittest.TestCase):
         # Neither a later pass in the round nor a later crash of the rejecting Card hides the rejection.
         self.assertEqual(self._after((code, _said("reject")), (_card("c2", "verify-code"), _said("pass"))), 1)
         self.assertEqual(self._after((code, [*_said("reject"), CRASH]), (behavior, _said("pass"))), 1)
-        # Nor does a later pass of the same Card, and a rejection by outcome alone counts beside an explicit pass.
+        # Later board runs cannot replace a handed-over verdict, in either direction.
         self.assertEqual(self._after((code, [*_said("reject"), *_said("pass")])), 1)
-        self.assertEqual(self._after((code, [*_said("pass"), {"outcome": "changes_requested"}])), 1)
-        self.assertEqual(self._after((code, [*_said("pass"), *_said("inconclusive")])), 1)
+        self.assertEqual(self._after((code, [*_said("pass"), {"outcome": "changes_requested"}])), 0)
+        self.assertEqual(self._after((code, [*_said("pass"), *_said("inconclusive")])), 0)
         # The rejection alone, before any next Build Card, spends nothing.
         self.assertEqual(_retries([_card("b1"), code], {"b1": [{}], "c": _said("reject")}), 0)
 
@@ -98,7 +113,8 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(self._after((code, _said("inconclusive")), (_card("c2", "verify-code"), _said("pass"))), 0)
         self.assertEqual(self._after((_card("x", "verify-code", status="cancelled"), []), (code, _said("pass"))), 0)
         # A Card that runs again keeps its last completed Verdict.
-        self.assertEqual(self._after((_card("c", "verify-code", status="running"), [*_said("pass"), {"outcome": None}])), 0)
+        reopened = dict(_card("c", "verify-code", status="running"), reported=True)
+        self.assertEqual(self._after((reopened, [*_said("pass"), {"outcome": None}])), 0)
 
     def test_round_charge_no_visible_pass_charges_the_next_build(self):
         code, behavior = _card("c", "verify-code"), _card("v", "verify-behavior")
@@ -124,14 +140,15 @@ class TestRoundCharge(unittest.TestCase):
                 ("another Card", [build, check, queued, other], {"c": earlier, "c2": [late_pass]}),
             ):
                 with self.subTest(first=first, later_pass=label):
-                    out = summarize_unit_retries(tasks, {"b1": [{}], **runs}, max_retries=1)
+                    out = build_history(tasks, {"b1": [{}], **runs}, max_retries=1)
                     entry = out["by_unit"]["u"]
                     self.assertEqual((entry["retries"], entry["budget_exhausted"], out["by_card"]["b2"]), (1, True, 1))
                     self.assertFalse(check_unit_retry_budget(entry, 1)[0])
-        # A pass recorded by the time the next Build Card is created keeps it free, also after an inconclusive run.
+        # A pass handed over by the time the next Build starts keeps it free. A Card hands over once: a second run changes nothing.
         for ended in (3, 4):
-            passed = [{**_said("inconclusive")[0], "ended_at": 3}, {**_said("pass")[0], "ended_at": ended}]
-            self.assertEqual(_retries([build, check, queued], {"c": passed}), 0)
+            passed = {**_said("pass")[0], "ended_at": ended}
+            self.assertEqual(_retries([build, check, queued], {"c": [passed]}), 0)
+            self.assertEqual(_retries([build, check, queued], {"c": [{**_said("inconclusive")[0], "ended_at": 3}, passed]}), 1)
 
     def test_round_charge_survives_a_reopened_verify_card_on_a_real_board(self):
         import importlib.util
@@ -143,7 +160,7 @@ class TestRoundCharge(unittest.TestCase):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
-        from tests.test_watchdog_metrics_api import _api, _seed_unit_cards
+        from tests.test_watchdog_metrics_api import _cards, _seed_unit_cards
 
         source = Path(hermes_cli.__file__).parents[1] / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
         spec = importlib.util.spec_from_file_location("round_charge_kanban_api", source)
@@ -166,7 +183,7 @@ class TestRoundCharge(unittest.TestCase):
                 ], now)
 
                 def charges() -> tuple[int, int]:
-                    body = _api().get("/api/plugins/factonio/cards?workstream=ws-u").json()
+                    body = _cards(workstream="ws-u")
                     return (next(c["retries"] for c in body["cards"] if c["id"] == "t_b2"),
                             body["workstreams"]["ws-u"]["units"]["u"]["retries"])
 
@@ -182,7 +199,7 @@ class TestRoundCharge(unittest.TestCase):
                 self.assertEqual(charges(), (charge, charge), "passed again")
 
     def test_round_charge_cards_api_agrees_with_the_unit(self):
-        from tests.test_watchdog_metrics_api import _api, _seed_unit_cards
+        from tests.test_watchdog_metrics_api import _cards, _seed_unit_cards
 
         for verdict, charge in (("reject", 1), ("inconclusive", 1), ("pass", 0)):
             with self.subTest(verdict=verdict), isolated_hermes_home(stores=True) as home:
@@ -190,12 +207,13 @@ class TestRoundCharge(unittest.TestCase):
                     {"id": "t_b1", "unit": "u", "runs": [{}, {}, {}]},
                     {"id": "t_c1", "unit": "u", "skills": json.dumps(["factonio:verify-code"]),
                      "runs": [{"verdict": verdict}]},
+                    {"id": "t_h1", "unit": "u", "skills": json.dumps(["factonio:verify-behavior"]),
+                     "runs": [{"verdict": "pass"}]},
                     {"id": "t_b2", "unit": "u", "status": "running", "created": 1_700_000_000, "runs": [{}, {}]},
                 ], 1_700_000_000)
-                client = _api()
                 # A clipped page still charges from the complete Workstream.
-                for query, ids in (("", {"t_b1", "t_c1", "t_b2"}), ("&limit=1", {"t_b2"})):
-                    body = client.get(f"/api/plugins/factonio/cards?workstream=ws-u{query}").json()
+                for limit, ids in ((None, {"t_b1", "t_c1", "t_h1", "t_b2"}), (1, {"t_b2"})):
+                    body = _cards(workstream="ws-u", limit=limit)
                     self.assertEqual({c["id"]: c["retries"] for c in body["cards"]},
                                      {cid: charge if cid == "t_b2" else 0 for cid in ids})
                     self.assertEqual(body["workstreams"]["ws-u"]["units"]["u"]["retries"], charge)
@@ -203,7 +221,7 @@ class TestRoundCharge(unittest.TestCase):
     def test_round_charge_by_card_is_each_cards_own_charge(self):
         tasks = [_card("b1"), _card("c1", "verify-code"), _card("b2"), _card("c2", "verify-code"), _card("b3"),
                  _card("o1", unit="other"), _card("legacy", unit=None), _card("b4", status="ready")]
-        out = summarize_unit_retries(tasks, {"b1": TWELVE_RUNS, "c1": _said("reject") * 2, "b2": TWELVE_RUNS,
+        out = build_history(tasks, {"b1": TWELVE_RUNS, "c1": _said("reject") * 2, "b2": TWELVE_RUNS,
                                              "c2": _said("pass"), "legacy": [CRASH, CRASH]}, max_retries=5)
         self.assertEqual(out["by_card"], {"b1": 0, "c1": 0, "b2": 1, "c2": 0, "b3": 0, "o1": 0, "legacy": 0, "b4": 1})
         for entry in out["by_unit"].values():
@@ -227,7 +245,7 @@ class TestRoundCharge(unittest.TestCase):
         ):
             with self.subTest(verdict=verdict, stamp=stamp):
                 tasks = [_card("b1", stamp=one), _card("c", "verify-code"), _card("b2", stamp=stamp)]
-                out = summarize_unit_retries(tasks, {"c": _said(verdict), "b2": TWELVE_RUNS}, max_retries=1)
+                out = build_history(tasks, {"c": _said(verdict), "b2": TWELVE_RUNS}, max_retries=1)
                 self.assertEqual(out["by_card"], {"b1": 0, "c": 0, "b2": expected})
                 self.assertEqual((out["by_unit"]["u"]["retries"], out["by_unit"]["u"]["budget_exhausted"]),
                                  (expected, expected == 1))
@@ -263,7 +281,10 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(self._after((first, _said("pass")), (second, _said("pass"))), 0)
         self.assertEqual(self._after((first, _said("pass")), (second, _said("reject"))), 1)
         self.assertEqual(self._after((second, _said("inconclusive")), (first, _said("pass"))), 1)
-        self.assertEqual(self._after((second, _said("inconclusive")), (first, _said("pass")), (again, _said("pass"))), 0)
+        peer = _card("a2", "verify-code", stamp=_panel("openai", "vp_2"))
+        earlier = ((second, _said("inconclusive")), (first, _said("pass")))
+        self.assertEqual(self._after(*earlier, (again, _said("pass")), (peer, [])), 1)
+        self.assertEqual(self._after(*earlier, (again, _said("pass")), (peer, _said("pass"))), 0)
 
     def test_round_charge_only_a_required_specialist_rejection_counts(self):
         code = (_card("c", "verify-code"), _said("pass"))
@@ -274,6 +295,8 @@ class TestRoundCharge(unittest.TestCase):
                                  expected)
         required = _card("s", "verify-specialist", stamp=specialist_stamp_line("security", "required", None, "a" * 64))
         self.assertEqual(self._after((required, _said("pass"))), 1)  # a specialist pass alone is no Verify pass
+        self.assertEqual(self._after((code[0], _said("reject")), (required, _said("reject"))), 1,
+                         "Code and a required specialist rejected the same round: one Retry")
 
 
 class TestRoundReason(unittest.TestCase):
@@ -284,11 +307,26 @@ class TestRoundReason(unittest.TestCase):
         tasks = [_card("b1", stamp=stamp), *(card for card, _ in checks), {**_card("b2", stamp=stamp), "created_at": at}]
         runs = {"b1": TWELVE_RUNS, **{card["id"]: listed for card, listed in checks}}
         charges: dict[str, BuildCharge] = {}
-        out = summarize_unit_retries(tasks, runs, max_retries=5, charges=charges)
-        self.assertEqual(out, summarize_unit_retries(tasks, runs, max_retries=5))
+        out = build_history(tasks, runs, max_retries=5, charges=charges)
+        self.assertEqual(out, build_history(tasks, runs, max_retries=5))
         self.assertEqual(charges["b1"], ("first_build", ()), "the first Build wins over any stamp")
         self.assertEqual({cid: c.retries for cid, c in charges.items()}, {cid: out["by_card"][cid] for cid in ("b1", "b2")})
         return charges["b2"]
+
+    def test_a_merge_only_build_in_between_does_not_hide_a_rejection_that_was_known(self):
+        """R9: what was handed over before the repair started counts. What comes after it changes nothing."""
+        for newer_pass in (False, True):
+            for ended, want in ((4, "rejected"), (7, "rejected"), (12, "round_passed" if newer_pass else "no_pass")):
+                with self.subTest(newer_pass=newer_pass, ended=ended):
+                    tasks = [{**_card("b1"), "created_at": 1}, {**_card("c", "verify-code"), "created_at": 2}]
+                    runs = {"b1": TWELVE_RUNS, "c": [{**_said("reject")[0], "ended_at": ended}]}
+                    if newer_pass:
+                        tasks.append({**_card("c2", "verify-code"), "created_at": 3})
+                        runs["c2"] = [{**_said("pass")[0], "ended_at": 4}]
+                    tasks += [{**_card("m"), "created_at": 5}, {**_card("b2"), "created_at": 9}]
+                    charges: dict[str, BuildCharge] = {}
+                    build_history(tasks, runs, max_retries=5, charges=charges, records=RetryRecords(merge_only=frozenset({"m"})))
+                    self.assertEqual(charges["b2"].reason, want)
 
     def test_round_charge_names_the_reason_and_the_cards_that_decided_it(self):
         code, behavior, again = _card("c", "verify-code"), _card("v", "verify-behavior"), _card("c2", "verify-code")
@@ -303,26 +341,32 @@ class TestRoundReason(unittest.TestCase):
             ("a rejection a newer Card of its lane passed", ((code, no), (again, yes)), ("rejected", ("c",))),
             ("a rejection its own Card passed", ((code, [*no, *yes]), (behavior, yes)), ("rejected", ("c",))),
             ("every lane passed", ((behavior, yes), (code, yes)), ("round_passed", ("c", "v"))),
-            ("only the newest Card of a lane controls", ((code, unsure), (again, yes)), ("round_passed", ("c2",))),
+            ("only the newest round controls", ((code, unsure), (again, yes), (behavior, yes)),
+             ("round_passed", ("c2", "v"))),
             ("one lane did not pass", ((code, yes), (behavior, unsure)), ("no_pass", ("v",))),
             ("no lane passed", ((code, []), (behavior, unsure)), ("no_pass", ("c", "v"))),
             ("one vendor did not pass", ((google, unsure), (openai, yes)), ("no_pass", ("google",))),
-            ("each vendor's newest Card passed", ((google, unsure), (openai, yes), (google2, yes)),
-             ("round_passed", ("google2", "openai"))),
+            ("each vendor passed in the newest panel", ((google, unsure), (openai, yes), (google2, yes),
+              (_card("openai2", "verify-code", stamp=_panel("openai", "vp_2")), yes)),
+             ("round_passed", ("google2", "google2_behavior", "openai2"))),
             ("a cancelled Card is no lane", (({**code, "status": "cancelled"}, yes),), ("no_pass", ())),
             ("a required specialist rejected", ((code, yes), (required, no)), ("rejected", ("required",))),
-            ("an advisory one does not count", ((code, yes), (advisory, no)), ("round_passed", ("c",))),
-            ("a specialist is no regular lane", ((required, yes),), ("no_pass", ())),
+            ("an advisory one does not count", ((code, yes), (behavior, yes), (advisory, no)), ("round_passed", ("c", "v"))),
+            ("a specialist is no regular lane", ((required, yes),), ("no_pass", ("required_behavior", "required_code"))),
+            ("required check unfinished", ((code, yes), (required, [])), ("no_pass", ("required",))),
+            ("required check inconclusive", ((code, yes), (required, unsure)), ("no_pass", ("required",))),
         ):
             with self.subTest(name):
                 self.assertEqual(self._decided(*checks), want)
 
-    def test_round_charge_reason_keeps_the_asymmetric_cutoff(self):
+    def test_round_charge_reason_goes_by_what_was_handed_over_before_the_build_started(self):
+        """R9: a result that arrives late changes no charge, in either direction."""
         code = _card("c", "verify-code")
         for verdict, ended, want in (("pass", 4, "round_passed"), ("pass", 5, "no_pass"), ("reject", 4, "rejected"),
-                                     ("reject", 5, "rejected")):
+                                     ("reject", 5, "no_pass")):
             with self.subTest(verdict=verdict, ended=ended):
-                self.assertEqual(self._decided((code, [{**_said(verdict)[0], "ended_at": ended}]), at=4), (want, ("c",)))
+                reason, decided = self._decided((code, [{**_said(verdict)[0], "ended_at": ended}]), at=4)
+                self.assertEqual((reason, decided[0]), (want, "c"))
 
     def test_round_charge_selected_findings_win_over_the_round_and_need_no_check(self):
         for verdict in ("pass", "reject"):
@@ -344,8 +388,9 @@ class TestStatusExplanation(unittest.TestCase):
         _seed_unit_cards(home / "kanban.db", [
             {"id": self.B1, "unit": "demo", "status": "archived", "runs": [{"note": "PRIVATE"}, {}, {}]},
             {"id": self.C1, "unit": "demo", "runs": [{"verdict": "reject", "findings": ["PRIVATE"]}], **self.CODE},
-            {"id": self.B2, "unit": "demo", "title": "[build] PRIVATE", "runs": [{}, {}]},
-            {"id": self.B3, "unit": "demo", "status": "ready"},
+            # _seed_unit_cards ends the check runs at now - 3900. Admit the retries after those reports.
+            {"id": self.B2, "unit": "demo", "title": "[build] PRIVATE", "runs": [{}, {}], "created": 1_699_996_100},
+            {"id": self.B3, "unit": "demo", "status": "ready", "created": 1_699_996_100},
             {"id": "t_1000000a", "unit": "demo", "status": "cancelled"},
             {"id": "t_1000000b", "body": "unstamped\n", "runs": [{}]},
             {"id": "t_1000000c", "unit": "demo", "workstream": "ws-other", "runs": [{}]}, *more], 1_700_000_000)
@@ -385,14 +430,13 @@ class TestStatusExplanation(unittest.TestCase):
 
         from factonio.metrics import cards
         from factonio.orchestrator import workstream_status
-        from factonio.verification.retry_charges import RetryRecords
-
         row = {"id": "d_0123456789ab", "workstream": "ws-u", "card_id": self.B1, "evidence": {"round": {"unit": "demo"}}}
         with isolated_hermes_home(stores=True) as home:
             self._seed(home)
+            history = cards.read_retry_records()
             # A second read would see one more rerun than the first.
             with mock.patch.object(cards, "read_retry_records", side_effect=[
-                    RetryRecords(reruns=[row]), RetryRecords(reruns=[row, row])]) as read:
+                    history._replace(reruns=[row]), history._replace(reruns=[row, row])]) as read:
                 res = workstream_status(workstream="ws-u")
             entry = res["workstreams"]["ws-u"]
             charged = [r for r in entry["retry_explanation"]["units"]["demo"] if r["state"] == "charged"]
@@ -403,7 +447,7 @@ class TestStatusExplanation(unittest.TestCase):
     def test_round_charge_status_withholds_an_unsafe_id_but_not_its_charge(self):
         with isolated_hermes_home(stores=True) as home:
             self._seed(home, {"id": "../secret", "unit": "demo", "runs": [{"verdict": "reject"}], **self.CODE},
-                       {"id": "t_UNSAFE", "unit": "demo", "runs": [{}]})
+                       {"id": "t_UNSAFE", "unit": "demo", "runs": [{}], "created": 1_699_996_101})
             entry = self._status("--workstream", "ws-u")["ws-u"]
             rows = entry["retry_explanation"]["units"]["demo"]
             self.assertEqual(rows[-1], self._build(None, "rejected", 1))
@@ -413,21 +457,28 @@ class TestStatusExplanation(unittest.TestCase):
         unknown = {"state": "unknown", "reason": "history_unavailable", "units": None}
         empty = {"state": "known", "reason": None, "units": {}}
         with isolated_hermes_home(stores=True) as home:
-            db, trail = home / "kanban.db", home / "plugin-data" / "factonio" / "trail.db"
+            data = home / "plugin-data" / "factonio"
+            db, trail = home / "kanban.db", data / "archive" / "trail.db"
             self.assertEqual(self._status("--workstream", "ws-u")["ws-u"]["retry_explanation"], empty)
             self._seed(home)
             trail.unlink(missing_ok=True)
-            self.assertEqual(self._status("--workstream", "ws-u")["ws-u"]["retry_explanation"]["state"], "known")
+            known = self._status("--workstream", "ws-u")["ws-u"]
+            self.assertEqual(known["retry_explanation"]["state"], "known")
             trail.parent.mkdir(parents=True, exist_ok=True)
             trail.write_bytes(b"not a database" * 100)
             entry = self._status("--workstream", "ws-u")["ws-u"]
-            self.assertEqual(entry["retry_explanation"], unknown)
-            self.assertEqual((entry["units"]["demo"]["retries"], entry["units"]["demo"]["retries_remaining"]), (2, None))
+            self.assertEqual(entry["retry_explanation"], known["retry_explanation"])
+            self.assertEqual(entry["units"]["demo"]["retries"], 2)
+            self.assertEqual(entry["units"]["demo"]["retries_remaining"], known["units"]["demo"]["retries_remaining"])
             trail.unlink()
-            for damage in (lambda: db.write_bytes(b"not a database" * 100), db.unlink):
-                damage()
-                entry = self._status("--workstream", "ws-u")["ws-u"]
-                self.assertEqual((entry["retry_explanation"], entry["units"]), (unknown, {}))
+            for store in (data / "ledger.db", db):
+                saved = store.read_bytes()
+                for damage in (lambda store=store: store.write_bytes(b"not a database" * 100), store.unlink):
+                    damage()
+                    entry = self._status("--workstream", "ws-u")["ws-u"]
+                    self.assertEqual((entry["retry_explanation"], entry["units"]), (unknown, {}))
+                store.write_bytes(saved)
+                store.chmod(0o600)
 
     def test_round_charge_only_a_named_workstream_is_explained(self):
         from factonio import metrics
@@ -436,11 +487,14 @@ class TestStatusExplanation(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             self._seed(home)
+            dashboard = _api().get("/api/plugins/factonio/v2/workstreams/ws-u")
+            self.assertEqual(dashboard.status_code, 200, dashboard.text)
+            self.assertEqual(dashboard.json()["workstream"], "ws-u")
             for name, workstreams in (
                 ("blank", workstream_status(workstream=" ")["workstreams"]),
                 ("session", workstream_status(session_id="sess_u")["workstreams"]),
                 ("reader default", metrics.thread_cards(home / "kanban.db", workstream="ws-u")["workstreams"]),
-                ("Dashboard", _api().get("/api/plugins/factonio/cards?workstream=ws-u").json()["workstreams"]),
+                ("Dashboard", {"ws-u": dashboard.json()}),
             ):
                 with self.subTest(name):
                     self.assertTrue(workstreams)

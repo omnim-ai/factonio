@@ -30,9 +30,8 @@ class AdmittedDesign(NamedTuple):
     design_dir: Path
 
 
-# ``(repository entry, workstream) -> AdmittedDesign``, or ``None`` when plan approval is ``auto``; it raises while the
-# plan waits. Bound by the package: the Arena cannot import the orchestrator that owns the rule.
-DesignGate = Callable[[Mapping[str, Any], str], Optional[AdmittedDesign]]
+# The Arena cannot import the orchestrator that owns the rule. Use the board the Arena writes.
+DesignGate = Callable[[Mapping[str, Any], str, Optional[str]], Optional[AdmittedDesign]]
 _DESIGN_GATE: list[DesignGate] = []
 
 
@@ -40,51 +39,16 @@ def register_design_gate(gate: DesignGate) -> None:
     _DESIGN_GATE[:] = [gate]
 
 
-def admit_design_cards(repo: Mapping[str, Any], workstream: str) -> Optional[AdmittedDesign]:
+def admit_design_cards(repo: Mapping[str, Any], workstream: str, board: Optional[str]) -> Optional[AdmittedDesign]:
     """The registered gate's answer, under `kanban_spawn_lock` and `plan_approval_lock`; ``ValueError`` without one."""
     if not _DESIGN_GATE:
         raise ValueError("no plan approval gate is registered, so no Design was created")
-    return _DESIGN_GATE[0](repo, workstream)
+    return _DESIGN_GATE[0](repo, workstream, board)
 
 
 # Entered around the creation of a decision's first Card, it holds what that Card is allowed on until the Card is committed;
 # what it yields is `store_kanban.create_workstream_task`'s ``fence``.
 CardFence = Callable[[], ContextManager[Callable[[Any, str], None]]]
-
-
-class AdmittedAmendment(NamedTuple):
-    """The amendment of an owner decision: the ``existing`` Card it already started, else what a new one carries: the header
-    line and ``change`` of the reviewed delivery, the ``fence`` it commits under and the ``source_card`` whose proven driver
-    hears of it when nobody else asked. All empty for a decision recorded without a schedule."""
-
-    existing: Optional[str] = None
-    continues: str = ""
-    fence: Optional[CardFence] = None
-    change: Optional[str] = None
-    source_card: Optional[str] = None
-
-
-class RetryFollowUp(NamedTuple):
-    """`orchestrator.retry_pins`, bound by the package: the recorder and the amendment spawn it checks are what it is built
-    on, so they cannot import it. ``pin(repo, workstream, unit, choice, board=)`` reads the evidence a decision is about to be
-    recorded on; ``admit_amendment(repo, decision_id, board=, start=)`` admits the amendment one starts."""
-
-    pin: Callable[..., Callable[..., Any]]
-    admit_amendment: Callable[..., AdmittedAmendment]
-
-
-_RETRY_FOLLOW_UP: list[RetryFollowUp] = []
-
-
-def register_retry_follow_up(follow_up: RetryFollowUp) -> None:
-    _RETRY_FOLLOW_UP[:] = [follow_up]
-
-
-def retry_follow_up() -> RetryFollowUp:
-    """The registered `RetryFollowUp`; ``ValueError`` without one."""
-    if not _RETRY_FOLLOW_UP:
-        raise ValueError("no Retry follow-up is registered, so nothing was recorded or created")
-    return _RETRY_FOLLOW_UP[0]
 
 
 # ``(workstream, real path of the board to write)``: raises unless the Workstream lives there or the Trail names no
@@ -103,6 +67,12 @@ def require_archive_board(workstream: str, here: str) -> None:
     if not _ARCHIVE_GATE:
         raise RuntimeError("no board gate is registered, so the board cannot be checked and nothing was archived")
     _ARCHIVE_GATE[0](workstream, here)
+
+
+# Repositories expose publish_pr; only the orchestrator can admit and run an action.
+submit_delivery: Callable[..., dict[str, Any]]
+# Registry and board writers call decide while holding their respective locks.
+record_command: Callable[..., dict[str, Any]]
 
 
 _PLUGIN_LLM_LOCK = threading.Lock()

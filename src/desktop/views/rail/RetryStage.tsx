@@ -3,7 +3,6 @@
 // Card, then the served sentence) and its opened detail. No decision control: the owner decides in the dashboard.
 // A backend without the field, or a malformed one, draws nothing.
 import type { ReactNode } from 'react'
-import { RETRY_KIND } from '../../api/routes'
 import { Glyph } from '../../components/Glyph'
 import type { GlyphKind } from '../../components/Glyph'
 import { fmtAgo, fmtDur } from '../../pure/formatters'
@@ -102,7 +101,6 @@ export function RetryLive({ retry, taxonomy }: Omit<StepProps, 'unit'>) {
 
 const FOUR = 'one more Build, a different approach, a Specification change or a verification fix'
 const READ_ONLY = 'it changes no code, Card or decision.'
-const CHOICES = 'One more Build, a different approach, a Specification change or a verification fix. You decide in the dashboard.'
 const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
 
 /** The fixed explanation of a step with no result yet (Design §8.9); its numbers are served. */
@@ -175,11 +173,11 @@ function Fixes({ retry }: { retry: RetryLimitDetailV2 }) {
  * makes it. */
 function Advice({ unit, retry }: Omit<StepProps, 'taxonomy'>) {
   const rec = retry.decision === null ? retry.assessment?.recommendation ?? null : null
-  const asks = retry.state === 'owner_decision' && unit.need?.kind === RETRY_KIND
+  const asks = retry.state === 'owner_decision' && unit.need?.kind === 'decision'
   return [
     rec ? <Block key="rec" k="Recommendation" clamp={6}>{rec}</Block> : null,
     <Fixes key="inv" retry={retry} />,
-    asks ? <Block key="c" k="Your choices">{CHOICES}</Block> : null,
+    asks ? <Block key="c" k="Your choices">You decide in the dashboard.</Block> : null,
   ]
 }
 

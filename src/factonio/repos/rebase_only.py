@@ -2,7 +2,7 @@
 branch and publishes exactly that result, so keeping a Change current starts no Build and spends no Retry.
 
 Everything up to the push only reads and refuses. The push names one branch and the exact head it replaces, and success
-is reported only after the remote shows the new head and the Decision Trail recorded it.
+is reported only after the remote shows the new head and the ledger records it.
 """
 
 from __future__ import annotations
@@ -15,7 +15,8 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import resolve_generated_rebuild_command
 from ..foundation.git_cli import git_err
-from ..trail import log_decision
+from .. import ledger
+from .moves import request_move, settle
 from .generated import classify_restack_overlap, restack_continuity
 from .git_ops import compute_patch_id, remote_branch_commit
 from .pause_gate import delivery_held
@@ -98,24 +99,6 @@ class _Unconfirmed(RuntimeError):
         self.live_head_sha = live_head_sha
 
 
-_EVIDENCE = (
-    "repo", "change_id", "unit", "head_branch", "old_head_sha", "new_head_sha", "target_base", "target_base_sha",
-    "merge_base_sha", "before_patch_id", "after_patch_id", "resolutions", "proof", "retry_cost", "pushed", "retargeted",
-    "verdict_continuous", "reverify_required", "open_findings",
-)
-
-
-def _record(req: RebaseRequest, target: Target, result: dict[str, Any], actor: Optional[str]) -> str:
-    choices = len(result["resolutions"])
-    row = log_decision(
-        "rebase_change", workstream=req.workstream, repo_slug=str(target.entry.get("slug") or target.entry["repo"]),
-        phase="gate", card_id=req.card_id, actor=actor, evidence={k: result[k] for k in _EVIDENCE},
-        why=f"Change #{req.change_id} replayed onto {target.base_branch} at {target.base_sha[:12]} "
-            f"({choices} conflict choice(s)); no Retry spent",
-        result="continuous" if result["verdict_continuous"] else "reverify_required")
-    return str(row["id"])
-
-
 def _replay(req: RebaseRequest, target: Target, result: dict[str, Any]) -> Optional[Replay]:
     """The proven replay with its disposition in ``result``, or ``None`` when the Change is already on the base."""
     scope = (str(target.entry["repo"]).lower(), str(req.change_id), target.branch, req.expected_head_sha, target.base_sha)
@@ -160,13 +143,20 @@ def _update(req: RebaseRequest, result: dict[str, Any], actor: Optional[str]) ->
             raise RebaseRefused(unheld["error"], blocked_by=unheld["blocked_by"])
         if read_target(req) != target:
             raise RebaseRefused("the base, the Change or its records moved during the replay; request again")
-        _push(target, req.expected_head_sha, replay.new_head_sha, result)
-    try:
-        result["decision_id"] = _record(req, target, result, actor)
-    except Exception as exc:  # any store failure: the push stands, so it must be reported, never retried
-        raise _Unconfirmed(f"the Change moved, but the Decision Trail did not record it ({type(exc).__name__})",
-                           replay.new_head_sha) from None
-    result["ok"] = True
+        result["repo"] = target.entry["repo"]
+        request = request_move("rebase", result, slug=str(target.entry["slug"]), workstream=req.workstream,
+                               card_id=req.card_id, actor=actor)
+        try:
+            _push(target, req.expected_head_sha, replay.new_head_sha, result)
+        except RebaseRefused as exc:
+            settle(request, dict(result, refused=True, error=str(exc)))
+            raise
+        try:
+            result["decision_id"] = settle(request, dict(result, ok=True))
+        except (ledger.LedgerUnavailable, ValueError, OSError) as exc:
+            raise _Unconfirmed(f"the Change moved, but its receipt was not confirmed ({type(exc).__name__})",
+                               replay.new_head_sha) from None
+        result["ok"] = True
 
 
 def rebase_change(args: Mapping[str, Any], *, actor: Optional[str] = None) -> dict[str, Any]:
@@ -191,7 +181,7 @@ def rebase_change(args: Mapping[str, Any], *, actor: Optional[str] = None) -> di
         result.update(unconfirmed=True, live_head_sha=exc.live_head_sha, verdict_continuous=False, reverify_required=True,
                       error=f"{exc}. Do not repeat the request: compare the live head with new_head_sha, then Verify the "
                             "live head or ask the owner")
-    except _ERRORS as exc:
+    except (*_ERRORS, ledger.LedgerUnavailable) as exc:
         result.update(new_head_sha=None, resolutions=[], proof=None, before_patch_id=None, after_patch_id=None,
                       verdict_continuous=False, reverify_required=True, refused=True, error=str(exc))
         result.update(exc.fields if isinstance(exc, RebaseRefused) else {})

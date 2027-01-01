@@ -1,4 +1,4 @@
-"""Owner countersign of a rejected / inconclusive verification round (`trail.countersign`)."""
+"""Owner answers on the ledger and their exact coverage at the Merge Gate."""
 
 from __future__ import annotations
 
@@ -7,322 +7,107 @@ import sqlite3
 import sys
 import unittest
 from unittest import mock
-from unittest.mock import ANY
 from typing import Any
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
-from tests.test_trail import _no_worker_env, _tools, _trail_api
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.test_trail import _no_worker_env
+from tests._review import pending as offered, answer
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 _HEAD = "a" * 40
-_CS_EVIDENCE = {"repo": "acme/sample", "forge": "github", "change_id": 7, "head_sha": _HEAD, "base_branch": "main",
-                "verify_card_ids": ["t_vb", "t_va"], "panel_id": None,
-                "verdicts": {"t_va": "reject", "t_vb": "inconclusive"}, "panel_consensus": None, "live_state": "open"}
+
+from factonio import ledger  # noqa: E402
+from factonio.ledger.questions import Conflict  # noqa: E402
+from factonio.ledger.reviews import accepted, review_acceptance_id, review_rows  # noqa: E402
+from factonio.foundation.vocabulary import StateUnknown  # noqa: E402
 
 
-class TestCountersignCore(unittest.TestCase):
-    """`trail.countersign`: strict evidence builder, pure coverage predicate, read-only finder, reserved name."""
-
-    @staticmethod
-    def _countersign(*, actor: str = "cli", supersedes_id: Any = None, result: str = "countersigned",
-                     **evidence: Any) -> dict[str, Any]:
-        from factonio import trail
-        from factonio.trail import countersign as cs
-
-        ev = cs.build_countersign_evidence(**{**_CS_EVIDENCE, **evidence})
-        return trail.log_decision(cs.COUNTERSIGN_DECISION, workstream="ws-1", repo_slug="acme-sample",
-                                  phase="merge", card_id=ev["verify_card_ids"][0] if ev["verify_card_ids"] else "",
-                                  actor=actor, why="owner accepts the risk", evidence=ev, result=result,
-                                  supersedes_id=supersedes_id)
-
-    def test_build_evidence_is_strict_and_canonical(self):
-        from factonio import trail
-        from factonio.trail import countersign as cs
-
-        ev = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "head_sha": "A" * 40})
-        self.assertEqual(ev, {"schema_version": 1, "repo": "acme/sample", "forge": "github", "change_id": 7,
-                              "head_sha": _HEAD, "base_branch": "main", "verify_card_ids": ["t_va", "t_vb"],
-                              "panel_id": None, "verdicts": {"t_va": "reject", "t_vb": "inconclusive"},
-                              "panel_consensus": None, "live_state": "open"})
-        panel = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "verify_card_ids": [], "verdicts": {},
-                                                    "panel_id": "vp_abc", "panel_consensus": "reject",
-                                                    "live_state": None, "base_branch": None})
-        self.assertEqual((panel["verify_card_ids"], panel["panel_id"], panel["panel_consensus"]), ([], "vp_abc", "reject"))
-        local = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "forge": "local", "change_id": "feat/x"})
-        self.assertEqual(local["change_id"], "feat/x")
-        self.assertEqual(cs.COUNTERSIGN_ACTORS, ("cli", "human"))
-        self.assertIn(cs.COUNTERSIGN_DECISION, trail.RESERVED_SYSTEM_DECISIONS)
-        bad = [
-            {"repo": "sample"}, {"repo": "/srv/acme/sample"}, {"repo": "acme/holdout"}, {"repo": None},
-            {"forge": "bitbucket"}, {"forge": None},
-            {"change_id": 0}, {"change_id": True}, {"change_id": "feat/x"}, {"change_id": 7.0},
-            {"forge": "local", "change_id": "HEAD"}, {"forge": "local", "change_id": 7},
-            {"head_sha": "a" * 12}, {"head_sha": f" {_HEAD}"}, {"head_sha": None}, {"head_sha": float("nan")},
-            {"base_branch": "-x"}, {"base_branch": " main"}, {"base_branch": ""},
-            {"verify_card_ids": "t_va"}, {"verify_card_ids": ["t_va", "t_va"], "verdicts": {"t_va": "reject"}},
-            {"verify_card_ids": ["t va"], "verdicts": {"t va": "reject"}},
-            {"verify_card_ids": ["holdout_x"], "verdicts": {"holdout_x": "reject"}},
-            {"verify_card_ids": ["t\x00"], "verdicts": {"t\x00": "reject"}},
-            {"verify_card_ids": [7], "verdicts": {7: "reject"}},
-            {"verify_card_ids": [f"t_{i}" for i in range(21)], "verdicts": {f"t_{i}": "reject" for i in range(21)}},
-            {"verify_card_ids": [], "verdicts": {}},
-            {"verdicts": {"t_va": "reject"}}, {"verdicts": {"t_va": "reject", "t_vb": "pass"}}, {"verdicts": None},
-            {"panel_consensus": "reject"}, {"panel_id": "vp_abc"}, {"panel_id": "vp_abc", "panel_consensus": "pass"},
-            {"panel_id": "", "panel_consensus": "reject"}, {"panel_id": "/srv/x", "panel_consensus": "reject"},
-            {"live_state": "closed"}, {"live_state": ""},
-        ]
-        for change in bad:
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                cs.build_countersign_evidence(**{**_CS_EVIDENCE, **change})
-        for why in ("x" * 4000, " ok "):
-            self.assertEqual(cs.validate_countersign_why(why), why)
-        for why in ("", "   ", None, 5, "a\x00b", "x" * 4001):
-            with self.subTest(why=why), self.assertRaises(ValueError):
-                cs.validate_countersign_why(why)
-
-    def test_covers_only_an_active_owner_row_pinned_to_the_exact_failing_set(self):
-        from factonio.trail import countersign as cs
-
-        ev = cs.build_countersign_evidence(**_CS_EVIDENCE)
-        row = {"decision": "countersign_rejection", "result": "countersigned", "is_superseded": False, "actor": "cli",
-               "evidence": ev}
-        target = {"repo": "Acme/Sample", "change_id": 7, "head_sha": "A" * 40, "failing_card_ids": ["t_va", "t_vb"],
-                  "panel_id": None}
-        self.assertTrue(cs.countersign_covers(row, **target))
-        self.assertTrue(cs.countersign_covers({**row, "actor": "human"}, **target))
-        self.assertTrue(cs.countersign_covers(row, **{**target, "failing_card_ids": ("t_va",)}))
-        for change in ({"decision": "countersign"}, {"result": "revoked"}, {"is_superseded": True},
-                       {"is_superseded": None}, {"actor": "worker"}, {"actor": "orchestrator"}, {"evidence": None},
-                       {"evidence": {**ev, "schema_version": 2}}, {"evidence": {**ev, "verify_card_ids": "t_va t_vb"}},
-                       {"evidence": {**ev, "head_sha": "a" * 12}}):
-            with self.subTest(row=change):
-                self.assertFalse(cs.countersign_covers({**row, **change}, **target))
-        for change in ({"repo": "acme/other"}, {"repo": "acme-sample"}, {"repo": None}, {"change_id": 8},
-                       {"change_id": "7"}, {"change_id": True}, {"head_sha": "b" * 40}, {"head_sha": "a" * 12},
-                       {"failing_card_ids": ["t_va", "t_vc"]}, {"failing_card_ids": []}, {"failing_card_ids": "t_va"},
-                       {"failing_card_ids": [None]}, {"panel_id": "vp_abc"}, {"panel_id": ""}):
-            with self.subTest(target=change):
-                self.assertFalse(cs.countersign_covers(row, **{**target, **change}))
-        panel_ev = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "panel_id": "vp_abc", "panel_consensus": "reject"})
-        panel_row = {**row, "evidence": panel_ev}
-        self.assertTrue(cs.countersign_covers(panel_row, **{**target, "failing_card_ids": [], "panel_id": "vp_abc"}))
-        self.assertFalse(cs.countersign_covers(panel_row, **{**target, "failing_card_ids": [], "panel_id": "vp_new"}))
-        self.assertFalse(cs.countersign_covers(row, **{**target, "failing_card_ids": [], "panel_id": "vp_abc"}))
-        local = {**row, "evidence": cs.build_countersign_evidence(**{**_CS_EVIDENCE, "forge": "local",
-                                                                         "change_id": "feat/x"})}
-        self.assertTrue(cs.countersign_covers(local, **{**target, "change_id": "feat/x"}))
-        self.assertFalse(cs.countersign_covers(local, **{**target, "change_id": "feat/y"}))
-
-    def test_covers_identically_before_and_after_public_governing_projection(self):
-        from factonio import trail
-        from factonio.metrics.workstream_summary import public_governing_row
-        from factonio.trail import countersign as cs
-
-        target = {"repo": "acme/sample", "change_id": 7, "head_sha": _HEAD, "failing_card_ids": ["t_va", "t_vb"],
-                  "panel_id": None}
-        with isolated_hermes_home():
-            stored = self._countersign()
-            found = cs.find_countersigns("acme/sample", 7)
-            governing = trail.governing_decisions_from_trail(["ws-1"])["ws-1"]
-            assert found is not None and governing is not None
-            raw = next(r for r in governing if r["id"] == stored["id"])
-            self.assertEqual([r["id"] for r in found], [stored["id"]])
-            public = public_governing_row(raw)
-            self.assertNotIn("schema_version", public["evidence"])
-            for row in (found[0], raw, public):
-                with self.subTest(row=row is public):
-                    self.assertTrue(cs.countersign_covers(row, **target))
-                    self.assertFalse(cs.countersign_covers(row, **{**target, "head_sha": "b" * 40}))
-            for version in (2, 0, None, True, "1", 1.0):
-                with self.subTest(schema_version=version):
-                    for row in (raw, public):
-                        bad = {**row, "evidence": {**row["evidence"], "schema_version": version}}
-                        self.assertFalse(cs.countersign_covers(bad, **target))
-
-    def test_find_is_read_only_target_filtered_and_fails_closed(self):
-        from factonio import trail
-        from factonio.trail import countersign as cs
-
-        with isolated_hermes_home(fresh=True) as home:
-            db = trail.trail_db_path()
-            self.assertEqual(cs.find_countersigns("acme/sample", 7), [])
-            self.assertFalse(db.exists(), "a missing trail.db is never created")
-            for repo, change in (("sample", 7), ("acme/sample", 0), ("acme/sample", True), ("acme/sample", "HEAD")):
-                with self.subTest(repo=repo, change=change), self.assertRaises(ValueError):
-                    cs.find_countersigns(repo, change)
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
-            first = self._countersign()
-            revoked = self._countersign(supersedes_id=first["id"], result="revoked", actor="human")
-            again = self._countersign(head_sha="b" * 40)
-            self._countersign(change_id=8)
-            self._countersign(repo="acme/other")
-            trail.log_decision("countersign", why="free-form note", evidence=dict(_CS_EVIDENCE))
-            found = cs.find_countersigns("ACME/Sample", 7)
-            assert found is not None
-            self.assertEqual([r["id"] for r in found], [again["id"], revoked["id"], first["id"]])
-            self.assertEqual([r["is_superseded"] for r in found], [False, False, True])
-            covering = [r["id"] for r in found if cs.countersign_covers(
-                r, repo="acme/sample", change_id=7, head_sha="b" * 40, failing_card_ids=["t_va"], panel_id=None)]
-            self.assertEqual(covering, [again["id"]])
-            self.assertEqual(cs.find_countersigns("acme/sample", "7"), [])
-            findings = trail.audit_trail_evidence()["findings"]
-            self.assertEqual([f["kind"] for f in findings if f.get("decision_id") in {again["id"], first["id"]}], [])
-            before = db.read_bytes()
-            cs.find_countersigns("acme/sample", 7)
-            self.assertEqual(db.read_bytes(), before)
-            for shape in ("dir", "corrupt"):
-                path = home / f"{shape}.db"
-                path.mkdir() if shape == "dir" else path.write_bytes(b"not a database" * 100)
-                self.assertIsNone(cs.find_countersigns("acme/sample", 7, db_path=path), shape)
-
-    def test_public_surfaces_never_log_or_supersede_a_countersign(self):
-        from factonio import trail
-
-        with isolated_hermes_home(), _no_worker_env():
-            row = self._countersign()
-            for decision, sup in (("note", row["id"]), ("countersign_rejection", None), (" Countersign_Rejection", None),
-                                  ("countersign_specialist", None), ("COUNTERSIGN_SPECIALIST ", None)):
-                with self.subTest(decision=decision), self.assertRaisesRegex(ValueError, "reserved"):
-                    trail.log_decision(decision, why="forged", supersedes_id=sup, reject_reserved=True)
-            out = json.loads(_tools()["factonio_log_decision"]["handler"](
-                {"decision": "note", "why": "hide it", "supersedes_id": row["id"]}))
-            self.assertFalse(out["ok"], out)
-            res = _trail_api("factonio_test_countersign_reserved").post(
-                "/api/plugins/factonio/trail/decisions",
-                json={"decision": "note", "phase": "merge", "why": "hide it", "confirmed": True,
-                      "supersedes_id": row["id"]})
-            self.assertEqual((res.status_code, "reserved" in res.text), (422, True), res.text)
-            self.assertFalse(trail.get_decision(row["id"])["is_superseded"])
-            self.assertEqual(len(trail.query_decisions()), 1)
-            self.assertFalse(any("countersign" in name for name in _tools()), "no agent tool writes a countersign")
-
-    def test_failing_set_refusal_names_the_request_and_the_failing_set(self):
-        from factonio.repos.countersign import CountersignConflictError, _failing_set_conflict
-        from factonio.repos.publish_merge import VerifyOutcome
-
-        panel = VerifyOutcome("rejected", panel_id="vp_1", panel_consensus="reject", round_head_sha=_HEAD)
-        cards = VerifyOutcome("rejected", verdicts={"t_b": "reject"}, round_head_sha=_HEAD)
-        cases = (
-            (panel, ["t_x"], "vp_1", "the request named verify_card_ids ['t_x'], panel_id 'vp_1', but the round's "
-                                     "failing set is verify_card_ids [], panel_id 'vp_1'; this Panel round has no "
-                                     "failing card ids: pass only --panel vp_1 without --card",
-             {"verify_card_ids": [], "panel_id": "vp_1"}),
-            (cards, ["t_a"], None, "the request named verify_card_ids ['t_a'], panel_id None, but the round's "
-                                   "failing set is verify_card_ids ['t_b'], panel_id None",
-             {"verify_card_ids": ["t_b"], "panel_id": None}),
-        )
-        for outcome, req_cards, req_panel, detail, expected in cases:
-            with self.subTest(cards=req_cards), self.assertRaises(CountersignConflictError) as ctx:
-                _failing_set_conflict(outcome, req_cards, req_panel, _HEAD)
-            self.assertEqual(str(ctx.exception), f"The countersign must name exactly the failing set: {detail}")
-            self.assertEqual(ctx.exception.expected, expected)
-        with self.assertRaises(CountersignConflictError) as ctx:
-            _failing_set_conflict(cards, [], "vp_1", _HEAD)
-        self.assertNotIn("--panel", str(ctx.exception), "a card round never suggests --panel")
-        self.assertIsNone(_failing_set_conflict(panel, [], "vp_1", _HEAD))
-        self.assertIsNone(_failing_set_conflict(cards, ["t_b"], None, _HEAD))
+def _accept(asked: Any) -> dict[str, Any]:
+    with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=_HEAD):
+        receipt = answer(asked)
+    return next(row for row in accepted(ledger.read(asked.stream)).values() if row["id"] == receipt["decision_id"])
 
 
 _PR_REPO, _PR = "acme/sample", 21
 
 
 class TestOptionalTrailReaders(unittest.TestCase):
-    """`active_publications` and `find_countersigns`: an absent `trail.db` reads ``[]`` and is never created, an
-    unreadable one ``None`` (unknown, never empty), and successful rows keep their shape and order."""
+    """Absent and unreadable ledgers have different meanings."""
 
-    _READERS = (("publications", lambda cs, **kw: cs.active_publications(**kw)),
-                ("countersigns", lambda cs, **kw: cs.find_countersigns("acme/sample", 7, **kw)))
+    def test_publications_distinguish_absent_and_corrupt_ledger(self):
+        from factonio import ledger
+        from factonio.ledger.publications import publications
+        with isolated_hermes_home(fresh=True):
+            self.assertEqual(publications(), [])
+            path = ledger.ledger_path()
+            self.assertFalse(path.exists())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"corrupt" * 1024)
+            with self.assertRaises(ledger.LedgerUnavailable):
+                publications()
 
     def test_an_absent_store_reads_empty_and_is_never_created(self):
-        from factonio import trail
-        from factonio.trail import countersign as cs
-
-        with isolated_hermes_home(fresh=True) as home:
-            for name, read in self._READERS:
-                for db_path in (None, home / "nested" / "trail.db"):
-                    with self.subTest(name, db_path=db_path):
-                        self.assertEqual(read(cs, db_path=db_path), [])
-                        self.assertFalse(trail.trail_db_path().exists())
-                        self.assertFalse((home / "nested").exists())
-            init_trail_store()
-            for name, read in self._READERS:
-                self.assertEqual(read(cs), [], name)
+        with isolated_hermes_home(fresh=True):
+            for specialists in (True, False):
+                self.assertEqual(review_rows(specialists=specialists), [])
+                self.assertFalse(ledger.ledger_path().exists())
+            ledger.append("ws", lambda _: [])
+            self.assertEqual(review_rows(specialists=False), [])
 
     def test_an_unreadable_store_is_unknown_and_its_connection_closed(self):
-        from factonio.trail import countersign as cs
+        from factonio.ledger import store
 
-        with isolated_hermes_home() as home:
-            (home / "dir.db").mkdir()
-            (home / "corrupt.db").write_bytes(b"not a database" * 100)
-            failures: dict[str, tuple[str, BaseException]] = {
-                "sqlite open": ("query_trail_ro", sqlite3.OperationalError("unable to open")),
-                "os open": ("query_trail_ro", PermissionError("denied")),
-                "os path": ("resolve_db_path", OSError("no home")),
-                "sqlite read": ("enrich", sqlite3.DatabaseError("malformed")),
-                "os read": ("enrich", OSError("io")),
-            }
-            real_open = cs.query_trail_ro
-            for name, read in self._READERS:
-                for shape in ("dir", "corrupt"):
-                    with self.subTest(name, shape=shape):
-                        self.assertIsNone(read(cs, db_path=home / f"{shape}.db"))
-                for failure, (seam, exc) in failures.items():
-                    opened: list[sqlite3.Connection] = []
+        with isolated_hermes_home(stores=True):
+            ledger.append("ws", lambda _: [])
+            real = store._connect
+            for failure in (sqlite3.OperationalError("unable to open"), PermissionError("denied")):
+                with mock.patch.object(store, "_connect", side_effect=failure), self.assertRaises(ledger.LedgerUnavailable):
+                    review_rows(specialists=False)
+            opened = []
 
-                    def tracked(path: Any, opened: list[sqlite3.Connection] = opened) -> sqlite3.Connection:
-                        opened.append(real_open(path))
-                        return opened[-1]
+            def tracked(*a: Any, **kw: Any) -> Any:
+                opened.append(real(*a, **kw))
+                return opened[-1]
 
-                    with self.subTest(name, failure=failure), mock.patch.object(cs, "query_trail_ro", tracked), \
-                            mock.patch.object(cs, seam, side_effect=exc):
-                        self.assertIsNone(read(cs))
-                        for conn in opened:
-                            with self.assertRaises(sqlite3.ProgrammingError):
-                                conn.execute("SELECT 1")
-
-    def test_invalid_countersign_targets_fail_before_any_io(self):
-        from factonio.trail import countersign as cs
-
-        io = AssertionError("no I/O before validation")
-        with mock.patch.object(cs, "resolve_db_path", side_effect=io), \
-                mock.patch.object(cs, "trail_db_exists", side_effect=io), \
-                mock.patch.object(cs, "query_trail_ro", side_effect=io):
-            for repo, change in (("sample", 7), ("acme/sample", 0), ("acme/sample", True), ("acme/sample", "HEAD"),
-                                 (None, 7), ("acme/sample", 7.0)):
-                with self.subTest(repo=repo, change=change), self.assertRaises(ValueError):
-                    cs.find_countersigns(repo, change)
+            with mock.patch.object(store, "_connect", tracked), mock.patch.object(store, "_schema", side_effect=sqlite3.DatabaseError()), \
+                    self.assertRaises(ledger.LedgerUnavailable):
+                review_rows(specialists=False)
+            self.assertTrue(opened)
+            for conn in opened:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    conn.execute("SELECT 1")
+        for shape in ("directory", "corrupt"):
+            with self.subTest(shape=shape), isolated_hermes_home(fresh=True):
+                path = ledger.ledger_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.mkdir() if shape == "directory" else path.write_bytes(b"corrupt" * 1024)
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    review_rows(specialists=True)
 
     def test_successful_rows_keep_their_shape_and_order(self):
         from factonio import trail
-        from factonio.trail import countersign as cs
-        from tests.test_absorbed_stack_readback import _rewrite
+        from tests._publication import publication
+        from factonio.ledger.publications import publications
 
         with isolated_hermes_home():
             ev = {"repo": "acme/sample", "change_id": 7}
-            first = trail.log_decision("publish_change", workstream="ws-1", why="p", evidence=ev, result="published")
-            historical = trail.log_decision("publish_pr", workstream="ws-2", why="p", evidence=ev, result="error")
-            superseded = trail.log_decision("publish_change", why="p", evidence=ev)
-            trail.log_decision("publish_change_note", why="s", supersedes_id=superseded["id"])
-            damaged = trail.log_decision("publish_change", why="p", evidence=ev)
-            _rewrite(damaged["id"], {"evidence_json": "[7]"})
-            duplicate = trail.log_decision("publish_change", workstream="ws-1", why="p", evidence=ev,
-                                           result="published")
+            first = publication(workstream="ws-1", evidence=ev)
+            failed = publication(workstream="ws-2", evidence=ev, result="error")
+            trail.log_decision("publish_pr", why="not a receipt", evidence=ev, result="published")
+            damaged = publication(evidence=[7])
+            duplicate = publication(workstream="ws-1", evidence=ev)
             trail.log_decision("note", why="not a publication", evidence=ev)
-            expected = [(duplicate, True), (damaged, False), (historical, True), (first, True)]
-            self.assertEqual(cs.active_publications(),
-                             [{**trail.get_decision(row["id"]), "evidence_readable": ok} for row, ok in expected])
-            self.assertEqual(cs.active_publications()[1]["evidence"], {"value": [7]})
-            old = TestCountersignCore._countersign()
-            new = TestCountersignCore._countersign(supersedes_id=old["id"], result="revoked", actor="human")
-            self.assertEqual(cs.find_countersigns("acme/sample", 7),
-                             [trail.get_decision(new["id"]), trail.get_decision(old["id"])])
+            expected = [(duplicate, True), (damaged, False), (failed, True), (first, True)]
+            self.assertEqual([(r["id"], r["workstream"], r["evidence_readable"]) for r in publications()],
+                             [(r["id"], r["workstream"], ok) for r, ok in expected])
+            self.assertEqual(publications()[1]["evidence"], {"value": [7]})
 
 
 class _FakeForge:
-    """`repos.countersign.repo_forge` stand-in: one live PR #21 (``state`` / ``head``) or a forge failure."""
+    """One live PR #21 or a forge failure."""
 
     def __init__(self, state: str = "open", head: str = _HEAD, error: bool = False) -> None:
         self.state, self.head, self.error, self.calls = state, head, error, 0
@@ -341,7 +126,7 @@ class _FakeForge:
 
 
 class TestCountersignLandFlow(unittest.TestCase):
-    """Owner countersign (`repos.countersign`) and its Merge Gate acceptance / out-of-band reconciliation."""
+    """Only a matching owner decision clears a review for landing."""
 
     def setUp(self) -> None:
         import contextlib
@@ -356,22 +141,20 @@ class TestCountersignLandFlow(unittest.TestCase):
 
     def _round(self, code: str = "pass", behavior: str = "reject", head: str = _HEAD) -> tuple[str, str]:
         from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests.test_merge_method_and_ask_defaults import _verify_card
+        from tests._repo_fixtures import seed_review
 
         ids = _verify_card("code"), _verify_card("behavior")
+        seed_review("t-m", {"code": ids[0], "behavior": ids[1]}, repository=_PR_REPO, change=_PR, head=head,
+                    verdicts={"code": code, "behavior": behavior})
         _complete(ids[0], code)
         _complete(ids[1], behavior)
-        _spawn_row(verify_code_task_id=ids[0], verify_behavior_task_id=ids[1], head_sha=head)
         return ids
 
-    def _countersign(self, forge: Any = None, **kw: Any) -> dict[str, Any]:
-        from unittest import mock
-
-        from factonio.repos import countersign
-
-        args = {"expected_head_sha": _HEAD, "why": "owner accepts the residual risk", "actor": "cli", **kw}
-        with mock.patch.object(countersign, "repo_forge", forge or _FakeForge()):
-            return countersign.countersign_change(_PR_REPO, _PR, **args)
+    def _accept_cards(self, cards: list[str]) -> dict[str, Any]:
+        [asked] = offered("t-m")
+        self.assertEqual(asked.data["facts"]["review"]["verify_card_ids"], sorted(cards))
+        return _accept(asked)
 
     def _land(self, gh: Any = None, **kw: Any) -> dict[str, Any]:
         from unittest import mock
@@ -384,37 +167,86 @@ class TestCountersignLandFlow(unittest.TestCase):
 
     @staticmethod
     def _rows(decision: str) -> list[dict[str, Any]]:
+        from tests._repo_fixtures import _trail_rows
+
+        return _trail_rows(decision)
+
+    def test_covers_only_an_active_owner_row_pinned_to_the_exact_failing_set(self):
+        from dataclasses import replace
+
+        cards = self._round(code="inconclusive")
+        row = self._accept_cards(list(cards))
+        events = ledger.read("t-m")
+        [made] = [e for e in events if e.id == row["id"]]
+        self.assertEqual(list(accepted(events).values()), [row])
+        for change in (dict(actor="worker"), dict(actor="system"), dict(actor="orchestrator"),
+                       *(dict(data={**made.data, **d}) for d in (dict(note=" "), dict(option="leave_review"),
+                                                                 dict(digest="0" * 64), dict(kind="publish_change")))):
+            self.assertFalse(accepted([replace(e, **change) if e == made else e for e in events]))
+        self.assertEqual(row["evidence"]["verdicts"], dict(zip(cards, ("inconclusive", "reject"), strict=True)))
+
+    def test_covers_identically_before_and_after_public_governing_projection(self):
+        from factonio.metrics.workstream_summary.governing import public_governing_row
+
+        _, card = self._round()
+        receipt = self._accept_cards([card])
+        [raw] = review_rows(specialists=False)
+        public = public_governing_row(raw)
+        for projected in (raw, public):
+            self.assertEqual((projected["id"], projected["actor"], projected["why"], projected["is_superseded"]),
+                             (receipt["id"], "owner", receipt["why"], False))
+            for k, v in dict(repo=_PR_REPO, change_id=_PR, head_sha=_HEAD, verify_card_ids=[card]).items():
+                self.assertEqual(projected["evidence"][k], v)
+        self.assertIsNone(review_acceptance_id([public], receipt["evidence"]), "display fields alone never authorize")
+
+    def test_find_is_read_only_target_filtered_and_fails_closed(self):
+        _, card = self._round()
+        row = self._accept_cards([card])
+        before = ledger.read("t-m")
+        self.assertEqual(review_rows(specialists=False, streams=["other"]), [])
+        self.assertEqual(review_rows(specialists=True, streams=["t-m"]), [])
+        [found] = review_rows(specialists=False, streams=["t-m"])
+        self.assertEqual(found["id"], row["id"])
+        with mock.patch("factonio.ledger.reviews.histories", side_effect=ledger.LedgerUnavailable("offline")), \
+                self.assertRaises(ledger.LedgerUnavailable):
+            review_rows(specialists=False)
+        self.assertEqual(ledger.read("t-m"), before)
+
+    def test_public_surfaces_never_log_or_supersede_a_countersign(self):
         from factonio import trail
 
-        return [r for r in trail.query_decisions(limit=500) if r["decision"] == decision]
+        self._round()
+        [asked] = offered("t-m")
+        trail.log_decision("note", workstream="t-m", why="Accept", evidence=asked.data["facts"]["review"])
+        self.assertFalse(self._land()["merged"])
+        row = _accept(asked)
+        with self.assertRaises(ValueError):
+            trail.log_decision("note", workstream="t-m", why="Cancel", supersedes_id=row["id"])
+        from factonio import ledger
+        events = ledger.read("t-m")
+        self.assertEqual([e.id for e in events if e.type == "decision.made"], [row["id"]])
+        self.assertEqual([e.data["text"] for e in events if e.type == "note.recorded"], ["Accept"])
+        self.assertEqual(self._land()["countersign_decision_id"], row["id"])
 
     def test_land_accepts_only_a_countersign_of_the_exact_failing_set(self):
-        from factonio.repos.countersign import CountersignConflictError, CountersignForgeError
-
-        _code, behavior = self._round()
+        code, behavior = self._round()
         self.assertIn(f"Verify card {behavior} is done with verdict reject", self._land()["error"])
-        conflicts = ({"verify_card_ids": [_code]}, {"verify_card_ids": [_code, behavior]}, {"panel_id": "vp_abc123"},
-                     {"verify_card_ids": [behavior], "expected_head_sha": "b" * 40})
-        for kw in conflicts:
-            with self.subTest(kw=kw), self.assertRaises(CountersignConflictError) as ctx:
-                self._countersign(**kw) if "verify_card_ids" in kw else self._countersign(verify_card_ids=[], **kw)
-            self.assertEqual(ctx.exception.expected, {"verify_card_ids": [behavior], "panel_id": None})
-            if "expected_head_sha" not in kw:
-                self.assertIn(f"but the round's failing set is verify_card_ids ['{behavior}']", str(ctx.exception))
-        for forge in (_FakeForge(head="b" * 40), _FakeForge(state="closed")):
-            with self.subTest(state=forge.state), self.assertRaises(CountersignConflictError):
-                self._countersign(forge, verify_card_ids=[behavior])
-        with self.assertRaises(CountersignForgeError):
-            self._countersign(_FakeForge(error=True), verify_card_ids=[behavior])
-        self.assertEqual(self._rows("countersign_rejection"), [])
-        res = self._countersign(verify_card_ids=[behavior])
-        row = res["countersign"]
-        self.assertEqual((row["actor"], row["result"], row["workstream"], res["reconciled"]), ("cli", "countersigned",
-                                                                                               "t-m", None))
+        [asked] = offered("t-m")
+        ev = asked.data["facts"]["review"]
+        self.assertEqual((ev["verify_card_ids"], ev["panel_id"]), ([behavior], None))
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", side_effect=OSError()), self.assertRaises(StateUnknown):
+            answer(asked)
+        self.assertEqual(offered("t-m"), [asked])
+        self.assertEqual(review_rows(specialists=False), [])
+        row = _accept(asked)
+        self.assertEqual((row["actor"], row["result"], row["workstream"], self._rows("land_change")[0]["result"]),
+                         ("owner", "accepted", "t-m", "refused"))
         self.assertEqual(row["evidence"]["verdicts"], {behavior: "reject"})
-        again = self._countersign(verify_card_ids=[behavior])
-        self.assertEqual((again["already_countersigned"], again["countersign"]["id"]), (True, row["id"]))
-        self.assertEqual(len(self._rows("countersign_rejection")), 1)
+        for wrong in (dict(verify_card_ids=[code]), dict(verify_card_ids=[code, behavior]), dict(panel_id="vp_abc123"),
+                      dict(head_sha="b" * 40), dict(base_branch="release"), dict(round_id="d_different")):
+            self.assertIsNone(review_acceptance_id([row], {**ev, **wrong}))
+        self.assertEqual(answer(asked), {"replayed": True, "decision_id": row["id"], "workstream": "t-m"})
+        self.assertEqual(len(review_rows(specialists=False)), 1)
         landed = self._land()
         self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
         ev = self._rows("land_change")[0]["evidence"]
@@ -423,12 +255,11 @@ class TestCountersignLandFlow(unittest.TestCase):
     def test_a_countersign_never_covers_another_round_state_or_forge_gate(self):
         from unittest import mock
 
-        from factonio.repos import countersign
         from tests._repo_fixtures import _complete
         from tests.test_merge_method_and_ask_defaults import FakeGh, _pr_node, _verify_card
 
         _code, behavior = self._round()
-        row = self._countersign(verify_card_ids=[behavior])["countersign"]
+        row = self._accept_cards([behavior])
 
         class RedCi(FakeGh):
             def __call__(self, args: list[str], **kw: Any) -> Any:
@@ -445,326 +276,140 @@ class TestCountersignLandFlow(unittest.TestCase):
         red = self._land(RedCi())
         self.assertEqual((red["merged"], red.get("check")), (False, None), red)
         self.assertIn("merge gate", red["error"].lower())
-        with mock.patch.object(countersign, "find_countersigns", return_value=None), \
-                mock.patch("factonio.repos.publish_verify.find_countersigns", return_value=None):
-            self.assertIn("verdict reject", self._land()["error"], "an unreadable trail.db never accepts")
+        with mock.patch("factonio.repos.publish_verify.read", side_effect=ledger.LedgerUnavailable("offline")):
+            lost = self._land()
+            self.assertEqual((lost["refused"], lost["merged"], lost["recorded"]), (True, False, False))
+            self.assertIn("offline", lost["error"])
+        from tests._repo_fixtures import seed_review, seed_check
         pending = _verify_card("code")
-        self.assertIn("Verification is pending", self._land()["error"])
+        seed_review("t-m", {"code": pending, "behavior": _verify_card("behavior")}, repository=_PR_REPO,
+                    change=_PR, head=_HEAD, verdicts={"behavior": "pass"})
+        self.assertIn(f"missing a done explicit pass for {pending}", self._land()["error"])
+        seed_check("t-m", pending, "pass")
         _complete(pending, "pass")
         retry = self._round(code="pass", behavior="reject")
         self.assertIn(f"Verify card {retry[1]} is done with verdict reject", self._land()["error"], "a later Retry")
         self.assertEqual({r["result"] for r in self._rows("land_change")}, {"refused"})
         self.assertFalse(self._rows("land_change")[0]["evidence"].get("countersigned"))
-        self.assertEqual(self._countersign(verify_card_ids=[retry[1]])["countersign"]["evidence"]["verify_card_ids"],
+        self.assertEqual(self._accept_cards([retry[1]])["evidence"]["verify_card_ids"],
                          [retry[1]])
         self.assertNotEqual(row["id"], self._land()["countersign_decision_id"])
 
     def test_missing_cards_unknown_verdicts_and_other_heads_are_never_countersignable(self):
-        from factonio.repos.countersign import CountersignConflictError
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import _complete, seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        code = _verify_card("code")
-        _complete(code, "reject")
         no_verdict = _verify_card("behavior")
         _complete(no_verdict, None)
         for behavior in ("t_gone", no_verdict):  # a missing card, or a done card without an explicit verdict
-            _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=_HEAD)
-            with self.subTest(behavior=behavior), self.assertRaises(CountersignConflictError) as ctx:
-                self._countersign(verify_card_ids=[code])
-            self.assertIn("Only a rejected or inconclusive verdict", str(ctx.exception))
-            self.assertEqual(ctx.exception.expected, {"verify_card_ids": [], "panel_id": None})
-        _code, behavior = self._round(head="b" * 40)
-        with self.assertRaisesRegex(CountersignConflictError, "round ran at"):
-            self._countersign(verify_card_ids=[behavior])
-        self.assertEqual(self._rows("countersign_rejection"), [])
+            code = _verify_card("code")
+            _complete(code, "reject")
+            seed_review("t-m", {"code": code, "behavior": behavior}, repository=_PR_REPO, head=_HEAD, change=_PR,
+                        verdicts={"code": "reject"})
+            with self.subTest(behavior=behavior):
+                self.assertEqual(offered("t-m"), [])
+        self._round(head="b" * 40)
+        [asked] = offered("t-m")
+        with self.assertRaises(Conflict):
+            _accept(asked)
+        self.assertEqual(review_rows(specialists=False), [])
 
     def test_acceptance_is_exactly_coverage_of_the_failing_set_at_the_bound_head(self):
-        from factonio import trail
-        from factonio.repos.publish_merge import VerifyOutcome, countersign_acceptance
-        from factonio.trail import countersign as cs
+        from factonio.repos.publish_verify import review_evidence
+        from factonio.verification.land_gate import VerifyOutcome
 
-        heads = (_HEAD, "b" * 40)
-        sets = ((["t_a"], None), (["t_a", "t_b"], None), (["t_b"], None), ([], "vp_1"), (["t_a"], "vp_1"))
-        verdict = {"t_a": "reject", "t_b": "inconclusive"}
-        for head in heads:
-            for cards, panel in sets:
-                ev = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "change_id": _PR, "head_sha": head,
-                                                      "verify_card_ids": cards, "panel_id": panel,
-                                                      "verdicts": {c: verdict[c] for c in cards},
-                                                      "panel_consensus": "reject" if panel else None})
-                trail.log_decision(cs.COUNTERSIGN_DECISION, actor="cli", phase="merge", why="ok", evidence=ev,
-                                   result="countersigned")
-        rows = cs.find_countersigns(_PR_REPO, _PR) or []
-
-        def accepted(outcome: VerifyOutcome, live: str, proven: bool = False) -> bool:
-            def bind(head: Any) -> Any:
-                return None if proven or head == live else "moved"
-            return countersign_acceptance(outcome, full_repo=_PR_REPO, change_id=_PR, live_head=live, bind=bind) is not None
-
-        for cards, panel in ((["t_a"], None), (["t_a", "t_b"], None), (["t_b"], None), ([], "vp_1"), (["t_c"], None),
-                             (["t_a"], "vp_2")):
-            for round_head in (None, _HEAD, "b" * 40):
-                outcome = VerifyOutcome("rejected", verdicts={c: "reject" for c in cards}, panel_id=panel,
-                                        round_head_sha=round_head)
-                expect = any(cs.countersign_covers(r, repo=_PR_REPO, change_id=_PR, head_sha=_HEAD,
-                                                   failing_card_ids=cards, panel_id=panel) for r in rows) \
-                    and round_head in (None, _HEAD)
-                with self.subTest(cards=cards, panel=panel, round_head=round_head):
-                    self.assertEqual(accepted(outcome, _HEAD), expect)
-                    self.assertFalse(accepted(outcome, "c" * 40), "a moved live head is never bound")
-        for outcome in (VerifyOutcome(None, verdicts={"t_a": "reject"}), VerifyOutcome("pending"),
-                        VerifyOutcome("unreadable")):
-            with self.subTest(outcome=outcome):
-                self.assertFalse(accepted(outcome, _HEAD))
-        self.assertTrue(accepted(VerifyOutcome("rejected", verdicts={"t_a": "reject"}), "c" * 40, proven=True),
-                        "a head proven rebase-equivalent (patch continuity) binds")
-
-    def test_out_of_band_merge_is_reconciled_exactly_once(self):
-        from factonio import trail
-
-        _code, behavior = self._round()
-        self._countersign(verify_card_ids=[behavior])
-        merged = _FakeForge(state="merged")
-        res = self._countersign(merged, verify_card_ids=[behavior])
-        landing = self._rows("land_change")
-        self.assertEqual(len(landing), 1)
-        self.assertEqual(res["reconciled"], {"merged": True, "land_change_id": landing[0]["id"]})
-        ev = landing[0]["evidence"]
-        self.assertEqual((landing[0]["result"], ev["reconciled"], ev["countersigned"], ev["countersign_decision_id"],
-                          ev["method"], ev["landed_sha"]),
-                         ("merged", True, True, res["countersign"]["id"], None, None))
-        again = self._countersign(merged, verify_card_ids=[behavior])
-        self.assertEqual((again["already_countersigned"], again["reconciled"]["land_change_id"]),
-                         (True, landing[0]["id"]))
-        self.assertEqual((len(self._rows("land_change")), len(self._rows("countersign_rejection"))), (1, 1))
-        self.assertEqual(trail.merged_prs_from_trail(["t-m"])["t-m"], [{"repo": _PR_REPO, "number": _PR, "ts": ANY}])
-        self.assertEqual(merged.calls, 2)
+        sets = ((["t_a"], None), (["t_a", "t_b"], None), (["t_b"], None), ([], "vp_1"))
+        for cards, panel in sets:
+            outcome = VerifyOutcome("rejected", verdicts={c: "reject" for c in cards}, panel_id=panel,
+                                    panel_consensus="reject" if panel else None, round_head_sha=_HEAD,
+                                    round_id="d_round", workstreams=("t-m",))
+            ev = review_evidence(outcome, _PR_REPO, _HEAD, "main")
+            assert ev
+            for ids, pid in (*sets, (["t_c"], None), ([], "vp_2")):
+                for head in (None, _HEAD, "b" * 40):
+                    row = {"id": "e_1", "evidence": dict(ev, head_sha=head, panel_id=pid, verify_card_ids=ids)}
+                    self.assertEqual(review_acceptance_id([row], ev) is not None, (ids, pid, head) == (cards, panel, _HEAD))
+            self.assertIsNone(review_evidence(outcome, _PR_REPO, "c" * 40, "main"), "not even a rebase transfers acceptance")
+        for outcome in (VerifyOutcome(None, verdicts={"t_a": "reject"}), VerifyOutcome("pending"), VerifyOutcome("unreadable")):
+            self.assertIsNone(review_evidence(outcome, _PR_REPO, _HEAD, "main"))
 
     def test_idempotency_keys_replay_conflict_or_find_the_existing_countersign(self):
-        from factonio.repos.countersign import CountersignConflictError
-
-        _code, behavior = self._round()
-        first = self._countersign(verify_card_ids=[behavior], idempotency_key="k-1", actor="human")
-        replay = self._countersign(verify_card_ids=[behavior], idempotency_key="k-1", actor="human")
-        self.assertEqual((replay["replayed"], replay["countersign"]["id"]), (True, first["countersign"]["id"]))
-        with self.assertRaises(CountersignConflictError):
-            self._countersign(verify_card_ids=[behavior], idempotency_key="k-1", actor="human", why="different")
-        other = self._countersign(verify_card_ids=[behavior], idempotency_key="k-2", actor="human")
-        self.assertTrue(other["already_countersigned"])
-        self.assertEqual(len(self._rows("countersign_rejection")), 1)
-
-    def _concurrently(self, forge: _FakeForge, keys: list[str], card: str) -> list[dict[str, Any]]:
-        """``countersign_change`` once per key from parallel threads, all released together into the write and the
-        reconciliation (the race windows of a check-then-write outside one transaction)."""
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-        from unittest import mock
-
-        from factonio.repos import countersign
-
-        def synced(original: Any) -> Any:
-            barrier = Barrier(len(keys))
-
-            def call(*a: Any, **kw: Any) -> Any:
-                barrier.wait(timeout=30)
-                return original(*a, **kw)
-            return call
-
-        with mock.patch.object(countersign, "repo_forge", forge), \
-                mock.patch.object(countersign, "_write", synced(countersign._write)), \
-                mock.patch.object(countersign, "_reconcile", synced(countersign._reconcile)), \
-                ThreadPoolExecutor(max_workers=len(keys)) as pool:
-            return list(pool.map(lambda key: countersign.countersign_change(
-                _PR_REPO, _PR, expected_head_sha=_HEAD, verify_card_ids=[card], why="owner accepts the risk",
-                actor="human", idempotency_key=key), keys))
-
-    def test_concurrent_countersigns_write_one_countersign_and_one_reconciled_landing(self):
-        for keys in (["k-same"] * 8, [f"k-{i}" for i in range(8)]):
-            for state in ("open", "merged"):
-                with self.subTest(distinct_keys=len(set(keys)), state=state):
-                    self.setUp()
-                    _code, behavior = self._round()
-                    results = self._concurrently(_FakeForge(state=state), keys, behavior)
-                    countersigns, landings = self._rows("countersign_rejection"), self._rows("land_change")
-                    self.assertEqual(len(countersigns), 1, "exactly one active countersign")
-                    self.assertEqual({r["countersign"]["id"] for r in results}, {countersigns[0]["id"]})
-                    flag = "replayed" if len(set(keys)) == 1 else "already_countersigned"
-                    self.assertEqual(sorted(bool(r.get(flag)) for r in results), [False] + [True] * 7)
-                    self.assertEqual(len(landings), 1 if state == "merged" else 0, "at most one reconciled landing")
-                    expected = {landings[0]["id"]} if landings else {None}
-                    self.assertEqual({(r["reconciled"] or {}).get("land_change_id") for r in results}, expected)
-                    replay = self._countersign(_FakeForge(state=state), verify_card_ids=[behavior],
-                                               idempotency_key=keys[-1], actor="human", why="owner accepts the risk")
-                    self.assertEqual((replay["replayed"], replay["countersign"]["id"]), (True, countersigns[0]["id"]),
-                                     "a key bound to the existing countersign replays it")
-
-    def test_same_key_replay_after_an_out_of_band_merge_reconciles_once(self):
-        _code, behavior = self._round()
-        first = self._countersign(verify_card_ids=[behavior], idempotency_key="k-1")
-        merged = _FakeForge(state="merged")
-        replays = [self._countersign(merged, verify_card_ids=[behavior], idempotency_key="k-1") for _ in range(2)]
-        landing = self._rows("land_change")
-        self.assertEqual([r["result"] for r in landing], ["merged"])
-        for replay in replays:
-            self.assertEqual((replay["replayed"], replay["countersign"]["id"], replay["reconciled"]),
-                             (True, first["countersign"]["id"], {"merged": True, "land_change_id": landing[0]["id"]}))
-        self.assertEqual(landing[0]["evidence"]["countersign_decision_id"], first["countersign"]["id"])
+        self._round()
+        [asked] = offered("t-m")
+        row = _accept(asked)
+        self.assertEqual(answer(asked)["decision_id"], row["id"])
+        for option in ("accept_review", "leave_review"):
+            with self.assertRaises(Conflict):
+                answer(asked, option, "different terms")
+        self.assertEqual(len(review_rows(specialists=False)), 1)
+        self.assertEqual(self._rows("land_change"), [])
 
     def test_revoke_restores_the_refusal_and_is_owner_only(self):
-        import os
-        from unittest import mock
-
-        from factonio.repos import countersign
-
-        _code, behavior = self._round()
-        row = self._countersign(verify_card_ids=[behavior])["countersign"]
-        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), \
-                mock.patch.object(countersign, "get_repo") as lookup:
-            for call in (lambda: self._countersign(verify_card_ids=[behavior]),
-                         lambda: countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="x", actor="cli")):
-                with self.assertRaises(countersign.CountersignOwnerOnlyError):
-                    call()
-            lookup.assert_not_called()
-        revoked = countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="risk no longer acceptable", actor="cli")
-        self.assertEqual((revoked["revoked"]["result"], revoked["revoked"]["supersedes_id"]), ("revoked", row["id"]))
-        for target in (row["id"], "d_unknown0000"):
-            with self.subTest(target=target), self.assertRaises(countersign.CountersignConflictError):
-                countersign.revoke_countersign(_PR_REPO, _PR, target, why="again", actor="cli")
-        self.assertIn("verdict reject", self._land()["error"])
-        fresh = self._countersign(verify_card_ids=[behavior])
-        self.assertNotIn("already_countersigned", fresh)
-        self.assertTrue(self._land()["merged"])
-        with self.assertRaisesRegex(countersign.CountersignConflictError, "already landed"):
-            countersign.revoke_countersign(_PR_REPO, _PR, fresh["countersign"]["id"], why="late", actor="cli")
-
-    def test_a_revoked_key_replay_never_reconciles_a_merged_change(self):
-        from factonio.repos import countersign
-
-        _code, behavior = self._round()
-        row = self._countersign(verify_card_ids=[behavior], idempotency_key="k-1")["countersign"]
-        countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="risk no longer acceptable", actor="cli")
-        with self.assertRaisesRegex(countersign.CountersignConflictError, "revoked") as ctx:
-            self._countersign(_FakeForge(state="merged"), verify_card_ids=[behavior], idempotency_key="k-1")
-        self.assertEqual(ctx.exception.expected, {"verify_card_ids": [behavior], "panel_id": None})
-        self.assertEqual(self._rows("land_change"), [])
-        fresh = self._countersign(_FakeForge(state="merged"), verify_card_ids=[behavior])
-        self.assertEqual(self._rows("land_change")[0]["evidence"]["countersign_decision_id"], fresh["countersign"]["id"])
+        _, card = self._round()
+        row = self._accept_cards([card])
+        [undo] = offered("t-m")
+        self.assertEqual(undo.cause, row["id"])
+        with self.assertRaises(PermissionError):
+            answer(undo, "take_back", worker=True)
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=_HEAD):
+            answer(undo, "take_back")
+        self.assertEqual(review_rows(specialists=False), [])
+        self.assertIn(card, self._land()["error"])
 
     def test_concurrent_distinct_key_revocations_write_one_revocation(self):
         from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-        from unittest import mock
-
-        from factonio.repos import countersign
-
-        _code, behavior = self._round()
-        row = self._countersign(verify_card_ids=[behavior])["countersign"]
-        barrier, original = Barrier(4), countersign._write
-
-        def synced(*a: Any, **kw: Any) -> Any:
-            barrier.wait(timeout=30)
-            return original(*a, **kw)
-
-        def revoke(key: str) -> Any:
-            try:
-                return countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="revoke", actor="human",
-                                                      idempotency_key=key)
-            except countersign.CountersignConflictError as exc:
-                return exc
-
-        keys = [f"r-{i}" for i in range(4)]
-        with mock.patch.object(countersign, "_write", synced), ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(revoke, keys))
-        wins = [r for r in results if isinstance(r, dict)]
-        self.assertEqual((len(wins), sum(isinstance(r, countersign.CountersignConflictError) for r in results)), (1, 3))
-        revoked = [r for r in self._rows("countersign_rejection") if r["result"] == "revoked"]
-        self.assertEqual([r["id"] for r in revoked], [wins[0]["revoked"]["id"]])
-        replay = countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="revoke", actor="human",
-                                                idempotency_key=keys[results.index(wins[0])])
-        self.assertEqual((replay["replayed"], replay["revoked"]["id"]), (True, wins[0]["revoked"]["id"]))
-
-    def _interleaved(self, first: str) -> None:
-        """Start a revoke (``first="reconcile"``) or a merged-Change reconciliation (``first="revoke"``) and let the
-        other operation commit after it validated, right before its own write transaction."""
-        from unittest import mock
-
-        from factonio.repos import countersign
-
-        _code, behavior = self._round()
-        row = self._countersign(verify_card_ids=[behavior])["countersign"]
-        hooked = "_write" if first == "reconcile" else "_reconcile"
-        original = getattr(countersign, hooked)
-
-        def reconcile() -> Any:
-            return self._countersign(_FakeForge(state="merged"), verify_card_ids=[behavior])
-
-        def revoke() -> Any:
-            return countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="revoke", actor="cli")
-
-        def interleave(*a: Any, **kw: Any) -> Any:
-            with mock.patch.object(countersign, hooked, original):
-                reconcile() if first == "reconcile" else revoke()
-            return original(*a, **kw)
-
-        with mock.patch.object(countersign, hooked, interleave), self.assertRaises(countersign.CountersignConflictError):
-            revoke() if first == "reconcile" else reconcile()
-        revoked = [r for r in self._rows("countersign_rejection") if r["result"] == "revoked"]
-        landings = self._rows("land_change")
-        self.assertEqual((len(revoked), len(landings)), (0, 1) if first == "reconcile" else (1, 0))
-        self.assertEqual([r["evidence"]["countersign_decision_id"] for r in landings], [row["id"]] * len(landings))
-
-    def test_revoke_and_reconciliation_serialize_in_either_order(self):
-        for first in ("reconcile", "revoke"):
-            with self.subTest(first=first):
-                self.setUp()
-                self._interleaved(first)
+        self._round()
+        [asked] = offered("t-m")
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=_HEAD), ThreadPoolExecutor(2) as pool:
+            for q, option in ((asked, "accept_review"), (None, "take_back")):
+                if q is None:
+                    [q] = offered("t-m")
+                futures = [pool.submit(answer, q, option) for _ in range(2)]
+                receipts = [f.result() for f in futures]
+                self.assertEqual(len({r["decision_id"] for r in receipts}), 1)
+                self.assertCountEqual([r["replayed"] for r in receipts], [False, True])
+        self.assertEqual([e.data["option"] for e in ledger.read("t-m") if e.type == "decision.made"], ["accept_review", "take_back"])
 
     @staticmethod
     def _receipt_row(*, failing: bool = False, workstream: str = "t-m", repo_slug: str = "acme-sample",
                      extra: Any = None, **over: Any) -> dict[str, Any]:
         """One logged ``mechanical_verify`` receipt for PR #21 at ``_HEAD`` (``failing``: its required hooks failed)."""
-        from factonio import trail
         from tests._mechanical_verify import MECHANICAL_CHECKS, _receipt
 
         checks = {**MECHANICAL_CHECKS, "status": "fail", "ok": False, "hooks_ok": False} if failing else MECHANICAL_CHECKS
         receipt = {**_receipt(**{"pr_number": _PR, "mechanical_checks": checks, "scenarios": [], **over}), **(extra or {})}
-        return trail.log_decision("mechanical_verify", workstream=workstream, repo_slug=repo_slug, phase="verify",
-                                  why="Mechanical Verification", evidence=receipt, result=str(receipt["status"]))
+        from tests._repo_fixtures import seed_checks
+        return seed_checks(workstream, receipt, repo_slug=repo_slug)
 
     def test_a_failed_latest_mechanical_verification_overrides_an_earlier_countersign(self):
         from unittest import mock
 
-        from factonio import trail
-        from factonio.repos.countersign import CountersignConflictError
-
+        from factonio import ledger
         variants = {
             "failed rerun": lambda: self._receipt_row(failing=True),
             "other workstream": lambda: self._receipt_row(failing=True, workstream="t-other"),
             "other unit": lambda: self._receipt_row(failing=True, extra={"unit": "u-1"}),
             "mismatched base": lambda: self._receipt_row(base_branch="release"),
             "malformed": lambda: self._receipt_row(extra={"schema_version": 99}),
-            "superseded": lambda: trail.log_decision("note", why="retracted", supersedes_id=self._receipt_row()["id"]),
+            "contradictory status": lambda: self._receipt_row(extra={"ok": False}),
         }
         for name, fail in variants.items():
             with self.subTest(variant=name):
                 self.setUp()
                 _code, behavior = self._round()
                 self._receipt_row()
-                row = self._countersign(verify_card_ids=[behavior])["countersign"]
+                row = self._accept_cards([behavior])
                 fail()
                 refused = self._land()
                 self.assertEqual((refused["merged"], refused.get("countersign_decision_id")), (False, None), refused)
                 self.assertIn("never covers a Mechanical Verification failure", refused["error"])
-                with self.assertRaisesRegex(CountersignConflictError, "Mechanical Verification") as ctx:
-                    self._countersign(verify_card_ids=[behavior], idempotency_key="k-after")
-                self.assertEqual(ctx.exception.expected, {"verify_card_ids": [], "panel_id": None})
-                self.assertEqual([r["id"] for r in self._rows("countersign_rejection")], [row["id"]])
+                self.assertEqual(offered("t-m"), [])
+                self.assertEqual([r["id"] for r in review_rows(specialists=False)], [row["id"]])
                 self.assertEqual({r["result"] for r in self._rows("land_change")}, {"refused"})
         self.setUp()
         _code, behavior = self._round()
-        row = self._countersign(verify_card_ids=[behavior])["countersign"]
-        with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts", return_value=None):
+        row = self._accept_cards([behavior])
+        with mock.patch("factonio.ledger.checks.all_runs", side_effect=ledger.LedgerUnavailable("unavailable")):
             self.assertIn("could not be read", self._land()["error"], "unreadable receipts fail closed")
         self._receipt_row(failing=True)
         self._receipt_row(base_branch="release", pr_number=_PR + 1)  # another Change's receipt never decides
@@ -776,91 +421,89 @@ class TestCountersignLandFlow(unittest.TestCase):
 
     def _refused_both_ways(self, marker: str) -> None:
         """Landing and a fresh countersign both refuse (an earlier countersign, if any, never lands)."""
-        from factonio.repos.countersign import CountersignConflictError
 
         refused = self._land()
         self.assertEqual((refused["merged"], refused.get("countersign_decision_id")), (False, None), refused)
         self.assertIn(marker, refused["error"])
-        with self.assertRaisesRegex(CountersignConflictError, marker) as ctx:
-            self._countersign(verify_card_ids=self.cards, idempotency_key="k-fresh")
-        self.assertEqual(ctx.exception.expected["verify_card_ids"], [])
+        self.assertEqual(offered("t-m"), [])
 
     def test_a_numbered_mechanical_only_round_needs_a_passing_replacement_mechanical_checks_receipt(self):
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from factonio import ledger
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         passing = {"ran": True, "ok": True, "hooks_ok": True}
         refusing: dict[str, dict[str, Any]] = {
-            "missing": {},
+            "missing": {}, "null": {"mechanical_checks_receipt": None},
             "failed": {"mechanical_checks_receipt": {**passing, "ok": False, "hooks_ok": False}},
             "malformed": {"mechanical_checks_receipt": "passed"},
-            "null canonical masks a passing legacy": {"mechanical_checks_receipt": None, "layer_a_receipt": passing},
-            "failed legacy": {"layer_a_receipt": {**passing, "hooks_ok": False}},
             "Behavior Check named": {"mechanical_checks_receipt": passing, "blackbox_card_id": "t_vb"},
+            "conflicting Behavior Card": {"mechanical_checks_receipt": passing, "behavior_card_id": "t_vb"},
         }
         for name, receipt in refusing.items():
             with self.subTest(receipt=name):
-                self.setUp()
-                code = _verify_card("code")
-                _complete(code, "reject")
-                self.cards = [code]
-                _spawn_row(blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD, **receipt)
-                self._refused_both_ways("Mechanical Checks receipt")
-                self.assertEqual(self._rows("countersign_rejection"), [])
-        for key in ("mechanical_checks_receipt", "layer_a_receipt"):
-            with self.subTest(control=key):
-                self.setUp()
-                code = _verify_card("code")
-                _complete(code, "reject")
-                evidence: dict[str, Any] = {key: passing}
-                _spawn_row(blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD, **evidence)
-                row = self._countersign(verify_card_ids=[code])["countersign"]
-                self.assertEqual(row["evidence"]["verdicts"], {code: "reject"})
-                if key == "layer_a_receipt":  # a newer round of the same card with a failed receipt: prior countersign
-                    _spawn_row(blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD,
-                               mechanical_checks_receipt={**passing, "ok": False})
-                    self.cards = [code]
-                    self._refused_both_ways("Mechanical Checks receipt")
-                    continue
-                landed = self._land()
-                self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
+                with self.assertRaisesRegex(ledger.LedgerUnavailable, "Mechanical Checks do not replace the Behavior Check"):
+                    seed_review("t-m", {"code": _verify_card("code")}, repository=_PR_REPO, change=_PR, head=_HEAD,
+                                verdicts={"code": "reject"}, **receipt)
+                self._refused_both_ways("no review was recorded")
+                self.assertEqual(review_rows(specialists=False), [])
+        code = _verify_card("code")
+        seed_review("t-m", {"code": code}, repository=_PR_REPO, change=_PR, head=_HEAD,
+                    verdicts={"code": "reject"}, mechanical_checks_receipt=passing)
+        row = self._accept_cards([code])
+        self.assertEqual(row["evidence"]["verdicts"], {code: "reject"})
+        landed = self._land()
+        self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
 
     @staticmethod
     def _corrupt(decision_id: str, evidence_json: Any = "{not json") -> None:
         import sqlite3
         from contextlib import closing
 
-        from factonio.trail.store import resolve_db_path
+        from factonio.ledger import ledger_path
 
-        # Simulates on-disk corruption: the append-only guard is lifted only around the fixture rewrite.
-        with closing(sqlite3.connect(resolve_db_path(None))) as conn, conn:
-            guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'"
-                                  ).fetchall()
-            for name, _ in guards:
-                conn.execute(f'DROP TRIGGER "{name}"')
-            conn.execute("UPDATE decisions SET evidence_json = ? WHERE id = ?", (evidence_json, decision_id))
-            for _, sql in guards:
-                conn.execute(sql)
+        # Simulate damaged storage without changing the schema seen by the reader.
+        with closing(sqlite3.connect(ledger_path())) as conn, conn:
+            guard = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'no_update'").fetchone()[0]
+            conn.execute("DROP TRIGGER no_update")
+            assert conn.execute("UPDATE events SET data = ? WHERE id = ?", (evidence_json, decision_id)).rowcount == 1
+            conn.execute(guard)
+
+    def _unreadable_checks(self, *, malformed: bool) -> None:
+        from factonio.foundation.vocabulary import StateUnknown
+
+        refused = self._land()
+        self.assertEqual((refused["merged"], refused.get("countersign_decision_id")), (False, None), refused)
+        if malformed:
+            self.assertIn("Mechanical Verification", refused["error"])
+            self.assertEqual({r["result"] for r in self._rows("land_change")}, {"refused"})
+        else:
+            # Corrupt JSON prevents appending even the refused landing in this stream.
+            self.assertIn("unreadable event", refused["error"])
+            self.assertFalse(refused["recorded"])
+        with self.assertRaises(StateUnknown):
+            offered("t-m")
 
     def test_an_unreadable_or_unusable_referenced_mechanical_verify_receipt_fails_closed(self):
-        from factonio import trail
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import _complete, seed_check, seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         def round_on_round(receipt: str) -> None:
             ids = _verify_card("code"), _verify_card("behavior")
+            seed_review("t-m", {"code": ids[0], "behavior": ids[1]}, repository=_PR_REPO, change=_PR, head=_HEAD,
+                        verdicts={"code": "pass", "behavior": "reject"}, mechanical_verify_decision_id=receipt)
             _complete(ids[0], "pass")
             _complete(ids[1], "reject")
             self.cards = [ids[1]]
-            _spawn_row(verify_code_task_id=ids[0], verify_behavior_task_id=ids[1], head_sha=_HEAD,
-                       mechanical_verify_decision_id=receipt)
 
         def round_on_card(receipt: str) -> None:
             ids = _verify_card("code"), _verify_card("behavior")
+            seed_review("t-m", {"code": ids[0], "behavior": ids[1]}, repository=_PR_REPO, change=_PR, head=_HEAD,
+                        verdicts={"behavior": "reject"})
+            seed_check("t-m", ids[0], "pass", mechanical_verify_receipt=receipt)
             _complete(ids[0], "pass", mechanical_verify_receipt=receipt)
             _complete(ids[1], "reject")
             self.cards = [ids[1]]
-            _spawn_row(verify_code_task_id=ids[0], verify_behavior_task_id=ids[1], head_sha=_HEAD)
 
         def other_head() -> str:
             return str(self._receipt_row(head_sha="b" * 40)["id"])
@@ -869,7 +512,7 @@ class TestCountersignLandFlow(unittest.TestCase):
             "invalid JSON": lambda rid: self._corrupt(rid),
             "non-object JSON": lambda rid: self._corrupt(rid, "[1, 2]"),
             "empty evidence": lambda rid: self._corrupt(rid, ""),
-            "superseded": lambda rid: trail.log_decision("note", why="retracted", supersedes_id=rid),
+            "missing receipt": lambda rid: self._corrupt(rid, '{"kind":"checks"}'),
         }
         for seed in (round_on_round, round_on_card):
             for name, fault in faults.items():
@@ -879,11 +522,13 @@ class TestCountersignLandFlow(unittest.TestCase):
                         rid = str(self._receipt_row()["id"])
                         seed(rid)
                         if prior:
-                            self._countersign(verify_card_ids=self.cards)
+                            self._accept_cards(self.cards)
                         fault(rid)
-                        self._refused_both_ways("Mechanical Verification")
-                        self.assertEqual({r["result"] for r in self._rows("land_change")}, {"refused"})
-        for name, ref in (("missing", lambda: "d_missing"), ("another head", other_head)):
+                        self._unreadable_checks(malformed=name == "missing receipt")
+        def other_unit() -> str:
+            return str(self._receipt_row(extra={"unit": "another"})["id"])
+
+        for name, ref in (("missing", lambda: "d_missing"), ("another head", other_head), ("another Unit", other_unit)):
             with self.subTest(reference=name):
                 self.setUp()
                 round_on_round(ref())
@@ -891,35 +536,29 @@ class TestCountersignLandFlow(unittest.TestCase):
         with self.subTest(unreferenced="corrupt receipt of the workstream"):
             self.setUp()
             round_on_round(str(self._receipt_row()["id"]))
-            self._countersign(verify_card_ids=self.cards)
+            self._accept_cards(self.cards)
             self._corrupt(str(self._receipt_row(workstream="t-m", pr_number=_PR + 1)["id"]))
-            self._refused_both_ways("unreadable evidence")
+            self._unreadable_checks(malformed=False)
         with self.subTest(control="referenced passing receipt"):
             self.setUp()
             round_on_card(str(self._receipt_row()["id"]))
-            row = self._countersign(verify_card_ids=self.cards)["countersign"]
+            row = self._accept_cards(self.cards)
             landed = self._land()
             self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
 
     def test_a_rejecting_panel_is_countersigned_by_its_panel_id(self):
-        from factonio.repos.countersign import CountersignConflictError
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_panel
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        lanes = []
-        for vendor, verdict in (("openai", "reject"), ("google", "pass")):
-            stamp = f"- Verification panel: `vp_rej001` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n"
-            lane = {"vendor": vendor, "verify_code_task_id": _verify_card("code", panel=stamp),
-                    "verify_behavior_task_id": _verify_card("behavior", panel=stamp)}
-            _complete(lane["verify_code_task_id"], verdict)
-            _complete(lane["verify_behavior_task_id"], "pass")
-            lanes.append(lane)
-        _spawn_row(panel_id="vp_rej001", panel_lanes=lanes, head_sha=_HEAD)
-        with self.assertRaises(CountersignConflictError) as ctx:
-            self._countersign(verify_card_ids=[lanes[0]["verify_code_task_id"]])
-        self.assertEqual(ctx.exception.expected, {"verify_card_ids": [], "panel_id": "vp_rej001"})
-        row = self._countersign(panel_id="vp_rej001")["countersign"]
-        self.assertEqual((row["evidence"]["panel_consensus"], row["card_id"]), ("reject", ""))
+        codes = {vendor: _verify_card("code") for vendor in ("openai", "google")}
+        behavior = _verify_card("behavior")
+        seed_panel("t-m", codes, behavior, repository=_PR_REPO, change=_PR, head=_HEAD, panel_id="vp_rej001",
+                   verdicts={codes["openai"]: "reject", codes["google"]: "pass", behavior: "pass"})
+        [asked] = offered("t-m")
+        row = _accept(asked)
+        ev = row["evidence"]
+        self.assertEqual((ev["verify_card_ids"], ev["panel_id"]), ([], "vp_rej001"))
+        self.assertEqual((ev["consensus"], row["card_id"]), ("reject", codes["openai"]))
         self.assertTrue(self._land()["merged"])
 
 
@@ -949,11 +588,15 @@ class TestLocalBranchCountersign(unittest.TestCase):
         with _git_env():
             return land_change("local-app", "feat/x", expected_head_sha=self.sha, delete_branch=False)
 
-    def _countersign(self, cards: list[str], **kw: Any) -> dict[str, Any]:
-        from factonio.repos.countersign import countersign_change
+    def _accept_cards(self, cards: list[str]) -> dict[str, Any]:
+        [asked] = offered("t-pub")
+        terms = asked.data["facts"]["review"]
+        self.assertEqual((terms["verify_card_ids"], terms["panel_id"], terms["head_sha"]), (cards, None, self.sha))
+        return _accept(asked)
 
-        return countersign_change("local-app", "feat/x", verify_card_ids=cards, expected_head_sha=self.sha,
-                                  why="owner accepts", actor="cli", **kw)
+    def _rejected_pair(self) -> list[str]:
+        from tests._repo_fixtures import seed_local_verification
+        return sorted(seed_local_verification("local/app", "feat/x", self.sha, "main", verdict="reject"))
 
     def _main(self) -> str:
         from tests._repo_fixtures import _git
@@ -968,38 +611,27 @@ class TestLocalBranchCountersign(unittest.TestCase):
             branch="feat/x", repo="local/app", head_sha=self.sha, base_ref="refs/heads/main", ci_gate=_ci(mode="local"))
 
     def test_a_rejected_local_branch_lands_once_countersigned_at_its_exact_head(self):
-        from factonio.repos.countersign import CountersignConflictError
-        from tests._repo_fixtures import seed_local_verification
-
-        cards = sorted(seed_local_verification("local/app", "feat/x", self.sha, "main", verdict="reject"))
-        self.assertIn("Not locally verified", self._land()["error"])
-        with self.assertRaises(CountersignConflictError) as ctx:
-            self._countersign(cards[:1])
-        self.assertEqual(ctx.exception.expected, {"verify_card_ids": cards, "panel_id": None})
-        row = self._countersign(cards)["countersign"]
-        self.assertEqual((row["evidence"]["change_id"], row["evidence"]["live_state"], row["workstream"]),
-                         ("feat/x", "open", "t-pub"))
+        cards = self._rejected_pair()
+        self.assertRegex(self._land()["error"], rf"Verify card ({'|'.join(cards)}) is done with verdict reject")
+        row = self._accept_cards(cards)
+        self.assertIsNone(review_acceptance_id([row], dict(row["evidence"], verify_card_ids=cards[:1])))
+        self.assertEqual((row["change_id"], row["workstream"]), ("feat/x", "t-pub"))
         landed = self._land()
         self.assertEqual((landed["merged"], landed["workstream"], landed["countersign_decision_id"]),
                          (True, "t-pub", row["id"]), landed)
-        again = self._countersign(cards)
-        self.assertEqual((again["already_countersigned"], again["reconciled"]), (True, None))
+        self.assertEqual(offered("t-pub"), [])
 
     def test_a_failed_latest_local_mechanical_verification_overrides_an_earlier_countersign(self):
-        from factonio.repos.countersign import CountersignConflictError
-        from tests._repo_fixtures import seed_local_verification
-
-        cards = sorted(seed_local_verification("local/app", "feat/x", self.sha, "main", verdict="reject"))
+        cards = self._rejected_pair()
         self._receipt_row()
-        row = self._countersign(cards)["countersign"]
+        row = self._accept_cards(cards)
         self._receipt_row(failing=True)
         main = self._main()
         refused = self._land()
         self.assertEqual((refused["merged"], refused.get("countersign_decision_id")), (False, None), refused)
         self.assertIn("never covers a Mechanical Verification failure", refused["error"])
         self.assertEqual(self._main(), main, "the base branch never moves")
-        with self.assertRaisesRegex(CountersignConflictError, "Mechanical Verification"):
-            self._countersign(cards, idempotency_key="k-after")
+        self.assertEqual(offered("t-pub"), [])
         self._receipt_row()
         landed = self._land()
         self.assertEqual((landed["countersign_decision_id"], self._main()), (row["id"], landed["landed_sha"]), landed)
@@ -1018,101 +650,38 @@ class TestLocalBranchCountersign(unittest.TestCase):
         return card
 
     def _mechanical_only_row(self, code: str, receipt: Any, **target: Any) -> None:
-        from factonio import trail
+        from tests._repo_fixtures import seed_review
 
-        evidence = {"blackbox_mode": "mechanical_only", "verify_code_task_id": code, "branch": "feat/x",
-                    "base_branch": "main", "head_sha": self.sha, "mechanical_checks_receipt": receipt, **target}
-        trail.log_decision("spawn_verify", workstream="t-pub", repo_slug="local-app", phase="verify", why="spawned",
-                           evidence=evidence, result="spawned")
+        seed_review("t-pub", {"code": code}, repository="local/app", branch="feat/x", head=target.pop("head", self.sha),
+                    mechanical_checks_receipt=receipt, verdicts={"code": "reject"}, **target)
 
     def test_a_rejected_mechanical_only_round_is_countersignable_only_with_passing_mechanical_checks(self):
-        from factonio.repos.countersign import CountersignConflictError
 
-        code = self._code_card()
+        from factonio.ledger import LedgerUnavailable
+
         passing = {"ran": True, "ok": True, "hooks_ok": True}
-        refusing = {
-            "missing": None,
-            "failed": lambda: self._mechanical_only_row(code, {**passing, "ok": False, "hooks_ok": False}),
-            "mismatched base": lambda: self._mechanical_only_row(code, passing, base_branch="release"),
-            "mismatched head": lambda: self._mechanical_only_row(code, passing, head_sha="b" * 40),
-            "Behavior Check named": lambda: self._mechanical_only_row(code, passing, behavior_card_id="t_vb"),
-        }
-        for name, seed in refusing.items():
-            with self.subTest(receipt=name):
-                if seed is not None:
-                    seed()
-                with self.assertRaisesRegex(CountersignConflictError, "Only a rejected or inconclusive") as ctx:
-                    self._countersign([code])
-                self.assertEqual(ctx.exception.expected, {"verify_card_ids": [], "panel_id": None})
-                self.assertIn("Not locally verified", self._land()["error"])
+        for receipt, fields in ((None, {}), ({**passing, "ok": False, "hooks_ok": False}, {}),
+                                (passing, {"behavior_card_id": "t_vb"}), (passing, {"blackbox_card_id": "t_vb"})):
+            with self.subTest(receipt=receipt, fields=fields):
+                with self.assertRaisesRegex(LedgerUnavailable, "Mechanical Checks"):
+                    self._mechanical_only_row(self._code_card(), receipt, **fields)
+                self.assertEqual(offered("t-pub"), [])
+                self.assertIn("No local verification", self._land()["error"])
+        for target in ({"base": "release"}, {"head": "b" * 40}):
+            with self.subTest(target=target):
+                self._mechanical_only_row(self._code_card(), passing, **target)
+                refused = self._land()
+                self.assertFalse(refused["merged"], refused)
+                self.assertIn(next(iter(target)), refused["error"].lower())
+        # The positive control has no earlier rejection for the same commit on a conflicting base.
+        self.setUp()
+        code = self._code_card()
         self._mechanical_only_row(code, passing)
-        row = self._countersign([code])["countersign"]
+        row = self._accept_cards([code])
         self.assertEqual((row["evidence"]["verify_card_ids"], row["evidence"]["verdicts"]), ([code], {code: "reject"}))
         landed = self._land()
         self.assertEqual((landed["merged"], landed["countersign_decision_id"], self._main()),
                          (True, row["id"], landed["landed_sha"]), landed)
-
-
-_REV, _BRIEF = "c" * 64, "d" * 64
-_SP_EVIDENCE: dict[str, Any] = {"repo": "acme/sample", "forge": "github", "change_id": 21, "base_branch": "main", "head_sha": _HEAD,
-                "policy_revision": _REV, "round_id": "d_round1",
-                "reviewers": [{"id": "sdk", "card_id": "t_sdk", "verdict": "reject", "brief_sha256": _BRIEF}]}
-
-
-def _sp_row(fields: Any = None, **row: Any) -> dict[str, Any]:
-    from factonio.trail import countersign as cs
-
-    ev = cs.build_specialist_countersign_evidence(**(fields or _SP_EVIDENCE))
-    return {"id": "d_cs", "decision": cs.SPECIALIST_COUNTERSIGN_DECISION, "result": "countersigned",
-            "is_superseded": False, "actor": "cli", "evidence": ev, **row}
-
-
-class TestSpecialistCountersignCore(unittest.TestCase):
-    """`trail.countersign`: the strict ``countersign_specialist`` evidence and its exact-tuple coverage."""
-
-    def test_build_evidence_is_strict_typed_and_sorted(self):
-        from factonio.trail import countersign as cs
-
-        two = [{"id": "sdk", "card_id": "t_b", "verdict": "inconclusive", "brief_sha256": _BRIEF},
-               {"id": "api", "card_id": "t_a", "verdict": "reject", "brief_sha256": _BRIEF}]
-        ev = cs.build_specialist_countersign_evidence(**{**_SP_EVIDENCE, "head_sha": "A" * 40, "reviewers": two})
-        self.assertEqual((ev["schema_version"], ev["head_sha"], [r["id"] for r in ev["reviewers"]]),
-                         (1, _HEAD, ["api", "sdk"]))
-        branch = cs.build_specialist_countersign_evidence(**{**_SP_EVIDENCE, "change_id": "feat/x"})
-        self.assertEqual(branch["change_id"], "feat/x")  # a branch stays a branch on a numbered forge
-        reviewer = _SP_EVIDENCE["reviewers"][0]
-        bad = [{"forge": "bitbucket"}, {"change_id": True}, {"change_id": 0}, {"change_id": "HEAD"},
-               {"forge": "local", "change_id": 21}, {"base_branch": None}, {"base_branch": " main"},
-               {"head_sha": "a" * 12}, {"policy_revision": None}, {"policy_revision": "C" * 64},
-               {"round_id": "a b"}, {"reviewers": []}, {"reviewers": reviewer},
-               {"reviewers": [reviewer, reviewer]}, {"reviewers": [{**reviewer, "verdict": "pass"}]},
-               {"reviewers": [{**reviewer, "id": "s d k"}]}, {"reviewers": [{**reviewer, "brief_sha256": "x"}]},
-               {"reviewers": [{**reviewer, "extra": 1}]}, {"reviewers": [{**reviewer, "card_id": "t\x00"}]},
-               {"reviewers": [{**reviewer, "id": f"r{i}"} for i in range(21)]}]
-        for change in bad:
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                cs.build_specialist_countersign_evidence(**{**_SP_EVIDENCE, **change})
-
-    def test_covers_only_an_active_owner_row_of_the_exact_tuple(self):
-        from factonio.trail import countersign as cs
-
-        expected = cs.build_specialist_countersign_evidence(**_SP_EVIDENCE)
-        self.assertTrue(cs.specialist_countersign_covers(_sp_row(), expected))
-        self.assertTrue(cs.specialist_countersign_covers(_sp_row({**_SP_EVIDENCE, "repo": "ACME/Sample"}), expected))
-        for row in ({"is_superseded": True}, {"result": "revoked"}, {"actor": "worker"}, {"actor": "agent"},
-                    {"decision": cs.COUNTERSIGN_DECISION}, {"evidence": {**expected, "schema_version": 2}},
-                    {"evidence": {**expected, "schema_version": True}}, {"evidence": {**expected, "extra": 1}},
-                    {"evidence": None}):
-            with self.subTest(row=row):
-                self.assertFalse(cs.specialist_countersign_covers(_sp_row(**row), expected))
-        builtin = {**_sp_row(), "decision": cs.COUNTERSIGN_DECISION}
-        self.assertFalse(cs.countersign_covers(builtin, repo="acme/sample", change_id=21, head_sha=_HEAD,
-                                               failing_card_ids=["t_sdk"], panel_id=None))
-        self.assertFalse(cs.countersign_covers(_sp_row(), repo="acme/sample", change_id=21, head_sha=_HEAD,
-                                               failing_card_ids=["t_sdk"], panel_id=None))
-        self.assertIsNone(cs.covering_specialist_countersign_id([_sp_row({**_SP_EVIDENCE, "change_id": "feat/x"})],
-                                                                 expected))
-        self.assertEqual(cs.covering_specialist_countersign_id([_sp_row()], expected), "d_cs")
 
 
 class _SpecialistFixture(unittest.TestCase):
@@ -1123,128 +692,141 @@ class _SpecialistFixture(unittest.TestCase):
         from tests._repo_fixtures import _set_repo_field
         from tests.test_land_gate_wiring import POLICY
 
-        ask_suite.TestMergePrMethod.setUp(self)  # type: ignore[arg-type]  # shared fixture setUp
+        ask_suite.TestMergePrMethod.setup_repo(self)  # type: ignore[arg-type]  # shared fixture setUp
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
 
     @staticmethod
     def _rejected(**kw: Any) -> tuple[dict[str, str], str]:
-        from factonio import trail
+        from factonio import ledger
         from tests.test_land_gate_wiring import POLICY, _finish, _round
 
-        cards = _round(POLICY, **kw)
+        cards = _round(POLICY, builtins={"code": "pass", "behavior": "pass"}, reviewed_base_branch="main", **kw)
         _finish(cards["sdk"], "reject", "sdk", kw.get("head", _HEAD), findings=["removed Client.close"])
-        return cards, str(trail.query_decisions(limit=1)[0]["id"])
+        opened = [e for e in ledger.read(kw.get("workstream", "t-sp")) if e.type == "round.opened"]
+        return cards, str(opened[-1].data["round_id"])
 
-    @staticmethod
-    def _sign(forge: Any = None, change: Any = _PR, **kw: Any) -> dict[str, Any]:
-        from unittest import mock
-
-        from factonio.repos import countersign
-        from tests.test_land_gate_wiring import POLICY, _revision
-
-        args = {"expected_head_sha": _HEAD, "specialist_reviewer_ids": ["sdk"], "policy_revision": _revision(POLICY),
-                "why": "intentional SDK break", "actor": "cli", **kw}
-        with mock.patch.object(countersign, "repo_forge", forge or _FakeForge()):
-            return countersign.countersign_specialists(_PR_REPO, change, **args)
+    def _sign(self, stream: str = "t-sp") -> dict[str, Any]:
+        [asked] = offered(stream, "specialist")
+        return _accept(asked)
 
 
 class TestSpecialistCountersignFlow(_SpecialistFixture):
-    """Owner ``countersign_specialist`` (`repos.countersign.countersign_specialists`) and its use by the one gate."""
+    def test_cli_records_refuses_and_revokes(self):
+        from tests._promise_world import _in_terminal
+
+        cards, _ = self._rejected()
+        [asked] = offered("t-sp", "specialist")
+        base = ("decide", asked.id, "--option", "accept_review")
+        sign = (*base, "--note", "Sdk migration documented.")
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=_HEAD):
+            for refused in (_in_terminal(base), _in_terminal(sign, typed="wrong"), _in_terminal(sign, HERMES_EXEC_ASK="1")):
+                self.assertNotEqual(refused[0], 0, refused)
+                self.assertEqual(review_rows(specialists=True), [])
+            code, out, screen = _in_terminal(sign)
+            self.assertEqual(code, 0, (out, screen))
+            self.assertIn("removed Client.close", screen)
+            [row] = review_rows(specialists=True)
+            self.assertEqual((row["actor"], row["why"], row["evidence"]["reviewers"][0]["card_id"]),
+                             ("owner", "Sdk migration documented.", cards["sdk"]))
+            [undo] = offered("t-sp", "specialist")
+            revoke = ("decide", undo.id, "--option", "take_back")
+            self.assertNotEqual(_in_terminal(revoke)[0], 0)
+            self.assertEqual(review_rows(specialists=True), [row])
+            self.assertEqual(_in_terminal((*revoke, "--note", "Client still needs fixing."))[0], 0)
+            self.assertEqual(review_rows(specialists=True), [])
+
+    def test_covers_only_an_active_owner_row_of_the_exact_tuple(self):
+        _, round_id = self._rejected()
+        row = self._sign()
+        terms = row["evidence"]
+        self.assertEqual(terms["round_id"], round_id)
+        self.assertEqual(review_acceptance_id([row], terms), row["id"])
+        [sdk] = terms["reviewers"]
+        for field in terms:
+            self.assertIsNone(review_acceptance_id([row], {k: v for k, v in terms.items() if k != field}), field)
+        for change in (dict(id="other"), dict(card_id="t_other"), dict(verdict="inconclusive"), dict(brief_sha256="0" * 64)):
+            self.assertIsNone(review_acceptance_id([row], dict(terms, reviewers=[{**sdk, **change}])))
+        for target in (str(_PR), float(_PR), True, _PR + 1):
+            self.assertIsNone(review_acceptance_id([row], dict(terms, change_id=target)))
+        [undo] = offered("t-sp", "specialist")
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=_HEAD):
+            answer(undo, "take_back")
+        self.assertIsNone(review_acceptance_id(review_rows(specialists=True), terms))
 
     def test_only_the_exact_completed_failing_set_is_countersigned(self):
-        from factonio.repos.countersign import CountersignConflictError
         from tests.test_land_gate_wiring import POLICY, _finish, _review, _revision, _round
 
-        cards = _round(POLICY)
-        with self.assertRaisesRegex(CountersignConflictError, "Only completed") as ctx:
-            self._sign()  # the required reviewer is still pending
-        self.assertEqual(ctx.exception.expected["specialist_reviewer_ids"], [])
+        cards = _round(POLICY, builtins={"code": "pass", "behavior": "pass"}, reviewed_base_branch="main")
+        self.assertEqual(offered("t-sp", "specialist"), [])
         _finish(cards["sdk"], "reject", "sdk")
-        conflicts = ({"specialist_reviewer_ids": ["maint"]}, {"specialist_reviewer_ids": ["sdk", "maint"]},
-                     {"policy_revision": "e" * 64}, {"expected_head_sha": "b" * 40}, {"base_branch": "release"})
-        for kw in conflicts:
-            with self.subTest(kw=kw), self.assertRaises(CountersignConflictError) as ctx:
-                self._sign(**kw)
-            self.assertEqual({k: ctx.exception.expected[k] for k in ("specialist_reviewer_ids", "policy_revision")},
-                             {"specialist_reviewer_ids": ["sdk"], "policy_revision": _revision(POLICY)})
-        for forge in (_FakeForge(state="merged"), _FakeForge(state="closed"), _FakeForge(head="b" * 40)):
-            with self.subTest(state=forge.state), self.assertRaises(CountersignConflictError):
-                self._sign(forge)
-        for kw in ({"specialist_reviewer_ids": []}, {"specialist_reviewer_ids": ["sdk", "sdk"]},
-                   {"specialist_reviewer_ids": "sdk"}, {"policy_revision": None}, {"why": " "}, {"actor": "agent"}):
-            with self.subTest(kw=kw), self.assertRaises(ValueError):
-                self._sign(**kw)
+        [asked] = offered("t-sp", "specialist")
+        self.assertNotIn("retry_maint", [o["id"] for o in asked.data["options"]])
+        with self.assertRaises(ValueError):
+            answer(asked, note=" ")
         self.assertEqual(_review({"pr_number": _PR})["state"], "blocked")
-        self.assertEqual(TestCountersignLandFlow._rows("countersign_specialist"), [])
-        row = self._sign()["countersign"]
+        self.assertEqual(review_rows(specialists=True), [])
+        row = self._sign()
+        for wrong in (dict(reviewers=[]), dict(reviewers=["maint"]), dict(reviewers=["sdk", "maint"]),
+                      dict(reviewers="sdk"), dict(reviewers=["sdk", "sdk"]), dict(policy_revision=None),
+                      dict(policy_revision="e" * 64), dict(head_sha="b" * 40), dict(base_branch="release")):
+            self.assertIsNone(review_acceptance_id([row], {**row["evidence"], **wrong}))
         ev = row["evidence"]
         self.assertEqual((row["actor"], row["result"], ev["change_id"], ev["base_branch"], ev["policy_revision"]),
-                         ("cli", "countersigned", _PR, "main", _revision(POLICY)))
+                         ("owner", "accepted", _PR, "main", _revision(POLICY)))
         self.assertEqual(ev["reviewers"], [{"id": "sdk", "card_id": cards["sdk"], "verdict": "reject",
                                             "brief_sha256": _review({"pr_number": _PR})["reviewers"][0]["brief_sha256"]}])
         review = _review({"pr_number": _PR})
         self.assertEqual((review["state"], review["countersign_id"]), ("countersigned", row["id"]))
-        self.assertEqual(self._sign()["already_countersigned"], True)
-        self.assertEqual(len(TestCountersignLandFlow._rows("countersign_specialist")), 1)
+        self.assertTrue(answer(asked)["replayed"])
+        self.assertEqual(len(review_rows(specialists=True)), 1)
 
     def test_a_countersign_covers_nothing_else(self):
         from factonio import trail
         from tests.test_land_gate_wiring import POLICY, _finish, _review, _round
 
         _cards, _rid = self._rejected()
-        signed = self._sign()["countersign"]
+        signed = self._sign()
         self.assertEqual(_review({"pr_number": _PR})["state"], "countersigned")
         for target, head, base in (({"pr_number": _PR}, "b" * 40, "main"), ({"pr_number": _PR}, _HEAD, "release"),
                                    ({"pr_number": 22}, _HEAD, "main")):
             self.assertEqual(_review(target, head=head, base=base)["state"], "blocked", (target, head, base))
         self.assertIsNone(_review({"pr_number": _PR}, head="b" * 40)["countersign_id"])
-        fresh = _round(POLICY)  # a fresh Verify round: same failing reviewer, a new round and Card
+        fresh = _round(POLICY, builtins={"code": "pass", "behavior": "pass"}, reviewed_base_branch="main")  # a fresh Verify round: same failing reviewer, a new round and Card
         _finish(fresh["sdk"], "reject", "sdk")
         self.assertEqual(_review({"pr_number": _PR})["state"], "blocked")
-        trail.log_decision("countersign_rejection", workstream="t-sp", repo_slug="acme-sample", phase="merge",
-                           actor="cli", why="built-in", result="countersigned",
-                           evidence={"repo": "acme/sample", "forge": "github", "change_id": _PR, "head_sha": _HEAD,
-                                     "verify_card_ids": [fresh["sdk"]], "panel_id": None})
+        trail.log_decision("review_rejected", workstream="t-sp", repo_slug="acme-sample", phase="verify",
+                           actor="owner", why="not a ledger decision", result="accepted", evidence=signed["evidence"])
         self.assertEqual(_review({"pr_number": _PR})["state"], "blocked")  # a built-in countersign never covers
-        self.assertNotEqual(self._sign()["countersign"]["id"], signed["id"])
+        self.assertNotEqual(self._sign()["id"], signed["id"])
         self.assertEqual(_review({"pr_number": _PR})["state"], "countersigned")
 
     def test_a_branch_countersign_never_transfers_to_the_published_change(self):
-        from factonio import trail
         from tests.test_land_gate_wiring import _review
+        from tests._publication import publication
 
         self._rejected(pr=None, branch="feat/a")
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
-                           evidence={"branch": "feat/a", "change_id": _PR, "head_sha": _HEAD, "base_branch": "main"})
-        self.assertEqual(_review({"pr_number": _PR})["countersignable"], True)  # the linked local-first round
-        with mock_branch(_HEAD):
-            row = self._sign(change="feat/a")["countersign"]
+        with mock.patch("factonio.orchestrator.review_questions.git_read", return_value=_HEAD):
+            row = self._sign()
         self.assertEqual(row["evidence"]["change_id"], "feat/a")
         self.assertEqual(_review({"branch": "feat/a"})["state"], "countersigned")
+        publication(workstream="t-sp", repo_slug="acme-sample", phase="publish", why="link", result="published",
+                    evidence={"branch": "feat/a", "change_id": _PR, "head_sha": _HEAD, "base_branch": "main"})
+        self.assertTrue(_review({"pr_number": _PR})["countersignable"])
         self.assertEqual(_review({"pr_number": _PR})["state"], "blocked")
-        self.assertEqual(self._sign()["countersign"]["evidence"]["change_id"], _PR)  # landing needs its own
+        self.assertEqual(self._sign()["evidence"]["change_id"], _PR)
         self.assertEqual(_review({"pr_number": _PR})["state"], "countersigned")
 
     def test_owner_only_before_any_read(self):
-        import os
-        from unittest import mock
-
-        from factonio.repos import countersign
-
-        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), \
-                mock.patch.object(countersign, "get_repo") as lookup, \
-                mock.patch.object(countersign, "specialist_review") as review:
-            for call in (self._sign, lambda: countersign.revoke_countersign(_PR_REPO, _PR, "d_x", why="x",
-                                                                           actor="cli")):
-                with self.assertRaises(countersign.CountersignOwnerOnlyError):
-                    call()
-            lookup.assert_not_called()
-            review.assert_not_called()
+        self._rejected()
+        [asked] = offered("t-sp", "specialist")
+        for option in ("accept_review", "take_back"):
+            with mock.patch.object(ledger, "read", side_effect=AssertionError("owner first")), self.assertRaises(PermissionError):
+                answer(asked, option, worker=True)
 
     def test_land_uses_and_records_the_countersign_which_then_cannot_be_revoked(self):
         from unittest import mock
 
-        from factonio.repos import countersign, merge_pr
+        from factonio.repos import merge_pr
         from tests._repo_fixtures import _complete
         from tests.test_merge_method_and_ask_defaults import FakeGh, _merge_rows, _verify_card
         from tests.test_land_gate_wiring import _review
@@ -1256,13 +838,16 @@ class TestSpecialistCountersignFlow(_SpecialistFixture):
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             refused = merge_pr(_PR_REPO, _PR, expected_head_sha=_HEAD)
         self.assertEqual((refused["merged"], refused["check"]), (False, "specialist_review"), refused)
-        row = self._sign()["countersign"]
-        revoked = countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="not acceptable", actor="cli")
-        self.assertEqual((revoked["revoked"]["result"], revoked["revoked"]["supersedes_id"]), ("revoked", row["id"]))
+        row = self._sign("t-m")
+        [undo] = offered("t-m", "specialist")
+        self.assertEqual(undo.cause, row["id"])
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=_HEAD):
+            answer(undo, "take_back")
         self.assertEqual(_review({"pr_number": _PR})["state"], "blocked")
-        with self.assertRaises(countersign.CountersignConflictError):
-            countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="again", actor="cli")
-        row = self._sign()["countersign"]
+        with self.assertRaises(Conflict):
+            answer(undo, "take_back", "again")
+        row = self._sign("t-m")
+        [undo] = offered("t-m", "specialist")
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             landed = merge_pr(_PR_REPO, _PR, expected_head_sha=_HEAD)
         self.assertTrue(landed["merged"], landed)
@@ -1270,17 +855,17 @@ class TestSpecialistCountersignFlow(_SpecialistFixture):
         self.assertEqual((evidence["specialist_review"]["state"], evidence["specialist_countersign_decision_id"]),
                          ("countersigned", row["id"]))
         self.assertNotIn("countersign_decision_id", evidence)  # never a built-in countersign
-        with self.assertRaisesRegex(countersign.CountersignConflictError, "already used"):
-            countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="late", actor="cli")
+        with self.assertRaises(Conflict):
+            answer(undo, "take_back", "late")
 
     def test_an_unpublished_branch_is_read_from_the_checkout_and_must_be_unlanded(self):
-        from factonio.repos.countersign import CountersignConflictError, CountersignForgeError
         from tests._repo_fixtures import _commit, _git, _git_env, _set_repo_field
         from tests.test_land_gate_wiring import _review
         from tests.test_local_and_ghes_repos import _local_git
 
-        with self.assertRaises(CountersignForgeError):  # no registered checkout to read the branch from
-            self._sign(change="feat/a")
+        self._rejected(pr=None, branch="feat/a")
+        with self.assertRaises(StateUnknown):
+            offered("t-sp", "specialist")
         repo = _local_git(self.home, name="sample-git", branch="main")  # type: ignore[attr-defined]
         with _git_env():
             _git(repo, "checkout", "-q", "-b", "feat/a")
@@ -1289,85 +874,10 @@ class TestSpecialistCountersignFlow(_SpecialistFixture):
             _git(repo, "branch", "release")
         _set_repo_field("acme-sample", path=str(repo))
         self._rejected(pr=None, branch="feat/a", head=sha)
-        with self.assertRaisesRegex(CountersignConflictError, "stale"):  # the round judged another base
-            self._sign(change="feat/a", expected_head_sha=sha, base_branch="release")
-        row = self._sign(change="feat/a", expected_head_sha=sha)["countersign"]
+        row = self._sign()
+        self.assertIsNone(review_acceptance_id([row], dict(row["evidence"], base_branch="release")))
         self.assertEqual((row["evidence"]["change_id"], row["evidence"]["forge"]), ("feat/a", "github"))
         self.assertEqual(_review({"branch": "feat/a"}, head=sha)["state"], "countersigned")
         with _git_env():
             _git(repo, "merge", "-q", "--ff-only", "feat/a")
-        with self.assertRaisesRegex(CountersignConflictError, "unlanded branch"):
-            self._sign(change="feat/a", expected_head_sha=sha)
-
-
-class TestSpecialistCountersignCli(_SpecialistFixture):
-    """`hermes factonio countersign --specialist`: preflight, owner-only refusal, record, conflict and revoke."""
-
-    def _cli(self, *argv: str, env: Any = None) -> tuple[int, dict[str, Any]]:
-        import argparse
-        import contextlib
-        import io
-        import os
-        from unittest import mock
-
-        from factonio.entrypoints.commands import handle_cli, setup_parser
-        from factonio.repos import countersign
-        from tests._env import PLUGIN_ROOT
-
-        parser = argparse.ArgumentParser(prog="hermes factonio")
-        setup_parser(parser)
-        out, code = io.StringIO(), 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
-                mock.patch.object(countersign, "repo_forge", _FakeForge()), mock.patch.dict(os.environ, env or {}):
-            try:
-                handle_cli(parser.parse_args(["countersign", *argv, "--json"]), PLUGIN_ROOT)
-            except SystemExit as exc:
-                code = int(exc.code or 0)
-        return code, json.loads(out.getvalue())
-
-    def test_cli_records_refuses_and_revokes(self):
-        from tests.test_land_gate_wiring import POLICY, _review, _revision
-
-        rev = _revision(POLICY)
-        base = ("acme/sample", "21", "--expected-head-sha", _HEAD, "--why", "intentional SDK break", "--confirm")
-        self._rejected()
-        for extra, needle in (((), "--card"), (("--specialist", "sdk"), "--policy-revision"),
-                              (("--specialist", "sdk", "--policy-revision", rev, "--card", "t_x"), "excludes --card"),
-                              (("--policy-revision", rev), "--specialist")):
-            code, res = self._cli(*base, *extra)
-            self.assertEqual((code, res["ok"]), (1, False), extra)
-            self.assertIn(needle, res["error"], extra)
-        code, res = self._cli(*base, "--specialist", "sdk", "--policy-revision", rev,
-                              env={"HERMES_KANBAN_TASK": "t_worker"})
-        self.assertEqual(code, 1)
-        self.assertIn("owner-only", res["error"])
-        code, res = self._cli(*base, "--specialist", "maint", "--policy-revision", rev)
-        self.assertEqual(code, 1)
-        self.assertIn("expected specialist_reviewer_ids ['sdk']", res["error"])
-        self.assertEqual(TestCountersignLandFlow._rows("countersign_specialist"), [])
-        code, res = self._cli(*base, "--specialist", "sdk", "--policy-revision", rev)
-        self.assertEqual((code, res["countersign"]["decision"], res["countersign"]["actor"]),
-                         (0, "countersign_specialist", "cli"), res)
-        self.assertEqual(_review({"pr_number": _PR})["state"], "countersigned")
-        decision_id = res["countersign"]["id"]
-        code, res = self._cli("acme/sample", "21", "--revoke", decision_id, "--specialist", "sdk", "--why", "x",
-                              "--confirm")
-        self.assertEqual(code, 1)
-        code, res = self._cli("acme/sample", "21", "--revoke", decision_id, "--why", "risk changed", "--confirm")
-        self.assertEqual((code, res["revoked"]["supersedes_id"]), (0, decision_id), res)
-        self.assertEqual(_review({"pr_number": _PR})["state"], "blocked")
-
-
-def mock_branch(head: str) -> Any:
-    """`repos.countersign._live_branch` stand-in: ``feat/a`` open at ``head`` on ``main``."""
-    from unittest import mock
-
-    from factonio.foundation.ports import ChangeState
-
-    state = ChangeState(forge="local", change_id="feat/a", state="open", head_sha=head, head_branch="feat/a",
-                        base_branch="main")
-    return mock.patch("factonio.repos.countersign._live_branch", return_value=state)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertEqual(offered("t-sp", "specialist"), [])

@@ -1,11 +1,12 @@
-"""CLI text and Markdown renderers for decisions, audits, metric snapshots, and recall."""
+"""CLI text and Markdown renderers for decisions, audits and recall."""
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Mapping
 
-from ..foundation.vocabulary import AUDIT_FINDING_KINDS, RECALL_CATEGORIES, canonical_or_legacy, redact_holdout_text
+from ..foundation.vocabulary import AUDIT_FINDING_KINDS, RECALL_CATEGORIES, redact_holdout_text
 
 
 def _evidence_inline(evidence: Mapping[str, Any]) -> str:
@@ -14,7 +15,7 @@ def _evidence_inline(evidence: Mapping[str, Any]) -> str:
         if isinstance(value, (dict, list)):
             value = json.dumps(value, sort_keys=True, default=str)
         parts.append(f"{key}={value}")
-    return ", ".join(parts)
+    return re.sub(r"[a-fA-F0-9]{40,64}", lambda m: m[0][:8], ", ".join(parts))
 
 
 def _lineage(row: Mapping[str, Any]) -> str:
@@ -37,13 +38,18 @@ def render_trail_text(rows: list[Mapping[str, Any]]) -> str:
             x for x in (r.get("workstream") or "", f"[{r['phase']}]" if r.get("phase") else "", r.get("card_id") or "") if x
         )
         result = f" -> {r['result']}" if r.get("result") else ""
-        lines.append(f"{marker} {r.get('ts')} {r.get('id')} {scope} {r.get('actor')}: {r.get('decision')}{result}".rstrip())
-        if r.get("why"):
-            lines.append(f"    why: {r['why']}")
-        if r.get("evidence"):
-            lines.append(f"    evidence: {_evidence_inline(r['evidence'])}")
-        lineage = _lineage(r)
-        if lineage:
+        facts = r.get("evidence") or {}
+        for field, name in (("change_id", "Change"), ("unit", "Unit")):
+            if facts.get(field):
+                scope += f" {name} {facts[field]}"
+        label = r.get("label") or r["decision"]
+        why = r.get("why")
+        lines.append(f"{marker} {r['ts']} {r['id']} {scope} {r['actor']}: {label}{result}")
+        if why and why != label:
+            lines.append(f"    why: {why}")
+        if facts:
+            lines.append(f"    evidence: {_evidence_inline(facts)}")
+        if lineage := _lineage(r):
             lines.append(f"    lineage: {lineage}")
     return "\n".join(lines)
 
@@ -64,7 +70,7 @@ def render_trail_markdown(rows: list[Mapping[str, Any]]) -> str:
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
-        decision = _md_cell(r.get("decision"))
+        decision = _md_cell(r.get("label") or r.get("decision"))
         if r.get("is_superseded"):
             decision = f"~~{decision}~~"
         out.append(
@@ -96,7 +102,7 @@ def _audit_counts_inline(audit: Mapping[str, Any]) -> str:
 def render_trail_audit_text(audit: Mapping[str, Any]) -> str:
     """Plain-text audit report: a CLEAN/ATTENTION headline, then one line per finding."""
     if not audit.get("ok", True):
-        return f"Trail audit: ERROR - {audit.get('error') or 'trail.db could not be audited'}"
+        return f"Trail audit: ERROR - {audit.get('error') or 'the ledger could not be audited'}"
     head = (
         f"inspected={audit.get('inspected', 0)} active={audit.get('active_inspected', 0)} "
         f"({_audit_counts_inline(audit)})"
@@ -119,7 +125,7 @@ def render_trail_audit_markdown(audit: Mapping[str, Any]) -> str:
     """Markdown audit report for handoffs: status line, counts, and a findings table."""
     header = "## Trail Audit\n\n"
     if not audit.get("ok", True):
-        return header + f"**Error:** {_md_cell(audit.get('error') or 'trail.db could not be audited')}\n"
+        return header + f"**Error:** {_md_cell(audit.get('error') or 'the ledger could not be audited')}\n"
     findings = list(audit.get("findings") or [])
     status = (
         f"**Attention:** {len(findings)} finding(s)" if findings else "**Clean:** no findings"
@@ -154,28 +160,6 @@ def render_trail_audit_markdown(audit: Mapping[str, Any]) -> str:
     return "\n".join(out) + "\n"
 
 
-def _fmt_rate(value: Any) -> str:
-    return "-" if value is None else f"{float(value) * 100:.0f}%"
-
-
-def render_metric_snapshots_text(rows: list[Mapping[str, Any]]) -> str:
-    """One line per snapshot (oldest first) for terminals."""
-    if not rows:
-        return "No metric snapshots recorded."
-    lines = []
-    for r in rows:
-        scope = " ".join(x for x in (r.get("repo_slug") or "", r.get("workstream") or "") if x) or "-"
-        lines.append(
-            f"{r.get('ts')} {r.get('id')} [{r.get('source')}] {scope}: "
-            f"workstreams={r.get('workstreams_total')} done={r.get('cards_done')}/{r.get('cards_total')} "
-            f"code={_fmt_rate(canonical_or_legacy(r, 'code_pass_rate', 'diff_pass_rate'))} "
-            f"behavior={_fmt_rate(canonical_or_legacy(r, 'behavior_pass_rate', 'blackbox_pass_rate'))} "
-            f"first_pass={_fmt_rate(r.get('first_pass_rate'))} escape={_fmt_rate(r.get('escape_rate'))} "
-            f"panels={r.get('panels_total')} decisions={r.get('trail_decisions_total')}"
-        )
-    return "\n".join(lines)
-
-
 _RECALL_LABELS = {
     "escapes": "escape",
     "superseded": "dead end",
@@ -207,7 +191,7 @@ def render_recall_markdown(recall: Mapping[str, Any], *, max_chars: int = 2500) 
     """Compact Markdown recall block for card bodies, bounded to ``max_chars`` characters."""
     header = "## Prior Institutional Memory (Recall)\n\n"
     if not recall.get("ok", True):
-        out = header + f"**Recall unavailable:** {_md_cell(recall.get('error') or 'trail.db could not be read')}\n"
+        out = header + f"**Recall unavailable:** {_md_cell(recall.get('error') or 'The Decision Trail could not be read')}\n"
     else:
         items = list(recall.get("items") or [])
         if not items:
@@ -238,7 +222,7 @@ def render_recall_markdown(recall: Mapping[str, Any], *, max_chars: int = 2500) 
 def render_recall_text(recall: Mapping[str, Any]) -> str:
     """Plain-text recall report for terminals."""
     if not recall.get("ok", True):
-        return redact_holdout_text(f"Recall: ERROR - {recall.get('error') or 'trail.db could not be read'}")
+        return redact_holdout_text(f"Recall: ERROR - {recall.get('error') or 'The Decision Trail could not be read'}")
     items = list(recall.get("items") or [])
     counts = recall.get("counts") or {}
     head = f"Recall: {len(items)} item(s) (" + ", ".join(f"{c}={counts.get(c, 0)}" for c in RECALL_CATEGORIES) + ")"

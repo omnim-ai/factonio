@@ -222,17 +222,40 @@ class TestRestart(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home.parent / "oracle")}):
                 self.assertEqual(_projected()[1], views)
 
+    def test_one_list_does_not_read_the_ledger_per_workstream(self):
+        from factonio.ledger import store as ledger_store
+        from tests._repo_fixtures import _register, definition, seed_plan
+        from tests.test_v2_workstreams import _seed_scale
+
+        def reads(n: int) -> int:
+            with _home() as home:
+                _seed_scale(home, n)
+                _register(home, "acme/api")
+                for i in range(n):
+                    seed_plan(f"scale-{i}", definition("u-1"), card=f"t_{i}_0")
+                from factonio.projections import plan_source
+                with mock.patch.object(ledger_store, "_snapshot", wraps=ledger_store._snapshot) as snapshot, \
+                        mock.patch.object(plan_source, "recorded_document", wraps=plan_source.recorded_document) as documents:
+                    self.assertEqual(len(ws.load_scope(None).views), n)
+                self.assertCountEqual([c.args[0] for c in documents.call_args_list if c.args[1] == "definition.json"],
+                                      [f"scale-{i}" for i in range(n)])
+                return snapshot.call_count
+
+        small = reads(5)
+        self.assertGreater(small, 0)
+        self.assertLessEqual(small, 21)
+        self.assertEqual(reads(50), small)
+
     def test_a_spec_only_change_re_projects_only_its_workstream_after_a_restart(self):
         with _home() as home:
             enrichment = _seed(home)
-            spec = home / "plugin-data" / "factonio" / "runs" / enrichment.WORKSTREAM / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text("## Task DAG\n1. `ghost`: never spawned (depends on: none)\n", encoding="utf-8")
+            from tests._repo_fixtures import _register, definition, seed_plan
+            _register(home, "acme/api")
+            seed_plan(enrichment.WORKSTREAM, definition("ghost"))
             _bodies()
             _restart()
             self.assertEqual(_projected()[0], [])
-            spec.write_text("## Task DAG\n1. `ghost`: renamed (depends on: none)\n2. `next-one`: x (depends on: 1)\n",
-                            encoding="utf-8")
+            spec = seed_plan(enrichment.WORKSTREAM, definition("ghost", "next-one", dependencies={"next-one": ["ghost"]}))
             _restart()
             changed, views = _projected()
             self.assertEqual(changed, [enrichment.WORKSTREAM])
@@ -600,6 +623,8 @@ def _hermes_stand_ins() -> Iterator[None]:
         out["hermes_cli"] = types.ModuleType("hermes_cli")  # no submodules: `kanban_db_path` falls back to the env
         out["hermes_cli.config"] = types.ModuleType("hermes_cli.config")
         out["hermes_cli.config"].__dict__.update(load_config_readonly=dict)  # an isolated home has no config.yaml
+        out["hermes_cli.kanban_db_boards"] = types.ModuleType("hermes_cli.kanban_db_boards")
+        out["hermes_cli.kanban_db_boards"].__dict__.update(list_boards=list)  # only the board the environment names
     sys.modules.update(out)
     try:
         yield

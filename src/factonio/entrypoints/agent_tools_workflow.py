@@ -24,7 +24,6 @@ from .agent_tools_common import (
     ALLOW_CLOSED_SCHEMA,
     GATE_VERIFY_ON_CI_HELP,
     limit_refusal,
-    MAX_RETRIES_HELP,
     MERGE_METHOD_HELP,
     MODEL_ENTRY_SCHEMA,
     passthrough,
@@ -44,21 +43,19 @@ def _refuse_owner_only_fields(args: dict[str, Any]) -> None:
     ``max_fix_rounds`` spelling of ``max_retries``."""
     from ..repos import owner_only_fields_error
 
+    if "max_fix_rounds" in args:
+        raise ValueError("max_fix_rounds is no longer accepted: only the owner can set max_retries.")
     error = owner_only_fields_error(args)
     if error:
         raise ValueError(error)
-    if "max_fix_rounds" in args:
-        raise ValueError("max_fix_rounds is no longer accepted: pass max_retries.")
 
 
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..repos import add_repo
 
     _refuse_owner_only_fields(args)
-    # An omitted merge_method / Retry limit inherits; a present one (even null) is forwarded raw so add_repo fails
-    # closed on null or invalid values. An explicit merge_method must be a concrete value (null /
-    # "inherit" clear only on update), checked here before add_repo touches gh or disk.
-    policy_kwargs = {k: args[k] for k in ("merge_method", "max_retries") if k in args}
+    # On registration an explicit merge method must be concrete.
+    policy_kwargs = {"merge_method": args["merge_method"]} if "merge_method" in args else {}
     if "merge_method" in policy_kwargs:
         strict_merge_method(policy_kwargs["merge_method"], source="merge_method")
     if "forge" in args and args["forge"] is None:
@@ -122,7 +119,6 @@ ADD_REPO_TOOL = ToolSpec(
             "merge_method": {
                 "type": "string", "enum": list(MERGE_METHODS), "description": MERGE_METHOD_HELP + " Omit to inherit.",
             },
-            "max_retries": {"type": "integer", "minimum": 1, "description": MAX_RETRIES_HELP},
             "clone": {"type": "boolean", "default": True, "description": "Clone via gh / glab if not present locally."},
         },
     },
@@ -148,12 +144,11 @@ UPDATE_REPO_TOOL = ToolSpec(
     name="factonio_update_repo",
     description=(
         "Update settings of an already-registered Factonio Repository. Only fields you pass are changed: "
-        "merge_method, max_retries, default_branch, design_provider. Pass 'inherit' (or null) "
+        "merge_method, default_branch, design_provider. Pass 'inherit' (or null) "
         "for merge_method/design_provider to clear the per-Repository override and use the global default. The "
-        "owner-only policy fields (merge_policy, publish_policy, design_approval, default_rigor, overlap_rebase_policy, "
-        "gate_verify_on_ci, generated_rebuild_command, o11y_check, flag_audit) are refused, and so are the integration_* "
-        "fork settings: the owner sets them with `hermes factonio update` or the Dashboard. "
-        "specialist_reviewers is refused too: the owner uses `hermes factonio specialists set|remove`."
+        "owner-only policy fields (merge_policy, publish_policy, max_retries, design_approval, default_rigor, overlap_rebase_policy, "
+        "gate_verify_on_ci, generated_rebuild_command, o11y_check, flag_audit) are refused: the owner sets them with `hermes factonio update` "
+        "or the Dashboard. specialist_reviewers is refused too: the owner uses `hermes factonio specialists set|remove`."
     ),
     parameters={
         "type": "object",
@@ -164,7 +159,6 @@ UPDATE_REPO_TOOL = ToolSpec(
                 "enum": [*MERGE_METHODS, "inherit"],
                 "description": MERGE_METHOD_HELP + " 'inherit' (or null) clears it.",
             },
-            "max_retries": {"type": "integer", "minimum": 1, "description": MAX_RETRIES_HELP},
             "default_branch": {"type": "string", "description": "Base branch for PRs and worktrees."},
             "design_provider": {
                 "type": "string",
@@ -197,7 +191,6 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         escaped_from=args.get("escaped_from"),
         session_id=kwargs.get("session_id"),
         **passthrough(args, "unit"),
-        **({"integration_branch": args["integration_branch"]} if "integration_branch" in args else {}),
     )
 
 
@@ -223,10 +216,7 @@ START_TOOL = ToolSpec(
             "skip_define": {"type": "boolean", "default": False, "description": "Skip the Define Phase."},
             "escaped_from": {"type": "string", "description": "Prior verified Card id when recording an Escaped Regression."},
             "unit": {**UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (mode='quick' or "
-                     "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
-            "integration_branch": {"type": "string", "description": "Bind a new Workstream to this branch of the "
-                                   "Repository's integration fork: its Builds stay local on that branch. An existing "
-                                   "Workstream keeps its binding; only the owner changes it."},
+                     "skip_define=true only); stamped as `- Unit:` and recorded in the Decision Trail."},
         },
         "required": ["repo", "request"],
     },
@@ -383,8 +373,7 @@ SPAWN_VERIFY_TOOL = ToolSpec(
             },
             "base_branch": {
                 "type": "string",
-                "description": "Local target only: base branch to diff against (default: the Repository default branch). A "
-                               "Unit of a Workstream with an integration branch names that branch.",
+                "description": "Local target only: base branch to diff against (default: the Repository default branch).",
             },
             "impl_card_id": {"type": "string", "description": "Optional parent Build Card id."},
             "head_sha": {
@@ -447,7 +436,7 @@ EVALUATE_PANEL_TOOL = ToolSpec(
         "consensus: any reject -> reject, any inconclusive -> inconclusive, unfinished lanes -> pending, pass "
         "only when every lane passed, Behavior Check included, with Code Checks across >= 2 vendor families. "
         "Returns merge_allowed, per-Verdict lanes, "
-        "disagreement_summary and aggregated findings, and records terminal consensus in the Decision Trail (trail.db)."
+        "disagreement_summary and aggregated findings from the recorded round."
     ),
     parameters={
         "type": "object",
@@ -462,7 +451,7 @@ EVALUATE_PANEL_TOOL = ToolSpec(
             "record": {
                 "type": "boolean",
                 "default": True,
-                "description": "Record a terminal consensus as verify_panel_consensus in trail.db.",
+                "description": "Queue a summary on disagreement; false makes this a read only.",
             },
         },
     },
@@ -632,15 +621,14 @@ def tool_mark_done(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..orchestrator.workstream_done import mark_workstream_done
 
     if in_worker_context(kwargs.get("plugin_ctx")):
-        raise PermissionError("factonio_mark_done is owner-only and refused in the factonio worker profile and Kanban "
-                              "worker runs; the owner runs `hermes factonio done`.")
+        raise PermissionError("Workers cannot mark work Done. Ask the owner or orchestrator to finish this Workstream.")
     return mark_workstream_done(args.get("workstream"), why=args.get("why"), actor="agent")
 
 
 MARK_DONE_TOOL = ToolSpec(
     name="factonio_mark_done",
     description=(
-        "Mark a Workstream Done by hand (one close_workstream Decision Trail row) when no further Unit is planned. "
+        "Mark a Workstream Done (the ledger records the orchestrator) when no further Unit is planned. "
         "Refused while any Card is live or a started Unit's Change is neither merged nor closed; a repeat is "
         "already_done. Owner and orchestrator sessions only."
     ),

@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from typing import Any
 
 from tests._env import isolated_hermes_home
+from tests._repo_fixtures import seed_mode
 from tests._harness_fixtures import _commit_all, _git, _write, harness_cli
 from tests.contracts.runner_contract import fake_toolchain
 from tests.test_harness_batches import _batched
@@ -36,12 +37,13 @@ else:
 
 class TestHookReporting(unittest.TestCase):
     def views(self, client: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-        cards = client.get(BASE + "/cards?workstream=check")
+        from tests.test_watchdog_metrics_api import _cards
+        cards = _cards(workstream="check")
         detail = client.get(BASE + "/v2/workstreams/check")
-        self.assertEqual((cards.status_code, detail.status_code), (200, 200))
+        self.assertEqual(detail.status_code, 200)
         for private in ("threshold-output", "threshold-outliers", "browser/e2e"):
-            self.assertFalse(private in cards.text + detail.text, "unsafe hook label in HTTP response")
-        gate, = cards.json()["workstreams"]["check"]["mechanical_verifications"]
+            self.assertFalse(private in json.dumps(cards) + detail.text, "unsafe hook label in public result")
+        gate, = cards["workstreams"]["check"]["mechanical_verifications"]
         return gate, detail.json()["units"][0]["rounds"][0]["mechanical"]
 
     def test_execution_is_not_a_display_label(self) -> None:
@@ -49,7 +51,6 @@ class TestHookReporting(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         from dashboard import plugin_api
-        from factonio import trail
         from factonio.repos import add_repo
 
         app = FastAPI()
@@ -66,9 +67,10 @@ class TestHookReporting(unittest.TestCase):
                     "required_hooks": [{"name": "[redacted]", "kind": k, "optional": False} for k in kinds],
                     "hook_results": [{"name": "[redacted]", "ok": True}],
                 }
-                trail.log_decision("mechanical_verify", workstream="old", repo_slug="acme-demo", phase="verify",
-                                   why="fixture", result="fail", evidence=evidence)
-                old, = client.get(BASE + "/cards?workstream=old").json()["workstreams"]["old"]["mechanical_verifications"]
+                from tests._repo_fixtures import seed_checks
+                seed_checks("old", evidence, repo_slug="acme-demo")
+                from tests.test_watchdog_metrics_api import _cards
+                old, = _cards(workstream="old")["workstreams"]["old"]["mechanical_verifications"]
                 self.assertIsNone(old["formal_spec"])
                 self.assertFalse(any(h["kind"] and h["status"] == "pass" for h in old["hooks"]))
                 self.assertEqual((old["counts"]["harness_passed"], old["counts"]["harness_total"]), (1, 2))
@@ -109,8 +111,7 @@ class TestHookReporting(unittest.TestCase):
                     "offset": 1, "body": "- Repository: `acme/svc`",
                     "meta": {"repo": "acme/svc", "branch": "feat", "head_sha": head, "base_branch": "main"},
                 }])
-                trail.log_decision("start_workstream", workstream="check", repo_slug="acme-svc", phase="define",
-                                   why="fixture", result="started")
+                seed_mode("check", "quick", "t_build")
                 cli = harness_cli()
                 args = ("verify", "acme/svc", "--workstream", "check", "--branch", "feat", "--head-sha", head,
                         "--base-branch", "main", "--mechanical-only", "--json")

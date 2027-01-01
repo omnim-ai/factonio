@@ -1,4 +1,4 @@
-"""Rerunning one specialist reviewer (Pure Core, zero I/O): what a request must say, whether the round's inputs are still
+"""Rerunning one specialist reviewer: what a request must say, whether the round's inputs are still
 the ones it reviewed, and whether its Unit has a Retry left for it (`retry_charges` counts them).
 
 `verification.rounds` owns the attempts themselves (`rerun_refusal`, `build_rerun_evidence`). Here:
@@ -12,7 +12,6 @@ the ones it reviewed, and whether its Unit has a Retry left for it (`retry_charg
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
@@ -23,8 +22,8 @@ from ..foundation.validators import (
     validate_unit_slug, validate_workstream_slug,
 )
 from ..foundation.vocabulary import SENSITIVE_TEXT_RE, WITHHELD_SENSITIVE
-from .panel import summarize_unit_retries
-from .retry_assessment import decision_effect, early_wait, parse_retry_decision_stamp, repeat_reason
+from .retry_charges import fresh_used
+from .retry_assessment import decision_effect, early_wait, repeat_reason
 from .rounds import MAX_RERUN_WHY_CHARS, RoundCard, RoundRecord, RoundSubject, subject_rounds
 
 Row = Mapping[str, Any]
@@ -69,14 +68,14 @@ def _change_id(value: Any) -> int | str:
 
 
 def _why(value: Any) -> tuple[str, str]:
-    """``(why, why_sha256)``: the reason as every reader may show it (a secret, URL or host path in it is never recorded)
-    and the digest of the trimmed reason as given. The digest only ever enters the one-way request fingerprint."""
+    """Public reason and the private fingerprint bound into the recorded request terms."""
+    from ..config.config.settings import private_digest
+
     require_clean_str(value, "why", non_empty=True)
     text = str(value).strip()
     if len(text) > MAX_RERUN_WHY_CHARS:
         raise ValueError(f"why must be 1 to {MAX_RERUN_WHY_CHARS} characters long")
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)[:MAX_RERUN_WHY_CHARS], digest
+    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)[:MAX_RERUN_WHY_CHARS], private_digest(text)
 
 
 def parse_request(args: Mapping[str, Any]) -> RerunRequest:
@@ -215,16 +214,13 @@ class RerunAllowance(NamedTuple):
 
 def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int], decision: Optional[Row], *,
                     entry: Optional[Row], amendment_done: bool, mode: Any,
-                    epoch_used: Optional[int]) -> RerunAllowance:
+                    epoch_used: int) -> RerunAllowance:
     """The Unit's allowance over its Build Cards ``builds`` (oldest first), its `unit_retries` ``entry`` and its governing
-    Retry-limit ``decision``; ``epoch_used`` is `epoch_charges` of that decision (``None``: unknown,
-    so nothing is left)."""
-    if epoch_used is None:
-        return RerunAllowance(False, "the Retries specialist reruns spent cannot be read", awaiting="none")
+    Retry-limit ``decision``; ``epoch_used`` is `epoch_charges` of that decision."""
     if type(max_retries) is not int or max_retries < 1:
         return RerunAllowance(False, f"max_retries {max_retries!r} is not a positive integer", awaiting="none")
     effect = None if decision is None else decision_effect(mode, decision["choice"])
-    stamped = [] if decision is None else [b for b in builds if parse_retry_decision_stamp(b.get("body")) == decision["id"]]
+    stamped = [] if decision is None else [b for b in builds if b.get("decision_id") == decision["id"]]
     newest_stamped = bool(stamped) and stamped[-1] is builds[-1]
     used, epoch = (entry or {}).get("retries") or 0, None
     if decision is not None and effect in ("amendment", "directed_build"):
@@ -233,8 +229,7 @@ def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int]
         if not newest_stamped:
             return RerunAllowance(False, f"the fresh limit of the owner's decision {decision['id']} starts with the Build it "
                                          "allows, not with a specialist rerun", awaiting="none")
-        fresh = summarize_unit_retries(stamped, runs, max_retries=max_retries, implicit_unit=True)["by_unit"].values()
-        used, epoch = sum(e["retries"] for e in fresh) + epoch_used, str(decision["id"])
+        used, epoch = fresh_used(stamped, epoch_used), str(decision["id"])
     if used < max_retries:
         return RerunAllowance(True, epoch=epoch, used=used)
     reason = f"Retry budget exhausted: {used} of {max_retries} retries used"
@@ -254,7 +249,7 @@ class RerunAvailability(NamedTuple):
 
 def rerun_availability(tasks: Sequence[Row], unit: Optional[str], builds: Sequence[Row], runs: Any,
                        max_retries: Optional[int], decision: Optional[Row], *, entry: Optional[Row], amendment_done: bool,
-                       mode: Any, epoch_used: Optional[int]) -> RerunAvailability:
+                       mode: Any, epoch_used: int) -> RerunAvailability:
     """`rerun_allowance` over the Workstream's Cards ``tasks``, and the repeated blockers an assessment already recorded
     (`early_wait`; a rerun confirms none anew), whose reason comes first."""
     allowance = rerun_allowance(builds, runs, max_retries, decision, entry=entry, amendment_done=amendment_done, mode=mode,

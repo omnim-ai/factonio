@@ -6,13 +6,11 @@ import json
 import logging
 import os
 import threading
-import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, cast
 
 from ..config.config import (
     PLUGIN_ID,
-    active_config_reader,
     in_worker_context,
     is_worker_profile,
     resolve_merge_policy,
@@ -21,40 +19,23 @@ from ..config.config import (
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
 from ..foundation.vocabulary import contains_holdout_reference, scrub_public
 from ..projections.interventions import parse_run_id
-from ..trail import log_decision
 from .agent_tools_common import (
-    flag_problems, json_err, json_ok, passthrough, present, refuse_problems, refuse_reserved, strict_int, text_problems,
+    flag_problems, json_err, json_ok, passthrough, present, refuse_problems, strict_int, text_problems,
     slug_problems, ToolSpec,
 )
 from .agent_tools_delivery import (
-    approved_landing, bound_gate, change_problems, dispatch_delivery, domain_refuses, gate_request, promptable, resolve_call, ResolvedCall,
+    change_problems, dispatch_delivery, domain_refuses, gate_request,
+    resolve_call, ResolvedCall,
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
-    assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
-    RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate, SPAWN_AMENDMENT_TOOL,
+    assessment_handoff_directive, SPAWN_AMENDMENT_TOOL,
 )
-from .agent_tools_verify_handoff import amendment_submission, verify_handoff_gate
+from .agent_tools_verify_handoff import verify_handoff_gate
+from .agent_tools_common import completion_metadata
 from .agent_tools_policy import (
-    approval_message,
-    approve_directive,
-    APPROVING_CHOICES,
-    completion_barrier_block_message,
-    COMPLETION_BARRIER_TOOLS,
-    COMPLETION_SUMMARY_FIELDS,
-    decide_policy_gate,
-    escalation_key,
-    ESCALATION_TTL_SECONDS,
-    EscalationKey,
-    MAX_PENDING_ESCALATIONS,
-    needs_approval,
-    OWNER_SURFACE,
-    OWNER_BOUND_SURFACE,
-    POLICY_GATED_TOOLS,
-    registered_entry,
-    strict_flag,
-    truthy,
-    UNATTENDED_PLATFORMS,
+    completion_barrier_block_message, COMPLETION_BARRIER_TOOLS, COMPLETION_SUMMARY_FIELDS,
+    needs_approval, OWNER_SURFACE, POLICY_GATED_TOOLS, registered_entry, strict_flag,
 )
 from .agent_tools_schemas import (
     BOOTSTRAP_VERIFY_DESCRIPTION,
@@ -94,7 +75,7 @@ from .agent_tools_workflow import (
 
 if TYPE_CHECKING:
     from ..orchestrator import define_guardrails
-    from ..verification.delivery_target import DeliveryDecision, DeliveryRoute
+    from ..verification.delivery_target import DeliveryDecision
 
 logger = logging.getLogger("factonio.agent_tools")
 
@@ -165,9 +146,14 @@ _SPAWN_BUILD_TOOL = ToolSpec(
 
 
 def _tool_spawn_merge_only_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    from ..orchestrator.merge_only import spawn_merge_only
+    from ..orchestrator import decisions
+    from ..orchestrator.merge_only import limit_facts, spawn_merge_only
 
-    return spawn_merge_only(args, session_id=kwargs.get("session_id"))
+    result = spawn_merge_only(args, session_id=kwargs.get("session_id"))
+    if row := result.pop("pending", None):
+        asked = decisions.ask(row["workstream"], "merge_only", limit_facts(row), row["evidence"].get("session") or None)
+        result.update(request_id=asked["question_id"], directive=asked.get("directive"))
+    return result
 
 
 _SPAWN_MERGE_ONLY_BUILD_TOOL = ToolSpec(
@@ -181,9 +167,7 @@ _SPAWN_MERGE_ONLY_BUILD_TOOL = ToolSpec(
 def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """The read-only gate plus ``merge_restriction``: what consent landing still needs, never consent itself."""
     found = gate_request(args, _trail_context(args)["workstream"], effective_tool_policy)
-    trail = _domain_trail_kwargs(args, kwargs.get("plugin_ctx"))
-    bound = bound_gate(found, args, card_id=trail["card_id"], actor=trail["actor"])
-    return bound if bound is not None else {**_inspect_gate(args, **kwargs), **found}
+    return {**_inspect_gate(args, **kwargs), **found}
 
 
 def _inspect_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -229,146 +213,20 @@ def effective_tool_policy(tool_name: str, repo: Any) -> str:
     return "auto" if policy == "auto" else "ask"
 
 
-# Pending prompts are NEVER authorizing; only `post_approval_response` with a human approval arms a one-shot
-# entry in `_AUTHORIZED_ESCALATIONS`, which only `require_policy_clearance` consumes.
-_ESCALATION_LOCK = threading.Lock()
-_PENDING_ESCALATIONS: dict[str, tuple[EscalationKey, float]] = {}
-_AUTHORIZED_ESCALATIONS: list[tuple[EscalationKey, float]] = []
-
-
-def _clock() -> float:
-    return time.monotonic()
-
-
-def _register_pending_escalation(pattern_key: str, key: EscalationKey) -> None:
-    with _ESCALATION_LOCK:
-        now = _clock()
-        for stale in [k for k, (_, expires_at) in _PENDING_ESCALATIONS.items() if now > expires_at]:
-            del _PENDING_ESCALATIONS[stale]
-        while len(_PENDING_ESCALATIONS) >= MAX_PENDING_ESCALATIONS:
-            del _PENDING_ESCALATIONS[next(iter(_PENDING_ESCALATIONS))]
-        _PENDING_ESCALATIONS[pattern_key] = (key, now + ESCALATION_TTL_SECONDS)
-
-
-def post_approval_response(*, pattern_key: Any = "", choice: Any = "", decided_by: Any = "", **_: Any) -> None:
-    """``post_approval_response`` hook: resolve a pending escalation at most once, arming a one-shot authorization
-    only for an unexpired human ``once`` / ``session`` / ``always`` answer (never an ``aux_llm`` decision); deny,
-    timeout, cancellation, notify failure and every other outcome discard it."""
-    if not isinstance(pattern_key, str) or pattern_key not in _PENDING_ESCALATIONS:
-        return
-    with _ESCALATION_LOCK:
-        pending = _PENDING_ESCALATIONS.pop(pattern_key, None)
-        if pending is None:
-            return
-        now = _clock()
-        human = str(decided_by or "").strip().lower() != "aux_llm"
-        if isinstance(choice, str) and choice in APPROVING_CHOICES and human and now <= pending[1]:
-            _AUTHORIZED_ESCALATIONS[:] = [e for e in _AUTHORIZED_ESCALATIONS if now <= e[1]]
-            _AUTHORIZED_ESCALATIONS.append(pending)
-
-
-def consume_authorized_escalation(key: EscalationKey) -> bool:
-    """``True`` exactly once per human-approved escalation of ``key``, and only before it expires."""
-    with _ESCALATION_LOCK:
-        now = _clock()
-        _AUTHORIZED_ESCALATIONS[:] = [e for e in _AUTHORIZED_ESCALATIONS if now <= e[1]]
-        for entry in _AUTHORIZED_ESCALATIONS:
-            if entry[0] == key:
-                _AUTHORIZED_ESCALATIONS.remove(entry)
-                return True
-    return False
-
-
-def _as_approved(decision: DeliveryDecision) -> DeliveryDecision:
-    """``decision`` with the branches of its newest unexpired approval (`approved_landing`); unchanged without one."""
-    if not decision.needs_branches:
-        return decision
-    with _ESCALATION_LOCK:
-        now = _clock()
-        armed = [key for key, expires_at in reversed(_AUTHORIZED_ESCALATIONS) if now <= expires_at]
-    return next((d for d in (approved_landing(decision, key) for key in armed) if d is not None), decision)
-
-
-def _approvals_off() -> bool:
-    """``approvals.mode`` is ``off`` (YAML ``off`` loads as ``False``); unreadable or unknown values fail closed."""
-    try:
-        approvals = active_config_reader()().get("approvals") or {}
-        mode = approvals.get("mode", "manual") if isinstance(approvals, dict) else None
-    except Exception:
-        return True
-    return not (isinstance(mode, str) and mode.strip().lower() in ("manual", "smart"))
-
-
-def _yolo_active() -> bool:
-    """``HERMES_YOLO_MODE``, a session ``/yolo``, or an unattended ``hermes -z`` turn; errors fail closed."""
-    if truthy(os.environ.get("HERMES_YOLO_MODE")):
-        return True
-    try:
-        from gateway.session_finite import unattended_turn
-        from tools.approval import is_current_session_yolo_enabled
-
-        return bool(is_current_session_yolo_enabled()) or bool(unattended_turn())
-    except Exception:
-        return True
-
-
-def _session_reader() -> Callable[..., str]:
-    """Hermes's session context for the two consent checks below; routing reads its own in `kanban_subscribe`."""
-    from gateway.session_context import get_session_env
-
-    return get_session_env
-
-
-def _unattended_session() -> bool:
-    from gateway.session_finite import finite_turn_required
-
-    read_session = _session_reader()
-    if finite_turn_required() is True:
-        return True
-    if truthy(read_session("HERMES_SINGLE_QUERY_SESSION")) or truthy(read_session("HERMES_CRON_SESSION")):
-        return True
-    return read_session("HERMES_SESSION_PLATFORM").strip().lower() in UNATTENDED_PLATFORMS
-
-
-def _interactive_human() -> bool:
-    """A human can answer an approval prompt now: never in single-query, cron or unattended-platform sessions;
-    otherwise a local interactive session, a viewer turn with an approver, or the CLI/gateway ask markers."""
-    try:
-        if _unattended_session():
-            return False
-        from tools.approval_context import is_local_interactive_session, is_viewer_turn_with_approver
-
-        read_session = _session_reader()
-        if is_local_interactive_session() or is_viewer_turn_with_approver():
-            return True
-        markers = ("HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK")
-        return any(truthy(os.environ.get(m)) for m in markers) or bool(read_session("HERMES_SESSION_PLATFORM").strip())
-    except Exception:
-        return False
-
-
 def _resolved(tool_name: str, args: dict[str, Any]) -> ResolvedCall:
     return resolve_call(tool_name, args, _trail_context(args)["workstream"], effective_tool_policy)
 
 
-def _owner_hint(tool_name: str, route: Optional[DeliveryRoute] = None) -> str:
-    """Where the owner does it directly."""
-    if route is None or not route.bound:
-        return f" The owner runs {OWNER_SURFACE[tool_name]}."
-    release = " --from-integration" if route.stage == "release" and route.operation == "publish" else ""
-    return f" The owner runs {OWNER_BOUND_SURFACE[tool_name].format(target=f'--target {route.target}{release}')}."
+def _owner_hint(tool_name: str) -> str:
+    return f" The owner runs {OWNER_SURFACE[tool_name]}."
 
 
-def _blocked(tool_name: str, reason: str, route: Optional[DeliveryRoute] = None) -> dict[str, Any]:
-    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name, route)}"}
+def _blocked(tool_name: str, reason: str) -> dict[str, Any]:
+    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name)}"}
 
 
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
-    """``pre_tool_call`` directive for ``factonio_land_change`` / ``factonio_publish_change`` (``None`` for every other
-    tool or an explicit ``auto`` policy of the exact target): ``block`` in workers, for a request without a route and
-    whenever no human can approve an ``ask`` call, else ``approve`` with a per-invocation ``rule_key`` and a
-    NON-authorizing pending escalation for the exact decision (only a human approval seen by
-    ``post_approval_response`` arms it)."""
+    """Block invalid proposals. Only a recorded owner answer can authorize them."""
     if tool_name not in POLICY_GATED_TOOLS:
         return None
     if is_worker_profile(ctx):
@@ -376,20 +234,9 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
     route, decision, refusal = _resolved(tool_name, args if isinstance(args, dict) else {})
     if route is None:
         return {"action": "block", "message": f"BLOCKED: {tool_name} refused before any write: {refusal}."}
-    gate = decide_policy_gate(is_worker=False, policy=route.policy, approvals_off=_approvals_off(),
-                              yolo=_yolo_active(), interactive_human=_interactive_human())
-    if gate == "allow":
-        return None
-    if gate == "block":
-        return _blocked(tool_name, f"needs human approval ({route.policy_field}: ask) but this session has approvals "
-                                   "off, YOLO active, or no interactive human to approve it", route)
-    if decision is None:
-        return {"action": "block", "message": (
-            f"BLOCKED: {tool_name} under {route.policy_field}: ask needs a registered repo, a full 40/64-hex "
-            "expected_head_sha and a valid change id, merge method and boolean flags (land) or single-line branch, "
-            "title, base_branch and remote, a boolean draft and an inline body instead of body_file (publish).")}
-    decision = promptable(decision)
-    return approve_directive(escalation_key(decision), approval_message(decision), _register_pending_escalation)
+    if decision is None and needs_approval(route.policy):
+        return _blocked(tool_name, f"under {route.policy_field}: ask needs a full expected_head_sha and valid terms")
+    return None
 
 
 def completion_barrier_fields(args: Any) -> tuple[str, ...]:
@@ -422,22 +269,50 @@ def completion_barrier_directive(ctx: Any, tool_name: str, args: Any) -> Optiona
 
 
 def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
-    """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own factory Define Card (non-Arena, carrying
-    the Define skill): block until every declared output passes `define_guardrails.define_handoff_failures`, then
-    `amendment_submission` (``None`` for any other Card, a title-only Define Card included, or none)."""
+    """Block a Define handoff until its checks pass and its plan is recorded."""
     from ..orchestrator import define_guardrails
 
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if not card_id:
         return None
     card = define_guardrails.load_define_card(card_id)
-    if card is None or card.arena or not card.factory:
+    if card is None or not card.factory:
         return None
     state = define_guardrails.read_handoff_state(card)
     failures = define_guardrails.define_handoff_failures(card, state)
-    if not failures:
-        return amendment_submission(args, card, state.handed_over, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
-    return {"action": "block", "message": define_guardrails.handoff_message(failures)}
+    if failures:
+        return {"action": "block", "message": define_guardrails.handoff_message(failures)}
+    if card.mode == define_guardrails.INVESTIGATE_MODE:
+        from ..orchestrator.plan_submission import record_report
+        record_report(card, completion_metadata(args))
+        return None
+    if card.arena == "candidate":
+        return None
+    return _submit_define(card, state, args)
+
+
+def _submit_define(card: define_guardrails.DefineCard, state: Any, args: Any) -> Optional[dict[str, Any]]:
+    from ..foundation.vocabulary import StateUnknown
+    from ..orchestrator.plan_submission import record_plan
+
+    supplied = args.get("metadata") if isinstance(args, dict) else None
+    metadata = {} if supplied is None else completion_metadata(args)
+    if not isinstance(metadata, dict):
+        return {"action": "block", "message": "BLOCKED: kanban_complete metadata must be a JSON object."}
+    try:
+        record_plan(card, state, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
+    except StateUnknown:
+        reason = "The Workstream record is unavailable. Try again when it can be read and written."
+    except ValueError as exc:
+        reason = str(exc)
+    except OSError:
+        reason = "The plan documents could not be kept. Check the run directory and available space."
+    except Exception:
+        logger.exception("Unexpected failure recording the plan for %s", card.card_id)
+        reason = "An unexpected error occurred. Ask the operator to check the log."
+    else:
+        return None
+    return {"action": "block", "message": f"The plan could not be recorded. {reason}"}
 
 
 ROLE_DRIFT_EXEMPT_TOOL = "kanban_block"
@@ -459,6 +334,7 @@ def _log_role_drift_once(card: define_guardrails.DefineCard, drift: define_guard
         run_id = parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID"))
         if run_id is not None:  # binds the block that follows to this row (`projections.interventions.bind`)
             evidence["run_id"] = run_id
+        from ..trail import log_decision
         log_decision("role_drift", phase="define", actor="worker", card_id=card.card_id,
                      workstream=card.workstream or None, result="blocked",
                      why=define_guardrails.role_drift_why(drift), evidence=evidence)
@@ -505,10 +381,6 @@ def role_drift_gate(tool_name: str) -> Optional[dict[str, Any]]:
 def _owner_gate(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
     """The approval gate of an owner-consent tool; any exception blocks."""
     try:
-        if tool_name == RECORD_RETRY_DECISION:
-            return retry_decision_gate(ctx, args, approvals_off=_approvals_off(), yolo=_yolo_active(),
-                                       interactive_human=_interactive_human(),
-                                       register=_register_pending_escalation)
         return policy_gate_directive(ctx, tool_name, args)
     except Exception as exc:
         return {"action": "block", "message": f"BLOCKED: {tool_name} policy gate failed closed: {exc}"}
@@ -516,6 +388,11 @@ def _owner_gate(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]
 
 def completion_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
     """The ``kanban_complete`` gates in order (barrier, Define, assessment and Verify handoff); each fails closed."""
+    # Hermes scopes completion to the worker's own Card. Reject a different target
+    # before any handoff can be recorded against the worker's actual assignment.
+    current = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if current and isinstance(args, dict) and str(args.get("task_id") or "").strip() not in ("", current):
+        return {"action": "block", "message": f"This worker is scoped to task {current}."}
     gates: tuple[tuple[str, Callable[[], Optional[dict[str, Any]]]], ...] = (
         ("completion barrier", lambda: completion_barrier_directive(ctx, tool_name, args)),
         ("define handoff", lambda: define_handoff_directive(args)),
@@ -551,14 +428,12 @@ def _texts(value: Any) -> Iterator[str]:
 
 def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
     """Block a Kanban worker's shell or code call that may write to a forge (`forge_write_intent`) while its Card's
-    Workstream is paused or bound to an integration branch, or either state is unknown; ``None`` otherwise, and
-    outside a Kanban worker. Any error blocks."""
+    Workstream is paused or its pause state is unknown; ``None`` otherwise, and outside a Kanban worker. Any error
+    blocks."""
     if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
         return None
-    reason = "workstream_paused"
     try:
         from ..evals.barrier_argv import FORGE_CLI_READ_ONLY
-        from ..repos.pause_gate import worker_push_refusal
         from ..verification.pause import forge_write_intent
 
         workstream = resolve_env_workstream()
@@ -566,16 +441,13 @@ def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
             return None
         refusal = forge_gate_refusal(workstream, "pushing or writing to the forge")
         if refusal is None:
-            bound = worker_push_refusal(workstream)
-            if bound is None:
-                return None
-            refusal, reason = scrub_public(bound), "integration_branch"
+            return None
     except Exception as exc:
         refusal = f"the paused-workstream push guard failed closed: {scrub_public(str(exc))}."
     return {"action": "block", "message": (
         f"BLOCKED: {refusal} Commit locally, keep that local commit and do not push. Then report back: complete your "
         "Card with local-only metadata (branch, head_sha), or, when your Card requires a published Change, call "
-        f'kanban_block with kind "needs_input" and reason "{reason}: <branch>@<sha>".')}
+        'kanban_block with kind "needs_input" and reason "workstream_paused: <branch>@<sha>".')}
 
 
 def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]:
@@ -586,7 +458,7 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
             push = paused_push_directive(args)
             if push is not None:
                 return push
-        if tool_name in POLICY_GATED_TOOLS or tool_name == RECORD_RETRY_DECISION:
+        if tool_name in POLICY_GATED_TOOLS:
             return _owner_gate(ctx, tool_name, args)
         drift = role_drift_gate(tool_name)
         if drift is not None:
@@ -602,10 +474,7 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
 
 
 def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[DeliveryDecision]:
-    """Handler-side guard, before any ``git`` / ``gh`` call: refuse workers and requests without a route, and under an
-    ``ask`` policy consume the one-shot authorization a human approval armed for exactly this decision (missing,
-    denied, expired, reused or mismatched authorizations fail closed). Returns the decision the handler must execute;
-    ``None`` only for an ``auto`` direct call without one, which then reaches the domain only to be refused."""
+    """Validate the delivery route independently of the pre-call hook."""
     if in_worker_context():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
                               f"worker runs.{_owner_hint(tool_name)}")
@@ -614,23 +483,15 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
         if refusal is not None and domain_refuses(refusal, tool_name, args, effective_tool_policy):
             return None
         raise PermissionError(f"{tool_name} refused before any write: {refusal}.")
-    asks = needs_approval(route.policy)
-    if decision is not None and asks:
-        decision = _as_approved(decision)
-    if decision is None and not asks and not route.bound:
-        return None
-    if decision is None or (asks and not consume_authorized_escalation(escalation_key(decision))):
-        why = "is ask and no matching human approval was granted" if asks else "cannot authorize invalid arguments"
-        raise PermissionError(
-            f"{tool_name} refused: {route.policy_field} {why} "
-            f"for this exact call (repo, target, Workstream, branches, head SHA and every method/title/flag argument; "
-            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name, route)}")
+    if decision is None and needs_approval(route.policy):
+        raise PermissionError(f"{tool_name} refused: give the exact commit and valid terms for {route.policy_field}: ask.")
     return decision
 
 
 def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     decision = require_policy_clearance("factonio_land_change", args)
-    return dispatch_delivery("factonio_land_change", args, decision, _domain_trail_kwargs(args))
+    facts = dict(_domain_trail_kwargs(args), session=kwargs.get("session_id"), agent=decision is not None)
+    return dispatch_delivery("factonio_land_change", args, decision, facts)
 
 
 _LAND_CHANGE_TOOL = ToolSpec(
@@ -645,7 +506,8 @@ def _tool_publish_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "body_file" in args:
         raise ValueError("factonio_publish_change refused: body_file is not accepted; pass the body inline as body")
     decision = require_policy_clearance("factonio_publish_change", args)
-    return dispatch_delivery("factonio_publish_change", args, decision, _domain_trail_kwargs(args))
+    facts = dict(_domain_trail_kwargs(args), session=kwargs.get("session_id"), agent=decision is not None)
+    return dispatch_delivery("factonio_publish_change", args, decision, facts)
 
 
 _PUBLISH_CHANGE_TOOL = ToolSpec(
@@ -823,14 +685,55 @@ _RESTACK_CHANGE_TOOL = ToolSpec(
 )
 
 
+def _ask_owner(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator.decisions import ask_owner
+
+    if in_worker_context(kwargs.get("plugin_ctx")) is not False:
+        raise ValueError("A worker cannot ask on behalf of the orchestrator.")
+    return ask_owner(args, kwargs.get("session_id"))
+
+
+ASK_OWNER_TOOL = ToolSpec(
+    name="factonio_ask_owner",
+    description="Ask the owner. Put the returned directive on its own line in chat. Give question, why, options, "
+                "recommended option id and optionally what this blocks. Or give just the Workstream and status (question id) to read the "
+                "recorded answer, or withdraw (question id) and why to take it back. Chat never answers it.",
+    parameters={"type": "object", "required": ["workstream"], "additionalProperties": False, "properties": {
+        **{k: {"type": "string"} for k in ("workstream", "question", "why", "recommended", "blocks", "status", "withdraw")},
+        "options": {"type": "array", "minItems": 2, "items": {
+            "type": "object", "required": ["id", "label", "consequence"], "additionalProperties": False,
+            "properties": {k: {"type": "string"} for k in ("id", "label", "consequence")}}}}},
+    handler=_ask_owner,
+)
+
+
+def _refuse_reserved(args: Mapping[str, Any]) -> None:
+    """Refuse a note that takes or supersedes a reserved system decision, however incomplete it is: such a call must not
+    read as one that only lacks a reason."""
+    from ..trail import get_decision, validate_user_decision
+
+    if isinstance(args.get("decision"), str) and args["decision"].strip():
+        try:
+            validate_user_decision(args["decision"])
+        except ValueError:  # its message repeats the submitted label
+            raise ValueError("decision is reserved for Factonio's own system transitions") from None
+    old = args.get("supersedes_id")
+    row = get_decision(old.strip()) if isinstance(old, str) and old.strip() else None
+    if not row:
+        return
+    try:
+        validate_user_decision(row["decision"])
+    except ValueError:
+        raise ValueError("supersedes_id references a reserved system decision and cannot be superseded") from None
+
+
 def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    from ..metrics import capture_metrics_snapshot
-    from ..orchestrator.design_decision import design_choice, record_design_decision
+    from ..orchestrator.decisions import refuse_owner_decision
     if "actor" in args:
         raise ValueError("actor is derived from the runtime context ('worker' or 'orchestrator') and must not be "
                          "supplied")
     if problems := text_problems(LOG_DECISION_PARAMETERS, args):
-        refuse_reserved(args)
+        _refuse_reserved(args)
         refuse_problems(problems)
     evidence = args.get("evidence")
     if isinstance(evidence, str) and evidence.strip():
@@ -839,36 +742,13 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     fields: dict[str, Any] = {"repo_slug": args.get("repo"), "phase": args.get("phase"), "why": args["why"],
                               "evidence": evidence, "result": args.get("result"),
                               "supersedes_id": args.get("supersedes_id"), "reject_reserved": True}
-    choice = design_choice(decision, phase=fields["phase"], workstream=context["workstream"],
-                           card_id=context["card_id"], supersedes_id=fields["supersedes_id"])
-    out: dict[str, Any] = {"ok": True}
-    if choice is None:
-        row = log_decision(decision, **fields, **context)
-    else:  # a Design Card records one decision: echoing a recorded (human) one returns it, writes nothing
-        row, status = record_design_decision(decision, choice, **fields, **context)
-        out["replayed"] = status != "written"
-    out["decision"] = row
-    if str(row.get("phase") or "").lower() == "retro":
-        snapshot = capture_metrics_snapshot(
-            source="retro",
-            repo_slug=row.get("repo_slug") or None,
-            workstream=row.get("workstream") or None,
-            extra={"decision_id": row["id"], "decision": row["decision"]},
-        )
-        out["metrics_snapshot_id"] = (snapshot or {}).get("id")
-    return out
-
-
-def _tool_record_retry_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    return record_approved_decision(args, consume_authorized_escalation)
-
-
-_RECORD_RETRY_DECISION_TOOL = ToolSpec(
-    name=RECORD_RETRY_DECISION,
-    description=RECORD_RETRY_DECISION_DESCRIPTION,
-    parameters=RECORD_RETRY_DECISION_PARAMETERS,
-    handler=_tool_record_retry_decision,
-)
+    refuse_owner_decision(decision)
+    if stream := context["workstream"]:
+        from ..foundation.store_kanban import require_known_state, resolve_kanban_db_path
+        if resolve_kanban_db_path(None).exists():
+            require_known_state(stream)
+    from ..trail import log_decision
+    return {"ok": True, "decision": log_decision(decision, idempotency_key=args.get("idempotency_key"), **fields, **context)}
 
 
 _LOG_DECISION_TOOL = ToolSpec(
@@ -950,8 +830,8 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     _PUBLISH_CHANGE_TOOL,
     _BOOTSTRAP_VERIFY_TOOL,
     _RESTACK_CHANGE_TOOL,
+    ASK_OWNER_TOOL,
     _LOG_DECISION_TOOL,
-    _RECORD_RETRY_DECISION_TOOL,
     SPAWN_AMENDMENT_TOOL,
     _TRIAGE_ISSUES_TOOL,
     REQUEST_INTERVENTION_TOOL,
@@ -968,8 +848,13 @@ def _json_tool_handler(spec: ToolSpec, ctx: Any = None) -> Callable[..., str]:
         try:
             if "tenant" in args:  # retired spelling: fail closed before any side effect, even with `workstream`
                 raise ValueError("tenant is no longer accepted: pass workstream.")
+            from ..ledger.store import require_switched
+            require_switched()
             payload = spec.handler(args, **kwargs)
         except Exception as exc:
+            from ..foundation.vocabulary import StateUnknown
+            if isinstance(exc, StateUnknown) and exc.workstream is None and isinstance(args.get("workstream"), str):
+                exc.workstream = args["workstream"]
             return json_err(exc)
         return json_ok(payload)
 
@@ -997,4 +882,3 @@ def register_tools(ctx: Any) -> None:
 _tool_status = tool_status
 _SPAWN_VERIFY_TOOL = SPAWN_VERIFY_TOOL
 _tool_spawn_verify = tool_spawn_verify
-_approval_message = approval_message

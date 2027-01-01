@@ -12,8 +12,7 @@ and `merge_live_gates`. Shell: `LiveCheckTracker`, `write_live_check_progress`, 
 `read_live_check_progress`. Snapshots hold only public hook labels (``null``: withheld), kinds, statuses, ISO timestamps, positive
 integer timeouts and finite non-negative durations: never commands, paths, output or scenario names.
 
-The trail-side twin of `live_gate_entry` lives here too: `public_gate` summarizes one recorded `mechanical_verify`
-receipt row into the same public gate entry shape (`decisions.mechanical_verify_from_trail` reads the rows).
+The display counterpart of `live_gate_entry`, `public_gate`, summarizes a recorded run from the ledger.
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import stat
 import tempfile
 import time
@@ -54,7 +52,6 @@ from ..foundation.vocabulary import (
     scrub_public,
     timeout_or_none,
 )
-from .store import row_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +65,7 @@ _MAX_SNAPSHOT_BYTES = 1 << 20
 _SNAPSHOT_NAME_RE = re.compile(r"[0-9a-f]{64}\.json")
 _TARGET_MODES = ("pr", "local")
 _TERMINAL_HOOK = ("pass", "fail")
-# Private gate entry key: ``[passed, total]`` required hooks except Formal, for `projections.unit_history` (`GET
-# /cards` drops it).
+# Private gate entry key: ``[passed, total]`` required hooks except Formal, for `projections.unit_history`.
 REQUIRED_HARNESS_KEY = "_required_harness"
 
 
@@ -90,7 +86,7 @@ def live_check_key(workstream: str, repo_slug: str, target_mode: str, target: An
 
 
 def iso_utc(dt: datetime) -> str:
-    """Fixed-width ISO-8601 UTC with microseconds (the `trail.db` ``ts`` format, so the two compare cleanly)."""
+    """Fixed-width ISO-8601 UTC with microseconds, matching Decision Trail timestamps."""
     utc = dt.astimezone(timezone.utc)
     return (f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}"
             f"T{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}.{utc.microsecond:06d}Z")
@@ -378,7 +374,7 @@ def _live_counts(hooks: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def live_gate_entry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
-    """The `GET /cards` ``mechanical_verifications`` entry of a normalized live snapshot (``live: true``)."""
+    """The Card projection’s ``mechanical_verifications`` entry of a normalized live snapshot (``live: true``)."""
     check_groups = {p: dict(snapshot["check_groups"][p]) for p in MECHANICAL_CHECK_GROUPS}
     hooks = [*snapshot["hooks"], *snapshot["unlisted_required"]]
     harness = _live_counts([h for h in hooks if h["kind"] != FORMAL_KIND])
@@ -665,8 +661,7 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
 
 
 def _mechanical_checks(ev: Mapping[str, Any]) -> Any:
-    """A receipt's ``mechanical_checks`` block, or a historical row's ``local_layer_a`` when it is absent."""
-    return canonical_or_legacy(ev, "mechanical_checks", "local_layer_a")
+    return ev.get("mechanical_checks")
 
 
 def _historical_cqs_failed(local: Mapping[str, Any]) -> bool:
@@ -684,7 +679,7 @@ def _mechanical_checks_status(local: Mapping[str, Any]) -> Optional[str]:
 
 
 # Failing non-hook Mechanical Checks sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
-# ``cqs_ok`` / ``cqs`` are historical `trail.db` names of the read-only probes flag, read only.
+# ``cqs_ok`` / ``cqs`` are historical receipt names of the read-only probes flag, read only.
 _MECHANICAL_CHECKS_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
     ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("read_only_probes_ok", "read_only_probes"),
     ("cqs_ok", "read_only_probes"), ("formal_specs_in_sync", "formal_specs_in_sync"),
@@ -828,7 +823,7 @@ def _consistent_status(status: Any, mechanical_checks: Optional[str], harness_pr
     return "pending" if mechanical_checks == "pending" else "fail"
 
 
-def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
+def _gate_summary(row: Mapping[str, Any], ev: Mapping[str, Any]) -> dict[str, Any]:
     mechanical_checks = _mechanical_checks_status(_as_mapping(_mechanical_checks(ev)))
     status = _consistent_status(ev["status"], mechanical_checks, ev.get("harness_present"))
     raw_ci = ev.get("ci_gate")
@@ -873,11 +868,9 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def public_gate(row: sqlite3.Row, ev: Optional[Mapping[str, Any]] = None
+def public_gate(row: Mapping[str, Any], ev: Mapping[str, Any]
                 ) -> Optional[tuple[tuple[str, Any], dict[str, Any]]]:
-    """``(target_key, summary)`` of one receipt row; ``None`` when malformed or still barrier-tainted. ``ev``: the
-    row's already decoded ``evidence`` (`row_to_dict`), else decoded here."""
-    ev = row_to_dict(row)["evidence"] if ev is None else ev
+    """The public target and status of a recorded run."""
     target = gate_target(ev)
     if target is None or ev.get("status") not in _RESULT_STATUSES or not is_full_sha(ev.get("head_sha")):
         return None

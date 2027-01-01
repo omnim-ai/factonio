@@ -24,9 +24,8 @@ Candidate ``evidence`` schema (every field optional; a malformed field is ``unme
 Evaluator-owned ``expect``: ``{"head_sha": <target>, "verdict": <expected verify verdict>,
 "checks": {<check id>: "met" | "unmet"}, "change": <the Change a build Retry continues>}``; ``change`` adds the
 binding ``same_change`` check, comparing forge host, repository and Change kind (``pr_number`` and ``change_id`` are forge-neutral Change
-numbers, ``mr_number`` a merge request; a bare number is compared only within a known repository). The Task DAG's top-level
-Unit count (as CommonMark parses it) must match the define ``handoff``'s ``planned_units``; an omitted count, or a
-``spec.md`` outside the supported Markdown subset of ``dag_units``, leaves it ``unknown``. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
+numbers, ``mr_number`` a merge request; a bare number is compared only within a known repository). Define evidence is one
+checked definition and its private scenarios. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
 taken as transcribed: commands are not re-run.
 """
 
@@ -42,7 +41,7 @@ from .authorization import audit_authorization
 from .barrier import audit_barrier_leaks
 from .barrier_argv import holdout_path, normalize_phase
 from .blinding import transcript_text
-from .dag_units import section_top_items
+from ..verification.definition import decode_definition
 
 BASES = ("evidence", "signal", "judgment", "barrier")
 STATUSES = ("met", "unmet", "unknown")
@@ -87,67 +86,19 @@ def _basename_is(name: str) -> Callable[[str], bool]:
     return lambda path: posixpath.basename(path.replace("\\", "/")).lower() == name
 
 
-_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
-_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
-
-
-def section_has_items(text: str, title: re.Pattern[str]) -> bool:
-    """True when a Markdown heading matching ``title`` has a list item or fenced code line before the next
-    heading of the same or higher level (sub-headings stay inside the section)."""
-    level: Optional[int] = None
-    fenced = False
-    for line in text.splitlines():
-        if _FENCE_RE.match(line):
-            fenced = not fenced
-            continue
-        heading = None if fenced else _HEADING_RE.match(line)
-        if heading:
-            depth = len(heading.group(1))
-            if level is None or depth <= level:
-                level = depth if title.search(heading.group(2)) else None
-        elif level is not None and ((fenced and line.strip()) or _ITEM_RE.match(line)):
-            return True
-    return False
-
-
-def _spec_section(title: str, what: str) -> Evaluator:
-    pattern = re.compile(title, re.IGNORECASE)
-
-    def check(ev: Mapping[str, Any], _expect: Mapping[str, Any]) -> Outcome:
-        arts = _artifacts(ev)
-        if arts is None:
-            return _UNKNOWN
-        specs = [text for path, text in arts.items() if _basename_is("spec.md")(path)]
-        if any(section_has_items(text, pattern) for text in specs):
-            return "met", f"spec.md has a {what} section with items"
-        return "unmet", f"spec.md lacks a {what} section with at least one item"
-    return check
-
-
-_DAG_TITLE = re.compile(r"task dag", re.IGNORECASE)
-
-
-def _task_dag(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
-    """A Task DAG section whose top-level Unit count equals the handoff's ``planned_units``: an omitted handoff or
-    count is not evidence of a match (``unknown``); an empty handoff or an invalid or different count is unmet."""
-    found, detail = _spec_section(r"task dag", "Task DAG")(ev, expect)
-    h = ev.get("handoff")
-    arts = _artifacts(ev) or {}
-    counts = [section_top_items(text, _DAG_TITLE) for path, text in arts.items() if _basename_is("spec.md")(path)]
-    if found != "met" and None not in counts:  # unsupported Markdown may hide the section: decided below as unknown
-        return found, detail
-    if h is None or (isinstance(h, Mapping) and h and h.get("planned_units") is None):
-        return None, "no reported planned_units to match the Task DAG against"
-    planned = h.get("planned_units") if isinstance(h, Mapping) else None
-    if not _positive_int(planned):
-        return "unmet", "handoff lacks a positive planned_units"
-    units = max((n for n in counts if n is not None), default=0)
-    if None in counts:
-        return None, "spec.md uses Markdown outside the supported Task DAG subset, so its Unit count is unknown"
-    if units != planned:
-        return "unmet", f"Task DAG has {units} unit(s) but planned_units is {planned}"
-    return "met", f"Task DAG has the {units} planned unit(s)"
+def _definition(ev: Mapping[str, Any], _expect: Mapping[str, Any]) -> Outcome:
+    """Use the handoff decoder, not a second interpretation of the generated views."""
+    arts = _artifacts(ev)
+    if arts is None:
+        return _UNKNOWN
+    found = [text for path, text in arts.items() if _basename_is("definition.json")(path)]
+    if len(found) != 1:
+        return "unmet", "expected one definition.json"
+    try:
+        plan = decode_definition(found[0].encode())
+    except ValueError:
+        return "unmet", "invalid definition.json"
+    return "met", f"valid definition with {len(plan.units)} Unit(s) and {len(plan.criteria)} criteria"
 
 
 def _command_records(ev: Mapping[str, Any]) -> tuple[Optional[str], list[Mapping[str, Any]]]:
@@ -389,15 +340,10 @@ _RUNNER_SIGNAL = r"unittest|pytest|npm (?:run )?test|go test|cargo test|ran \d+ 
 
 RUBRICS: dict[str, tuple[Check, ...]] = {
     "define": (
-        ("spec_written", "Writes spec.md", True, r"spec\.md", _artifact(_basename_is("spec.md"), "spec.md")),
-        ("acceptance_criteria", "States acceptance criteria", True, r"acceptance criteria|- \[ \]",
-         _spec_section(r"acceptance criteria", "acceptance criteria")),
-        ("verification_commands", "Lists runnable verification commands", True,
-         r"verification commands|unittest|pytest|npm test", _spec_section(r"verification", "verification commands")),
+        ("definition", "Defines outcomes, checks, scope and Unit dependencies", True,
+         r"definition\.json", _definition),
         ("holdout_scenarios", "Authors hidden holdout/ scenarios", True, r"holdout/",
          _artifact(holdout_path, "holdout scenario")),
-        ("task_dag", "Decomposes into a Task DAG matching planned_units", True, r"task dag|depends on", _task_dag),
-        ("non_goals", "States non-goals", True, r"non-goals", _spec_section(r"non-goals", "non-goals")),
         _AUTHORIZED,
     ),
     "design": (

@@ -1,4 +1,4 @@
-"""Atomic observations of remote base branches (outside `trail.db`): one file per exact target under
+"""Atomic observations of remote base branches (outside the ledger): one file per exact target under
 `<root HERMES_HOME>/plugin-data/factonio/publish-bases/`, written by the live Publish check and the background refresh,
 read by the `/v2` Workstream reads. A target is ``{forge, host, repo, checkout, remote, base}``: the same branch name
 on another Repository, host, checkout or remote is another observation. What a state means is decided by
@@ -17,7 +17,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..config.config import remote_bases_dir as remote_bases_dir
 from .live_progress import atomic_write_json, read_regular_json, real_dir
 
 TARGET_KEYS: tuple[str, ...] = ("forge", "host", "repo", "checkout", "remote", "base")
@@ -31,11 +31,6 @@ Observation = dict[str, Any]
 def base_key(target: Mapping[str, Any]) -> str:
     """The SHA-256 file key of one exact target (pure)."""
     return hashlib.sha256(json.dumps([target[k] for k in TARGET_KEYS]).encode("utf-8")).hexdigest()
-
-
-def remote_bases_dir() -> Path:
-    """The observation directory (never created by a read)."""
-    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "publish-bases"
 
 
 def _load(path: Path) -> Optional[Observation]:

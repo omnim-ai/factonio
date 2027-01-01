@@ -20,8 +20,8 @@ if str(ROOT / "src") not in sys.path:
 from factonio.projections import taxonomy  # noqa: E402
 
 LEGACY_PAIRS = {
-    "pr_gate": "change_gate", "spawn_implement": "spawn_build", "deterministic_verify": "mechanical_verify",
-    "merge_pr": "land_change", "publish_pr": "publish_change", "design_approved": "approve_design",
+    "pr_gate": "change_gate", "spawn_implement": "spawn_build",
+    "merge_pr": "land_change",
     "restack_pr": "restack_change", "close_pr": "close_change",
 }
 
@@ -34,7 +34,8 @@ class TestTaxonomy(unittest.TestCase):
                 self.assertEqual(taxonomy.classify(legacy), taxonomy.classify(canonical))
                 entry = next(t for t in taxonomy.DECISION_TYPES if t.code == canonical)
                 self.assertIn(legacy, entry.aliases)
-        self.assertEqual(taxonomy.canonical_code("design_revision_requested"), "request_design_revision")
+        self.assertTrue({"design_revision_requested", "design_approved"}.isdisjoint(
+            alias for entry in taxonomy.DECISION_TYPES for alias in entry.aliases))
 
     def test_codes_and_aliases_are_unique_disjoint_and_closed(self):
         codes = [t.code for t in taxonomy.DECISION_TYPES]
@@ -53,7 +54,7 @@ class TestTaxonomy(unittest.TestCase):
                 self.assertEqual(t.code, t.code.strip().lower())
         seeded = {"change_gate", "spawn_verify", "spawn_build", "mechanical_verify", "verify_panel_consensus",
                   "bootstrap_verify", "land_change", "harness_audit", "start_workstream", "workstream_completed",
-                  "spawn_design", "countersign_rejection", "approve_design", "request_design_revision",
+                  "spawn_design", "decision.made",
                   "escaped_regression", "archive_workstream", "publish_change", "restack_change", "close_change",
                   "note", "correction", "accept_risk"}
         self.assertEqual(seeded - set(codes), set())
@@ -86,7 +87,7 @@ class TestTaxonomy(unittest.TestCase):
         # Glossary terms: a "merge gate" search finds change_gate rows by their canonical label (spec.md:121), and the
         # mechanical_verify label matches the `mechanical_verification` stage.
         self.assertEqual([t.code for t in taxonomy.DECISION_TYPES if "merge gate" in t.label.lower()], ["change_gate"])
-        self.assertEqual(taxonomy.classify("deterministic_verify"),
+        self.assertEqual(taxonomy.classify("mechanical_verify"),
                          C("mechanical_verify", "Mechanical Verification", "verification", "key"))
         self.assertEqual(taxonomy.classify("merge_pr"), C("land_change", "Change landed", "gate", "key"))
         self.assertEqual(taxonomy.classify("escaped_regression"),
@@ -169,10 +170,12 @@ class TestTaxonomy(unittest.TestCase):
                                                         ("in_progress", "In progress"), ("waiting", "Waiting"),
                                                         ("done", "Done")])
         self.assertEqual([c for c, _ in pairs("inbox_kinds")], [
-            "land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection", "publish_change",
-            "audit_finding", "specialist_rejection", "retry_limit_decision",
-            "plan_decision", "merge_only_limit"])
-        self.assertEqual(dict(pairs("inbox_kinds"))["review_rejection"], "Rejected")
+            "land_change", "approve_design", "approve_harness", "reply_blocked", "publish_change",
+            "audit_finding", "retry_assessment",
+            "plan_decision", "merge_only_limit", "decision", "stuck"])
+        self.assertEqual(dict(pairs("inbox_kinds"))["stuck"], "Action delayed")
+        self.assertEqual(dict(pairs("inbox_kinds"))["decision"], "Owner question")
+        self.assertNotIn("countersign_rejection", {t.code for t in taxonomy.DECISION_TYPES})
         self.assertEqual(pairs("merge_states"), [("not_started", "Not started"), ("checking", "Checking"),
                                                  ("held", "Held"), ("ready", "Ready to merge"), ("merged", "Merged")])
         self.assertEqual(pairs("categories"), list(taxonomy.CATEGORIES))

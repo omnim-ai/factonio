@@ -88,15 +88,6 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-confirm { gap: 10px; padding: 10px 12px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); }
 .fc2-act-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .fc2-act-consequence { margin: 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
-/* A countersign's review: its full target, then the untimed typed alternative under the hold. */
-.fc2-act-target { display: flex; flex-direction: column; gap: 4px; margin: 0; font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-act-target > div { display: flex; flex-wrap: wrap; gap: 0 8px; }
-.fc2-act-target dt { flex: 0 0 72px; color: var(--fc2-fg-2); }
-.fc2-act-target dd { flex: 1 1 140px; min-width: 0; margin: 0; overflow-wrap: anywhere; }
-.fc2-act-typed { min-width: 0; font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-act-typed-body { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding-top: 6px; }
-.fc2-confirm .fc2-field { align-self: stretch; }
-.fc2-confirm .fc2-hold { -webkit-user-select: none; -webkit-touch-callout: none; }
 /* A recorded decision in place of its offer; focusable by script only, when its own control held the focus. */
 .fc2-receipt { border-radius: var(--fc2-r1); }
 .fc2-receipt:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
@@ -258,20 +249,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-wa-work { display: flex; flex-direction: column; gap: 4px; color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
 .fc2-wa-work:empty { display: none; }
 .fc2-wa-work > [data-part="goal"] { color: var(--fc2-fg-0); }
-.fc2-wa { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.fc2-wa-list { border-block: 1px solid var(--fc2-line); }
-.fc2-wa-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 14px 0; }
-.fc2-wa-row + .fc2-wa-row { border-top: 1px solid var(--fc2-line); }
-.fc2-wa-copy { display: flex; flex: 1 1 200px; flex-direction: column; gap: 2px; min-width: 0; }
-.fc2-wa-row .fc2-iv-rec { color: var(--fc2-accent-text); font-weight: 500; }
-.fc2-wa-send { min-height: 36px; border-radius: 6px; }
-.fc2-wa-row .fc2-wa-send { border-color: color-mix(in srgb, var(--ui-accent, var(--fc2-line-2)) 70%, var(--fc2-line)); color: var(--fc2-accent-text); }
-.fc2-wa-icon { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
-.fc2-wa-busy:empty { display: none; }
-.fc2-wa-end { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding-top: 16px; border-top: 1px solid var(--fc2-line); overflow-wrap: anywhere; }
-.fc2-wa-end strong { font-weight: 600; }
-.fc2-wa-end:focus { outline: none; }
-.fc2-wa-end:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 4px; }
+.fc2-question [data-part="question-result"]:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 4px; }
 @media (forced-colors: active) { .fc2-iv-prior, .fc2-iv-mark { border-color: CanvasText; } }
 
 /* == fc2:workstreams == */
@@ -1047,21 +1025,6 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-item[data-variant="rail"] .fc2-iv-resp { gap: 6px; }
 /* An opened rail item's actions sit in its card, after the brief, aligned with it. */
 .fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }
-/* A rejected round's owner choice: the effect, the equal outline pair (dismiss or undo, then Countersign), the handoff. */
-.fc2-rej { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
-.fc2-rej > p { margin: 0; overflow-wrap: anywhere; }
-.fc2-rej-status:empty { position: absolute; }  /* no gap, yet still a live region */
-.fc2-rej-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; min-width: 0; max-width: 100%; }
-.fc2-rej-row .fc2-btn { max-width: 100%; white-space: normal; text-align: left; }
-.fc2-rej .fc2-rej-row > :is(.fc2-item-act, .fc2-acts) { min-width: 0; max-width: 100%; margin: 0; padding: 0; }
-.fc2-rej-na { margin: 0; }
-.fc2-rej-hand { display: flex; flex-direction: column; align-items: stretch; gap: 8px; align-self: stretch; min-width: 0; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--fc2-line); }
-.fc2-rej-hand > p { margin: 0; }
-.fc2-rej-h { margin: 0; font-size: inherit; font-weight: 600; }
-.fc2-rej-terms { margin: 0; padding-left: 12px; border-left: 2px solid var(--fc2-line-2); color: var(--fc2-fg-1); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
-.fc2-rej-path { display: flex; flex-direction: column; gap: 4px; }
-.fc2-rej-path textarea.fc2-in { width: 100%; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); overflow-wrap: anywhere; resize: vertical; }
-.fc2-item[data-variant="rail"] .fc2-item-main > :is(.fc2-rej, .fc2-rej-na) { padding: 2px 8px 6px 27px; }
 /* An open item reads as one block, as an open unit does: the same tint, nothing else. */
 .fc2-asks > .fc2-item[data-variant="rail"][data-open="true"] { margin: 0; border-radius: 0; }
 .fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
@@ -1401,6 +1364,12 @@ ${IDLE}::after {
 
 /* == fc2:directives == */
 .fc2-yt { display: flex; flex-direction: column; gap: 10px; max-width: 560px; padding: 12px 14px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
+.fc2-question { min-width: 0; overflow-wrap: anywhere; }
+.fc2-question .fc2-iv-opt { gap: 5px; align-items: flex-start; border-top: 1px solid var(--fc2-line-2); padding-top: 10px; }
+.fc2-question .fc2-act { max-width: 100%; }
+.fc2-question .fc2-confirm { width: 100%; }
+.fc2-question .fc2-iv-rec { font-weight: 600; }
+.fc2-question [role="status"]:focus { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 .fc2-yt-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
 .fc2-yt-h { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
 .fc2-yt-step { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
@@ -1477,17 +1446,6 @@ ${IDLE}::after {
 .fc2-rl-inv b { font-weight: 600; }
 .fc2-step[data-stage="retry_limit"] :is(.fc2-step-sub, .fc2-timer) { color: var(--fc2-fg-1); }
 .fc2-ra-lead, .fc2-ra-text { margin: 0; max-width: 72ch; text-wrap: pretty; overflow-wrap: anywhere; }
-.fc2-iv > .fc2-ra-decide-sec { max-width: none; gap: 8px; }
-.fc2-ra-decide { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.fc2-ra-decide > .fc2-ra-act { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 0 16px; align-items: start; }
-.fc2-ra-act > .fc2-btn { width: 100%; }
-.fc2-ra-cons { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-top: 4px; max-width: 66ch; }
-.fc2-ra-cons > p { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
-.fc2-ra-cons .fc2-iv-rec { color: var(--fc2-fg-0); font-size: inherit; font-weight: 600; line-height: inherit; }
-.fc2-ra-decide > .fc2-confirm { width: min(72ch, 100%); }
-.fc2-ra-decide > .fc2-confirm > .fc2-field { align-self: stretch; }
-.fc2-ra-decide > :is(.fc2-help, .fc2-err) { margin: 0; }
-.fc2-iv > .fc2-ra-other { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; width: 100%; max-width: none; padding-top: 12px; border-top: 1px solid var(--fc2-line); }
 .fc2-ra-inv { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); line-height: 20px; }
 .fc2-ra-inv th { padding: 2px 20px 4px 0; border-bottom: 1px solid var(--fc2-line); color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 500; text-align: left; white-space: nowrap; }
 .fc2-ra-inv td { padding: 6px 20px 6px 0; border-bottom: 1px solid var(--fc2-line); vertical-align: top; overflow-wrap: anywhere; }
@@ -1501,8 +1459,7 @@ ${IDLE}::after {
 .fc2-ra-outs span { color: var(--fc2-fg-1); text-wrap: pretty; }
 .fc2-ra-entry .fc2-round-name { font-weight: 600; }
 :is(.fc2-stage-panel[data-stage="retry_limit"], .fc2-ra-entry) .fc2-timer[data-live="true"] { color: var(--fc2-fg-0); }
-@container (max-width: 640px) { .fc2-ra-decide > .fc2-ra-act { grid-template-columns: minmax(0, 1fr); } }
-@media (forced-colors: active) { .fc2-iv > .fc2-ra-other, .fc2-ra-inv th, .fc2-ra-inv td { border-color: CanvasText; } }
+@media (forced-colors: active) { .fc2-ra-inv th, .fc2-ra-inv td { border-color: CanvasText; } }
 
 /* == fc2:a11y == */
 @media (forced-colors: active) {

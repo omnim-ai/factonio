@@ -99,6 +99,13 @@ def _add(board: Optional[str], ws: str = WS, status: str = "ready") -> str:
 def _record(decision: str, board: Optional[Path] = None) -> None:
     from factonio import trail
 
+    if decision in ("start_workstream", "workstream_board"):
+        from factonio import ledger
+        from factonio.foundation.store_kanban import board_id
+        from factonio.orchestrator.pause_history import board_stamp
+        stamp = board_stamp(str(board)) if board else board_id()
+        ledger.append(WS, lambda _: [ledger.New("request.accepted", "orchestrator", dict(
+            board=stamp, request="fixture", title=WS, mode=None, repo="", repository="", first_card=True))])
     trail.record_transition(decision, workstream=WS, phase="start", why="seed", result="recorded",
                             evidence={"board": str(board)} if board else {})
 
@@ -124,8 +131,8 @@ class TestArchiveOwningBoard(unittest.TestCase):
         from factonio.repos import archive_workstream
 
         before = _state(b)
-        for record_trail in (True, False, True):  # a repeat cannot turn into success either
-            res = archive_workstream(WS, record_trail=record_trail, **target)
+        for _ in range(3):  # a repeat cannot turn into success either
+            res = archive_workstream(WS, **target)
             self.assertEqual((res["ok"], res["archived"], res["already_archived"], res["refused"], res["blocked_by"]),
                              (False, False, False, True, "other_board"), res)
             self.assertEqual((res["archived_count"], res["archived_card_ids"], res["running_card_ids"]), (0, [], []))
@@ -200,19 +207,21 @@ class TestArchiveOwningBoard(unittest.TestCase):
 
     def test_a_readable_trail_naming_no_board_archives_but_an_unreadable_one_refuses(self) -> None:
         from factonio.repos import archive_workstream
-        from factonio.trail.store import resolve_db_path
+        from factonio.ledger import ledger_path
 
         with _boards() as b:
             card = _add("other")
-            trail_db = resolve_db_path(None)
+            from factonio import ledger
+            ledger.append("factory", lambda _: [])
+            trail_db = ledger_path()
             healthy = trail_db.read_bytes()
             for broken in (b"not sqlite" * 100, None):
                 with self.subTest(broken=broken is not None):
                     trail_db.unlink()
                     if broken is not None:
                         trail_db.write_bytes(broken)
-                    for record_trail in (True, False):
-                        res = archive_workstream(WS, board="other", record_trail=record_trail)
+                    for _ in range(2):
+                        res = archive_workstream(WS, board="other")
                         self.assertEqual((res["ok"], res["archived"], res["db_error"], res["blocked_by"]),
                                          (False, False, True, "state_unknown"), res)
                     with _board("other") as conn:
@@ -221,6 +230,7 @@ class TestArchiveOwningBoard(unittest.TestCase):
                     if broken is None:
                         self.assertFalse(trail_db.exists())
                     trail_db.write_bytes(healthy)
+                    trail_db.chmod(0o600)
             with mock.patch("factonio.foundation.host_bindings._ARCHIVE_GATE", []):
                 self.assertEqual(archive_workstream(WS, board="other")["blocked_by"], "state_unknown")
             self._archives([card], board="other")
@@ -229,7 +239,7 @@ class TestArchiveOwningBoard(unittest.TestCase):
     def test_http_archive_conflicts_without_host_paths(self) -> None:
         from tests.test_watchdog_metrics_api import _api
 
-        from factonio.trail.store import resolve_db_path
+        from factonio.ledger import ledger_path
 
         with _boards() as b:
             client = _api()
@@ -246,7 +256,7 @@ class TestArchiveOwningBoard(unittest.TestCase):
                 "ok": False, "archived": False, "refused": True, "running_card_ids": [], "code": "conflict",
                 "error": error, "message": error}))
             self.assertEqual(_state(b), before)
-            resolve_db_path(None).write_bytes(b"not sqlite" * 100)
+            ledger_path().write_bytes(b"not sqlite" * 100)
             reply = client.post(url, json={"confirmed": True})
             self.assertEqual((reply.status_code, reply.json()["detail"]), (503, "a Factonio store is unreadable"))
 

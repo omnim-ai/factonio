@@ -252,7 +252,7 @@ describe('a failed detail refresh keeps the last good detail', () => {
     return { state, served: {
       list: () => inboxOf([dec(), blocker(state.check, null)]),
       detail: (path: string) => (path.includes(D_ID)
-        ? (state.decisionFails ? Promise.reject(failure('store_unavailable', 'trail.db is unreadable.')) : detailOf(dec(), 'ri-d'))
+        ? (state.decisionFails ? Promise.reject(failure('store_unavailable', 'The ledger is unreadable.')) : detailOf(dec(), 'ri-d'))
         : detailOf(blocker(state.check, null), `ri-${state.check}`)),
       post: () => { state.check = 'present'; return Promise.resolve({ ok: true, check: 'present', checked_ms: Date.now(), throttled: false }) },
     } }
@@ -264,7 +264,7 @@ describe('a failed detail refresh keeps the last good detail', () => {
     return [c.props['data-read'], d?.props['data-open'] ?? null, d === null ? null : normText(d), normText(find(c, byAttr('data-state', 'error'))?.node ?? null)]
   }
   const SHOWN = expect.stringMatching(/^Worker message The worker message\. w · /)
-  const KEPT = ['error', 'true', SHOWN, 'Could not refresh the rest: trail.db is unreadable. Try again']
+  const KEPT = ['error', 'true', SHOWN, 'Could not refresh the rest: The ledger is unreadable. Try again']
 
   for (const width of [560, 320, 260]) {
     for (const { keep, name } of CACHES) {
@@ -323,7 +323,7 @@ describe('a failed detail refresh keeps the last good detail', () => {
       await m.client.invalidateQueries({ queryKey: ['factonio', 'v2'] })
       tree = await idle(m, 10_000)
       expect([keep, disc(cardOf(tree), 'Worker message'), normText(find(cardOf(tree), byAttr('data-state', 'error'))?.node ?? null)])
-        .toEqual([keep, null, 'The rest could not be loaded: trail.db is unreadable. Try again'])
+        .toEqual([keep, null, 'The rest could not be loaded: The ledger is unreadable. Try again'])
       m.unmount()
     })
   }

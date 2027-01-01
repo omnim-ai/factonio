@@ -11,7 +11,6 @@ from typing import Any, Optional, Sequence
 
 from ...foundation.ports import CHANGE_STATES
 from ...foundation.validators import FULL_SHA_RE
-from ...foundation.vocabulary import canonical_or_legacy, on_fork
 from .core import (
     Card,
     is_str_in,
@@ -59,7 +58,7 @@ def _harness_status(mc: Any) -> Any:
 def _gate_status(gate: Mapping[str, Any], live: bool) -> str:
     if live:
         return "running"
-    harness = _harness_status(canonical_or_legacy(gate, "mechanical_checks", "local_layer_a"))
+    harness = _harness_status(gate.get("mechanical_checks"))
     status = _check_status(gate.get("status"), "pending")
     if gate.get("harness_present") is False:
         if status not in ("pass", "skipped"):
@@ -150,8 +149,8 @@ def _error_fits_head(snap: Mapping[str, Any], head: Optional[str]) -> bool:
 
 def _snapshot_at(raw: Any, number: int, repo: str, head: Optional[str]) -> Optional[float]:
     """A usable snapshot's ``checked_at`` (epoch seconds), else ``None`` (desktop `snapshotFor` + `errorFitsHead`)."""
-    if not isinstance(raw, Mapping) or raw.get("forge") not in _REMOTE_FORGES or on_fork(raw):
-        return None  # a Unit's own number is upstream's, never one of the fork
+    if not isinstance(raw, Mapping) or raw.get("forge") not in _REMOTE_FORGES:
+        return None
     same = type(raw.get("change_id")) is int and raw.get("change_id") == number
     same = same and repo_key(raw.get("repo_slug") or raw.get("repo")) == repo_key(repo)
     fits = raw.get("ok") is True or _error_fits_head(raw, head)
@@ -263,6 +262,10 @@ def change_lifecycle(unit: Mapping[str, Any], snapshots: Any) -> str:
     demotes it), else ``unknown``."""
     if unit["merged"]:
         return "merged"
+    # The forge can make an offer read-only before Factonio has a receipt. That
+    # display is not proof of delivery for Work or Done, which use recorded_state.
+    if unit.get("recorded_state") in ("closed", "merged"):
+        return str(unit["recorded_state"])
     if unit["kind"] == "local" or (unit["kind"] == "pr" and _unit_forge(unit["cards"]) == "local"):
         return "open"
     if unit["kind"] != "pr" or unit["number"] is None:

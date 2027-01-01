@@ -18,7 +18,6 @@ from ..config.config import (
     spec_file_path,
 )
 from ..foundation.store_kanban import (
-    board_file,
     board_txn,
     create_workstream_task,
     open_board,
@@ -27,28 +26,22 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..summaries import enqueue_best_effort
-from .. import trail
-from ..trail import contains_holdout_reference, recall_decisions, record_transition
+from ..trail import contains_holdout_reference, recall_decisions
+from ..foundation.worker_execution import definition_command
 from ..foundation.validators import canonical_workstream_mode, make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
-from .integration import BuildBase, seed_bound_branch
-from .integration_change import admit_start, prepare_start, registration_held, unchanged_since, unrecorded_undone
 from .plan_checkpoint import define_start_fields, direct_start_gate, refuse_direct_start
 from .run_documents import publish_direct_spec
-from .pause import board_errors, start_board_claim, start_bootstrap
-from ..verification.define_outputs import CONTRACT_STAMP
+from .pause import board_errors, start_bootstrap
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
     forge_publication_section,
-    generated_contract_rule,
-    integration_delivery_section,
     local_only_delivery_section,
     mode_contract_section,
     optional_unit,
     phase_model_kwargs,
-    publish_line,
     require_supplied_unit_stamp,
     require_unit_stamp,
     unit_field,
@@ -82,22 +75,20 @@ def definition_recall(repo_ids: list[str], request: str, workstream: str) -> tup
 
 def build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tuple[str, str]:
     """``(title, body)`` of a direct (``skip_define`` / ``quick``) Build card."""
-    repo, base = ctx["repo"], ctx.get("integration")
+    repo = ctx["repo"]
     body = (
         f"## Factonio Build Card\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream: `{ctx['workstream']}`\n"
         f"{unit_line(ctx.get('unit'))}"
         f"- Merge policy: `{repo.get('merge_policy', 'ask')}`\n"
-        f"{publish_line(publish_policy, base)}"
+        f"- Publish policy: `{publish_policy}`\n"
         f"- Max retries: `{resolve_repo_max_retries(repo) or 3}`\n"
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Task\n{ctx['request'].strip()}\n\n"
         f"## Instructions\n"
     )
-    if base is not None:
-        body += "Follow the preloaded `factonio:build` skill.\n\n" + integration_delivery_section(base.branch)
-    elif publish_policy == "ask":
+    if publish_policy == "ask":
         body += (
             "Follow the preloaded `factonio:build` skill, except that publication is replaced by the "
             "Local-Only Delivery rules below.\n\n"
@@ -141,7 +132,7 @@ def build_investigate_card(ctx: dict[str, Any], *, mode: str, report_path: Optio
     if ctx["escaped_from"]:
         body += (
             "\n" + verification_gap_section(str(ctx["escaped_from"]))
-            + f"In investigate mode, write this analysis into `{report_path}` instead of `spec.md`.\n"
+            + f"In investigate mode, write this analysis into `{report_path}` instead of `definition.json`.\n"
         )
     return f"{ctx['escape_prefix']}[define] [investigate] {ctx['short_title']}", body
 
@@ -171,14 +162,6 @@ PROSE_SCENARIO_INSTRUCTION = (
 )
 
 
-def acceptance_instructions(acceptance_path: Path) -> str:
-    return (
-        f"Also write `{acceptance_path}`: the public Acceptance Contract Behavior Check reads instead of "
-        f"`spec.md`. It contains ONLY the Goals & Acceptance Criteria, the Non-goals, and the public Verification "
-        f"commands / runnable contracts (zero Technical approach, zero `holdout/` references).\n"
-    )
-
-
 def build_define_card(
     ctx: dict[str, Any],
     *,
@@ -197,20 +180,15 @@ def build_define_card(
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream: `{ctx['workstream']}`\n"
         f"{mode_lines(mode)}"
-        f"- Specification output path: `{spec_path}`\n"
-        f"- Acceptance Contract output path: `{acceptance_path}`\n"
-        f"{CONTRACT_STAMP if ctx.get('generated') else ''}"
+        f"- Definition output path: `{spec_path.with_name('definition.json')}`\n"
         f"- Hidden Holdout directory: `{holdout_dir}`\n"
         + (f"- Regression test artifact directory: `{repro_dir}`\n" if repro_dir is not None else "")
         + f"{ctx['issue_line']}{ctx['escape_line']}"
         f"{_REQUEST_START}{ctx['request'].strip()}{_REQUEST_END} From this Card's own worktree, never the registered checkout, "
-        f"write `{spec_path}` (goals and acceptance criteria, non-goals, technical approach, verification commands, "
-        f"and a task DAG whose unit count matches the reported `planned_units`), "
-        f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
-        f"A multi-unit Task DAG (>1 unit) puts each unit's scenarios in `{holdout_dir}/<unit-slug>/` (matching "
-        f"`units[].slug`) so Behavior Check scopes to that unit; a single-unit DAG keeps them flat.\n"
-        + PROSE_SCENARIO_INSTRUCTION
-        + (generated_contract_rule if ctx.get("generated") else acceptance_instructions)(acceptance_path)
+        f"write `definition.json` and hidden black-box verification scenarios under `{holdout_dir}`.\n"
+        f"For multiple Units put each Unit's scenarios in `{holdout_dir}/<unit-id>/` (matching `units[].id`); "
+        "for one Unit keep them flat. Never mention them in the definition.\n"
+        + PROSE_SCENARIO_INSTRUCTION + definition_command(spec_path.parent)
     )
     if ctx["mode_section"]:
         body += "\n" + ctx["mode_section"]
@@ -240,13 +218,11 @@ def enqueue_start_summaries(ctx: Mapping[str, Any], task_id: str, card_title: st
 
 def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, canon_mode: str, *, short_title: str,
                     go_direct: bool, read_only: bool, escaped_from: Optional[str], issue_number: Optional[int],
-                    unit: Optional[str], publish_policy: str, revision: tuple[str, str] = ("", ""),
-                    integration: Optional[BuildBase] = None, generated: bool = True) -> dict[str, Any]:
+                    unit: Optional[str], publish_policy: str, revision: tuple[str, str] = ("", "")) -> dict[str, Any]:
     """The first Card of a start (title, body, skill, completion contract) and its run paths. It creates the
     Workstream's run directories, so start calls it only once the state check passed. ``revision`` is the
     ``(header stamp, section)`` of a Define Card that returns the plan for changes (`plan_revision`).
-    ``integration`` is the base of a direct Build whose Workstream is bound: that Card is local-only.
-    ``generated``: a spec-writing Define Card generates its `acceptance.md`; only a revision of older work does not."""
+    Factonio makes both views from the submitted definition."""
     slug, full_repo, repo_path = str(repo["slug"]), str(repo["repo"]), str(repo["path"])
     spec_path = spec_file_path(workstream)
     holdout_dir = holdout_dir_path(workstream)
@@ -271,14 +247,12 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
             f"- GitHub Issue: {full_repo}#{int(issue_number)}\n" if issue_number is not None else ""),
         "escaped_from": escaped_from,
         "unit": unit,
-        "integration": integration,
-        "generated": generated,
     }
     recall_count = 0
     if go_direct:
         card_title, card_body = build_direct_impl_card(ctx, publish_policy=publish_policy)
         require_unit_stamp(card_body, unit, "Generated Build card body")
-        skill_name, contract = "factonio:build", "local-only" if integration else completion_contract_for_repo(dict(repo))
+        skill_name, contract = "factonio:build", completion_contract_for_repo(dict(repo))
     else:
         card_title, card_body = build_define_card(
             ctx, mode=canon_mode, spec_path=spec_path, holdout_dir=holdout_dir,
@@ -298,6 +272,24 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
             "report_path": report_path, "acceptance_path": acceptance_path, "repro_dir": repro_dir}
 
 
+def _start_options(mode: str, skip_define: bool, unit: Optional[str], request: str,
+                   escaped_from: Optional[str]) -> tuple[str, bool, Optional[str]]:
+    canon_mode = canonical_workstream_mode(mode)
+    if canon_mode is None:
+        raise ValueError(f"mode must be one of {', '.join(repr(k) for k in WORKSTREAM_MODES)}, got {mode!r}")
+    read_only = canon_mode == "investigate"
+    if read_only and skip_define:
+        raise ValueError(
+            "mode='investigate' is a read-only Definition-phase workstream and cannot skip_define; "
+            "use mode='bug' or 'quick' for a code change."
+        )
+    direct = skip_define or canon_mode == "quick"
+    clean_unit = direct_unit(unit, direct)
+    if direct:
+        require_supplied_unit_stamp(clean_unit, request, escaped_from)
+    return canon_mode, read_only, clean_unit
+
+
 def start_workstream(
     repo_spec: str,
     request: str,
@@ -310,28 +302,14 @@ def start_workstream(
     session_id: Optional[str] = None,
     board: Optional[str] = None,
     unit: Optional[str] = None,
-    integration_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """Start a Factonio workstream on a registered GitHub repository. Its ``start_workstream`` Trail entry commits
     before its first Card; a Trail that cannot be written refuses the start with no Card.
 
     ``unit`` (direct ``quick`` / ``skip_define`` Build cards only) stamps a validated `Unit` slug on the card.
-    ``integration_branch`` binds a new Workstream to that branch on the registered fork (`integration.prepare_start`,
-    `admit_start`); an existing one keeps the binding it has, and a start naming another is refused with no Card.
     """
     require_board_txn()
-    canon_mode = canonical_workstream_mode(mode)
-    if canon_mode is None:
-        raise ValueError(f"mode must be one of {', '.join(repr(k) for k in WORKSTREAM_MODES)}, got {mode!r}")
-    read_only = canon_mode == "investigate"
-    if read_only and skip_define:
-        raise ValueError(
-            "mode='investigate' is a read-only Definition-phase workstream and cannot skip_define; "
-            "use mode='bug' or 'quick' for a code change."
-        )
-    clean_unit = direct_unit(unit, bool(skip_define) or canon_mode == "quick")
-    if skip_define or canon_mode == "quick":
-        require_supplied_unit_stamp(clean_unit, request, escaped_from)
+    canon_mode, read_only, clean_unit = _start_options(mode, skip_define, unit, request, escaped_from)
 
     repo = facade().get_repo(repo_spec)
     if repo is None:
@@ -353,32 +331,16 @@ def start_workstream(
     phase = "build" if go_direct else "define"
     model_info = phase_model_kwargs(phase, slug)
     effective_session_id = resolve_calling_session_id(session_id)
-    asked = prepare_start(repo, workstream, integration_branch)
     with board_errors(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), \
-            direct_start_gate(repo, workstream, go_direct), registration_held(asked.head), open_board(board) as conn, \
-            start_bootstrap(conn, workstream), unrecorded_undone(repo, workstream) as row:
+            direct_start_gate(repo, workstream, go_direct), open_board(board) as conn, start_bootstrap(conn, workstream):
         # Run directories and the Card body come only after the state check: a refused start creates nothing.
-        bound = admit_start(conn, row, workstream, asked, go_direct=go_direct)
-        base = bound.base
         plan = start_card_plan(repo, workstream, request, canon_mode, short_title=short_title, go_direct=go_direct,
                                read_only=read_only, escaped_from=escaped_from, issue_number=issue_number,
-                               unit=clean_unit, publish_policy=publish_policy,
-                               integration=base if go_direct else None)
+                               unit=clean_unit, publish_policy=publish_policy)
         if go_direct:  # the Specification Verify links exists before the Build Card does (a failed write: no Card)
             publish_direct_spec(plan["spec_path"], request, title=short_title, mode=canon_mode, workstream=workstream)
-        branch_kwargs: dict[str, Any] = {}
-        if base is not None and go_direct:
-            branch_kwargs = {"branch_name": seed_bound_branch(repo, project_slug, base.branch, row.created)}
-        evidence = {"mode": canon_mode, "skill": plan["skill"], "issue_number": issue_number,
-                    "skip_define": bool(go_direct), "read_only": read_only, "escaped_from": escaped_from,
-                    "completion_contract": plan["contract"], "publish_policy": publish_policy,
-                    "board": board_file(conn), **unit_field(clean_unit), **bound.evidence, **branch_kwargs}
-        # The start row commits before the first Card does: the Card is created inside an open board transaction,
-        # the row is written, then the Card commits. A Trail write that fails rolls the Card back, so a Workstream's
-        # Cards always follow its Trail entry and a Trail missing later is lost state, never "never paused". The row
-        # claims this board inside its own append transaction (`start_board_claim`): of two starts that passed the
-        # gate on different boards, the loser raises `WorkstreamOnOtherBoard` and its Card rolls back.
-        with board_txn(conn):
+        # accept_request checks the board under the ledger write lock. A refusal rolls the Card back.
+        def create() -> str:
             task_id = create_workstream_task(
                 conn,
                 title=plan["title"],
@@ -397,33 +359,43 @@ def start_workstream(
                 session_id=effective_session_id,
                 board=board,
                 completion_contract=plan["contract"],
-                **branch_kwargs,
             )
-            trail.log_decision_once("start_workstream", row_id=row.row_id,
-                                    existing=unchanged_since(workstream, bound.decision, start_board_claim(conn, workstream)),
-                                    workstream=workstream, repo_slug=slug, phase=phase, card_id=task_id,
-                                    why=short_title, evidence=evidence, result="spawned")
+            return task_id
+
+        accepted = dict(repo=slug, repository=full_repo, mode=canon_mode, title=short_title, session=effective_session_id,
+                        request=request.strip(), skip_define=go_direct, issue_number=issue_number, escaped_from=escaped_from)
+        replay = False
+        if go_direct:
+            from .build_delivery import start_direct
+            from .run_documents import request_record
+            accepted.update(identity=request_record(request), publish_policy=publish_policy, completion_contract=plan["contract"])
+            task_id, replay = start_direct(conn, workstream, clean_unit, board, accepted, plan["title"],
+                                           repo.get("default_branch") or "main", create)
+        else:
+            from .build_delivery import confirm_start, reserve_define
+
+            pending = None
+            try:
+                with board_txn(conn):
+                    task_id = create()
+                    pending = reserve_define(workstream, board, task_id, accepted)
+            finally:
+                if pending:
+                    confirmed = confirm_start(pending, board)
+            if not confirmed:
+                raise ValueError("The Define Card did not start. Try starting the Workstream again.")
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
     ctx, card_title = plan["ctx"], plan["title"]
     spec_path, holdout_dir = plan["spec_path"], plan["holdout_dir"]
     report_path, acceptance_path, repro_dir = plan["report_path"], plan["acceptance_path"], plan["repro_dir"]
     skill_name, contract, recall_count = plan["skill"], plan["contract"], plan["recall_count"]
 
-    if escaped_from:
-        record_transition(
-            "escaped_regression",
-            workstream=workstream,
-            repo_slug=slug,
-            phase="escape",
-            card_id=task_id,
-            why=f"Regression escaped verification card {escaped_from}",
-            evidence={"escaped_from": str(escaped_from), "fix_card_id": task_id},
-            result="recorded",
-        )
-    enqueue_start_summaries(ctx, task_id, card_title, phase=phase, go_direct=go_direct)
+    if not replay:
+        enqueue_start_summaries(ctx, task_id, card_title, phase=phase, go_direct=go_direct)
 
     return {
         "ok": True,
+        **({"replayed": True} if replay else {}),
         "task_id": task_id,
         "phase": phase,
         "skill": skill_name,
@@ -443,7 +415,5 @@ def start_workstream(
         "repro_dir": str(repro_dir) if repro_dir is not None else None,
         "recall_count": recall_count,
         **unit_field(clean_unit),
-        **(base.fields if base else {}),
-        **({"base_branch": base.branch, **branch_kwargs} if base and go_direct else {}),
         **define_start_fields(repo, workstream, plan_follows=not (read_only or go_direct)),
     }

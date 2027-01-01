@@ -17,7 +17,9 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import build_records, seed_review
 from tests.test_watchdog_metrics_api import (
+    _review_time,
     _api,
     _kanban_conn,
     _seed_kanban_db,
@@ -110,7 +112,19 @@ class TestCardFacts(unittest.TestCase):
                  self._task("c2", "[verify:code] y", "factonio:verify-code", created=20.0, completed=950.0)]
         runs = {"c1": [{"metadata": json.dumps({"verdict": "pass"}), "outcome": "completed"}],
                 "c2": [{"metadata": json.dumps({"verdict": "reject"}), "outcome": "completed"}]}
-        verdicts = sorted(f for f in insights.card_facts(tasks, runs) if f.kind in ("code", "behavior"))
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from factonio.verification.review_record import reviews
+        from factonio.verification.retry_charges import RetryRecords
+
+        events = []
+        for card, verdict, at in (("c1", "pass", 900), ("c2", "reject", 950)):
+            seed_review("ws-a", {"code": card, "behavior": "b" + card[-1]}, repository="acme/api", change=7,
+                        head="a" * 40, verdicts={"code": verdict}, events=events)
+            events[-1] = replace(events[-1], at=datetime.fromtimestamp(at, timezone.utc).isoformat())
+        records = RetryRecords(rounds={"ws-a": reviews(events)})
+        tasks[0]["completed_at"] = 1  # edited after handoff
+        verdicts = sorted(f for f in insights.card_facts(tasks, runs, records) if f.kind in ("code", "behavior"))
         self.assertEqual(verdicts, [Fact("code", 900_000, "ws-a", 1.0), Fact("code", 950_000, "ws-a", 0.0)])
 
     def test_units_escapes_starts_and_durations(self):
@@ -128,7 +142,13 @@ class TestCardFacts(unittest.TestCase):
         ]
         run = {"started_at": 100.0, "ended_at": 130.0, "outcome": "completed", "metadata": "{}"}
         runs = {"b1": [run], "b2": [run, run], "b3": [run, run, run]}
-        facts = insights.card_facts(tasks, runs)
+        # Two repairs have since left the board. The three runs of b3 still date just one Build.
+        delivered = [t for t in tasks if t["id"] in runs]
+        delivered.extend({**tasks[3], "id": cid, "created_at": at} for cid, at in (("b4", 51), ("b5", 52)))
+        from types import SimpleNamespace
+        escape = SimpleNamespace(id="start", type="request.accepted", at="1970-01-01T00:01:10+00:00", data={"escaped_from": "ws-old"})
+        records = build_records(delivered, runs)._replace(handoffs={"ws-a": [escape]})
+        facts = insights.card_facts(tasks, runs, records)
         by_kind: dict[str, list[Fact]] = {}
         for f in facts:
             by_kind.setdefault(f.kind, []).append(f)
@@ -141,9 +161,8 @@ class TestCardFacts(unittest.TestCase):
         self.assertEqual(sorted(f.value for f in by_kind["phase:build"]), [30.0, 60.0, 90.0])
         self.assertNotIn("phase:define", by_kind)  # only done cards have a duration (the archived one does not)
 
-    def test_not_done_verify_cards_keep_their_verdict(self):
-        """``blocked`` + inconclusive and ``ready`` + changes requested count like `metrics.kpi`, dated by the
-        last run's end, else the card's creation."""
+    def test_unreported_check_outcomes_are_not_votes(self):
+        """Neither a run's end nor a Card's creation takes the place of handoff."""
         tasks = [self._task("blk", "[verify:diff] x", "factonio:verify-diff", status="blocked", created=10.0,
                             completed=None),
                  self._task("rdy", "[verify:code] y", "factonio:verify-code", status="ready", created=20.0,
@@ -154,8 +173,7 @@ class TestCardFacts(unittest.TestCase):
                 "rdy": [{"outcome": "changes_requested", "metadata": "{}", "ended_at": None}],
                 "bare": [{"outcome": "changes_requested", "metadata": "{}", "ended_at": 80.0}]}
         verdicts = sorted(f for f in insights.card_facts(tasks, runs) if f.kind in ("code", "behavior"))
-        self.assertEqual(verdicts, [Fact("behavior", 80_000, "ws-a", 0.0), Fact("code", 20_000, "ws-a", 0.0),
-                                    Fact("code", 70_000, "ws-a", 0.0)])
+        self.assertEqual(verdicts, [])
 
     def test_a_cancelled_card_that_never_ran_does_not_date_its_unit(self):
         stamped = _unit_body("u1")
@@ -165,11 +183,11 @@ class TestCardFacts(unittest.TestCase):
                             created=300.0, ws="ws-b", body=stamped),
                  self._task("ran-b", "[build] b", "factonio:build", created=400.0, ws="ws-b", body=stamped)]
         run = {"started_at": 600.0, "ended_at": 630.0, "outcome": "completed", "metadata": "{}"}
-        units = sorted(f for f in insights.card_facts(tasks, {"ran": [run], "ran-c": [run], "ran-b": [run]})
-                       if f.kind == "unit")
+        runs = {"ran": [run], "ran-c": [run], "ran-b": [run]}
+        units = sorted(f for f in insights.card_facts(tasks, runs, build_records(tasks, runs)) if f.kind == "unit")
         self.assertEqual(units, [Fact("unit", 300_000, "ws-b", 2.0), Fact("unit", 500_000, "ws-a", 1.0)])
 
-    def test_the_passes_among_the_cards_decide_a_charge_nobody_supplied(self):
+    def test_passes_decide_a_charge_at_admission_only(self):
         for name, ended, selected, executions in (("timely, in the same second", 100.0, "", 1.0), ("a second late", 101.0, "", 2.0),
                                                   ("selected findings", 100.0, "- Selected findings: `t_x#1`\n", 2.0)):
             tasks = [self._task("b1", "[build] a", "factonio:build", created=10.0, body=_unit_body("u1")),
@@ -179,7 +197,20 @@ class TestCardFacts(unittest.TestCase):
             done = {"started_at": 90.0, "ended_at": ended, "outcome": "completed", "metadata": json.dumps({"verdict": "pass"})}
             runs = {"b1": [{**done, "ended_at": 15.0, "started_at": 11.0, "metadata": "{}"}], "c1": [done], "v1": [done]}
             with self.subTest(name):
-                units = [f for f in insights.card_facts(iter(tasks), runs) if f.kind == "unit"]
+                from factonio.ledger.builds import builds
+                from factonio.verification.review_record import reviews
+                from factonio.verification.retry_charges import RetryRecords
+                from tests._repo_fixtures import seed_build, seed_review
+
+                events = []
+                seed_build("ws-a", "b1", "u1", repository="acme/api", created=10, seq=1, events=events,
+                           handoff=dict(pr_number=1, head_sha="a" * 40))
+                seed_review("ws-a", dict(code="c1", behavior="v1"), repository="acme/api", change=1, head="a" * 40,
+                            unit="u1", build="b1", events=events, verdicts=dict(code="pass", behavior="pass") if ended <= 100 else {})
+                at_admission = RetryRecords(histories={"ws-a": builds(events)}, rounds={"ws-a": reviews(events)})
+                records = build_records([*at_admission.inputs("ws-a", tasks[:3]), tasks[-1]], runs)
+                self.assertFalse(any(f.kind == "unit" for f in insights.card_facts(tasks, runs)))
+                units = [f for f in insights.card_facts(iter(tasks), {}, records) if f.kind == "unit"]
                 self.assertEqual(units, [Fact("unit", 10_000, "ws-a", executions)])
 
     def test_bad_timestamps_never_date_a_fact(self):
@@ -395,12 +426,34 @@ class TestInsightsRoute(unittest.TestCase):
         self.assertEqual(sorted(body["detail"]), ["code", "message"])
         self.assertEqual(body["detail"]["code"], code)
 
+    def test_damaged_mechanical_receipt_and_misdirected_reports_never_pass(self):
+        from factonio import metrics
+        from tests._repo_fixtures import seed_check
+        from tests.test_mechanical_checks import _damage_round
+
+        with isolated_hermes_home() as home:
+            seed_review("ws", {"code": "c", "behavior": "b"}, repository="acme/api", change=1, head="a" * 40)
+            seed_check("ws", "c", "pass", pr_number=True)
+            seed_check("ws", "b", "pass", head_sha="b" * 40)
+            seed_review("ws", {"code": "fast"}, repository="acme/api", change=1, head="a" * 40,
+                        mechanical_checks_receipt={"ran": True, "ok": True})
+            _damage_round("ws", mechanical_checks_receipt={"ran": True, "ok": True, "pr_number": 2})
+            votes = metrics.compute_metrics(home / "kanban.db")["verification"]
+            response = self._get("?range=all")
+            self.assertEqual(response.status_code, 200, response.text)
+            for lane, count in (("code", 1), ("behavior", 2)):
+                self.assertEqual((votes[lane]["pass"], votes[lane]["inconclusive"]), (0, count))
+                tile = _tile(response.json(), f"{lane}_check_pass_rate")
+                self.assertEqual((tile["numerator"], tile["denominator"]), (0, count))
+
     def test_shape_defaults_and_kpi_agreement(self):
         from factonio import metrics
 
         with isolated_hermes_home() as home, _pinned_clock():
             now = time.time()
+            from tests.test_watchdog_metrics_api import _seed_escape
             _seed_kanban_db(home / "kanban.db", now)
+            _seed_escape(now)
             _seed_unit_cards(home / "kanban.db", [
                 {"id": "u1", "workstream": "acme-api-i1", "unit": "u", "runs": [{}, {}]},
                 {"id": "u2", "workstream": "acme-api-i1", "unit": "u", "runs": [{}]},
@@ -436,6 +489,13 @@ class TestInsightsRoute(unittest.TestCase):
                 ("c-old", "code", "ws", "done", now - 10 * 86400, {"verdict": "reject"}),
                 ("b-in", "behavior", "ws", "done", now - 3600, {"verdict": "inconclusive"}),
             ])
+            from tests._repo_fixtures import seed_review
+            with _review_time(now - 10 * 86400):
+                seed_review("ws", dict(code="c-old", behavior="b-old"), repository="acme/api", change=1,
+                            head="a" * 40, verdicts=dict(code="reject", behavior="pass"))
+            with _review_time(now - 3600):
+                seed_review("ws", dict(code="c-in", behavior="b-in"), repository="acme/api", change=1,
+                            head="b" * 40, verdicts=dict(code="pass", behavior="inconclusive"))
             week = self._get("?range=7d").json()
             self.assertEqual(week["buckets"][-1]["code_check"], {"pass": 1, "total": 1})
             self.assertEqual(week["buckets"][-1]["behavior_check"], {"pass": 0, "total": 1})
@@ -473,6 +533,7 @@ class TestInsightsRoute(unittest.TestCase):
                                    "acme-none": {"repo": "acme/none"}}, None)
             _seed_unit_cards(home / "kanban.db", [
                 {"id": "a1", "workstream": "ws-one", "runs": [{"repo": "acme/api", "pr_number": 1}] * 2},
+                {"id": "a2", "workstream": "ws-one", "runs": [{"repo": "acme/api", "pr_number": 1}]},
                 {"id": "w1", "workstream": "ws-two", "runs": [{"repo": "acme/web", "pr_number": 2}]},
                 {"id": "p1", "workstream": "acme-web-prefixed", "runs": [{}]},
             ], now)
@@ -522,19 +583,17 @@ class TestInsightsRoute(unittest.TestCase):
                         self.assertNotIn(str(home), res.text)
 
     def test_trail_missing_required_columns_is_503(self):
-        """A `trail.db` whose ``decisions`` table passes watermark reads but lacks ``decision`` / ``repo_slug``."""
+        """An event table with sequence numbers but no payload cannot supply metrics."""
         import sqlite3
 
-        from factonio import trail
+        from factonio import ledger
 
-        with isolated_hermes_home(fresh=True) as home:
+        with isolated_hermes_home() as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             _seed_unit_cards(home / "kanban.db", [{"id": "a1", "workstream": "ws-one", "runs": [{}]}], time.time())
-            path = trail.trail_db_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(path) as conn:
-                conn.execute("CREATE TABLE decisions (id TEXT, ts TEXT)")
-                conn.execute("INSERT INTO decisions VALUES ('d1', '2026-12-09')")
+            ledger.append("ws-one", lambda _: [ledger.New("note.recorded", "owner", {"text": "note"})])
+            with sqlite3.connect(ledger.ledger_path()) as conn:
+                conn.execute("ALTER TABLE events DROP COLUMN data")
             conn.close()
             for query in ("?repo=acme-api", ""):
                 with self.subTest(query=query):

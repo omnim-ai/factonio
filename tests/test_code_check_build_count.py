@@ -61,7 +61,7 @@ class TestBuildCountHistories(unittest.TestCase):
         expected = (sum(state == "charged" for state, _ in charges), charges)
         self.assertEqual(cost(), expected)
         before = set(_bodies())
-        res = spawn_verification_pair(repo, WS, PR, unit="u1", rigor=rigor,
+        res = spawn_verification_pair(repo, WS, PR, unit="u1", rigor=rigor, head_sha=SHA2,
                                       panel_models=TWO_VENDORS if rigor == "high" else None)
         self.assertEqual(cost(), expected)
         new = {cid: body for cid, body in _bodies().items() if cid not in before}

@@ -135,7 +135,7 @@ class TestAdmissionPolicy(unittest.TestCase):
 
     def test_only_the_documented_routes_are_served(self):
         p = vf.API_PREFIX
-        for method, path in (("GET", "/status"), ("GET", "/cards"), ("GET", "/trail"), ("GET", "/v2/workstreams"),
+        for method, path in (("GET", "/status"), ("GET", "/v2/trail"), ("GET", "/v2/workstreams"),
                              ("GET", "/v2/workstreams/w"), ("GET", "/v2/inbox"), ("GET", "/v2/inbox/x-0"),
                              ("GET", "/v2/resources"), ("PUT", "/v2/resources"), ("POST", "/workstreams/w/pause"),
                              ("POST", "/workstreams/w/resume")):
@@ -214,7 +214,7 @@ def _tree() -> Iterator[dict[str, Any]]:
         scratch.mkdir(parents=True)
         (live / "plugin-data" / "factonio").mkdir(parents=True)
         (live / "kanban.db").write_bytes(b"SENTINEL BOARD")
-        (live / "plugin-data" / "factonio" / "trail.db").write_bytes(b"SENTINEL TRAIL")
+        (live / "plugin-data" / "factonio" / "ledger.db").write_bytes(b"SENTINEL LEDGER")
         (profile / "config.yaml").write_text("model: owner\n")
         (base / "parent").mkdir(mode=0o700)
         (base / "alias").symlink_to(live)
@@ -290,10 +290,13 @@ def _put_resources(ready: dict[str, Any], body: bytes) -> tuple[int, str]:
 
 
 def _snapshot(ready: dict[str, Any], ws: str) -> tuple[Any, ...]:
-    cards = _call(ready, f"/cards?workstream={ws}")[1]["cards"]
-    decisions = _call(ready, f"/trail?workstream={ws}")[1]["decisions"]
+    board = Path(ready["home"]) / "kanban.db"
+    with contextlib.closing(sqlite3.connect(board.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        cards = db.execute("SELECT id, status FROM tasks WHERE tenant=? AND status!='archived'", (ws,)).fetchall()
+    decisions = _trail(ready, ws)
     detail = _call(ready, f"/v2/workstreams/{ws}")[1]
-    return ([(c["id"], c["status"]) for c in cards], [(d["id"], d["decision"]) for d in decisions], detail["paused"])
+    return ([(c["id"], c["status"]) for c in cards], [(d["id"], d["code"]) for d in decisions], detail["paused"])
 
 
 def _port_closed(ready: dict[str, Any]) -> bool:
@@ -381,7 +384,7 @@ class _SessionChecks:
         for ws in names:
             cards, decisions, paused = _snapshot(ready, ws)
             self.assertEqual((cards, [d for _, d in decisions], paused),
-                             ([(ready["cards"][ws], "ready")], ["start_workstream"], False))
+                             ([(ready["cards"][ws], "ready")], ["request.accepted"], False))
 
     def _assert_owner_only(self, ready: dict[str, Any], ws: str) -> None:
         before = _snapshot(ready, ws)
@@ -500,21 +503,23 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
         cards = {"w": "t_1"}
         good = {
             "/status": (200, {"ok": True}), "/v2/workstreams": (200, {"workstreams": [{"workstream": "w"}]}),
-            "/cards?workstream=w": (200, {"cards": [{"id": "t_1", "status": "ready"}]}),
-            "/trail?workstream=w": (200, {"decisions": [{"decision": "start_workstream"}]}),
+            "/v2/trail?workstream=w": (200, {"items": [{"code": "request.accepted"}]}),
             "/v2/workstreams/w": (200, {"paused": False}),
         }
 
         def fake(replies: dict[str, Any]) -> Any:
             return lambda base, path, header=None, body=None: (401, None) if header is None else replies[path]
 
+        live = self.enterContext(mock.patch.object(vf, "_live_cards", return_value=[]))
         with mock.patch.object(vf, "fetch", fake(good)):
+            with self.assertRaisesRegex(vf.SetupError, "ready Build Card"):
+                vf.check_ready("b", "h", cards)
+            live.return_value = [{"id": "t_1", "status": "ready"}]
             vf.check_ready("b", "h", cards)
         for path, reply, needle in (
             ("/status", (200, {"ok": "yes"}), "GET /status returned 200"),
             ("/v2/workstreams", (500, None), "exactly the seeded"),
-            ("/cards?workstream=w", (200, {"cards": []}), "GET /cards returned 200"),
-            ("/trail?workstream=w", (403, {}), "GET /trail returned 403"),
+            ("/v2/trail?workstream=w", (403, {}), "GET /v2/trail returned 403"),
             ("/v2/workstreams/w", (200, {"paused": True}), "without paused: false"),
         ):
             with self.subTest(path=path), mock.patch.object(vf, "fetch", fake({**good, path: reply})):
@@ -532,7 +537,7 @@ class TestSession(_SessionChecks, unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         for needle in ("--workstream verify-demo --workstream verify-second", "base_url", "header_file", "cards",
                        "curl -q --noproxy '*' -si -H \"@$H\" \"$B/status\"", "401", "403, owner-only", "--parent",
-                       "paused\": false", "start_workstream", "$B/v2/inbox?scope=global", "$B/v2/inbox/<item id>",
+                       "paused\": false", "request.accepted", "$B/v2/inbox?scope=global", "$B/v2/inbox/<item id>",
                        "Ctrl-C", "removed", "unsafe", "--seed -", "65536 bytes", "128 Cards in all",
                        "never with --workstream", "exits 2", "seeding is not owner authority", "exits 1, owner-only",
                        "--serve-only --react real", "sidebar.html?pane=480", "each action and write included) answers 404",
@@ -562,7 +567,8 @@ class TestSession(_SessionChecks, unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(ready["header_file"]).st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(os.stat(home.parent).st_mode), 0o700)
             self.assertTrue((home / "kanban.db").is_file())
-            self.assertTrue((home / "plugin-data" / "factonio" / "trail.db").is_file())
+            self.assertTrue((home / "plugin-data" / "factonio" / "ledger.db").is_file())
+            self.assertEqual([p.name for p in (home / "plugin-data/factonio").glob("*.db")], ["ledger.db"])
         self.assertNotEqual((a["home"], a["base_url"], _header(a)), (b["home"], b["base_url"], _header(b)))
         for header in (None, "Authorization: Bearer invalid", _header(b)):
             status, body = _call(a, "/status", header=header)
@@ -745,9 +751,10 @@ def _bad_seeds() -> dict[str, tuple[Any, str]]:
                                                            "why": "x"}])]}, "decision must be one of"),
         "dangling Trail card": ({"workstreams": [_ws(trail=[{"decision": "note", "phase": "build", "why": "x",
                                                              "card_id": "t_0000000f"}])]}, "name a Card of this"),
-        "Design decision on a Build": ({"workstreams": [_ws(cards=[_card()], trail=[
-            {"decision": "approve_design", "phase": "design", "why": "x", "card_id": "t_00000001"}])]},
-            "records a Design decision"),
+        "Design decision on a Build": (_repo_ws([_card(status="done")], design_review={
+            "card_id": "t_00000001", "approval": "x"}), "latest Design Card, done"),
+        "Design approval in Trail": (_repo_ws([_card(phase="design", status="done")], trail=[
+            {"decision": "approve_design", "phase": "design", "why": "x", "card_id": "t_00000001"}]), "decision must be one of"),
         "NUL why": ({"workstreams": [_ws(trail=[{"decision": "note", "phase": "build", "why": "a\u0000b"}])]},
                     "control characters"),
         "evidence list": ({"workstreams": [_ws(trail=[{"decision": "note", "phase": "build", "why": "x",
@@ -794,7 +801,8 @@ class TestSeedContract(unittest.TestCase):
                                                                                      ["sdk", "maint"]))
         self.assertEqual(specialist.workstreams[0].rounds[0].specialists, (("sdk", "t_c1000004"), ("maint", "t_c1000005")))
         design = vfs.parse_seed(vfx.example_seed("design").encode(), _identity)
-        self.assertEqual([(e.decision, e.card_id) for e in design.workstreams[1].trail], [("approve_design", "t_d2000001")])
+        self.assertEqual(design.workstreams[1].design_review, (design.workstreams[1].cards[0], "The tokens read well in both themes."))
+        self.assertEqual(design.workstreams[1].cards[0].id, "t_d2000001")
 
     def test_specialist_lanes_spawn_required_first_and_local_targets_keep_their_branch(self):
         seed = _repo_ws([_round({**_pair(), "specialists": [
@@ -861,7 +869,7 @@ def _seeded_main(test: unittest.TestCase, t: dict[str, Any], seed: str, during: 
 
 
 def _trail(ready: dict[str, Any], ws: str) -> list[dict[str, Any]]:
-    return list(reversed(_call(ready, f"/trail?workstream={ws}")[1]["decisions"]))
+    return list(reversed(_call(ready, f"/v2/trail?workstream={ws}")[1]["items"]))
 
 
 def _unit(ready: dict[str, Any], ws: str) -> dict[str, Any]:
@@ -878,14 +886,15 @@ class TestSeededSessions(unittest.TestCase):
             self.assertEqual(ready["cards"], {"verify-a": ["t_a1000001", "t_a1000002", "t_a1000003"],
                                               "verify-b": [f"t_b100000{i}" for i in range(1, 6)]})
             for ws, ids in ready["cards"].items():
-                self.assertEqual(sorted(c["id"] for c in _call(ready, f"/cards?workstream={ws}")[1]["cards"]), ids)
-            start, spawn = _trail(ready, "verify-a")
-            self.assertEqual((start["decision"], spawn["decision"], spawn["card_id"]),
-                             ("start_workstream", "spawn_verify", "t_a1000001"))
+                self.assertEqual(sorted(c["id"] for c in vf._live_cards(ws)), ids)
+            start, spawn = [r for r in _trail(ready, "verify-a") if r["code"] in ("request.accepted", "round.opened")]
+            self.assertEqual((start["code"], spawn["code"], spawn["card_id"]),
+                             ("request.accepted", "round.opened", "t_a1000001"))
             ev = spawn["evidence"]
             self.assertEqual((ev["verify_code_task_id"], ev["verify_behavior_task_id"], ev["rigor"], ev["pr_number"],
                               ev["head_sha"], ev["unit"]), ("t_a1000002", "t_a1000003", "standard", 7, HEAD, "parser"))
-            [_, panel_spawn] = _trail(ready, "verify-b")
+            before = _trail(ready, "verify-b")
+            [panel_spawn] = [r for r in before if r["code"] == "round.opened"]
             ev = panel_spawn["evidence"]
             self.assertEqual((ev["rigor"], ev["vendors"]), ("high", ["openai", "anthropic"]))
             self.assertEqual(sorted(i for lane in ev["panel_lanes"] for i in (lane["verify_code_task_id"],
@@ -895,7 +904,9 @@ class TestSeededSessions(unittest.TestCase):
                 panel = _unit(ready, "verify-b")["panel"]
                 self.assertEqual((panel["id"], panel["expected_lanes"], panel["decided_lanes"], panel["consensus"]),
                                  (ev["panel_id"], 4, 3, "pending"))
-            self.assertEqual(len(_trail(ready, "verify-b")), 2)
+            self.assertEqual(_trail(ready, "verify-b"), before)
+            self.assertEqual([r["code"] for r in before], ["request.accepted", "attempt.started", "action.requested",
+                "action.settled", "attempt.reported", "round.opened", "action.requested", "action.settled", *["check.reported"] * 3])
             self.assertIsNone(_unit(ready, "verify-a")["panel"])
 
         with _tree() as t:
@@ -906,15 +917,15 @@ class TestSeededSessions(unittest.TestCase):
             review = _unit(ready, "sdk-review")["specialist_review"]
             self.assertEqual((review["state"], review["failing_reviewer_ids"], review["countersignable"]),
                              ("blocked", ["sdk"], True))
-            [act] = review["actions"]
-            self.assertEqual((act["kind"], act["enabled"]), ("countersign_specialists", True))
-            self.assertEqual({k: v for k, v in act["pins"].items() if k != "policy_revision"},
-                             {"repo": "acme-sample", "change_id": 21, "expected_head_sha": HEAD,
-                              "specialist_reviewer_ids": ["sdk"], "base_branch": "main"})
-            self.assertEqual(act["pins"]["policy_revision"], review["policy_revision"])
             items = _call(ready, "/v2/inbox?scope=global")[1]["items"]
-            [item] = [i for i in items if i["kind"] == "specialist_rejection"]
-            self.assertEqual((item["workstream"], item["needs_you"], item["actions"]), ("sdk-review", True, [act]))
+            [item] = [i for i in items if i["kind"] == "decision" and i["workstream"] == "sdk-review"]
+            self.assertEqual((item["needs_you"], item["card_id"]), (True, review["reviewers"][0]["card_id"]))
+            [act] = [a for a in item["actions"] if a["pins"]["option"] == "accept_review"]
+            # The Verify session really is a worker, so it can read the question and not answer it.
+            self.assertEqual((act["kind"], act["enabled"], act["disabled_reason"]), ("decide", False, "Only the owner can answer this question."))
+            self.assertEqual((act["pins"]["stream"], len(act["pins"]["digest"])), ("sdk-review", 64))
+            self.assertEqual((review["head_sha"], review["base_branch"]), (HEAD, "main"))
+            self.assertIn("Change #21", item["intervention"]["why"])
             advisory = _unit(ready, "advisory-only")["specialist_review"]
             self.assertEqual((advisory["state"], advisory["actions"]), ("pass", []))
             self.assertEqual([i["workstream"] for i in items], ["sdk-review"])
@@ -926,18 +937,28 @@ class TestSeededSessions(unittest.TestCase):
         def during(ready: dict[str, Any]) -> None:
             badge = _call(ready, "/v2/workstreams/badge")[1]
             self.assertEqual(badge["framing"]["design"], "awaiting")
-            pins = {"phase": "design", "workstream": "badge", "card_id": "t_d1000001"}
-            self.assertEqual([(a["kind"], a["pins"]) for a in badge["actions"]],
-                             [("approve_design", {"decision": "approve_design", **pins}),
-                              ("request_design_revision", {"decision": "request_design_revision", **pins})])
+            from factonio import ledger
+            from factonio.ledger.questions import questions
+
+            [open_review] = questions(ledger.read("badge")).values()
+            self.assertIsNone(open_review.end)
+            pins = {"stream": "badge", "question": open_review.asked.id, "digest": open_review.asked.data["digest"]}
             [item] = _call(ready, "/v2/inbox?scope=global")[1]["items"]
-            self.assertEqual((item["kind"], item["title"], item["actions"]), ("approve_design", "Badge colours",
-                                                                              badge["actions"]))
+            self.assertEqual([(a["kind"], a["pins"]) for a in item["actions"]],
+                             [("decide", {**pins, "option": option}) for option in ("approve_design", "change_design")])
+            self.assertEqual((item["kind"], item["title"], item["card_id"]), ("approve_design", "Badge colours", "t_d1000001"))
+            [design] = [step for step in badge["framing_steps"] if step["phase"] == "design"]
+            self.assertEqual(design["need"]["item_id"], item["id"])
             palette = _call(ready, "/v2/workstreams/palette")[1]
             self.assertEqual((palette["framing"]["design"], palette["actions"]), ("done", []))
-            [_, approval] = _trail(ready, "palette")
-            self.assertEqual((approval["decision"], approval["card_id"], approval["result"]),
-                             ("approve_design", "t_d2000001", "pass"))
+            [approval] = questions(ledger.read("palette")).values()
+            self.assertEqual((approval.asked.data["facts"]["card_id"], approval.end.type, approval.end.data["option"],
+                              approval.end.data["note"]), ("t_d2000001", "decision.made", "approve_design",
+                                                          "The tokens read well in both themes."))
+            self.assertEqual([e["code"] for e in _trail(ready, "palette")],
+                             ["request.accepted", "observation.recorded", "observation.recorded", "decision.asked", "decision.made"])
+            self.assertEqual([e.data["kind"] for e in ledger.read("palette") if e.type == "observation.recorded"],
+                             ["design_assigned", "design"])
             self.assertEqual((_call(ready, "/v2/workstreams/badge")[1], _call(ready, "/v2/workstreams/palette")[1]),
                              (badge, palette))  # a repeated read decides nothing
 
@@ -954,7 +975,7 @@ class TestSeededSessions(unittest.TestCase):
             panel = _unit(ready, "verify-b")["panel"]
             self.assertEqual((panel["expected_lanes"], panel["decided_lanes"]), (4, 4))
             self.assertEqual(sorted(lane["card_id"] for lane in panel["lanes"]), [f"t_b100000{i}" for i in range(2, 6)])
-            spawns = [d for d in _trail(ready, "verify-b") if d["decision"] == "spawn_verify"]
+            spawns = [d for d in _trail(ready, "verify-b") if d["code"] == "round.opened"]
             self.assertEqual([d["evidence"]["panel_id"] for d in spawns], [panel["id"]])
 
         with _tree() as t:
@@ -964,7 +985,7 @@ class TestSeededSessions(unittest.TestCase):
         cards = [_card(f"t_2{i:07x}", phase="define", status=status) for i, status in enumerate(vfs.STATUSES)]
 
         def during(ready: dict[str, Any]) -> None:
-            served = {c["id"]: c["status"] for c in _call(ready, "/cards?workstream=all")[1]["cards"]}
+            served = {c["id"]: c["status"] for c in vf._live_cards("all")}
             self.assertEqual(served, {c["id"]: c["status"] for c in cards if c["status"] != "archived"})
             self.assertEqual(len(ready["cards"]["all"]), len(vfs.STATUSES))
             self.assertEqual([w["workstream"] for w in _call(ready, "/v2/workstreams")[1]["workstreams"]], ["all"])
@@ -996,9 +1017,9 @@ class TestSeededSessions(unittest.TestCase):
             stored = sorted(tuple(r) for r in conn.execute("SELECT id, status, tenant FROM tasks"))
         self.assertEqual(stored, sorted((c["id"], c["status"], w["name"]) for w in workstreams for c in w["cards"]))
         for w in workstreams:
-            served = [c["id"] for c in _call(ready, f"/cards?workstream={w['name']}")[1]["cards"]]
+            served = [c["id"] for c in vf._live_cards(w["name"])]
             self.assertEqual(served, [c["id"] for c in w["cards"] if c["status"] != "archived"])
-            self.assertEqual([d["decision"] for d in _trail(ready, w["name"])], ["start_workstream"])
+            self.assertEqual([d["code"] for d in _trail(ready, w["name"])], ["request.accepted"])
             self.assertEqual(_call(ready, f"/v2/workstreams/{w['name']}")[0], 200 if w["name"] in live else 404)
 
     def test_seeding_keeps_worker_authority_over_every_policy_card_and_trail_writer(self):
@@ -1039,7 +1060,7 @@ class TestSeededSessions(unittest.TestCase):
         self.assertTrue(kanban_path_is_fenced(t["live"] / "kanban.db"))
         with self.assertRaises((PermissionError, sqlite3.DatabaseError)):  # a fenced board is never created or written
             connect(db_path=t["live"] / "kanban.db").execute("INSERT INTO tasks (id) VALUES ('t_x')")
-        for decision, extra in (("countersign_specialist", {}), ("note", {"supersedes_id": _trail(ready, "policy")[0]["id"]})):
+        for decision, extra in (("update_specialist_policy", {}), ("note", {"supersedes_id": _trail(ready, "policy")[0]["id"]})):
             with self.subTest(decision), self.assertRaisesRegex(ValueError, "reserved"):
                 trail.log_decision(decision, workstream="policy", phase="build", why="x", reject_reserved=True, **extra)
         for path in ("/repos/acme-sample", "/v2/repos/acme-sample", "/countersign", "/trail/decisions",
@@ -1050,7 +1071,8 @@ class TestSeededSessions(unittest.TestCase):
             self.assertEqual(_call(ready, f"/workstreams/policy/{action}", body={"confirmed": True})[0], 403)
         self.assertEqual((repos_store_file().read_bytes(), _snapshot(ready, "policy"),
                           _call(ready, "/status")[1]["repos_count"]), (registry_bytes, *before))
-        self.assertNotIn("update_specialist_policy", [d["decision"] for d in _trail(ready, "policy")])
+        from factonio import ledger
+        self.assertNotIn("specialist_reviewers", [e.data["field"] for e in ledger.commands(["policy"])])
 
 
 class TestSeededSetupFailsClosed(unittest.TestCase):
@@ -1235,8 +1257,14 @@ class TestSeededCapture(unittest.TestCase):
                                 "b.disabled])")
         self.assertIn(title, text)
         self.assertNotIn("Palette tokens", [b[0] for b in buttons])
+        # The Verify session really is a worker. Seeding it does not grant owner authority.
+        decisions = snap["inbox"]["items"][0]["actions"]
+        reason = "Only the owner can answer this question."
+        self.assertEqual([(a["label"], a["enabled"], a["disabled_reason"]) for a in decisions],
+                         [("Approve design", False, reason), ("Request revision", False, reason)])
+        self.assertIn(reason, text)
         self.assertEqual([b for b in buttons if b[0] in ("Approve design", "Request revision")],
-                         [["Approve design", False], ["Request revision", False]])
+                         [["Approve design", True], ["Request revision", True]])
         refusals = page.evaluate("Promise.all(['/trail/decisions', '/v2/workstreams?scope=session', '/v2/repos']"
                                  ".map(p => window.__fcRestFault(p).then(() => 'served', e => e.status)))")
         self.assertEqual(refusals, [404, 404, 404])
@@ -1248,7 +1276,8 @@ class TestSeededCapture(unittest.TestCase):
         self.assertEqual(missing.exception.code, 404)
 
     def test_a_settled_design_offers_no_decision_in_the_snapshot(self):
-        seed = {"workstreams": [json.loads(vfx.example_seed("design"))["workstreams"][1]]}
+        seed = json.loads(vfx.example_seed("design"))
+        seed["workstreams"] = seed["workstreams"][1:]
         snap = self.seeded.take_snapshot(json.dumps(seed))
         self.assertEqual(snap["inbox"]["items"], [])
         self.assertEqual(snap["details"]["/v2/workstreams/palette"]["actions"], [])

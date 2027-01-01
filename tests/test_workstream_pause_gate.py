@@ -61,13 +61,13 @@ def _race_a_start(slug: str, ws: str, mode: str, point: str, rival: str) -> list
 
     from hermes_cli import kanban_db as kb
 
-    from factonio import trail
+    from factonio import ledger
     from factonio.foundation import store_kanban as sk
     from factonio.orchestrator import start_workstream
     from factonio.orchestrator.pause import board_lock
 
     waiting, finished = threading.Event(), threading.Event()
-    real_create, real_log, real_once = kb.create_task, trail.log_decision, trail.log_decision_once
+    real_create, append = kb.create_task, ledger.append
     errors: list[BaseException] = []
 
     def hold_a(at: str) -> None:
@@ -79,10 +79,10 @@ def _race_a_start(slug: str, ws: str, mode: str, point: str, rival: str) -> list
         hold_a("card")
         return real_create(conn, **kw)
 
-    def log(decision: str, **kw: Any) -> Any:
-        if decision == "start_workstream":
+    def log(stream: str, build: Any) -> Any:
+        if stream == ws:
             hold_a("entry")
-        return (real_once if "existing" in kw else real_log)(decision, **kw)
+        return append(stream, build)
 
     def run(board: Any) -> None:
         try:
@@ -99,8 +99,7 @@ def _race_a_start(slug: str, ws: str, mode: str, point: str, rival: str) -> list
                 finished.set()
 
     with mock.patch.object(kb, "create_task", side_effect=create), \
-            mock.patch.object(trail, "log_decision", side_effect=log), \
-            mock.patch.object(trail, "log_decision_once", side_effect=log):
+            mock.patch.object(ledger, "append", side_effect=log):
         a = threading.Thread(target=run, args=(None,), name="A")
         a.start()
         assert waiting.wait(30), "start A never passed its gate"
@@ -154,7 +153,7 @@ class TestEarlyReturnsPassTheGate(unittest.TestCase):
                 self.assertEqual(_stores(ctx["home"], digest=damage == "corrupt"), before)
 
     def test_an_existing_judge_is_no_shortcut_past_a_pause_or_a_missing_trail(self):
-        from factonio import trail
+        from factonio import ledger
         from factonio.orchestrator import pause_actions as A
 
         with self._arena() as ctx:
@@ -165,10 +164,10 @@ class TestEarlyReturnsPassTheGate(unittest.TestCase):
             self.assertEqual(res["ok"], False, res)
             self.assertIn(f"paused (decision {decision})", res["error"])
             self.assertTrue(_tool("evaluate_arena", workstream=WS)["ok"])  # reading stays allowed
-            trail.trail_db_path().unlink()
+            ledger.ledger_path().unlink()
             res = _tool("evaluate_arena", workstream=WS, spawn_judge=True)
             self.assertEqual((res["ok"], res.get("blocked_by"), res.get("workstream")), (False, "state_unknown", WS))
-            self.assertFalse(trail.trail_db_path().exists())
+            self.assertFalse(ledger.ledger_path().exists())
             self.assertEqual(_status(ctx["queued"]), "todo")
 
     def test_verify_that_stops_after_mechanical_verification_names_the_pause(self):
@@ -310,19 +309,23 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             create_board("other")
             other = os.path.realpath(sk.resolve_kanban_db_path("other"))
             fresh = "fresh-ws"
+            from tests._env import record_start
+            with mock.patch.dict(os.environ, HERMES_KANBAN_DB=other, HERMES_KANBAN_BOARD="other"):
+                record_start(fresh, entry["slug"])
             self.assertTrue(spawn_design_card(entry["slug"], fresh, provider="off", board="other")["skipped"])
-            with mock.patch.object(P, "log_decision_once", side_effect=sqlite3.OperationalError("disk I/O error")), \
+            with mock.patch.object(P.ledger, "append", side_effect=sqlite3.OperationalError("disk I/O error")), \
                     self.assertRaises(sqlite3.OperationalError):
                 spawn_build_card(entry["slug"], fresh, "u", "body", board="other")
             with _board("other") as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
             self.assertEqual(_rows("workstream_board", fresh), [])
             self.assertTrue(spawn_build_card(entry["slug"], fresh, "u", "body", board="other")["ok"])
-            self.assertEqual([r["evidence"]["board"] for r in _rows("workstream_board", fresh)], [other])
+            origins = [e.data["board"] for e in P.ledger.read(fresh) if e.type == "request.accepted"]
+            self.assertEqual(origins, [sk.board_id("other")])
             self.assertTrue(spawn_build_card(entry["slug"], fresh, "u2", "body", board="other")["ok"])
             with self.assertRaises(sk.WorkstreamOnOtherBoard):
                 spawn_build_card(entry["slug"], fresh, "u3", "body")
-            self.assertEqual(len(_rows("workstream_board", fresh)), 1)
+            self.assertEqual([e.data["board"] for e in P.ledger.read(fresh) if e.type == "request.accepted"], origins)
 
     def test_two_boards_racing_for_a_first_card_leave_it_on_one_board(self):
         """Code Check t_3eb4b813 finding 2: two board-local locks both pass the gate before either records the
@@ -420,11 +423,28 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             for board in (None, "other"):
                 with _board(board) as conn:
                     cards[board] = len(conn.execute("SELECT id FROM tasks WHERE tenant = ?", (ws,)).fetchall())
-            self.assertEqual(cards, {None: 0, "other": 1})
+            # A direct start reserves the board before creating its Card, so A already owns it.
+            reserved = mode == "quick" and point == "card"
+            if reserved:
+                self.assertEqual(cards, {None: 1, "other": 0})
+                other = home_board
+            else:
+                self.assertEqual(cards, {None: 0, "other": 1})
             origins = [r["evidence"]["board"] for name in ("start_workstream", "workstream_board")
                        for r in _rows(name, ws)]
             self.assertEqual(origins, [other])
-            paused = pause_workstream(ws, board="other")
+            if reserved:
+                from factonio import ledger
+                from factonio.ledger.builds import builds
+                from factonio.ledger.plans import governing_plan
+                events = ledger.read(ws)
+                self.assertFalse(ledger.outstanding(events))
+                plan = governing_plan(events)
+                [delivery] = builds(events)[None].ordinary
+                self.assertIsNotNone(plan.origin)
+                assert plan.origin
+                self.assertEqual((plan.origin.data["board"], plan.card_id), (sk.board_id(), delivery.card_id))
+            paused = pause_workstream(ws, board=None if reserved else "other")
             self.assertEqual((paused["ok"], paused["paused"], len(paused["held"])), (True, True, 1), paused)
             self.assertEqual(_dispatch(3), [])
 
@@ -449,19 +469,21 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             trail.log_decision("note", workstream=ws, why="Workstream from before recorded boards")
             with _board() as conn:
                 legacy = kb.create_task(conn, title="[build] legacy", assignee="factonio", tenant=ws)
-            real = A.record_pause_once
+            real = A.commit_hold
 
             def rival_first(*args: Any, **kw: Any) -> Any:
                 with board_lock("other"), sk.open_board("other") as conn:
                     sk.create_workstream_task(conn, workstream=ws, title="[build] B", assignee="factonio")
                 return real(*args, **kw)
 
-            with mock.patch.object(A, "record_pause_once", side_effect=rival_first):
-                paused = A.pause_workstream(ws)
-            self.assertEqual((paused["ok"], paused.get("blocked_by"), paused.get("paused")),
-                             (False, "other_board", False), paused)
-            self.assertIn(other, paused["error"])
-            self.assertIn(home_board, paused["error"])
+            # No request was recorded. Even before a rival can claim a board, the pause must fail.
+            with mock.patch.object(A, "commit_hold", side_effect=rival_first) as commit:
+                with self.assertRaisesRegex(sk.CardStateUnknown, "has Cards"):
+                    A.pause_workstream(ws)
+                commit.assert_not_called()
+            self.assertNotEqual(home_board, other)
+            with board_lock("other"), sk.open_board("other") as conn:
+                sk.create_workstream_task(conn, workstream=ws, title="[build] B", assignee="factonio")
             self.assertEqual((_rows("pause_workstream", ws), _open_holds(), _status(legacy)), ([], [], "ready"))
             self.assertEqual([r["evidence"]["board"] for r in _rows("workstream_board", ws)], [other])
 
@@ -472,15 +494,13 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_boards import create_board
 
-        from factonio import trail
         from factonio.foundation.store_kanban import resolve_kanban_db_path
         from factonio.orchestrator import pause_actions as A
         from factonio.orchestrator.panel import workstream_status
 
         with isolated_hermes_home(stores=True):
             create_board("other")
-            trail.record_transition("start_workstream", workstream=WS, phase="define", why="seed", result="spawned",
-                                    evidence={"board": os.path.realpath(resolve_kanban_db_path("other"))})
+            self.assertTrue(resolve_kanban_db_path("other").is_file())
             with _board("other") as conn:
                 asks = _create(conn, "[define] asks", skill="factonio:define")
                 queued = _create(conn, "[define] queued", skill="factonio:define")
@@ -531,16 +551,19 @@ class TestNoPartlyRunnableRound(unittest.TestCase):
             self._assert_nothing_left(res)
 
     def test_a_round_whose_receipt_is_not_recorded_leaves_no_card(self):
-        from factonio import trail
+        from factonio import ledger
 
-        real = trail.log_decision
+        real = ledger.append
 
-        def refuse_receipt(decision: str, **kw: Any) -> Any:
-            if decision == "spawn_verify":
-                raise sqlite3.OperationalError("disk I/O error")
-            return real(decision, **kw)
+        def refuse_receipt(stream: str, build: Any) -> Any:
+            def fail(history: Any) -> Any:
+                writes = build(history)
+                if any(e.type == "round.opened" for e in writes):
+                    raise sqlite3.OperationalError("disk I/O error")
+                return writes
+            return real(stream, fail)
 
-        with _started() as ctx, mock.patch.object(trail, "log_decision", side_effect=refuse_receipt):
+        with _started() as ctx, mock.patch.object(ledger, "append", side_effect=refuse_receipt):
             res = _tool("spawn_verify", repo=ctx["slug"], workstream=WS, branch="feat", head_sha=ctx["head"])
             self.assertEqual(res["ok"], False, res)
             self.assertEqual((_verify_cards(), _rows("spawn_verify")), ([], []))
@@ -557,10 +580,10 @@ class TestFirstPauseRollback(unittest.TestCase):
         self.assertEqual((_open_holds(), _rows("pause_workstream"), _status(ctx["queued"])), ([], [], "ready"))
 
     def test_an_unreadable_repository_entry_refuses_before_the_hold(self):
-
-        with _started() as ctx, mock.patch("factonio.orchestrator.pause_owner.workstream_repos_on_conn",
-                                                  side_effect=sqlite3.OperationalError("disk I/O error")):
-            self._assert_unchanged(ctx, _cli("pause", WS), "trail.db")
+        from factonio import ledger
+        with _started() as ctx, mock.patch("factonio.trail.pause.governing_plan",
+                                          side_effect=ledger.LedgerUnavailable("unreadable ledger")):
+            self._assert_unchanged(ctx, _cli("pause", WS), "ledger")
 
     def test_a_link_failure_after_the_hold_is_undone_and_state_unknown(self):
         from hermes_cli import kanban_db as kb
@@ -590,7 +613,9 @@ class TestFirstPauseRollback(unittest.TestCase):
             self.assertEqual((res["rc"], res.get("blocked_by")), (1, "state_unknown"), res)
             self.assertIn(f"hold Card {hold} stays open", res["error"])
             self.assertEqual(_rows("pause_workstream"), [])
-            self.assertEqual(_cli("pause", WS).get("blocked_by"), "state_unknown")  # unknown until the owner repairs
+            self.assertEqual(_cli("resume", WS).get("blocked_by"), "state_unknown")  # unknown until the owner repairs
+            repaired = _cli("pause", WS)
+            self.assertEqual((repaired["rc"], repaired["paused"], _open_holds()), (0, True, [hold]), repaired)
 
 
 if __name__ == "__main__":

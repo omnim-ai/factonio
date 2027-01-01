@@ -2,37 +2,35 @@
 
 from __future__ import annotations
 
-import sqlite3
 import unittest
 from typing import Any
 from unittest import mock
 
 from tests import test_plan_review as pr
 
-from factonio.foundation.shared_reads import StoreChangedError
-from factonio.trail import store
+from factonio import ledger
+from factonio.orchestrator import plan_review
 
 
 class TestPlanReceipt(unittest.TestCase):
-    def test_approval_survives_a_changed_trail_during_refresh(self) -> None:
+    def test_approval_survives_a_failed_plan_read_during_refresh(self) -> None:
         with pr._owner() as fx:
             fx.defined()
             fx.policy("ask")
-            read = store.workstream_rows_on_conn
+            read = plan_review.observe_plan
             observed: list[str] = []
 
-            def changed(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]) -> list[dict[str, Any]]:
-                rows = read(conn, workstream, decisions)
-                # Fail only the fresh read that sees the actual committed decision, never the append transaction.
-                if workstream == pr.WS and not conn.in_transaction:
-                    committed = [row["id"] for row in rows if row["decision"] == "plan_decision"]
+            def changed(repo: Any, workstream: str, events: list[ledger.Event]) -> Any:
+                plan = read(repo, workstream, events)
+                if workstream == pr.WS:
+                    committed = [row["id"] for row in fx.decisions()]
                     if committed:
                         observed.extend(committed)
-                        raise StoreChangedError("trail changed during an immutable read")
-                return rows
+                        raise OSError("plan could not be read")
+                return plan
 
-            with mock.patch.object(store, "workstream_rows_on_conn", changed):
-                answer = fx.choose("approve")  # plan review acme/svc ... --choice approve --json
+            with mock.patch.object(plan_review, "observe_plan", changed):
+                answer = fx.choose("approve")
             ids = [row["id"] for row in fx.decisions()]
             self.assertEqual(len(ids), 1)
             self.assertEqual(set(observed), set(ids), "must have reached the post-commit read")

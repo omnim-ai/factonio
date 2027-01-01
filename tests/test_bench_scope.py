@@ -60,24 +60,24 @@ class TestChild(unittest.TestCase):
         self.assertEqual(self.facts["trail_rows"], SIZE * workload.TRAIL_ROWS)
         self.assertGreaterEqual(self.facts["cards"], SIZE * workload.CARDS)
         for slug in ("acme-alpha", "acme-beta"):
-            for decision in ("spawn_verify", "publish_change", "land_change", "countersign_specialist"):
+            for decision in ("round.opened", "publish_change", "land_change", "review_rejected"):
                 self.assertGreater(self.facts["families"][f"{slug}:{decision}"], 0, (slug, decision))
 
     def test_the_control_reads_every_scenario_completely(self) -> None:
         found = self._child("_control", "--expected", json.dumps(self.facts))
         self.assertEqual({k for k, ok in found["valid"].items() if not ok}, set())
         self.assertEqual(set(found["review_states"]), {"blocked", "pass", "countersigned"})
-        self.assertEqual(set(found["review_actions"]), {"countersign_specialists", "revoke_countersign"})
+        self.assertEqual(set(found["review_actions"]), {"accept_review", "leave_review", "take_back"})
         self.assertGreater(found["history_rounds"], 0)
 
     def test_work_counts_one_history_pass_per_repository_and_family(self) -> None:
         cold, warm = self._child("_run", "--case", "work", "--phase", "fresh")["attempts"]
         self.assertEqual((cold["state"], warm["state"], cold["digest"]), ("cold", "warm", warm["digest"]))
         for attempt in (cold, warm):
-            reads = {k: n for k, n in attempt["work"].items() if "_reads:" in k}
-            self.assertEqual(reads, {f"{family}_reads:{repo}": 1 for family in ("rounds", "landings")
-                                     for repo in ("acme/alpha", "acme/beta")})  # never the policy-free control
-            self.assertEqual((attempt["work"]["round_index_builds"], attempt["work"]["card_read_calls"]), (2, 1))
+            work = attempt["work"]
+            self.assertEqual((work["round_index_builds"], work["decision_batch_calls"]), (1, 1))
+            self.assertEqual(work["review_fold_calls"], SIZE)
+            self.assertEqual(work["round_index_rows"], 4 * SIZE)
         self.assertEqual((cold["work"]["projection_size"], warm["work"].get("projection_size")), (SIZE, None))
 
     def test_each_request_case_serves_the_same_complete_bodies(self) -> None:
@@ -126,7 +126,7 @@ class TestSeedOwnership(unittest.TestCase):
 
         with self._home():
             labels = list(store.destinations())
-        self.assertEqual(set(labels), {"board", "Decision Trail", "Repository registry", "Merge Gate snapshots"})
+        self.assertEqual(set(labels), {"board", "Repository registry", "Merge Gate snapshots", "ledger", "run files"})
         for label in labels:
             with self.subTest(label), self._home() as home:
                 path = Path(store.destinations()[label])
@@ -150,7 +150,7 @@ class TestSeedOwnership(unittest.TestCase):
 
     def test_a_store_outside_the_home_is_refused(self) -> None:
         for name, stores in (("HERMES_KANBAN_DB", ("kanban.db",)),
-                             ("HERMES_HOME", ("plugin-data/factonio/trail.db", "plugin-data/factonio/repos.json"))):
+                             ("HERMES_HOME", ("plugin-data/factonio/ledger.db", "plugin-data/factonio/repos.json"))):
             with self.subTest(name), self._home() as home, tempfile.TemporaryDirectory() as other:
                 for store in stores:
                     (Path(other) / store).parent.mkdir(parents=True, exist_ok=True)

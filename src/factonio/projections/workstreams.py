@@ -1,12 +1,11 @@
 """`/v2` workstream read model: `GET /v2/workstreams` summaries and `GET /v2/workstreams/{workstream}` unit detail.
 
 Humble Object. The pure core (`project_workstream`, `summary_of`, `page_summaries` and their helpers) folds one
-workstream's already-loaded live cards, `GET /cards` meta, governing trail rows, run timers and registry facts into
+workstream's already-loaded live cards, Card meta, governing trail rows, run timers and registry facts into
 the detail payload; the list summary is a slice of that same detail, so list and detail agree by construction. Unit
 states, holds, panels, countersigns, receipts and publish eligibility come from `metrics.workstream_summary` (never
-re-decided here). `load_scope` is the thin shell: ONE read-only `kanban.db` connection and ONE `trail.db`
-connection, each inside one read snapshot, serve the watermark, scope, versions, run timers, ``start_workstream``
-titles and the batched `thread_cards` read of the workstreams whose version is not memoized yet.
+re-decided here). `load_scope` reads the board and ledger, sharing histories across the watermark, scope,
+versions, run timers, request titles and the batched `thread_cards` read for uncached Workstreams.
 """
 
 from __future__ import annotations
@@ -18,16 +17,20 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from collections.abc import Mapping
 from typing import Any, Hashable, NamedTuple, Optional, Sequence
 
-from .. import metrics, summaries, trail
+from .. import metrics, summaries
 from ..config import config
 from ..foundation.store_kanban import read_snapshot, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
+from ..ledger import Event, LedgerUnavailable, cache_identity, latest_id
+from ..ledger.plans import PlanRecord, governing_plan
+from ..ledger.store import page_histories, review_histories
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.card_scope import read_retry_records
 from ..metrics.workstream_closure import done_in_force
@@ -45,31 +48,30 @@ from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
-from ..trail import receipt_history_from_trail, rejection_dismissals
+from ..trail import check_summaries
 from ..trail.reserved_rows import round_links_on
-from ..verification.retry_charges import NO_RECORDS
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
 from .work_facts import last_activity, reviewed_digest, work_facts
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, load_stop_events, start_whys as _start_whys
 from .watermark import (
+    ABSENT,
     STORE_UNAVAILABLE,
     StoreChangedError,
     StoreUnavailableError,
     Watermark,
     format_version,
-    has_table,
     host_roots as host_roots,
     kanban_anchors,
     pin_kanban,
-    pin_trail,
+    open_ledger_snapshot,
     status_shares_key,
     status_version,
     store_identities,
-    trail_anchor,
-    trail_anchors,
+    ledger_anchor,
+    ledger_anchors,
     watermark_on,
     workstream_maxima,
 )
@@ -127,7 +129,6 @@ from .workstream_units import (
     workstream_title,
 )
 from .workstream_actions import (
-    design_actions,
     land_block_reason as land_block_reason,
     max_rounds as max_rounds,
     publish_targets,
@@ -176,14 +177,12 @@ def unit_timers(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> dict[
 
 
 def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], trail_rows: Any, *,
-                     closed: bool = False, snapshots: Any = None, gates: Optional[Mapping[str, Any]] = None
+                     closed: bool = False, snapshots: Any = None
                      ) -> dict[str, int]:
     """Per inbox kind, this workstream's items that need the owner (all zero once it is ``closed``): replies to
     needs-input cards outside settled units (`settled_cards`), designs awaiting approval, units with an enabled Publish or Land, and settled
     failing rounds the owner can countersign now (an enabled ``countersign``: none while a Build retry runs or a lane
-    is still open) of a Change ``snapshots`` confirm ``open`` (`change_lifecycle`); and of ``gates``
-    (`owner_gates.project`) the plan and each merge-only question, once each whatever their choices (a promise approval
-    shares its reply)."""
+    is still open) of a Change ``snapshots`` confirm ``open`` (`change_lifecycle`). Ledger questions are overlaid later."""
     if closed:
         return dict.fromkeys(NEEDS_YOU_KINDS, 0)
     settled = settled_cards(units, snapshots)
@@ -193,15 +192,7 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
         "approve_design": sum(1 for c in cards if design_awaiting(c, cards, trail_rows)),
         "publish_change": sum(1 for _, a in enabled if a["kind"] == "publish_change"),
         "land_change": sum(1 for _, a in enabled if a["kind"] == "land_change"),
-        "review_rejection": sum(1 for u, a in enabled if a["kind"] == "countersign"
-                                and change_lifecycle(u, snapshots) == "open"),
-        "specialist_rejection": sum(1 for u in units for a in (u.get("specialist_review") or {}).get("actions", ())
-                                    if a["enabled"] and a["kind"] == "countersign_specialists"
-                                    and change_lifecycle(u, snapshots) == "open"),
-        "retry_limit_decision": sum(1 for u in units if any(a["enabled"] for a in u["actions"]
-                                                            if a["kind"] == "record_retry_decision")),
-        "plan_decision": int(bool(gates and gates["plan"])),
-        "merge_only_limit": len(gates["limits"]) if gates else 0,
+        "merge_only_limit": 0,
     }
 
 
@@ -214,7 +205,7 @@ def is_active(cards: Sequence[Card], closed: bool) -> bool:
 
 
 NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_change", "land_change",
-                                    "review_rejection", "specialist_rejection", "retry_limit_decision", "plan_decision",
+                                    "plan_decision",
                                     "merge_only_limit")  # live human gates only; an audit finding is never one
 
 
@@ -263,6 +254,10 @@ def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[s
     sorted by `activity_rank`; each ``framing_steps`` entry links its first needs-you ``framing_items`` item."""
     units = [u if (item := unit_items.get(u["key"])) is None else
              {**u, "need": unit_need(item), "status_line": status_line(u, item)} for u in detail["units"]]
+    for unit in units:
+        item = unit_items.get(unit["key"])
+        if item and item["kind"] == "merge_only_limit":
+            unit["actions"] = [*unit["actions"], *item["actions"]]
     ranked = sorted(({**u, "activity": unit_activity(u)} for u in units), key=activity_rank)
     return {**detail, **dependencies.in_served_order(detail, ranked),
             "framing_steps": framing.with_needs(detail["framing_steps"], detail["framing_cards"], framing_items)}
@@ -382,24 +377,20 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     summary, units, panels = workstream_projection(facts.workstream, facts.cards,
                                                    {**facts.meta, UNIT_EVIDENCE: facts.evidence}, rows,
                                                    arenas=facts.arenas)
-    rounds, retired = unit_round_facts(units, facts)  # one retirement decision: both countersigns, counts, items
+    rounds, retired = unit_round_facts(units, facts)
     views = retry_limit.unit_views(facts.retry, facts.workstream, facts.cards, facts.attempts, facts.host_roots)
     spent = specialist_reruns.budget(facts, views)
-    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, retired, spent)} for u in units]  # holds land
+    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, spent)} for u in units]  # holds land
     retry = [retry_limit.view_of(views, u["cards"], lifecycle_unit(u, facts)["merged"] or change_lifecycle(
         u, facts.meta.get("change_gates")) == "closed") for u in reviewed]
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": [*unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r, retired), *(v["actions"] if v else ())]}
-        for u, r, v in zip(reviewed, rounds, retry, strict=True)]
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels), *(v["actions"] if v else ())]}
+        for u, v in zip(reviewed, retry, strict=True)]
     closed = summary["closed"] is True
-    unit_rows, rejections = rejection_dismissal.resolve(unit_rows, facts, rounds, closed)  # after every retirement
     attention = attention_facts(facts, unit_rows, rows)
-    gates, unit_of = _gates(facts, unit_rows, attention["reply"], closed)
-    unit_rows = [{**u, "actions": [*u["actions"], *owner_gates.actions_of(gates, unit_of, _unit_key(u["key"], facts.host_roots))]}
-                 for u in unit_rows]
-    needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"), gates=gates)
+    needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
-    planned = summary.get("planned_units")
+    planned = len(facts.spec_text) if facts.spec_text else None
     amends = retry_limit.amendment_ids(facts.retry)  # a stamped Define amendment is its Unit's, not a framing step
     framing_raw = [c for c in _framing_raw(facts, unit_rows) if str(c.get("id")) not in amends]
     detail_arenas = [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None]
@@ -426,29 +417,32 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "latest_activity_ms": latest_ms, "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version, "paused": None, "pause": None,  # served per request (`workstream_pause.with_pause`)
         "arenas": detail_arenas,
-        "actions": [*design_actions(facts, rows), *owner_gates.actions_of(gates, unit_of, None)], "human_decision_count": facts.human_decisions,
+        "actions": [], "human_decision_count": facts.human_decisions,
         **framing.served(summary["framing"], framing_raw, detail_arenas, facts, bool(units)),
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
     reasons = {_unit_key(u["key"], facts.host_roots): v["blocked_reason"] for u, v in zip(unit_rows, retry, strict=True) if v is not None}
-    return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons, "rejections": {
-        _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
+    # A waiting amendment may precede the Retry view. Keep the delivery group's exact Unit and Repository stamps.
+    identities = [(_unit_key(key, facts.host_roots), unit, repo) for key, (unit, repo) in retired.units.items()]
+    return detail, {**attention, "closed": closed, "unit_identities": identities, "plan_version": facts.meta.get("plan_version"),
+                    "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons,
+                    "pending_builds": {c["id"]: retry_reason(i, facts.meta.get("max_retries"))
+                                       for row in rounds for i, group in enumerate(row, 1) for c in group
+                                       if norm_phase(c) == "build" and c.get("status") in ("todo", "ready", "running")} |
+                                      {at[2]: retry_reason(i, facts.meta.get("max_retries"))
+                                       for builds in retired.builds.values() for at, i in builds if i is not None},
+                    "review_changes": {u["key"]: u["change"] for u in detail["units"]},
+                    "review_units": {c["id"]: _unit_key(u["key"], facts.host_roots) for u in unit_rows for c in u["cards"]} |
+                                    {r["card_id"]: u["key"] for u in detail["units"]
+                                     for r in (u.get("specialist_review") or {}).get("reviewers", ()) if r.get("card_id")},
+                    "ci_freshness": ci_freshness.index(unit_rows, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),
-                    "work": {"undated_ms": undated_ms, "name_readable": facts.name_readable, "done_id": facts.done_id, "reviewed": reviewed_digest(facts, unit_rows, closed), **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
+                    "work": {"undated_ms": undated_ms, "name_readable": facts.name_readable,
+                             "alias": served_text(facts.meta.get("display_name"), TITLE_MAX_CHARS, facts.host_roots),
+                             "done_id": facts.done_id, "reviewed": reviewed_digest(facts, unit_rows, closed),
+                             **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
                                        detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}}
-
-
-def _gates(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]],
-           closed: bool) -> tuple[dict[str, Any], dict[str, Optional[str]]]:
-    """The workstream's `owner_gates.project` (nothing once ``closed``) and each Unit Card's served Unit key."""
-    snapshots = facts.meta.get("change_gates")
-    unit_of = {str(c.get("id")): _unit_key(u["key"], facts.host_roots) for u in unit_rows for c in u["cards"]}
-    settled = {str(c.get("id")) for u in unit_rows if change_lifecycle(u, snapshots) in ("merged", "closed")
-               for c in u["cards"]}
-    return owner_gates.project(None if closed else facts.gates, unit_of,
-                               {str(r["card_id"]) for r in replies}, settled,
-                               {str(c.get("id")): epoch_ms(c.get("created_at")) for c in facts.cards}, facts.host_roots), unit_of
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
@@ -655,20 +649,24 @@ def _card_repos(cards: Sequence[Card]) -> set[str]:
     return out
 
 
-def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
+def _facts(ws: str, record: PlanRecord, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
            runs: Mapping[str, list[dict[str, Any]]], version: str, roots: tuple[str, ...],
            reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int],
            policies: Optional[dict[str, Policy]] = None, mine: Optional[Sequence[Card]] = None,
            receipts: Sequence[Mapping[str, Any]] = (), seq: Optional[Mapping[str, int]] = None,
            retry: Optional[retry_limit.RetryInputs] = None, builds: Sequence[Card] = ()) -> Optional[WorkstreamFacts]:
     """One workstream's `WorkstreamFacts`: cards carry their board order (``seq``: same-second ties); ``builds``."""
-    seq = seq or {}
-    cards = [{**c, "seq": seq[str(c.get("id"))]} if str(c.get("id")) in seq else c
+    # A restored Check has a review sequence, not a position on the board.
+    cards = [{**c, "seq": seq.get(str(c.get("id")))} if seq is not None else c
              for c in (result.get("cards") if mine is None else mine) or ()
              if isinstance(c, dict) and c.get("workstream") == ws]
-    if not cards:
-        return None
     meta = (result.get("workstreams") or {}).get(ws) or {}
+    if not cards and not record.origin:
+        return None
+    if record.origin:
+        meta = {**meta, "repo": record.origin.data["repository"], "mode": record.origin.data["mode"],
+                "planned_units": len(record.submission.data["units"]) if record.submission else None,
+                "plan_version": record.submission.data["version"] if record.submission else None}
     policy, method, slug = _policy(registry, meta.get("repo"), policies)
     own = {str(c.get("id")): runs[str(c.get("id"))] for c in cards if str(c.get("id")) in runs}
     attempts = card_attempts(cards, {k: [(r["started_at"], r["ended_at"]) for r in v] for k, v in own.items()})
@@ -686,46 +684,47 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
-                   index: specialists.RosterIndex, reads: Optional[dict[str, ReadSet]] = None,
+                   index: specialists.RosterIndex, plans: Mapping[str, PlanRecord], histories: Mapping[str, list[Event]],
+                   reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
                    reviewed: Optional[dict[str, specialists.Reviewed]] = None,
-                   published: PublishBases = NO_PUBLISH_BASES,
-                   gate_reads: owner_gate_reads.GateReads = owner_gate_reads.NO_READS) -> dict[str, WorkstreamView]:
+                   published: PublishBases = NO_PUBLISH_BASES) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
     (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
-    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases; ``gate_reads``: what its
-    `owner_gate_reads.gate_tokens` stand for."""
+    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys, unread, snapshots = dict[str, Any](), set[str](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
-    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
+    records = read_retry_records(events=histories)
+    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, live_checks=live, histories=histories, records=records,
                                   gate_targets=gates, summary_keys=keys, summary_unread=unread, status_shares=shares, closure_inputs=snapshots)
-    whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
+    whys, (runs, seq) = _start_whys(histories, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
     stops = load_stop_events(kconn, cards)
     cards = [unit_history.without_answered_block(c, stops.get(str(c.get("id")), ())) for c in cards]
     by_ws: dict[Any, list[dict[str, Any]]] = {}
     for card in cards:
         by_ws.setdefault(card.get("workstream"), []).append(card)
-    receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
+    receipts = check_summaries(names, histories=histories, keep=attributable(by_ws, runs))
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
-    humans, remotes, dismissals = ledger.human_counts_on(tconn, names), stack_parent.registered(registry), rejection_dismissals.rows_on(tconn, names)
+    humans, remotes = ledger.human_counts_on(tconn, names), stack_parent.registered(registry)
     metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
-    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
+    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, records, histories, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
-    gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, gate_reads)
-    links = round_links_on(tconn, names)
-    batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
+    links = round_links_on(names, histories)
+    batch: dict[str, WorkstreamFacts] = {}
     for ws in names:
         mine = by_ws.get(ws, [])
         if reads is not None:
             reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(mine, ws, keys.get(ws)))
-        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
+        facts = _facts(ws, plans[ws], result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, done_id=done_in_force(snapshots.get(ws, {})), stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
+            delivery = snapshots.get(ws, {}).get("delivery")
+            recorded = {"recorded_changes": {c["key"]: c["state"] for c in delivery.changes}} if delivery else {}
+            batch[ws] = replace(facts, meta={**facts.meta, **recorded}, spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, done_id=done_in_force(snapshots.get(ws, {})), stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), links=links, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
@@ -759,7 +758,8 @@ def load_views(session_id: Optional[str] = None, only: Optional[str] = None) -> 
 def needs_you_total(workstream: str) -> int:
     """The served ``needs_you_count`` of one workstream (``0`` when it has no live card); `StoreUnavailableError`
     when a store cannot be read."""
-    return sum(int(detail["needs_you_count"]) for detail, _facts in load_views(only=workstream))
+    with ledger.readable_histories(workstream):
+        return sum(int(detail["needs_you_count"]) for detail, _facts in load_views(only=workstream))
 
 
 class FocusRead(NamedTuple):
@@ -779,30 +779,26 @@ class ScopeRead(NamedTuple):
     focus: Optional[FocusRead] = None  # chat ``focus_session``'s scope from the same read, when one is given
     versions: tuple[tuple[str, Hashable], ...] = ()  # ``(name, memo version)`` of each of ``views``: equal, same views
     mark: Optional[Watermark] = None  # the watermark the read was taken at (before any of its store reads)
+    stuck: tuple[dict[str, Any], ...] = ()  # overdue actions without a live Workstream
 
 
 def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
-               focus_session: Optional[str] = None, unreadable_trail_absent: bool = False) -> ScopeRead:
+               focus_session: Optional[str] = None) -> ScopeRead:
     """`project_view` pairs of every in-scope workstream with a live card (all, or chat ``session_id``'s; just
     ``only`` when given), memoized per workstream, plus the scope's running card count, the reply facts of its
     workstream-less needs-input cards (`loose_replies`, unmemoized) and every open audit row (``None`` with ``only``,
     which audits that Workstream's rows alone), all from one read;
     with ``focus_session`` the same read also serves that chat session's scope (`FocusRead`).
-    `StoreUnavailableError` (never an empty or partial result) when `kanban.db`, `trail.db` or `repos.json` is
-    unreadable, including any ``sqlite3.Error`` mid-read; ``unreadable_trail_absent`` reads a `trail.db` that holds no
-    readable Decision Trail as absent instead (`watermark.open_trail`: the `/v2` Workstream reads).
+    `StoreUnavailableError` rather than a guessed result when the board, ledger or registry cannot be read.
 
-    Every store read (watermark, scope, versions, runs, cards, governing trail, audit) goes through one `kanban.db`
-    and one `trail.db` connection inside one read snapshot each, so a concurrent writer never mixes revisions and a
-    memo entry always holds the state its key versions. The key: the workstream's ``k``/``t`` version, the exact
+    The key: the workstream's ``k``/``t`` version, the exact
     rows anchoring it, both stores' file identities and resolved paths (a same-path recreation reusing low ids
     misses), the policy / repos fingerprints, the exact gate snapshot files and `summaries.db` rows the workstream
     read (`_grain_versions`: another workstream's gate or summary write keeps it cached), the state each remote base
     its Publish rests on reads as now (`publish_bases.versions`: a change or expiry re-keys only those), the digest of the
     specialist reviews it decided, re-decided for its exact targets per read (`specialists.review_versions`: a
     round, rostered Card or countersign of the same target in any workstream re-keys it), the host roots, the
-    workstream's owner gates (`owner_gate_reads.gate_tokens`: its plan's files and its open merge-only questions, which
-    another workstream's admission can close), its open audit rows (a correction anywhere in the trail that closes one re-keys it) and the
+    workstream's open audit rows (a correction anywhere in the trail that closes one re-keys it) and the
     workstream's active live Mechanical Verification progress (read once per request, already filtered for a dead
     writer or a stale snapshot, and the same read the projection uses), so a live run's start, update, clear or
     expiry re-keys it at once; never the global maxima, so an unrelated workstream's change keeps this one cached.
@@ -814,18 +810,22 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     change; add them to the watermark if they must be live."""
     for _ in range(READ_ATTEMPTS - 1):
         try:
-            return _load_once(session_id, only, focus_session, unreadable_trail_absent)
+            return _load_once(session_id, only, focus_session)
         except StoreChangedError:
             continue
     try:
-        return _load_once(session_id, only, focus_session, unreadable_trail_absent)
+        return _load_once(session_id, only, focus_session)
     except StoreChangedError as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def _scope_names(kconn: Optional[sqlite3.Connection], session_id: Optional[str], only: Optional[str]) -> list[str]:
-    names = _slugs(metrics.scope_workstream_ids(kconn, session_id)) if kconn is not None else []
-    return [n for n in names if only is None or n == only]
+def _scope_names(kconn: Optional[sqlite3.Connection], session_id: Optional[str], only: Optional[str],
+                 histories: Mapping[str, list[Event]]) -> list[str]:
+    names = set(_slugs(metrics.scope_workstream_ids(kconn, session_id))) if kconn is not None else set()
+    if kconn is not None and session_id is None:
+        from ..metrics.card_scope import accepted_streams
+        names.update(accepted_streams(kconn, histories))
+    return sorted(n for n in names if only is None or n == only)
 
 
 def _scope_extras(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], session_id: Optional[str],
@@ -840,23 +840,24 @@ def _scope_extras(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.C
 
 
 def _flagged(tconn: Optional[sqlite3.Connection], registry: Mapping[str, Any], mark: Watermark, path: str,
-             token: str, fresh: Optional[list[Entry]] = None) -> list[dict[str, Any]]:
-    """`ledger.flagged_on`, shared by every read of the same `trail.db` file state and registry (concurrent cold reads
+             token: str, histories: Mapping[str, list[Any]], fresh: Optional[list[Entry]] = None) -> list[dict[str, Any]]:
+    """`ledger.flagged_on`, shared by every read of the same ledger revision and registry (concurrent cold reads
     compute it once). ``token`` is the store's `_stat_token` taken before it was opened; it is in the version, so a
     value an immutable read computed while the file changed under it is only ever shared with readers that opened
     the same, since-changed file (their own `StoreChangedError` discards it). A file that already changed after
     ``token`` is read unshared. The version also carries the newest row, its anchor and the row count (a deletion
     below the newest row), the redaction prefixes and the registered slugs. A value this call computed is appended
     to ``fresh`` (persisted once the read publishes)."""
-    if tconn is None or not has_table(tconn, "decisions") or _stat_token(Path(path)) != token:
-        return ledger.flagged_on(tconn, registry)
-    count = int(tconn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
+    if tconn is None or (latest_id() or ABSENT) != token:
+        return ledger.flagged_on(tconn, registry, None, histories)
+    count = (mark.k, sum(map(len, histories.values())))
     lin = mark.lineage()
-    version = (token, mark.t, lin["ta"], count, tuple(ledger.path_prefixes(registry)), tuple(sorted(registry)))
+    version = (token, mark.t, lin["ta"], count, tuple(ledger.path_prefixes(registry)), tuple(sorted(registry)),
+               mark.fingerprints()["e"])
     key = (FLAGGED, path, lin["ti"])
 
     def compute() -> list[dict[str, Any]]:
-        value = ledger.flagged_on(tconn, registry)
+        value = ledger.flagged_on(tconn, registry, None, histories)
         if fresh is not None:
             fresh.append(Entry(key, version, None, value))
         return value
@@ -871,16 +872,18 @@ _STATUS_SHARES = ""
 
 def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
                  session_id: Optional[str], only: Optional[str], focus_session: Optional[str]) -> tuple[Any, ...]:
-    """``(names, focused, names_all, versions, anchors)`` of one scope at ``mark`` (a pure function of the two read
-    snapshots): the workstreams, their ``k``/``t`` versions and each one's anchoring rows (see `load_scope`)."""
-    names = _scope_names(kconn, session_id, only)
-    focused = _scope_names(kconn, focus_session, only) if focus_session is not None else None
-    names_all = sorted({*names, *(focused or ())})
+    """Scope, versions and anchors. Use the same ledger snapshot for membership, counts and dependencies."""
+    histories, damaged = ledger.inbox_histories(only)
+    names = _scope_names(kconn, session_id, only, histories)
+    focused = _scope_names(kconn, focus_session, only, histories) if focus_session is not None else None
+    names_all = sorted({*names, *(focused or ())} - damaged)
     maxima = workstream_maxima(kconn, names_all, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
     kanchors = kanban_anchors(kconn, (maxima[n][0] for n in names_all))
-    tanchors = trail_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
+    tanchors = ledger_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
     return (names, focused, names_all, {n: format_version(*maxima[n]) for n in names_all},
-            {n: (kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0]) for n in names_all})
+            {n: (kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0]) for n in names_all},
+            {n: governing_plan(histories.get(n, [])) for n in names_all}, histories,
+            ledger.view_anchors(names_all) if mark.t else (None, {}))
 
 
 def _scope(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
@@ -895,7 +898,7 @@ def _scope(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connecti
         return _scope_reads(kconn, tconn, mark, session_id, only, focus_session)
 
     if (session_id, only, focus_session) != (None, None, None) \
-            or (_stat_token(Path(paths[0])), _stat_token(Path(paths[1]))) != tokens:
+            or (_stat_token(Path(paths[0])), (latest_id() or ABSENT)) != tokens:
         return memo.coalesce(("v2_scope", *scope_key), read)
     scope: tuple[Any, ...] = memo.get_or_compute(("v2_scope", *scope_key[1:]), (mark, tokens), read)
     return scope
@@ -910,39 +913,46 @@ def _store_header(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.C
     return store.header((cookies[0], cookies[1]), identities)
 
 
-def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None, unreadable_trail_absent: bool = False) -> ScopeRead:
-    paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
+def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None) -> ScopeRead:
+    paths = (os.path.realpath(resolve_kanban_db_path()), cache_identity())
     fresh_views: dict[str, WorkstreamView] = {}
     fresh_extra: list[Entry] = []  # other freshly computed entries persisted with the views
     try:
-        identities, tokens = store_identities(), (_stat_token(Path(paths[0])), _stat_token(Path(paths[1])))
-        token = tokens[1]
-        with memo.Batch[str]() as batch:
-            with pin_kanban() as kconn, pin_trail(unreadable_trail_absent) as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
+        identities, board_token = store_identities(), _stat_token(Path(paths[0]))
+        with ExitStack() as page, memo.Batch[str]() as batch:
+            with open_ledger_snapshot() as tconn, pin_kanban() as kconn, read_snapshot(kconn):
+                token = latest_id() or ABSENT
+                tokens = board_token, token
                 mark = watermark_on(kconn, tconn, identities)
                 head = _store_header(kconn, tconn, identities)
                 restore(head)  # once per process and home: persisted entries enter the memo under their stored versions
                 registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
                 roots = host_roots(registry)
                 grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
-                flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra) if only is None else None
-                audited = ledger.flagged_on(tconn, registry, only) if flagged is None else flagged  # one Workstream's: never shared
                 # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
-                names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
+                names, focused, names_all, versions, anchors, plans, histories, (shared, local) = _scope(
+                    kconn, tconn, mark, scope_key, tokens)
+                # A detail read has only its own stream. Its Change can have reviews elsewhere.
+                if only is None:
+                    page.enter_context(page_histories(ledger.PAGE_EVENTS, histories))
+                flagged = _flagged(tconn, registry, mark, paths[1], token, histories, fresh_extra) if only is None else None
+                audited = ledger.flagged_on(tconn, registry, only, histories) if flagged is None else flagged
                 fp, lin = mark.fingerprints(), mark.lineage()
-                extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
-                live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(audited), spec_inputs(names_all)
-                gate_tokens, gate_reads = owner_gate_reads.gate_tokens(
-                    names_all, registry, owner_gate_reads.load_questions(tconn, registry))
+                extra = (fp["c"], fp["r"], shared, lin["ki"], lin["ti"], paths, roots)
+                live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(audited), spec_inputs(plans)
                 bases: dict[str, Hashable] = {
-                    n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
-                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n])
+                    n: (versions[n], *anchors[n], (*extra, local.get(n)), json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1])
                     for n in names_all}
-                grained, published = _grain_versions(bases, grain), publish_bases.load(registry)
+                with ExitStack() as indexes:
+                    if only is not None:
+                        indexes.enter_context(page_histories(("round.opened", "action.requested", "attempt.reported"), review_histories(tconn)))
+                    published = publish_bases.load(registry, histories, only)
+                    index = specialists.rosters(tconn, identity=lin["ti"] + fp["e"], upto=mark.t,
+                                                anchor=lambda rowid: ledger_anchor(tconn, rowid))
+                grained = _grain_versions(bases, grain)
                 based = publish_bases.versions(grained, published)
-                index = specialists.rosters(tconn, identity=lin["ti"], upto=mark.t,
-                                            anchor=lambda rowid: trail_anchor(tconn, rowid))
                 final = specialists.review_versions(based, registry, store=mark, trail_conn=tconn, kanban_conn=kconn,
                                                     index=index)
                 shares: dict[str, metrics.StatusShare] = {}
@@ -951,7 +961,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 def compute(own: list[str]) -> dict[str, Any]:
                     names_own = [n for n in own if n != _STATUS_SHARES]
                     out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed, published, gate_reads)) \
+                        o, registry, versions, roots, kconn, tconn, live, audits, index, plans, histories, reads, shares, specs, reviewed, published)) \
                         if kconn is not None and names_own else {}
                     fresh_views.update(out)
                     if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it
@@ -971,14 +981,20 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             persist(head, publish_bases.persistable(fresh_views), final, fresh_extra)
     except StoreChangedError:
         raise
-    except (sqlite3.Error, OSError) as exc:
+    except (sqlite3.Error, OSError, LedgerUnavailable) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     cached = batch.values  # stored only once both snapshots closed unchanged; waited-on names included
     for name, done in reviewed.items():  # likewise recorded only from a clean read
         specialists.record_reviews(name, based[name], final[name], done)
         publish_bases.record(name, grained[name], based[name], fresh_views[name], published)
-    specialists.keep_rosters(lin["ti"], mark.t, lin["ta"], index)  # `lin["ta"]`: `trail_anchor` of ``mark.t``
+    specialists.keep_rosters(lin["ti"] + fp["e"], mark.t, lin["ta"], index)  # `lin["ta"]`: `ledger_anchor` of ``mark.t``
+    stuck = []
+    if fp["e"] != ABSENT:
+        cached, final = dict(cached), dict(final)
+        with page_histories(ledger.PAGE_EVENTS, histories):
+            stuck = ledger.overlay_questions(cached, final, {"status": "needs_you", "status_label": STATUS_LABELS["needs_you"],
+                                                            "tone": STATUS_TONES["needs_you"], "status_reason": None})
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,
-                     tuple((n, final[n]) for n in names if n in cached), mark)
+                     tuple((n, final[n]) for n in names if n in cached), mark, tuple(stuck))

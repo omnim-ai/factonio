@@ -21,7 +21,7 @@ from tests import test_rebase_only
 from tests._repo_fixtures import _cli, _git, _proc, _set_repo_field, _tools, _trail_rows
 from tests.test_findings_ledger import WS, _board, _seed, card, run
 from tests.test_rebase_only import (
-    BRANCH, LINES, PR, REPO, _Case, edit, fixture, handoff, record_round, round_cards, used_builds, verified,
+    BRANCH, LINES, PR, REPO, _Case, edit, fixture, handoff, round_cards, used_builds, verified,
 )
 
 from factonio.repos.rebase_core import RebaseRefused  # noqa: E402
@@ -66,7 +66,9 @@ def cards() -> list[str]:
 
 
 def finish(card_id: str, head: str, **meta: Any) -> None:
+    from tests._repo_fixtures import seed_build
     done = handoff(head, **meta)
+    seed_build(WS, card_id, "u1", repository=REPO, created=1, seq=1, handoff=json.loads(done["metadata"]))
     sql("UPDATE tasks SET status = 'done' WHERE id = ?", card_id)
     sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
         "VALUES (?, 'factonio', 'completed', 1, 2, 'completed', ?)", card_id, done["metadata"])
@@ -103,18 +105,22 @@ def at_cap(fx: Any) -> str:
 def review(name: str, head: str, *, verdict: str = "pass", rigor: str = "standard", unit: str = "u1", parent: str = "",
            findings: Optional[list[Any]] = None) -> str:
     """A finished Verify round of ``unit`` recorded now; its decision id."""
-    from factonio import trail
+    from factonio import ledger
 
     later = int(time.time()) - 100 + len(cards())
-    panel = "vp_20261224T000000Z_abcdef"
+    panel = "vp_abcdef"
     stamp = f"- Verification panel: `{panel}` (rigor=`high`, vendor=`openai`, model=`m`)\n" if rigor == "high" else ""
     lanes = [card(f"{name}_c", "code", later, unit=unit, header=CHANGE + stamp),
              card(f"{name}_b", "behavior", later, unit=unit, header=CHANGE + stamp)]
-    _seed(lanes, {f"{name}_c": [run(verdict, findings or [], head_sha=head)], f"{name}_b": [run("pass", [], head_sha=head)]})
-    evidence = {"pr_number": PR, "head_sha": head, "unit": unit, "verify_code_task_id": f"{name}_c",
-                "verify_behavior_task_id": f"{name}_b", "rigor": rigor}
-    return str(trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id=parent,
-                                  result="spawned", evidence=evidence)["id"])
+    if rigor == "high":
+        lanes.insert(1, card(f"{name}_peer", "code", later, unit=unit, header=CHANGE + stamp.replace("openai", "anthropic")))
+    rid = ledger.new_id()  # No Trail copy: freshness has to compare round.opened with attempt.started.
+    for lane in lanes:
+        lane.update(repository=REPO, change=PR, round_id=rid, parents=(parent,) if parent else ())
+    reports = {lane["id"]: [run("pass", [], head_sha=head)] for lane in lanes}
+    reports[f"{name}_c"] = [run(verdict, findings or [], head_sha=head)]
+    _seed(lanes, reports)
+    return rid
 
 
 def retries() -> int:
@@ -124,13 +130,28 @@ def retries() -> int:
     return int(thread_cards(_board(), workstream=WS)["workstreams"][WS]["units"]["u1"]["retries"])
 
 
-def answer(request_id: str, choice: str, *, typed: Optional[str] = None, shown: Any = None, fx: Any = None) -> str:
-    from factonio.orchestrator.merge_only import read_limit_request, record_limit_choice
+def limit_question(identity: str) -> Any:
+    from factonio import ledger
+    from factonio.ledger.questions import questions
 
-    question = shown or read_limit_request(request_id)[0]
-    code = intent_digest(core.choice_terms(question, choice))[:INTENT_PREFIX_CHARS]
-    with mock.patch("factonio.repos._run_gh", fx.forge):
-        return record_limit_choice(question, choice, typed=code if typed is None else typed, caller=OWNER, support=SUPPORT)
+    return questions(ledger.read(WS))[identity]
+
+
+def answers(identity: str) -> list[str]:
+    from factonio import ledger
+
+    return [e.data["option"] for e in ledger.read(WS) if e.type == "decision.made" and e.cause == identity]
+
+
+def answer(request_id: str, choice: str, *, typed: Optional[str] = None, shown: Any = None, fx: Any = None,
+           caller: Caller = OWNER, note: str = "") -> str:
+    from factonio.orchestrator import decisions
+
+    question = shown or limit_question(request_id)
+    fields = (WS, request_id, choice, note, question.asked.data["digest"])
+    code = intent_digest(decisions.confirmation(*fields))[:INTENT_PREFIX_CHARS]
+    with mock.patch("factonio.repos._run_gh", fx.forge), mock.patch.object(decisions.host, "support", return_value=SUPPORT):
+        return decisions.decide(*fields, caller, typed=code if typed is None else typed)["decision_id"]
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -140,7 +161,7 @@ class TestMergeOnlyAdmission(_Case):
         self.assertRegex(res["error"], pattern)
         self.assertNotIn("task_id", res)
         self.assertNotIn("retry_limit", res)
-        self.assertEqual((_trail_rows("spawn_build"), _trail_rows("spawn_assessment"), _trail_rows("merge_only_request")),
+        self.assertEqual((_merge_rows("spawn_build"), _trail_rows("spawn_assessment"), _merge_rows("merge_only_request")),
                          ([], [], []))
 
     def test_admission_creates_one_card_on_the_existing_unit_and_change(self):
@@ -161,11 +182,11 @@ class TestMergeOnlyAdmission(_Case):
                 self.assertIn(expected, body)
             for absent in ("gh pr create", "## Findings Ledger", "Mandatory findings", "Retry decision"):
                 self.assertNotIn(absent, body)
-            [row] = _trail_rows("spawn_build")
+            [row] = _merge_rows("spawn_build")
             self.assertEqual((row["id"], row["card_id"], row["workstream"]), (res["decision_id"], res["task_id"], WS))
-            self.assertEqual({k: row["evidence"][k] for k in ("merge_only", "unit", "source_card_id", "reason", "count_used",
+            self.assertEqual({k: row["evidence"][k] for k in ("merge_only", "unit", "source_card_id", "merge_reason", "count_used",
                                                               "old_head_sha", "target_base_sha", "choice_id", "rigor_floor")},
-                             {"merge_only": True, "unit": "u1", "source_card_id": "t_b1", "reason": "semantic_conflict",
+                             {"merge_only": True, "unit": "u1", "source_card_id": "t_b1", "merge_reason": "semantic_conflict",
                               "count_used": 1, "old_head_sha": fx.head, "target_base_sha": base, "choice_id": None,
                               "rigor_floor": "standard"})
             self.assertEqual(fx.refs(), before)
@@ -182,7 +203,7 @@ class TestMergeOnlyAdmission(_Case):
         from factonio.repos import update_repo
 
         with fixture(CONFLICT) as fx:
-            update_repo(REPO, publish_policy="ask")
+            update_repo(REPO, actor="human", publish_policy="ask")
             fx.move_base(TRUNK)
             res = ask(fx)
             self.assertTrue(res["ok"], res)
@@ -198,6 +219,8 @@ class TestMergeOnlyAdmission(_Case):
                   "branch": dict(re.findall(r"`(\w+)` \(`([^`]+)`", asked)).get("branch", local)}
         names = [n for n in re.findall(r"`([a-z_]+)`", asked) if n in values]
         self.assertEqual(sorted(names), sorted(values), asked)
+        from tests._repo_fixtures import seed_build
+        seed_build(WS, card_id, "u1", repository=REPO, created=1, seq=1, handoff={**values, **over})
         sql("UPDATE tasks SET status = 'done' WHERE id = ?", card_id)
         sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
             "VALUES (?, 'factonio', 'completed', 1, 2, 'completed', ?)", card_id,
@@ -209,7 +232,7 @@ class TestMergeOnlyAdmission(_Case):
         def second(change_branch: str = BRANCH, **over: Any) -> dict[str, Any]:
             """The next eligible request after a first Build whose brief was followed, with ``over`` reported instead."""
             with on_branch(change_branch), fixture(CONFLICT) as fx:
-                update_repo(REPO, publish_policy="ask")
+                update_repo(REPO, actor="human", publish_policy="ask")
                 fx.move_base(TRUNK)
                 first = ask(fx)
                 self.assertTrue(first["ok"], first)
@@ -231,6 +254,9 @@ class TestMergeOnlyAdmission(_Case):
 
     def test_admission_of_an_ordinary_build_never_borrows_a_change_branch(self):
         with fixture(CONFLICT) as fx:
+            from tests._repo_fixtures import seed_build
+            seed_build(WS, "t_b1", "u1", repository=REPO, created=1, seq=1,
+                       handoff=dict(pr_number=PR, branch="sample/own", head_sha=fx.head))
             sql("UPDATE tasks SET branch_name = 'sample/own' WHERE id = 't_b1'")
             sql("UPDATE task_runs SET metadata = ? WHERE task_id = 't_b1'",
                 json.dumps({**json.loads(handoff(fx.head)["metadata"]), "branch": "sample/own"}))
@@ -251,7 +277,7 @@ class TestMergeOnlyAdmission(_Case):
                 res = ask(fx)
             self.assertTrue(res["ok"], res)
             self.assertEqual((res["count_used"], res["old_head_sha"], res["target_base_sha"], fx.refs()), (1, fx.head, base, before))
-            [row] = _trail_rows("spawn_build")
+            [row] = _merge_rows("spawn_build")
             self.assertEqual(row["evidence"]["change"],
                              {"forge": "gitlab", "host": "gitlab.example.com", "repo": REPO, "change_id": PR})
             self.assertEqual((len(cards()), fx.forge.calls), (2, 0))
@@ -421,7 +447,7 @@ class TestMergeOnlyAdmission(_Case):
             self.assertRegex(ask(fx, reason="formal_reproof")["error"], "different merge-only request")
             with self.assertRaisesRegex(ValueError, "belongs to a merge-only Build"):
                 spawn_build_card(REPO, WS, "t", "b", unit="u1", idempotency_key="mo-1")
-            self.assertEqual((len(cards()), len(_trail_rows("spawn_build"))), (2, 1))
+            self.assertEqual((len(cards()), len(_merge_rows("spawn_build"))), (2, 1))
         with fixture(CONFLICT) as fx:
             other = spawn_build_card(REPO, WS, "t", "b", unit="u9", idempotency_key="mo-1")["task_id"]
             fx.move_base(TRUNK)
@@ -431,10 +457,31 @@ class TestMergeOnlyAdmission(_Case):
         with fixture(CONFLICT) as fx:
             fx.move_base(TRUNK)
             heads = _git(fx.local, "for-each-ref", "refs/heads")
-            with mock.patch("factonio.orchestrator.merge_only.log_decision_once", side_effect=sqlite3.OperationalError("full")):
+            from factonio import ledger
+            with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("full")):
                 self.assertFalse(ask(fx)["ok"])
-            self.assertEqual((cards(), _trail_rows("spawn_build"), _git(fx.local, "for-each-ref", "refs/heads")),
+            self.assertEqual((cards(), _merge_rows("spawn_build"), _git(fx.local, "for-each-ref", "refs/heads")),
                              (["t_b1"], [], heads))
+
+    def test_pending_delivery_blocks_its_change_and_key_until_the_dispatcher_confirms_it(self):
+        from factonio import ledger
+        from factonio.ledger.merges import merge_history
+        from factonio.orchestrator.actions import run as confirm
+        from tests.test_restack_record import the_end_is_not_recorded
+
+        with fixture(CONFLICT) as fx:
+            fx.move_base(TRUNK)
+            with the_end_is_not_recorded():
+                self.assertFalse(ask(fx)["ok"])
+            before = cards()
+            self.assertEqual(len(before), 2)
+            self.assertEqual(merge_history(repo=REPO, change_id=PR + 1), [])
+            for key in ("mo-1", "mo-2"):
+                self.assertEqual(ask(fx, key)["blocked_by"], "state_unknown")
+            [request] = [e for e in ledger.outstanding(ledger.read(WS)) if e.data["kind"] == "build_card"]
+            confirm(request)
+            self.assertTrue(ask(fx)["replayed"])
+            self.assertEqual(cards(), before)
 
     def test_admission_with_a_lost_card_is_unknown_and_never_replaced(self):
         with fixture(CONFLICT) as fx:
@@ -445,7 +492,7 @@ class TestMergeOnlyAdmission(_Case):
                 res = ask(fx, key)
                 self.assertEqual((res["ok"], res["blocked_by"]), (False, "state_unknown"), res)
                 self.assertIn(lost, res["error"])
-            self.assertEqual((cards(), len(_trail_rows("spawn_build"))), (["t_b1"], 1))
+            self.assertEqual((cards(), len(_merge_rows("spawn_build"))), (["t_b1"], 1))
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -509,57 +556,52 @@ class TestMergeOnlyAccounting(_Case):
                                    reject_reserved=True)
             self.assertEqual(retries(), 1)
 
-    def test_accounting_charges_everything_when_the_trail_cannot_be_read(self):
-        from factonio import trail
+    def test_accounting_keeps_completed_builds_after_deletion_without_any_trail_copy(self):
+        from factonio import ledger
 
         with fixture(CONFLICT) as fx:
-            fx.move_base(TRUNK)
-            ask(fx)
-            self.assertEqual(len(trail.merge_only_card_ids()), 1)
-            with mock.patch("factonio.trail.reserved_rows.query_trail_ro", side_effect=sqlite3.OperationalError("gone")):
-                self.assertEqual(trail.merge_only_card_ids(), frozenset())
-                with self.assertRaises(sqlite3.OperationalError):
-                    trail.merge_only_card_ids(strict=True)
-            with mock.patch("factonio.trail.reserved_rows.merge_only_rows_on", side_effect=ValueError("torn")):
-                self.assertEqual(trail.merge_only_card_ids(strict=True), frozenset(), "a torn record is no failed read")
+            source = at_cap(fx)
+            first = _merge_rows("spawn_build")[0]
+            sql("DELETE FROM tasks WHERE id = ?", first["card_id"])
+            self.assertTrue(ask_first_again(fx)["replayed"])
+            denied = ask(fx, "mo-3", card_id=source)
+            self.assertEqual((denied["ok"], denied["count_used"]), (False, 2))
+            events = ledger.read(WS)
+            self.assertEqual([e.id for e in events if e.type == "decision.asked" and e.data["kind"] == "merge_only"],
+                             [denied["request_id"]])
+            self.assertEqual([e.id for e in events if e.type == "attempt.started" and e.data["kind"] == "merge_only"],
+                             [r["id"] for r in _merge_rows("spawn_build")])
+            from factonio import trail
+            self.assertEqual([r for r in trail.query_decisions(workstream=WS)
+                              if r["decision"] in ("spawn_build", "merge_only_request")], [])
 
     def test_accounting_loses_only_what_the_failed_connection_was_reading(self):
         from factonio.metrics.card_scope import read_retry_records
-        from factonio.trail import reserved_rows
+        from factonio import ledger
 
         with fixture(CONFLICT) as fx:
             fx.move_base(TRUNK)
-            admitted, opened = {ask(fx)["task_id"]}, reserved_rows.query_trail_ro
-            gone = sqlite3.OperationalError("gone")
-            for name, outcomes, want in (("neither", [None, None], (admitted, [], True)), ("reruns, read first", [gone, None], (admitted, None, False)),
-                                         ("merge-only", [None, gone], (set(), [], False)), ("both", [gone, gone], (set(), None, False))):
-                left = iter(outcomes)
-
-                def once(path: Any, left: Any = left) -> Any:
-                    failure = next(left)
-                    if failure is not None:
-                        raise failure
-                    return opened(path)
-
-                with self.subTest(name), mock.patch.object(reserved_rows, "query_trail_ro", once):
-                    got = read_retry_records()
-                    self.assertEqual((set(got.merge_only), got.reruns, got.complete), want)
+            admitted = {ask(fx)["task_id"]}
+            got = read_retry_records()
+            self.assertEqual((set(got.merge_only), got.reruns), (admitted, []))
+            with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("gone")):
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    read_retry_records()
 
     def test_accounting_keeps_the_last_repairs_corrections_for_the_next_review(self):
         from factonio.orchestrator import verify_prior
 
-        fixed = [{"finding_ids": ["t_code#1"], "status": "fixed"}]
-        tasks = [*round_cards(), card("t_b2", "build", 3)]
+        fixed = [{"finding_ids": ["t_code#1"], "scope": "handler", "proof": "regression passed"}]
+        tasks = [*round_cards(), dict(card("t_b2", "build", 3), mandatory=("t_code#1",))]
         runs = {"t_code": [run("reject", [FINDING])], "t_beh": [run("pass", [])]}
         with fixture(CONFLICT, tasks=tasks, runs=lambda head: {
                 "t_b1": [handoff(head)], **runs, "t_b2": [handoff(head, corrections=fixed)]}) as fx:
-            seen: list[str] = []
-            real = verify_prior.build_corrections
-            with mock.patch.object(verify_prior, "build_corrections", lambda cid, r: seen.append(cid) or real(cid, r)):
-                fx.move_base(TRUNK)
-                finish(ask(fx, card_id="t_b2")["task_id"], integrate(fx))
-                verify_prior.verify_round_inputs(WS, None, "u1")
-            self.assertEqual(seen, ["t_b2"])
+            fx.move_base(TRUNK)
+            merge = ask(fx, card_id="t_b2")["task_id"]
+            finish(merge, integrate(fx))
+            history = verify_prior.verify_round_inputs(WS, None, "u1")["history"]["code"]
+            self.assertIn('Build Card `t_b2`: `t_code#1`: scope "handler"; proof "regression passed"', history)
+            self.assertNotIn(merge, history)
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -571,11 +613,11 @@ class TestMergeOnlyLimit(_Case):
             res = ask(fx, "mo-3", card_id=source)
             self.assertEqual({k: res[k] for k in ("ok", "blocked_by", "count_used", "review_command")},
                              {"ok": False, "blocked_by": "merge_only_limit", "count_used": 2,
-                              "review_command": f"hermes factonio merge-only-limit {res['request_id']}"})
+                              "review_command": "hermes factonio questions"})
             # Another delivery key or reason asks nothing new.
             for key, over in (("mo-3", {}), ("mo-4", {}), ("mo-5", {"reason": "formal_reproof"})):
                 self.assertEqual(ask(fx, key, card_id=source, **over)["request_id"], res["request_id"])
-            self.assertEqual((len(_trail_rows("merge_only_request")), len(cards()), fx.refs()), (1, count, before))
+            self.assertEqual((len(_merge_rows("merge_only_request")), len(cards()), fx.refs()), (1, count, before))
             self.assertTrue(ask_first_again(fx)["replayed"])
             # A later base is another attempt.
             fx.move_base({"fourth.txt": "4\n"})
@@ -586,11 +628,12 @@ class TestMergeOnlyLimit(_Case):
 
         with fixture(CONFLICT) as fx:
             source = at_cap(fx)
-            first = min(_trail_rows("spawn_build"), key=lambda r: r["evidence"]["count_used"])
-            trail.log_decision("spawn_build", workstream="t-other", supersedes_id=first["id"], evidence={}, result="spawned")
+            first = min(_merge_rows("spawn_build"), key=lambda r: r["evidence"]["count_used"])
+            with self.assertRaises(trail.DecisionNotFoundError):
+                trail.log_decision("spawn_build", workstream="t-other", supersedes_id=first["id"], evidence={}, result="spawned")
             sql("UPDATE tasks SET status = 'archived', completed_at = 5 WHERE id = ?", first["card_id"])
             self.assertEqual(ask(fx, "mo-3", card_id=source)["count_used"], 2)
-            rows = trail.merge_only_rows()
+            rows = _merge_rows("spawn_build")
             self.assertEqual([a.workstream for a in core.of_change(core.admissions(rows), first["evidence"]["change"])], [WS, WS])
 
     def test_limit_admits_one_of_two_racing_requests_for_the_last_slot(self):
@@ -600,18 +643,18 @@ class TestMergeOnlyLimit(_Case):
             source, _ = admit(fx, "mo-1")
             fx.move_base({"second.txt": "2\n"})
             rows = merge_only._rows(WS)
-            # Judged on the same history, as two boards would: only the Trail's own transaction separates them.
+            # Judged on the same history, as two boards would: only the ledger transaction separates them.
             repo = merge_only._repo(REPO)
             requests = [core.parse_request({"repo": REPO, "workstream": WS, "idempotency_key": key, "merge_only": {
                 "change_id": PR, "card_id": source, "expected_head_sha": fx.ref(BRANCH), "expected_base_sha": fx.ref("main"),
                 "reason": "semantic_conflict"}}) for key in ("mo-a", "mo-b")]
             with mock.patch("factonio.repos._run_gh", fx.forge):
                 judged = [merge_only._eligible(repo, req, None, rows) for req in requests]
-            ids = [trail_id() for _ in requests]
-            merge_only._record(judged[0], requests[0], "t_x", ids[0], evidence_of(judged[0], requests[0]))
-            with self.assertRaisesRegex(core.MergeOnlyRefused, "admitted meanwhile"):
-                merge_only._record(judged[1], requests[1], "t_y", ids[1], evidence_of(judged[1], requests[1]))
-            self.assertEqual(len(_trail_rows("spawn_build")), 2)
+            with merge_only.kanban_spawn_lock(merge_only.resolve_kanban_db_path(None)), merge_only.plan_approval_lock():
+                merge_only._create(judged[0], requests[0], None, None, (None, None))
+                with self.assertRaisesRegex(core.MergeOnlyRefused, "admitted meanwhile"):
+                    merge_only._create(judged[1], requests[1], None, None, (None, None))
+            self.assertEqual(len(_merge_rows("spawn_build")), 2)
 
     def test_limit_serializes_threads_on_one_slot(self):
         with fixture(CONFLICT) as fx:
@@ -629,39 +672,34 @@ class TestMergeOnlyLimit(_Case):
                 for t in threads:
                     t.join()
             self.assertEqual(sorted(r["ok"] for r in results), [False, False, True], results)
-            self.assertEqual(len(_trail_rows("spawn_build")), 2)
+            self.assertEqual(len(_merge_rows("spawn_build")), 2)
 
     def test_limit_refuses_when_a_record_is_unreadable(self):
-        from factonio import trail
+        from factonio.ledger.store import ledger_path
 
         with fixture(CONFLICT) as fx:
             source, _ = admit(fx, "mo-1")
             fx.move_base({"second.txt": "2\n"})
-            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn, conn:
-                conn.execute("DROP TRIGGER IF EXISTS " + conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%UPDATE%'").fetchone()[0])
-                conn.execute("UPDATE decisions SET evidence_json = '{\"merge_only\": true' WHERE decision = 'spawn_build'")
+            identity = _merge_rows("spawn_build")[0]["id"]
+            with contextlib.closing(sqlite3.connect(ledger_path())) as conn, conn:
+                trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name='no_update'").fetchone()[0]
+                conn.execute("DROP TRIGGER no_update")
+                conn.execute("UPDATE events SET data = '{\"merge_only\": true' WHERE id=?", (identity,))
+                conn.execute(trigger)
             res = ask(fx, "mo-2", card_id=source)
             self.assertEqual((res["ok"], res["blocked_by"]), (False, "state_unknown"), res)
 
 
 def ask_first_again(fx: Any) -> dict[str, Any]:
     """The first admitted request, redelivered unchanged after the cap was reached."""
-    ev = min(_trail_rows("spawn_build"), key=lambda r: r["evidence"]["count_used"])["evidence"]
+    ev = min(_merge_rows("spawn_build"), key=lambda r: r["evidence"]["count_used"])["evidence"]
     return ask(fx, "mo-1", card_id=ev["source_card_id"], expected_head_sha=ev["old_head_sha"],
                expected_base_sha=ev["target_base_sha"])
 
 
-def trail_id() -> str:
-    from factonio.trail import new_decision_id
-
-    return new_decision_id()
-
-
-def evidence_of(found: Any, req: Any) -> dict[str, Any]:
-    from factonio.orchestrator import merge_only
-
-    return merge_only._evidence(found, req, "standard", "b", "auto", "local-only", (None, None))
+def _merge_rows(decision: str) -> list[dict[str, Any]]:
+    from factonio.ledger.merges import merge_history
+    return [r for r in merge_history() if r["decision"] == decision]
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -673,19 +711,19 @@ class TestMergeOnlyLimitGrant(_Case):
             yield fx, source, ask(fx, "mo-3", card_id=source)["request_id"]
 
     def test_limit_grant_admits_exactly_one_build_and_the_next_one_asks_again(self):
-        from factonio.orchestrator.merge_only import read_limit_request
+        from factonio.orchestrator.decisions import read_question
 
         with self.asked() as (fx, source, request_id):
-            before, shown = (len(cards()), retries()), read_limit_request(request_id)[0]
+            before, shown = (len(cards()), retries()), limit_question(request_id)
             choice_id = answer(request_id, "grant", fx=fx)
             self.assertEqual((len(cards()), retries()), before)
-            self.assertIsNone(read_limit_request(request_id)[1]["admitted_card_id"])
+            self.assertIsNone(read_question(request_id)["admitted_card_id"])
             res = ask(fx, "mo-3", card_id=source)
             self.assertEqual((res["ok"], res["count_used"], res["retry_cost"], res["reverify_required"]), (True, 3, 0, True), res)
-            [row] = [r for r in _trail_rows("spawn_build") if r["evidence"]["count_used"] == 3]
+            [row] = [r for r in _merge_rows("spawn_build") if r["evidence"]["count_used"] == 3]
             self.assertEqual((row["evidence"]["request_id"], row["evidence"]["choice_id"]), (request_id, choice_id))
-            view = read_limit_request(request_id)[1]
-            self.assertEqual((view["choice"], view["admitted_card_id"]), ("grant", res["task_id"]))
+            view = read_question(request_id)
+            self.assertEqual((view["option"], view["admitted_card_id"]), ("grant", res["task_id"]))
             self.assertTrue(ask(fx, "mo-3", card_id=source)["replayed"])
             self.assertFalse(ask(fx, "mo-again", card_id=source)["ok"])
             finish(res["task_id"], integrate(fx))
@@ -704,9 +742,9 @@ class TestMergeOnlyLimitGrant(_Case):
                 res = ask(fx, key, card_id=source)
                 self.assertEqual((res["ok"], res["request_id"]), (False, request_id))
                 self.assertIn("declined", res["error"])
-            with self.assertRaisesRegex(core.MergeOnlyRefused, "already answered: decline"):
+            with self.assertRaisesRegex(ValueError, "different answer"):
                 answer(request_id, "grant", fx=fx)
-            self.assertEqual(len(_trail_rows("merge_only_choice")), 1)
+            self.assertEqual(answers(request_id), ["decline"])
         with self.asked() as (fx, source, request_id):
             answer(request_id, "grant", fx=fx)
             self.assertIn("another request", ask(fx, "mo-3", card_id=source, reason="formal_reproof")["error"])
@@ -720,7 +758,7 @@ class TestMergeOnlyLimitGrant(_Case):
             with self.subTest(given=given), self.asked() as (fx, source, request_id):
                 if given:
                     answer(request_id, given, fx=fx)
-                _seed([card("t_same", "build", int(time.time()) + 1000)], {})
+                _seed([dict(card("t_same", "build", int(time.time()) + 1000), repository=REPO)], {})
                 finish("t_same", fx.ref(BRANCH))  # e.g. a review-thread triage that changed no code
                 asked = ask(fx, "mo-4", card_id="t_same")
                 self.assertEqual((asked["blocked_by"], asked["count_used"]), ("merge_only_limit", 2), asked)
@@ -731,7 +769,7 @@ class TestMergeOnlyLimitGrant(_Case):
                 res = ask(fx, "mo-4", card_id="t_same")
                 self.assertEqual((res["ok"], res["count_used"]), (True, 3), res)
                 self.assertFalse(ask(fx, "mo-6", card_id="t_same")["ok"])
-                self.assertEqual(len(_trail_rows("merge_only_request")), 2)
+                self.assertEqual(len(_merge_rows("merge_only_request")), 2)
 
     def test_limit_grant_works_for_a_branch_name_the_trail_redacts(self):
         with on_branch("feat/holdout-fix"), self.asked() as (fx, source, request_id):
@@ -741,7 +779,8 @@ class TestMergeOnlyLimitGrant(_Case):
             self.assertEqual((res["ok"], res["count_used"]), (True, 3), res)
 
     def test_limit_grant_question_shows_every_earlier_admission(self):
-        from factonio.orchestrator.merge_only import read_limit_request
+        from factonio.ledger.questions import bound_terms
+        from factonio.verification.decision_host import terms_digest
 
         with self.asked() as (fx, source, request_id):
             for n in (3, 4):
@@ -750,53 +789,56 @@ class TestMergeOnlyLimitGrant(_Case):
                 finish(source, integrate(fx))
                 fx.move_base({f"after{n}.txt": "x\n"})
                 request_id = ask(fx, f"mo-{n + 1}", card_id=source)["request_id"]
-            rows = sorted(_trail_rows("spawn_build"), key=lambda r: r["evidence"]["count_used"])
+            rows = sorted(_merge_rows("spawn_build"), key=lambda r: r["evidence"]["count_used"])
             history = [{"card_id": r["card_id"], "decision_id": r["id"], "choice_id": r["evidence"]["choice_id"]} for r in rows]
             self.assertEqual(([h["choice_id"] is None for h in history], history[3]["choice_id"]), ([True, True, False, False], choice))
-            shown = json.loads(_cli()("merge-only-limit", request_id, "--json")[1])
-            self.assertEqual((shown["admissions"], shown["count_used"], shown["earlier_card_ids"], shown["source_card_id"]),
+            [shown] = json.loads(_cli()("questions", "--json")[1])["questions"]
+            self.assertEqual(shown["question_id"], request_id)
+            data = limit_question(request_id).asked.data
+            terms = data["facts"]["terms"]
+            self.assertEqual((terms["history"], terms["count_used"], terms["earlier_card_ids"], terms["source_card_id"]),
                              (history, 4, [h["card_id"] for h in history[:2]], source))
-            question, view = read_limit_request(request_id)
-            text = core.render_question(view)
+            text = shown["why"]
             for n, h in enumerate(history, 1):
                 self.assertIn(f"{n}. {h['card_id']}, admitted by {h['decision_id']}", text)
             # The typed confirmation covers the shown history.
-            terms = question["evidence"]["terms"]
-            other = {**question, "evidence": {"terms": {**terms, "history": history[:3]}}}
-            self.assertNotEqual(intent_digest(core.choice_terms(question, "grant")), intent_digest(core.choice_terms(other, "grant")))
+            other = dict(data, facts=dict(data["facts"], terms=dict(terms, history=history[:3])))
+            self.assertEqual(terms_digest(bound_terms(data)), data["digest"])
+            self.assertNotEqual(terms_digest(bound_terms(other)), data["digest"])
 
     def test_limit_grant_records_nothing_for_a_wrong_confirmation_or_a_moved_change(self):
-        from factonio.orchestrator.merge_only import read_limit_request, record_limit_choice
+        from factonio.orchestrator import decisions
 
         with self.asked() as (fx, _, request_id):
-            shown = read_limit_request(request_id)[0]
-            other = intent_digest(core.choice_terms(shown, "decline"))[:INTENT_PREFIX_CHARS]
+            shown = limit_question(request_id)
+            decline = decisions.confirmation(WS, request_id, "decline", "", shown.asked.data["digest"])
+            other = intent_digest(decline)[:INTENT_PREFIX_CHARS]
             for typed in ("", "yes", other):
-                with self.subTest(typed=typed), self.assertRaisesRegex(core.MergeOnlyRefused, "does not match"):
+                with self.subTest(typed=typed), self.assertRaisesRegex(PermissionError, "Only the owner"):
                     answer(request_id, "grant", typed=typed, fx=fx)
             for caller in (Caller("cli", True, (), True), Caller("cli", False, ("AI_AGENT",), True), Caller("cli", False, (), False)):
-                with self.subTest(caller=caller), self.assertRaisesRegex(core.MergeOnlyRefused, "Nothing was recorded"):
-                    record_limit_choice(shown, "grant", typed="", caller=caller, support=SUPPORT)
+                with self.subTest(caller=caller), self.assertRaisesRegex(PermissionError, "Only the owner"):
+                    answer(request_id, "grant", caller=caller, fx=fx)
             fx.move_base({"drift.txt": "d\n"})
-            with self.assertRaisesRegex(core.MergeOnlyRefused, "Nothing was recorded"):
+            with self.assertRaisesRegex(decisions.Conflict, "Change, its base or its earlier Builds changed"):
                 answer(request_id, "grant", shown=shown, fx=fx)
-            self.assertEqual(_trail_rows("merge_only_choice"), [])
+            self.assertEqual(answers(request_id), [])
 
     def test_limit_grant_competing_answers_keep_the_first(self):
-        from factonio.orchestrator import merge_only
+        from factonio.orchestrator import decisions
 
-        with self.asked() as (_, _, request_id):
-            shown = merge_only.read_limit_request(request_id)[0]
-            merge_only._append_choice(shown, "decline")
-            with self.assertRaisesRegex(core.MergeOnlyRefused, "nothing was recorded"):
-                merge_only._append_choice(shown, "grant")
-            self.assertEqual([r["result"] for r in _trail_rows("merge_only_choice")], ["decline"])
+        with self.asked() as (fx, _, request_id):
+            shown = limit_question(request_id)
+            answer(request_id, "decline", shown=shown, fx=fx)
+            with self.assertRaisesRegex(decisions.Conflict, "different answer"):
+                answer(request_id, "grant", shown=shown, fx=fx)
+            self.assertEqual(answers(request_id), ["decline"])
 
     def test_limit_grant_is_not_conferred_by_a_forged_or_other_record(self):
         from factonio import trail
 
         with self.asked() as (fx, source, request_id):
-            for name in ("merge_only_choice", "Merge_Only_Choice", "merge_only_request"):
+            for name in ("decision.made", "Decision.Made", "merge_only_request"):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
                     trail.log_decision(name, workstream=WS, evidence={"request_id": request_id, "choice": "grant"},
                                        reject_reserved=True)
@@ -806,18 +848,23 @@ class TestMergeOnlyLimitGrant(_Case):
 
     def test_limit_grant_cli_reads_anywhere_and_refuses_a_worker_choice_before_lookup(self):
         with self.asked() as (fx, _, request_id):
-            code, out, _ = _cli()("merge-only-limit", request_id, "--json")
-            shown = json.loads(out)
-            self.assertEqual((code, shown["ok"], shown["repo"], shown["change_id"], shown["count_used"], shown["choice"],
-                              shown["admitted_card_id"], sorted(shown["choices"]), len(shown["earlier_card_ids"])),
-                             (0, True, f"github.com/{REPO}", PR, 2, None, None, ["decline", "grant"], 2))
-            self.assertEqual((shown["old_head_sha"], shown["target_base_sha"]), (fx.ref(BRANCH), fx.ref("main")))
-            for missing in ("d_000000000000", "nope"):
-                code, out, _ = _cli()("merge-only-limit", missing, "--json")
+            code, out, _ = _cli()("questions", "--json")
+            [shown] = json.loads(out)["questions"]
+            self.assertEqual((code, json.loads(out)["ok"], shown["blocks"], shown["state"], shown["question_id"],
+                              sorted(o["id"] for o in shown["options"])),
+                             (0, True, f"github.com/{REPO}#{PR}", "open", request_id, ["decline", "grant"]))
+            terms = limit_question(request_id).asked.data["facts"]["terms"]
+            self.assertEqual((terms["count_used"], len(terms["earlier_card_ids"])), (2, 2))
+            self.assertEqual((terms["old_head_sha"], terms["target_base_sha"]), (fx.ref(BRANCH), fx.ref("main")))
+            for part in ("2 merge-only Builds", *terms["earlier_card_ids"], fx.ref(BRANCH)[:12], fx.ref("main")[:12]):
+                self.assertIn(part, shown["why"])
+            self.assertFalse(any(r["evidence"]["choice_id"] for r in _merge_rows("spawn_build")))
+            for missing in ("e_000000000000", "nope"):
+                code, out, _ = _cli()("decide", missing, "--option", "grant", "--json")
                 self.assertEqual((code, json.loads(out)["ok"]), (1, False))
             with mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": "t_w"}), \
-                    mock.patch("factonio.orchestrator.merge_only.read_limit_request") as lookup:
-                code, out, _ = _cli()("merge-only-limit", request_id, "--choice", "grant", "--json")
+                    mock.patch("factonio.ledger.questions.all_questions") as lookup:
+                code, out, _ = _cli()("decide", request_id, "--option", "grant", "--json")
             self.assertEqual((code, json.loads(out)["ok"]), (1, False))
             self.assertIn("owner-only", json.loads(out)["error"])
             lookup.assert_not_called()
@@ -835,10 +882,9 @@ class TestMergeOnlyFreshness(_Case):
     @contextlib.contextmanager
     def merged(self, *, rounds: bool = True) -> Iterator[tuple[Any, str, str]]:
         """A merge-only Build that completed on a Change whose earlier head passed (``rounds``)."""
-        kw: dict[str, Any] = {"tasks": round_cards(), "runs": verified} if rounds else {}
-        with fixture({"b.txt": "b\n"}, **kw) as fx:
+        with fixture({"b.txt": "b\n"}) as fx:
             if rounds:
-                record_round(fx.head)
+                review("t_initial", fx.head, parent="t_b1")
             card_id, head = admit(fx, "mo-1")
             yield fx, card_id, head
 
@@ -882,8 +928,8 @@ class TestMergeOnlyFreshness(_Case):
             self.assertRegex(outcome.refusal, "no Verify round of its merged head")
 
     def test_freshness_starts_at_admission_and_rejects_the_old_head_and_foreign_rounds(self):
-        with fixture({"b.txt": "b\n"}, tasks=round_cards(), runs=verified) as fx:
-            record_round(fx.head)
+        with fixture({"b.txt": "b\n"}) as fx:
+            review("t_initial", fx.head, parent="t_b1")
             self.assertIsNone(self.outcome(fx).refusal)
             fx.move_base({"t.txt": "t\n"})
             card_id = ask(fx)["task_id"]
@@ -895,26 +941,22 @@ class TestMergeOnlyFreshness(_Case):
             self.assertRegex(self.outcome(fx, head=fx.head).refusal, "did not review its merged head")
         with self.merged(rounds=False) as (fx, _, head):
             review("t_f", head, unit="u2")
-            self.assertRegex(self.outcome(fx).refusal, "for another Unit")
+            self.assertRegex(self.outcome(fx).refusal, "for another Unit.*run a fresh Verify of the merged head")
 
     def test_freshness_keeps_the_units_high_rigor(self):
-        from factonio import trail
-
         with fixture({"b.txt": "b\n"}) as fx:
-            trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b1", result="spawned",
-                               evidence={"pr_number": PR, "head_sha": fx.head, "unit": "u1", "rigor": "high",
-                                         "panel_id": "vp_20261224T000000Z_abcdef"})
+            review("t_high", fx.head, rigor="high", parent="t_b1")
             first, head = admit(fx, "mo-1")
             review("t_v", head)
             self.assertRegex(self.outcome(fx).refusal, "does not prove high rigor")
             admit(fx, "mo-2", first)  # the floor outlives the standard round
-            self.assertEqual({r["evidence"]["rigor_floor"] for r in _trail_rows("spawn_build")}, {"high"})
+            self.assertEqual({r["evidence"]["rigor_floor"] for r in _merge_rows("spawn_build")}, {"high"})
 
     def test_freshness_a_later_repair_carries_the_obligation_to_its_own_head(self):
         with self.merged() as (fx, _, merged_head):
             review("t_v", merged_head, verdict="reject", findings=[FINDING])
             later = int(time.time()) + 1000
-            _seed([card("t_fix", "build", later)], {})
+            _seed([dict(card("t_fix", "build", later), repository=REPO)], {})
             head = fx.push_edit({"b.txt": "fixed\n"})
             finish("t_fix", head)
             self.assertIsNotNone(self.outcome(fx).refusal)
@@ -1000,7 +1042,7 @@ class TestMergeOnlyFreshness(_Case):
         with self.merged() as (fx, _, head):
             review("t_v", head)
             self.assertIsNone(self.outcome(fx).refusal)
-            with mock.patch("factonio.repos.merge_freshness.merge_only_rows", side_effect=sqlite3.OperationalError("gone")):
+            with mock.patch("factonio.repos.merge_freshness.merge_history", side_effect=sqlite3.OperationalError("gone")):
                 self.assertRegex(self.outcome(fx).refusal, "could not be read")
 
 
@@ -1054,21 +1096,24 @@ class TestMergeOnlyCore(unittest.TestCase):
 
         first, second = self.admitted(1), self.admitted(2)
         asked = question("d_q", [first, second])
-        self.assertEqual(core.limit_pins(asked, "grant"), {
-            "repo": "a-b", "workstream": "w-1", "unit": "u", "request_id": "d_q", "change_id": 7, "source_card_id": "t_b",
-            "head_sha": "a" * 40, "base_sha": "b" * 40, "count_used": 2, "cap": 2, "choice": "grant",
-            "terms_digest": core.choice_terms(asked, "grant").terms_digest})
-        self.assertEqual(core.limit_pins(asked, "decline")["choice"], "decline")
+        from factonio.orchestrator.merge_only import limit_facts
+        asked["evidence"]["repository"] = "a/b"
+        facts = limit_facts(asked)
+        t = facts["terms"]
+        self.assertNotIn("request_id", facts, "the decision.asked event is the request")
+        self.assertEqual((facts["slug"], t["workstream"], facts["unit"], asked["id"], t["change"]["change_id"],
+                          facts["card_id"], t["old_head_sha"], t["target_base_sha"], t["count_used"], core.CAP),
+                         ("a-b", "w-1", "u", "d_q", 7, "t_b", "a" * 40, "b" * 40, 2, 2))
+        self.assertEqual([o["id"] for o in core.merge_terms(facts)["options"]], ["grant", "decline"])
 
-        def still_open(*rows: dict[str, Any]) -> list[Any]:
-            return [q["id"] for q in core.open_questions([first, second, *rows])]
-        answered = {"id": "d_c", "decision": "merge_only_choice", "evidence": {"request_id": "d_q", "choice": "decline"}}
+        def still_open(*rows: dict[str, Any], seen: tuple[str, ...] = ()) -> list[Any]:
+            return [q["id"] for q in core.open_questions([first, second, *rows]) if q["id"] not in seen]
         other = question("d_o", [], {**self.CHANGE, "change_id": 8})
         self.assertEqual(still_open(asked), ["d_q"])
         self.assertEqual(still_open(asked, other), ["d_q", "d_o"])
-        self.assertEqual(still_open(asked, other, answered), ["d_o"])
+        self.assertEqual(still_open(asked, other, seen=("d_q",)), ["d_o"])
         self.assertEqual(still_open(asked, question("d_n", [first, second])), ["d_n"], "a newer question replaces it")
-        self.assertEqual(still_open(asked, question("d_n", [first, second]), {**answered, "evidence": {"request_id": "d_n"}}), [])
+        self.assertEqual(still_open(asked, question("d_n", [first, second]), seen=("d_n",)), [])
         self.assertEqual(still_open({**asked, "superseded_by": ["d_x"]}), [])
         self.assertEqual(still_open(asked, self.admitted(3)), [], "another Build was admitted since")
         self.assertEqual(core.open_questions([]), [])
@@ -1116,30 +1161,25 @@ class TestMergeOnlyCore(unittest.TestCase):
         terms = core.request_terms(self.CHANGE, core.parse_request(self.call()), unit="u", head_branch="h", base_branch="main",
                                    prior=prior)
         self.assertEqual((terms["count_used"], terms["earlier_card_ids"], terms["admissions"]), (2, ["t_1", "t_2"], ["d_1", "d_2"]))
-        question = {"id": "d_q", "decision": "ask", "evidence": {"terms": terms}}
-        digest = core.choice_terms(question, "grant").terms_digest
-
-        def choice(**over: Any) -> dict[str, Any]:
-            return {"id": "d_c", "decision": "chose", "evidence": {"request_id": "d_q", "choice": "grant", "terms_digest": digest, **over}}
-
-        self.assertIsNone(core.grant_problem(question, choice(), terms, prior))
-        used = core.admissions([self.admitted(3, choice_id="d_c")])
-        for name, args in {"silence": (question, None, terms, prior), "decline": (question, choice(choice="decline"), terms, prior),
-                           "digest": (question, choice(terms_digest="x"), terms, prior), "used": (question, choice(), terms, used),
-                           "terms": (question, choice(), {**terms, "reason": "formal_reproof"}, prior)}.items():
+        from factonio.verification.decision_host import terms_digest
+        facts = {"terms": terms}
+        question = {"id": "d_q", "decision": "ask", "evidence": facts}
+        digest = terms_digest(dict(core.merge_terms(facts), facts=facts))
+        choice = {"id": "e_c", "option": "grant", "digest": digest}
+        self.assertIsNone(core.grant_problem(facts, digest, choice, terms, prior))
+        used = core.admissions([self.admitted(3, choice_id="e_c")])
+        for name, args in {"silence": (None, terms, prior), "decline": (dict(choice, option="decline"), terms, prior),
+                           "digest": (dict(choice, digest="x"), terms, prior), "used": (choice, terms, used),
+                           "terms": (choice, {**terms, "reason": "formal_reproof"}, prior)}.items():
             with self.subTest(name):
-                self.assertIsNotNone(core.grant_problem(*args))
+                self.assertIsNotNone(core.grant_problem(facts, digest, *args))
         self.assertIs(core.standing_question([question], {**terms, "reason": "formal_reproof"}, "ask"), question)
         for change in ({"old_head_sha": "c" * 40}, {"target_base_sha": "c" * 40}, {"count_used": 3}, {"change": {}},
                        {"source_card_id": "t_new"}):
             self.assertIsNone(core.standing_question([question], {**terms, **change}, "ask"))
-        first = choice()
-        self.assertIs(core.answer([question, first, choice(choice="decline")], "d_q", "chose"), first)
-        self.assertIsNone(core.answer([first], "d_other", "chose"))
-        view = core.question_view(question, first, used)
-        self.assertEqual((view["choice"], view["admitted_card_id"]), ("grant", "t_3"))
-        self.assertIn("Answer: grant, used by t_3", core.render_question(view))
-        self.assertIn("Answer: grant, not used", core.render_question(core.question_view(question, first, prior)))
+        view = dict(core.merge_terms(facts), id="e_q", option="grant")
+        self.assertIn("Answer: grant, used by t_3", core.limit_context(dict(view, admitted_card_id=used[0].card_id)))
+        self.assertIn("Answer: grant, not used", core.limit_context(view))
 
     def test_accounting_leaves_out_only_admitted_cards(self):
         self.assertEqual(core.repair_cards([{"id": "a"}, {"id": "b"}], {"b"}), [{"id": "a"}])
@@ -1162,8 +1202,10 @@ class TestMergeOnlyCore(unittest.TestCase):
                  "base_branch": "main", "old_head_sha": "a" * 40, "target_base_sha": "b" * 40, "count_used": 2,
                  "earlier_card_ids": ["t_1", "t_2"], "admissions": ["d_1", "d_2"],
                  "history": [{"card_id": "t_1\nAnswer: grant", "decision_id": "d_1", "choice_id": None}]}
-        text = core.render_question(core.question_view({"id": "d_q", "evidence": {"terms": terms}}, None, []))
+        text = core.limit_context(dict(core.merge_terms({"terms": terms}), id="e_q"))
         self.assertEqual([line for line in text.splitlines() if line.startswith("Answer:")], ["Answer: not answered"])
+        self.assertIn("Head x", text)
+        self.assertIn("1. t_1", text)
 
     def test_admission_refusals_are_domain_errors(self):
         self.assertTrue(issubclass(core.MergeOnlyRefused, ValueError) and issubclass(RebaseRefused, ValueError))

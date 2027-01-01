@@ -16,13 +16,12 @@ from tests import host_probe
 from tests._env import isolated_hermes_home
 from tests._harness_fixtures import _git
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import TWO_VENDORS, _complete, _register, _tools
+from tests._repo_fixtures import TWO_VENDORS, _complete, _register, _tools, definition
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
 HEAD = "a" * 40
 DATA = ".hermes/plugin-data/factonio"
-DECISIONS, SNAPSHOTS = f"{DATA}/trail.db:decisions", f"{DATA}/trail.db:metric_snapshots"
 SUMMARIES, SUMMARIES_LOCK = f"{DATA}/summaries.db:summaries", f"{DATA}/summaries.db.lock"
 JOBS, EVENTS = "background jobs", "listener events"
 
@@ -32,8 +31,7 @@ PANEL_SCHEMA = {
         "Aggregate a rigor='high' Verification Panel's lanes (read-only from Kanban) into a fail-closed consensus: any "
         "reject -> reject, any inconclusive -> inconclusive, unfinished lanes -> pending, pass only when every lane "
         "passed, Behavior Check included, with Code Checks across >= 2 vendor families. Returns merge_allowed, "
-        "per-Verdict lanes, disagreement_summary and aggregated findings, and records terminal consensus in the "
-        "Decision Trail (trail.db)."),
+        "per-Verdict lanes, disagreement_summary and aggregated findings from the recorded round."),
     "parameters": {"type": "object", "properties": {
         "panel_id": {"type": "string", "description": "Panel id (vp_...) from factonio_spawn_verify."},
         "workstream": {"type": "string",
@@ -43,7 +41,7 @@ PANEL_SCHEMA = {
         "branch": {"type": "string", "description": "Local branch target filter (latest local-branch Verification Panel "
                                                     "when panel_id is omitted)."},
         "record": {"type": "boolean", "default": True,
-                   "description": "Record a terminal consensus as verify_panel_consensus in trail.db."}}}}
+                   "description": "Queue a summary on disagreement; false makes this a read only."}}}}
 ARENA_SCHEMA = {
     "name": "factonio_evaluate_arena",
     "description": (
@@ -69,40 +67,39 @@ ARENA_SCHEMA = {
             "description": "spawn_judge: fail closed unless the judge is from a vendor family no candidate uses."}}}}
 
 # In every expected value `<name>` stands for an id or path the fixture created (`_Case.bound`).
-CHANGE_11 = {"repo": "acme/svc", "number": 11, "change_id": 11, "url": None}
-CHANGE_12 = {"repo": "acme/svc", "number": 12, "change_id": 12, "url": None}
-BRANCH = {"repo": "acme/svc", "branch": "feat", "base_branch": "main", "head_sha": HEAD, "source": "card"}
+CHANGE_11 = {"repo": "acme/svc", "number": 11, "head_sha": HEAD}
+CHANGE_12 = {"repo": "acme/svc", "number": 12, "head_sha": HEAD}
+BRANCH = {"repo": "acme/svc", "branch": "feat", "base_branch": "main", "head_sha": HEAD}
 FINDING = {"severity": "blocking", "issue": "No auth check"}
 DISAGREEMENT = (
     "Panel lanes disagree -- pass: verify-code/anthropic (<split-a>), verify-behavior/unknown (<split-b>); reject: "
     "verify-code/openai (<split-o>). Dissenting evidence: [verify-code/openai (<split-o>)] finding: No auth check; "
     "[verify-code/openai (<split-o>)] limit: load not run.")
-UNRECORDED = {"recorded": False, "decision_id": None, "metrics_snapshot_id": None}
 
 
 def _lanes(panel: str, seq: int, verdicts: tuple[Any, Any, Any], **shared: Any) -> list[dict[str, Any]]:
     """The three lanes of one spawned panel; a rejecting one reports `FINDING` and one limit."""
-    target = "acme/svc@feat" if shared["local_target"] else f"acme/svc#{shared['pr']['number']}"
     lanes = []
+    shared["created_at"] = float(shared["created_at"])
     for offset, (key, phase, vendor, model) in enumerate((
-            ("a", "code", "anthropic", "anthropic/claude-opus-4-6"), ("o", "code", "openai", "openai/gpt-5"),
-            ("b", "behavior", "unknown", "unknown"))):
+            ("a", "code", "anthropic", "claude-opus-4-6"), ("o", "code", "openai", "gpt-5"),
+            ("b", "behavior", None, None))):
         verdict = verdicts[offset]
         lanes.append({
-            "task_id": f"<{panel}-{key}>", "title": f"[verify:{phase}] {target} [panel:{vendor}]",
-            "phase": f"verify-{phase}", "status": "done" if verdict else "ready", "verdict": verdict, "vendor": vendor,
+            "task_id": f"<{panel}-{key}>", "title": f"{phase.title()} Check",
+            "phase": f"verify-{phase}", "status": "done" if verdict else "pending", "verdict": verdict, "vendor": vendor,
             "model": model, "findings": [FINDING] if verdict == "reject" else [],
-            "disclosed_limits": ["load not run"] if verdict == "reject" else [], "seq": seq + offset, "unit": None,
-            "bucket": verdict, "complete": bool(verdict), "label": f"verify-{phase}/{vendor} (<{panel}-{key}>)",
+            "disclosed_limits": ["load not run"] if verdict == "reject" else [], "seq": seq + 2, "unit": None,
+            "bucket": verdict, "complete": bool(verdict), "label": f"verify-{phase}/{vendor or 'unknown'} (<{panel}-{key}>)",
             **shared})
     return lanes
 
 
 COMMON = {"ok": True, "workstream": "ws-p", "local_target": None, "unit": None, "lane_count": 3, "completed_count": 3,
           "vendors": ["anthropic", "openai"], "distinct_vendor_count": 2, "expected_lane_count": 3,
-          "missing_lane_ids": [], "other_panel_ids": [], **UNRECORDED}
+          "missing_lane_ids": [], "other_panel_ids": []}
 PASSED = {
-    **COMMON, "panel_id": "<passed>", "pr": CHANGE_11, "created_at": 100, "seq": 3, "consensus": "pass",
+    **COMMON, "panel_id": "<passed>", "pr": CHANGE_11, "created_at": 100.0, "seq": 3, "consensus": "pass",
     "merge_allowed": True, "reason": "all 3 lanes passed across 2 vendor families",
     "verdicts": {"pass": ["verify-code/anthropic (<passed-a>)", "verify-code/openai (<passed-o>)",
                           "verify-behavior/unknown (<passed-b>)"], "reject": [], "inconclusive": [], "pending": []},
@@ -110,7 +107,7 @@ PASSED = {
     "lanes": _lanes("passed", 1, ("pass", "pass", "pass"), workstream="ws-p", pr=CHANGE_11, local_target=None,
                     created_at=100)}
 SPLIT = {
-    **COMMON, "panel_id": "<split>", "pr": CHANGE_12, "created_at": 200, "seq": 6, "consensus": "reject",
+    **COMMON, "panel_id": "<split>", "pr": CHANGE_12, "created_at": 200.0, "seq": 6, "consensus": "reject",
     "merge_allowed": False, "reason": "1 lane(s) rejected",
     "verdicts": {"pass": ["verify-code/anthropic (<split-a>)", "verify-behavior/unknown (<split-b>)"],
                  "reject": ["verify-code/openai (<split-o>)"], "inconclusive": [], "pending": []},
@@ -122,7 +119,7 @@ SPLIT = {
     "lanes": _lanes("split", 4, ("pass", "reject", "pass"), workstream="ws-p", pr=CHANGE_12, local_target=None,
                     created_at=200)}
 PENDING = {
-    **COMMON, "panel_id": "<pending>", "workstream": "ws-l", "pr": None, "local_target": BRANCH, "created_at": 300,
+    **COMMON, "panel_id": "<pending>", "workstream": "ws-l", "pr": None, "local_target": BRANCH, "created_at": 300.0,
     "seq": 9, "consensus": "pending", "merge_allowed": False, "reason": "3 lane(s) still pending", "completed_count": 0,
     "verdicts": {"pass": [], "reject": [], "inconclusive": [], "pending": [
         "verify-code/anthropic (<pending-a>)", "verify-code/openai (<pending-o>)",
@@ -133,22 +130,28 @@ PENDING = {
 
 def _candidate(arena: str, slot: str, model: str, status: str, size: int) -> dict[str, Any]:
     return {"slot": slot, "vendor": slot[3:], "model": model, "task_id": f"<{arena}-{slot}>", "status": status,
-            "artifact": {"path": f"<runs>/ws-a/arena/<{arena}>/candidates/{slot}/spec.md", "exists": size > 0,
+            "artifact": {"path": f"<runs>/ws-a/arena/<{arena}>/candidates/{slot}/definition.json", "exists": size > 0,
                          "size_bytes": size},
             "artifact_ready": size > 0, "holdout_files": 0}
 
 
 ARENA = {"ok": True, "workstream": "ws-a", "repo": "acme/svc", "target": "define", "synthesized": False,
          "canonical_artifact_exists": False,
-         "canonical_artifact": {"path": "<runs>/ws-a/spec.md", "exists": False, "size_bytes": 0},
+         "canonical_artifact": {"path": "<runs>/ws-a/definition.json", "exists": False, "size_bytes": 0},
          "spawned_judge": False}
+CANDIDATE = json.dumps(definition("retry")).encode()
 JUDGING = {
     **ARENA, "arena_id": "<judged>", "status": "judging", "ready_for_synthesis": True, "advisories": [],
-    "candidates": [_candidate("judged", "c1-anthropic", "anthropic/claude-opus-4-6", "done", 7),
-                   _candidate("judged", "c2-openai", "openai/gpt-5", "done", 7)],
+    "candidates": [_candidate("judged", "c1-anthropic", "anthropic/claude-opus-4-6", "done", len(CANDIDATE)),
+                   _candidate("judged", "c2-openai", "openai/gpt-5", "done", len(CANDIDATE))],
     "judge": {"task_id": "<judge>", "status": "ready", "vendor": "google", "model": "google/gemini-2.5-pro",
               "cross_vendor": True},
     "manifest_path": "<runs>/ws-a/arena/<judged>/manifest.json"}
+MISSING_DEFINITION = {
+    **JUDGING, "status": "needs_attention", "ready_for_synthesis": False,
+    "candidates": [JUDGING["candidates"][0], _candidate("judged", "c2-openai", "openai/gpt-5", "done", 0)],
+    "advisories": ["Candidate c2-openai is done but its artifact "
+                   "<runs>/ws-a/arena/<judged>/candidates/c2-openai/definition.json is missing or empty."]}
 UNJUDGED = {
     **ARENA, "arena_id": "<open>", "status": "needs_attention", "ready_for_synthesis": False, "judge": None,
     "candidates": [_candidate("open", "c1-anthropic", "anthropic/claude-opus-4-6", "failed", 0),
@@ -249,14 +252,21 @@ class TestPanel(_Case):
         self._panel("passed", 100, "ws-p", 11)
         self._panel("split", 200, "ws-p", 12)
         self._panel("pending", 300, "ws-l", None, branch="feat", base_branch="main", head_sha=HEAD)
+        from tests._repo_fixtures import seed_check
         for lane in ("passed-a", "passed-o", "passed-b", "split-a", "split-b"):
+            seed_check("ws-p", self.names[lane], "pass")
             _complete(self.names[lane], "pass")
+        seed_check("ws-p", self.names["split-o"], "reject", findings=[FINDING], disclosed_limits=["load not run"])
         _complete(self.names["split-o"], "reject", findings=[FINDING], disclosed_limits=["load not run"])
 
     def _panel(self, name: str, created_at: int, workstream: str, change: Any, **target: Any) -> None:
         from factonio.orchestrator import spawn_verification_pair
 
-        spawned = spawn_verification_pair("acme/svc", workstream, change, rigor="high", panel_models=TWO_VENDORS, **target)
+        from datetime import datetime, timezone
+        from factonio.foundation.vocabulary import iso
+        at = iso(datetime.fromtimestamp(created_at, timezone.utc))
+        with mock.patch("factonio.ledger.store.now_iso", return_value=at):
+            spawned = spawn_verification_pair("acme/svc", workstream, change, rigor="high", panel_models=TWO_VENDORS, **target)
         self.names[name] = spawned["panel"]["panel_id"]
         for key, card in zip("aob", spawned["spawned_cards"], strict=True):
             self.names[f"{name}-{key}"] = card
@@ -286,37 +296,22 @@ class TestPanel(_Case):
         self.same(silent[0], SPLIT)
         self.assertEqual(silent[1], {})
         reply, added = self.call(self.bound({"panel_id": "<split>"}))
-        self.assertEqual(set(added), {DECISIONS, SNAPSHOTS, SUMMARIES, SUMMARIES_LOCK, JOBS})
-        (decision,), (snapshot,), (summary,) = added[DECISIONS], added[SNAPSHOTS], added[SUMMARIES]
-        self.same(reply, {**SPLIT, "recorded": True, "decision_id": decision["id"],
-                          "metrics_snapshot_id": snapshot["id"]})
-        self._recorded(decision, snapshot)
+        self.assertEqual(set(added), {SUMMARIES, SUMMARIES_LOCK, JOBS})
+        (summary,) = added[SUMMARIES]
+        self.same(reply, SPLIT)
+        self._computed()
         self._queued(summary)
         self.assertEqual(added[JOBS], 1)
         for args in ({}, {"record": True}, {"record": "false"}):  # native reads any truthy value as true
             with self.subTest(again=args):
                 reply, added = self.call(self.bound({"panel_id": "<split>", **args}))
-                self.same(reply, {**SPLIT, "decision_id": decision["id"]})
+                self.same(reply, SPLIT)
                 self.assertEqual(added, {JOBS: 1})
         self.assertEqual(self.call(self.bound({"panel_id": "<split>", "record": False})), silent)
 
-    def _recorded(self, decision: dict[str, Any], snapshot: dict[str, Any]) -> None:
-        lanes = [{key: lane[key] for key in ("task_id", "phase", "vendor", "model", "status", "verdict")}
-                 for lane in SPLIT["lanes"]]
-        fingerprint = sorted(self.bound([["<split-a>", "pass"], ["<split-o>", "reject"], ["<split-b>", "pass"]]))
-        self.same({**decision, "evidence_json": json.loads(decision["evidence_json"])}, {
-            "id": decision["id"], "ts": decision["ts"], "workstream": "ws-p", "repo_slug": "acme-svc", "phase": "verify",
-            "card_id": "", "actor": "orchestrator", "decision": "verify_panel_consensus", "why": DISAGREEMENT,
-            "result": "reject", "supersedes_id": None, "evidence_json": {
-                "panel_id": "<split>", "pr_number": 12, "vendors": ["anthropic", "openai"], "lanes": lanes,
-                "lane_fingerprint": fingerprint, "merge_allowed": False, "has_disagreement": True,
-                "disagreement_summary": DISAGREEMENT}})
-        payload = json.loads(snapshot["payload_json"])
-        self.assertEqual([snapshot[key] for key in ("source", "range_key", "repo_slug", "workstream")],
-                         ["panel_consensus", "all", "acme-svc", "ws-p"])
-        self.same(payload["extra"], {"panel_id": "<split>", "consensus": "reject", "pr_number": 12, "branch": None,
-                                     "has_disagreement": True, "decision_id": decision["id"]})
-        self.same(payload["metrics"]["verification_panels"],
+    def _computed(self) -> None:
+        from factonio.metrics import compute_metrics
+        self.same(compute_metrics(self.home / "kanban.db", range_key="all")["verification_panels"],
                   {"total": 3, "pass": 1, "reject": 1, "inconclusive": 0, "pending": 1, "disagreements": 1})
 
     def _queued(self, summary: dict[str, Any]) -> None:
@@ -327,10 +322,9 @@ class TestPanel(_Case):
             "vendors": ["anthropic", "openai"], "pr_number": 12, "branch": None}})
 
     def test_pin_panel_default_record_follows_the_consensus(self) -> None:
-        reply, added = self.call({"change_id": 11})  # agreed: recorded, with nothing to summarize
-        self.assertEqual(set(added), {DECISIONS, SNAPSHOTS})
-        self.same(reply, {**PASSED, "recorded": True, "decision_id": added[DECISIONS][0]["id"],
-                          "metrics_snapshot_id": added[SNAPSHOTS][0]["id"]})
+        reply, added = self.call({"change_id": 11})
+        self.assertEqual(added, {})
+        self.same(reply, PASSED)
         reply, added = self.call({"branch": "feat"})  # unfinished: nothing to record
         self.same(reply, PENDING)
         self.assertEqual(added, {})
@@ -369,7 +363,7 @@ class TestArena(_Case):
         self._arena("judged", 100, auto_judge=True)
         self._arena("open", 200, auto_judge=False)
         for slot in ("c1-anthropic", "c2-openai"):
-            (self._dir("judged") / "candidates" / slot / "spec.md").write_text("# Spec\n", encoding="utf-8")
+            (self._dir("judged") / "candidates" / slot / "definition.json").write_bytes(CANDIDATE)
             _complete(self.names[f"judged-{slot}"], None)
         self.sql("UPDATE tasks SET status = 'failed' WHERE id = ?", self.names["open-c1-anthropic"])
         from factonio.arena.arena import add_evaluate_listener
@@ -432,6 +426,15 @@ class TestArena(_Case):
         reply, added = self.call(self.bound({"arena_id": "<judged>"}))
         self.same(reply, JUDGING)
         self.same(added, {EVENTS: [_event(JUDGING, 100)]})
+
+    def test_pin_arena_only_names_the_done_candidate_without_a_definition(self) -> None:
+        args = self.bound({"arena_id": "<judged>"})
+        folder = self._dir("judged") / "candidates" / "c2-openai"
+        (folder / "definition.json").unlink()
+        reply, _ = self.call(args)
+        self.same(reply, MISSING_DEFINITION)
+        (folder / "definition.json").write_bytes(CANDIDATE)
+        self.same(self.call(args)[0], JUDGING)
 
     def test_pin_arena_errors_answer_whole_and_notify_nobody(self) -> None:
         broken = self._dir("open").with_name("ar_00000000ff") / "manifest.json"

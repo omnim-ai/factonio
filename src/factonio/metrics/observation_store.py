@@ -1,7 +1,7 @@
 """`observations.db` I/O shell: owner-private worker model-call measurements (rules in `metrics/observation.py`).
 
 Lives at `<root HERMES_HOME>/plugin-data/factonio/observations.db` (file ``0600``, never opened through a symlink),
-independent of `kanban.db`, `trail.db`, session logs and OTLP. Only the bounded observation writer
+independent of the board, ledger, session logs and OTLP. Only the bounded observation writer
 (`metrics/worker_observation.py`) writes, with short lock budgets and no retries: each `record_calls` is one
 ``BEGIN IMMEDIATE`` transaction on the WAL database that inserts distinct calls idempotently (``PRIMARY KEY (run_key,
 request_digest)``), folds them into the compact ``runs`` summary, counts each lost request once unless it is (or

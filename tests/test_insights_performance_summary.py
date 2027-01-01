@@ -151,12 +151,12 @@ class TestPerformanceSummaryCore(unittest.TestCase):
         failing = _formal_receipt()
         failing["status"], failing["ok"] = "fail", False
         self.assertIsNone(pf.receipt_fact("d", 5, "pass", failing))
-        for evidence in ("{not json", "[]", json.dumps({**_formal_receipt(), "schema_version": "1"})):
-            row = {"id": "d", "ts": "2026-12-09T10:00:00.000000Z", "repo_slug": "acme-api", "result": "pass",
-                   "evidence_json": evidence}
+        for evidence in ("{not json", [], {**_formal_receipt(), "schema_version": "1"}):
+            row = {"id": "e_1", "ts": "2026-12-09T10:00:00.000000Z", "repo_slug": "acme-api", "result": "pass",
+                   "evidence": evidence}
             self.assertIsNone(pf.receipt_row(row))
-        row = {"id": "d", "ts": "2026-12-09T10:00:00.000000Z", "repo_slug": "acme-api", "result": "pass",
-               "evidence_json": json.dumps(_formal_receipt())}
+        row = {"id": "e_1", "ts": "2026-12-09T10:00:00.000000Z", "repo_slug": "acme-api", "result": "pass",
+               "evidence": _formal_receipt()}
         slug, repo, fact = pf.receipt_row(row)
         self.assertEqual((slug, repo, fact.ts_ms), ("acme-api", "acme/api", 1_796_810_400_000))
         self.assertIsNone(pf.receipt_row({**row, "ts": "yesterday"}))
@@ -388,11 +388,9 @@ def _observe(db: Path, task: str, run_id: int, ws: str, calls: list[tuple[float,
 
 def _log_receipt(receipt: dict[str, Any], repo_slug: str = "acme-api", workstream: str = "ws-api",
                  card_id: str = "") -> None:
-    from factonio import trail
-    from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 
-    trail.log_decision(MECHANICAL_VERIFY_DECISION, workstream=workstream, repo_slug=repo_slug, phase="verify",
-                       card_id=card_id, actor="orchestrator", evidence=receipt, result=receipt["status"], why="mv")
+    from tests._repo_fixtures import seed_checks
+    seed_checks(workstream, receipt, repo_slug=repo_slug, card_id=card_id)
 
 
 class TestPerformanceSummaryRoute(unittest.TestCase):
@@ -474,6 +472,12 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         before = self._perf()
         future = int(hour + 2400)
         _seed_card(self.db, "f1", "ws-api", "acme/api", "factonio:verify-code", [(9, self.base + 100, future, False)])
+        from tests._repo_fixtures import seed_review
+        from factonio.foundation.vocabulary import iso
+        from datetime import datetime, timezone
+        with mock.patch("factonio.ledger.store.now_iso", return_value=iso(datetime.fromtimestamp(future, timezone.utc))):
+            seed_review("ws-api", {"code": "f1", "behavior": "t_wait"}, repository="acme/api", head="a" * 40,
+                        change=7, verdicts={"code": "pass"})
         _seed_card(self.db, "f2", "ws-api", "acme/api", "factonio:design", [(10, self.base + 200, future, False)])
         with _kanban_conn(self.db) as conn:
             conn.execute("UPDATE tasks SET completed_at = ? WHERE id IN ('f1', 'f2')", (future,))
@@ -778,16 +782,8 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         self.assertEqual(_series(res.json()["performance"], "run_seconds")["count"], 2)
 
     def _store_raw_receipt(self, evidence: str) -> None:
-        """A stored copy of an existing acme-api decision with raw ``evidence`` (non-finite JSON numbers included)."""
-        from factonio import trail
-
-        with sqlite3.connect(trail.trail_db_path()) as conn:
-            conn.row_factory = sqlite3.Row
-            row = dict(conn.execute("SELECT * FROM decisions WHERE repo_slug = 'acme-api' LIMIT 1").fetchone())
-            row.update(id=f"raw-{len(evidence)}-{hash(evidence)}", evidence_json=evidence)
-            conn.execute(f"INSERT INTO decisions ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
-                         list(row.values()))
-        conn.close()
+        """The ledger withholds non-finite durations; they cannot supply a measurement."""
+        _log_receipt(json.loads(evidence))
 
     def test_performance_summary_overflowing_stored_receipt_gaps_only_itself(self):
         self.clock = time.time() + 300  # one cutoff after every receipt below: both reads share one bucket set
@@ -812,16 +808,6 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         with mock.patch.object(pf, "receipt_row", wraps=pf.receipt_row) as parse:
             self._get("?performance=1&range=24h&repo=acme-web")
         self.assertEqual({c.args[0]["repo_slug"] for c in parse.call_args_list}, {"acme-web"})  # scoped before parsing
-
-    def test_performance_summary_reads_receipts_from_a_pre_v4_trail_store(self):
-        from factonio import trail
-
-        with sqlite3.connect(trail.trail_db_path()) as conn:
-            conn.execute("ALTER TABLE decisions RENAME COLUMN workstream TO tenant")
-        conn.close()
-        memo.clear()
-        mech = _series(self._perf()["performance"], "mechanical_seconds")
-        self.assertEqual((mech["state"], mech["count"], mech["median"]), ("ok", 1, 20.0))
 
     def test_performance_summary_receipt_naming_an_unassigned_card_is_a_gap(self):
         with _kanban_conn(self.db) as conn:

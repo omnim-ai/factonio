@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 from ..config.config import kanban_spawn_lock
 from ..foundation.store_kanban import BoardUnavailable, holds_spawn_lock, resolve_kanban_db_path
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
-from .specialist_gate import review_applies
+from ..verification.rounds import review_applies
 
 Review = dict[str, Any]
 
@@ -21,7 +21,7 @@ Review = dict[str, Any]
 def _evidence(review: Mapping[str, Any]) -> tuple[Any, ...]:
     """What a clearance stands on: the state, the round and its required attempts (`rounds.review_generation`, which
     no advisory replacement changes)."""
-    return review["state"], (review.get("round") or {}).get("id"), review.get("generation")
+    return review["state"], (review.get("round") or {}).get("id"), review.get("generation"), review.get("others")
 
 
 class SpecialistClearance:
@@ -60,6 +60,10 @@ class SpecialistClearance:
         self.review = now
         if now["state"] not in SPECIALIST_CLEAR_STATES:
             return f"the specialist review no longer clears this write: {now['reason']}"
-        if before is None or _evidence(now) != _evidence(before):
-            return "the required specialist evidence changed after this write was authorized; try again on the current one"
-        return None
+        return changed_review(before, now)
+
+
+def changed_review(before: Optional[Review], now: Review) -> Optional[str]:
+    if before is None or _evidence(now) != _evidence(before):
+        return "the required specialist evidence changed after this write was authorized; try again on the current one"
+    return None

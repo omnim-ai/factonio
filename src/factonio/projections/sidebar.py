@@ -26,7 +26,6 @@ from ..metrics.workstream_summary.holds import round_checks
 from ..metrics.workstream_summary.units import CountersignIndex, countersigned_rounds, verify_panel_hold
 from ..trail.change_diff import normalize_diff
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
-from ..verification.retry_assessment import parse_retry_decision_stamp
 from ..verification.retry_charges import unit_reruns
 from .retry_limit import assessments_after
 from .served import served_text
@@ -149,7 +148,7 @@ def _amended(view: Optional[Row], build: Optional[Card], facts: WorkstreamFacts)
     if detail is None or detail["state"] != "amendment" and not (detail["state"] == "build_allowed" and detail["amendment"]):
         return False
     decision = detail["decision"] or {}
-    if any(parse_retry_decision_stamp(t.get("body")) == decision.get("id") for t in (facts.retry.tasks if facts.retry else ())):
+    if any(t.get("decision_id") == decision.get("id") for t in (facts.retry.tasks if facts.retry else ())):
         return False
     decided, built = decision.get("decided_ms"), epoch_ms(build.get("created_at")) if build else None
     return decided is None or built is None or built < decided or build is not None and str(build.get("id")) in facts.retries.merge_only
@@ -279,7 +278,6 @@ def _served_stage(stage: Row) -> dict[str, Any]:
 class _Strip(NamedTuple):
     before: int  # rounds an earlier budget paid for
     rounds: list[list[str]]  # the Unit's own, oldest first: the status of each assessment that followed it
-    known: bool  # whether their number is known
     assessing: bool  # nothing happened since the newest assessment
 
 
@@ -311,14 +309,14 @@ def _laid_out(unit: UnitInput, plan: Sequence[RoundPlan], scope: _Scope) -> _Str
     slug = unit_slug(scope.cards.get(builds[-1][2], {})) if builds else next((s for c in row["cards"] if (s := unit_slug(c))), None)
     reruns = unit_reruns(facts.retries, facts.workstream, slug)
     charges = [_charge(at[2], scope, counted) for at in builds[1:]]
-    owed = unit.history.used - len(reruns or ()) - sum(c or 0 for c in charges)  # what the Cards on the board do not show
+    owed = unit.history.used - len(reruns) - sum(c or 0 for c in charges)  # what the Cards on the board do not show
     events: list[tuple[Chrono, Optional[str]]] = []  # what opened a round (``None``) or the status of an assessment
     for at, charge in zip(builds[1:], charges, strict=True):
         if charge is None:
             charge, owed = (1, owed - 1) if owed > 0 else (0, owed)
         if charge:
             events.append((at, None))
-    for rerun in reruns or ():  # a deleted Card leaves only the second its rerun was recorded in
+    for rerun in reruns:  # a deleted Card leaves only the second its rerun was recorded in
         cid = str(rerun.get("card_id"))
         events.append((scope.order.get(cid, (float(int(ts_seconds(rerun.get("ts")) or 0)), math.inf, cid)), None))
     events += [(scope.order[cid], status) for at in builds for cid, status in scope.assessments.get(at[2], ())]
@@ -330,7 +328,14 @@ def _laid_out(unit: UnitInput, plan: Sequence[RoundPlan], scope: _Scope) -> _Str
         else:
             rounds[-1].append(assessed)
     assessing = bool(rounds[-1]) and (_lead(unit, scope).detail["change"] or {}).get("state") not in _SETTLED
-    return _Strip(before, rounds, reruns is not None, assessing and max(map(chrono_key, plan[-1].cards)) < events[-1][0])
+    if assessing:
+        # The ledger dates reviews to the microsecond, the board dates assessments to the second.
+        # Within that second use the board's insertion order, not the extra digits of the review time.
+        # A missing Card cannot prove that anything started later in that second.
+        assessed_at, position, _ = events[-1][0]
+        assessing = not any(int(at) > assessed_at or (int(at) == assessed_at and position < seq < math.inf)
+                            for at, seq, _ in map(chrono_key, plan[-1].cards))
+    return _Strip(before, rounds, assessing)
 
 
 def _current_result(unit: UnitInput, stages: Sequence[Row], items: Sequence[Row], now: _Current) -> str:
@@ -354,9 +359,7 @@ def _current_result(unit: UnitInput, stages: Sequence[Row], items: Sequence[Row]
     return UNKNOWN if unread and mark in ("pass", "warn") or change in _SETTLED and mark in ("pending", "running") else mark
 
 
-def _label(count: Optional[int], allowed: Optional[int], live: bool, assessment: Optional[str]) -> str:
-    if count is None:
-        return "Rounds unknown"
+def _label(count: int, allowed: Optional[int], live: bool, assessment: Optional[str]) -> str:
     rounds = f"{count} round{'' if count == 1 else 's'}"
     limit = "" if allowed is None else f" - limit {allowed}"
     if not live:
@@ -372,7 +375,7 @@ def _last_result(unit: UnitInput, scope: _Scope) -> str:
 
 def _rounds(unit: UnitInput, plan: Sequence[RoundPlan], stages: Sequence[Row], items: Sequence[Row], now: _Current,
             scope: _Scope) -> dict[str, Any]:
-    before, laid, known, assessing = _laid_out(unit, plan, scope)
+    before, laid, assessing = _laid_out(unit, plan, scope)
     live = (unit.detail["change"] or {}).get("state") not in _SETTLED
     boxes: list[dict[str, Any]] = []
     lead = _lead(unit, scope)
@@ -383,12 +386,12 @@ def _rounds(unit: UnitInput, plan: Sequence[RoundPlan], stages: Sequence[Row], i
         boxes += [{"kind": "assessment", "index": index, "result": status, "current": False} for status in assessed]
     if assessing:
         boxes[-1]["current"] = True
-    allowed, count = scope.allowed, len(laid) if known else None
+    allowed, count = scope.allowed, len(laid)
     label = _label(count, allowed, live, boxes[-1]["result"] if assessing else None)
     said = [(_ROUND_WORDS if b["kind"] == "round" else _ASSESSMENT_WORDS).get(b["result"], "result unknown")
             for b in [*[{"kind": "round", "result": None}] * before, *boxes]]
     hidden = len(boxes) - KEPT_BOXES if len(boxes) > SHOWN_BOXES else 0
-    left = max(0, allowed - count) if live and allowed is not None and count is not None else 0
+    left = max(0, allowed - count) if live and allowed is not None else 0
     return {"current": count, "allowed": allowed, "label": label, "description": f"{label}. {', '.join(said)}",
             "hidden": hidden + before, "boxes": boxes[hidden:] + [
                 {"kind": "remaining", "index": len(laid) + n, "result": None, "current": False} for n in range(1, left + 1)]}

@@ -25,10 +25,10 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 FACADES = ("harness", "metrics", "orchestrator", "repos", "summaries", "trail")
 # Discovery may load these packages, and of the others only these modules.
-EAGER_PACKAGES = ("config.", "entrypoints.", "foundation.", "summaries.", "trail.", "metrics.workstream_summary.")
+EAGER_PACKAGES = ("config.", "entrypoints.", "foundation.", "ledger.", "summaries.", "trail.", "metrics.workstream_summary.")
 EAGER_MODULES = {
     "arena", "evals", "evals.eval_args", "harness", "metrics", "metrics.observation", "metrics.observation_store",
-    "metrics.worker_observation", "orchestrator", "repos", "repos.specialist_results", "repos.worktree_hooks", "runtime", "runtime.otlp_sinks",
+    "metrics.worker_observation", "orchestrator", "repos", "repos.worktree_hooks", "runtime", "runtime.otlp_sinks",
     "runtime.summary_hooks", "verification", "verification.decision_host", "verification.land_gate",
     "verification.panel_parts", "verification.panel_parts.stamps",
     # The `kanban_block` handoff check lets the call through when it cannot read, so it never waits for an import.
@@ -162,8 +162,7 @@ for force in (False, False, True, True):
     runs.append(inventory(m))
 out["same"] = all(r == runs[0] for r in runs); out["size"] = len(runs[0])
 b = sys.modules[NS + ".foundation.host_bindings"]
-out["listeners"] = [len(b.ARENA_SPAWN_LISTENERS), len(b.ARENA_EVALUATE_LISTENERS),
-                    len(sys.modules[NS + ".trail.decisions"]._WRITTEN_LISTENERS)]
+out["listeners"] = [len(b.ARENA_SPAWN_LISTENERS), len(b.ARENA_EVALUATE_LISTENERS)]
 out["land"] = gate(m, "factonio_land_change", {"repo": "acme/x"})
 out["tool"] = call("factonio_change_gate", {"repo": "acme/x"})
 import importlib
@@ -172,7 +171,7 @@ out["wired"] = [arena._SPAWN_LISTENERS is b.ARENA_SPAWN_LISTENERS, arena._EVALUA
 ''')
         self.assertTrue(out["same"])
         self.assertGreater(out["size"], 50)
-        self.assertEqual((out["listeners"], out["wired"]), ([1, 1, 1], [True, True]))
+        self.assertEqual((out["listeners"], out["wired"]), ([1, 1], [True, True]))
         self.assertTrue(out["land"][0].startswith("block BLOCKED: factonio_land_change"), out["land"])
         self.assertEqual(out["tool"], {"ok": False, "error": "pass change_id or stack_change_ids"})
 
@@ -223,10 +222,8 @@ m = load(); fail_import({broken!r}); out["gate"] = gate(m, {tool!r}, {args!r})
 m = load()
 tools = sys.modules[NS + ".entrypoints.agent_tools"]
 fail_import("orchestrator.retry_limit"); fail_import("orchestrator.define_guardrails")
-out["owner"] = gate(m, "factonio_record_retry_decision", {})
 out["complete"] = tools.completion_directive(None, "kanban_complete", {"summary": "done"})
 ''', HERMES_KANBAN_TASK="t_w")
-        self.assertIn("policy gate failed closed: broken install", out["owner"][0])
         self.assertEqual(out["complete"]["action"], "block")
         self.assertIn("gate failed closed: broken install", out["complete"]["message"])
 
@@ -320,7 +317,9 @@ class TestLazyFacades(unittest.TestCase):
         with self.assertRaisesRegex(AttributeError, "has no attribute 'nope'"):
             _ = trail.nope
         self.assertFalse(hasattr(trail, "__path_hooks__"))
-        self.assertIs(trail.store, sys.modules["factonio.trail.store"])
+        from factonio.trail import decisions
+        self.assertIs(trail.decisions, sys.modules["factonio.trail.decisions"])
+        self.assertIs(trail.query_decisions, decisions.query_decisions)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "path", [tmp, *sys.path]):
             pkg = Path(tmp) / "lazy_probe"
             pkg.mkdir()
@@ -384,7 +383,10 @@ from hermes_cli.kanban_db_connect import connect_closing
 from hermes_cli.plugins import PluginManager
 
 with connect_closing() as conn:
-    card = kb.create_task(conn, title="[assess] Check", assignee="factonio", skills=["factonio:assess"])
+    stream = 'revision-' + sys.argv[1]
+    body = (f"- Repository: `acme/api`\\n- Workstream: `{stream}`\\n- Unit: `u1`\\n"
+            "- Previous Build Card: `t_first` (first)\\n- Previous Build Card: `t_retry` (retry)\\n")
+    card = kb.create_task(conn, title="[assess] Check", assignee="factonio", tenant=stream, body=body, skills=["factonio:assess"])
     claim = kb.claim_task(conn, card)
     os.environ.update(HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(claim.current_run_id))
 manager = PluginManager()
@@ -396,6 +398,10 @@ def check(call_id, tool, **args):
     return manager.invoke_hook("pre_tool_call", tool_name=tool, args=args, tool_call_id=call_id)
 
 first = check("read", "read_file", path="notes.md")
+[ledger] = [m for name, m in sys.modules.items() if name.endswith(".src.factonio.ledger")]
+ledger.append(stream, lambda events: [ledger.New("observation.recorded", "system", dict(
+    kind="assessment_assigned", card_id=card, repository="acme/api", unit="u1",
+    builds=["t_first", "t_retry"], open_ids=[], repeated=[]), cause=events[-1].id)])
 if sys.argv[1] == "advance":
     # Model a compatible pair of changes, not a broken installation. Only B supplies and consumes the new name.
     package = Path("checkout/src/factonio")
@@ -424,7 +430,14 @@ print(json.dumps([first, completion, refusal]))
             env.update(HOME=str(home), HERMES_HOME=str(profile),
                        HERMES_KANBAN_DB=str(profile / "kanban.db"), HERMES_DISABLE_LAZY_INSTALLS="1")
             results = {}
+            from tests._repo_fixtures import seed_build, seed_mode
             for mode in ("advance", "fresh"):
+                # Seed outside the worker so the first import still comes from real plugin discovery.
+                with mock.patch.dict(os.environ, env, clear=True):
+                    stream = "revision-" + mode
+                    seed_mode(stream, "feature", "t_define")
+                    for i, cid in enumerate(("t_first", "t_retry"), 1):
+                        seed_build(stream, cid, "u1", repository="acme/api", created=i, seq=i, handoff={})
                 proc = subprocess.run([sys.executable, "-B", "-c", worker, mode], cwd=home, env=env,
                                       text=True, capture_output=True, timeout=120)
                 self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
@@ -455,16 +468,12 @@ with connect_closing() as conn:
     out.update(HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(kb.claim_task(conn, card).current_run_id),
                HERMES_TENANT="acme-ws")
 load()
-from importlib import import_module as m
-trail = NS + ".trail"
-m(trail + ".store").connect(create=True).close()
-m(trail).record_transition("start_workstream", workstream="acme-ws", phase="build", why="seed", result="spawned")
 '''
     WORKER = f'''
 import importlib, subprocess
 from pathlib import Path
 PACKAGE, REVISION_B = Path.home() / "checkout/src/factonio", {REVISION_B!r}
-REPORT = dict(verdict="pass", findings=[], coverage=dict(checked=[], unchecked=[]), deferred_criteria=None)
+REPORT = dict(verdict="pass", head_sha="a" * 40, findings=[], coverage=dict(checked=["all"], unchecked=[]), deferred_criteria=None)
 OWNER = """
 from hermes_cli import plugins
 plugins.discover_plugins()
@@ -503,7 +512,13 @@ def has_b_module():
         (home / ".hermes" / "plugins").mkdir(parents=True)
         (home / ".hermes" / "plugins" / "factonio").symlink_to(home / "checkout")
         (home / ".hermes" / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
-        return home, run_fresh(self.CLAIM, home=home, cold=True)
+        from tests._env import init_ledger_store
+        from tests._repo_fixtures import seed_review
+        with mock.patch.dict(os.environ, HERMES_HOME=str(home / ".hermes"), HERMES_KANBAN_DB=str(home / ".hermes/kanban.db")):
+            init_ledger_store(absent=True)
+            env = run_fresh(self.CLAIM, home=home, cold=True)
+            seed_review("acme-ws", dict(code="t_c", behavior=env["HERMES_KANBAN_TASK"]), repository="acme/x", change=1, head="a" * 40)
+        return home, env
 
     def test_cold_worker_gates(self) -> None:
         with self.subTest("updated right after registration, before any call"):

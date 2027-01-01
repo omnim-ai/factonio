@@ -1,46 +1,28 @@
-"""Read-only trail facts of the one Workstream closure rule (`metrics.workstream_closure.workstream_closure`)."""
+"""Closure marks from the same ledger snapshot as delivery; no clock comparisons."""
 
 from __future__ import annotations
 
-import json
-import sqlite3
-from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping
 
-from .audit import read_rows_ro, wanted_workstreams
-from .store import parse_iso, resolve_db_path
+from .audit import wanted_workstreams
+
+from ..ledger import Event
+from ..ledger.plans import governing_plan
+from ..foundation.vocabulary import parse_iso
 
 
-def workstream_closure_marks_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None,
-                                        conn: Optional[sqlite3.Connection] = None) -> dict[str, dict[str, Any]]:
-    """``{workstream: {quick, marked_done_at, marked_done_id, card_ids}}``: the newest ``start_workstream`` row's
-    ``skip_define is True`` and the newest ``close_workstream`` row (epoch seconds, id and its evidence ``card_ids``,
-    the cards observed at Done; ``None`` without one or on a legacy row).
+def workstream_closure_marks(names: Iterable[str], histories: Mapping[str, list[Event]]) -> dict[str, dict[str, Any]]:
+    return {name: _marks(histories.get(name, [])) for name in wanted_workstreams(names)}
 
-    Strictly read-only like `workstream_modes_from_trail` (absent / unreadable: ``{}``; a borrowed ``conn``'s
-    ``sqlite3.Error`` propagates)."""
-    wanted = wanted_workstreams(workstreams)
-    rows = read_rows_ro(
-        resolve_db_path(db_path),
-        "SELECT {ws} AS workstream, decision, id, ts, evidence_json FROM decisions WHERE decision IN "
-        f"('start_workstream', 'close_workstream') AND {{ws}} IN ({','.join('?' for _ in wanted)}) "
-        "ORDER BY ts DESC, rowid DESC", wanted, conn,
-    ) if wanted else None
-    out: dict[str, dict[str, Any]] = {}
-    for row in rows or []:
-        entry = out.setdefault(str(row["workstream"]), {"quick": None, "marked_done_at": None, "marked_done_id": None,
-                                                        "card_ids": None})
-        try:
-            ev = json.loads(row["evidence_json"] or "{}")
-        except ValueError:
-            ev = None
-        ev = ev if isinstance(ev, dict) else {}
-        if row["decision"] == "close_workstream" and entry["marked_done_id"] is None:
-            try:
-                entry["marked_done_at"] = parse_iso(str(row["ts"])).timestamp()
-            except ValueError:
-                continue
-            entry["marked_done_id"], entry["card_ids"] = str(row["id"]), ev.get("card_ids")
-        elif row["decision"] == "start_workstream" and entry["quick"] is None:
-            entry["quick"] = ev.get("skip_define") is True
-    return {ws: {**e, "quick": e["quick"] is True} for ws, e in out.items()}
+
+def _marks(events: list[Event]) -> dict[str, Any]:
+    origin = governing_plan(events).origin
+    marks = {"quick": bool(origin.data.get("skip_define"))} if origin else {}
+    for event in reversed(events):
+        if event.type in ("attempt.started", "request.accepted", "plan.submitted", "attempt.reported"):
+            break
+        if (event.cause is None and event.data.get("kind") == "done" and "card_ids" in event.data and  # else it proves nothing
+                (event.type == "decision.made" or event.type == "observation.recorded" and event.actor != "worker")):
+            return {**marks, "marked_done_at": parse_iso(event.at).timestamp(), "marked_done_id": event.id,
+                    "card_ids": event.data["card_ids"]}
+    return marks

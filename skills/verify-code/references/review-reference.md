@@ -15,7 +15,7 @@ Read their result in CI or `hermes factonio harness check <repo> --run-hooks --j
 
 ## Mechanical Verification receipt: no duplicate deterministic work (long form)
 
-Verify runs in two stages. **Mechanical Verification** is zero-LLM: before any Code Check or Behavior Check Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (plus the remote CI pre-gate when `gate_verify_on_ci` requires it) and records an immutable `mechanical_verify` receipt in `trail.db`. **AI Verification** is this Card and the Behavior Check Card; they run only after Mechanical Verification passed.
+Verify runs in two stages. **Mechanical Verification** is zero-LLM: before any Code Check or Behavior Check Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (plus the remote CI pre-gate when `gate_verify_on_ci` requires it) and records an immutable `mechanical_verify` receipt in the Decision Trail. **AI Verification** is this Card and the Behavior Check Card; they run only after Mechanical Verification passed.
 
 When your Card carries a `## Mechanical Verification Receipt` section naming a receipt `d_<id>` and the same `head_sha` you confirmed live (checklist item 1):
 
@@ -191,7 +191,7 @@ Apply when the PR touches API routes, wire projections, or client data fetchers 
 
 ## Declared Merge Gate criteria
 
-A criterion under `### Merge Gate criteria` (`forge_checks`, `forge_review`) needs a published Change. Behavior Check defers it in `deferred_criteria`, and every land path enforces it at the exact head. It is therefore neither a Code Check finding nor a disclosed limit: never `reject` because its forge evidence (CI, review) is absent before publication. Still review the diff that implements its behavior.
+A criterion of kind `forge_checks` or `forge_review` needs a published Change. Behavior Check defers it in `deferred_criteria`, and every land path enforces it at the exact head. It is therefore neither a Code Check finding nor a disclosed limit: never `reject` because its forge evidence (CI, review) is absent before publication. Still review the diff that implements its behavior.
 
 ## Run-proven findings (long form)
 

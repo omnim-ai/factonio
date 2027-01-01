@@ -22,7 +22,8 @@ from ..foundation.validators import (
     validate_pr_number,
 )
 from .common import facade, shell_block
-from .run_documents import AssignedContract, capture_contract, input_sha256, read_run_document
+from ..verification.use_cases import ACCEPTANCE_DOCUMENT, REQUEST
+from .run_documents import AssignedContract, store_contract
 from .contracts import contract_hooks_line, contract_journey_lines, contract_runtime_lines, safe_inline_token
 
 
@@ -157,34 +158,22 @@ def bb_acceptance_line(contract: Optional[AssignedContract]) -> str:
     if contract is None:
         return "- Acceptance Contract: none assigned; it is unavailable, so the Verdict is `inconclusive`\n"
     note = ("public Goals, Acceptance Criteria, Non-goals & Verification commands only" if contract.whole_document
-            else "read ONLY the Goals & Acceptance Criteria sections")
+            else "the owner's recorded request")
     return (f"- Acceptance Contract: `{contract.path}` ({note})\n"
             f"- Acceptance Contract SHA-256: `{contract.sha256}` (this round's fixed version: judge only by bytes with this "
             "digest; when the file is missing, unreadable or differs, the contract is unavailable and the Verdict "
             "`inconclusive`; no other document replaces it)\n")
 
 
-def has_acceptance_file(workstream: str) -> Optional[bytes]:
-    """The bytes of the run's `acceptance.md` when it is a document (`run_documents.read_run_document`), else ``None``:
-    a new Behavior Check then gets the Goals of `spec.md`."""
-    return read_run_document(facade().acceptance_file_path(workstream))
-
-
 def assign_contract(ctx: dict[str, Any]) -> None:
-    """Capture the one Acceptance Contract of the new round's Behavior Check as ``ctx["contract"]``, before any Card. The
-    same read feeds its version, link, digest and receipt and, when it is of the Specification, the round's pinned digest
-    of that. ``ValueError`` when none is certain and stored: never another source instead."""
+    """Keep the exact Unit view or direct request before creating any Card."""
+    if not ctx["acceptance"].strip():
+        raise ValueError("The Behavior Check has no recorded request or Unit contract.")
     try:
-        contract, spec = capture_contract(ctx["workstream"], has_acceptance_file(ctx["workstream"]),
-                                          ctx["common"]["spec_path"])
-    except (OSError, ValueError, ImportError) as exc:
-        reason = exc.strerror or exc if isinstance(exc, OSError) else exc
-        raise ValueError(f"Verify refused before creating any Card: the Acceptance Contract of the Behavior Check could not "
-                         f"be taken from `acceptance.md` or the Specification `{ctx['common']['spec_path']}` and stored: "
-                         f"{reason}. Repair that, then run Verify again.") from exc
-    ctx["contract"] = contract
-    if spec is not None:
-        ctx["review_inputs"] = {**ctx["review_inputs"], "specification": input_sha256(spec)}
+        digest, path = store_contract(ctx["workstream"], ctx["acceptance"])
+    except (OSError, ValueError) as exc:
+        raise ValueError("Verify refused before creating any Card: the Acceptance Contract could not be stored.") from exc
+    ctx["contract"] = AssignedContract(REQUEST if ctx["direct"] else ACCEPTANCE_DOCUMENT, digest, path)
 
 
 FIXTURE_ENTRYPOINT = "tools/verify_fixture.py"
@@ -323,7 +312,6 @@ def local_target_lines(local: dict[str, str]) -> str:
     return (
         f"- Local branch target: `{local['branch']}` (base=`{local['base_branch']}`, head=`{local['head_sha']}`)\n"
         f"- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n"
-        f"{local.get('stage_line', '')}"
     )
 
 
@@ -402,7 +390,7 @@ def behavior_entry(resolved: Mapping[str, Any]) -> dict[str, Any]:
             "label": f"{provider}/{model}" if provider and model else model}
 
 
-FAST_PATH_KEYS = frozenset({
+FAST_PATH_KEYS: frozenset[str] = frozenset({
     "enabled", "changed_files", "pure_core_globs", "required_hooks", "hook_results", "mechanical_checks_result",
     "holdout_scenarios", "has_ui", "formal_specs_in_sync",
 })

@@ -164,15 +164,21 @@ def _rerun_source() -> Iterator[tuple[str, str]]:
             {"finding_ids": ["t_c1#1"], "scope": "empty items", "proof": OLD_PROOF}]))
         again("t_c1", 115, board.run("reject", [_finding(1, "duplicate item")], head_sha=board.SHA2))
         card_id, body = _build()
-        sources = [re.findall(r"^- Prior finding sources: (.*)$", text, re.MULTILINE) for text in (first, body)]
-        assert sources[0] != sources[1], "the second Card is bound to the rerun"
+        from factonio import ledger
+        from factonio.ledger.builds import builds
+
+        repairs = builds(ledger.read(board.WS))["u1"].ordinary[-2:]
+        assert [attempt.card_id for attempt in repairs] == [repair, card_id]
+        sources = [attempt.start.data["sources"]["t_c1#1"] for attempt in repairs]
+        assert sources[0] == sources[1], "a board run cannot change the recorded source"
+        assert "empty item" in body and "duplicate item" not in body
         yield card_id, body
 
 
 @contextlib.contextmanager
 def _define() -> Iterator[tuple[str, str]]:
     from factonio.orchestrator import define_guardrails, start_workstream
-    from tests.test_define_use_cases import COMPLETE, DAG
+    from tests._repo_fixtures import definition
     from tests.test_workstream_modes import _register, _task
 
     with isolated_hermes_home(stores=True) as home:
@@ -180,9 +186,9 @@ def _define() -> Iterator[tuple[str, str]]:
         try:
             _register(home)
             out = start_workstream("acme/sample", "Reject empty bodies", mode="feature", issue_number=101)
-            commands = "## Verification commands\n- Run: make test\n"
-            Path(out["spec_path"]).write_text(f"{COMPLETE}## Technical approach\n- a\n{commands}{DAG}", encoding="utf-8")
-            Path(out["acceptance_path"]).write_text(f"{COMPLETE.partition('## ')[1]}{COMPLETE.partition('## ')[2]}{commands}\n", encoding="utf-8")
+            from tests.test_workstream_modes import _claim
+            _claim(out["task_id"])
+            Path(out["spec_path"]).with_name("definition.json").write_text(json.dumps(definition()))
             private = Path(out["holdout_dir"])
             private.mkdir(parents=True, exist_ok=True)
             for name in ("s1.md", "s2.md"):
@@ -214,8 +220,14 @@ def _behavior(scenarios: dict[str, str]) -> Callable[[], contextlib.AbstractCont
             scope.mkdir(parents=True)
             for name, text in scenarios.items():
                 (scope / name).write_text(text, encoding="utf-8")
-            card_id = spawn_verification_pair(board.REPO, board.WS, 7, unit="u1")["verify_behavior_task_id"]
-            yield card_id, board._bodies()[card_id]
+            card_id = spawn_verification_pair(board.REPO, board.WS, 7, unit="u1", head_sha=HEAD)["verify_behavior_task_id"]
+            from hermes_cli import kanban_db as kb
+            from hermes_cli.kanban_db_connect import connect_closing
+            with connect_closing() as conn:
+                assert kb.claim_task(conn, card_id)
+                active = kb.get_task(conn, card_id).current_run_id
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_RUN_ID": str(active)}):
+                yield card_id, board._bodies()[card_id]
     return delivered
 
 
@@ -244,10 +256,9 @@ CASES = (
          ("12 focused tests passed", "no browser is installed", "were read"), ("t_c1#1",), (SINGLE,), subject="holdout/ files",
          optional=LOCAL_CONTEXT),
     Case("define: partial result", "define", _define,
-         {"phase": "define", "spec_path": "spec.md", "acceptance_path": "acceptance.md", "has_ui": False, "holdout_count": 2,
-          "planned_units": 1, "units": [{"slug": "unit-a", "title": "x", "depends_on": []}], "run_hint": "make test"},
+         {"phase": "define", "holdout_count": 2, "run_hint": "make test"},
          {f: "One Unit specified; 2 {subject} authored. Not checked: the run hint, because the service image is missing."
-          for f in ("summary", "result")}, ("One Unit", "2 ", "the service image is missing"), subject="Holdouts"),
+          for f in ("summary", "result")}, ("One Unit", "2 ", "the service image is missing"), subject="Holdout checks"),
     Case("behavior check: inconclusive result", "verify-behavior", _behavior(SCENARIOS),
          {"phase": "verify-behavior", "verdict": "inconclusive", "repo": board.REPO, "pr_number": 7, "head_sha": HEAD,
           "scenarios_run": 2, "scenarios_passed": 2, "disclosed_limits": [f"verified-unreachable: the checkout page — `{OPEN_CHECKOUT}` -> {NO_BROWSER}"],
@@ -433,7 +444,8 @@ def _worker() -> Iterator[Callable[[str, dict[str, Any]], Optional[str]]]:
     hook = agent_tools.make_pre_tool_call_hook(None)
 
     def submit(card_id: str, args: dict[str, Any]) -> Optional[str]:
-        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id, "HERMES_PROFILE": ""}):
+        from tests._repo_fixtures import build_worker
+        with build_worker(card_id), mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id, "HERMES_PROFILE": ""}):
             out = hook(tool_name="kanban_complete", args=args)
         return None if out is None else str(out["message"])
     yield submit
@@ -528,13 +540,15 @@ class TestFirstAttemptHandoff(unittest.TestCase):
                     self.assertEqual(json.dumps(handoff), sent)  # refused or accepted, never rewritten
                     self.assertEqual(measured, useful)
         stray = {"summary": DONE, "metadata": {**PUBLISHED, "corrections": [other]}}
-        for name, want in (("retry: a selected advisory", "lists `t_c1#3`"), ("first build: no obligation", None)):
+        from tests.test_retry_limit import recorded
+        for name in ("retry: a selected advisory", "first build: no obligation"):
             with self.subTest(name), _case(name).delivered() as (card_id, _), _worker() as submit:
-                got = submit(card_id, stray)  # an explicit `none` refuses what a Card without the stamp never checks
+                got = submit(card_id, stray)  # no debt: stray claims are neither checked nor kept
                 measured = not problems(_case(name), stray)
                 _report(control=f"stray correction, {name}", decision="accepted" if got is None else "refused", useful=measured)
                 self.assertFalse(measured)
-                self.assertIn(want, got) if want and got else self.assertEqual(got, want)
+                self.assertIsNone(got)
+                self.assertEqual(recorded(card_id).report.data["corrections"], [])
 
     def test_only_the_supplied_public_facts_count_as_useful(self) -> None:
         for name, limitless in (
@@ -714,7 +728,9 @@ class TestContextControls(unittest.TestCase):
             self.assertIn("- Unit: `u1`\n", card)
             for text in texts:
                 self.assertRegex(text, r"\A# .+\n\nUnit: u1\nSetup: .+\nAction: .+\nExpected: .+\n\Z")
-            self._grade(case, card_id, rows)
+        for row in rows:
+            with case.delivered() as (fresh_id, _):
+                self._grade(case, fresh_id, [row])
 
     def test_a_context_that_contradicts_the_report_fails_whatever_is_answered(self) -> None:
         case = _case("behavior check")

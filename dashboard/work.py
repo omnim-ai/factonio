@@ -28,15 +28,14 @@ _done = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.work_done")
 _watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _store_kanban = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.store_kanban")
-_trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
 
 _SECRET = secrets.token_bytes(32)  # binds reviews to this process: after a restart the owner reviews again
 
 
 def _stores() -> tuple[str, ...]:
     """The profile and the two stores a review is of."""
-    paths = (_store_kanban.resolve_kanban_db_path(), _trail.trail_db_path())
-    return (os.environ.get("HERMES_HOME", ""), *(os.path.realpath(p) for p in paths), *_watermark.store_identities())
+    return (os.environ.get("HERMES_HOME", ""), os.path.realpath(_store_kanban.resolve_kanban_db_path()),
+            *_watermark.store_identities())
 
 
 class Reads(NamedTuple):
@@ -137,12 +136,12 @@ def mount(router: APIRouter, reads: Reads) -> Reviewed:
         return v2_public(_schemas.WorkDoneReviewResponse,
                          {"entries": entries, "count": len(entries), "review": review, "disabled_reason": disabled})
 
-    def standing(name: str, **lent: Any) -> Optional[Any]:
+    def standing(name: str) -> Optional[Any]:
         views = reads.one(name)
         if not views:
             return None
         detail, refs = reads.attention(views[0], reads.roots(reads.registry()))
         [entry] = _work.work_index(views, refs["items"], lambda _: detail, validation.scrub_public).workstreams
-        return _work.standing(entry, _orchestrator.listed_paused([name], **lent)[name], int(time.time() * 1000))
+        return _work.standing(entry, _orchestrator.listed_paused([name])[name], int(time.time() * 1000))
 
     return Reviewed(standing, lambda review, entries: _done.is_bound(_SECRET, _stores(), review, entries))

@@ -1,6 +1,6 @@
 """Read-only I/O shell of `POST /v2/trail/evidence-draft`: store reads, one optional model call, single flight.
 
-Reads `trail.db` and `kanban.db` only through their ``mode=ro`` openers, session transcripts only through the host's
+Reads the ledger and board only through their read-only openers, session transcripts only through the host's
 public ``dispatch_tool("session_search", ...)``, and never writes any store. Every decision (closability, candidate
 rows, grounding, status, served text) is `projections.evidence`'s.
 """

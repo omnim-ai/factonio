@@ -138,7 +138,7 @@ def _adapter_gh(args: list[str], **kwargs: Any) -> Any:
 @contextlib.contextmanager
 def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fresh: bool = False) -> Iterator[Path]:
     """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given) with isolated Kanban env vars: a home
-    whose empty `trail.db` exists (Trail writers append only to an existing one; only Workstream start creates it),
+    whose empty `ledger.db` exists and no old `trail.db`, as after the switch,
     with ``stores`` an installed one whose empty `kanban.db` exists too (Factonio creates a Card only on both), or with
     ``fresh`` a fresh install with neither store."""
     with tempfile.TemporaryDirectory(prefix="factonio-test-home-", dir=root) as tmp:
@@ -198,9 +198,11 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
                 if stores:
                     init_land_stores()
                 elif not fresh:
-                    init_trail_store()
+                    init_ledger_store()
                 yield home
         finally:
+            for turn in [t for t in threading.enumerate() if t.name == "factonio-actions"]:
+                turn.join(30)  # a dispatcher turn finishes in this home, before it goes and before the next one is set
             _join_gate_refresher()
             _join_verify_runs()
             _join_base_refreshers()
@@ -211,35 +213,55 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
                     os.environ[k] = v
 
 
-def init_trail_store(db_path: Path | None = None, *, absent: bool = False) -> Path:
-    """Create the active home's (or ``db_path``'s) empty `trail.db` (schema only), as Workstream start does on a
-    fresh install, and return its path; an existing store is left as it is, unless ``absent`` (nothing before created
-    one) makes it an ``AssertionError``."""
-    from factonio.trail.store import connect, resolve_db_path
+def init_ledger_store(*, absent: bool = False) -> Path:
+    """Create the active home's empty `ledger.db`, as Workstream start does on a fresh install, and return its path; an
+    existing one is left as it is, unless ``absent`` (nothing before created one) makes it an ``AssertionError``."""
+    from factonio import ledger
+    from factonio.ledger.store import ledger_path
 
-    path = resolve_db_path(db_path)
+    path = ledger_path()
     if absent and os.path.lexists(path):
         raise AssertionError(f"{path.name} already exists: a read or refused write created it")
-    connect(db_path, create=True).close()
+    ledger.append("factory", lambda _: [])
     return path
 
 
 def init_land_stores() -> None:
-    """Create the active home's empty `kanban.db` and `trail.db` (schemas only)."""
+    """Create the active home's empty `kanban.db` and `ledger.db` (schemas only)."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     with connect_closing():
         pass
-    init_trail_store()
+    init_ledger_store()
 
 
-def write_spec(*workstreams: str) -> list[Path]:
-    """Supply each Workstream's `spec.md` in the current HERMES_HOME: Verify refuses a round whose linked Specification
-    is missing, so a fixture requesting a valid round writes the document a Define or direct start would have."""
+def record_start(stream: str, repository: str | None = None, *, define: str | None = None) -> None:
+    """The ledger part of a seeded start. No extra board rows: many fixtures count or supply their own Cards."""
+    from factonio import ledger
+    from factonio.config.config import get_repo, list_repos
+    from factonio.ledger.plans import governing_plan
+    from factonio.orchestrator.run_documents import board_id
+
+    if not define and governing_plan(ledger.read(stream)).origin:
+        return
+    if repository is None:
+        [entry] = list_repos().values()
+    else:
+        found = get_repo(repository)
+        assert found, repository
+        entry = found
+    request = dict(repo=entry["slug"], repository=entry["repo"], board=board_id(), mode="feature" if define else "quick",
+                   request="The fixture's change behaves.", title=stream, skip_define=not define, card_id=define)
+    ledger.append(stream, lambda _: [ledger.New("request.accepted", "orchestrator", request)])
+
+
+def write_spec(*workstreams: str, repository: str | None = None) -> list[Path]:
+    """Seed direct starts and the specifications linked by their reviews. A file alone is not a start."""
     from factonio.config.config import spec_file_path
 
     paths = [spec_file_path(ws) for ws in workstreams]
-    for path in paths:
+    for stream, path in zip(workstreams, paths, strict=True):
+        record_start(stream, repository)
         path.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- The fixture's change behaves.\n",
                         encoding="utf-8")
     return paths

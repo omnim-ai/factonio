@@ -420,6 +420,10 @@ class LocalForgeAdapter:
         if clash is not None:
             return land_refusal(req, branch, f"landing would overwrite the untracked or ignored path {clash!r} in the "
                                              f"checkout; {base!r} and the checkout were left untouched")
+        if req.before_update:
+            if _branch_sha(cwd, branch) != sha:
+                raise ForgeError("The source branch moved while preparing the landing.")
+            req.before_update(base_sha, landed)
         refused = _publish(cwd, branch, base, base_sha, landed)
         if refused:
             return land_refusal(req, branch, refused)
@@ -475,14 +479,12 @@ class LocalForgeAdapter:
 
     def list_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
-        name_sources: bool = False,
     ) -> tuple[ChangeSummary, ...]:
         """Local branches keep no merged / closed history: only the open ones, all same-repository."""
         return tuple(replace(c, is_cross_repository=False) for c in self.list_open_changes(repo, checkout=checkout)
                      if head_branch in (None, c.head_branch))
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = False,
-                      timeout: Optional[float] = None) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, timeout: Optional[float] = None) -> ChangeMerge:
         raise ForgeError("a local branch has no forge merge record")
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:

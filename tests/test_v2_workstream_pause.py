@@ -96,7 +96,7 @@ class TestPauseRoutes(unittest.TestCase):
             self.assertEqual((body["ok"], body["paused"], body["already_paused"], body["held"], body["running"]),
                              (True, True, False, [card], []))
             [row] = _rows("pause_workstream")
-            self.assertEqual((row["id"], row["actor"]), (body["decision_id"], "human"))
+            self.assertEqual((row["id"], row["actor"]), (body["decision_id"], "owner"))
             self.assertIn("Waiting on legal", row["why"])
             again = _post(client, "pause")
             self.assertEqual((again.status_code, again.json()["already_paused"], again.json()["decision_id"]),
@@ -115,7 +115,7 @@ class TestPauseRoutes(unittest.TestCase):
                              (True, False, False, False, [card], [], []))
             [row] = _rows("resume_workstream")
             self.assertEqual((body["decision_id"], row["actor"], row["evidence"]["pause_decision_id"]),
-                             (row["id"], "human", paused["decision_id"]))
+                             (row["id"], "owner", paused["decision_id"]))
             self.assertEqual((_status(card), _open_holds()), ("ready", []))
             again = _post(client, "resume")
             self.assertEqual((again.status_code, again.json()["already_resumed"], again.json()["decision_id"]),
@@ -142,7 +142,8 @@ class TestPauseRoutes(unittest.TestCase):
                 for action in ("pause", "resume"):
                     res = _post(client, action)
                     self.assertEqual(res.status_code, 403, res.text)
-            self.assertEqual((_rows("pause_workstream"), _open_holds(), _status(card)), ([], [], "ready"))
+            self.assertEqual((_rows("pause"), _open_holds(), _status(card)), ([], [], "ready"))
+            self.assertEqual(_rows("resume"), [])
 
     def test_an_unknown_workstream_is_404(self):
         with _queued() as (_, client, _card):
@@ -152,10 +153,10 @@ class TestPauseRoutes(unittest.TestCase):
             self.assertEqual(_rows("pause_workstream", "ws-none"), [])
 
     def test_unknown_state_is_409_state_unknown_and_creates_no_store(self):
-        from factonio import trail
+        from factonio import ledger
 
         with _queued() as (_, client, card):
-            path = Path(trail.trail_db_path())
+            path = ledger.ledger_path()
             path.unlink()
             for action in ("pause", "resume"):
                 res = _post(client, action)
@@ -250,7 +251,7 @@ class TestPausedReadModels(unittest.TestCase):
             self.assertEqual(set(pause), SUMMARY_KEYS)
             self.assertEqual((pause["decision_id"], pause["actor"], pause["held"], pause["running"],
                               pause["forge_operations"], pause["pending_decisions"], pause["review_href"]),
-                             (decision, "human", [card], [], [], 0, f"/factonio?tab=ledger&workstream={WS}"))
+                             (decision, "owner", [card], [], [], 0, f"/factonio?tab=ledger&workstream={WS}"))
             self.assertIn("Hold for review", pause["why"])
             self.assertIsInstance(pause["paused_at_ms"], int)
             self.assertNotIn("pause", listed)
@@ -286,8 +287,13 @@ class TestPausedReadModels(unittest.TestCase):
         from factonio.orchestrator import pause
 
         with _queued() as (_, client, _card):
-            with mock.patch.object(pause, "histories_on", side_effect=sqlite3.OperationalError("database is locked")):
+            with mock.patch.object(pause.ledger, "streams_with", side_effect=sqlite3.OperationalError("database is locked")) as query:
                 self.assertIsNone(_listed(client)["paused"])
+                query.assert_called_once()
+            self.assertEqual(_post(client, "pause").status_code, 200)
+            with mock.patch.object(pause, "pauses", side_effect=sqlite3.OperationalError("database is locked")) as query:
+                self.assertIsNone(_listed(client)["paused"])
+                query.assert_called_once()
 
     def test_reads_of_a_paused_workstream_change_no_store(self):
         from factonio import trail
@@ -304,7 +310,7 @@ class TestPausedReadModels(unittest.TestCase):
             self.assertEqual(len(trail.query_decisions(limit=500)), rows)
             with _board() as conn:
                 self.assertEqual(conn.execute("SELECT id, status FROM tasks ORDER BY id").fetchall(), board)
-            # The pause snapshot (the paused detail's summary) reads `trail.db` without `immutable=1`, so SQLite may
+            # The pause snapshot (the paused detail's summary) reads `ledger.db` without `immutable=1`, so SQLite may
             # leave its own -wal / -shm beside an existing store; no other file appears and no store changes.
             now = sorted(str(p.relative_to(home)) for p in home.rglob("*") if "projections" not in str(p))
             self.assertEqual([f for f in now if not f.endswith(("-wal", "-shm"))], files)
@@ -314,7 +320,7 @@ class TestPausedReadModels(unittest.TestCase):
 @contextlib.contextmanager
 def _counted() -> Iterator[dict[str, int]]:
     """Every SQLite connection opened in the block, by store file name."""
-    real, counts = sqlite3.connect, {"kanban.db": 0, "trail.db": 0}
+    real, counts = sqlite3.connect, {"kanban.db": 0, "ledger.db": 0}
 
     def connect(database: Any, *args: Any, **kwargs: Any) -> Any:
         name = str(database).split("?")[0].rsplit("/", 1)[-1]
@@ -340,7 +346,9 @@ class TestPausedListReadsInOneBatch(unittest.TestCase):
                     _create(conn, "[build] queued", ws=name)
                 self.assertTrue(orchestrator.pause_workstream(name)["ok"])
             client = _client()
-            client.get(f"{API}/v2/workstreams", params={"limit": limit})  # warm: the read model's views memoized
+            with _counted() as cold:
+                first = client.get(f"{API}/v2/workstreams", params={"limit": limit})
+            self.assertEqual((first.status_code, cold["ledger.db"]), (200, 1))
             with _counted() as counts:
                 res = client.get(f"{API}/v2/workstreams", params={"limit": limit})
             self.assertEqual(res.status_code, 200, res.text)
@@ -353,7 +361,7 @@ class TestPausedListReadsInOneBatch(unittest.TestCase):
         few, few_body = self._warm_reads(2, 1)
         many, many_body = self._warm_reads(8, 1)
         self.assertEqual(many, few)
-        self.assertLessEqual(many["trail.db"], 3, many)  # the store check and one page read, never one per Workstream
+        self.assertEqual(many["ledger.db"], 1, many)  # one snapshot, including the pause flags
         for body, total in ((few_body, 2), (many_body, 8)):
             self.assertEqual((len(body["workstreams"]), body["has_more"], body["total_count"]), (1, True, total))
             self.assertEqual((body["workstreams"][0]["status_label"], body["workstreams"][0]["paused"]), ("Paused", True))
@@ -418,11 +426,9 @@ BOARD_FAULTS = ("read-only", "locked")  # a board the list cannot read has no Wo
 def _fault(path: Path, fault: str) -> Iterator[None]:
     """``fault`` applied to the SQLite store at ``path`` for the block (a lock released, permissions restored); store
     busy waits are cut to 100 ms so a held lock reads as unreadable at once."""
-    from factonio import trail
-
     lock, waits = None, contextlib.ExitStack()
     waits.enter_context(mock.patch.dict(os.environ, {"HERMES_KANBAN_BUSY_TIMEOUT_MS": "100"}))
-    waits.enter_context(mock.patch.multiple(trail, _BUSY_TIMEOUT_MS=100, _RETRY_ATTEMPTS=1, _DURABLE_DEADLINE_S=0.5))
+    waits.enter_context(mock.patch("factonio.ledger.store._WAIT", 0.1))
     if fault in ("missing", "uninitialized"):
         path.unlink()
         if fault == "uninitialized":
@@ -430,7 +436,11 @@ def _fault(path: Path, fault: str) -> Iterator[None]:
     elif fault in ("corrupt", "empty"):
         path.write_bytes(b"not a SQLite store" * 64 if fault == "corrupt" else b"")
     elif fault == "locked":
+        from factonio.ledger import store
+        waits.enter_context(mock.patch.object(store, "_WAIT", 0.1))
         lock = sqlite3.connect(path, isolation_level=None)
+        if path == store.ledger_path():
+            lock.execute("PRAGMA locking_mode=EXCLUSIVE")  # BEGIN EXCLUSIVE alone still allows WAL readers
         lock.execute("BEGIN EXCLUSIVE")
     else:
         path.chmod(0o444 if fault == "read-only" else 0)
@@ -451,12 +461,10 @@ def _assert_no_home_path(case: unittest.TestCase, home: Path, text: str) -> None
 
 
 class TestPauseStoreFaults(unittest.TestCase):
-    """Any fault of the Decision Trail, or of a board the list still reads, serves ``paused: null`` with ``200`` on
-    the list and the detail, as owner status reports it, whether or not the Workstream was paused and however warm
-    the read model's memo is."""
+    """The board can lose pause detail. An unreadable event ledger invalidates the whole view."""
 
     def test_every_store_fault_reads_null_on_the_list_the_detail_and_status(self):
-        from factonio import orchestrator, trail
+        from factonio import ledger, orchestrator
         from factonio.foundation.store_kanban import resolve_kanban_db_path
 
         root = hasattr(os, "geteuid") and os.geteuid() == 0  # root ignores permission bits
@@ -467,13 +475,23 @@ class TestPauseStoreFaults(unittest.TestCase):
                 if paused:
                     _post(client, "pause")
                 self.assertEqual((_listed(client)["paused"], _detail(client)["paused"]), (paused, paused))
-                path = Path(trail.trail_db_path() if store == "trail" else resolve_kanban_db_path(None))
+                path = Path(ledger.ledger_path() if store == "trail" else resolve_kanban_db_path(None))
                 with _fault(path, fault):
                     for _ in range(2):  # warm or cold, every read is the owner status read
+                        if store == "trail":
+                            for route in ("/v2/workstreams", f"/v2/workstreams/{WS}"):
+                                response = client.get(f"{API}{route}")
+                                self.assertEqual((response.status_code, response.json()["detail"]["code"]), (503, "store_unavailable"))
+                                _assert_no_home_path(self, home, response.text)
+                            continue
                         listed, detail = _listed(client), _detail(client)
                         self.assertEqual((listed["paused"], detail["paused"], detail["pause"]), (None, None, None))
                         self.assertNotIn("Paused", (listed["status_label"], detail["status_label"]))
                     self.assertIsNone(orchestrator.workstream_status(workstream=WS)["paused"])
+                    scoped = client.get(f"{API}/status", params={"workstream": WS})
+                    self.assertEqual((scoped.status_code, scoped.json()["workstream"], scoped.json()["paused"]), (200, WS, None))
+                    self.assertTrue(scoped.json()["pause_error"])
+                    _assert_no_home_path(self, home, scoped.text)
                     _assert_no_home_path(self, home, client.get(f"{API}/v2/workstreams").text)
 
 

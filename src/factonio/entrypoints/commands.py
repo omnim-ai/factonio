@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -64,6 +65,7 @@ from .commands_harness import (
     run_harness_verify_trace,
 )
 from .commands_repos import (
+    UPDATE_FIELDS,
     build_add_parser,
     build_models_parser,
     build_panel_parser,
@@ -73,26 +75,22 @@ from .commands_repos import (
     handle_models,
     handle_panel,
     handle_remove,
-    integration_kwargs,
-    integration_line,
     max_retries_label,
     opt_ins_line,
     rebuild_command_kwargs,
     rebuild_command_label,
     retry_limit_kwargs,
-    UPDATE_FIELDS,
 )
 from .commands_decision_host import build_decision_host_parser, handle_decision_host
 from .commands_plan import (
-    build_merge_only_limit_parser, build_plan_parser, handle_merge_only_limit, handle_plan,
+    build_plan_parser, handle_decide, handle_ledger, handle_plan,
+    handle_questions,
 )
-from .commands_retry import build_retry_decision_parser, handle_retry_decision
 from .commands_specialists import build_specialists_parser, handle_specialists
 from .commands_workstreams import (
     build_archive_parser,
     build_change_gate_parser,
     build_close_change_parser,
-    build_countersign_parser,
     build_done_parser,
     build_land_change_parser,
     build_pause_resume_parser,
@@ -102,12 +100,10 @@ from .commands_workstreams import (
     build_status_parser,
     build_verify_parser,
     build_worktrees_parser,
-    countersign_preflight,
     handle_archive,
     handle_change_gate,
     handle_close_change,
     handle_done,
-    handle_integration_branch,
     handle_pause,
     handle_restack,
     handle_resume,
@@ -116,14 +112,11 @@ from .commands_workstreams import (
     handle_verify,
     handle_worktrees,
     print_audit,
-    print_countersign,
     print_land,
     print_pr_gate_signals,
     print_prune,
     print_publish,
     print_restack_one,
-    run_land_change,
-    run_publish_change,
 )
 
 
@@ -158,13 +151,12 @@ def _parser_add(sub: Any) -> Any:
     return build_add_parser(p)
 
 
-def _refuse_owner_only_in_worker(fields: Any, as_json: bool) -> None:
-    """Worker-profile CLI runs never set ``OWNER_ONLY_REPO_FIELDS``; the owner CLI keeps every field."""
+def _require_policy_owner(fields: Any, as_json: bool) -> None:
     from ..repos import owner_only_fields_error
+    from .commands_decision_host import owner_caller
 
-    error = owner_only_fields_error(fields) if in_worker_context() else None
-    if error:
-        emit_error_and_exit(error, as_json)
+    if reason := owner_only_fields_error(fields):
+        owner_caller(as_json, what=reason + " Changing Repository policy")
 
 
 def _refuse_in_worker(command: str, as_json: bool) -> None:
@@ -176,7 +168,7 @@ def _refuse_in_worker(command: str, as_json: bool) -> None:
 
 
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..repos import RegistryUnavailableError, add_repo
+    from ..repos import add_repo
 
     policy_kwargs = {
         k: getattr(args, k)
@@ -185,13 +177,10 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     }
     policy_kwargs.update(retry_limit_kwargs(args))
     try:
-        fork = integration_kwargs(args)
-        _refuse_owner_only_in_worker(fork, as_json)
-        policy_kwargs.update(fork)
         if "overlap_rebase_policy" in policy_kwargs:
             strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
         policy_kwargs.update(rebuild_command_kwargs(args))
-        _refuse_owner_only_in_worker([*policy_kwargs, *(["merge_policy"] if args.merge_policy is not None else [])],
+        _require_policy_owner([*policy_kwargs, *(["merge_policy"] if args.merge_policy is not None else [])],
                                      as_json)
         res = add_repo(
             args.repo,
@@ -203,7 +192,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
             forge=args.forge,
             **policy_kwargs,
         )
-    except (RegistryUnavailableError, ValueError) as exc:
+    except ValueError as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
         emit_json(res)
@@ -221,7 +210,6 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
     print(f"  Generated rebuild: {rebuild_command_label(r)}")
     print(opt_ins_line(r))
-    print(integration_line(r))
 
 
 def _parser_update(sub: Any) -> Any:
@@ -234,17 +222,16 @@ def _parser_update(sub: Any) -> Any:
 
 
 def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..repos import RegistryUnavailableError, RepoNotFoundError, update_repo
+    from ..repos import RepoNotFoundError, update_repo
 
     flag_map = {field: getattr(args, field, None) for field in UPDATE_FIELDS}
     kwargs = {k: v for k, v in flag_map.items() if v is not None}
     kwargs.update(retry_limit_kwargs(args))
     try:
-        kwargs.update(integration_kwargs(args))
         kwargs.update(rebuild_command_kwargs(args))
-        _refuse_owner_only_in_worker(kwargs, as_json)
+        _require_policy_owner(kwargs, as_json)
         res = update_repo(args.repo, actor="cli", **kwargs)
-    except (RegistryUnavailableError, RepoNotFoundError, ValueError) as exc:
+    except (RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
         emit_json(res)
@@ -265,7 +252,6 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     )
     print(f"  Generated rebuild: {rebuild_command_label(r)}")
     print(opt_ins_line(r))
-    print(integration_line(r))
 
 
 def _parser_remove(sub: Any) -> Any:
@@ -343,7 +329,23 @@ def _parser_publish_change(sub: Any) -> Any:
 
 def _handle_publish_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("publish-change", as_json)
-    res = run_publish_change(args)
+    from ..repos import publish_pr
+    from .commands_decision_host import cli_caller
+
+    res = publish_pr(
+        args.repo,
+        args.branch,
+        expected_head_sha=args.expected_head_sha,
+        title=args.title,
+        body=args.body,
+        body_file=args.body_file,
+        base_branch=args.base_branch,
+        draft=bool(args.draft),
+        remote=args.remote,
+        workstream=args.workstream,
+        card_id=args.card_id,
+        actor="cli", caller=cli_caller(as_json),
+    )
     if as_json:
         emit_json(res)
     else:
@@ -361,11 +363,17 @@ def _parser_land_change(sub: Any) -> Any:
 
 def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("land-change", as_json)
-    from ..repos import RepoNotFoundError
+    from ..repos import RepoNotFoundError, land_change
+    from .commands_decision_host import cli_caller
 
     try:
-        args.expected_head_sha = validate_full_sha(args.expected_head_sha)
-        res = run_land_change(args)
+        res = land_change(
+            args.repo, args.change_id, expected_head_sha=validate_full_sha(args.expected_head_sha),
+            method=args.method, delete_branch=not args.keep_branch,
+            allow_patch_continuity=bool(args.allow_patch_continuity),
+            allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch),
+            workstream=args.workstream, card_id=args.card_id, actor="cli", caller=cli_caller(as_json),
+        )
     except (RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
@@ -373,67 +381,6 @@ def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     else:
         print_land(res, args.repo, args.change_id)
     exit_unless(res.get("merged") or res.get("queued"))
-
-
-def _parser_retry_decision(sub: Any) -> Any:
-    p = sub.add_parser(
-        "retry-decision",
-        help="Owner-only: record the one Retry-limit decision on a Unit's done assessment Card (--confirm).",
-    )
-    return build_retry_decision_parser(p)
-
-
-def _parser_countersign(sub: Any) -> Any:
-    p = sub.add_parser(
-        "countersign",
-        help="Owner-only: accept a rejected / inconclusive verification round of one Change at its exact HEAD SHA "
-             "(or --revoke a countersign), so land-change can land it.",
-    )
-    return build_countersign_parser(p)
-
-
-def _handle_countersign(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    _refuse_in_worker("countersign", as_json)
-    from ..repos import (
-        CountersignConflictError, CountersignForgeError, CountersignOwnerOnlyError, CountersignUnavailableError,
-        RepoNotFoundError, countersign_change, countersign_specialists, revoke_countersign,
-    )
-
-    error = countersign_preflight(args)
-    if error is not None:
-        emit_error_and_exit(error, as_json)
-    try:
-        if args.revoke is not None:
-            res = revoke_countersign(args.repo, args.change_id, args.revoke, why=args.why, actor="cli")
-        elif args.specialists:
-            res = countersign_specialists(
-                args.repo, args.change_id, expected_head_sha=args.expected_head_sha,
-                specialist_reviewer_ids=args.specialists, policy_revision=args.policy_revision,
-                base_branch=args.base_branch, specialist_generation=args.specialist_generation, why=args.why,
-                actor="cli",
-            )
-        else:
-            res = countersign_change(
-                args.repo, args.change_id, expected_head_sha=args.expected_head_sha, verify_card_ids=args.cards,
-                panel_id=args.panel, why=args.why, actor="cli", workstream=args.workstream,
-            )
-    except CountersignConflictError as exc:
-        expected = exc.expected
-        if "specialist_reviewer_ids" in expected:
-            attempts = f", specialist_generation {expected['specialist_generation']!r}" \
-                if "specialist_generation" in expected else ""
-            emit_error_and_exit(f"{exc} (expected specialist_reviewer_ids {expected['specialist_reviewer_ids']}, "
-                                f"policy_revision {expected.get('policy_revision')!r}, head_sha "
-                                f"{expected.get('head_sha')!r}, base_branch {expected.get('base_branch')!r}{attempts})", as_json)
-        emit_error_and_exit(f"{exc} (expected verify_card_ids {expected.get('verify_card_ids')}, panel_id "
-                             f"{expected.get('panel_id')!r})", as_json)
-    except (CountersignOwnerOnlyError, CountersignForgeError, CountersignUnavailableError, RepoNotFoundError,
-            ValueError) as exc:
-        emit_error_and_exit(exc, as_json)
-    if as_json:
-        emit_json(res)
-    else:
-        print_countersign(res)
 
 
 def _parser_close_change(sub: Any) -> Any:
@@ -455,7 +402,7 @@ def _parser_archive(sub: Any) -> Any:
 def _parser_pause(sub: Any) -> Any:
     p = sub.add_parser(
         "pause",
-        help="Owner-only: pause one Workstream at its next transition (running Cards finish, nothing new starts).",
+        help="Pause one Workstream at its next transition; an agent may, a worker may not (running Cards finish, nothing new starts).",
     )
     return build_pause_resume_parser(p, "Workstream to pause.")
 
@@ -468,23 +415,10 @@ def _parser_resume(sub: Any) -> Any:
     return build_pause_resume_parser(p, "Paused Workstream to resume.")
 
 
-def _parser_integration_branch(sub: Any) -> Any:
-    p = sub.add_parser(
-        "integration-branch",
-        help="Owner-only: set or clear the integration branch (on the Repository's fork) of one Workstream.",
-    )
-    p.add_argument("workstream", help="Workstream whose integration branch changes.")
-    change = p.add_mutually_exclusive_group(required=True)
-    change.add_argument("--set", dest="branch", metavar="BRANCH", default=None,
-                        help="Deliver the Workstream through BRANCH of the integration fork.")
-    change.add_argument("--clear", action="store_true", help="Return the Workstream to direct delivery.")
-    return p
-
-
 def _parser_done(sub: Any) -> Any:
     p = sub.add_parser(
         "done",
-        help="Owner-only: mark a Workstream Done (refuses while a Card is live or a started Unit's Change is open).",
+        help="Mark a Workstream Done (refuses while a Card is live or a started Unit's Change is open).",
     )
     return build_done_parser(p)
 
@@ -535,7 +469,7 @@ def _handle_resources(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_trail(sub: Any) -> Any:
-    p = sub.add_parser("trail", help="Show the append-only Factonio Decision Trail (trail.db).")
+    p = sub.add_parser("trail", help="Show the history recorded in the ledger.")
     return build_trail_parser(p)
 
 
@@ -551,7 +485,7 @@ def _handle_trail_export(args: Any, as_json: bool) -> None:
         _refuse_in_worker("trail export-otlp --send", as_json)
     try:
         exports, out, url = collect_trail_export(args)
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except (ValueError, OSError, sqlite3.Error, StateUnknown) as exc:
         emit_error_and_exit(exc, as_json)
     send = send_lines(url, [e.line for e in exports]) if url else None
     res: dict[str, Any] = {
@@ -560,7 +494,7 @@ def _handle_trail_export(args: Any, as_json: bool) -> None:
         "requests": None if out is not None else [e.request for e in exports],
     }
     if send and send["failed"]:
-        res["error"] = f"{send['failed']} of {len(exports)} OTLP request(s) failed"
+        res["error"] = f"{send['failed']} OTLP event delivery attempt(s) failed"
     print_trail_export(res, exports, as_json)
     exit_unless(res["ok"])
 
@@ -568,7 +502,6 @@ def _handle_trail_export(args: Any, as_json: bool) -> None:
 def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..projections.assignments import with_assignments
     from ..trail import render_trail_markdown, trail_payload
-    from ..trail.retry_continuations import with_current_checks
 
     action = getattr(args, "action", None)
     if action is not None and action not in TRAIL_ACTIONS:
@@ -591,7 +524,7 @@ def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
         card_id=args.card_id,
         limit=args.limit if args.limit is not None else 50,
     )
-    payload["decisions"] = with_assignments(with_current_checks(payload["decisions"]))
+    payload["decisions"] = with_assignments(payload["decisions"])
     emit_rendered(
         payload, as_json, args.markdown, lambda p: render_trail_markdown(p["decisions"]), render_trail_summary_text
     )
@@ -600,7 +533,7 @@ def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_metrics(sub: Any) -> Any:
     p = sub.add_parser(
         "metrics",
-        help="Show factory KPIs, capture a long-term trail.db snapshot, or show snapshot history.",
+        help="Show factory KPIs now or at confirmed landings.",
     )
     return build_metrics_parser(p)
 
@@ -646,8 +579,10 @@ def _run_harness_verify_model(args: Any) -> dict[str, Any]:
 def _run_harness_approve(args: Any) -> dict[str, Any]:
     """``harness approve``: the owner's Harness approval, or with ``--accept-journey-loosening`` the exact acceptance of
     one head's journey-contract loosening (`repos.journey_acceptance`)."""
-    from ..harness import approve_harness
-    from ..repos.journey_acceptance import accept_journey_loosening_change
+    from ..orchestrator.command_owner import approve_harness, accept_journey_loosening_change
+    from .commands_decision_host import cli_caller
+
+    caller = cli_caller(bool(getattr(args, "json", False)))
 
     accept = bool(getattr(args, "accept_journey_loosening", False))
     if getattr(args, "why", None) is not None and not accept:
@@ -655,7 +590,7 @@ def _run_harness_approve(args: Any) -> dict[str, Any]:
     if getattr(args, "allow_paths", None) and not accept:
         raise ValueError("--allow-path applies only to harness approve --accept-journey-loosening")
     if not accept:
-        return approve_harness(args.repo, ref=getattr(args, "ref", None), revoke=bool(getattr(args, "revoke", False)),
+        return approve_harness(args.repo, caller=caller, ref=getattr(args, "ref", None), revoke=bool(getattr(args, "revoke", False)),
                                dry_run=bool(getattr(args, "dry_run", False)))
     if getattr(args, "dry_run", False):
         raise ValueError("harness approve --accept-journey-loosening has no dry run (nothing was written): review the "
@@ -664,7 +599,7 @@ def _run_harness_approve(args: Any) -> dict[str, Any]:
         raise ValueError("--accept-journey-loosening cannot be combined with --revoke")
     if getattr(args, "ref", None) is None or getattr(args, "base_ref", None) is None:
         raise ValueError("harness approve --accept-journey-loosening requires --ref <full head SHA> and --base <ref>")
-    return accept_journey_loosening_change(args.repo, ref=args.ref, base_ref=args.base_ref, why=args.why,
+    return accept_journey_loosening_change(args.repo, caller=caller, ref=args.ref, base_ref=args.base_ref, why=args.why,
                                            allowed_paths=getattr(args, "allow_paths", None))
 
 
@@ -744,6 +679,10 @@ def _handle_harness(args: Any, as_json: bool, plugin_dir: Path) -> None:
         res = _run_harness(args)
     except ValueError as exc:  # verify-model: exit 2 on invalid args/config (1 stays its fail/unrunnable exit)
         emit_error_and_exit(exc, as_json, code=2 if action == "verify-model" else 1)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if action != "approve":
+            raise
+        raise StateUnknown("The project checks could not be read. Please try again.") from exc
     if as_json:
         emit_json(res if action == "env" else {"action": action, **res})  # env: exactly its documented keys
     else:
@@ -795,7 +734,12 @@ def _parser_doctor(sub: Any) -> Any:
 def _handle_doctor(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..setup.profile_setup import run_doctor
 
+    from ..orchestrator import guarded_resume
+
     res = run_doctor(plugin_dir)
+    if not guarded_resume.host_supported():
+        res["checks"].append({"name": "worker_resume", "ok": False, "detail": guarded_resume.WAIT_FOR_HOST})
+        res["ok"] = False
     if as_json:
         emit_json(res)
     else:
@@ -819,6 +763,25 @@ def _parser_decision_host(sub: Any) -> Any:
     return build_decision_host_parser(p)
 
 
+def _parser_ledger(sub: Any) -> Any:
+    p = sub.add_parser("ledger", help="Switch, switch back, back up or restore the event ledger (owner only).")
+    p.add_argument("action", choices=("backup", "restore", "switch", "switch-back"))
+    p.add_argument("file", nargs="?", type=Path, help="Backup to put back (restore only).")
+    return p
+
+
+def _parser_questions(sub: Any) -> Any:
+    return sub.add_parser("questions", help="List open questions, choices and consequences.")
+
+
+def _parser_decide(sub: Any) -> Any:
+    p = sub.add_parser("decide", help="Review and confirm one answer in the owner's terminal.")
+    p.add_argument("question", help="Question id from questions.")
+    p.add_argument("--option", required=True, help="Offered option id.")
+    p.add_argument("--note", default="", help="Optional note to the asking session.")
+    return p
+
+
 def _parser_plan(sub: Any) -> Any:
     p = sub.add_parser(
         "plan",
@@ -826,12 +789,6 @@ def _parser_plan(sub: Any) -> Any:
              "whether Design and Build wait for that decision (policy).",
     )
     return build_plan_parser(p)
-
-
-def _parser_merge_only_limit(sub: Any) -> Any:
-    return build_merge_only_limit_parser(sub.add_parser(
-        "merge-only-limit",
-        help="Read the question a Change past its merge-only Build cap raised, or answer it once (--choice, owner)."))
 
 
 def _parser_telemetry(sub: Any) -> Any:
@@ -896,17 +853,16 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("restack-change", _parser_restack, handle_restack),
     CommandSpec("publish-change", _parser_publish_change, _handle_publish_change),
     CommandSpec("land-change", _parser_land_change, _handle_land_change),
-    CommandSpec("countersign", _parser_countersign, _handle_countersign),
-    CommandSpec("retry-decision", _parser_retry_decision, handle_retry_decision),
     CommandSpec("decision-host", _parser_decision_host, handle_decision_host),
+    CommandSpec("ledger", _parser_ledger, handle_ledger),
+    CommandSpec("questions", _parser_questions, handle_questions),
+    CommandSpec("decide", _parser_decide, handle_decide),
     CommandSpec("plan", _parser_plan, handle_plan),
-    CommandSpec("merge-only-limit", _parser_merge_only_limit, handle_merge_only_limit),
     CommandSpec("close-change", _parser_close_change, handle_close_change),
     CommandSpec("archive", _parser_archive, handle_archive),
     CommandSpec("done", _parser_done, _handle_done),
     CommandSpec("pause", _parser_pause, handle_pause),
     CommandSpec("resume", _parser_resume, handle_resume),
-    CommandSpec("integration-branch", _parser_integration_branch, handle_integration_branch),
     CommandSpec("worktrees", _parser_worktrees, handle_worktrees),
     CommandSpec("cache", _parser_cache, handle_cache),
     CommandSpec("resources", _parser_resources, _handle_resources),
@@ -927,7 +883,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|retry-decision|decision-host|plan|merge-only-limit|close-change|archive|done|pause|resume|integration-branch|restack-change|worktrees|cache|resources"
+    "|land-change|decision-host|ledger|questions|decide|plan|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -950,8 +906,20 @@ def handle_cli(args: Any, plugin_dir: Path) -> None:
         return
     as_json = bool(getattr(args, "json", False))
     try:
+        if args.factonio_cmd not in ("ledger", "doctor", "list", "archive"):  # archive checks the era under the Card lock
+            from ..ledger.store import require_switched
+            require_switched()
+        if args.factonio_cmd in ("status", "trail", "pause", "resume", "done", "archive") and getattr(args, "workstream", None):
+            from ..ledger.cutoff import check_current_work
+            check_current_work(args.workstream)
         spec.handler(args, as_json, plugin_dir)
     except StateUnknown as exc:  # every command's state_unknown refusal: ok false, blocked_by, exit 1
+        if exc.workstream is None:
+            exc.workstream = getattr(args, "workstream", None)
+        if not as_json and args.factonio_cmd in ("resume", "status", "trail"):
+            record = exc.__cause__ or exc  # resume wraps the ledger error in a board refusal
+            if getattr(record, "damaged", False) and getattr(record, "workstream", None):
+                emit_error_and_exit(str(record).removeprefix("state_unknown: "), False)
         emit_error_and_exit(exc, as_json)
 
 
@@ -961,7 +929,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, plan, merge-only-limit, close-change, archive, pause, resume, integration-branch, restack-change, worktrees, cache, resources, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, decision-host, ledger, questions, decide, plan, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

@@ -3,8 +3,8 @@ before the session serves.
 
 Every destination is first proven fresh inside the run directory this process created (`prove_fresh`), the stores are
 initialized through the product's own schema, and the plan is written as the stored facts the product itself records:
-Card rows (stamped headers, run metadata and parent links) in `kanban.db`, `start_workstream` / `spawn_verify` /
-note / Design decision rows through `trail.log_decision`, offline Repository registration (`add_repo`, no clone and no
+Card rows (stamped headers, run metadata and parent links) in `kanban.db`, accepted requests, review rounds,
+notes and Design decisions in `ledger.db`, registration (`add_repo`, no clone and no
 forge call) and an open Merge Gate snapshot per numbered Change. The specialist reviewer policy is written here by a
 fixture-local writer into this run's own `repos.json`: no product writer gains a path around its owner gate. Nothing
 is projected or decided here; the Dashboard computes counts, decisions and action pins from these rows.
@@ -21,7 +21,9 @@ from typing import Any, Iterable, Iterator, Optional, Protocol
 
 from verify_fixture_seed import Card, Plan, Repo, Round, TrailEntry, Workstream, pr_builds, target_ref
 
-from factonio import trail
+from factonio import ledger, trail
+from factonio.arena.arena.manifests import runs_root
+from factonio.foundation.validators import safe_workstream_dirname
 from factonio.config.config import repos_store_file
 from factonio.config.config.specialists import POLICY_KEY, ROSTER_SCHEMA_VERSION, SpecialistReviewer, brief_sha256
 from factonio.foundation import store_kanban
@@ -29,7 +31,6 @@ from factonio.orchestrator.build import stack_sections
 from factonio.orchestrator.common import unit_line
 from factonio.orchestrator.verify_cards import local_target_lines, panel_card_line
 from factonio.trail.gate_snapshots import gate_snapshots_dir
-from factonio.trail.store import trail_db_path
 from factonio.verification.panel_parts.stamps import specialist_stamp_line
 
 WORKER_PROFILE = "factonio"
@@ -63,7 +64,8 @@ class Owned(Protocol):
 
 def destinations() -> dict[str, Path]:
     """Every store a seed writes, as the product resolves it in this process."""
-    return {"board": store_kanban.resolve_kanban_db_path(), "Decision Trail": trail_db_path(),
+    return {"board": store_kanban.resolve_kanban_db_path(),
+            "ledger": ledger.ledger_path(), "run files": runs_root(),
             "Repository registry": repos_store_file(), "Merge Gate snapshots": gate_snapshots_dir()}
 
 
@@ -115,6 +117,8 @@ def prove_fresh(owned: Owned) -> None:
 def prove_seeded(owned: Owned, plan: Plan) -> None:
     """After the seeded writes: each written store is a single-link object of the run directory."""
     written = destinations()
+    if not any(ws.design_review for ws in plan.workstreams):
+        written.pop("run files")
     if not plan.repos:
         written.pop("Repository registry")
     if not any(pr_builds(ws) for ws in plan.workstreams):
@@ -169,11 +173,17 @@ def _policy(repo: Optional[Repo]) -> dict[str, SpecialistReviewer]:
     return {r["id"]: r for r in (repo.reviewers if repo else ())}
 
 
+def _design_dir(ws: Workstream) -> Path:
+    return runs_root() / safe_workstream_dirname(ws.name) / "designs" / "000000000001"
+
+
 def card_body(ws: Workstream, card: Card, panel_id: Optional[str]) -> str:
     """The trusted header the product stamps on such a Card, rendered by its own stamp builders from the plan's
     validated tokens (free text never reaches it), then the seeded note below the first heading."""
     lines = f"## Factonio {HEADINGS[card.phase]} Card\n"
-    if card.repo is not None:
+    if ws.design_review and ws.design_review[0] == card and ws.repo:
+        lines += f"- Repository: `{ws.repo.full}`\n- Design output directory: `{_design_dir(ws)}`\n"
+    elif card.repo is not None:
         lines += f"- Repository: `{card.repo}`\n"
     if card.lane is not None and card.target is not None:
         t = card.target
@@ -205,6 +215,8 @@ def run_metadata(card: Card) -> dict[str, Any]:
         meta["head_sha"] = t.head_sha
     if card.lane is not None and card.lane.reviewer is not None:
         meta["reviewer_id"] = card.lane.reviewer
+        if card.verdict == "reject":
+            meta["findings"] = [SEEDED_BY]
     return meta
 
 
@@ -239,23 +251,34 @@ def insert_card(conn: Any, ws: Workstream, card: Card, panel_id: Optional[str], 
     for parent in card.parents:
         conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, card.id))
     if run is not None:
-        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
-                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                     (card.id, WORKER_PROFILE, run[0], created, ended, run[1], json.dumps(run_metadata(card))))
+        cursor = conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                              "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              (card.id, WORKER_PROFILE, run[0], created, ended, run[1], json.dumps(run_metadata(card))))
+        if ws.design_review and ws.design_review[0] == card:
+            # Keep the assignment live until its files have been handed over.
+            conn.execute("UPDATE tasks SET status='running', current_run_id=? WHERE id=?", (cursor.lastrowid, card.id))
 
 
 # --- Trail -------------------------------------------------------------------------------------------------------
 
-def _log(decision: str, ws: Workstream, **fields: Any) -> None:
+def _log(decision: str, ws: Workstream, **fields: Any) -> str:
     row = trail.log_decision(decision, workstream=ws.name, repo_slug=ws.repo.slug if ws.repo else None, **fields)
     if not row or not row.get("id"):
         raise SeedSetupError(f"the seeded {decision} decision of {ws.name!r} was not recorded")
+    return str(row["id"])
+
+
+def accept(name: str, repo: str = "", repository: str = "", *, began: bool = True) -> None:
+    """The recorded start that makes ``name`` a Workstream of this board. One that never ``began`` got no Card and is not listed."""
+    request = dict(repo=repo, repository=repository, board=store_kanban.board_id(None), mode="quick", title=name,
+                   request="A seeded change.", skip_define=began, card_id=None)
+    ledger.append(name, lambda _: [ledger.New("request.accepted", "orchestrator", request)])
 
 
 def start_workstreams(plan: Plan) -> None:
     for ws in plan.workstreams:
-        _log("start_workstream", ws, phase="build", result="spawned",
-             why=f"{ws.name}: seeded by the disposable Verify fixture (tools/verify_fixture.py)")
+        accept(ws.name, ws.repo.slug if ws.repo else "", ws.repo.full if ws.repo else "", began=bool(ws.cards))
+
 
 
 def roster(ws: Workstream, rnd: Round) -> dict[str, Any]:
@@ -275,7 +298,7 @@ def spawn_evidence(ws: Workstream, rnd: Round) -> dict[str, Any]:
     t = rnd.target
     ev: dict[str, Any] = {
         "pr_number": t.pr_number, "target_mode": "local" if t.branch else "pr", "branch": t.branch,
-        "base_branch": t.base_branch if t.branch else None, "head_sha": t.head_sha,
+        "base_branch": t.base_branch if t.branch else None, "reviewed_base_branch": t.base_branch, "head_sha": t.head_sha,
         "verify_code_task_id": rnd.code[0], "verify_behavior_task_id": rnd.behavior[0], "code_model": None,
         "behavior_model": None, "blackbox_card_id": rnd.behavior[0], "blackbox_mode": "full",
         "rigor": "high" if rnd.panel_id else "standard", "harness_present": False}
@@ -291,18 +314,73 @@ def spawn_evidence(ws: Workstream, rnd: Round) -> dict[str, Any]:
     return ev
 
 
-def _round_why(ws: Workstream, rnd: Round) -> str:
-    t = rnd.target
-    why = f"Local branch {t.branch} (base {t.base_branch}) at {t.head_sha[:12]}" if t.branch \
-        else f"PR #{t.pr_number} opened at {t.head_sha[:12]}"
-    return why + (f"; high-rigor panel {rnd.panel_id} ({', '.join(rnd.vendors)})" if rnd.panel_id else "")
+def _reviewed_build(ws: Workstream, rnd: Round, board: str) -> None:
+    from factonio.ledger import builds
+    from factonio.verification.panel import BuildCharge
+
+    assert ws.repo is not None
+    target = rnd.target
+    index = [c.id for c in ws.cards].index(rnd.build_id) + 1
+    receipt = dict(build_card_id=rnd.build_id, seq=index, created_at=index)
+    repo = ws.repo
+
+    def deliver(events: list[Any]) -> list[Any]:
+        previous = builds.builds(events).get(rnd.unit, builds.UnitBuilds()).ordinary
+        if any(a.card_id == rnd.build_id for a in previous):
+            return []
+        charge = BuildCharge("no_pass" if previous else "first_build")
+        facts = dict(repo=repo.full, slug=repo.slug, base=target.base_branch, kind="build", decision_id=None,
+                     seed_branch=None, mandatory=[], sources={}, reason=charge.reason, charge=charge.retries, check_ids=[])
+        writes = builds.admit(events, unit=rnd.unit, board=board, facts=facts, automatic=False)
+        return [*writes, ledger.New("action.settled", "system", dict(result=receipt, outcome="done"), cause=ledger.PREVIOUS)]
+
+    ledger.append(ws.name, deliver)
+    result = dict(head=target.head_sha, branch=target.branch, base=target.base_branch, change_id=target.pr_number, corrections=[])
+    ledger.append(ws.name, lambda rows: builds.report(rows, rnd.build_id, result, closed=False))
 
 
-def record_rounds(plan: Plan) -> None:
+def record_rounds(plan: Plan) -> list[str]:
+    from factonio.verification.pause import round_lane_ids
+    from factonio.verification.review_record import admit, handoff, reviews
+
+    ids = []
     for ws in plan.workstreams:
+        if not ws.rounds:
+            continue
+        assert ws.repo is not None
+        board = store_kanban.board_id(None)
+        with store_kanban.open_board_ro() as db:
+            mark = store_kanban.board_mark(db)
+        by_id = {card.id: card for card in ws.cards}
         for rnd in ws.rounds:
-            _log("spawn_verify", ws, phase="verify", card_id=rnd.build_id, why=_round_why(ws, rnd),
-                 evidence=spawn_evidence(ws, rnd), result="spawned")
+            evidence = spawn_evidence(ws, rnd)
+            rid = ledger.new_id()
+            ids.append(rid)
+            target = rnd.target
+            _reviewed_build(ws, rnd, board)
+            data = dict(evidence, repo=ws.repo.full, slug=ws.repo.slug, parent=rnd.build_id, unit=rnd.unit, version=None, board_mark=mark,
+                        round_id=rid, head=target.head_sha, base=target.base_branch, review_key="rk1_" + "0" * 64,
+                        lane_vendors={"code": None, "behavior": None}, prior={"code": None, "behavior": None},
+                        code_model={}, behavior_model={})
+            if rnd.panel_id:
+                data["panel_lanes"] = [dict(lane, code_model={}, behavior_model={}) for lane in evidence["panel_lanes"]]
+
+            def record(events: list[Any], data: dict[str, Any] = data, board: str = board) -> list[Any]:
+                writes = admit(events, data, board=board, cards=round_lane_ids(data), automatic=False)
+                return [*writes, ledger.New("action.settled", "system", {"outcome": "done"}, cause=ledger.PREVIOUS)]
+
+            ledger.append(ws.name, record)
+            review = reviews(ledger.read(ws.name))[rnd.unit][-1]
+            for check in (*review.checks, *review.specialists):
+                card = by_id[check.card]
+                if card.verdict:
+                    report: dict[str, Any] = dict(run_metadata(card), coverage={"checked": [SEEDED_BY], "unchecked": []}, prior_findings=[])
+
+                    def complete(_: list[Any], r: Any = review, c: Any = check, facts: dict[str, Any] = report) -> list[Any]:
+                        return handoff(r, c, facts, closed=False)
+
+                    ledger.append(ws.name, complete)
+    return ids
 
 
 def _entry_fields(entry: TrailEntry) -> dict[str, Any]:
@@ -311,6 +389,36 @@ def _entry_fields(entry: TrailEntry) -> dict[str, Any]:
         if getattr(entry, key) is not None:
             fields[key] = getattr(entry, key)
     return fields
+
+
+def _review_design(conn: Any, ws: Workstream, card: Card, approval: str | None) -> None:
+    """Before serving, seed a real file and handoff. Only a fixed approval can be seeded, never a dispatch."""
+    from factonio.ledger.questions import questions
+    from factonio.orchestrator.decisions import decide
+    from factonio.orchestrator.handoffs import handoff_question
+    from factonio.verification.decision_host import Caller
+
+    if not ws.repo:
+        raise SeedSetupError("a Design review needs a Repository")
+    directory = _design_dir(ws)
+    directory.mkdir(parents=True)
+    (directory / "DESIGN.md").write_text(f"# {card.title}\n", encoding="utf-8")
+    from factonio.ledger.observations import assign_design
+    from factonio.orchestrator.plan_design import record_design
+    from factonio.verification.plan_review import DEFINE
+
+    assign_design(ws.name, ws.repo.full, DEFINE, version=None, key=directory.name)(conn, card.id)
+    run = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (card.id,)).fetchone()[0]
+    record_design(card.id, run)
+    conn.execute("UPDATE tasks SET status='done', current_run_id=NULL WHERE id=?", (card.id,))
+    conn.commit()
+    handoff_question(task_id=card.id)
+    pending = list(questions(ledger.read(ws.name)).values())
+    if len(pending) != 1 or pending[0].asked.data["facts"]["card_id"] != card.id:
+        raise SeedSetupError("the completed Design did not ask for review")
+    if approval is not None:
+        asked = pending[0].asked
+        decide(ws.name, asked.id, "approve_design", approval, asked.data["digest"], Caller("desktop", False, (), True))
 
 
 def record_trail(plan: Plan) -> None:
@@ -350,16 +458,22 @@ def materialize(plan: Plan, owned: Owned) -> None:
     Only a directory this process created can be ``owned``: no destination is ever taken from a caller."""
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio.trail.store import connect as trail_connect
-
     prove_fresh(owned)
     with connect_closing():
         pass
-    trail_connect(create=True).close()
     register_repos(plan.repos, owned)
     start_workstreams(plan)
     insert_cards(plan, Path(store_kanban.resolve_kanban_db_path()))
     record_rounds(plan)
     record_trail(plan)
+    for ws in plan.workstreams:
+        if ws.design_review:
+            with connect_closing() as conn:
+                _review_design(conn, ws, *ws.design_review)
     capture_gates(plan)
+    from factonio.orchestrator.decisions import finished
+    from factonio.orchestrator.review_questions import sync
+    for ws in plan.workstreams:
+        if ws.rounds:
+            sync(ws.name, finished)
     prove_seeded(owned, plan)

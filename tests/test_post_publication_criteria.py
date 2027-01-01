@@ -63,7 +63,13 @@ def _card(kind: str, sha: str, verdict: Optional[str], **meta: Any) -> str:
 
 def _round(sha: str, behavior_verdict: str, **behavior_meta: Any) -> list[str]:
     """A local round: a passing Code Check plus a Behavior Check with ``behavior_verdict`` / metadata."""
-    return [_card("code", sha, "pass"), _card("behavior", sha, behavior_verdict, **behavior_meta)]
+    from tests._repo_fixtures import seed_check, seed_review
+
+    code, behavior = _card("code", sha, "pass"), _card("behavior", sha, behavior_verdict, **behavior_meta)
+    seed_review("t-pub", {"code": code, "behavior": behavior}, repository=REPO, branch=BRANCH, head=sha,
+                verdicts={"code": "pass"})
+    seed_check("t-pub", behavior, behavior_verdict, **behavior_meta)
+    return [code, behavior]
 
 
 def _next_second() -> None:

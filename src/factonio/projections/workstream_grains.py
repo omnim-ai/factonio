@@ -11,9 +11,8 @@ from types import MappingProxyType
 from typing import Any, Callable, Hashable, Mapping, NamedTuple, Optional, Sequence
 
 from .. import summaries, trail
+from ..ledger.plans import PlanRecord
 from ..arena.arena.manifests import runs_root, safe_workstream
-from ..foundation.run_files import confined_document
-from ..foundation.store_kanban import get_root_hermes_home_path
 from . import memo, store
 from .store_codec import Entry, Header
 from .watermark import read_fingerprints
@@ -138,24 +137,28 @@ def project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Map
     return views
 
 
-def spec_input(name: str) -> tuple[Optional[str], str]:
-    """``(text, token)`` of the workstream's own `runs/<workstream>/spec.md`: one regular file reached from the root
-    Hermes home without following any symlinked component (`plugin-data`, `runs` and the run directory included) and
-    read whole; ``text`` is ``None`` (no plan input) when it is missing, not regular, over
-    `run_files.DOCUMENT_MAX_BYTES`, not UTF-8 or holds a NUL. ``token`` (the bytes' SHA-256, ``absent`` without a file,
-    else ``unreadable``) joins the workstream's memo base, so a spec-only change or removal re-projects that view alone,
-    on the next read and after a restart."""
+def spec_input(name: str, record: PlanRecord) -> tuple[list[dict[str, Any]] | None, str]:
+    """Use recorded Units, not another Markdown parse. Verify that their public source is intact."""
     try:
         if safe_workstream(name) != name:
             return None, "absent"
     except ValueError:
         return None, "unreadable"
-    return confined_document(get_root_hermes_home_path(), runs_root() / name / "spec.md")
+    from .plan_source import recorded_document
+    try:
+        event = record.submission
+        if not event:
+            return None, "absent"
+        for name_in_plan in ("definition.json", "spec.md", "acceptance.md"):
+            recorded_document(name, name_in_plan, event.data["documents"][name_in_plan])
+        return event.data["units"], event.data["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, "unreadable"
 
 
-def spec_inputs(names: Sequence[str]) -> dict[str, tuple[Optional[str], str]]:
-    """`spec_input` of each workstream of one read."""
-    return {name: spec_input(name) for name in names}
+def spec_inputs(records: Mapping[str, PlanRecord]) -> dict[str, tuple[list[dict[str, Any]] | None, str]]:
+    """Recheck kept bytes on every read, even when the ledger has not moved."""
+    return {name: spec_input(name, record) for name, record in records.items()}
 
 
 # --- persisted views (`store`) ------------------------------------------------------------------------------------

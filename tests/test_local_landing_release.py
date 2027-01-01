@@ -493,7 +493,8 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             self.assertNotIn("Traceback", out + err)
             res = json.loads(out)
             self.assertEqual((code, res["ok"], res["merged"], res["refused"]), (1, False, False, True), res)
-            self.assertEqual(res["error"], "kanban.db is unreadable or corrupt; refusing to land any Change until "
+            self.assertEqual(res["error"], "Change feat/x failed the Verify gate: "
+                                           "kanban.db is unreadable or corrupt; refusing to land any Change until "
                                            "Factonio's kanban.db is restored")
             self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, sha))
             self.assertTrue(path.is_dir())
@@ -723,7 +724,12 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                                  (True, True, False, None), again)
                 self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)  # no duplicate landing commit
                 self.assertEqual(self._branch(repo), "")
-                self.assertEqual([r["evidence"]["merged"] for r in _trail_rows("land_change")], [True, True])
+                self.assertEqual([r["evidence"]["merged"] for r in _trail_rows("land_change")], [True])
+                from factonio import ledger
+                jobs = [job for events in ledger.histories("action.requested").values()
+                        for job in ledger.attempts(events, "finish_land")]
+                self.assertEqual(len(jobs), 1)
+                self.assertEqual(jobs[0][1].data["outcome"], "done")
 
     def test_replay_still_refuses_a_moved_missing_or_conflicting_branch(self):
         with isolated_hermes_home(stores=True) as home:
@@ -918,7 +924,8 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                              (sha, "SECRET=1\n"))
 
     def test_build_title_lookup_validates_and_never_raises(self):
-        from factonio.foundation.store_kanban import query_local_build_title, resolve_kanban_db_path
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.repos.build_title import query_local_build_title
 
         with isolated_hermes_home() as home:
             db = resolve_kanban_db_path()
@@ -1212,9 +1219,11 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
                     self.assertTrue(path.is_dir())
                     self.assertTrue((repo / ".git" / "worktrees" / "t_dead01").is_dir())
                     self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/x"), sha)
+        with isolated_hermes_home(stores=True) as home:
+            repo, path, sha = self._local_fixture(home)
             with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()), \
                     mock.patch(f"{_PM}.release_local_cleanup", side_effect=RuntimeError("boom")):
-                code, stdout, _ = _cli()("land-change", "local-app", "feat/x", "--expected-head-sha", sha,
+                code, stdout, _ = _cli(owner=True)("land-change", "local-app", "feat/x", "--expected-head-sha", sha,
                                          "--workstream", "t-pub", "--json")
             out = json.loads(stdout)
             self.assertEqual((code, out["ok"], out["merged"]), (0, True, True), out)
@@ -1244,7 +1253,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
         class Gh(ask.FakeGh):
             def __call__(self, args: list[str], **kwargs: Any) -> Any:
                 if args[:2] == ["api", "graphql"]:
-                    node = {**ask._pr_node(), "headRefName": branch, "headRefOid": sha}
+                    node = {**ask._pr_node(number), "headRefName": branch, "headRefOid": sha}
                     node["commits"]["nodes"][0]["commit"]["oid"] = sha
                     out = {"data": {"repository": {"pullRequest": node, "defaultBranchRef": {"name": "main"}}}}
                     return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(out), "")
@@ -1255,7 +1264,14 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
 
         with _git_env(), mock.patch("factonio.repos._run_gh", Gh()), \
                 mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):
-            return land_change("acme/sample", 21, expected_head_sha=expected or sha, check_trunk_drift=False, **kw)
+            from factonio.trail import landings
+            from tests._repo_fixtures import seed_review
+            number = 21 + len(landings())
+            from factonio import ledger
+            serial = len(ledger.read("t-release"))
+            seed_review("t-release", {"code": f"t_c{serial}", "behavior": f"t_b{serial}"}, repository="acme/sample",
+                        change=number, head=sha, verdicts={"code": "pass", "behavior": "pass"})
+            return land_change("acme/sample", number, expected_head_sha=expected or sha, check_trunk_drift=False, **kw)
 
     def test_github_merge_releases_owned_worktrees_and_deletes_the_worker_branch(self):
         for ignored in (False, True):
@@ -1324,7 +1340,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
                         mock.patch(f"{_PM}.land_authorization", return_value=GateDecision(True, "ok", "")), \
                         mock.patch(f"{_PM}.forge_gate_facts", return_value={}), \
                         mock.patch(f"{_PM}.gate_refusal", return_value=None), \
-                        mock.patch(f"{_PM}._authorization_refusal", return_value=None), \
+                        mock.patch(f"{_PM}._authorization_refusal", side_effect=lambda r, *_: r.update(authorization={"round": None})), \
                         mock.patch(f"{_PM}._land_with_adapter", side_effect=landed):
                     res = land_change("grp-svc", 3, expected_head_sha=sha)
                 self.assertEqual((res["ok"], res["merged"]), (True, merged), res)

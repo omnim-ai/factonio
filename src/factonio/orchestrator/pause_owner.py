@@ -1,5 +1,5 @@
-"""What the owner's pause and resume share (`orchestrator.pause_actions`, `orchestrator.pause_resume`): the
-owner-only preflight, the recorded reason, the Workstream's repository, the one pause / resume row writer, the
+"""What pause and resume share (`orchestrator.pause_actions`, `orchestrator.pause_resume`): the
+preflight, the recorded reason, the Workstream's repository, the pause / resume ledger writer, the
 board-scoped pending-decision count and the landed / restacked Changes the Decision Trail recorded."""
 
 from __future__ import annotations
@@ -9,19 +9,21 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from ..config.config import in_worker_context
 from ..foundation.shared_reads import StoreChangedError, guarded_ro
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
-                                       board_file, chunked_in_query, open_kanban_ro,
+                                       board_file, chunked_in_query, open_kanban_ro, tasks_table,
                                        resolve_kanban_db_path, sqlite_problem)
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import (landed_as, on_fork, PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS,
-                                     scrub_loosening_hints, workstream_archived)
-from ..trail import log_decision_once, query_decisions_by_name
-from ..trail.decisions import workstream_repos_on_conn
-from ..trail.pause import latest_on, read_known
+from ..foundation.vocabulary import (
+    PAUSE_HOLD_KEY_PREFIX, StateUnknown, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints, workstream_archived,
+)
+from ..foundation import host_bindings
+from ..ledger.moves import moves
+from ..trail.pause import repo_slug as repo_slug
+from .pause_history import board_stamp, latest
 from ..verification.pause import FORGE_DECISIONS
 from .common import facade
 
@@ -31,17 +33,24 @@ OWNER_ONLY = ("`hermes factonio {action}` is owner-only: run it outside the fact
               "Kanban worker run (HERMES_KANBAN_TASK).")
 
 
+def on_board(board: str | None) -> contextlib.AbstractContextManager[Any]:
+    """Scope implicit board reads and writes to the board named by an action or hook."""
+    from hermes_cli.kanban_db import scoped_current_board
+
+    return scoped_current_board(board) if board else contextlib.nullcontext()
+
+
 def pending_decisions(workstream: str, board: Optional[str]) -> int:
     """The Workstream's needs-you count from the served read model, read on ``board`` (the board the Workstream
     lives on, which the action runs on). A count that cannot be read raises `CardStateUnknown` naming this read and
     its error, never a fallback: pause evidence and resume decide work from it."""
-    from hermes_cli.kanban_db import scoped_current_board
-
     try:
-        with scoped_current_board(board) if board else contextlib.nullcontext():
+        with on_board(board):
             return int(facade().needs_you_total(workstream))
     except Exception as exc:
-        raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
+        # The page hides the cause of an unreadable record. An owner action needs the rule's refusal.
+        reason = exc.__cause__ if isinstance(exc.__cause__, StateUnknown) else exc
+        raise CardStateUnknown(f"the pending decisions cannot be read ({reason})", workstream) from None
 
 
 def reported_pending(workstream: str, board: Optional[str]) -> Optional[int]:
@@ -57,10 +66,9 @@ def board_slug(db_path: str) -> Optional[str]:
     """The slug of the Hermes board whose `kanban.db` is ``db_path`` (a real path, as pause entries record it),
     ``None`` when no board resolves to it."""
     from hermes_cli.kanban_db import kanban_db_path
-    from hermes_cli.kanban_db_boards import list_boards
+    from ..foundation.store_kanban import board_slugs
 
-    slugs = (str(meta.get("slug") or "") for meta in list_boards())
-    return next((s for s in slugs if s and os.path.realpath(kanban_db_path(board=s)) == db_path), None)
+    return next((s for s in board_slugs() if os.path.realpath(kanban_db_path(board=s)) == db_path), None)
 
 
 def board_label(db_path: Any) -> str:
@@ -113,15 +121,17 @@ class WorkstreamArchived(CardCreationRefused):
 
 
 def archived(conn: sqlite3.Connection, workstream: str) -> bool:
-    """Whether board ``conn`` shows ``workstream`` archived, from every worker Card in any status, read afresh on
-    each call; a board that cannot be read is `CardStateUnknown`, never "not archived"."""
+    """Whether ``workstream`` is archived, from every worker Card on board ``conn`` in any status, read afresh on each call. The
+    record answers once none is left. A board that cannot be read is `CardStateUnknown`, never "not archived"."""
     try:
-        rows = conn.execute(f"SELECT id, assignee, status, {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE "
+        rows = conn.execute(f"SELECT id, assignee, status, {KANBAN_WORKSTREAM_COLUMN} FROM {tasks_table(conn)} WHERE "
                             f"{KANBAN_WORKSTREAM_COLUMN} = ? AND assignee = ?", (workstream, WORKER_PROFILE)).fetchall()
     except (sqlite3.Error, OSError) as exc:
         raise CardStateUnknown(f"the board kanban.db is {sqlite_problem(exc)} ({exc})", workstream) from None
     keys = ("id", "assignee", "status", "workstream")
-    return workstream_archived(workstream, [dict(zip(keys, row, strict=True)) for row in rows])
+    from ..trail.pause import put_away
+    cards = [dict(zip(keys, row, strict=True)) for row in rows]
+    return workstream_archived(workstream, cards) if cards else put_away(workstream)
 
 
 def archived_refusal(conn: sqlite3.Connection, workstream: str) -> Optional[dict[str, Any]]:
@@ -148,7 +158,10 @@ def preflight(workstream: Any, why: Any, action: str) -> tuple[Optional[dict[str
         return refused(workstream, OWNER_ONLY.format(action=action)), None
     try:
         validate_workstream_slug(workstream)
-        return None, _clean_why(why)
+        cleaned = _clean_why(why)
+        from .pause_history import require_writable
+        require_writable(workstream, required=True)
+        return None, cleaned
     except ValueError as exc:
         return refused(workstream, str(exc)), None
 
@@ -157,34 +170,24 @@ def decision_why(default: str, why: Optional[str]) -> str:
     return scrub_loosening_hints(f"{default}: {why}" if why else default, default)[:WHY_MAX_CHARS]
 
 
-def repo_slug(workstream: str) -> str:
-    """The Workstream's repository from its start entry (``""`` when none); `TrailUnavailable` when unreadable."""
-    return read_known(workstream, lambda conn: workstream_repos_on_conn(conn, [workstream]).get(workstream, ""))
-
-
-def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
+def commit_hold(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
                       result: str, repo: str, row_id: Optional[str] = None,
-                      idempotency_key: Optional[str] = None,
-                      claim: Optional[Callable[[sqlite3.Connection], Any]] = None
+                      idempotency_key: Optional[str] = None
                       ) -> tuple[dict[str, Any], bool]:
-    """Append one ``decision`` row unless the Workstream's newest pause / resume row already is one, checked inside
-    the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged. A
-    written row gets ``row_id`` and ``idempotency_key`` when given. A ``claim`` (a first pause's board,
-    `orchestrator.pause.claimed_board`) runs first in the same transaction; what it raises appends nothing. The row goes only to an existing `trail.db` (only
-    Workstream start creates it); a missing one, or any other Trail store error, is `TrailUnavailable` (``state_unknown``)."""
+    """Serialize with board claims, but keep the path out of the ledger."""
     if decision not in WORKSTREAM_PAUSE_DECISIONS:
-        raise ValueError(f"decision must be one of {', '.join(WORKSTREAM_PAUSE_DECISIONS)}")
-
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
-        if claim is not None:
-            claim(conn)
-        latest = latest_on(conn, [workstream]).get(workstream)
-        return str(latest["id"]) if latest is not None and latest["decision"] == decision else None
-
-    row, status = log_decision_once(
-        decision, existing=existing, workstream=workstream, repo_slug=repo, phase="gate",
-        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id, idempotency_key=idempotency_key)
-    return row, status == "written"
+        raise ValueError("Expected pause or resume.")
+    details = dict(evidence)
+    board = details.pop("board")
+    slug = board_slug(board)
+    if os.path.realpath(resolve_kanban_db_path(slug)) != board:
+        raise CardStateUnknown("The board could not be identified. Please try again.", workstream)
+    prior = latest(workstream)
+    if prior and prior["decision"] == decision:
+        return prior, False
+    facts = {"repo": repo, "board_name": slug, "board_stamp": board_stamp(board), "result": result, "evidence": details}
+    receipt = host_bindings.record_command(workstream, decision, actor, facts, note=why, identity=row_id, key=idempotency_key)
+    return {"id": receipt["decision_id"]}, True
 
 
 def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[dict[str, list[dict[str, Any]]]]]:
@@ -222,36 +225,36 @@ def canonical_repo(value: Any, workstream_repo: str) -> Optional[str]:
 
 
 def _change_fact(row: Mapping[str, Any], repo: str, head: Any) -> dict[str, Any]:
-    """A ``land_change`` / ``restack_change`` row as a target fact: ``change_id`` is a branch or a Change number. A landing
-    on the integration fork is one of the Repository's local branch, at the head it was verified at."""
-    evidence = row_evidence(row)
-    if row.get("decision") == "land_change" and on_fork(evidence):
-        branch, landed = landed_as(evidence)
-        return {"branch": branch, "repo": canonical_repo(evidence.get("registered_repo"), repo), "head_sha": landed,
-                "ts": row.get("ts")}
-    change = evidence.get("change_id")
+    """A ``land_change`` / ``restack_change`` row as a target fact: ``change_id`` is a branch or a Change number."""
+    change = row_evidence(row).get("change_id")
     target: dict[str, Any] = {"branch": change} if isinstance(change, str) else {"pr_number": change}
-    return {**target, "repo": canonical_repo(evidence.get("repo") or row.get("repo_slug"), repo),
+    return {**target, "repo": canonical_repo(row_evidence(row).get("repo") or row.get("repo_slug"), repo),
             "head_sha": head, "ts": row.get("ts")}
 
 
 def landed_changes(repo: str) -> list[dict[str, Any]]:
     """Every ``land_change`` row with result ``merged``, of any Workstream (a landing may record none)."""
-    return [_change_fact(r, repo, None) for r in query_decisions_by_name("land_change") if r.get("result") == "merged"]
+    from ..ledger.landings import landings
+    return [_change_fact(r, repo, None) for r in landings(complete=True)]
+
+
+def closed_changes(repo: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_change_fact(row, repo, None) for row in rows if row["evidence"].get("change_closed")]
 
 
 def published_changes(workstream: str, repo: str) -> list[dict[str, Any]]:
     """The Change each published local branch of ``workstream`` became, at the head it was published at (`is_landed`). A
     publication that recorded no Workstream counts too; its Repository, branch and head still have to match."""
+    from ..ledger.publications import publications
+
     return [{**_change_fact(r, repo, row_evidence(r).get("head_sha")), "head_branch": row_evidence(r).get("branch")}
-            for r in query_decisions_by_name("publish_change")
-            if r.get("result") in FORGE_DECISIONS["publish_change"] and r.get("workstream") in (workstream, "", None)]
+            for r in publications(complete=True) if r["workstream"] in (workstream, "")]
 
 
 def sent_restacks(repo: str) -> list[dict[str, Any]]:
     """Every sent restack or base-only update of any Workstream (the owner CLI records them unscoped), matched to its Build
     by repository and target (`recorded_head`) or, base-only, by its Card (`published_build`)."""
-    rows = [(r, row_evidence(r)) for name in ("restack_change", "rebase_change") for r in query_decisions_by_name(name)
-            if r.get("result") in FORGE_DECISIONS[name] and not row_evidence(r).get("dry_run")]
+    rows = [(r, row_evidence(r)) for r in moves()
+            if r["result"] in FORGE_DECISIONS[r["decision"]] and row_evidence(r).get("pushed") is True]
     return [{**_change_fact(r, repo, ev.get("new_head_sha")), "head_branch": ev.get("head_branch"),
              "build_card_id": r.get("card_id") if r["decision"] == "rebase_change" else None} for r, ev in rows]

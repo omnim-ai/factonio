@@ -8,12 +8,12 @@ import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId, isOwnerGate, useActionExecutor } from '../../api/actions'
 import { useCiClock } from '../../api/ciRefresh'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { RETRY_KIND, RETRY_STAGE } from '../../api/routes'
-import { useEffect, useState } from '../../api/runtime'
+import { reviewLinkFollowed } from '../../api/host'
+import { RETRY_STAGE, specialistsHref } from '../../api/routes'
+import { useEffect } from '../../api/runtime'
 import type { CiClock } from '../../api/ciRefresh'
 import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
 import type { ReportResponse } from '../../api/v2'
-import { useAnswerEnds } from '../../api/workerAnswer'
 import { Badge, pausedGlyph } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { CiHerald, ciDerived, ciView, compactWord, useManualRefresh, useServedGates } from '../../components/CiEvidence'
@@ -22,10 +22,10 @@ import { ScreenState } from '../../components/ScreenState'
 import { FramingGlyph, StateGlyph, UNCONFIRMED, gateWord, hintOf, legacyFramingStatus } from '../../components/Spine'
 import { shortSha } from '../../pure/formatters'
 import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, TaxonomyResponse, UnitDetailV2, WorkUnitRefV2, WorkViewV2, WorkstreamDetailResponse } from '../../types/api.generated'
+import { DepartedQuestions, questionId } from '../directives/DecisionCard'
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
-import { RejectionChoice, besideChoice, isDismissed, pairOf, rejectionChoice } from '../inbox/RejectionChoice'
 import { UnitDecisionPages } from '../rail/Decisions'
 import { framingStepsOf } from '../rail/railData'
 import { AuditLink } from '../rail/NavLink'
@@ -43,11 +43,10 @@ import { OwnerGates, isGateItem } from './OwnerGates'
 import { PauseBlock, PauseButton, PauseDetails, PausedNote, usePausePanel } from './PauseSummary'
 import type { PausePanel } from './PauseSummary'
 import type { Go, WsRoute } from './route'
-import { DECISION_KIND, RetryDecisionBlock, useRecordedResult } from './RetryDecision'
 import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
 import { SpecialistReviews } from './SpecialistReviews'
-import { Actions, FramingSub, STAGE_ACTION_KINDS, StagePanel, stageSub } from './StagePanels'
+import { Actions, DESIGN_TOPIC, FramingSub, STAGE_ACTION_KINDS, StagePanel, stageSub } from './StagePanels'
 import { ChangeLink, INVESTIGATE, UnitsSection } from './Units'
 import { AllRounds, RetryFindings, StageNote, UnitMeta, WaitLines } from './UnitFacts'
 import { byUnitKey } from './UnitRow'
@@ -191,31 +190,7 @@ const laneReason = (item: InboxItemV2 | undefined): string | null => {
   return typeof reason === 'string' && reason.trim() !== '' ? reason : null
 }
 
-interface ActProps { keep: Keep; ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined; tone: string | null; onReviews: () => void
-  /** The Unit's built-in checks' rejection, which may not be its shown `item`: its choice sits beside its Countersign. */
-  check: InboxItemV2 | undefined }
-
-const ToReviews = ({ onReviews }: { onReviews: () => void }) =>
-  <button type="button" className="fc2-link" data-action="open-specialist-reviews" onClick={onReviews}>{'Go to Specialist reviews'}</button>
-
-/** The unit's served actions, the built-in checks' choice paired with its Countersign alone. */
-function CheckActs({ ctx, check, acts }: { ctx: PluginContext; check: InboxItemV2 | undefined; acts: readonly ActionV2[] }) {
-  const [pair, rest] = pairOf(check, acts)
-  return <>
-    <RejectionChoice key="pair" ctx={ctx} item={check}>{pair.length > 0 ? <Actions ctx={ctx} actions={pair} /> : null}</RejectionChoice>
-    {rest.length > 0 ? <Actions key="rest" ctx={ctx} actions={rest} /> : null}
-  </>
-}
-
-/** A dismissed rejection's stamp and standing: the built-in checks' beside its undo here; a specialist's leads to its own. */
-function DismissedAct({ ctx, item, acts, check, onReviews }: Omit<ActProps, 'actions' | 'tone' | 'item' | 'keep'> & { item: InboxItemV2; acts: readonly ActionV2[] }) {
-  return <div className="fc2-insp-act" data-lane={laneOf(item)} role="region" aria-label="Owner action">
-    {item === check ? null : <p key="s">{[item.lane_reason, item.sentence].filter(Boolean).join(' ')}</p>}
-    {item === check ? null : <ToReviews key="g" onReviews={onReviews} />}
-    <CheckActs key="c" ctx={ctx} check={check} acts={acts} />
-  </div>
-}
-
+interface ActProps { keep: Keep; ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined; tone: string | null }
 /** Not needed from you: a maintenance item's reason, then its served actions without emphasis (a disabled one shows its
  * served reason), else a being-handled item's sentence. */
 function QuietAct({ ctx, item, acts }: { ctx: PluginContext; item: InboxItemV2 | undefined; acts: readonly ActionV2[] }) {
@@ -227,17 +202,11 @@ function QuietAct({ ctx, item, acts }: { ctx: PluginContext; item: InboxItemV2 |
   </div>
 }
 
-/** A needs-you item: a specialist rejection's pointer, else its intervention card with the unit's served actions, then
- * the built-in rejection it is not, with its own choice and Countersign. */
-function NeedsAct({ ctx, item, acts, check, onReviews, keep }: Omit<ActProps, 'actions' | 'tone' | 'item'> & { item: InboxItemV2; acts: readonly ActionV2[] }) {
-  if (item.kind === SPECIALIST_KIND) return <ReviewsPointer ctx={ctx} item={item} acts={acts} check={check} onReviews={onReviews} />
+function NeedsAct({ ctx, item, acts, keep }: Omit<ActProps, 'actions' | 'tone' | 'item'> & { item: InboxItemV2; acts: readonly ActionV2[] }) {
   // A blocked card's own served action (`Check again`) is the shown item's, not the unit's.
   const own = (it: InboxItemV2) => (it.kind === 'reply_blocked' ? it.actions.filter(a => !acts.some(b => actionId(b) === actionId(a))) : [])
-  const apart = item !== check && rejectionChoice(check) !== null
-  const signs = apart ? acts.filter(a => a.kind === 'countersign') : []
   return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
-    <InterventionCard key={item.id} keep={keep} ctx={ctx} item={item} variant="insp" actions={it => [...acts.filter(a => !signs.includes(a)), ...own(it)]} />
-    {apart ? <RejectionChoice key="check" ctx={ctx} item={check}>{signs.length > 0 ? <Actions ctx={ctx} actions={signs} /> : null}</RejectionChoice> : null}
+    <InterventionCard key={item.id} keep={keep} ctx={ctx} item={item} variant="insp" actions={it => [...acts, ...own(it)]} />
   </div>
 }
 
@@ -246,49 +215,24 @@ function NeedsAct({ ctx, item, acts, check, onReviews, keep }: Omit<ActProps, 'a
  * `QuietAct`; with neither item nor action, "Nothing needed from you" unless the served tone is `bad`/`warn` (a
  * rejected unit without an action is not settled).
  */
-function ActionBlock({ ctx, actions, item, tone, onReviews, check, keep }: ActProps) {
-  const acts = besideChoice(check, actions.filter(a => !IN_STAGE_PANEL.has(a.kind)))
-  if (item?.needs_you === true) return <NeedsAct keep={keep} ctx={ctx} item={item} acts={acts} check={check} onReviews={onReviews} />
-  if (item !== undefined && isDismissed(item)) return <DismissedAct ctx={ctx} item={item} acts={acts} check={check} onReviews={onReviews} />
+function ActionBlock({ ctx, actions, item, tone, keep }: ActProps) {
+  const acts = actions.filter(a => !IN_STAGE_PANEL.has(a.kind))
+  if (item?.needs_you === true) return <NeedsAct keep={keep} ctx={ctx} item={item} acts={acts} />
   if (item !== undefined || acts.length > 0) return <QuietAct ctx={ctx} item={item} acts={acts} />
   return UNSETTLED.has(tone) ? null : <p className="fc2-insp-calm">{'Nothing needed from you'}</p>
 }
 
-const SPECIALIST_KIND = 'specialist_rejection'
-
-/**
- * A failing specialist review needs you: its countersign lives in `Specialist reviews`, so the block shows the served
- * sentence (with an open choice, what failed and what dismissing does) and leads there (never a second filled button),
- * then any other served unit action, the built-in checks' with their own choice.
- */
-function ReviewsPointer({ ctx, item, acts, check, onReviews }: { ctx: PluginContext; item: InboxItemV2; acts: readonly ActionV2[]; check: InboxItemV2 | undefined; onReviews: () => void }) {
-  const effect = rejectionChoice(item)?.action.consequence_label
-  return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
-    <p key="t">{effect === undefined ? item.sentence : item.context ?? item.sentence}</p>
-    {effect === undefined ? null : <p key="e" className="fc2-help">{effect}</p>}
-    <ToReviews key="g" onReviews={onReviews} />
-    <CheckActs key="a" ctx={ctx} check={check} acts={acts} />
-  </div>
-}
-
 interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined
-  retry: InboxItemV2 | undefined; check: InboxItemV2 | undefined; onReviews: () => void; keep: Keep
+  keep: Keep
   /** An owner gate above already needs you, or what does is not read: the block never says that nothing is needed. */
   gated: boolean }
 
 /** A unit's served actions without its owner gates (`OwnerGates` shows those). */
 const ungated = (unit: UnitDetailV2 | null): ActionV2[] => (unit === null ? [] : unit.actions.filter(a => !isOwnerGate(a)))
 
-/** The action block of a unit (its served actions; a Retry-limit decision, served on the unit or needing you in the
- * inbox (`retry`): its own block, whatever the inbox read's state) or of a workstream (whose served actions live in
- * the Design step). */
-function UnitAction({ ctx, detail, unit, item, retry, check, onReviews, gated, keep }: UnitActionProps) {
-  const recorded = useRecordedResult(ctx, unit) !== null  // a decision recorded here keeps its result
+function UnitAction({ ctx, detail, unit, item, gated, keep }: UnitActionProps) {
   const acts = ungated(unit)
-  if (unit !== null && (recorded || retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
-    return <RetryDecisionBlock keep={keep} ctx={ctx} item={retry} unit={unit} actions={acts.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
-  }
-  return <ActionBlock keep={keep} ctx={ctx} actions={acts} item={item} tone={gated ? 'warn' : (unit ?? detail).tone} check={check} onReviews={onReviews} />
+  return <ActionBlock keep={keep} ctx={ctx} actions={acts} item={item} tone={gated ? 'warn' : (unit ?? detail).tone} />
 }
 
 /** A design awaiting approval: its decision lives in the Design step; elsewhere the block points there. */
@@ -414,11 +358,11 @@ function Stages({ ctx, detail, unit, go, steps, stage, framing, designItem, refr
 }
 
 /** `Specialist reviews` (when the backend serves the capability and the unit a review), History, then decisions. */
-function UnitSections({ ctx, detail, unit, jump, rejection, keep, children }: { children?: ReactNode; keep: Place; ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; jump: number; rejection: InboxItemV2 | undefined }) {
+function UnitSections({ ctx, detail, unit, keep, children }: { children?: ReactNode; keep: Place; ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; }) {
   const served = hasCapability(useStatusQuery(ctx).status.data, 'specialist_reviewers')
   const review = served ? unit.specialist_review ?? null : null
   return <>
-    {review === null ? null : <SpecialistReviews key="sr" keep={keep} ctx={ctx} review={review} unit={unit} workstream={detail.workstream} repo={detail.repo} item={rejection} focus={jump} link={keep.link?.section === 'specialist_reviews' ? keep.link : null} />}
+    {review === null ? null : <SpecialistReviews key="sr" keep={keep} ctx={ctx} review={review} unit={unit} workstream={detail.workstream} repo={detail.repo} link={keep.link?.section === 'specialist_reviews' ? keep.link : null} />}
     {children ?? <RoundsHistory key="hist" rounds={unit.rounds} entry={retryHistory(unit)} />}
     <UnitDecisions key="dec" ctx={ctx} ws={detail.workstream} unit={unit} />
   </>
@@ -429,21 +373,26 @@ function UnitSections({ ctx, detail, unit, jump, rejection, keep, children }: { 
  * (served workstream actions) in the Design step; its item is the Design step's served need, else the workstream's own
  * design approval.
  */
-function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, items: readonly InboxItemV2[], item: InboxItemV2 | undefined) {
+function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, items: readonly InboxItemV2[], here: readonly InboxItemV2[]) {
   const framing = framingOf(detail)
   const design = framing.find(s => s.phase === 'design')
   const awaiting = unit === null && design?.status === 'awaiting'
   const needId = design?.need?.item_id
-  const designItem = (needId === undefined ? undefined : items.find(i => i.id === needId)) ?? (awaiting && item?.kind === 'approve_design' ? item : undefined)
+  const designItem = items.find(i => i.id === needId) ?? (awaiting ? here.find(i => i.kind === DESIGN_TOPIC) : undefined)
   return { framing, awaiting, designItem }
 }
 
 /** The decisions a workstream lists at once, whichever Unit each is on; a design's stays in the Design step. */
 const listedOf = (asks: WorkstreamAsks, awaiting: boolean, designItem: InboxItemV2 | undefined): readonly InboxItemV2[] =>
-  asks.listed.filter(i => !(awaiting && i.kind === 'approve_design' && i === designItem))
+  asks.listed.flatMap(i => {
+    if (i !== designItem) return [i]
+    if (awaiting && i.kind === DESIGN_TOPIC) return []
+    // Leave the worker's own controls on its card, not a second copy of the step's choices.
+    return [{ ...i, actions: i.actions.filter(a => a.kind !== 'decide' || a.pins['question'] === questionId(i)) }]
+  })
 
 /** Whether the workstream's own first item has the action block: not beside the list of decisions, nor a design's pointer. */
-const blockShown = (asks: WorkstreamAsks, awaiting: boolean): boolean => !awaiting && asks.listed.length + asks.ends.length === 0
+const blockShown = (asks: WorkstreamAsks, awaiting: boolean): boolean => !awaiting && asks.listed.length === 0
 
 interface AskProps extends Omit<UnitActionProps, 'gated'> {
   asks: WorkstreamAsks; gates: readonly InboxItemV2[]; awaiting: boolean; designItem: InboxItemV2 | undefined; stage: string; go: Go }
@@ -455,14 +404,22 @@ function asksRead({ inbox, enabled, paused }: ReturnType<typeof useGlobalInbox>,
   return { loading, unsure: loading || (enabled && (inbox.isError || paused)) }
 }
 
+function SpecialistLink({ ctx, unit, workstream }: { ctx: PluginContext; unit: UnitDetailV2 | null; workstream: string }) {
+  const served = hasCapability(useStatusQuery(ctx).status.data, 'specialist_reviewers')
+  return served && unit?.specialist_review ? <button type="button" className="fc2-link" data-action="open-specialist-reviews"
+    onClick={() => reviewLinkFollowed(specialistsHref(workstream, unit.key))}>{'Go to Specialist reviews'}</button> : null
+}
+
 /** What is asked of the owner: on a workstream every decision it waits for, whichever Unit it is on (a design's stays in
  * the Design step); else its owner gates and its one action block. */
 function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }: AskProps) {
   const { ctx, detail, unit, keep } = act
   const inbox = useGlobalInbox(ctx)
   const pointer = awaiting ? <DesignPointer key="design" item={designItem} stage={stage} go={go} /> : null
-  if (unit === null && asks.listed.length + asks.ends.length > 0) {
-    const unlisted = detail.actions.filter(a => !gates.some(g => g.actions.some(b => actionId(b) === actionId(a))))
+  const separate = unit === null && (awaiting || designItem !== undefined)
+  const actions = (unit ?? detail).actions.filter(a => !separate || a.kind !== 'decide')
+  if (unit === null && asks.listed.length > 0) {
+    const unlisted = unoffered(actions, asks.listed)
     return <>
       <PendingDecisions key="asks" keep={keep} ctx={ctx} detail={detail} asks={asks} go={go} />
       <OwnerGates key="gates" ctx={ctx} items={[]} actions={unlisted} />
@@ -472,7 +429,8 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }: AskPr
   const { loading, unsure } = asksRead(inbox, unit)
   return <>
     {loading ? <ScreenState key="unread" query={inbox.inbox}>{() => null}</ScreenState> : null}
-    <OwnerGates key="gates" keep={keep} ctx={ctx} items={gates} actions={(unit ?? detail).actions} />
+    <OwnerGates key="gates" keep={keep} ctx={ctx} items={gates.filter(i => !awaiting || i !== designItem)} actions={actions} />
+    <SpecialistLink key="sr" ctx={ctx} unit={unit} workstream={detail.workstream} />
     {pointer ?? <UnitAction key="act" {...act} gated={unsure || gates.length > 0} />}
   </>
 }
@@ -482,8 +440,6 @@ function LimitedContent({ ctx, detail, route, go, clock, place, panel }: Content
   const unit = detail.units.find(u => u.key === route.unit) ?? null
   const ci = ciView(unit, clock, useManualRefresh(ctx, detail.workstream, unit))
   const taxonomy = useTaxonomy(ctx)
-  // Counts `Go to Specialist reviews` presses: each one scrolls to and focuses the section.
-  const [jump, setJump] = useState(0)
   const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const every = useWorkstreamAsks(ctx, detail.workstream)
   // The unit's served need names its item; else its first item in the served order. An owner gate has its own card.
@@ -491,8 +447,7 @@ function LimitedContent({ ctx, detail, route, go, clock, place, panel }: Content
   const gates = here.filter(isGateItem)
   const others = [...items.filter(i => unit?.need != null && i.id === unit.need.item_id), ...here]
   const item = others.find(i => !isGateItem(i))
-  const unitItem = (kind: string) => (unit === null ? undefined : items.find(i => i.kind === kind && i.workstream === detail.workstream && i.unit_key === unit.key))
-  const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
+  const { framing, awaiting, designItem } = designOf(detail, unit, items, here)
   const asks = { ...every, listed: listedOf(every, awaiting, designItem) }
   const steps = stepsOf(framing, unit, ci, taxonomy)
   const stage = selectedStage(steps, route.stage, featuredOf(unit))
@@ -500,18 +455,18 @@ function LimitedContent({ ctx, detail, route, go, clock, place, panel }: Content
     <p key="lim" className="fc2-help" role="status" data-part="limited">{'Limited view. Decisions by Unit, planned Units and why a Unit waits need a newer Factonio backend.'}</p>
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
     <Header key="h" ctx={ctx} detail={detail} repo={route.repo} unit={unit} panel={panel} ci={ci} view={null} />
+    {unit?.review_acceptance ? <p key="accepted" className="fc2-note fc2-iv-pre">{unit.review_acceptance}</p> : null}
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} place={place} go={go} />
-    <AskArea key="act" keep={place} ctx={ctx} detail={detail} unit={unit} asks={asks} gates={gates} item={item} retry={unitItem(RETRY_KIND)} check={unitItem('review_rejection')}
-      onReviews={() => setJump(n => n + 1)} awaiting={awaiting} designItem={designItem} stage={stage} go={go} />
+    <AskArea key="act" keep={place} ctx={ctx} detail={detail} unit={unit} asks={asks} gates={gates} item={item}
+      awaiting={awaiting} designItem={designItem} stage={stage} go={go} />
     {unit === null ? <PauseDetails key="held" ctx={ctx} detail={detail} taxonomy={taxonomy} /> : null}
     <Stages key="stages" keep={place} ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
       ? <><QuietItems key="quiet" items={asks.quiet.filter(i => i !== item || !blockShown(asks, awaiting))} route={route} /><WorkstreamSections key="ws" keep={place} ctx={ctx} detail={detail} go={go} /></>
-      : <UnitSections key="unit" keep={place} ctx={ctx} detail={detail} unit={unit} jump={jump} rejection={unitItem(SPECIALIST_KIND)} />}
+      : <UnitSections key="unit" keep={place} ctx={ctx} detail={detail} unit={unit} />}
   </>
 }
 
-const STAGE_SET: ReadonlySet<string> = new Set([...STAGE_ACTION_KINDS, DECISION_KIND])
 const idsOf = (actions: readonly ActionV2[]): ReadonlySet<string> => new Set(actions.map(actionId))
 /** `actions` without what the cards of `items` already offer. */
 function unoffered(actions: readonly ActionV2[], items: readonly InboxItemV2[]): readonly ActionV2[] {
@@ -523,10 +478,9 @@ function unoffered(actions: readonly ActionV2[], items: readonly InboxItemV2[]):
 function useUnlisted(ctx: PluginContext, ws: string, needs: readonly (string | undefined)[], settled: boolean): boolean {
   const { inbox, paused } = useGlobalInbox(ctx)
   const executor = useActionExecutor(ctx)
-  const ends = useAnswerEnds(ctx)
   if (!settled || paused || inbox.data === undefined || inbox.isError || inbox.isFetching === true) return false
   const known = new Set(inbox.data.items.map(i => i.id))
-  return needs.some(id => id !== undefined && !known.has(id) && !executor.decided(id) && executor.left(id, v2Key('workstream', ws)) === null && ends.get(id) === null)
+  return needs.some(id => id !== undefined && !known.has(id) && !executor.decided(id) && executor.left(id, v2Key('workstream', ws)) === null)
 }
 
 const Unlisted = ({ onRetry }: { onRetry: () => void }) => <div className="fc2-note fc2-read-note" role="status" data-part="unlisted">
@@ -549,8 +503,9 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
   const steps = framingOf(detail)
   const unlisted = useUnlisted(ctx, detail.workstream, [...detail.units, ...steps].map(u => u.need?.item_id), settled)
   const { unread, unsure } = useAskState(ctx, null, unlisted)
-  const rest = unoffered(detail.actions, asks.listed)
-  const asked = asks.listed.length + asks.ends.length > 0
+  const rest = unoffered(detail.actions.filter(a => a.kind !== 'change_plan'), asks.listed)
+  const inDesign = (a: ActionV2) => a.kind === 'decide' && steps.some(s => s.phase === 'design' && s.status === 'awaiting')
+  const asked = asks.listed.length > 0
   const calm = !asked && !unsure && asks.quiet.length === 0 && !rest.some(a => a.enabled) && !UNSETTLED.has(detail.tone)
   return <>
     <Header key="h" ctx={ctx} detail={detail} repo={route.repo} unit={null} panel={panel} ci={null} view={view} />
@@ -559,36 +514,31 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
     {unlisted ? <Unlisted key="un" onRetry={onRetry} /> : null}
     {unread}
     {asked ? <PendingDecisions key="asks" keep={place} ctx={ctx} detail={detail} asks={asks} go={go} /> : null}
-    <OwnerGates key="gates" ctx={ctx} items={[]} actions={rest} />
+    <OwnerGates key="gates" ctx={ctx} items={[]} actions={rest.filter(a => !inDesign(a))} />
     {calm ? <p key="calm" className="fc2-insp-calm">{'Nothing needed from you'}</p> : null}
     <PauseDetails key="held" ctx={ctx} detail={detail} taxonomy={taxonomy} />
     {detail.mode === INVESTIGATE ? <Report key="report" ctx={ctx} ws={detail.workstream} /> : null}
     <WorkUnits key="units" ctx={ctx} view={view} detail={detail} go={go} clock={clock} place={place} />
-    <BeforeBuild key="before" ctx={ctx} detail={detail} steps={steps} place={place} actions={rest} />
+    <BeforeBuild key="before" ctx={ctx} detail={detail} steps={steps} place={place} actions={rest.filter(inDesign)} />
     <QuietItems key="quiet" items={asks.quiet} route={route} />
   </>
 }
 
 /** What a Unit asks of the owner: its own pending items only, then its served actions no item offers. */
-function UnitAsks({ ctx, detail, unit, route, go, onReviews, unlisted, keep }: { keep: Keep; ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; route: WsRoute; go: Go; onReviews: () => void; unlisted: boolean }) {
+function UnitAsks({ ctx, detail, unit, route, go, unlisted, keep }: { keep: Keep; ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; route: WsRoute; go: Go; unlisted: boolean }) {
   const asks = useWorkstreamAsks(ctx, detail.workstream, unit.key)
-  const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const { unread, unsure } = useAskState(ctx, unit, unlisted)
-  const recorded = useRecordedResult(ctx, unit) !== null
-  const listsRetry = asks.listed.some(i => i.kind === RETRY_KIND)
-  const decides = !listsRetry && (recorded || unit.actions.some(a => a.kind === DECISION_KIND))
   const rest = unoffered(unit.actions, asks.listed)
-  const [quiet, ...others] = asks.quiet
-  const acts = rest.filter(a => !isOwnerGate(a) && !STAGE_SET.has(a.kind))
-  const asked = asks.listed.length + asks.ends.length > 0
-  const pointer = (item: InboxItemV2) => (item.kind === SPECIALIST_KIND && unit.specialist_review != null
-    ? <ReviewsPointer ctx={ctx} item={item} acts={[]} check={undefined} onReviews={onReviews} /> : null)
+  const followUps = asks.quiet.filter(isGateItem)
+  const [quiet, ...others] = asks.quiet.filter(i => !followUps.includes(i))
+  const acts = rest.filter(a => !isOwnerGate(a) && !IN_STAGE_PANEL.has(a.kind))
+  const asked = asks.listed.length > 0
   return <>
     {unread}
-    {asked ? <PendingDecisions key="asks" keep={keep} ctx={ctx} detail={detail} asks={asks} go={go} within instead={pointer} /> : null}
-    {decides ? <RetryDecisionBlock key="retry" keep={keep} ctx={ctx} item={items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)} unit={unit} actions={[]} /> : null}
-    <OwnerGates key="gates" ctx={ctx} items={[]} actions={rest} />
-    <ActionBlock key="act" keep={keep} ctx={ctx} actions={acts} item={quiet} tone={asked || decides || unsure ? 'warn' : unit.tone} check={asks.quiet.find(i => i.kind === 'review_rejection')} onReviews={onReviews} />
+    {asked ? <PendingDecisions key="asks" keep={keep} ctx={ctx} detail={detail} asks={asks} go={go} within /> : null}
+    <OwnerGates key="gates" ctx={ctx} items={followUps} keep={keep} actions={rest} />
+    {asked || followUps.length > 0 ? <SpecialistLink key="sr" ctx={ctx} unit={unit} workstream={detail.workstream} /> : null}
+    <ActionBlock key="act" keep={keep} ctx={ctx} actions={acts} item={quiet} tone={asked || unsure ? 'warn' : unit.tone} />
     <QuietItems key="quiet" items={others} route={route} />
   </>
 }
@@ -603,24 +553,22 @@ function UnitRefresh({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) 
 function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, onRetry, unit }: ViewProps & { unit: UnitDetailV2 }) {
   const ci = ciView(unit, clock, useManualRefresh(ctx, detail.workstream, unit))
   const taxonomy = useTaxonomy(ctx)
-  const [jump, setJump] = useState(0)
   const unlisted = useUnlisted(ctx, detail.workstream, [unit.need?.item_id], settled)
-  const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const entry = unitRef(view, unit.key)
   const steps = stepsOf([], unit, ci, taxonomy).filter(s => s.stage !== RETRY_STAGE)
   const stage = selectedStage(steps, route.stage, unit.featured_stage)
-  const rejection = items.find(i => i.kind === SPECIALIST_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)
   return <>
     <ToWorkstream key="bc" title={detail.title} go={go} />
     <Header key="h" ctx={ctx} detail={detail} repo={route.repo} unit={unit} panel={panel} ci={ci} view={view} />
+    {unit.review_acceptance ? <p key="accepted" className="fc2-note fc2-iv-pre">{unit.review_acceptance}</p> : null}
     <UnitRefresh key="refresh" ctx={ctx} unit={unit} />
     <WaitLines key="wait" ctx={ctx} unit={unit} entry={entry} units={byUnitKey(detail.units)} />
     <StageNote key="note" route={route} go={go} unit={unit} stages={steps.map(s => s.stage)} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} place={place} go={go} />
     {unlisted ? <Unlisted key="un" onRetry={onRetry} /> : null}
-    <UnitAsks key="asks" keep={place} ctx={ctx} detail={detail} unit={unit} route={route} go={go} onReviews={() => setJump(n => n + 1)} unlisted={unlisted} />
+    <UnitAsks key="asks" keep={place} ctx={ctx} detail={detail} unit={unit} route={route} go={go} unlisted={unlisted} />
     <div key="stages" className="fc2-four"><Stages keep={place} ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={[]} designItem={undefined} refreshAbove /></div>
-    <UnitSections key="unit" keep={place} ctx={ctx} detail={detail} unit={unit} jump={jump} rejection={rejection}>
+    <UnitSections key="unit" keep={place} ctx={ctx} detail={detail} unit={unit}>
       <AllRounds key="rounds" unit={unit} place={place} />
       <RetryFindings key="found" unit={unit} place={place} />
     </UnitSections>
@@ -654,6 +602,7 @@ function InspectorBody({ ctx, ws, route, go, place }: InspectorProps) {
   const reads: Read[] = [...(query.data === undefined ? [] : [{ id: 'detail', what: 'this Workstream', query }]), { id: 'inbox', what: 'the decisions', query: inbox }]
   return <>
     <ReadNotes key="reads" reads={reads} paused={paused} />
+    {route.unit === null ? <DepartedQuestions key="results" ctx={ctx} place="insp" items={inbox.data?.items.filter(i => i.workstream === ws)} /> : null}
     {gone ? <NotHere key="gone" title="That workstream is not here" go={go} /> : <ScreenState key="body" query={heldQuery(query)} onRetry={() => { void query.refetch() }}>
       {detail => <InspectorContent key={`${detail.workstream}\u0000${route.unit ?? ''}`} ctx={ctx} detail={detail} route={route} go={go} clock={clock} place={place} panel={panel}
         settled={!query.isError && !paused && query.isFetching !== true} onRetry={() => { void query.refetch(); void inbox.refetch() }} />}
@@ -672,4 +621,3 @@ export function Inspector({ ctx, ws, route, go, place }: InspectorProps) {
     </CapabilityGate>
   </div>
 }
-

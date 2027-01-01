@@ -20,9 +20,12 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 from ..config.config import get_repo
-from ..metrics import card_targets, classify_phase
+from .. import ledger
+from ..ledger import closures
+from ..ledger.plans import governing_plan
 from ..foundation.host_bindings import require_archive_board
 from ..foundation.store_kanban import (
+    board_scope, tasks_table,
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
     WorkstreamOnOtherBoard,
@@ -48,10 +51,9 @@ from .worktrees import housekeep_branch, sweep_archived_cards
 # Patch seams (`factonio.repos._run_gh`, `_require_clean_str`) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
 
-TaskRuns = Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]
+Cards = Sequence[Mapping[str, Any]]
 
-_TASK_COLUMNS = ("id", "title", "assignee", "status", "workstream", "skills", "body", "result", "created_at",
-                 "workspace_path", "branch_name")
+_TASK_COLUMNS = ("id", "assignee", "status", "workstream", "workspace_path", "branch_name")
 _DB_ERRORS = (sqlite3.Error, OSError, RuntimeError)
 
 
@@ -104,22 +106,8 @@ def plan_workstream_archive(workstream: str, tasks: Sequence[Mapping[str, Any]])
     }
 
 
-def _targets_pr(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], repo: str, number: int) -> bool:
-    pr, _local = card_targets(dict(task), [dict(r) for r in runs])
-    return pr is not None and bool(pr) and str(pr.get("repo") or "").lower() == repo and pr.get("number") == number
-
-
-def _created_at(task: Mapping[str, Any]) -> float:
-    ts = task.get("created_at")
-    return float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts == ts else 0.0
-
-
-def _newest_card(tasks: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    impls = [t for t in tasks if classify_phase(dict(t)) == "build"]
-    pool = impls or list(tasks)
-    if not pool:
-        return None
-    return _card_id(max(pool, key=lambda t: (_created_at(t), _card_id(t)))) or None
+def _newest_card(matches: Cards) -> Optional[str]:
+    return _card_id(max(matches, key=lambda t: (t["build"], t["seq"]))) if matches else None
 
 
 def _resolve_scope_workstream(matches: Sequence[Mapping[str, Any]], workstream: Optional[str]) -> tuple[Optional[str], str]:
@@ -135,7 +123,8 @@ def _resolve_scope_workstream(matches: Sequence[Mapping[str, Any]], workstream: 
 def plan_pr_close_scope(
     repo: str,
     pr_number: int,
-    task_runs: TaskRuns,
+    cards: Cards,
+    targets: Cards,
     *,
     workstream: Optional[str],
     archive_workstream: bool,
@@ -151,16 +140,17 @@ def plan_pr_close_scope(
     Any ``running`` card in that live scope refuses.
     """
     target = repo.strip().lower()
-    matches = [t for t, runs in task_runs if _is_worker_card(t) and _targets_pr(t, runs, target, pr_number)]
+    matches = [t for t in targets if str(t["repo"]).lower() == target and t["number"] == pr_number]
     if workstream:
         matches = [t for t in matches if _card_workstream(t) == workstream]
     resolved, error = _resolve_scope_workstream(matches, workstream)
     if not error and archive_workstream and not resolved:
         error = "archive_workstream needs a workstream: pass one or close a PR whose cards name exactly one workstream"
     if archive_workstream and resolved:
-        scoped = [t for t, _runs in task_runs if _is_live_worker_card(t) and _card_workstream(t) == resolved]
+        scoped = [t for t in cards if _is_live_worker_card(t) and _card_workstream(t) == resolved]
     else:
-        scoped = [t for t in matches if _is_live_worker_card(t)]
+        owned = {(_card_workstream(t), _card_id(t)) for t in matches}
+        scoped = [t for t in cards if _is_live_worker_card(t) and (_card_workstream(t), _card_id(t)) in owned]
     running, archivable = _partition(scoped) if not error else ([], [])
     return {
         "workstream": resolved,
@@ -248,8 +238,8 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
 
 
-def _read_worker_cards(db_path: Path, *, workstream: Optional[str]) -> Optional[list[tuple[dict[str, Any], list[dict[str, Any]]]]]:
-    """Strict read-only ``(task, runs)`` pairs of ``WORKER_PROFILE`` cards; ``None`` when ``kanban.db`` is absent.
+def _read_worker_cards(db_path: Path, *, workstream: Optional[str]) -> Optional[list[dict[str, Any]]]:
+    """Read only ownership, liveness and cleanup paths; ``None`` when ``kanban.db`` is absent.
 
     Raises ``sqlite3.Error`` / ``OSError`` for an unreadable, non-regular or corrupt board.
     """
@@ -264,14 +254,7 @@ def _read_worker_cards(db_path: Path, *, workstream: Optional[str]) -> Optional[
         if workstream is not None:
             where, params = where + f" AND {KANBAN_WORKSTREAM_COLUMN} = ?", [*params, workstream]
         tasks = [dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks WHERE {where}", params).fetchall()]
-        runs: dict[str, list[dict[str, Any]]] = {}
-        if tasks and _has_table(conn, "task_runs"):
-            for r in chunked_in_query(
-                conn, "SELECT task_id, metadata FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id ASC",
-                [t["id"] for t in tasks],
-            ):
-                runs.setdefault(str(r["task_id"]), []).append(dict(r))
-    return [(t, runs.get(str(t["id"]), [])) for t in tasks]
+    return tasks
 
 
 # --- archive shell -----------------------------------------------------------------------------------
@@ -287,10 +270,10 @@ def _scope_rows(
 ) -> list[Mapping[str, Any]]:
     if card_workstreams is None:
         return conn.execute(
-            f"SELECT id, status FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND assignee = ?", (workstream, WORKER_PROFILE)
+            f"SELECT id, status FROM {tasks_table(conn)} WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND assignee = ?", (workstream, WORKER_PROFILE)
         ).fetchall()
     rows = chunked_in_query(
-        conn, f"SELECT id, status, {WORKSTREAM_SELECT} FROM tasks WHERE assignee = ? AND id IN ({{placeholders}})",
+        conn, f"SELECT id, status, {WORKSTREAM_SELECT} FROM {tasks_table(conn)} WHERE assignee = ? AND id IN ({{placeholders}})",
         list(card_workstreams), prefix_params=(WORKER_PROFILE,),
     )
     return owned_scope_rows([dict(r) for r in rows], card_workstreams)
@@ -347,7 +330,7 @@ def _archive_holds(kanban_db: ModuleType, conn: sqlite3.Connection, workstream: 
     """Archive the Workstream's open pause hold Cards (unassigned, keyed `PAUSE_HOLD_KEY_PREFIX`), returning them.
     Run only after every other Card of the Workstream is archived: archiving a hold first would release the Cards it
     holds, so a dispatcher tick could start one before its own archive."""
-    rows = conn.execute(f"SELECT id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND COALESCE(assignee, '') = '' "
+    rows = conn.execute(f"SELECT id FROM {tasks_table(conn)} WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND COALESCE(assignee, '') = '' "
                         "AND substr(idempotency_key, 1, ?) = ? AND status NOT IN ('done', 'archived') ORDER BY rowid",
                         (workstream, len(PAUSE_HOLD_KEY_PREFIX), PAUSE_HOLD_KEY_PREFIX)).fetchall()
     archived: list[str] = []
@@ -374,7 +357,7 @@ def _archive_cards(
     still be archived. Closing that window (an atomic cross-card archive, or a conditional "archive only if
     not running / still owned" precondition) needs Hermes Core ``kanban_db.archive_task`` support: raw SQL
     writes to the Kanban tasks table are forbidden here and ``write_txn`` forbids nesting. The caller records reason /
-    actor in ``trail.db``. Never creates an absent ``kanban.db``.
+    actor in the ledger. Never creates an absent ``kanban.db``.
     """
     out: dict[str, Any] = {
         "archived_card_ids": [], "running_card_ids": [], "refused": False, "db_error": False, "error": "",
@@ -386,6 +369,7 @@ def _archive_cards(
 
     archived: list[str] = []
     with connect_closing(db_path=db_path) as conn:
+        board_scope(conn, True)
         rows = [{"id": str(r["id"]), "status": r["status"]} for r in _scope_rows(conn, workstream, card_workstreams)]
         running, archivable = _partition(rows)
         owners = {c: card_workstreams[c] if card_workstreams is not None else str(workstream or "") for c in archivable}
@@ -413,15 +397,25 @@ def _archive_outcome(path: Path, *, workstream: Optional[str], card_workstreams:
 # --- trail ---------------------------------------------------------------------------------------------
 
 
-def _record(decision: str, *, phase: str, repo_slug: str, why: str, fallback: str, evidence: dict[str, Any],
-            result: str, workstream: Optional[str], card_id: Optional[str], actor: str) -> None:
-    from ..trail import best_effort, record_transition
+def _unconfirmed(res: dict[str, Any], exc: Exception) -> dict[str, Any]:
+    res.update(ok=False, db_error=True, blocked_by="state_unknown", error=f"Could not confirm the action in the ledger: {exc}")
+    return res
 
-    with best_effort():
-        record_transition(
-            decision, repo_slug=repo_slug, phase=phase, why=scrub_loosening_hints(why, fallback)[:500],
-            evidence=evidence, result=result, workstream=workstream or "", card_id=card_id or "", actor=actor,
-        )
+
+def _begin(res: dict[str, Any], actor: str, kind: str) -> ledger.Event:
+    import hashlib
+    stream = res.get("workstream") or "repo:" + hashlib.sha256(str(res["repo"]).lower().encode()).hexdigest()[:20]
+    who = {"cli": "owner", "human": "owner", "agent": "orchestrator"}.get(actor, actor)
+    return closures.request(stream, kind, who, repo=res["repo"], change_id=res.get("pr_number"),
+                            reason=res.get("reason"), superseded_by=res.get("superseded_by_pr"),
+                            delete_branch=res.get("delete_branch"), archive_workstream=res.get("archive_workstream"))
+
+
+def _record(action: ledger.Event, *, phase: str, repo_slug: str, why: str, fallback: str, evidence: dict[str, Any],
+            result: str, workstream: Optional[str], card_id: Optional[str]) -> None:
+    row = dict(repo_slug=repo_slug, phase=phase, why=scrub_loosening_hints(why, fallback)[:500],
+               evidence=evidence, result=result, workstream=workstream or "", card_id=card_id or "")
+    closures.settle(action, row, {"error": "unknown", "refused": "refused"}.get(result, "done"))
 
 
 def _echo(value: Any) -> Optional[str]:
@@ -473,21 +467,6 @@ def _validate_archive_inputs(workstream: Any, why: Any, repo_spec: Any, actor: A
     )
 
 
-def _card_targets(cards: TaskRuns) -> tuple[list[int], list[str]]:
-    """``(pr_numbers, repos)`` the cards target: PR numbers, and repos named by PR or local-branch targets."""
-    numbers: set[int] = set()
-    repos: set[str] = set()
-    for t, runs in cards:
-        pr, local = card_targets(dict(t), [dict(r) for r in runs])
-        if pr and isinstance(pr.get("number"), int) and not isinstance(pr.get("number"), bool):
-            numbers.add(pr["number"])
-        for target in (pr, local):
-            repo = target.get("repo") if target else None
-            if isinstance(repo, str) and repo.strip():
-                repos.add(repo.strip())
-    return sorted(numbers), sorted(repos)
-
-
 def _canonical_repo(repo_spec: str) -> Optional[str]:
     entry = get_repo(repo_spec)
     if entry and isinstance(entry.get("repo"), str) and entry["repo"].strip():
@@ -504,19 +483,18 @@ def _workstream_repo(workstream: str, repo_spec: Optional[str], repos: list[str]
         return _canonical_repo(repo_spec) or repo_spec
     if len(repos) == 1:
         return repos[0]
-    from ..trail import workstream_repos_from_trail
+    origin = governing_plan(ledger.read(workstream)).origin
+    return origin.data["repo"] if origin else None
 
-    return workstream_repos_from_trail([workstream]).get(workstream)
 
-
-def _record_archive(res: dict[str, Any], *, result: str, why: Optional[str], actor: str) -> None:
+def _record_archive(res: dict[str, Any], action: ledger.Event, *, result: str, why: Optional[str]) -> None:
     count = int(res["archived_count"])
     default = (
         f"Archived {count} card(s) in workstream {res['workstream']}" if result == "archived"
         else str(res.get("error") or "archive refused")
     )
     _record(
-        "archive_workstream", phase="gate", repo_slug=str(res.get("repo") or ""),
+        action, phase="gate", repo_slug=str(res.get("repo") or ""),
         why=f"{default}: {why}" if why else default, fallback=f"workstream {result}",
         evidence=_with_cleanup({
             "workstream": res["workstream"], "archived_card_ids": res["archived_card_ids"], "archived_count": count,
@@ -524,7 +502,7 @@ def _record_archive(res: dict[str, Any], *, result: str, why: Optional[str], act
             **({"archived_hold_ids": res["archived_hold_ids"]} if res.get("archived_hold_ids") else {}),
             "gate": {"check": "no_running_cards", "archived_count": count, "running_count": len(res["running_card_ids"])},
         }, res),
-        result=result, workstream=res["workstream"], card_id=None, actor=actor,
+        result=result, workstream=res["workstream"], card_id=None,
     )
 
 
@@ -542,28 +520,25 @@ def _board_refusal(workstream: str, here: str) -> dict[str, Any]:
     return {}
 
 
-def _refuse_running(res: dict[str, Any], running: list[str], *, why: Optional[str], actor: str, record_trail: bool) -> dict[str, Any]:
+def _refuse_running(res: dict[str, Any], running: list[str]) -> dict[str, Any]:
     res.update(refused=True, running_card_ids=running,
                error=f"Refusing to archive: running card(s) {', '.join(running)}; wait for them to finish")
-    if record_trail:
-        _record_archive(res, result="refused", why=why, actor=actor)
     return res
 
 
-def _archive_cleanup(res: Mapping[str, Any], cards: TaskRuns, path: Path, board: Optional[str]) -> WorktreeCleanup:
+def _archive_cleanup(res: Mapping[str, Any], cards: Cards, path: Path, board: Optional[str]) -> WorktreeCleanup:
     """Sweep every archived Factonio card of the workstream (newly or previously archived, so a rerun retries held
     items) in ``res["repo"]``'s checkout; cards are matched by ``workspace_path`` / ``branch_name``."""
     entry = get_repo(res["repo"]) if res.get("repo") else None
     if entry is None:
         return _cleanup_failed("the workstream's repository is unresolvable or not registered")
     done = set(res["archived_card_ids"])
-    rows = [{**t, "status": "archived"} if _card_id(t) in done else dict(t) for t, _runs in cards]
+    rows = [{**t, "status": "archived"} if _card_id(t) in done else dict(t) for t in cards]
     return sweep_archived_cards(entry, rows, kanban_db_path=path, board=board)
 
 
 def _archive_planned(
-    res: dict[str, Any], path: Path, sweep: Callable[[Mapping[str, Any]], WorktreeCleanup], *,
-    why: Optional[str], actor: str, record_trail: bool,
+    res: dict[str, Any], path: Path, sweep: Callable[[Mapping[str, Any]], WorktreeCleanup],
 ) -> dict[str, Any]:
     outcome = _archive_outcome(path, workstream=res["workstream"], card_workstreams=None)  # a pause hold goes last
     archived = outcome["archived_card_ids"]
@@ -572,15 +547,11 @@ def _archive_planned(
         res["archived_hold_ids"] = outcome["archived_hold_ids"]
     if outcome["db_error"]:
         res.update(db_error=True, error=f"kanban.db archive failed after {len(archived)} card(s): {outcome['error']}")
-        if record_trail:
-            _record_archive(res, result="error", why=why, actor=actor)
         return res
     if outcome["refused"]:
-        return _refuse_running(res, outcome["running_card_ids"], why=why, actor=actor, record_trail=record_trail)
+        return _refuse_running(res, outcome["running_card_ids"])
     res.update(ok=True, archived=True, already_archived=not archived)
     res["worktree_cleanup"] = _isolated_cleanup(lambda: sweep(res))
-    if (archived or res.get("archived_hold_ids")) and record_trail:
-        _record_archive(res, result="archived", why=why, actor=actor)
     return res
 
 
@@ -592,11 +563,10 @@ def archive_workstream(
     actor: str = "orchestrator",
     board: Optional[str] = None,
     db_path: Optional[Path] = None,
-    record_trail: bool = True,
 ) -> dict[str, Any]:
     """Archive every non-archived Factonio card of ``workstream`` (fail closed on any ``running`` card).
 
-    ``not_found`` when ``kanban.db`` is absent (never created) or holds no Factonio card for ``workstream``;
+    ``not_found`` when ``kanban.db`` is absent (never created) or nothing was ever accepted as ``workstream`` and it has no card;
     ``db_error`` when it is unreadable or corrupt. Cards on a board the Workstream does not live on are refused
     (``blocked_by: other_board``) before any effect, as are Cards whose board the Trail cannot tell (``db_error``,
     ``blocked_by: state_unknown``). Idempotent ``already_archived`` when nothing is left.
@@ -613,25 +583,39 @@ def archive_workstream(
     res["workstream"] = clean_workstream
     path = _db_path(db_path, board)
     try:
-        cards = _read_worker_cards(path, workstream=clean_workstream)
+        cards, history = _read_worker_cards(path, workstream=clean_workstream), ledger.read(clean_workstream)
     except _DB_ERRORS as exc:
         return {**res, "db_error": True, "error": f"kanban.db is unreadable: {exc}"}
-    plan = plan_workstream_archive(clean_workstream, [t for t, _runs in cards or []])
-    if cards is None or plan["not_found"]:
+    except ledger.LedgerUnavailable as exc:
+        return _unconfirmed(res, exc)
+    plan = plan_workstream_archive(clean_workstream, cards or [])
+    if cards is None or plan["not_found"] and not governing_plan(history).origin:  # accepted work is listed even without a Card
         return {**res, "not_found": True, "error": f"No Factonio cards found for workstream {clean_workstream!r}"}
     path = Path(os.path.realpath(path))  # the file checked here is the one archived and swept below
     refusal = _board_refusal(clean_workstream, str(path))
     if refusal:
         return {**res, **refusal}
-    res["pr_numbers"], repos = _card_targets(cards)
-    res["repo"] = _workstream_repo(clean_workstream, clean_repo, repos)
-    if plan["refused"]:
-        return _refuse_running(res, plan["running_card_ids"], why=clean_why, actor=clean_actor, record_trail=record_trail)
 
     def sweep(done: Mapping[str, Any]) -> WorktreeCleanup:
-        return _archive_cleanup(done, cards or [], path, board)
+        return _archive_cleanup(done, cards, path, board)
 
-    return _archive_planned(res, path, sweep, why=clean_why, actor=clean_actor, record_trail=record_trail)
+    try:
+        targets = closures.targets(history)
+        live = {c["id"] for c in cards if _is_live_worker_card(c)}
+        res["pr_numbers"] = sorted({t["number"] for t in targets if t["number"] and t["id"] in live})
+        res["repo"] = _workstream_repo(clean_workstream, clean_repo, sorted({t["repo"] for t in targets if t["repo"]}))
+        if (plan["already_archived"] or plan["not_found"]) and closures.archived(history):
+            return _archive_planned(res, path, sweep)
+        action = _begin(res, clean_actor, "archive_workstream")
+        if plan["refused"]:
+            _refuse_running(res, plan["running_card_ids"])
+        else:
+            _archive_planned(res, path, sweep)
+        result = "archived" if res["ok"] else "refused" if res["refused"] else "error"
+        _record_archive(res, action, result=result, why=clean_why)
+        return res
+    except (ledger.LedgerUnavailable, ValueError) as exc:
+        return _unconfirmed(res, exc)
 
 
 # --- close_pr -------------------------------------------------------------------------------------------
@@ -653,8 +637,9 @@ def _close_result(repo_spec: Any, pr_number: Any, reason: Any, superseded_by_pr:
 class _CloseRun:
     """One close attempt: shared result dict plus its single ``close_change`` trail row on finish."""
 
-    def __init__(self, res: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool) -> None:
-        self.res, self.why, self.actor, self.record_trail = res, why, actor, record_trail
+    def __init__(self, res: dict[str, Any], *, why: Optional[str], actor: str) -> None:
+        self.res, self.why, self.actor = res, why, actor
+        self.action: ledger.Event | None = None
         self.scope: dict[str, Any] = {}
         self.path = Path()  # the real `kanban.db` `_plan_close` checked: the one archived and swept
         self.head: tuple[str, bool] = ("", False)  # (head branch, provably same-repository) once read back CLOSED
@@ -666,8 +651,14 @@ class _CloseRun:
         res["refused"] = outcome == "refused"
         res["ok"] = outcome in CLOSE_CHANGE_REASONS
         res["closed"] = res["ok"]
-        if self.record_trail:
-            self._record(outcome, check)
+        if isinstance(res["repo"], str) and res.get("pr_number") and self.actor in ("cli", "human", "owner", "system", "agent", "orchestrator"):
+            try:
+                self._record(outcome, check)
+            except (ledger.LedgerUnavailable, ValueError) as exc:
+                if not res["refused"] or self.action is not None:
+                    return _unconfirmed(res, exc)
+                import logging
+                logging.getLogger(__name__).warning("Could not record the close refusal: %s", type(exc).__name__)
         return res
 
     def _record(self, outcome: str, check: str) -> None:
@@ -688,10 +679,10 @@ class _CloseRun:
         evidence["gate"] = {"check": check, "state": res.get("state"), "running_card_ids": res["running_card_ids"]}
         _with_cleanup(evidence, res)
         _record(
-            "close_change", phase="merge", repo_slug=str(res.get("repo") or ""),
+            self.action or _begin(res, self.actor, "close_change"), phase="merge", repo_slug=str(res.get("repo") or ""),
             why=f"{default}: {self.why}" if self.why and outcome in CLOSE_CHANGE_REASONS else default,
             fallback=f"close_change {outcome}", evidence=evidence, result=outcome,
-            workstream=res.get("workstream"), card_id=res.get("card_id"), actor=self.actor,
+            workstream=res.get("workstream"), card_id=res.get("card_id"),
         )
 
 
@@ -861,11 +852,21 @@ def _plan_close(run: _CloseRun, path: Path, clean: dict[str, Any], full_repo: st
     try:
         run.path = real_board_path(path)
         cards = _read_worker_cards(run.path, workstream=None)
+    except ledger.LedgerUnavailable as exc:
+        res["workstream"] = clean["workstream"]
+        return _unconfirmed(res, exc)
     except _DB_ERRORS as exc:
         res["db_error"] = True
         return run.finish("refused", "kanban_unreadable", f"kanban.db is unreadable: {exc}")
+    try:
+        stream = clean["workstream"]
+        histories = [ledger.read(stream)] if stream else ledger.histories(("attempt.started", "round.opened")).values()
+        targets = [row for history in histories for row in closures.targets(history)]
+    except ledger.LedgerUnavailable as exc:
+        res["workstream"] = clean["workstream"]
+        return _unconfirmed(res, exc)
     plan = plan_pr_close_scope(
-        full_repo, clean["pr_number"], cards or [], workstream=clean["workstream"],
+        full_repo, clean["pr_number"], cards or [], targets, workstream=clean["workstream"],
         archive_workstream=clean["archive_workstream"], card_id=clean["card_id"],
     )
     res.update(workstream=plan["workstream"], card_id=plan["card_id"])
@@ -878,6 +879,10 @@ def _plan_close(run: _CloseRun, path: Path, clean: dict[str, Any], full_repo: st
     if plan["refused"]:
         return run.finish("refused", "no_running_cards" if plan["running_card_ids"] else "scope", plan["error"])
     run.scope = plan
+    try:
+        run.action = _begin(res, run.actor, "close_change")
+    except (ledger.LedgerUnavailable, ValueError) as exc:
+        return _unconfirmed(res, exc)
     return None
 
 
@@ -930,7 +935,6 @@ def close_pr(
     actor: str = "orchestrator",
     board: Optional[str] = None,
     db_path: Optional[Path] = None,
-    record_trail: bool = True,
 ) -> dict[str, Any]:
     """Close (``abandoned``) or supersede a Factonio PR and archive its Kanban cards, fail closed.
 
@@ -945,7 +949,7 @@ def close_pr(
     to a healthy Trail: a missing or damaged one is never created or repaired and leaves the result unchanged.
     """
     res = _close_result(repo_spec, pr_number, reason, superseded_by_pr)
-    run = _CloseRun(res, why=None, actor=_echo(actor) or "orchestrator", record_trail=bool(record_trail))
+    run = _CloseRun(res, why=None, actor=_echo(actor) or "orchestrator")
     try:
         clean = _validate_close_pr_inputs(
             repo_spec, pr_number, reason=reason, superseded_by_pr=superseded_by_pr, delete_branch=delete_branch,

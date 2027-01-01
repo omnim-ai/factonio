@@ -1,6 +1,6 @@
 # The served `/v2` actions and the owner decisions posted from them, of `dashboard/schemas.py` (stdlib + Pydantic only,
-# like it): `ActionV2`, then the exact bodies and results of `POST /v2/plan-decision`, `/v2/promise-approval`,
-# `/v2/merge-only-limit` and `/specialists/rerun`.
+# like it): `ActionV2`, then the exact bodies and results of `POST /v2/decide`,
+# `/specialists/rerun`.
 #
 # Never imported: `dashboard/schemas.py` runs this file in its own namespace after its shared base ``_Wire`` and checks,
 # so these models are that module's own (its ``__module__``, ``__all__`` and OpenAPI). No module docstring: it would
@@ -35,6 +35,7 @@ class ActionV2(_Wire):
     method: Literal["POST", "PATCH"]; pins: dict[str, str | int | bool | list[str] | None]
     inputs: list[ActionInputV2]; confirmation: Literal["none", "hold_or_sha", "confirm"]
     accepts_idempotency_key: bool
+    still_waits: Optional[Literal[True]] = None  # after this answer the same matter still waits for the owner, as a held plan does
 
     _text = field_validator("kind", "label", "consequence_label")(staticmethod(_non_blank_text))
     _relative_endpoint = field_validator("endpoint")(staticmethod(_check_endpoint))
@@ -59,35 +60,17 @@ _Count = Annotated[int, Field(ge=0)]
 _Why = Annotated[str, Field(min_length=1, max_length=4000, pattern=r"\S")]
 
 
-class PlanDecisionRequest(_Wire):
-    """`POST /v2/plan-decision`: the owner's choice on one exact plan; ``why`` exactly for ``request-changes``."""
+class PlanChangeRequest(_Wire):
+    """A confirmed request to replace the exact plan in force."""
 
-    repo: _Ident; workstream: _Ident; producer_card_id: _Ident; run_id: _Positive; version: _Digest
-    period: str = Field(pattern=r"^[0-9a-f]{32}$"); generation: _Count; terms_digest: _Digest
-    choice: Literal["approve", "hold", "request-changes"]; confirmed: Literal[True]
-    why: Optional[str] = Field(default=None, min_length=1, max_length=4000, pattern=r"\S")
-
-    @model_validator(mode="after")
-    def _feedback(self) -> "PlanDecisionRequest":
-        if ("why" in self.model_fields_set) != (self.choice == "request-changes") or ("why" in self.model_fields_set and self.why is None):
-            raise ValueError("why is required for request-changes and refused for any other choice")
-        return self
+    workstream: _Ident; version: _Digest; note: _Why; confirmed: Literal[True]
 
 
-class PromiseApprovalRequest(_Wire):
-    """`POST /v2/promise-approval`: the owner's approval of one amendment Card's promise change, in its current wait."""
+class DecideRequest(_Wire):
+    """`POST /v2/decide`: the offered option on the exact question, with an optional owner note."""
 
-    repo: _Ident; workstream: _Ident; unit: Optional[str] = Field(min_length=1, max_length=200, pattern=_IDENT); amendment_card_id: _Ident
-    reason: Literal["approach", "scenario_fix"]; promise_digest: _Digest; wait_digest: _Digest; why: _Why
-    confirmed: Literal[True]
-
-
-class MergeOnlyLimitRequest(_Wire):
-    """`POST /v2/merge-only-limit`: the owner's one answer to a merge-only question past the cap."""
-
-    repo: _Ident; workstream: _Ident; unit: Optional[str] = Field(min_length=1, max_length=200, pattern=_IDENT); request_id: _Ident; change_id: _Positive
-    source_card_id: _Ident; head_sha: _Commit; base_sha: _Commit; count_used: _Count; cap: _Positive
-    terms_digest: _Digest; choice: Literal["grant", "decline"]; why: _Why; confirmed: Literal[True]
+    stream: _Ident; question: str = Field(pattern=r"^e_[0-9a-f]{12}$"); option: _Ident; digest: _Digest
+    note: str = Field(default="", max_length=4000); confirmed: Literal[True]
 
 
 class SpecialistAttemptV2(_Wire):
@@ -135,22 +118,11 @@ class SpecialistRerunErrorDetail(_Wire):
 class SpecialistRerunError(_Wire): detail: SpecialistRerunErrorDetail
 
 
-class PromiseApprovalResponse(_Wire):  # 201: recorded once per amendment Card, so never a replay
+class DecisionResponse(_Wire):
     ok: Literal[True]; decision_id: str; workstream: str; replayed: bool; message: str
 
 
-class MergeOnlyLimitResponse(PromiseApprovalResponse):
-    """201 for a new answer, 200 for the same one again (the original decision; its first reason stands)."""
+class DecideResponse(DecisionResponse):
+    """The receipt for the owner's recorded answer; ``delivery`` is what became of what it starts, null when that is nothing."""
 
-
-class PlanDecisionResponse(PromiseApprovalResponse):
-    """201 for a new choice, 200 for the same one again. A request for changes also says whether a Define Card delivers
-    it: ``pending`` with no Card means recorded, and the same confirmation again finishes the delivery."""
-
-    delivery: Optional[Literal["delivered", "pending"]] = None; revision_card_id: Optional[str] = None
-
-    @model_validator(mode="after")
-    def _delivered(self) -> "PlanDecisionResponse":
-        if (self.delivery == "delivered") != (self.revision_card_id is not None):
-            raise ValueError("revision_card_id names the Card exactly when the request is delivered")
-        return self
+    delivery: Optional[Literal["done", "pending", "refused"]]

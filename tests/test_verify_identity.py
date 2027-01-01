@@ -42,8 +42,7 @@ class TestReviewKeyCore(unittest.TestCase):
         changes: dict[str, Any] = {
             "repository": dataclasses.replace(TARGET.repository, host="git.acme.dev"), "workstream": "t-other",
             "unit": "u1", "parent": "t_build", "change": 8, "branch": "feat", "base_branch": "stack-base",
-            "base_commit": None, "review_base": "b" * 40, "head_sha": "c" * 40,
-            "binding_revision": "d_1"}
+            "base_commit": None, "review_base": "b" * 40, "head_sha": "c" * 40}
         self.assertEqual(set(changes), {f.name for f in dataclasses.fields(r.ReviewTarget)})
         keys = [r.review_key(dataclasses.replace(TARGET, **{k: v}), POLICY) for k, v in changes.items()]
         self.assertEqual(len({*keys, r.review_key(TARGET, POLICY)}), len(changes) + 1)
@@ -84,10 +83,8 @@ class TestReviewKeyCore(unittest.TestCase):
 
 
 def _rows() -> list[dict[str, Any]]:
-    """This Workstream's `spawn_verify` rows, newest first, as `hermes factonio trail --json` prints them."""
-    code, out, err = _cli()("--json", "trail", "--workstream", WS)
-    assert code == 0, err
-    return [row for row in json.loads(out)["decisions"] if row["decision"] == "spawn_verify"]
+    from tests._recorded import recorded
+    return recorded("spawn_verify", WS)
 
 
 def _key() -> Optional[str]:
@@ -98,6 +95,14 @@ def _settle() -> None:
     """End every active Card, so the next request starts a round of its own instead of getting the active one back."""
     from hermes_cli.kanban_db_connect import connect_closing
 
+    from factonio import ledger
+    from factonio.verification.review_record import reviews
+    from tests._repo_fixtures import seed_check
+
+    for group in reviews(ledger.read(WS)).values():
+        for check in (*group[-1].checks, *group[-1].controlling):
+            if not check.report:
+                seed_check(WS, check.card, "pass")
     with connect_closing() as conn:
         conn.execute("UPDATE tasks SET status = 'done'")
         conn.commit()
@@ -402,7 +407,18 @@ class TestVerifyIdentityCachedUi(unittest.TestCase):
                     self.assertEqual([again, after], [unknown] * 2)
                     self.assertEqual(len({unknown, ui, no_ui}), 3)
                 with self.subTest(rigor=shape["rigor"], cached=False, design=True):
+                    from hermes_cli import kanban_db as kb
+                    from hermes_cli.kanban_db_connect import connect_closing
+                    from factonio.ledger.observations import assign_design
+                    from tests._repo_fixtures import seed_design
+
                     _write(run_data_dir(WS), "design/DESIGN.md", "# Design\n")
+                    with connect_closing() as conn:
+                        card = kb.create_task(conn, title="[design] Screen", assignee="factonio", tenant=WS,
+                                              body=f"- Repository: `acme/svc`\n- Workstream: `{WS}`\n", skills=["factonio:design"])
+                    assign_design(WS, "acme/svc", "define", version=None, key=None)(None, card)
+                    seed_design(card)
+                    _complete(card, None)
                     omitted, ui, no_ui = self._rounds(shape, head, "ui-false", (None, True), (True, True), (False, False))
                     self.assertEqual(omitted, ui, "design artifacts outrank the receipt")
                     self.assertNotEqual(no_ui, ui, "an explicit False outranks design artifacts")
@@ -502,13 +518,21 @@ class TestVerifyIdentityPolicy(unittest.TestCase):
                 others.append(self._key())
             self.assertEqual(len({key, *others}), 6)
 
-    def test_verify_identity_target_unpinned_and_older_rounds_have_no_key_and_stay_readable(self):
+    def test_verify_identity_target_without_a_commit_cannot_start_a_round(self):
+        from factonio import ledger
+        from tests._mechanical_verify import skipped_mechanical_verify
+
         with isolated_hermes_home(stores=True) as home:
             self._home(home)
-            res = self._spawn(head_sha=None)
-            row = _rows()[0]
-            self.assertNotIn("review_key", row["evidence"])
-            self.assertEqual(row["evidence"]["verify_code_task_id"], res["verify_code_task_id"])
+            # A caller may omit the head if the live gate supplies it. Here neither can.
+            gate = skipped_mechanical_verify("acme/svc", WS, 7)
+            before = _task_count()
+            with mock.patch("factonio.orchestrator.run_mechanical_verify", return_value={**gate, "head_sha": None}), \
+                    self.assertRaisesRegex(ValueError, "exact commit"):
+                self._spawn(head_sha=None)
+            self.assertEqual(_rows(), [])
+            self.assertEqual(_task_count(), before)
+            self.assertFalse(any(e.type == "round.opened" for e in ledger.read(WS)))
 
 
 if __name__ == "__main__":

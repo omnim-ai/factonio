@@ -113,7 +113,7 @@ describe('Work detail: a Workstream', () => {
   })
 
   test('the design approval is asked once: on its item while one is listed, else in Design, which then opens', () => {
-    const approve = { ...action('approve_design', 'Approve design', { workstream: WS, card_id: 't_d' }), endpoint: '/trail/decisions' }
+    const approve = { ...action('decide', 'Approve design', { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' }), endpoint: '/v2/decide' }
     const ask = item('design', null, { kind: 'approve_design', actions: [approve] })
     const framing_steps = [{ phase: 'define', label: 'Define', status: 'done', latest: null, wall_seconds: 60 }, { phase: 'design', label: 'Design', status: 'awaiting', latest: null, wall_seconds: null }]
     const over = { actions: [approve], framing: { define: 'done', design: 'awaiting' }, framing_steps, work_view: { ...VIEW, item_ids: ['design'] } }
@@ -123,6 +123,23 @@ describe('Work detail: a Workstream', () => {
       const offered = (root: unknown) => findAll(root, n => n.type === 'button' && normText(n).startsWith('Approve design')).length
       expect([want, offered(tree), offered(section(tree, want))]).toEqual([want, 1, 1])
     }
+  })
+
+  test('the Design fold keeps the receipt when the question leaves, but not beside a replacement', async () => {
+    const choice = { ...action('decide', 'Approve design', { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'yes' }), endpoint: '/v2/decide' }
+    const served = (actions: unknown[], design: string) => serve({ inbox: ok(inboxOf([A, B])), workstream: ok(detailOf({ actions, framing: { define: 'done', design } })) })
+    served([choice], 'awaiting')
+    const message = 'Your choice was saved.'
+    const m = mountArea('page', { rest: () => ({ decision_id: 'e_123456789abc', message, delivery: 'pending' }) })
+    const fold = () => section(detail(at(m)), 'design')
+    press(fold(), 'run')
+    await tick()
+    served([], 'done')
+    expect(normText(fold())).toContain(message)
+    expect(env.notifications).toEqual([{ kind: 'warning', message: `Approve design · ${message} (e_123456789abc)` }])
+    served([{ ...choice, pins: { ...choice.pins, question: 'e_aa1234567891' } }], 'awaiting')
+    expect(normText(fold())).not.toContain(message)
+    expect(m.posts()).toHaveLength(1)
   })
 
   test('`Next` goes on from the decision last gone to, whatever left or arrived since, and wraps at the end', () => {
@@ -217,6 +234,27 @@ describe('Work detail: one Unit', () => {
     expect([badge('pr:1'), badge('pr:5')]).toEqual(['Line of pr:1', 'CI data expired'])
     serve({ workstream: ok(detailOf({ work_view: undefined })) })
     expect(badge('pr:1')).toBe('Verified')
+  })
+
+  test('a handled acceptance stays on its Unit with its author, time, reason and a single take-back choice until landing', () => {
+    const pins = { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'take_back' }
+    const takeBack = { ...action('decide', 'Take back acceptance', pins), endpoint: '/v2/decide', confirmation: 'confirm', still_waits: true,
+      inputs: [{ name: 'note', label: 'Note', type: 'multiline', required: true, max_length: 4000, initial: null }] }
+    const follow = item('decision-1', 'pr:3', { kind: 'decision', actions: [takeBack], intervention: { headline: 'Take back this acceptance?', options: [{ id: 'take_back' }] } })
+    const summary = 'Specialist review · Accepted by the owner · 2026-12-30 20:15 UTC\nI checked this.\nIntentional change.'
+    const units = UNITS.map(u => u.key === 'pr:3' ? { ...u, review_acceptance: summary } : u)
+    const read = (landed: boolean) => serve({
+      status: ok({ ok: true, capabilities: [...CAPS, 'v2_question'] }), workstream: ok(detailOf({ units })),
+      inbox: o => o.queryKey[3] === 'question' ? ok(follow) : ok(inboxOf(landed ? [] : [{ ...follow, needs_you: false, lane: 'handled' }])),
+    })
+    read(false)
+    const tree = show(inUnit('pr:3'))
+    expect(normText(tree)).toContain(summary.replaceAll('\n', ' '))
+    expect(cards(tree)).toEqual([])
+    expect(findAll(tree, n => n.type === 'button' && normText(n).startsWith('Take back acceptance'))).toHaveLength(1)
+    expect(normText(show(inUnit('pr:2')))).not.toContain('Take back acceptance')
+    read(true)
+    expect(normText(show(inUnit('pr:3')))).not.toContain('Take back acceptance')
   })
 
   test('another quiet item opened from a Unit keeps the Repository and All', () => {

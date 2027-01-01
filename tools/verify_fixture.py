@@ -2,10 +2,10 @@
 """Disposable, worker-guarded Factonio Dashboard session for Verify workers (#597).
 
 Run from the checkout under review. Each run creates a private Hermes home under an existing safe parent, initializes
-its `kanban.db` and `trail.db`, records a `start_workstream` decision and one ready Build Card per Workstream through
+its `kanban.db` and `ledger.db`, records a `request.accepted` decision and one ready Build Card per Workstream through
 Factonio's own Card creation gate, and serves this checkout's Dashboard API router on IPv4 loopback behind a fresh
-per-run bearer header. The worker identity, ancestry checks and delegation fence stay in force: reads (status, Cards,
-trail, Workstreams, the Inbox and its items, host resource pools) succeed, Inbox actions are not served (404), and
+per-run bearer header. The worker identity, ancestry checks and delegation fence stay in force: reads (status,
+Trail, Workstreams, the Inbox and its items, host resource pools) succeed, Inbox actions are not served (404), and
 owner-only actions (pause, resume, replacing the pools) return the Dashboard's own 403. With `--seed` the run starts instead from one validated declarative
 seed (Repositories and specialist policies, Workstreams, Cards, Verify rounds and Trail), written once into this run's
 own fresh stores before serving, never with owner authority. Nothing is copied from, or written to, a real Hermes
@@ -54,8 +54,7 @@ DROPPED_KEYS = frozenset({"HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_PROF
 # Only these Dashboard routes are served (path below `API_PREFIX`); everything else is 404 after authentication.
 ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"/status")),
-    ("GET", re.compile(r"/cards")),
-    ("GET", re.compile(r"/trail")),
+    ("GET", re.compile(r"/v2/trail")),
     ("GET", re.compile(r"/v2/workstreams(?:/[^/]+)?")),
     ("GET", re.compile(r"/v2/inbox(?:/[^/]+)?")),
     ("GET", re.compile(r"/v2/resources")),
@@ -72,8 +71,7 @@ example (two terminals; `--json` needs curl >= 7.82):
   B=<base_url>; H=<header_file>; W=verify-demo
   curl -q --noproxy '*' -si -H "@$H" "$B/status"                  # 200, "ok": true
   curl -q --noproxy '*' -si "$B/status"                           # 401 (missing, invalid or another run's header)
-  curl -q --noproxy '*' -si -H "@$H" "$B/cards?workstream=$W"     # 200, the ready Build Card in "cards"
-  curl -q --noproxy '*' -si -H "@$H" "$B/trail?workstream=$W"     # 200, its start_workstream in "decisions"
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/trail?workstream=$W"  # 200, its request.accepted in "items"
   curl -q --noproxy '*' -si -H "@$H" "$B/v2/workstreams/$W"       # 200, "paused": false
   curl -q --noproxy '*' -si -H "@$H" "$B/v2/workstreams"          # 200, lists every seeded Workstream
   curl -q --noproxy '*' -si -H "@$H" "$B/v2/inbox?scope=global"   # 200, "items" (empty until a Card needs you), "summary"
@@ -87,13 +85,14 @@ example (two terminals; `--json` needs curl >= 7.82):
 seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once and never with --workstream):
   The seed is the only input: it is validated whole, then applied once, offline, inside this run's new home before
   the session serves. Each declared Repository is registered without a clone or forge call, with its specialist
-  reviewer policy; each Workstream gets one start_workstream, its Cards (stamped targets, parents, Units and
-  verdicts, created in declaration order with each Build's lanes right after it), one spawn_verify receipt per
+  reviewer policy; each Workstream gets one request.accepted, its Cards (stamped targets, parents, Units and
+  verdicts, created in declaration order with each Build's lanes right after it), one round.opened event per
   Verify round and its Trail entries; each numbered Change gets an open Merge Gate snapshot at its Build's head and
   base. Nothing else appears: no default Workstream, no extra Build, no forge refresh and no worker dispatch, even on
   repeated reads. The ready line's "cards" maps each Workstream to its Card ids in creation order; readiness first
   checks the board stores exactly the seeded Cards (archived ones included), then reads back every live Card,
-  parent, Unit, target, verdict and Trail decision through the listener. As on a real board, /v2/workstreams lists
+  parent, Unit, target and verdict from the Card projection and each Trail decision through the listener.
+  As on a real board, /v2/workstreams lists
   only Workstreams with a live (non-archived) Card: one with no Cards or only archived ones keeps its Trail and
   stored Cards, is absent from that list and its detail answers 404. Repeating a seed starts an independent
   session; nothing is ever reseeded.
@@ -117,9 +116,10 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
            repo's policy once. One spawn_verify receipt names every lane.
     LANE   {"id", "status", "verdict"}: a new Card id (never also listed in "cards") that inherits the Build's Unit,
            target and parent; a done lane needs pass, reject or inconclusive, any other status no verdict.
-    ENTRY  {"decision": note|approve_design|request_design_revision, "phase": define|design|build|verify, "why"}
-           plus optional "card_id" (a Card of this Workstream; a design Card for a Design decision), "result" and
-           "evidence" (an object). start_workstream and spawn_verify are generated, never entered.
+    ENTRY  {"decision": note, "phase": define|design|build|verify, "why"} plus optional "card_id" (a Card of this
+           Workstream), "result" and "evidence" (an object). request.accepted and spawn_verify are generated.
+    A Workstream with a repo can also have "design_review": {"card_id": the latest Design Card, done}. Add
+    "approval": "<note>" inside it for an approved Design instead of one waiting for the owner.
   limits: 65536 bytes of JSON, 8 Workstreams, 8 Repositories, 8 reviewers per Repository, 128 Cards in all (lanes
   included), 32 Trail entries per Workstream, 8 parents per Card, 2 to 4 panel members, title 200, why 1000 and
   result 80 characters, evidence 4096 bytes nested at most 4 deep; no control characters or Information Barrier
@@ -128,7 +128,7 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
   authority: seeding is not owner authority. The session keeps the worker identity, ancestry and delegation fence;
   every product policy, Card and Trail writer still refuses protected worker-origin writes (in a worker,
   `hermes factonio specialists set <repo> <id> ... --confirm` exits 1, owner-only, even for a Repository's first
-  policy), and policy edits, countersigns and Design decisions are not served here (404, nothing changes).
+  policy), and policy edits, review answers and Design decisions are not served here (404, nothing changes).
   capture: `python3 -B tools/capture_readme_media.py --serve-only --react real --port "$P" --seed "$S"` takes one
   read-only snapshot of a short-lived seeded session's public reads, stops it, then serves the real React sidebar
   of that snapshot at http://127.0.0.1:$P/__harness/sidebar.html?pane=480 (its first pending question open). It never
@@ -469,13 +469,13 @@ def verify_isolation(run: Path, fence: Fence) -> None:
 
     from factonio.config import config
     from factonio.foundation import store_kanban
-    from factonio.trail import store as trail_store
+    from factonio.ledger import ledger_path
 
     hermes = run / "hermes"
     effective = {
         "HERMES_HOME": store_kanban.get_hermes_home_path(), "root home": store_kanban.get_root_hermes_home_path(),
         "Kanban home": kanban_db.kanban_home(), "board": store_kanban.resolve_kanban_db_path().parent,
-        "Decision Trail": trail_store.trail_db_path().parents[2], "temp dir": Path(tempfile.gettempdir()).parent,
+        "ledger": ledger_path().parents[2], "temp dir": Path(tempfile.gettempdir()).parent,
     }
     wrong = sorted(name for name, path in effective.items() if Path(path).resolve() not in (hermes, run))
     if wrong:
@@ -487,24 +487,20 @@ def verify_isolation(run: Path, fence: Fence) -> None:
 
 
 def seed(names: Sequence[str]) -> dict[str, str]:
-    """Initialize both stores and give each Workstream its `start_workstream` decision and one ready Build Card."""
+    """Initialize both stores and give each Workstream its `request.accepted` decision and one ready Build Card."""
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio import trail
     from factonio.config.config import kanban_spawn_lock
     from factonio.foundation import store_kanban
-    from factonio.trail.store import connect as trail_connect
 
     with connect_closing():
         pass
-    trail_connect(create=True).close()
     board = store_kanban.resolve_kanban_db_path()
     cards: dict[str, str] = {}
+    from verify_fixture_store import accept
+
     for ws in names:
-        row = trail.record_transition("start_workstream", workstream=ws, phase="build", result="spawned",
-                                      why="Disposable Verify fixture (tools/verify_fixture.py)")
-        if not row or not row.get("id"):
-            raise SetupError(f"the start_workstream decision for {ws!r} was not recorded")
+        accept(ws)
         with kanban_spawn_lock(board), store_kanban.open_board() as conn:
             cards[ws] = str(store_kanban.create_workstream_task(
                 conn, workstream=ws, title=f"[build] {ws}: disposable Verify fixture", assignee=WORKER_PROFILE,
@@ -648,14 +644,19 @@ def _check_listed(base: str, header: str, names: set[str]) -> None:
         raise SetupError("GET /v2/workstreams does not list exactly the seeded Workstreams with a live Card")
 
 
+def _live_cards(ws: str) -> list[dict[str, Any]]:
+    from factonio.metrics import default_kanban_db_path, thread_cards
+
+    return thread_cards(default_kanban_db_path(), workstream=ws)["cards"]
+
+
 def _read_problems(base: str, header: str, ws: str, card: str) -> list[str]:
     problems = []
-    code, body = fetch(base, f"/cards?workstream={ws}", header)
-    if code != 200 or [(c.get("id"), c.get("status")) for c in body.get("cards", [])] != [(card, "ready")]:
-        problems.append(f"GET /cards returned {code} without exactly its ready Build Card")
-    code, body = fetch(base, f"/trail?workstream={ws}", header)
-    if code != 200 or [d.get("decision") for d in body.get("decisions", [])] != ["start_workstream"]:
-        problems.append(f"GET /trail returned {code} without exactly its start_workstream decision")
+    if [(c.get("id"), c.get("status")) for c in _live_cards(ws)] != [(card, "ready")]:
+        problems.append("Card projection did not return exactly its ready Build Card")
+    code, body = fetch(base, f"/v2/trail?workstream={ws}", header)
+    if code != 200 or [d.get("code") for d in body.get("items", [])] != ["request.accepted"]:
+        problems.append(f"GET /v2/trail returned {code} without exactly its request.accepted decision")
     code, body = fetch(base, f"/v2/workstreams/{ws}", header)
     if code != 200 or body.get("paused") is not False:
         problems.append(f"GET /v2/workstreams/{ws} returned {code} without paused: false")
@@ -682,7 +683,7 @@ def check_seeded(base: str, header: str, plan: Any) -> None:
     """Readiness of a seeded session: the guard refuses a missing header, `/status` counts the seeded Repositories,
     the board stores exactly the planned Cards (archived ones included), the Workstream list names exactly the
     seeded Workstreams the product's own live-Workstream rule finds (a Workstream with no live Card is not listed),
-    and every Workstream's live Cards, Trail and (when listed) detail read back as planned through the listener."""
+    and both the shared Card projection and the listener's Trail and detail reads match the seed."""
     _check_guard(base, header, len(plan.repos))
     live = _stored_live_workstreams(plan)
     _check_listed(base, header, live)
@@ -713,17 +714,31 @@ def _stored_live_workstreams(plan: Any) -> set[str]:
 
 def _seeded_problems(base: str, header: str, ws: Any, listed: bool) -> list[str]:
     problems = []
-    code, body = fetch(base, f"/cards?workstream={ws.name}", header)
+    cards = _live_cards(ws.name)
     want = sorted(_planned_facts(c) for c in ws.cards if c.status != "archived")
-    if code != 200 or sorted(_card_facts(c) for c in body.get("cards", [])) != want:
-        problems.append(f"GET /cards returned {code} without exactly its live Cards, parents, Units and targets")
+    if sorted(_card_facts(c) for c in cards) != want:
+        problems.append("Card projection does not match its live Cards, parents, Units and targets")
     verdicts = {c.id: c.verdict for c in ws.cards if c.verdict is not None and c.status != "archived"}
-    if code == 200 and verdicts != {c["id"]: c.get("verdict") for c in body["cards"] if c["id"] in verdicts}:
-        problems.append("GET /cards does not report the seeded verdicts")
-    code, body = fetch(base, f"/trail?workstream={ws.name}&limit=1000", header)
-    planned = ["start_workstream", *("spawn_verify" for _ in ws.rounds), *(e.decision for e in ws.trail)]
-    if code != 200 or [d.get("decision") for d in reversed(body.get("decisions", []))] != planned:
-        problems.append(f"GET /trail returned {code} without exactly its seeded decisions in order")
+    if verdicts != {c["id"]: c.get("verdict") for c in cards if c["id"] in verdicts}:
+        problems.append("Card projection does not report the seeded verdicts")
+    from factonio import ledger
+    events = ledger.read(ws.name)
+    planned = ["request.accepted", *("round.opened" for _ in ws.rounds), *(e.decision for e in ws.trail)]
+    path = f"/v2/trail?workstream={ws.name}&limit=200"
+    actual: list[dict[str, Any]] = []
+    cursor = ""
+    while True:
+        code, body = fetch(base, path + cursor, header)
+        if code != 200 or not body.get("items"):
+            break
+        actual.extend(body["items"])
+        if not body["has_more"] or len(actual) >= len(events):
+            break
+        cursor = "&before=" + body["next_cursor"]
+    actual.reverse()
+    seeded = [row["code"] for event, row in zip(events, actual, strict=False) if event.type in ("request.accepted", "round.opened", "note.recorded")]
+    if code != 200 or body.get("has_more") or seeded != planned or [r["id"] for r in actual] != [event.id for event in events]:
+        problems.append(f"GET /v2/trail returned {code} without exactly its seeded decisions in order")
     code, body = fetch(base, f"/v2/workstreams/{ws.name}", header)
     if listed and (code != 200 or body.get("paused") is not False):
         problems.append(f"GET /v2/workstreams/{ws.name} returned {code} without paused: false")

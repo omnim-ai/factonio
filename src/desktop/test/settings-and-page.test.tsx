@@ -180,6 +180,13 @@ function readBeacon(tree: unknown) {
 }
 
 describe('status-bar Beacon', () => {
+  test('the page and Beacon show the served incomplete totals warning instead of an all-clear', () => {
+    const warning = 'Totals are incomplete. Cannot read the river Workstream.'
+    answerStatus(ok({ ...statusOf(attention(0, 0)), warning }))
+    expect(readBeacon(mountArea('status-pill').render()).title).toBe(warning)
+    expect(normText(mountPage('work').render())).toContain(warning)
+  })
+
   test('reads GET /status.attention: need-you and running copy', () => {
     const copy = (need: number, running: number) => {
       answerStatus(ok(statusOf(attention(need, running))))

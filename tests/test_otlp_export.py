@@ -1,5 +1,5 @@
 """Live OTLP shells (`runtime/otlp_sinks.py`): settings read, JSONL file sink, HTTP sink against a local stub collector,
-trail / Kanban listeners, plugin wiring, the owner-only `hermes factonio telemetry` CLI and the read-only on-demand
+ledger delivery, plugin wiring, the owner-only `hermes factonio telemetry` CLI and the on-demand
 `hermes factonio trail export-otlp` (stdout / `--out` / `--send` / `--json`)."""
 
 from __future__ import annotations
@@ -27,14 +27,14 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import trail
+from factonio import ledger
+from tests._repo_fixtures import seed_build, seed_checks
 from factonio.adapters.reports import register_builtin_report_parsers
 from factonio.foundation.registries import REPORT_PARSER_REGISTRY
 from factonio.metrics import otlp as o
 from factonio.runtime import otlp_sinks as sinks
 
 register_builtin_report_parsers()
-trail.add_written_listener(sinks.on_decision_written)
 WS = "acme-svc-ws"
 SHA = "ab" * 20
 SECRET = "s3cr3t-token-value"
@@ -118,19 +118,27 @@ def _env(**values: Optional[str]) -> Iterator[None]:
         yield
 
 
-def _decision(**kw: Any) -> dict[str, Any]:
-    row = {"id": "d_abc", "ts": "2026-12-10T08:00:00.000000Z", "workstream": WS, "decision": "spawn_build",
-           "phase": "build", "result": "", "card_id": "t_1", "why": "secret why", "evidence": {}}
-    return {**row, **kw}
+def _note() -> ledger.Event:
+    return ledger.append(WS, lambda _: [ledger.New("note.recorded", "owner", {"text": SECRET + "\n{}"})])[0]
+
+
+def _tick(home: Path, path: Path) -> None:
+    _write_settings(home, otlp_export="file", otlp_file_path=str(path))
+    _note()
+    sinks.drain()
 
 
 class TestFileSink(unittest.TestCase):
     def test_creates_private_parents_and_file_and_appends_lines(self):
         with isolated_hermes_home() as home:
-            path = str(home / "a" / "b" / "t.jsonl")
-            self.assertTrue(sinks.append_line(path, '{"x":1}'))
-            self.assertTrue(sinks.append_line(path, '{"x":2}'))
-            self.assertEqual(Path(path).read_text(), '{"x":1}\n{"x":2}\n')
+            path = home / "a" / "b" / "t.jsonl"
+            _tick(home, path)
+            _tick(home, path)
+            lines = path.read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(len({_spans(line)[0]["spanId"] for line in lines}), 2)
+            self.assertNotIn(SECRET, path.read_text())
+            self.assertEqual(stat.S_IMODE(Path(f"{path}.ack").stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(os.stat(home / "a" / "b").st_mode) & 0o077, 0)
 
@@ -141,7 +149,7 @@ class TestFileSink(unittest.TestCase):
             try:
                 existing.mkdir()
                 before_mode = stat.S_IMODE(existing.stat().st_mode)
-                self.assertTrue(sinks.append_line(str(existing / "deep" / "nested" / "traces.jsonl"), "{}"))
+                _tick(home, existing / "deep" / "nested" / "traces.jsonl")
             finally:
                 os.umask(old)
             modes = {p: stat.S_IMODE(os.stat(existing / p).st_mode)
@@ -157,23 +165,92 @@ class TestFileSink(unittest.TestCase):
             link.symlink_to(victim)
             fifo = home / "fifo.jsonl"
             os.mkfifo(fifo)
-            with self.assertLogs("factonio.otlp", "WARNING"):
-                self.assertFalse(sinks.append_line(str(link), "{}"))
-            sinks._WARNED.clear()
-            self.assertFalse(sinks.append_line(str(home), "{}"))
-            self.assertFalse(sinks.append_line(str(fifo), "{}"))
-            self.assertFalse(sinks.append_line(str(home / "x.jsonl"), "{}\n{}"))
+            (home / "x.jsonl.ack").symlink_to(victim)
+            for path in (link, home / "directory.jsonl", fifo, home / "x.jsonl"):
+                if path.name == "directory.jsonl":
+                    path.mkdir()
+                sinks._WARNED.clear()
+                with self.assertLogs("factonio.otlp", "WARNING"):
+                    _tick(home, path)
             self.assertEqual(victim.read_text(), "keep\n")
             self.assertFalse((home / "x.jsonl").exists())
+
+    def test_a_complete_last_request_without_newline_is_preserved(self):
+        with isolated_hermes_home() as home:
+            path = home / "trace.jsonl"
+            old = b'{"resourceSpans":[]}'
+            path.write_bytes(old)
+            _tick(home, path)
+            self.assertEqual(path.read_bytes().splitlines()[0], old)
+            data = path.read_bytes().rstrip(b"\n")
+            path.write_bytes(data)
+            Path(f"{path}.ack").unlink()
+            sinks.drain()
+            self.assertEqual(path.read_bytes(), data + b"\n")
+
+    def test_receipt_collision_does_not_destroy_an_unrelated_file(self):
+        with isolated_hermes_home() as home:
+            path = home / "trace.jsonl"
+            ack = Path(f"{path}.ack")
+            for contents in (b"keep", b"keep\n"):
+                ack.write_bytes(contents)
+                _tick(home, path)
+                self.assertEqual(ack.read_bytes(), contents)
+                self.assertEqual(path.read_bytes(), b"")
+
+    def test_only_the_unreceipted_tail_is_read_after_a_crash(self):
+        with isolated_hermes_home() as home:
+            path = _traces(home)
+            _tick(home, path)
+            offset = path.stat().st_size
+            second = _note()
+            write = sinks._write_all
+
+            def crash(fd: int, data: bytes) -> None:
+                if data.startswith(second.id.encode()):
+                    write(fd, data[:6])
+                    raise OSError("torn receipt")
+                write(fd, data)
+
+            with mock.patch.object(sinks, "_write_all", crash):
+                sinks.drain()
+            self.assertEqual(len(_lines(home)), 2)
+            sinks._caught_up = None
+            with mock.patch.object(sinks, "_complete", wraps=sinks._complete) as reads:
+                _note()
+                sinks.drain()
+                self.assertEqual([c.args[1] for c in reads.call_args_list if c.kwargs.get("trace")], [offset])
+                reads.reset_mock()
+                _note()
+                sinks.drain()
+                self.assertFalse(any(c.kwargs.get("trace") for c in reads.call_args_list))
+            self.assertEqual(len({_spans(line)[0]["spanId"] for line in _lines(home)}), 4)
+            self.assertEqual(len(_lines(home)), 4)
+            self.assertIn(second.id, Path(f"{path}.ack").read_text())
+
+    def test_reindex_existing_ids_and_replay_on_rotation_or_truncation(self):
+        with isolated_hermes_home() as home:
+            path = _traces(home)
+            _tick(home, path)
+            original = path.read_bytes()
+            Path(f"{path}.ack").unlink()
+            sinks.drain()
+            self.assertEqual(path.read_bytes(), original)
+            path.rename(home / "old")
+            path.write_bytes(b"{}\n" * len(original))
+            sinks.drain()
+            self.assertEqual(path.read_bytes(), b"{}\n" * len(original) + original)
+            path.write_bytes(b"")
+            sinks.drain()
+            self.assertEqual(path.read_bytes(), original)
 
     def test_concurrent_live_payloads_form_one_orphan_free_report(self):
         with isolated_hermes_home() as home:
             _write_settings(home, otlp_export="file")
 
-            def emit(n: int) -> None:
-                sinks.on_decision_written(_decision(id=f"d_{n:04d}", card_id=f"t_{n % 3}"))
-
-            threads = [threading.Thread(target=emit, args=(n,)) for n in range(40)]
+            for _ in range(40):
+                _note()
+            threads = [threading.Thread(target=sinks.drain) for _ in range(4)]
             for t in threads:
                 t.start()
             for t in threads:
@@ -188,12 +265,13 @@ class TestFileSink(unittest.TestCase):
 class TestSettingsAndListeners(unittest.TestCase):
     def test_off_by_default_creates_no_traces_dir(self):
         with isolated_hermes_home() as home:
-            trail.log_decision("note", workstream=WS, why="w")
-            sinks.on_otlp_task_completed(task_id="t_x", assignee="factonio")
+            _note()
+            sinks.drain()
             self.assertEqual(sinks.current_settings().export, "off")
             self.assertFalse((home / "plugin-data" / "factonio" / "traces").exists())
             _write_settings(home, otlp_export="bogus", otlp_file_path=str(home / "t.jsonl"))
-            trail.log_decision("note", workstream=WS, why="w")
+            _note()
+            sinks.drain()
             self.assertFalse((home / "t.jsonl").exists())
 
     def test_corrupt_config_is_off_and_settings_follow_rewrites(self):
@@ -213,7 +291,8 @@ class TestSettingsAndListeners(unittest.TestCase):
             target = home / "traces" / "factory.jsonl"
             self.assertEqual((settings.file_enabled, settings.file_path, settings.file_source),
                              (True, str(target), "custom"))
-            trail.log_decision("note", workstream=WS, why="w")
+            _note()
+            sinks.drain()
             self.assertEqual(len(target.read_text(encoding="utf-8").splitlines()), 1)
             raw = {"otlp_file_path": "~/t.jsonl"}
             self.assertEqual(sinks._expand_otlp_file_path(raw)["otlp_file_path"], str(home / "t.jsonl"))
@@ -230,17 +309,15 @@ class TestSettingsAndListeners(unittest.TestCase):
     def test_written_decisions_emit_once_and_replays_never_double_emit(self):
         with isolated_hermes_home() as home:
             _write_settings(home, otlp_export="file")
-            row = trail.log_decision("spawn_build", workstream=WS, card_id="t_1", why=SECRET,
-                                     idempotency_key="k-1", evidence={"note": SECRET})
-            _, replayed = trail.log_decision_idempotent("spawn_build", workstream=WS, card_id="t_1", why=SECRET,
-                                                        idempotency_key="k-1", evidence={"note": SECRET})
-            self.assertTrue(replayed)
-            trail.log_decision("note", why="no workstream")
+            row = _note()
+            sinks.drain()
+            sinks._caught_up = None
+            sinks.drain()
             lines = _lines(home)
             self.assertEqual(len(lines), 1)
             self.assertNotIn(SECRET, lines[0])
             span = _spans(lines[0])[0]
-            self.assertEqual(span["spanId"], o.span_id_for(WS, "live", "decision", row["id"]))
+            self.assertEqual(span["spanId"], o.span_id_for(WS, row.id))
             self.assertEqual(_parse(lines[0] + "\n")["orphan_spans"], 0)
 
     def test_mechanical_verify_decision_emits_mv_span_with_hook_children(self):
@@ -248,8 +325,9 @@ class TestSettingsAndListeners(unittest.TestCase):
             _write_settings(home, otlp_export="file")
             hooks = [{"name": "compileall", "kind": "static_check", "ok": True, "duration_s": 1.5},
                      {"name": "ruff", "kind": "static_check", "ok": False, "duration_s": 0.5}]
-            trail.log_decision("mechanical_verify", workstream=WS, phase="verify", card_id="t_1", result="fail",
-                               evidence={"hook_results": hooks, "duration_s": 3.0, "head_sha": SHA, "pr_number": 7})
+            seed_checks(WS, {"status": "fail", "hook_results": hooks, "duration_s": 3.0, "head_sha": SHA,
+                             "pr_number": 7}, card_id="t_1")
+            sinks.drain()
             (line,) = _lines(home)
             spans = _spans(line)
             self.assertEqual([s["name"] for s in spans], ["mechanical_verify", "compileall", "ruff"])
@@ -260,95 +338,187 @@ class TestSettingsAndListeners(unittest.TestCase):
             metrics = _parse(line + "\n")
             self.assertEqual((metrics["spans"], metrics["orphan_spans"]), (3, 0))
 
-    def test_listener_failures_never_break_the_trail(self):
-        def boom(row: dict[str, Any]) -> None:
-            raise RuntimeError("listener exploded")
+    def test_sender_failure_leaves_the_event_pending(self):
+        with isolated_hermes_home() as home:
+            _write_settings(home, otlp_export="file")
+            row = _note()
+            sinks._WARNED.clear()
+            with mock.patch.object(sinks, "drain", side_effect=RuntimeError(SECRET)), \
+                    self.assertLogs("factonio.otlp", "WARNING") as logs:
+                sinks._background(False)
+            self.assertNotIn(SECRET, str(logs.output))
+            self.assertFalse(_lines(home))
+            sinks.drain()
+            self.assertIn(row.id, _lines(home)[0])
 
-        with isolated_hermes_home():
-            trail.add_written_listener(boom)
-            try:
-                with mock.patch.object(sinks, "emit", side_effect=RuntimeError("x")):
-                    row = trail.log_decision("note", workstream=WS, why="w")
-            finally:
-                trail.decisions._WRITTEN_LISTENERS.remove(boom)
-            self.assertTrue(row["id"].startswith("d_"))
-
-    def test_register_wires_trail_listener_and_kanban_hooks(self):
+    def test_register_wires_only_the_dispatch_tick(self):
         import factonio
 
         ctx = mock.MagicMock()
         factonio._register_otlp_hooks(ctx)
-        registered = {c.args[0]: c.args[1] for c in ctx.register_hook.call_args_list}
-        self.assertEqual(registered, {"kanban_task_completed": sinks.on_otlp_task_completed,
-                                      "kanban_task_blocked": sinks.on_otlp_task_blocked,
-                                      "on_kanban_worker_exited": sinks.on_otlp_worker_exited})
-        self.assertIn(sinks.on_decision_written, trail.decisions._WRITTEN_LISTENERS)
-
-
-def _card(*, assignee: str = "factonio", claim: bool = True) -> str:
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing() as conn:
-        tid = kb.create_task(conn, title="[build] Token bucket", body="- Unit: `token-bucket`\nsecret body",
-                             assignee=assignee, created_by="factonio", tenant=WS, skills=["factonio:build"])
-        if claim:
-            assert kb.claim_task(conn, tid) is not None
-    return tid
-
-
-class TestKanbanListeners(unittest.TestCase):
-    def test_card_events_emit_one_payload_for_factonio_cards_only(self):
-        with isolated_hermes_home() as home:
-            _write_settings(home, otlp_export="file")
-            tid, other = _card(), _card(assignee="default")
-            sinks.on_otlp_task_completed(task_id=tid, assignee="factonio", run_id=None)
-            sinks.on_otlp_task_blocked(task_id=other, assignee="default")
-            sinks.on_otlp_worker_exited(task_id=tid, assignee="factonio", exit_kind="clean_exit")
-            sinks.on_otlp_task_blocked(task_id="t_missing", assignee="factonio")
-            sinks.on_otlp_worker_exited(task_id=tid, assignee="factonio", exit_kind="crashed")
-            lines = _lines(home)
-            self.assertEqual(len(lines), 2)
-            first, second = (_spans(line)[0] for line in lines)
-            self.assertEqual(first["name"], "build/token-bucket")
-            self.assertEqual(second["status"], {"code": o.STATUS_CODE_ERROR})
-            self.assertNotIn("Token bucket", "".join(lines))
-            self.assertEqual(_parse("\n".join(lines) + "\n")["orphan_spans"], 0)
-
-    def test_blocking_a_ready_card_without_a_run_emits_one_span_per_block(self):
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        with isolated_hermes_home() as home:
-            _write_settings(home, otlp_export="file")
-            tid = _card(claim=False)
-            for n in range(2):  # the re-block after an unblock is a distinct event (it routes to triage)
-                with connect_closing() as conn:
-                    self.assertTrue(not n or kb.unblock_task(conn, tid))
-                    self.assertTrue(kb.block_task(conn, tid))
-                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,))
-                                     .fetchone()[0], 0)
-                    event_id = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ?",
-                                            (tid,)).fetchone()[0]
-                sinks.on_otlp_task_blocked(task_id=tid, assignee="factonio", run_id=None, board=None)
-                (span,) = _spans(_lines(home)[-1])
-                self.assertEqual(span["spanId"], o.span_id_for(WS, "live", "card", tid, f"event-{event_id}", "blocked"))
-                attrs = {a["key"]: a["value"] for a in span["attributes"]}
-                self.assertEqual(attrs["cicd.pipeline.task.run.id"], {"stringValue": f"{tid}/event-{event_id}"})
-            metrics = _parse("\n".join(_lines(home)) + "\n")
-            self.assertEqual((metrics["spans"], metrics["orphan_spans"]), (2, 0))
-
-    def test_kanban_handlers_swallow_every_error(self):
-        with isolated_hermes_home() as home:
-            _write_settings(home, otlp_export="file")
-            with mock.patch.object(sinks, "_load_card", side_effect=RuntimeError("db gone")):
-                self.assertIsNone(sinks.on_otlp_task_completed(task_id="t_1", assignee="factonio"))
-            self.assertIsNone(sinks.on_otlp_task_blocked(task_id=None, assignee="factonio"))
+        ctx.register_hook.assert_called_once_with("on_kanban_dispatch_tick", sinks.schedule_export)
 
 
 class TestHttpSink(unittest.TestCase):
     def setUp(self) -> None:
         sinks._WARNED.clear()
+
+    def test_success_is_final_even_with_an_unusual_body(self):
+        replies = [b'ok', b'OK\n', b'\x08\xff', b'[]', b'{"partialSuccess":null}', b'{"partialSuccess":{"rejectedSpans":"3"}}']
+        with isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "_connection") as connect:
+            _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+            conn = mock.Mock()
+            connect.return_value = conn, "/"
+            response = conn.getresponse.return_value
+            response.status = 202
+            response.read.side_effect = replies * 3
+            for _ in replies:
+                _note()
+            with self.assertLogs("factonio.otlp", "WARNING") as logs:
+                for _ in range(3):
+                    sinks.drain()
+                self.assertEqual(_run("trail", "export-otlp", "--send")[0], 0)
+            self.assertEqual(conn.request.call_count, len(replies))
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("3 spans", logs.output[0])
+
+    def test_network_failure_stops_the_pass_and_waits_longer_up_to_a_minute(self):
+        for failure in (TimeoutError, ConnectionRefusedError):
+            with self.subTest(failure=failure), isolated_hermes_home() as home, _env(), \
+                    mock.patch.object(sinks, "_connection", side_effect=failure) as connect, mock.patch.object(time, "monotonic") as clock:
+                _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+                for _ in range(3):
+                    _note()
+                now = 100
+                for count, delay in enumerate((2, 4, 8, 16, 32, 60, 60), 1):
+                    clock.return_value = now
+                    sinks.drain()
+                    self.assertEqual(connect.call_count, count)
+                    now += delay
+                    clock.return_value = now - 1
+                    sinks.drain()
+                    self.assertEqual(connect.call_count, count)
+
+    def test_pending_events_survive_edits_even_before_first_drain(self):
+        for edit in ("unrelated", "address", "before drain", "direct yaml"):
+            with self.subTest(edit=edit), isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "post_request") as post:
+                _note()  # history before consent
+                url = "http://localhost:4318"
+                if edit == "direct yaml":
+                    _write_settings(home, otlp_export="http", otlp_endpoint=url)
+                else:
+                    self.assertEqual(_run("telemetry", "--export", "http", "--endpoint", url)[0], 0)
+                pending = [_note().id for _ in range(3)]
+                if edit != "before drain":
+                    post.return_value = sinks._Reply(503)
+                    sinks.drain()
+                    post.assert_called_once()
+                    post.reset_mock()
+                if edit == "address":
+                    self.assertEqual(_run("telemetry", "--endpoint", url + "/right")[0], 0)
+                else:
+                    sinks.save_settings({"initial_progress_minutes": 17})
+                sinks._caught_up = None
+                sinks._retry = sinks._Retry(())
+                post.return_value = sinks._Reply(200)
+                sinks.drain()
+                sinks.drain()
+                self.assertEqual([c.kwargs["key"] for c in post.call_args_list], pending)
+
+    def test_one_refused_event_does_not_block_the_rest(self):
+        for status in (400, 413, 422):
+            with self.subTest(status=status), isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "_connection") as connect:
+                _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+                ids = [_note().id for _ in range(5)]
+                conn = mock.Mock()
+                connect.return_value = conn, "/"
+                conn.getresponse.side_effect = [mock.Mock(status=n, **{"read.return_value": b""}) for n in (status, 200, 200, 200, 200)]
+                with self.assertLogs("factonio.otlp", "WARNING") as logs:
+                    sinks.drain()
+                    self.assertEqual(conn.request.call_count, len(ids))
+                    sinks._caught_up = None
+                    sinks._retry = sinks._Retry(())
+                    sinks.drain()
+                    self.assertEqual(_run("trail", "export-otlp", "--send")[0], 0)
+                self.assertEqual([c.kwargs["headers"]["Idempotency-Key"] for c in conn.request.call_args_list], ids)
+                self.assertIn(ids[0], logs.output[0])
+                self.assertIn(str(status), logs.output[0])
+                self.assertEqual(len(logs.output), 1)
+
+    def test_permanent_refusal_waits_for_settings_not_ticks(self):
+        for status in (401, 403, 404):
+            with self.subTest(status=status), isolated_hermes_home() as home, _env(), mock.patch.object(sinks, "_connection") as connect:
+                _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+                conn = mock.Mock()
+                connect.return_value = conn, "/"
+                response = conn.getresponse.return_value
+                response.status, response.read.return_value = status, b""
+                with self.assertLogs("factonio.otlp", "WARNING") as logs:
+                    for _ in range(3):
+                        _note()
+                        sinks.drain()
+                self.assertEqual(conn.request.call_count, 1)
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(str(status), logs.output[0])
+                response.status = 204
+                with _env(OTEL_EXPORTER_OTLP_HEADERS="X-Team=new"):
+                    sinks.drain()
+                self.assertEqual(conn.request.call_count, 4)
+
+    def test_blocked_http_cannot_hold_the_file_or_the_owner(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with isolated_hermes_home() as home, _collector("hang") as server, _env(), ThreadPoolExecutor() as pool:
+            _write_settings(home, otlp_export="both", otlp_endpoint=server.url)
+            _note()
+            sinks.schedule_export()
+            sender = sinks._SENDER
+            assert sender is not None
+            try:
+                deadline = time.monotonic() + 1
+                while not server.requests and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(server.requests)
+                _note()
+                sinks.schedule_export()
+                manual = pool.submit(_run, "trail", "export-otlp", "--send")
+                while len(_lines(home)) != 2 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                with self.subTest(sink="file"):
+                    self.assertEqual(len(_lines(home)), 2)
+                code, _, err = manual.result(timeout=.5)
+                self.assertEqual(code, 1)
+                self.assertIn("already", err)
+            finally:
+                server.release.set()
+                sender.join(5)
+
+    def test_live_starts_at_enable_and_explicit_send_counts_only_pending_history(self):
+        with isolated_hermes_home() as home, _collector() as server, _env():
+            old = _note()
+            _write_settings(home, otlp_export="http", otlp_endpoint=server.url)
+            new = _note()
+            sinks.drain()
+            self.assertEqual([h["idempotency-key"] for _, h, _ in server.requests], [new.id])
+            self.assertEqual(_run("telemetry", "--export", "off")[0], 0)
+            gap = _note()
+            self.assertEqual(_run("telemetry", "--export", "http")[0], 0)
+            sinks.drain()
+            self.assertEqual(len(server.requests), 1)
+            code, _, err = _run("trail", "export-otlp", "--send")
+            self.assertEqual(code, 0)
+            self.assertIn("Sending 2", err)
+            self.assertEqual([h["idempotency-key"] for _, h, _ in server.requests], [new.id, old.id, gap.id])
+
+    def test_trace_guide_distinguishes_recorded_and_missing_root_facts(self):
+        guide = (PLUGIN_ROOT / "docs/configuration.md").read_text().split("## Trace export (OTLP)")[1].split("## Local storage")[0]
+        with isolated_hermes_home():
+            _request(WS, "acme-svc", "acme/svc")
+            line = sinks.export_workstreams()[0].line
+            for key in ("vcs.repository.url.full", "cicd.pipeline.result"):
+                self.assertNotIn(key, line)
+                self.assertIn(key, guide)
+            self.assertNotIn("256 payloads", guide)
+            self.assertNotIn("kanban_task_completed", guide)
 
     def test_posts_json_with_env_headers_and_precedence(self):
         traces = f"Authorization=Bearer%20{SECRET},X-Team=traces,content-type=text/plain"
@@ -396,29 +566,45 @@ class TestHttpSink(unittest.TestCase):
         with isolated_hermes_home() as home, _collector("hang") as server, _env():
             _write_settings(home, otlp_export="http", otlp_endpoint=server.url)
             started = time.monotonic()
-            row = trail.log_decision("note", workstream=WS, why="w")
+            row = _note()
+            sinks.schedule_export()
             self.assertLess(time.monotonic() - started, 1.0)
-            self.assertTrue(row["id"])
-            self.assertFalse(sinks.flush(timeout=0.2))
-            self.assertTrue(sinks.flush(timeout=5))
-            self.assertFalse((home / "plugin-data" / "factonio" / "traces").exists())
+            sender = sinks._SENDER
+            assert sender is not None
+            sender.join(0.2)
+            self.assertTrue(sender.is_alive())
+            sender.join(5)
+            self.assertFalse(sender.is_alive())
+            self.assertEqual([h["idempotency-key"] for _, h, _ in server.requests], [row.id])
+            self.assertFalse(_traces(home).exists())
 
     def test_live_http_and_file_sinks_send_the_same_payload(self):
         with isolated_hermes_home() as home, _collector() as server, _env():
             _write_settings(home, otlp_export="both", otlp_endpoint=server.url)
-            trail.log_decision("note", workstream=WS, why="w")
-            self.assertTrue(sinks.flush(timeout=5))
+            _note()
+            sinks.drain()
             (line,) = _lines(home)
             self.assertEqual([(p, b) for p, _, b in server.requests], [("/v1/traces", line.encode())])
 
-    def test_queue_overflow_drops_payloads(self):
-        with mock.patch.object(sinks, "_QUEUE") as q, mock.patch.object(sinks, "_ensure_sender"), \
-                self.assertLogs("factonio.otlp", "WARNING") as logs:
-            import queue
+    def test_manual_send_refuses_a_check_with_the_wrong_parent(self):
+        with isolated_hermes_home(), mock.patch.object(sinks, "post_request") as post:
+            seed_checks(WS, {"status": "pass", "duration_s": 1, "hook_results": [{"name": "x", "ok": True}]})
+            export, = sinks.export_workstreams()
+            spans = export.request["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            spans[1]["parentSpanId"] = "0" * 16
+            self.assertEqual(sinks.send_lines("http://localhost:4318", [o.encode_line(export.request)]),
+                             {"sent": 0, "failed": 1})
+            post.assert_not_called()
 
-            q.put_nowait.side_effect = queue.Full
-            sinks._enqueue("http://127.0.0.1:1/v1/traces", b"{}")
-        self.assertIn("dropped a payload", logs.output[0])
+    def test_timeouts_and_retry_share_the_same_delivery_key(self):
+        with isolated_hermes_home() as home, mock.patch.object(sinks, "post_request", side_effect=[sinks._Reply(), sinks._Reply(200)]) as post:
+            _write_settings(home, otlp_export="http", otlp_endpoint="http://localhost:4318")
+            event = _note()
+            sinks.drain()
+            self.assertEqual(_run("trail", "export-otlp", "--send")[0], 0)
+            sinks.drain()
+            self.assertEqual([call.kwargs for call in post.call_args_list],
+                             [{"timeout": 2.0, "key": event.id}, {"timeout": 10.0, "key": event.id}])
 
 
 class TestTelemetryCli(unittest.TestCase):
@@ -528,37 +714,23 @@ def _run(*argv: str) -> tuple[int, str, str]:
 OTHER_WS = "zeta-ws"
 
 
-def _seed(home: Path) -> dict[str, str]:
-    """Two Workstreams: WS on registered `acme/svc` (a done Build Card with an MV decision and hooks, an archived
-    verify Card, a loose decision) and OTHER_WS on unregistered `other/repo`; plus a blank-Workstream decision."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
+def _request(stream: str, slug: str, repo: str, **extra: str) -> None:
+    data = dict(repo=slug, repository=repo, mode="feature", board="fixture", title="Token bucket", request=SECRET, **extra)
+    ledger.append(stream, lambda _: [ledger.New("request.accepted", "owner", data)])
 
+
+def _seed() -> None:
     from factonio.config.config import save_repos_store
 
     save_repos_store({"acme-svc": {"slug": "acme-svc", "repo": "acme/svc"}})
-    trail.log_decision("start_workstream", workstream=WS, repo_slug="acme-svc", evidence={"mode": "feature"},
-                       why=SECRET)
-    trail.log_decision("start_workstream", workstream=OTHER_WS, repo_slug="other/repo", why="w")
-    with connect_closing() as conn:
-        build = kb.create_task(conn, title="[build] Token bucket", body=f"- Unit: `token-bucket`\n{SECRET}",
-                               assignee="factonio", created_by="factonio", tenant=WS, skills=["factonio:build"])
-        verify = kb.create_task(conn, title="[verify:code] Token bucket", body=SECRET, assignee="factonio",
-                                created_by="factonio", tenant=WS, skills=["factonio:verify-code"])
-        kb.create_task(conn, title="[build] other", body="x", assignee="default", created_by="x", tenant=WS)
-        kb.create_task(conn, title="[build] Z", body="- Unit: `z`", assignee="factonio", created_by="factonio",
-                       tenant=OTHER_WS, skills=["factonio:build"])
-        assert kb.claim_task(conn, build) is not None
-        assert kb.complete_task(conn, build, summary=SECRET)
-        assert kb.archive_task(conn, verify)
-    trail.log_decision("spawn_build", workstream=WS, card_id=build, why=SECRET, evidence={"prompt": SECRET})
+    _request(WS, "acme-svc", "acme/svc", repo_url="https://github.com/acme/svc")
+    seed_build(WS, "t_1", "token-bucket", repository="acme/svc", created=1, seq=1,
+               handoff={"head_sha": SHA, "pr_number": 7})
     hooks = [{"name": "compileall", "ok": True, "duration_s": 1.0}, {"name": "ruff", "ok": False, "duration_s": 0.5}]
-    trail.log_decision("mechanical_verify", workstream=WS, phase="verify", card_id=build, result="fail",
-                       evidence={"hook_results": hooks, "duration_s": 3.0, "head_sha": SHA, "pr_number": 7,
-                                 "diff": SECRET})
-    trail.log_decision("note", workstream=WS, why=SECRET)
-    trail.log_decision("note", why="blank workstream")
-    return {"build": build, "verify": verify}
+    seed_checks(WS, {"status": "fail", "hook_results": hooks, "duration_s": 3.0, "head_sha": SHA, "pr_number": 7,
+                     "diff": SECRET}, card_id="t_1", repo_slug="acme-svc")
+    _request(OTHER_WS, "other/repo", "other/repo")
+    ledger.append(OTHER_WS, lambda _: [ledger.New("note.recorded", "owner", {"text": SECRET})])
 
 
 def _tree(home: Path) -> dict[str, tuple[int, str]]:
@@ -573,7 +745,7 @@ class TestTrailExportOtlp(unittest.TestCase):
 
     def test_stdout_export_is_a_complete_deterministic_leak_free_tree(self):
         with isolated_hermes_home() as home:
-            cards = _seed(home)
+            _seed()
             before = _tree(home)
             code, out, err = _run("trail", "export-otlp")
             self.assertEqual((code, err), (0, ""))
@@ -591,31 +763,25 @@ class TestTrailExportOtlp(unittest.TestCase):
         self.assertEqual({s["traceId"] for s in ws_spans}, {o.trace_id_for(WS)})
         self.assertEqual({s["traceId"] for s in other_spans}, {o.trace_id_for(OTHER_WS)})
         by_id = {s["spanId"]: s for s in ws_spans}
-        root, build, verify = (o.span_id_for(WS, "workstream"), o.span_id_for(WS, "card", cards["build"]),
-                               o.span_id_for(WS, "card", cards["verify"]))
-        parents = {s["name"]: s.get("parentSpanId") for s in ws_spans}
-        self.assertEqual(parents, {"RUN factonio feature": None, "build/token-bucket": root, "verify-code": root,
-                                   "mechanical_verify": build, "compileall": parents["compileall"],
-                                   "ruff": parents["ruff"]})
+        self.assertEqual(len(by_id), 6)
         mv = next(s for s in ws_spans if s["name"] == "mechanical_verify")
-        self.assertEqual((parents["compileall"], parents["ruff"]), (mv["spanId"], mv["spanId"]))
-        mv_run = {a["key"]: a["value"] for a in mv["attributes"]}["cicd.pipeline.task.run.id"]["stringValue"]
-        self.assertEqual((len(by_id), by_id[verify]["name"], mv["spanId"]),
-                         (6, "verify-code", o.span_id_for(WS, "mv", mv_run)))
-        root_attrs = {a["key"]: a["value"] for a in by_id[root]["attributes"]}
+        parents = {s["name"]: s.get("parentSpanId") for s in ws_spans}
+        self.assertEqual(parents, {"RUN factonio feature": None, "build/token-bucket": None,
+                                   "factonio.action.settled": None, "mechanical_verify": None,
+                                   "compileall": mv["spanId"], "ruff": mv["spanId"]})
+        for span in ws_spans[:4]:
+            attrs = {a["key"]: a["value"] for a in span["attributes"]}
+            self.assertEqual(span["spanId"], o.span_id_for(WS, attrs["factonio.event.id"]["stringValue"]))
+        root_attrs = {a["key"]: a["value"] for a in ws_spans[0]["attributes"]}
         self.assertEqual((root_attrs["factonio.repo"], root_attrs["vcs.repository.url.full"]),
                          ({"stringValue": "acme/svc"}, {"stringValue": "https://github.com/acme/svc"}))
-        self.assertEqual([e["name"] for e in by_id[build]["events"]],
-                         ["factonio.decision.spawn_build", "factonio.decision.mechanical_verify"])
-        self.assertEqual([e["name"] for e in by_id[root]["events"]],
-                         ["factonio.decision.start_workstream", "factonio.decision.note"])
         other_root = {a["key"]: a["value"] for a in other_spans[0]["attributes"]}
         self.assertEqual(other_root["factonio.repo"], {"stringValue": "other/repo"})
         self.assertNotIn("vcs.repository.url.full", other_root)
 
     def test_json_envelope_workstream_and_repo_filters(self):
         with isolated_hermes_home() as home:
-            _seed(home)
+            _seed()
             _write_settings(home, otlp_export="off")
             code, out, _ = _run("trail", "export-otlp", "--workstream", WS, "--json")
             res = json.loads(out)
@@ -640,28 +806,22 @@ class TestTrailExportOtlp(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("no matching Workstream", err)
 
-    def test_repo_filter_matches_trail_only_and_card_only_workstreams(self):
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
+    def test_repo_filter_matches_all_ledger_streams_for_registered_name_or_slug(self):
         from factonio.config.config import save_repos_store
 
         with isolated_hermes_home():
             save_repos_store({"omnim-ai-factonio": {"slug": "omnim-ai-factonio", "repo": "omnim-ai/factonio"},
                               "acme-lib": {"slug": "acme-lib", "repo": "acme/lib"}})
-            trail.log_decision("note", workstream="trail-only-ws", repo_slug="omnim-ai-factonio", why="w")
-            trail.log_decision("note", workstream="lib-trail-ws", repo_slug="acme-lib", why="w")
-            with connect_closing() as conn:
-                kb.create_task(conn, title="[build] c", body="- Repository: `omnim-ai/factonio`\n- Unit: `c`",
-                               assignee="factonio", created_by="factonio", tenant="card-only-ws",
-                               skills=["factonio:build"])
+            _request("first", "omnim-ai-factonio", "omnim-ai/factonio")
+            _request("second", "omnim-ai-factonio", "omnim-ai/factonio")
+            _request("lib", "acme-lib", "acme/lib")
             for repo in ("omnim-ai/factonio", "omnim-ai-factonio", "OMNIM-AI/Factonio"):
                 code, out, _ = _run("--json", "trail", "export-otlp", "--repo", repo)
                 self.assertEqual((repo, code, [w["workstream"] for w in json.loads(out)["workstreams"]]),
-                                 (repo, 0, ["card-only-ws", "trail-only-ws"]))
+                                 (repo, 0, ["first", "second"]))
             code, out, _ = _run("--json", "trail", "export-otlp", "--repo", "acme-lib")
-            self.assertEqual((code, [w["workstream"] for w in json.loads(out)["workstreams"]]), (0, ["lib-trail-ws"]))
-            root = _spans(_run("trail", "export-otlp", "--workstream", "trail-only-ws")[1])[0]
+            self.assertEqual((code, [w["workstream"] for w in json.loads(out)["workstreams"]]), (0, ["lib"]))
+            root = _spans(_run("trail", "export-otlp", "--workstream", "first")[1])[0]
             self.assertEqual({a["key"]: a["value"] for a in root["attributes"]}["factonio.repo"],
                              {"stringValue": "omnim-ai/factonio"})
             for repo in ("omnim-ai/unknown", "omnim-ai"):
@@ -670,14 +830,14 @@ class TestTrailExportOtlp(unittest.TestCase):
 
     def test_out_writes_atomically_private_and_refuses_unsafe_targets(self):
         with isolated_hermes_home() as home:
-            _seed(home)
+            _seed()
             stdout = _run("trail", "export-otlp")[1]
             target = home / "exports" / "factory.jsonl"
             target.parent.mkdir()
             old = os.umask(0o022)
             try:
                 code, out, _ = _run("trail", "export-otlp", "--out", str(target))
-                self.assertEqual((code, out), (0, f"Exported 2 Workstream(s) (8 spans, 5 events) to {target}.\n"))
+                self.assertEqual((code, out), (0, f"Exported 2 Workstream(s) (8 spans, 6 events) to {target}.\n"))
                 self.assertEqual(target.read_text(encoding="utf-8"), stdout)
                 self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
                 target.write_text("stale\n")
@@ -708,14 +868,17 @@ class TestTrailExportOtlp(unittest.TestCase):
         env = _env(OTEL_EXPORTER_OTLP_TRACES_HEADERS=f"Authorization=Bearer%20{SECRET},X-Team=%E6%9D%B1%E4%BA%AC",
                    OTEL_EXPORTER_OTLP_TRACES_COMPRESSION="gzip")
         with isolated_hermes_home() as home, _collector() as server, env:
-            _seed(home)
+            _seed()
             _write_settings(home, otlp_export="off", otlp_endpoint=server.url)
             stdout = _run("trail", "export-otlp")[1]
             code, out, err = _run("trail", "export-otlp", "--send", "--json")
             res = json.loads(out)
-            self.assertEqual((code, res["ok"], res["send"]), (0, True, {"sent": 2, "failed": 0}))
-            self.assertEqual([(p, gzip.decompress(b)) for p, _, b in server.requests],
-                             [("/v1/traces", line.encode()) for line in stdout.splitlines()])
+            self.assertEqual((code, res["ok"], res["send"]), (0, True, {"sent": 6, "failed": 0}))
+            self.assertEqual([p for p, _, _ in server.requests], ["/v1/traces"] * 6)
+            bodies = [gzip.decompress(b).decode() for _, _, b in server.requests]
+            self.assertEqual([len(_spans(line)) for line in bodies], [1, 1, 1, 3, 1, 1])
+            self.assertEqual([s for line in bodies for s in _spans(line)],
+                             [s for line in stdout.splitlines() for s in _spans(line)])
             headers = server.requests[0][1]
             self.assertEqual((headers["content-encoding"], headers["content-type"]), ("gzip", "application/json"))
             self.assertEqual(headers["x-team"].encode("latin-1"), "東京".encode("utf-8"))
@@ -723,21 +886,25 @@ class TestTrailExportOtlp(unittest.TestCase):
             self.assertNotIn(SECRET, out + err)
             code, out, err = _run("trail", "export-otlp", "--send", "--workstream", WS)
             self.assertEqual((code, out, err), (0, _run("trail", "export-otlp", "--workstream", WS)[1],
-                                                "Sent 1 of 1 request(s) to the OTLP endpoint.\n"))
-            self.assertFalse((home / "plugin-data" / "factonio" / "traces").exists())
+                                                "Sent 0 new event(s) to the OTLP endpoint.\n"))
+            self.assertFalse(_traces(home).exists())
+            _write_settings(home, otlp_export="both", otlp_endpoint=server.url)
+            sinks.drain()
+            self.assertEqual(len(server.requests), 6)
+            self.assertEqual(_lines(home), bodies)
 
     def test_send_failures_and_missing_endpoint_exit_1_without_leaking(self):
         env = _env(OTEL_EXPORTER_OTLP_HEADERS=f"Authorization={SECRET}")
         with isolated_hermes_home() as home, env:
-            _seed(home)
+            _seed()
             for mode in ("redirect", "error"):
                 sinks._WARNED.clear()
                 with _collector(mode) as server:
                     _write_settings(home, otlp_endpoint=server.url)
                     code, out, err = _run("trail", "export-otlp", "--send", "--json")
                     res = json.loads(out)
-                    self.assertEqual((mode, code, res["ok"], res["send"]), (mode, 1, False, {"sent": 0, "failed": 2}))
-                    self.assertEqual(res["error"], "2 of 2 OTLP request(s) failed")
+                    self.assertEqual((mode, code, res["ok"], res["send"]), (mode, 1, False, {"sent": 0, "failed": 6}))
+                    self.assertEqual(res["error"], "6 OTLP event delivery attempt(s) failed")
                     self.assertNotIn(SECRET, out + err)
             with _collector() as server:
                 url = server.url
@@ -745,8 +912,8 @@ class TestTrailExportOtlp(unittest.TestCase):
             target = home / "t.jsonl"
             code, out, err = _run("trail", "export-otlp", "--send", "--out", str(target))
             self.assertEqual(code, 1)
-            self.assertIn("Sent 0 of 2 request(s)", out)
-            self.assertIn("2 of 2 OTLP request(s) failed", err)
+            self.assertIn("Sent 0 new event(s)", out)
+            self.assertIn("6 OTLP event delivery attempt(s) failed", err)
             for settings in ({}, {"otlp_endpoint": f"https://user:{SECRET}@otel.example"}):
                 with _collector() as server:
                     _write_settings(home, otlp_export="both", **settings)
@@ -761,7 +928,7 @@ class TestTrailExportOtlp(unittest.TestCase):
 
         with isolated_hermes_home() as home, _collector() as server, \
                 mock.patch.object(commands, "in_worker_context", return_value=True):
-            _seed(home)
+            _seed()
             _write_settings(home, otlp_endpoint=server.url)
             code, out, _ = _run("trail", "export-otlp", "--send", "--json", "--out", str(home / "t.jsonl"))
             self.assertEqual(code, 1)
@@ -772,7 +939,7 @@ class TestTrailExportOtlp(unittest.TestCase):
 
     def test_usage_errors_exit_2(self):
         with isolated_hermes_home() as home:
-            _seed(home)
+            _seed()
             for argv in (("--out", str(home / "t.jsonl")), ("--send",)):
                 code, _, err = _run("trail", *argv)
                 self.assertEqual((argv, code), (argv, 2))
@@ -794,17 +961,13 @@ class TestTrailExportOtlp(unittest.TestCase):
         self.assertIn("`hermes factonio trail [export-otlp] ", row)
 
     def test_corrupt_stores_fail_closed_with_no_partial_export(self):
-        for store in ("trail", "kanban"):
-            with isolated_hermes_home() as home:
-                _seed(home)
-                path = home / ("plugin-data/factonio/trail.db" if store == "trail" else "kanban.db")
-                for suffix in ("-wal", "-shm"):
-                    Path(f"{path}{suffix}").unlink(missing_ok=True)
-                path.write_bytes(b"not a sqlite database" * 100)
-                code, out, err = _run("trail", "export-otlp", "--out", str(home / "t.jsonl"))
-                self.assertEqual((store, code, out), (store, 1, ""))
-                self.assertTrue(err.startswith("Error: "))
-                self.assertFalse((home / "t.jsonl").exists())
+        with isolated_hermes_home() as home:
+            _seed()
+            ledger.ledger_path().write_bytes(b"not a sqlite database" * 100)
+            code, out, err = _run("trail", "export-otlp", "--out", str(home / "t.jsonl"))
+            self.assertEqual((code, out), (1, ""))
+            self.assertTrue(err.startswith("Error: "))
+            self.assertFalse((home / "t.jsonl").exists())
 
 
 if __name__ == "__main__":

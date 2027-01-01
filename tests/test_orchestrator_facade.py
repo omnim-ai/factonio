@@ -16,21 +16,23 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests import test_merge_only_build as mo
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
-from tests._repo_fixtures import _git, _trail_rows
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import _git, complete_define
 
 SUBMODULES = (
-    "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
-    "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
-    "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "retry_review", "retry_wake", "run_documents", "design_decision",
-    "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
-    "integration", "integration_change", "merge_only", "desktop_gates", "plan_feedback", "mechanical_stamp", "worker_answer",
-    "specialist_rerun", "rerun_target", "retry_pins", "retry_continuation", "amendment_history",
+    "command_owner", "command_questions", "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
+    "define_guardrails", "specialists", "pause", "pause_actions", "pause_history", "pause_owner", "pause_resume", "workstream_done",
+    "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "repair_questions", "review_questions", "run_documents", "driver",
+    "plan_review", "plan_checkpoint", "plan_questions", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
+    "cutoff", "question_terms",
+    "delivery", "land_questions", "merge_only", "merge_admissions", "review_delivery", "mechanical_stamp", "worker_questions", "actions", "decisions", "handoffs", "publish_questions",
+    "specialist_rerun", "rerun_target", "plan_submission", "build_delivery", "change_looks", "lost_starts",
 )
 SEAMS = {
+    "review_rerun", "ReviewForgeUnproven",
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "current_plan", "_format_impl_verification_contract",
-    "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown", "load_panel_lanes",
-    "summarize_panel", "expected_panel_lane_ids", "discover_harness", "auto_subscribe_task", "logger",
+    "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown",
+    "discover_harness", "auto_subscribe_task", "logger",
     "spawn_verification_pair", "needs_you_total", "listed_paused",
 }
 # Legacy private name -> (owning submodule, public definition).
@@ -46,7 +48,6 @@ LEGACY_PRIVATE = {
     "_enqueue_panel_attention": ("panel", "enqueue_panel_attention"),
     "_format_harness_section": ("verify_cards", "format_harness_section"),
     "_format_impl_verification_contract": ("contracts", "format_impl_verification_contract"),
-    "_has_acceptance_file": ("verify_cards", "has_acceptance_file"),
     "_mv_log": ("mechanical_verify", "mv_log"),
     "_render_impl_repro_section": ("contracts", "render_impl_repro_section"),
     "_render_impl_verification_contract": ("contracts", "render_impl_verification_contract"),
@@ -63,8 +64,7 @@ PUBLIC = {
     "workstream_closure_status": "guards", "workstream_status": "panel",
     "pause_workstream": "pause_actions", "resume_workstream": "pause_resume", "pause_fields": "panel",
     "listed_paused": "panel", "detail_pause_fields": "panel", "current_plan": "plan_review",
-    "read_limit_request": "merge_only", "record_desktop_limit_choice": "merge_only", "record_limit_choice": "merge_only",
-    "recorded_choice": "merge_only",
+    "merge_terms": "merge_only", "current_limit": "merge_only",
     "rerun_specialist": "specialist_rerun", "ForgeUnproven": "specialist_rerun", "RerunTargetUnknown": "specialist_rerun",
     "RetryLimitReached": "specialist_rerun",
 }
@@ -88,15 +88,14 @@ LEGACY_REEXPORTS = {
         "DEFAULT_HOOK_TIMEOUT", "HARNESS_DIR_NAME", "HOOK_KINDS", "REQUIRED_SECTIONS", "VERIFY_MD_NAME",
         "discover_harness", "normalize_setup_receipt", "resolve_holdout_scope", "run_mechanical_verify_local",
     ),
-    "metrics": ("capture_metrics_snapshot", "merged_prs_from_trail", "thread_cards", "workstream_modes_from_trail"),
     "foundation.store_kanban": (
         "auto_subscribe_task", "find_idempotent_task", "query_workstream_cards", "resolve_calling_session_id",
         "resolve_kanban_db_path",
     ),
     "summaries": ("enqueue_best_effort", "stable_unit_key", "unit_entity_key"),
     "trail": (
-        "LiveCheckTracker", "contains_holdout_reference", "find_mechanical_verify_receipt", "log_decision",
-        "query_decisions", "recall_decisions", "record_transition", "render_recall_markdown", "scrub_public",
+        "LiveCheckTracker", "contains_holdout_reference",
+        "query_decisions", "recall_decisions", "render_recall_markdown", "scrub_public",
     ),
     "foundation.validators": (
         "is_full_sha", "make_workstream", "require_clean_str", "safe_workstream_dirname", "stamp_token",
@@ -105,8 +104,8 @@ LEGACY_REEXPORTS = {
     ),
     "verification.panel": (
         "BEHAVIOR_CHECK_MODE_FULL", "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts",
-        "card_targets", "check_unit_retry_budget", "evaluate_workstream_closure", "expected_panel_lane_ids",
-        "load_panel_lanes", "parse_unit_slug", "parse_workstream_mode", "summarize_panel", "summarize_unit_retries",
+        "card_targets", "check_unit_retry_budget", "evaluate_workstream_closure",
+        "parse_unit_slug", "parse_workstream_mode", "summarize_panel",
         "valid_mechanical_checks_receipt",
     ),
     "foundation.vocabulary": ("MECHANICAL_VERIFY_DECISION", "canonical_glossary_phase"),
@@ -140,12 +139,12 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import orchestrator
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
-        self.assertEqual(len(PUBLIC), 32)
-        self.assertEqual(len(reexports), 89)
+        self.assertEqual(len(PUBLIC), 30)
+        self.assertEqual(len(reexports), 79)  # No Trail receipt lookup or duplicate writers.
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 137)
+        self.assertEqual(len(orchestrator.__all__), 125)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name
@@ -185,7 +184,7 @@ class TestFacadeSurface(unittest.TestCase):
     def test_legacy_private_names_alias_their_submodule_definitions(self):
         from factonio import orchestrator
 
-        self.assertEqual(len(LEGACY_PRIVATE), 16)
+        self.assertEqual(len(LEGACY_PRIVATE), 15)
         for name, (sub, target) in LEGACY_PRIVATE.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             self.assertIs(getattr(orchestrator, name), getattr(owner, target), name)
@@ -294,15 +293,6 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
         self.assertIn(SENTINEL, hint)
         seam.assert_called_once()
 
-    def test_acceptance_file_path_patch_reaches_verify_cards(self):
-        from factonio import orchestrator
-
-        with isolated_hermes_home(stores=True) as home:
-            missing = Path(home) / "absent" / "acceptance.md"
-            with mock.patch("factonio.orchestrator.acceptance_file_path", return_value=missing) as seam:
-                self.assertIsNone(orchestrator._has_acceptance_file("t-seam"))
-        seam.assert_called_once_with("t-seam")
-
     def test_render_recall_and_logger_patches_reach_start(self):
         from factonio import orchestrator
 
@@ -318,30 +308,38 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
     def test_panel_seams_reach_panel(self):
         from factonio import orchestrator
 
-        summary = {"panel_id": "p1", "consensus": "pending", "lanes": [], "created_at": 1}
-        with mock.patch.object(orchestrator, "load_panel_lanes", return_value={"p1": [{"task_id": "x"}]}) as load, \
-                mock.patch.object(orchestrator, "summarize_panel", return_value=summary) as summarize, \
-                mock.patch.object(orchestrator, "expected_panel_lane_ids", return_value=None) as expected:
-            res = orchestrator.evaluate_verification_panel(panel_id="p1", record_trail=False)
+        from factonio.verification import review_record
+        from tests._repo_fixtures import _register, seed_panel
+
+        with isolated_hermes_home(stores=True) as home:
+            _register(home)
+            seed_panel("ws", {"openai": "x", "anthropic": "y"}, "z", panel_id="p1", repository="acme/svc",
+                       head="a" * 40, change=1)
+            with mock.patch.object(review_record, "summarize_panel", wraps=review_record.summarize_panel) as summarize:
+                res = orchestrator.evaluate_verification_panel(panel_id="p1", record_trail=False)
         self.assertTrue(res["ok"], res)
-        self.assertEqual((res["panel_id"], res["recorded"], res["other_panel_ids"]), ("p1", False, []))
-        for seam in (load, summarize, expected):
-            seam.assert_called_once()
+        self.assertEqual((res["panel_id"], res["merge_allowed"], res["other_panel_ids"]), ("p1", False, []))
+        summarize.assert_called_once()
+        self.assertEqual(summarize.call_args.kwargs["roster"].lane_ids, ("x", "y", "z"))
 
     def test_spawn_seams_reach_start_design_build_and_verify(self):
         from factonio import orchestrator
-        from tests._mechanical_verify import skipped_mechanical_verify
+        from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
         from tests.test_verify_panel import _register
 
-        with isolated_hermes_home(stores=True) as home:
+        with isolated_hermes_home(stores=True) as home, change_base_stub():
             _register(home)
             with mock.patch("factonio.orchestrator.auto_subscribe_task", return_value=True) as sub, \
                     mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify) as gate, \
                     mock.patch.object(orchestrator, "_format_impl_verification_contract", return_value="") as contract:
                 started = orchestrator.start_workstream("acme/svc", "req", session_id="s")
                 workstream = started["workstream"]
-                write_spec(workstream)
-                orchestrator.spawn_design_card("acme/svc", workstream, session_id="s")
+                complete_define(workstream, started["task_id"], example=True, has_ui=False)
+                from tests._repo_fixtures import _complete, _set_repo_field
+                _set_repo_field("acme-svc", design_approval="auto")
+                design = orchestrator.spawn_design_card("acme/svc", workstream, session_id="s")
+                (Path(design["design_dir"]) / "DESIGN.md").write_text("# Design\n")
+                _complete(design["task_id"], None)
                 orchestrator.spawn_build_card("acme/svc", workstream, "U", "body", session_id="s")
                 pair = orchestrator.spawn_verification_pair("acme/svc", workstream, 5, session_id="s")
         gate.assert_called_once()
@@ -377,7 +375,7 @@ class TestMergeOnlyTransaction(mo._Case):
         def subscribe(conn: Any, card_id: str, **kw: Any) -> bool:
             committed, free = _outside(mo._board())
             seen.append({"card": card_id, "in_write": conn.in_transaction or not free, "committed": committed,
-                         "admitted": [(r["id"], r["card_id"]) for r in _trail_rows("spawn_build")]})
+                         "admitted": [(r["id"], r["card_id"]) for r in mo._merge_rows("spawn_build")]})
             return real(conn, card_id, **kw)
 
         with mock.patch.object(orchestrator, "auto_subscribe_task", subscribe), \
@@ -397,7 +395,7 @@ class TestMergeOnlyTransaction(mo._Case):
 
     def assert_nothing_left(self, fx: Any, res: dict[str, Any], seen: list[dict[str, Any]], heads: str) -> None:
         self.assertIs(res["ok"], False, res)
-        self.assertEqual((_outside(mo._board()), _trail_rows("spawn_build"), self.heads(fx), seen),
+        self.assertEqual((_outside(mo._board()), mo._merge_rows("spawn_build"), self.heads(fx), seen),
                          ((["t_b1"], True), [], heads, []))
 
     def test_subscription_is_attempted_once_after_the_card_and_admission_commit(self):
@@ -408,6 +406,21 @@ class TestMergeOnlyTransaction(mo._Case):
             again = mo.ask(fx)
             self.assertEqual((again["task_id"], again["replayed"], len(seen)), (first["task_id"], True, 1))
 
+    def fail_receipt(self, fail: Any) -> Any:
+        """Fault the recording of the Card id while the board transaction is still open."""
+        from factonio import ledger
+        append = ledger.append
+
+        def intercept(stream: str, write: Any, **kw: Any) -> Any:
+            def check(events: Any) -> Any:
+                writes = write(events)
+                for event in writes:
+                    if event.type == "observation.recorded" and event.data["kind"] == "build_card":
+                        fail(card_id=event.data["receipt"]["build_card_id"])
+                return writes
+            return append(stream, check, **kw)
+        return mock.patch.object(ledger, "append", intercept)
+
     def test_a_failed_admission_append_undoes_the_card_and_branch_without_subscribing(self):
         with mo.fixture(mo.CONFLICT) as fx, self.subscriptions() as seen:
             fx.move_base(mo.TRUNK)
@@ -417,7 +430,7 @@ class TestMergeOnlyTransaction(mo._Case):
                 faults.append((bool(card_id), _outside(mo._board()), self.heads(fx) != heads))
                 raise sqlite3.OperationalError("full")
 
-            with mock.patch("factonio.orchestrator.merge_only.log_decision_once", full):
+            with self.fail_receipt(full):
                 res = mo.ask(fx)
             self.assertEqual(faults, [(True, (["t_b1"], False), True)], "Card created but uncommitted, branch seeded")
             self.assert_nothing_left(fx, res, seen, heads)
@@ -450,48 +463,42 @@ class TestMergeOnlyTransaction(mo._Case):
             self.assert_admitted(mo.ask(fx), seen)
 
     @contextlib.contextmanager
-    def boardless(self) -> Iterator[Any]:
-        """An eligible Change of a Workstream whose Trail history names no board, so its next Card records one."""
-        from factonio import trail
-
-        real = trail.log_decision
-        with contextlib.ExitStack() as stack:
-            with mock.patch.object(trail, "log_decision", lambda name, **kw: real(
-                    "note" if name == "start_workstream" else name, **kw)):
-                fx = stack.enter_context(mo.fixture(mo.CONFLICT))
+    def with_origin(self) -> Iterator[Any]:
+        """This Build already has an accepted request. Later admissions must check its board, not claim another."""
+        with mo.fixture(mo.CONFLICT) as fx:
             fx.move_base(mo.TRUNK)
             yield fx
 
-    def test_recording_the_board_of_origin_joins_the_admission(self):
+    def test_checking_the_board_of_origin_joins_the_admission(self):
         from factonio.orchestrator import pause
 
         def boards() -> list[str]:
-            return [r["evidence"]["board"] for r in _trail_rows("workstream_board")]
+            return [pause.resolve_board(e.data["board"]) for e in pause.ledger.read(mo.WS) if e.type == "request.accepted"]
 
-        real, during = pause.log_decision_once, []
+        real, during = pause.record_board, []
 
         def record(*args: Any, **kw: Any) -> Any:
             during.append(_outside(mo._board()))
             return real(*args, **kw)
 
         failing = mock.Mock(side_effect=sqlite3.OperationalError("full"))
-        with self.boardless() as fx, self.subscriptions() as seen:
+        with self.with_origin() as fx, self.subscriptions() as seen:
             here, heads = os.path.realpath(mo._board()), self.heads(fx)
-            with self.subTest("the board cannot be recorded"), mock.patch.object(pause, "log_decision_once", failing):
+            with self.subTest("the board cannot be recorded"), mock.patch.object(pause, "record_board", failing):
                 res = mo.ask(fx)
                 failing.assert_called_once()
                 self.assert_nothing_left(fx, res, seen, heads)
-                self.assertEqual(boards(), [])
+                self.assertEqual(boards(), [here], "a failed check cannot lose the recorded origin")
             with self.subTest("recorded, then the admission fails"), \
-                    mock.patch.object(pause, "log_decision_once", record), \
-                    mock.patch("factonio.orchestrator.merge_only.log_decision_once", failing):
+                    mock.patch.object(pause, "record_board", record), \
+                    self.fail_receipt(failing):
                 res = mo.ask(fx)
                 self.assertEqual((failing.call_count, during), (2, [(["t_b1"], False)]))
                 self.assert_nothing_left(fx, res, seen, heads)
-                self.assertEqual(boards(), [here], "the Trail commits separately")
+                self.assertEqual(boards(), [here], "the request is independent of this admission")
         during.clear()
-        with self.subTest("admitted"), self.boardless() as fx, self.subscriptions() as seen, \
-                mock.patch.object(pause, "log_decision_once", record):
+        with self.subTest("admitted"), self.with_origin() as fx, self.subscriptions() as seen, \
+                mock.patch.object(pause, "record_board", record):
             res = mo.ask(fx)
             self.assertEqual(during, [(["t_b1"], False)], "the Card is not committed before its admission")
             self.assert_admitted(res, seen)
@@ -512,7 +519,7 @@ class TestMergeOnlyTransaction(mo._Case):
                 conn.execute("BEGIN IMMEDIATE")
                 kept = create(conn, "ws-commit")
                 self.assertEqual((conn.in_transaction, _outside(mo._board())), (True, ([], False)))
-                with mock.patch.object(pause, "log_decision_once", side_effect=sqlite3.OperationalError("full")), \
+                with mock.patch.object(pause.ledger, "append", side_effect=sqlite3.OperationalError("full")), \
                         self.assertRaises(sqlite3.OperationalError):
                     create(conn, "ws-failed")
                 self.assertEqual((conn.in_transaction, _outside(mo._board())), (True, ([], False)))
@@ -522,7 +529,7 @@ class TestMergeOnlyTransaction(mo._Case):
                 create(conn, "ws-rollback")
                 conn.execute("ROLLBACK")
                 self.assertEqual(_outside(mo._board()), ([kept], True))
-            self.assertEqual(sorted(r["workstream"] for r in _trail_rows("workstream_board")), ["ws-commit", "ws-rollback"])
+            self.assertEqual(sorted(pause.ledger.histories("request.accepted")), ["ws-commit", "ws-rollback"])
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")

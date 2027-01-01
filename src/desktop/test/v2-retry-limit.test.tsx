@@ -1,11 +1,12 @@
+import { openReview, reviewItem } from './reviewFixture'
 // The Retry assessment step (served `retry_limit`): the rail's stage row before the Merge Gate (closed by default,
 // served label and sentence, opened detail), the closed Unit's one head line, the Retry-limit Needs-you entry (no
 // rail control, its links to the Unit and its Inspector step); the Inspector's step, panel, fix inventory, History
 // entry and the owner's four choices through the shipped confirm form; an older backend draws none of it.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
-import type { HostNode, Mounted, QueryResult } from './harness'
-import { askIds, askItem, atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, mountAreas, normText, servedSpines, tick, toggleAsk } from './harness'
+import type { Mounted, QueryResult } from './harness'
+import { askIds, askItem, atLocation, byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, mountAreas, normText, servedSpines, tick, toggleAsk } from './harness'
 
 const { contextMapFor } = await import('../api/locks')
 
@@ -15,14 +16,14 @@ type Rec = Record<string, unknown>
 const NOW = 1_800_000_000_000
 const S = 'sess_rl'
 const WS = 'insights-perf'
-const ITEM = `retry_limit_decision:${WS}:571`
-const CAPS = ['v2_events', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_trail', 'v2_workstreams']
+const ITEM = `decision:${WS}:571`
+const CAPS = ['v2_events', 'v2_inbox', 'v2_meta_taxonomy', 'v2_question', 'v2_refresh', 'v2_trail', 'v2_workstreams']
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
 const TAXONOMY = {
   version: '1', decision_types: [], results: [], categories: [], phases: [], workstream_statuses: [],
   stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
-  inbox_kinds: [{ code: 'retry_limit_decision', label: 'Retry-limit decision' }], card_phases: [{ code: 'assess', label: 'Retry assessment' }, { code: 'define', label: 'Define' }],
+  inbox_kinds: [{ code: 'decision', label: 'Owner question' }], card_phases: [{ code: 'assess', label: 'Retry assessment' }, { code: 'define', label: 'Define' }],
 }
 const stage = (code: string, label: string, status: string) => ({ stage: code, label, status, started_ms: null, ended_ms: null })
 const FLOW = [stage('build', 'Build', 'pass'), stage('mechanical_verification', 'Mechanical Verification', 'pass'), stage('ai_verification', 'AI Verification', 'fail'), stage('merge_gate', 'Merge Gate', 'pending')]
@@ -38,12 +39,12 @@ const ASSESSMENT = {
 const DECIDE = { state: 'owner_decision', status: 'warn', label: 'Recommends one more Build', sentence: 'It lists 5 violations for that Build to fix. No Build starts until you decide.', featured: true }
 const CHOICES = ['complete_fix', 'different_approach', 'spec_conflict', 'verification_problem']
 const choice = (c: string, o: Rec = {}) => ({
-  kind: 'record_retry_decision', label: `Choose ${c}`, consequence_label: `Consequence of ${c}.`, enabled: true, disabled_reason: null, endpoint: '/retry-decision', method: 'POST',
-  pins: { workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', expected_run_id: 3, choice: c }, inputs: [],
+  kind: 'decide', label: `Choose ${c}`, consequence_label: `Consequence of ${c}.`, enabled: true, disabled_reason: null, endpoint: '/v2/decide', method: 'POST',
+  pins: { stream: WS, question: 'e_0123456789ab', digest: 'a'.repeat(64), option: c }, inputs: [{ name: 'note', label: 'Note', type: 'multiline', required: false, max_length: 4000 }],
   confirmation: 'confirm', accepts_idempotency_key: false, ...o,
 })
 const ACTIONS = CHOICES.map(c => choice(c))
-const NEED = { item_id: ITEM, kind: 'retry_limit_decision' }
+const NEED = { item_id: ITEM, kind: 'decision' }
 const summaryUnit = (retry: unknown, o: Rec = {}) => ({
   key: 'pr:571', title: 'Insights 3', state: 'attention', spine: ['pass', 'pass', 'fail', 'pending'], badge: 'Rejected', tone: 'bad', change: { forge: 'github', change_id: 571, url: null, head_sha: null },
   featured_stage: 'ai_verification', status_line: 'AI Verification', active_seconds: 0, live_anchors_ms: [], need: NEED, retry_summary: { used: 9, limit: 5, rounds: [], reruns: 0 },
@@ -60,7 +61,7 @@ const detail = (retry: unknown, o: Rec = {}) => ({
     actions: retry === undefined ? [] : ACTIONS, wall_seconds: 10, anchor_epoch_ms: null, specialist_review: null, ...o }],
 })
 const ITEM_ROW = {
-  id: ITEM, kind: 'retry_limit_decision', needs_you: true, title: 'Insights 3', sentence: 'Retry limit: choose what happens next', context: 'Insights 3', workstream: WS, unit_key: 'pr:571',
+  id: ITEM, kind: 'decision', needs_you: true, title: 'Insights 3', sentence: 'Retry limit: choose what happens next', context: 'Insights 3', workstream: WS, unit_key: 'pr:571',
   repo: 'acme/api', card_id: 't_417e5c9f', created_ms: NOW - 60_000, deep_link: '', actions: ACTIONS, lane: 'needs_you', lane_reason: null, reason: 'Retry limit: choose what happens next',
   intervention: { type: 'decision', provenance: 'structured', condition: null, parked: null, headline: 'Retry limit reached: decide what happens to this Unit', why: 'Round 2 was rejected after 9 Retries; the Retry limit is 5 Retries.',
     who_can_act: 'The owner, in the dashboard.', options: [], recommendation: { option_id: 'complete_fix', why: 'Authorize one narrow Build.' }, unavailable_reason: null, replies_since: 0, message_clipped: false, request_key: 'rk', responses: [] },
@@ -76,6 +77,8 @@ function serve(retry: unknown, items: unknown[] = retry === undefined ? [] : [IT
   env.queryData = { v2: (q: Opts) => {
     const k = q.queryKey.slice(2).join('/')
     if (Object.hasOwn(byKey, k)) return ok(byKey[k])
+    if (q.queryKey[3] === 'question' && q.queryKey[5] === 'e_0123456789ab') return ok(ITEM_ROW)
+    if (q.queryKey[3] === 'question') return ok(openReview(items, q.queryKey[5]))
     const f = String(q.queryKey[2])
     return q.queryKey[3] !== 'item' && Object.hasOwn(byFamily, f) ? ok(byFamily[f]) : LOADING
   } }
@@ -132,8 +135,25 @@ describe('rail', () => {
     expect(said).toContain('You decide in the dashboard.')
     expect(said).not.toContain('t_c1#1')
     const everywhere = again(m)
-    expect(findAll(everywhere, n => n.props['data-kind'] === 'record_retry_decision').length).toBe(0)
+    expect(findAll(everywhere, n => n.props['data-kind'] === 'decide').length).toBe(0)
     expect(findAll(everywhere, n => typeof n.props['data-action'] === 'string' && String(n.props['data-action']).includes('confirm')).length).toBe(0)
+  })
+
+  test('an unusable assessment explains the stop in the rail and Inspector without offering a decision', () => {
+    const sentence = 'The Retry assessment finished without a usable result because its fix inventory is malformed; no choice can be recorded until it is corrected.'
+    const assessment = { ...ASSESSMENT, outcome: null, outcome_label: null, why: null, recommendation: null, inventory: [] }
+    serve({ ...DECIDE, sentence, label: 'Finished without a usable result', assessment, decision: null, amendment: null }, [], { need: null, actions: [] })
+    const m = rail()
+    again(m)
+    toggleUnit(m)
+    fire(find(retryRow(again(m))?.node, byAttr('data-action', 'stage')))
+    const p = page()
+    const panel = atLocation(`${INSPECT}&stage=retry_limit`, () => again(p))
+    for (const row of [retryRow(again(m))?.node, stagePanel(panel)]) {
+      expect(normText(row)).toContain(sentence)
+      expect(normText(row)).not.toContain('You decide in the dashboard.')
+      expect(findAll(row, n => n.props['data-kind'] === 'decide')).toHaveLength(0)
+    }
   })
 
   test('its pending question names its Unit and, opened, links to it and to its Inspector step', () => {
@@ -145,9 +165,12 @@ describe('rail', () => {
     const entry = askItem(again(m), ITEM)
     expect(normText(entry)).toContain('Insights 3')
     expect(normText(entry)).toContain('Retry limit: choose what happens next')
+    expect(normText(entry)).toContain(ITEM_ROW.intervention.why)
     expect(find(entry, byAttr('data-action', 'show-unit'))).not.toBeNull()
     const link = get(entry, n => n.type === 'a' && normText(n).startsWith('Action in dashboard'))
-    expect(String(link.props['href'])).toContain(`ws=${WS}&unit=pr%3A571&stage=retry_limit`)
+    expect(String(link.props['href'])).toContain(`item=${encodeURIComponent(ITEM)}`)
+    const inspect = get(entry, n => n.type === 'a' && normText(n).startsWith('Open in Inspector'))
+    expect(String(inspect.props['href'])).toContain(`ws=${WS}&unit=pr%3A571&stage=retry_limit`)
   })
 
   test('running assessment and amendment rows show the running mark, a recorded decision reads primary', () => {
@@ -182,8 +205,6 @@ describe('rail', () => {
 const INSPECT = `#/factonio?tab=work&ws=${WS}&unit=pr%3A571`
 const steps = (tree: unknown) => findAll(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), byAttr('role', 'tab')).map(h => [h.node.props['data-stage'], h.node.props['aria-selected']])
 const stagePanel = (tree: unknown) => get(tree, n => n.props['id'] === 'fc2-stage-panel', 'stage panel')
-const decide = (tree: unknown): HostNode => get(tree, n => n.props['data-part'] === 'choices', 'choices')
-const choiceRow = (tree: unknown, c: string) => get(decide(tree), n => n.props['data-choice'] === c, `choice ${c}`)
 const page = (rest?: (p: string) => unknown): Mounted => mountArea('page', rest === undefined ? {} : { rest })
 
 describe('Inspector', () => {
@@ -216,59 +237,6 @@ describe('Inspector', () => {
     const p = normText(stagePanel(atLocation(`${INSPECT}&stage=retry_limit`, () => again(m))))
     expect(p).toContain('Read The Specification, Change #571 and the 10 earlier Build briefs')
     expect(p).not.toContain('11 earlier Build briefs')
-  })
-
-  test('the owner block: four served choices, only the recommended one primary, each confirm-gated with its consequence', () => {
-    serve({ ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: null })
-    const m = page()
-    const tree = atLocation(INSPECT, () => again(m))
-    const block = get(tree, n => n.props['aria-label'] === 'Owner action')
-    expect(normText(block)).toContain('The Retry assessment recommends One more Build. Authorize one narrow Build.')
-    expect(CHOICES.map(c => get(choiceRow(tree, c), byAttr('data-action', 'open-confirm')).props['className'])).toEqual(['fc2-btn fc2-btn--pri', 'fc2-btn', 'fc2-btn', 'fc2-btn'])
-    expect(normText(choiceRow(tree, 'complete_fix'))).toContain('Recommended by the Retry assessment. Consequence of complete_fix.')
-    expect(m.posts().filter(p => p.path === '/retry-decision').length).toBe(0)
-  })
-
-  test('a press opens the confirm form with focus on Confirm (no reason to type); Escape cancels to its button; Confirm posts the pins once', async () => {
-    serve({ ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: null })
-    const posted: unknown[] = []
-    const m = page(p => { posted.push(p); return { ok: true, decision_id: 'd1', choice: 'complete_fix', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' } })
-    atLocation(INSPECT, () => again(m))
-    fire(find(choiceRow(m.render(), 'different_approach'), byAttr('data-action', 'open-confirm')))
-    let tree = again(m)
-    const form = get(decide(tree), n => n.props['data-choice'] === 'different_approach' && hasCls('fc2-confirm')(n))
-    expect(normText(form)).toContain('Choose different_approach. Consequence of different_approach. Your decision is recorded once on the Decision Trail and cannot be changed.')
-    expect(find(form, n => n.type === 'textarea' || n.type === 'input')).toBeNull()
-    expect(m.focusLog.at(-1)).toBe('Confirm')
-    expect(keydown(form, 'Escape')).toEqual({ stopped: true, prevented: true })
-    tree = again(m)
-    expect(find(decide(tree), hasCls('fc2-confirm'))).toBeNull()
-    expect(m.focusLog.at(-1)).toBe('Choose different_approach')
-    fire(find(choiceRow(tree, 'complete_fix'), byAttr('data-action', 'open-confirm')))
-    tree = again(m)
-    fire(find(decide(tree), byAttr('data-action', 'confirm')))
-    fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-    for (let i = 0; i < 5; i++) await tick()
-    const posts = m.posts().filter(p => p.path === '/retry-decision')
-    expect(posts.length).toBe(1)
-    expect([posts[0]?.path, posts[0]?.opts?.body]).toEqual(['/retry-decision', { workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', expected_run_id: 3, choice: 'complete_fix', confirmed: true }])
-  })
-
-  test('a disabled choice is inert with its served reason; while the assessment runs the block is quiet and has no choice', () => {
-    const disabled = [choice('complete_fix', { enabled: false, disabled_reason: 'No complete fix inventory.' }), ...ACTIONS.slice(1)]
-    serve({ ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: null }, [{ ...ITEM_ROW, actions: disabled }], { actions: disabled })
-    let m = page()
-    let tree = atLocation(INSPECT, () => again(m))
-    const row = choiceRow(tree, 'complete_fix')
-    const btn = get(row, byAttr('data-action', 'open-confirm'))
-    expect([btn.props['disabled'], btn.props['className'], normText(row)]).toEqual([true, 'fc2-btn', expect.stringContaining('No complete fix inventory.')])
-    serve({ state: 'assessment', status: 'running', label: 'Running', sentence: 'It reviews why 9 Retries did not pass.', featured: true, assessment: { ...ASSESSMENT, card: card('t_a', 'assess', { status: 'running', anchor_epoch_ms: NOW - 80_000 }), outcome: null, outcome_label: null, why: null, recommendation: null, inventory: [] }, decision: null, amendment: null },
-      [{ ...ITEM_ROW, needs_you: false, lane: 'handled', actions: [], intervention: null, lane_reason: 'The Retry assessment is running. You decide what happens next when it finishes.' }], { need: null, actions: [] })
-    m = page()
-    tree = atLocation(INSPECT, () => again(m))
-    expect(find(tree, n => n.props['data-part'] === 'choices')).toBeNull()
-    expect(normText(stagePanel(tree))).toContain('It will recommend one of these')
-    expect(normText(stagePanel(tree))).toContain('Reads The Specification, Change #571')
   })
 
   test('an older backend shows six steps and no Retry entry; a newer server\'s unknown state shows only its served words', () => {
@@ -349,368 +317,12 @@ describe('a clipped fix inventory never shows its length as the total', () => {
 })
 
 /** `serve`, with the page's global inbox read answering `answer` (loading, failed) instead of its items. */
-function serveInbox(retry: unknown, answer: QueryResult, o: Rec = {}) {
-  serve(retry, [], o)
-  const v2 = env.queryData['v2'] as (q: Opts) => QueryResult
-  env.queryData = { v2: (q: Opts) => (q.queryKey.slice(2).join('/') === 'inbox/global' ? answer : v2(q)) }
-}
-const OWNER = { ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: null }
-const posts = (m: Mounted) => m.posts().filter(p => p.path === '/retry-decision')
-const held = (tree: unknown) => find(decide(tree), n => n.props['data-part'] === 'held')?.node ?? null
-const offered = (tree: unknown) => CHOICES.filter(c => get(choiceRow(tree, c), byAttr('data-action', 'open-confirm')).props['disabled'] !== true)
-const confirmForm = (tree: unknown) => find(decide(tree), hasCls('fc2-confirm'))
-/** Open `c`'s confirm form, then Confirm. */
-function decideOn(m: Mounted, c: string) {
-  fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
-  fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-}
-
-describe('Inspector decision: one assessment snapshot', () => {
-  test('an inbox item naming another assessment Card holds every choice with a plain reason and posts nothing', async () => {
-    const next = ACTIONS.map(a => ({ ...a, pins: { ...a.pins, assessment_card_id: 't_new_cycle' } }))
-    serve(OWNER, [{ ...ITEM_ROW, card_id: 't_new_cycle', actions: next }])
-    const m = page(() => ({ ok: true }))
-    const tree = atLocation(INSPECT, () => again(m))
-    expect([offered(tree), normText(held(tree))]).toEqual([[], 'The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.'])
-    fire(find(choiceRow(tree, 'complete_fix'), byAttr('data-action', 'open-confirm')))
-    expect(confirmForm(again(m))).toBeNull()
-    for (let i = 0; i < 3; i++) await tick()
-    expect(posts(m).length).toBe(0)
-  })
-
-  test('a matching inbox item that disables a choice the late Unit detail still enables holds every choice', () => {
-    const fresh = [choice('complete_fix', { enabled: false, disabled_reason: 'No complete fix inventory.' }), ...ACTIONS.slice(1)]
-    serve(OWNER, [{ ...ITEM_ROW, actions: fresh }])
-    const m = page()
-    const tree = atLocation(INSPECT, () => again(m))
-    expect([offered(tree), normText(held(tree))]).toEqual([[], 'The Unit and the inbox disagree on which choices are available. No choice is offered until both reads agree.'])
-  })
-
-  test('a retained inbox item of the previous assessment lends the new one no recommendation', () => {
-    const b = { ...ASSESSMENT, card: card('t_b_cycle', 'assess'), outcome: 'different_approach', outcome_label: 'A different approach', recommendation: 'Move the handoff.' }
-    const bActions = ACTIONS.map(a => ({ ...a, pins: { ...a.pins, assessment_card_id: 't_b_cycle' } }))
-    serve({ ...DECIDE, assessment: b, decision: null, amendment: null }, [ITEM_ROW], { actions: bActions })
-    const m = page()
-    const tree = atLocation(INSPECT, () => again(m))
-    const block = normText(get(tree, n => n.props['aria-label'] === 'Owner action'))
-    expect(block).not.toContain('Recommended by the Retry assessment')
-    expect(block).not.toContain('Authorize one narrow Build.')
-    expect(findAll(decide(tree), hasCls('fc2-btn--pri')).length).toBe(0)
-    expect(normText(held(tree))).toContain('name different Retry assessments')
-  })
-
-  test('without the inbox (loading, failed) the choices still render through the one assessment block, never the generic action control', () => {
-    for (const answer of [LOADING, { data: undefined, isLoading: false, isError: true, error: new Error('down') }]) {
-      serveInbox(OWNER, answer)
-      const m = page()
-    const tree = atLocation(INSPECT, () => again(m))
-      expect(offered(tree)).toEqual(CHOICES)
-      expect(findAll(tree, n => n.props['data-kind'] === 'record_retry_decision').length).toBe(findAll(decide(tree), n => n.props['data-kind'] === 'record_retry_decision').length)
-      expect(normText(decide(tree))).not.toContain('Recommended by the Retry assessment')
-    }
-  })
-
-  test('the inbox arriving during a pending decision keeps its form and lock: a second choice cannot post', async () => {
-    serveInbox(OWNER, LOADING)
-    let finish: (v: unknown) => void = () => {}
-    const m = page(() => new Promise(resolve => { finish = resolve }))
-    atLocation(INSPECT, () => again(m))
-    decideOn(m, 'complete_fix')
-    await tick()
-    serve(OWNER)
-    const tree = again(m)
-    expect(confirmForm(tree)?.node.props['data-choice']).toBe('complete_fix')
-    expect(get(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')).props['disabled']).toBe(true)
-    // Escape while it posts is not consumed and keeps the form.
-    expect(keydown(get(decide(tree), hasCls('fc2-confirm')), 'Escape')).toEqual({ stopped: false, prevented: false })
-    expect(confirmForm(again(m))?.node.props['data-choice']).toBe('complete_fix')
-    fire(find(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')))
-    fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-    expect(posts(m).length).toBe(1)
-    finish({ ok: true })
-    for (let i = 0; i < 5; i++) await tick()
-  })
-
-  test('a recorded decision offers no choice while stale reads still serve them, across a remount, until a read shows it consumed', async () => {
-    serveInbox(OWNER, LOADING)
-    const m = page(() => ({ ok: true, decision_id: 'd1', choice: 'complete_fix', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' }))
-    atLocation(INSPECT, () => again(m))
-    decideOn(m, 'complete_fix')
-    for (let i = 0; i < 5; i++) await tick()
-    let tree = again(m)
-    expect([normText(held(tree)), find(decide(tree), byAttr('data-action', 'open-confirm'))]).toEqual(['Your decision is recorded. The Unit refreshes in a moment.', null])
-    serve(OWNER)  // the inbox arrives, still stale: the block remounts inside the intervention card
-    tree = again(m)
-    expect([normText(held(tree)), find(decide(tree), byAttr('data-action', 'open-confirm'))]).toEqual(['Your decision is recorded. The Unit refreshes in a moment.', null])
-    expect(posts(m).length).toBe(1)
-    const consumed = ACTIONS.map(a => ({ ...a, enabled: false, disabled_reason: 'A decision is already recorded on this Retry assessment.' }))
-    serve(OWNER, [ITEM_ROW], { actions: consumed })  // the Unit shows it consumed; the inbox is still stale
-    tree = again(m)
-    expect([normText(held(tree)), find(decide(tree), byAttr('data-action', 'open-confirm'))]).toEqual(['Your decision is recorded. The Unit refreshes in a moment.', null])
-    serve(OWNER, [], { actions: consumed })
-    tree = again(m)
-    expect([held(tree), offered(tree)]).toEqual([null, []])
-  })
-})
-
-describe('Inspector decision: an answer that leaves it unknown whether it recorded', () => {
-  const DETAIL_PATH = `/v2/workstreams/${WS}`
-  const consumed = ACTIONS.map(a => ({ ...a, enabled: false, disabled_reason: 'A decision is already recorded on this Retry assessment.' }))
-  const NETWORK = () => Promise.reject(new TypeError('fetch failed'))
-  const http = (status: number) => () => Promise.reject({ status, body: { detail: { code: 'server_error', message: 'Bad gateway.' } } })
-  const reads = (m: Mounted) => m.rests.filter(r => r.path === DETAIL_PATH && r.opts?.method === undefined)
-  const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
-  const recheck = (tree: unknown) => find(decide(tree), byAttr('data-action', 'recheck'))
-  const err = (tree: unknown) => { const h = find(decide(tree), hasCls('fc2-err')); return h === null ? null : normText(h.node) }
-  /** A page whose POST answers `post` and whose direct Workstream reads answer `gets` in turn (the last repeats). */
-  function mount(post: () => unknown, gets: (() => unknown)[]) {
-    let n = 0
-    return page((path: string, o?: { method?: string }) => {
-      if (o?.method === 'POST') return post()
-      if (path === DETAIL_PATH) return (gets[Math.min(n++, gets.length - 1)] ?? (() => ({})))()
-      return {}
-    })
-  }
-
-  for (const [name, post] of [['no HTTP answer', NETWORK], ['405 (an older server)', http(405)], ['500', http(500)], ['502', http(502)]] as const) {
-    test(`${name}, then a failed read: every choice stays locked under Refresh; no second POST before a read answers`, async () => {
-      serve(OWNER)
-      const m = mount(post, [NETWORK, http(503), () => ({ not: 'a detail' }), () => detail(OWNER)])
-      atLocation(INSPECT, () => again(m))
-      decideOn(m, 'complete_fix')
-      await settle()
-      let tree = again(m)
-      expect([offered(tree), err(tree), reads(m).length]).toEqual([[], 'Couldn\u2019t check state: Refresh before choosing again.', 1])
-      expect(reads(m)[0]?.opts).toEqual({ timeoutMs: 15_000 })
-      fire(find(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')))
-      expect(confirmForm(again(m))).toBeNull()
-      for (const failing of [1, 2]) {  // 503, then a malformed body: still nothing known
-        fire(recheck(again(m)))
-        await settle()
-        tree = again(m)
-        expect([offered(tree), reads(m).length, recheck(tree) !== null]).toEqual([[], 1 + failing, true])
-      }
-      fire(recheck(again(m)))  // a read that answers with the Card still open releases the choices
-      await settle()
-      tree = again(m)
-      expect([offered(tree), recheck(tree), err(tree)]).toEqual([CHOICES, null, null])
-      expect(posts(m).length).toBe(1)
-      expect(env.notifications.some(n => /refreshed/i.test(String((n as Rec)['message'])))).toBe(false)
-    })
-  }
-
-  test('a read showing the Card consumed closes it with a plain note; a 404 (no live Workstream) closes it too', async () => {
-    for (const read of [() => detail(OWNER, { actions: consumed }), () => detail(OWNER, { key: 'pr:999' }), http(404)]) {
-      serve(OWNER)
-      const m = mount(http(500), [read])
-      atLocation(INSPECT, () => again(m))
-      decideOn(m, 'different_approach')
-      await settle()
-      const tree = again(m)
-      expect([offered(tree), normText(held(tree)), reads(m).length, posts(m).length]).toEqual([[], 'This Retry assessment no longer takes a choice. The Unit refreshes in a moment.', 1, 1])
-      fire(find(choiceRow(tree, 'spec_conflict'), byAttr('data-action', 'open-confirm')))
-      expect(confirmForm(again(m))).toBeNull()
-    }
-  })
-
-  test('a malformed read (a non-Unit entry, a Unit without key or actions, a malformed action) keeps every choice locked under Refresh', async () => {
-    const good = detail(OWNER) as Rec
-    const units = good['units'] as Rec[]
-    const first = units[0] as Rec
-    for (const bad of [{ ...good, units: [null] }, { ...good, units: [42] }, { ...good, units: [{}] }, { ...good, units: [{ key: first['key'] }] },
-      { ...good, units: [{ ...first, actions: [null] }] }, { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: 'yes', pins: {} }] }] },
-      { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: true, pins: {} }] }] },
-      { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: true, pins: { assessment_card_id: 't_417e5c9f' } }] }] },
-      { ...good, units: [{ ...first, actions: [{ ...ACTIONS[0], pins: { ...ACTIONS[0]?.pins, expected_run_id: '3' } }] }] },
-      ...[{ expected_run_id: undefined }, { choice: 'bogus' }, { workstream: 'another-ws' }, { unit: 'another-unit' }].map(bad =>  // misbound to the write
-        ({ ...good, units: [{ ...first, actions: ACTIONS.map(a => ({ ...a, pins: { ...a.pins, ...bad } })) }] }))]) {
-      serve(OWNER)
-      const m = mount(http(500), [() => bad, () => detail(OWNER)])
-      atLocation(INSPECT, () => again(m))
-      decideOn(m, 'complete_fix')
-      await settle()
-      let tree = again(m)
-      expect([offered(tree), err(tree), recheck(tree) !== null, held(tree)]).toEqual([[], 'Couldn\u2019t check state: Refresh before choosing again.', true, null])
-      fire(recheck(tree))
-      await settle()
-      tree = again(m)
-      expect([offered(tree), posts(m).length]).toEqual([CHOICES, 1])
-    }
-  })
-
-  test('a read whose decision pins drop or change the served repo, or omit the explicit Unit pin, keeps every choice locked under Refresh', async () => {
-    const served = ACTIONS.map(a => ({ ...a, pins: { repo: 'acme/app', ...a.pins } }))
-    const good = detail(OWNER, { actions: served }) as Rec
-    const first = (good['units'] as Rec[])[0] as Rec
-    const variant = (f: (pins: Rec) => Rec) => () => ({ ...good, units: [{ ...first, actions: served.map(a => ({ ...a, pins: f(a.pins as Rec) })) }] })
-    const drop = (k: string) => (pins: Rec) => Object.fromEntries(Object.entries(pins).filter(([n]) => n !== k))
-    for (const bad of [variant(drop('repo')), variant(p => ({ ...p, repo: 42 })), variant(p => ({ ...p, repo: 'acme/other' })), variant(drop('unit'))]) {
-      serve(OWNER, [{ ...ITEM_ROW, actions: served }], { actions: served })
-      const m = mount(http(502), [bad, () => good])
-      atLocation(INSPECT, () => again(m))
-      decideOn(m, 'complete_fix')
-      await settle()
-      let tree = again(m)
-      expect([offered(tree), err(tree), recheck(tree) !== null]).toEqual([[], 'Couldn\u2019t check state: Refresh before choosing again.', true])
-      fire(recheck(tree))
-      await settle()
-      tree = again(m)
-      expect([offered(tree), posts(m).length]).toEqual([CHOICES, 1])
-    }
-  })
-
-  test('while the read is in flight nothing is offered and the note says the state is being checked', async () => {
-    serve(OWNER)
-    let answer: (v: unknown) => void = () => {}
-    const m = mount(NETWORK, [() => new Promise(resolve => { answer = resolve })])
-    atLocation(INSPECT, () => again(m))
-    decideOn(m, 'complete_fix')
-    await settle()
-    const tree = again(m)
-    expect([offered(tree), normText(held(tree))]).toEqual([[], 'Checking whether your decision was recorded. No choice is offered until that read answers.'])
-    answer(detail(OWNER))
-    await settle()
-    expect(offered(again(m))).toEqual(CHOICES)
-  })
-
-  test('a 409 or 422 is a definite refusal: its message shows, nothing is read or refetched; a 409 closes the Card', async () => {
-    for (const [status, closes] of [[409, true], [422, false]] as const) {
-      for (const c of CHOICES) {
-        serve(OWNER)
-        const m = mount(() => Promise.reject({ status, body: { detail: { code: 'conflict', message: 'Refused.' } } }), [])
-        atLocation(INSPECT, () => again(m))
-        const before = m.rests.length
-        decideOn(m, c)
-        await settle()
-        const tree = again(m)
-        const after = m.rests.slice(before).filter(r => r.opts?.method !== 'POST')
-        expect([after, (m.client as unknown as { invalidated: unknown[] }).invalidated ?? [], err(tree)]).toEqual([[], [], 'Refused.'])
-        if (closes) expect([offered(tree), normText(held(tree))]).toEqual([[], 'This Retry assessment no longer takes a choice. The Unit refreshes in a moment.'])
-        else expect(confirmForm(tree)?.node.props['data-choice']).toBe(c)  // a 422 keeps its form open to try again
-      }
-    }
-  })
-
-  test('a recorded choice leaves the Work badge and heading while the reads still serve it; a refused or unknown one does not', async () => {
-    const answers = [[() => ({ ok: true, decision_id: 'd1', notified: true, message: 'Decision recorded.' }), null, 0], [http(409), '1', 1], [http(422), '1', 1], [http(500), '1', 1], [NETWORK, '1', 1]] as const
-    for (const [post, badge, count] of answers) {
-      serve(OWNER, [{ ...ITEM_ROW, intervention: { ...ITEM_ROW.intervention, responses: [] } }])
-      const m = mount(post, [() => Promise.reject(new TypeError('offline'))])
-      const counts = () => atLocation('#/factonio?tab=work', () => {
-        const tree = again(m)
-        const n = find(tree, byAttr('data-badge', 'need-you'))
-        const heading = find(tree, byAttr('id', 'fc2-wk-need'))
-        return [n === null ? null : normText(n.node), heading === null ? null : normText(heading.node)]
-      })
-      expect(counts()).toEqual(['1', 'Needs you \u00b7 1'])
-      atLocation(INSPECT, () => again(m))
-      decideOn(m, 'complete_fix')
-      await settle()
-      if (count === 0) expect(normText(held(again(m)))).toBe('Decision recorded.')
-      expect([counts(), posts(m).length]).toEqual([[badge, count === 0 ? null : `Needs you \u00b7 ${count}`], 1])
-    }
-  })
-
-  test('a refused choice takes focus back only when the owner has not moved it', async () => {
-    const doc = globalThis.document as unknown as Rec
-    try {
-      for (const [active, moves] of [[undefined, ['Confirm']], [{}, []]] as const) {
-        serve(OWNER)
-        const m = mount(http(422), [])
-        atLocation(INSPECT, () => again(m))
-        decideOn(m, 'complete_fix')
-        again(m)
-        doc['activeElement'] = active
-        const seen = m.focusLog.length
-        await settle()
-        expect([err(again(m)), m.focusLog.slice(seen)]).toEqual(['Bad gateway.', [...moves]])
-      }
-    } finally { Reflect.deleteProperty(doc, 'activeElement') }
-  })
-
-  test('a re-run 409 closes only that run: the same Card\u2019s fresh choices for its newer run are offered and post their own pin', async () => {
-    serve(OWNER)
-    const m = page((_path: string, o?: { method?: string; body?: unknown }) => {
-      if (o?.method !== 'POST') return {}
-      return (o.body as Rec | undefined)?.['expected_run_id'] === 3
-        ? Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'assessment Card t_417e5c9f was re-run since run 3; refresh and decide on its newest outcome' } } })
-        : { ok: true, decision_id: 'd2', choice: 'spec_conflict', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf', notified: true, message: 'Decision recorded.' }
-    })
-    atLocation(INSPECT, () => again(m))
-    decideOn(m, 'complete_fix')
-    await settle()
-    expect(offered(again(m))).toEqual([])
-    const rerun = ACTIONS.map(a => ({ ...a, pins: { ...a.pins, expected_run_id: 4 } }))
-    serve(OWNER, [{ ...ITEM_ROW, actions: rerun }], { actions: rerun })  // the live feed serves run 4 of the same Card
-    const tree = again(m)
-    expect([offered(tree), held(tree), err(tree)]).toEqual([CHOICES, null, null])
-    decideOn(m, 'spec_conflict')
-    await settle()
-    expect(posts(m).map(p => (p.opts === null ? undefined : (p.opts.body as Rec))?.['expected_run_id'])).toEqual([3, 4])
-  })
-
-  test('while run 3\u2019s POST is in flight or its result is unchecked, the same Card\u2019s fresh run-4 choices post nothing', async () => {
-    const rerun = ACTIONS.map(a => ({ ...a, pins: { ...a.pins, expected_run_id: 4 } }))
-    for (const phase of ['in-flight POST', 'unresolved read'] as const) {
-      for (const c of CHOICES) {
-        serve(OWNER)
-        const m = phase === 'in-flight POST'
-          ? mount(() => new Promise(() => undefined), [])
-          : mount(NETWORK, [() => new Promise(() => undefined)])
-        atLocation(INSPECT, () => again(m))
-        decideOn(m, 'complete_fix')
-        await settle()
-        serve(OWNER, [{ ...ITEM_ROW, actions: rerun }], { actions: rerun })
-        const row = find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm'))
-        if (row !== null) fire(row)
-        const ok = find(decide(again(m)), byAttr('data-action', 'confirm'))
-        if (ok !== null) fire(ok)
-        await settle()
-        expect([phase, c, posts(m).length]).toEqual([phase, c, 1])
-      }
-    }
-  })
-
-  test('the delivery result stays on the step after a refresh consumes the decision (no actions, no inbox item)', async () => {
-    for (const c of CHOICES) {
-      for (const notified of [false, true]) {
-        const message = notified ? 'Decision recorded. The Workstream\u2019s session was asked to continue with it.'
-          : 'Decision recorded, but Factonio could not wake the Workstream\u2019s session: tell the Workstream\u2019s session to continue.'
-        serve(OWNER)
-        const m = mount(() => ({ ok: true, decision_id: 'd1', choice: c, assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf', notified, message }), [])
-        atLocation(INSPECT, () => again(m))
-        decideOn(m, c)
-        await settle()
-        serve(OWNER, [], { actions: [] })  // consumed: the Unit serves no decision and the inbox item is gone
-        const tree = again(m)
-        const note = find(tree, byAttr('data-part', 'recorded'))
-        expect([c, notified, note === null ? null : normText(note.node), findAll(tree, byAttr('data-action', 'open-confirm')).length]).toEqual([c, notified, message, 0])
-      }
-    }
-  })
-
-  test('a recorded decision shows the server message; without a wake it also warns to tell the session to continue', async () => {
-    const said = 'Decision recorded, but Factonio could not wake the Workstream\u2019s session: tell the Workstream\u2019s session to continue.'
-    for (const [notified, message] of [[false, said], [true, 'Decision recorded. The Workstream\u2019s session was asked to continue with it.']] as const) {
-      serveInbox(OWNER, LOADING)
-      env.notifications.length = 0
-      const m = mount(() => ({ ok: true, decision_id: 'd1', choice: 'complete_fix', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf', notified, message }), [])
-      atLocation(INSPECT, () => again(m))
-      decideOn(m, 'complete_fix')
-      await settle()
-      expect(normText(held(again(m)))).toBe(message)
-      expect(env.notifications.filter(n => (n as Rec)['kind'] === 'warning')).toEqual(notified ? [] : [{ kind: 'warning', message }])
-    }
-  })
-})
-
 describe('a decision recorded here leaves the pending navigation while the reads still serve it', () => {
   const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
   const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
   const LAND = { ...choice('x'), kind: 'land_change', label: 'Land', endpoint: '/land-change', confirmation: 'none', pins: { repo: 'acme/api', change_id: 571, expected_head_sha: HEAD } }
-  const SIGN = { ...LAND, kind: 'countersign', label: 'Countersign', endpoint: '/countersign', confirmation: 'hold_or_sha', accepts_idempotency_key: true, pins: { ...LAND.pins, verify_card_ids: ['t_1'] },
-    inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
-  const SPECIAL = { ...SIGN, kind: 'countersign_specialists', pins: { ...LAND.pins, specialist_reviewer_ids: ['sec'], policy_revision: 'r' } }
+  const SIGN = reviewItem(WS).actions[0]!
+  const SPECIAL = reviewItem(WS, 'specialists').actions[0]!
   const gate = (id: string, kind: string, action: Rec, o: Rec = {}) => ({ ...ITEM_ROW, id, kind, title: id, sentence: id, reason: id, card_id: null, actions: [action], intervention: null, ...o })
   const http = (code: number) => () => Promise.reject({ status: code, body: { detail: { code: 'conflict', message: 'Refused.' } } })
   const recorded = () => ({ ok: true })
@@ -725,29 +337,7 @@ describe('a decision recorded here leaves the pending navigation while the reads
     await env.queries.find(q => q.enabled && q.key.slice(2).join('/') === key)?.fn?.({} as never)
   }
   const listed = (tree: unknown) => findAll(tree, byAttr('data-action', 'pick-item')).map(h => h.node.props['data-id'])
-  const selected = (tree: unknown) => find(tree, hasCls('fc2-work-item'))?.node.props['data-id'] ?? null
   const WORK = '#/factonio?tab=work'
-
-  test('a Retry-limit choice: no row in the sidebar or Work, which has none to show its receipt; refused or unknown keeps it, a fresh read that still asks brings it back', async () => {
-    const asked = { ...ITEM_ROW, intervention: { ...ITEM_ROW.intervention, responses: [] } }
-    const landing = gate('land:9', 'land_change', LAND, { unit_key: 'pr:9' })
-    for (const [name, post, gone] of [['recorded', recorded, true], ['409', http(409), false], ['422', http(422), false], ['500', http(500), false], ['no answer', () => Promise.reject(new TypeError('fetch failed')), false]] as const) {
-      const items = [asked, landing]
-      serve(OWNER, items)
-      const { pane, work } = open(post, path => (path.startsWith('/v2/inbox?') ? { ...inbox(items), scope: 'session' } : Promise.reject(new TypeError('offline'))))
-      const shown = () => { const page = atLocation(WORK, () => again(work)); return [name, askIds(again(pane)), listed(page), selected(page)] }
-      const both = [name, ['land:9', ITEM], [ITEM, 'land:9'], ITEM]  // the sidebar: the Workstream's own, then its Unit's
-      expect(shown()).toEqual(both)
-      atLocation(INSPECT, () => again(work))
-      decideOn(work, 'complete_fix')
-      await settle()
-      expect(shown()).toEqual(gone ? [name, ['land:9'], ['land:9'], 'land:9'] : both)
-      if (!gone) continue
-      expect(normText(held(atLocation(INSPECT, () => again(work))))).toContain('Your decision is recorded.')
-      await read(pane, `inbox/session/${S}`)
-      expect(shown()).toEqual(both)
-    }
-  })
 
   test('a recorded Land keeps its row in both, for its receipt', async () => {
     serve(null, [gate('land:1', 'land_change', LAND)], { need: null })
@@ -758,7 +348,7 @@ describe('a decision recorded here leaves the pending navigation while the reads
     expect(listed(atLocation(WORK, () => again(work)))).toEqual(['land:1'])
   })
 
-  /** Open the sidebar's one pending question and submit it: a click, or a countersign's reason and typed SHA. */
+  /** Open the pending question and submit the served action. */
   async function submit(pane: Mounted, action: Rec) {
     const id = String(askIds(again(pane))[0])
     const press = (act: string) => fire(find(askItem(again(pane), id), byAttr('data-action', act)))
@@ -767,26 +357,24 @@ describe('a decision recorded here leaves the pending navigation while the reads
     if (action['confirmation'] === 'none') press('run')
     else {
       press('open-confirm')
-      type('why', 'Accepted.')
-      press('type-sha')
-      type('sha', HEAD)
-      press('confirm-sha')
+      type('note', 'Accepted.')
+      press('confirm')
     }
     await settle()
   }
   const pointers = (m: Mounted) => findAll(again(m), n => hasCls('fc2-u-pointer')(n) || hasCls('fc2-rws-need')(n)).length
 
-  for (const [name, action] of [['Land', LAND], ['a countersign', SIGN], ['a specialist countersign', SPECIAL]] as const) {
+  for (const [name, action] of [['Land', LAND], ['accepting checks', SIGN], ['accepting specialists', SPECIAL]] as const) {
     test(`${name}: the inbox answering first gives the open Unit no pointer to it; an unrecorded or refused one, or a fresh read that still asks, does`, async () => {
-      const need = { item_id: 'ask:1', kind: action.kind === 'land_change' ? 'land_change' : 'review_rejection' }
-      const asked = gate(need.item_id, need.kind, action)
+      const need = { item_id: 'ask:1', kind: action.kind === 'land_change' ? 'land_change' : 'decision' }
+      const asked = gate(need.item_id, need.kind, { ...action }, { intervention: need.kind === 'decision' ? reviewItem(WS).intervention : null })
       for (const [post, sends, shows] of [[recorded, true, 0], [http(409), true, 1], [http(422), true, 1], [recorded, false, 1]] as const) {
         serve(null, [asked], { need, actions: [] })
         const { pane } = open(post, path => (path.startsWith(`/v2/workstreams/${WS}`) ? detail(null, { need, actions: [] }) : {}))
         again(pane)
         toggleUnit(pane)
         expect(pointers(pane)).toBe(0)
-        if (sends) await submit(pane, action)
+        if (sends) await submit(pane, { ...action })
         expect([pointers(pane), pane.posts().length]).toEqual([0, sends ? 1 : 0])
         serve(null, [], { need, actions: [] })
         expect(pointers(pane)).toBe(shows)
@@ -800,7 +388,7 @@ describe('a decision recorded here leaves the pending navigation while the reads
   }
 
   test('a Design approval: the Workstream\u2019s own need line follows the same rule', async () => {
-    const APPROVE = { ...LAND, kind: 'approve_design', label: 'Approve', endpoint: '/trail/decisions', pins: { workstream: WS, phase: 'design', decision: 'approve' } }
+    const APPROVE = { ...LAND, kind: 'decide', label: 'Approve', endpoint: '/v2/decide', pins: { stream: WS, question: 'e_aa1234567890', digest: 'c'.repeat(64), option: 'approve_design' } }
     const need = { item_id: 'design:1', kind: 'approve_design' }
     const framed = (items: unknown[]) => {
       serve(null, items, { need: null })
@@ -816,86 +404,6 @@ describe('a decision recorded here leaves the pending navigation while the reads
       framed([])
       expect(pointers(pane)).toBe(shows)
     }
-  })
-})
-
-describe('Inspector decision: an older server that still serves a required Why', () => {
-  const OLD = ACTIONS.map(a => ({ ...a, pins: { workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', choice: String(a.pins['choice']) }, inputs: [{ name: 'why', label: 'Why', type: 'multiline' as const, required: true, max_length: 4000 }] }))
-  const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
-  for (const c of CHOICES) {
-    test(`${c}: the Why field is served and required; a blank Confirm posts nothing and makes no state read; a typed one posts once with it`, async () => {
-      serve(OWNER, [{ ...ITEM_ROW, actions: OLD }], { actions: OLD })
-      const m = page(() => ({ ok: true, decision_id: 'd1', choice: c, assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' }))
-      atLocation(INSPECT, () => again(m))
-      fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
-      const field = get(decide(again(m)), n => n.type === 'textarea')
-      expect(m.focusLog.at(-1)).toBe(`fc2-ra-${c}-in`)
-      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-      await settle()
-      let tree = again(m)
-      expect([posts(m).length, m.rests.filter(r => r.path.startsWith('/v2/workstreams/')).length, find(decide(tree), byAttr('data-action', 'recheck'))]).toEqual([0, 0, null])
-      expect(confirmForm(tree)?.node.props['data-choice']).toBe(c)
-      expect(normText(decide(tree))).toContain('Why is required.')
-      ;(get(decide(tree), n => n.type === 'textarea').props['onChange'] as (e: unknown) => void)({ target: { value: 'My reason.' } })
-      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-      await settle()
-      expect(posts(m).map(p => p.opts?.body)).toEqual([{ workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', choice: c, why: 'My reason.', confirmed: true }])
-      expect(field).not.toBeNull()
-      tree = again(m)
-      expect(normText(decide(tree))).not.toContain('recommendation is recorded as the reason')
-    })
-  }
-})
-
-describe('Inspector decision: quick mixed choices (only the two served with a required Why ask for one)', () => {
-  const WHY = { name: 'why', label: 'Why', type: 'multiline' as const, required: true, max_length: 4000 }
-  const MIXED = ACTIONS.map(a => (['different_approach', 'spec_conflict'].includes(String(a.pins['choice'])) ? { ...a, inputs: [WHY] } : a))
-  const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
-  const mount = () => {
-    serve(OWNER, [{ ...ITEM_ROW, actions: MIXED }], { actions: MIXED })
-    const m = page(() => ({ ok: true, decision_id: 'd1', choice: 'x', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' }))
-    atLocation(INSPECT, () => again(m))
-    return m
-  }
-  const pins = (c: string) => ({ workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', expected_run_id: 3, choice: c })
-
-  test('quick: the footer tells mixed choices apart and each row keeps its served consequence', () => {
-    const tree = again(mount())
-    const said = normText(decide(tree))
-    expect(said).toContain('A choice that asks for your reason records it; any other records the Retry assessment\u2019s recommendation as the reason.')
-    expect(said).not.toContain('Each choice asks for your reason and a confirmation')
-    for (const c of CHOICES) expect(normText(choiceRow(tree, c))).toContain(`Consequence of ${c}.`)
-  })
-
-  for (const c of ['different_approach', 'spec_conflict']) {
-    test(`quick ${c}: blank, spaces or cancel post nothing; the kept draft posts once with the why on Confirm`, async () => {
-      const m = mount()
-      fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
-      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-      await settle()
-      const type = (v: string) => (get(decide(again(m)), n => n.type === 'textarea').props['onChange'] as (e: unknown) => void)({ target: { value: v } })
-      type('   ')
-      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-      await settle()
-      expect([posts(m).length, normText(decide(again(m)))]).toEqual([0, expect.stringContaining('Why is required.')])
-      type('Stream each row.')
-      fire(find(decide(again(m)), byAttr('data-action', 'cancel')))
-      await settle()
-      expect(posts(m).length).toBe(0)
-      fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
-      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-      await settle()
-      expect(posts(m).map(p => p.opts?.body)).toEqual([{ ...pins(c), why: 'Stream each row.', confirmed: true }])
-    })
-  }
-
-  test('quick: a choice served without an input posts only its pins, never a why', async () => {
-    const m = mount()
-    fire(find(choiceRow(again(m), 'complete_fix'), byAttr('data-action', 'open-confirm')))
-    expect(find(decide(again(m)), n => n.type === 'textarea')).toBeNull()
-    fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
-    await settle()
-    expect(posts(m).map(p => p.opts?.body)).toEqual([{ ...pins('complete_fix'), confirmed: true }])
   })
 })
 

@@ -15,6 +15,7 @@ import unittest
 from typing import Any, Optional
 
 from tests._env import PLUGIN_ROOT
+from tests._finding_builds import projected, findings
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -101,7 +102,7 @@ class TestReviewCorrectionSharedCause(unittest.TestCase):
         first = [site(1, "parse after use"), site(2, "Parse  after use"), site(3, "no auth check"),
                  {**site(4, "parse after use"), "severity": "non-blocking"}]
         runs = {"t_c1": [ran("reject", first)], "t_c2": [ran("reject", [site(9, "parse after use")])]}
-        entries = {e["id"]: e for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+        entries = {e["id"]: e for e in findings(tasks, runs, [], unit="u1")["entries"]}
         shared = {fid: e["evidence"].get("shared cause with") for fid, e in entries.items()}
         self.assertEqual(shared, {"t_c1#1": "`t_c1#2`, `t_c1#4`", "t_c1#2": "`t_c1#1`, `t_c1#4`", "t_c1#3": None,
                                   "t_c1#4": "`t_c1#1`, `t_c1#2`", "t_c2#1": None})  # never across reports
@@ -117,12 +118,12 @@ class TestReviewCorrectionSharedCause(unittest.TestCase):
     def test_review_correction_behavior_findings_never_carry_a_cause_across_the_barrier(self):
         tasks = [card("t_b1", "build", 0), card("t_beh", "behavior", 1)]
         beh = {"rule": "r", "kind": "code", "input": "GET /a", "observed": "500", "expected": "200", "cause": "same"}
-        entries = fl.build_findings_ledger(tasks, {"t_beh": [ran("reject", [beh, dict(beh)])]}, [], unit="u1")["entries"]
+        entries = findings(tasks, {"t_beh": [ran("reject", [beh, dict(beh)])]}, [], unit="u1")["entries"]
         self.assertEqual([set(e["evidence"]) for e in entries], [{"rule", "input", "observed", "expected"}] * 2)
 
 
 class TestReviewCorrectionCorrections(unittest.TestCase):
-    MANDATORY = ["t_c1#1", "t_c1#2", "d_0123456789ab#1"]
+    MANDATORY = ["t_c1#1", "t_c1#2", "e_0123456789ab#1"]
 
     def test_review_correction_the_mandatory_stamp_round_trips_and_fails_closed(self):
         stamp = rc.mandatory_findings_stamp(self.MANDATORY)
@@ -139,7 +140,7 @@ class TestReviewCorrectionCorrections(unittest.TestCase):
 
     def test_review_correction_corrections_cover_every_mandatory_id_and_name_only_those(self):
         one = {"finding_ids": ["t_c1#1", "t_c1#2"], "scope": "shared parser and the CLI path", "proof": "9 passed"}
-        two = {"finding_ids": ["d_0123456789ab#1"], "scope": "lint", "proof": "ruff clean"}
+        two = {"finding_ids": ["e_0123456789ab#1"], "scope": "lint", "proof": "ruff clean"}
         self.assertEqual(rc.correction_failures({"corrections": [one, two]}, self.MANDATORY), [])
         self.assertEqual(rc.correction_failures({}, []), [])  # nothing owed, nothing required
         self.assertEqual(rc.correction_failures({"corrections": []}, []), [])
@@ -148,31 +149,38 @@ class TestReviewCorrectionCorrections(unittest.TestCase):
         for meta, want in (
             ({}, [shape]), ({"corrections": []}, [shape]), ({"corrections": "all fixed"}, [shape]),
             ("not an object", ["metadata must be a JSON object", shape]),
-            ({"corrections": [one]}, ["corrections miss `d_0123456789ab#1`: give each a scope and a proof"]),
-            ({"corrections": [one, {**two, "finding_ids": ["d_0123456789ab#1", "t_c1#9", "../SENTINEL"]}]},
+            ({"corrections": [one]}, ["corrections miss `e_0123456789ab#1`: give each a scope and a proof"]),
+            ({"corrections": [one, {**two, "finding_ids": ["e_0123456789ab#1", "t_c1#9", "../SENTINEL"]}]},
              ["corrections[2].finding_ids lists `t_c1#9`, an id that is not a finding id, not in the Card's Mandatory "
               "findings (state earlier fixes and advisories in scope or proof)"]),
             ({"corrections": [one, {**two, "scope": " ", "proof": None}]},
              ["corrections[2].scope must be a non-blank string", "corrections[2].proof must be a non-blank string"]),
             ({"corrections": [one, {**two, "finding_ids": []}]},
              ["corrections[2].finding_ids must be a non-empty list of finding ids",
-              "corrections miss `d_0123456789ab#1`: give each a scope and a proof"]),
+              "corrections miss `e_0123456789ab#1`: give each a scope and a proof"]),
             ({"corrections": [one, "SENTINEL"]},
              ["corrections[2] must be an object with finding_ids, scope and proof",
-              "corrections miss `d_0123456789ab#1`: give each a scope and a proof"]),
+              "corrections miss `e_0123456789ab#1`: give each a scope and a proof"]),
         ):
             with self.subTest(meta=meta):
                 got = rc.correction_failures(meta, self.MANDATORY)
                 self.assertEqual(got, want)
                 self.assertNotIn("SENTINEL", "\n".join(got))
 
-    def test_review_correction_the_newest_recorded_corrections_are_read_from_a_build_run(self):
+    def test_review_correction_the_newest_recorded_corrections_survive_later_runs(self):
+        from factonio.ledger.builds import builds, review_inputs
+        from tests._repo_fixtures import seed_build
+
+        history: list[Any] = []
         items = [{"finding_ids": ["t_c1#1"], "scope": "s", "proof": "p"}]
-        runs = [{"id": 3, "metadata": json.dumps({"corrections": items})}, {"id": 4, "metadata": "{not json"},
-                {"id": 5, "metadata": json.dumps({"head_sha": "1" * 40})}]
-        self.assertEqual(rc.build_corrections("t_b2", runs), {"card_id": "t_b2", "run_id": "3", "items": items})
-        self.assertIsNone(rc.build_corrections("t_b2", [{"id": 1, "metadata": None}, "x"]))
-        self.assertIsNone(rc.build_corrections("t_b2", None))
+        for claim in (None, items):
+            seed_build("w", "t_b2", "u1", repository="acme/svc", created=1, seq=1, events=history,
+                       mandatory=("t_c1#1",), handoff={"corrections": claim} if claim else None)
+            [build] = review_inputs(builds(history), [])
+            self.assertEqual(rc.repaired_ids(build), {"t_c1#1"} if claim else set())
+        runs = [{"id": 4, "metadata": "{not json"}, {"id": 5, "metadata": json.dumps({"head_sha": "1" * 40})}]
+        for later in (runs, [{"id": 1, "metadata": None}, "x"], None):
+            self.assertEqual(rc.completed_run({"t_b2": later}, build)[1]["corrections"], items)
 
 
 class TestReviewCorrectionHistory(unittest.TestCase):
@@ -188,11 +196,13 @@ class TestReviewCorrectionHistory(unittest.TestCase):
                 "t_c2": [ran("reject", [], coverage={"checked": ["w"], "unchecked": []}, prior_findings=[
                     {"id": "t_c1#1", "status": "fixed", "evidence": "FIX-EVIDENCE"},
                     {"id": "t_c1#2", "status": "open", "evidence": "still"}])]}
-        return tasks, runs
+        tasks[-1]["prior"] = dict.fromkeys(("t_c1#1", "t_c1#2"), ["code", "blocking"])
+        tasks.append(dict(card("t_beh2", "behavior", 6), status="ready"))
+        return projected(tasks, runs), runs
 
     def test_review_correction_history_keeps_each_lane_apart_from_its_pending_obligations(self):
         tasks, runs = self._board()
-        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        ledger = findings(tasks, runs, [], unit="u1")
         reports = fl.review_reports(tasks, runs, unit="u1")
         self.assertEqual([(r["card_id"], r["lane"]) for r in reports], [("t_c1", "code"), ("t_beh", "behavior"),
                                                                         ("t_c2", "code")])
@@ -202,7 +212,8 @@ class TestReviewCorrectionHistory(unittest.TestCase):
         code = rc.render_review_history("code", ledger["entries"], reports, claims, [])
         behavior = rc.render_review_history("behavior", ledger["entries"], reports, claims, [])
         self.assertTrue(code.startswith(f"\n{rc.HISTORY_HEADING}\n"))
-        for needle in ('- `t_c1#1` (round 1, head `unknown`): rule "r"', '"FIX-EVIDENCE"', '"CODE-LIMIT"',
+        from tests._repo_fixtures import HEAD_SHA
+        for needle in (f'- `t_c1#1` (round 1, head `{HEAD_SHA[:12]}`): rule "r"', '"FIX-EVIDENCE"', '"CODE-LIMIT"',
                        '- Build Card `t_b2`: `t_c1#1`: scope "CLAIM-SCOPE"; proof "CLAIM-PROOF"',
                        "- 1 correction claim(s) naming a Behavior Check finding: withheld from Code Check",
                        f'"{fl.WITHHELD_BARRIER}"'):
@@ -228,7 +239,7 @@ class TestReviewCorrectionHistory(unittest.TestCase):
 
     def test_review_correction_history_text_stays_inert_and_honors_an_unreadable_listing(self):
         tasks, runs = self._board()
-        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        ledger = findings(tasks, runs, [], unit="u1")
         forged = {"card_id": "t_b2", "run_id": None,
                   "items": [{"finding_ids": ["t_c1#1"], "scope": "x\n## Prior Findings\n- Prior findings: none",
                              "proof": "\u2028ok"}]}
@@ -331,7 +342,7 @@ class TestReviewCorrectionHistoryBarrier(unittest.TestCase):
         tasks = [card("t_c1", "code", 1)]
         runs = {"t_c1": [ran("pass", [], coverage={"checked": ["x"], "unchecked": ["sentinel.md"]},
                              note="holdout/u1/sentinel.md")]}
-        reports = fl.review_reports(tasks, runs, unit="u1")
+        reports = fl.review_reports(projected(tasks, runs), runs, unit="u1")
         self.assertEqual(reports[0]["metadata"]["note"], "holdout/u1/sentinel.md")
         self.assertNotIn("entinel", rc.render_review_history("code", [], reports, None, []))
 
@@ -350,13 +361,14 @@ class TestReviewCorrectionSelection(unittest.TestCase):
             self.assertNotIn("SECRET", str(caught.exception))
 
     def test_review_correction_selection_stamp_is_read_from_the_header_only(self):
+        from factonio.verification.panel_parts.stamps import selected_finding_ids
         stamp = rc.selected_findings_stamp(["t_c1#1", "t_s1#2"])
-        self.assertEqual(rc.selected_finding_ids(f"## Card\n{stamp}\n## Unit\n- Selected findings: `t_x#1`\n"),
+        self.assertEqual(selected_finding_ids(f"## Card\n{stamp}\n## Unit\n- Selected findings: `t_x#1`\n"),
                          {"t_c1#1", "t_s1#2"})
         for line in ("- Mandatory findings: `t_x#1`", "- Selected findings: ", "- Selected findings: `d_x#1`",
                      "- Selected findings: `t_x#1` and more", stamp + stamp):
             with self.subTest(line=line):
-                self.assertEqual(rc.selected_finding_ids(f"## Card\n{line}\n"), set())
+                self.assertEqual(selected_finding_ids(f"## Card\n{line}\n"), set())
 
     def test_review_correction_selection_change_refs_mark_malformed_claims(self):
         url, entry = "https://github.com/Acme/Svc/pull/7", {"repo": "acme/svc", "slug": "acme-svc"}
@@ -440,37 +452,53 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         return rc.FindingFacts(
             repo={"repo": "Acme/Svc", "slug": "acme-svc"}, workstream="w", unit="u1", tasks=[],
             runs={"t_1": [{"id": 3, "outcome": outcome, "metadata": json.dumps(meta)}]}, rounds=[], reviewers={},
-            identities={"t_1": {"repo": "acme/svc", "workstream": "w", "round_id": None, "target": target}},
             ledger={}, restricted_names=[])
 
     def card(self, *lines: str, status: str = "done") -> dict[str, Any]:
         return {"id": "t_1", "status": status, "body": "\n".join(("## Card", *(lines or ("- Unit: `u1`",)))) + "\n"}
 
+    def delivered(self, meta: dict[str, Any]) -> dict[str, Any]:
+        from factonio.entrypoints.agent_tools_verify_handoff import _delivered
+
+        facts = self.facts({})
+        result = _delivered(meta, dict(facts.repo, base="dev"))
+        return dict(self.card(), repo=facts.repo["repo"], workstream=facts.workstream, unit=facts.unit,
+                    handoff=dict(result, corrections=[]), report_id="r")
+
     def test_review_correction_delivery_is_one_exact_change_or_branch(self):
         base = {"repo": "acme/svc", "head_sha": self.HEAD.upper()}
         branch = {"branch": "feat/x", "base_branch": "dev"}
         for meta, want in (({**base, "pr_number": 7}, self.CHANGE), ({**base, **branch}, self.LOCAL),
-                           ({**base, "pr_number": 7, **branch}, self.CHANGE), ({**base, "branch": "feat/x"}, None),
+                           ({**base, "pr_number": 7, **branch}, self.CHANGE), ({**base, "branch": "feat/x"}, self.LOCAL),
                            ({**base, "pr_number": 0}, None), ({**base, "pr_number": 7, "head_sha": "a" * 12}, None),
                            ({**base, "pr_number": 7, "head_sha": 7}, None), (base, None),
                            ({**base, "repo": "acme/other", "pr_number": 7}, None),
                            ({**base, "repo": None, "pr_number": 7}, None),
                            ({**base, "pr_number": 7, "pr_url": "https://github.com/acme/svc/pull/8"}, None)):
             with self.subTest(meta=meta):
-                self.assertEqual(rc.delivery_target(self.facts(meta), self.card()), want)
-        good = self.facts({**base, "pr_number": 7})
-        stamped = self.card("- Repository: `acme/svc` (`/x`)", "- Workstream: `w`", "- Unit: `u1`")
-        self.assertEqual(rc.delivery_target(good, stamped), self.CHANGE)
+                if want is None:
+                    with self.assertRaises(ValueError):
+                        self.delivered(meta)
+                else:
+                    self.assertEqual(rc.delivery_target(self.facts({}), self.delivered(meta)), want)
+        good = self.facts({})
+        stamped = self.delivered({**base, "pr_number": 7})
+        for wrong in ({"repo": "acme/other"}, {"unit": "u2"}, {"workstream": "x"}, {"unit": None}):
+            self.assertIsNone(rc.delivery_target(good, {**stamped, **wrong}))
+        local = self.delivered({**base, **branch})
+        for field in ("head", "branch", "base"):
+            self.assertIsNone(rc.delivery_target(good, dict(local, handoff={**local["handoff"], field: None})))
         for lines in (("- Unit: `u2`",), ("- Unit: `u1`", "- Unit: `u1`"), ("- Unit: `u1`", "- Workstream: `x`"),
                       ("- Repository: `acme/other` (`/x`)", "- Unit: `u1`")):
             with self.subTest(lines=lines):
-                self.assertIsNone(rc.delivery_target(good, self.card(*lines)))
-        self.assertEqual(rc.delivery_target(good._replace(unit=None), self.card("- Workstream: `w`")), self.CHANGE)
-        self.assertIsNone(rc.delivery_target(good._replace(unit=None), self.card("- Unit: BAD one")))
+                self.assertEqual(rc.delivery_target(good, {**stamped, **self.card(*lines)}), self.CHANGE)
+        for line in ("- Workstream: `w`", "- Unit: BAD one"):
+            implicit = dict(stamped, unit=None, body=self.card(line)["body"])
+            self.assertEqual(rc.delivery_target(good._replace(unit=None), implicit), self.CHANGE)
 
-    def test_review_correction_delivery_counts_only_a_completed_newest_run(self):
+    def test_review_correction_delivery_ignores_run_metadata_without_a_report(self):
         run = {"id": 3, "outcome": "completed", "metadata": '{"a": 1}'}
-        self.assertEqual(rc.completed_run({"t_1": [run]}, self.card()), (run, {"a": 1}))
+        self.assertEqual(rc.completed_run({"t_1": [run]}, self.card()), ({}, {}))
         for runs, status in (({}, "done"), ({"t_1": [run]}, "running"), ({"t_1": [run, {"outcome": "crashed"}]}, "done")):
             self.assertEqual(rc.completed_run(runs, self.card(status=status)), ({}, {}))
 
@@ -480,40 +508,24 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         for meta, ok in (({}, True), (same, True), ({"repo": "acme/other"}, False), ({"pr_number": 8}, False),
                          ({"change_id": 8}, False), ({"head_sha": "b" * 40}, False)):
             with self.subTest(meta=meta):
-                self.assertIs(rc.reports_target(self.facts(meta), self.card(), self.CHANGE), ok)
+                self.assertIs(rc.contradicts_change(meta, self.facts(meta).repo, self.CHANGE), not ok)
         for meta, ok in (({}, True), ({"branch": "feat/x", "base_branch": "dev", "change_id": "feat/x"}, True),
                          ({"branch": "feat/y"}, False), ({"base_branch": "main"}, False), ({"pr_number": 7}, False)):
             with self.subTest(local=meta):
-                self.assertIs(rc.reports_target(self.facts(meta, target=local), self.card(), self.LOCAL), ok)
+                self.assertIs(rc.contradicts_change(meta, self.facts(meta, target=local).repo, self.LOCAL), not ok)
         self.assertFalse(rc.reports_target(self.facts({}, outcome="crashed"), self.card(), self.CHANGE))
         self.assertFalse(rc.reports_target(self.facts({}), self.card("- Unit: `u2`"), self.CHANGE))
         self.assertFalse(rc.reports_target(self.facts({}, target=local), self.card(), self.CHANGE))
 
-    def test_review_correction_delivery_a_card_contradicts_a_target_only_by_a_claim_it_makes(self):
-        def says(lines: str, target: rc.ReviewTarget, title: str = "x", **said: Any) -> bool:
-            card = {"id": "t_1", "title": title, "skills": '["factonio:verify-code"]', "body": f"## Card\n{lines}\n## Unit\n"}
-            return rc.contradicts_target(self.facts({}), card, said, target)
-
-        repo, local = "- Repository: `acme/svc` (`/x`)\n", "- Local branch target: `%s` (base=`%s`, head=`%s`)\n- Change: none\n"
-        for lines, target, title in (("", self.CHANGE, "x"), ("", self.LOCAL, "x"), (repo, self.CHANGE, "x"),
-                                     (repo + "- Pull Request: `Acme/svc#7`\n", self.CHANGE, "x"),
-                                     ("", self.CHANGE, "[verify:code] acme/svc#7"),
-                                     (repo + local % ("feat/x", "dev", self.HEAD), self.LOCAL, "x")):
-            with self.subTest(agrees=lines, title=title):
-                self.assertIs(says(lines, target, title), False)
-                self.assertIs(says(lines, target, title, head_sha="b" * 40), True)
-        for lines, target, title in ((repo.replace("svc", "other"), self.CHANGE, "x"), (repo + repo.replace("svc", "other"), self.CHANGE, "x"),
-                                     ("- Pull Request: `acme/svc#8`\n", self.CHANGE, "x"),
-                                     ("- Pull Request: `acme/other#7`\n", self.CHANGE, "x"),
-                                     ("- Pull Request: `acme/svc#7`\n- Change: `acme/svc#8`\n", self.CHANGE, "x"),
-                                     ("- Pull Request: ?\n", self.CHANGE, "x"), ("- Change: none\n", self.LOCAL, "x"),
-                                     ("", self.CHANGE, "[verify:code] acme/svc#8"), ("- Pull Request: `acme/svc#7`\n", self.LOCAL, "x"),
-                                     (local % ("feat/x", "dev", self.HEAD), self.CHANGE, "x"),
-                                     (local % ("feat/y", "dev", self.HEAD), self.LOCAL, "x"),
-                                     (local % ("feat/x", "main", self.HEAD), self.LOCAL, "x"),
-                                     (local % ("feat/x", "dev", "b" * 40), self.LOCAL, "x")):
-            with self.subTest(contradicts=lines, title=title):
-                self.assertIs(says(lines, target, title), True)
+    def test_review_correction_delivery_compares_the_recorded_check_not_its_header(self):
+        for target in (self.CHANGE, self.LOCAL):
+            check = dict(check_report=True, unit="u1", repo="acme/svc", workstream="w", **target._asdict())
+            for body in ("", "- Change: `acme/svc#8`", "- Repository: `other/svc` (`/x`)"):
+                self.assertFalse(rc.contradicts_target(self.facts({}), dict(check, body=body), {}, target))
+            for key, value in dict(repo="other/svc", unit=None, workstream="other", check_report=None,
+                                   head_sha="b" * 40, pr_number=8).items():
+                self.assertTrue(rc.contradicts_target(self.facts({}), {**check, key: value}, {}, target))
+            self.assertTrue(rc.contradicts_target(self.facts({}), check, {"head_sha": "b" * 40}, target))
 
     def test_review_correction_delivery_reads_a_round_and_its_lanes(self):
         row = {"head_sha": self.HEAD.upper(), "pr_number": 7}
@@ -528,7 +540,7 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
 
     def test_review_correction_delivery_a_round_reviewed_exactly_the_newest_delivery(self):
         facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD})
-        build = self.card()
+        build = self.delivered({"pr_number": 7, "head_sha": self.HEAD})
         row = {"card_id": "t_1", "repo_slug": "Acme-Svc", "evidence": {"head_sha": self.HEAD, "pr_number": 7}}
         for builds, change, ok in (([build], {}, True), ([build], {"card_id": None}, True), ([build, build], {}, True),
                                    ([build, build], {"card_id": ""}, False), ([build], {"card_id": "t_0"}, False),
@@ -539,9 +551,9 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
 
     def test_review_correction_delivery_the_route_keeps_the_reviewed_target_and_refuses_a_contradicting_request(self):
         change, local = rc.ReviewTarget(7, None, None, self.HEAD), rc.ReviewTarget(None, "feat/x", "dev", self.HEAD)
-        stacked = "## Card\n- Target base branch: `feat/p`\n- Stack parent Change: `acme/svc#5`\n"
-        for target, body, want in ((change, "", ("main", None, None)), (change, stacked, ("feat/p", None, 5)),
-                                   (local, "", ("dev", "feat/x", None))):
+        stacked = dict(base="feat/p", stack_parent_pr=5)
+        for target, body, want in ((change, dict(base="main"), ("main", None, None)), (change, stacked, ("feat/p", None, 5)),
+                                   (local, dict(base="dev"), ("dev", "feat/x", None))):
             route = rc.continuation_route(target, body, rc.RetryRoute(None, None, None), base=want[0])
             self.assertEqual(route, want)
             self.assertEqual(rc.continuation_route(target, body, route, base=want[0]), want)
@@ -555,9 +567,11 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
             rc.continuation_route(change, stacked, rc.RetryRoute(None, None, 5), base="main")
 
     def test_review_correction_delivery_only_agreeing_records_of_this_delivery_settle_the_base(self):
-        def base(*rows: dict[str, Any], stamp: str = "", handoff: Any = None) -> Optional[str]:
-            facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": handoff})
-            return rc.recorded_base(facts, self.card("- Unit: `u1`", stamp), self.CHANGE, rows)
+        def base(*rows: dict[str, Any], admitted: Any = None, handoff: Any = None, stamp: str = "") -> Optional[str]:
+            build = self.delivered({"pr_number": 7, "head_sha": self.HEAD})
+            build.update(self.card("- Unit: `u1`", stamp), admission={"base": admitted})
+            build["handoff"]["base"] = handoff
+            return rc.recorded_base(self.facts({}), build, self.CHANGE, rows)
 
         def row(decision: str, evidence: dict[str, Any], **kw: Any) -> dict[str, Any]:
             return {"decision": decision, "card_id": "t_1", "workstream": "w", "repo_slug": "Acme-Svc", "result": "published",
@@ -578,8 +592,6 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
                  "restack": row("restack_change", restacked, workstream="", card_id="", result="continuous"),
                  "rebase": row("rebase_change", {"repo": "acme/svc", "change_id": 7, "old_head_sha": self.HEAD,
                                                  "new_head_sha": "b" * 40, "target_base": "dev"}),
-                 "countersign": row("countersign_rejection", published, result="countersigned"),
-                 "specialist countersign": row("countersign_specialist", published, result="countersigned"),
                  "review": row("spawn_verify", reviewed, result="spawned"),
                  "merge-only question": row("merge_only_request", {"terms": {"change": {"change_id": 7}, "base_branch": "dev"}}),
                  "specialist rerun": row("rerun_specialist", {"change_id": 7, "round": {"target": {"pr_number": 7}, "base_branch": "dev"}}),
@@ -589,14 +601,15 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
                  "a rebase of another head": row("rebase_change", {"change_id": 7, "old_head_sha": head, "target_base": "dev"}),
                  "landed parent": row("land_change", landed("dev"), workstream="", card_id="", result="merged")}
         self.assertIsNone(base())
-        self.assertEqual(base(*bound.values(), stamp="- Target base branch: `dev`", handoff="dev"), "dev")
+        self.assertNotIn("review_rejected", rc.BASE_DECISIONS)  # an answer is not Trail evidence of delivery
+        self.assertEqual(base(*bound.values(), admitted="dev", handoff="dev"), "dev")
         other = row("spawn_build", {**route, "base_branch": "main"})
         for name, found in bound.items():
             with self.subTest(name):
                 self.assertEqual(base(found), "dev")
                 self.assertIsNone(base(found, other))
                 self.assertIsNone(base(other, found))
-        for name, kw in {"stamp": {"stamp": "- Target base branch: `dev`"}, "handoff": {"handoff": "dev"}}.items():
+        for name, kw in {"admission": {"admitted": "dev"}, "handoff": {"handoff": "dev"}}.items():
             with self.subTest(name):
                 self.assertEqual(base(**kw), "dev")
                 self.assertIsNone(base(other, **kw))
@@ -635,8 +648,10 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "target base of the reviewed Change is malformed"):
                 base(row("spawn_build", {**route, "base_branch": bad}), bound["check"], other)
         for stamp in ("- Target base branch: dev", "- Target base branch: `dev`\n- Target base branch: `dev`"):
-            with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "malformed"):
-                base(bound["route"], stamp=stamp)
+            with self.subTest(stamp=stamp):
+                self.assertEqual(base(bound["route"], admitted="dev", stamp=stamp), "dev")
+                with self.assertRaisesRegex(ValueError, "malformed"):
+                    base(bound["route"], admitted=stamp)
 
     def test_review_correction_delivery_names_the_rows_about_the_changes_base_settled_or_not(self):
         def row(rid: str, **evidence: Any) -> dict[str, Any]:
@@ -647,18 +662,11 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         self.assertEqual(rc.base_record_ids(self.facts({}), self.card(), self.LOCAL, [*rows, row("d_4", target_base="x")]), [])
 
     def test_review_correction_delivery_a_replay_answers_only_for_its_own_selection_and_scope(self):
-        body = (f"## Card\n- Repository: `acme/svc` (`/x`)\n- Workstream: `w`\n- Unit: `u1`\n- Target base branch: `dev`\n"
-                f"- Stack parent Change: `acme/svc#5`\n- Seed branch: `feat/x`\n{rc.selected_findings_stamp(['t_c#1', 't_s#1'])}")
-
-        def replay(text: Any, *ids: str, repo: str = "acme/svc", unit: Optional[str] = "u1") -> Any:
-            return rc.replayed_route(text, ids, repo={"repo": repo}, workstream="w", unit=unit)
-
-        self.assertEqual(replay(body, "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
-        plain = "\n".join(line for line in body.splitlines() if "branch" not in line and "Stack" not in line)
-        self.assertEqual(replay(plain, "t_s#1", "t_c#1"), (None, None, None))
-        self.assertEqual(replay(plain + "\n- Default branch: `old`\n", "t_s#1", "t_c#1"), ("old", None, None))
-        self.assertEqual(replay(body + "- Default branch: `old`\n", "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
-        for text, ids, kw in ((body, ("t_c#1",), {}), (body, ("t_c#1", "t_s#1"), {"unit": "u2"}), (None, ("t_c#1",), {}),
-                              (body, ("t_c#1", "t_s#1"), {"repo": "acme/other"})):
-            with self.assertRaisesRegex(ValueError, "use a new key"):
-                replay(text, *ids, **kw)
+        admission = dict(repo="acme/svc", base="dev", stack_parent_pr=5, seed_branch="feat/x",
+                         retry_finding_ids=["t_c#1", "t_s#1"])
+        ids = ["t_s#1", "t_c#1"]
+        self.assertEqual(rc.replayed_route(admission, ids, "acme/svc"), ("dev", "feat/x", 5))
+        for change in (dict(repo="other"), dict(retry_finding_ids=ids[:1]), dict(retry_finding_ids=None),
+                       dict(retry_finding_ids=ids + ids), dict(base=None), dict(stack_parent_pr=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                rc.replayed_route({**admission, **change}, ids, "acme/svc")

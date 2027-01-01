@@ -187,14 +187,19 @@ def caller_verdict(caller: Caller, support: Mapping[str, Mapping[str, Any]]) -> 
     return _origin_verdict(caller)
 
 
+def confirmed_desktop(caller: Caller) -> bool:
+    """For confirmed actions on host-authenticated routes, independent of the Desktop probe."""
+    return caller.surface == "desktop" and _origin_verdict(caller).allowed
+
+
 def _origin_verdict(caller: Caller) -> Verdict:
     """The worker, agent, automation and interactivity refusals every owner choice shares."""
-    if caller.worker:
+    if caller.worker is not False:
         return Verdict(False, "worker_origin", "Owner decisions cannot be recorded from a Factonio worker.")
-    if caller.automation:
+    if caller.automation != ():
         return Verdict(False, "automation_origin",
                        "Owner decisions cannot be recorded by an agent, agent terminal or automated client.")
-    if not caller.interactive:
+    if caller.interactive is not True:
         return Verdict(False, "not_interactive", "Owner decisions need an explicit choice in an interactive surface.")
     return ALLOWED
 

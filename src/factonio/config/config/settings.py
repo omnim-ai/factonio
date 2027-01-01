@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
 import os
 import stat
 import tempfile
@@ -12,6 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ...foundation.run_files import keyed_digest
 from ...foundation.store_kanban import get_root_hermes_home_path
 from ...foundation.validators import safe_workstream_dirname
 from ...foundation.vocabulary import CONTRACT_VERSIONS_DIR, PLUGIN_ID
@@ -184,6 +186,15 @@ def acceptance_file_path(workstream: str) -> Path:
     return run_data_dir(workstream) / "acceptance.md"
 
 
+def private_digest(value: Any) -> str:
+    """The fingerprint of text that may hold something the ledger withholds, or of a JSON value with such text. Equal texts are
+    equal and different ones differ, as with a plain digest. But the record shows everything around what it withholds, so a
+    plain digest would let anyone try out a short secret. This one needs a key that is in no ledger, backup or export."""
+    root = get_root_hermes_home_path()
+    data = value if isinstance(value, bytes) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("ascii")
+    return keyed_digest(root, root / "plugin-data" / PLUGIN_ID / "digest-key" / "key", data)
+
+
 def contract_version_path(workstream: str, sha256: str) -> Path:
     """The assigned Acceptance Contract with these bytes (`run_files.intact_version`); no directory is created."""
     return (get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream)
@@ -311,6 +322,16 @@ def repos_store_file() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "repos.json"
 
 
+def gate_snapshots_dir() -> Path:
+    """The Merge Gate directory (never created by a read)."""
+    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "pr-gates"
+
+
+def remote_bases_dir() -> Path:
+    """The observation directory (never created by a read)."""
+    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "publish-bases"
+
+
 def repos_store_path() -> Path:
     """Location of the ``repos.json`` registry (never created by a read)."""
     return repos_store_file()
@@ -384,6 +405,13 @@ def write_settings(target: Path, remaining: Mapping[str, Any]) -> None:
         settings[key] = copy.deepcopy(value)
 
     _atomic_write_text(target, safe_dump(data, sort_keys=False), prefix=".config.")
+
+
+def registry_entries(repos: Mapping[str, Any]) -> dict[str, Any]:
+    """Exclude retired settings from both public entries and the next registry write."""
+    retired = {f"integration_{name}" for name in ("remote", "repo", "publish_policy", "merge_policy")}
+    return {slug: {k: v for k, v in entry.items() if k not in retired}
+            if isinstance(entry, dict) else entry for slug, entry in repos.items()}
 
 
 def registered_entry(repos: Mapping[str, Any], needle: str) -> Optional[dict[str, Any]]:

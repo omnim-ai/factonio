@@ -1,10 +1,6 @@
-"""`GET /v2/inbox` ``intervention``: the pure core of `projections/interventions.py` (request validation, run-id
-binding, briefs, draft-only responses) and its thin read shell `projections/intervention_reads.py` over real Kanban
-and Trail stores (structured / legacy / unavailable / role-drift blocker / parked / gate items, the answered-then-
-parked replay, constant query count). Every fixture is synthetic.
+"""Inbox interventions: pure validation and briefs, then real Kanban and Trail reads.
 
-The Hypothesis property runs where Hypothesis is installed (`tests/property_tests.py` imports it for the required
-`property-tests` hook); everything else needs only the Hermes venv."""
+Synthetic fixtures; the property-tests hook supplies Hypothesis for the property test."""
 
 from __future__ import annotations
 
@@ -21,8 +17,7 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests import test_v2_inbox as ti
-from tests import test_v2_workstreams as fx
+from tests import _repo_fixtures as rf, test_v2_inbox as ti, test_v2_workstreams as fx
 from tests._env import PLUGIN_ROOT
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -30,6 +25,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.projections import inbox, interventions as iv, taxonomy  # noqa: E402
 from factonio.projections.served import path_bytes, serve_path  # noqa: E402
+from factonio.ledger import ledger_path  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
 given, settings, st = fx.given, fx.settings, fx.st
@@ -334,7 +330,7 @@ class TestBindAndBrief(unittest.TestCase):
         self.assertEqual(_brief(_block(1, [], replies=-1))["replies_since"], 0)
 
     def test_gate_briefs_are_projected(self):
-        for kind in ("approve_design", "publish_change", "land_change", "review_rejection", "approve_harness"):
+        for kind in ("approve_design", "publish_change", "land_change", "decision", "approve_harness"):
             brief = iv.gate_brief(kind, "Land #352", "acme/api")
             _validate(brief)
             self.assertEqual((brief["type"], brief["provenance"], brief["headline"], brief["responses"]),
@@ -529,9 +525,8 @@ class TestInterventionRoutes(unittest.TestCase):
             trail.log_decision("intervention_request", card_id="t_red", workstream="ws-iv", actor="worker",
                                why="ask", result="recorded", evidence=_request(run, attempts=[
                                    {"what": "Read the holdout scenario first", "result": "Not used"}]))
-            with sqlite3.connect(trail.trail_db_path()) as tc:
-                stored = json.loads(tc.execute("SELECT evidence_json FROM decisions WHERE card_id = 't_red'")
-                                    .fetchone()[0])
+            from tests._recorded import recorded
+            [stored] = [r["evidence"] for r in recorded("intervention_request", "ws-iv") if r["card_id"] == "t_red"]
             self.assertEqual(stored["attempts"][0]["what"], "[redacted]")
             self.assertTrue(kanban_db.block_task(conn, "t_red", reason="Which cases?", kind="needs_input"))
             item = _items()["t_red"]
@@ -820,7 +815,7 @@ class TestInterventionDetail(unittest.TestCase):
             self.assertIn("v2_interventions", status["capabilities"])
             for store in ("kanban", "trail"):
                 with self.subTest(store=store):
-                    path = home / "kanban.db" if store == "kanban" else trail.trail_db_path()
+                    path = home / "kanban.db" if store == "kanban" else ledger_path()
                     saved = path.read_bytes()
                     path.write_bytes(b"\x00garbage" * 512)
                     res = fx._client()[1].get(f"{fx.API}/v2/inbox/{items['t_ds']['id']}")
@@ -854,14 +849,14 @@ class TestInterventionDetail(unittest.TestCase):
         self.assertEqual([c["text"] for c in body["comments"]], ["c250", "c299", "c300", "c310"])
 
     def test_21_decisions_of_an_earlier_block_page_through_the_api_to_the_oldest(self):
+        import time
         from factonio import trail
         from hermes_cli import kanban_db
-
         with _store() as (home, conn):
             _seed(home, conn, "t_many")
             self.assertTrue(kanban_db.block_task(conn, "t_many", reason="Which?", kind="needs_input"))
-            logged = [trail.log_decision("pivot", card_id="t_many", workstream="ws-iv", actor="orchestrator",
-                                         why=f"owner instruction {n}", result="recorded")["id"] for n in range(21)]
+            logged = [trail.log_decision("pivot", card_id="t_many", workstream="ws-iv", actor="orchestrator", why=f"owner instruction {n}",
+                                         result="recorded")["id"] for n in range(21) if not time.sleep(0.002)]  # ordered by the millisecond
             self.assertTrue(kanban_db.unblock_task(conn, "t_many"))
             kanban_db.claim_task(conn, "t_many")
             self.assertTrue(kanban_db.block_task(conn, "t_many", reason="Again?", kind="needs_input"))
@@ -1600,7 +1595,7 @@ class TestRecheckRoute(unittest.TestCase):
             self.assertIn("out of date", done["intervention"]["why"])
             rows = _rows("t_rc")
             self.assertEqual([(r["actor"], r["result"], r["evidence"]["check"]) for r in rows],
-                             [("human", "recorded", "cleared"), ("human", "recorded", "present")])
+                             [("owner", "recorded", "cleared"), ("owner", "recorded", "present")])
             self.assertNotIn(str(home), json.dumps(rows))
             after = (conn.execute("SELECT status, current_run_id FROM tasks WHERE id='t_rc'").fetchone(),
                      conn.execute("SELECT COUNT(*) FROM task_events").fetchone(), _git_state(local))
@@ -1618,13 +1613,18 @@ class TestRecheckRoute(unittest.TestCase):
             _git_checkout(local)
             _drift(home, conn, "t_rc", [local])
             run = _seed(home, conn, "t_dec", offset=1)
+            rf.seed_mode("ws-iv", "quick", "t_dec", repository="acme/sample")
             trail.log_decision("intervention_request", card_id="t_dec", workstream="ws-iv", actor="worker",
                                why="ask", result="recorded", evidence=_request(run))
             from hermes_cli import kanban_db
             self.assertTrue(kanban_db.block_task(conn, "t_dec", reason="Which?", kind="needs_input"))
+            from factonio.orchestrator.handoffs import handoff_question
+            conn.execute("UPDATE tasks SET body=? WHERE id='t_dec'", (f"- Repository: `acme/other` (`{local}`)\n",))
+            conn.commit()
+            handoff_question(task_id="t_dec")
             items = _items()
             rc, dec = items["t_rc"]["id"], items["t_dec"]["id"]
-            self.assertEqual({a["kind"] for a in items["t_dec"]["actions"]}, {"answer_worker"})
+            self.assertEqual({a["kind"] for a in items["t_dec"]["actions"]}, {"decide"})
             cases = [(rc, {"why": "x"}, 422, "invalid_request"), (rc, {"confirmed": False}, 422, "invalid_request"),
                      (rc, [1], 422, "invalid_request"), ("REPLY-x", {}, 422, "invalid_request"),
                      ("reply_blocked-0000000000000000", {}, 404, "not_found"), (dec, {}, 409, "not_recheckable")]
@@ -1640,7 +1640,7 @@ class TestRecheckRoute(unittest.TestCase):
             self.assertEqual(_rows("t_rc"), [])
             status = fx._client()[1].get(f"{fx.API}/status").json()
             self.assertIn("v2_recheck_blocker", status["capabilities"])
-            path = trail.trail_db_path()
+            path = ledger_path()
             saved = path.read_bytes()
             path.write_bytes(b"\x00garbage" * 512)
             status, res = _recheck(rc, {})
@@ -1965,7 +1965,7 @@ class TestRecheckRoute(unittest.TestCase):
                 with mock.patch.object(sqlite3, "connect", _traced(statements)):
                     items = _items()
                 self.assertEqual({i["intervention"]["condition"]["check"] for i in items.values()}, {"present"})
-                counts.append(len([s for s in statements if "blocker_recheck" in s]))
+                counts.append(len([s for s in statements if "from events" in s.lower()]))
         self.assertEqual(counts[0], counts[1])
         self.assertGreater(counts[0], 0)
 

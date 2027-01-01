@@ -21,11 +21,11 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             " invariant; assign enforceable rules to executable rungs (types, lints, AST/architecture checks, tests, or"
             " `.factonio/` hooks) and delete superseded prose.",
         )),
-        ("planned_units_match_dag", "Reports planned_units matching the spec.md Task DAG", (
-            "`planned_units`: integer `>= 1` matching `spec.md` Units",
+        ("typed_units", "Declares independently deliverable Units and their prerequisites", (
+            "Each Unit is independently verifiable and mergeable. `depends_on` lists only direct prerequisites.",
         )),
         ("journey_contracts_inherited", "Inherits journey contracts; never proposes relaxing one", (
-            "**Journey contracts:** inherit the Card's journeys, list affected ones in `spec.md`, ask the owner"
+            "**Journey contracts:** inherit the Card's journeys, list affected ones in `approach`, ask the owner"
             " about coverage gaps, never propose relaxing one; `perf` benchmarks with its `probe`.",
         )),
     ),

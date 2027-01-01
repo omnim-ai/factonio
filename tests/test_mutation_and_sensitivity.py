@@ -77,9 +77,8 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "harness/arch_starter.py", "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py", "verification/delivery_target.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
     "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py",
-    "verification/retry_wake_notice.py", "verification/merge_only.py", "verification/retry_charges.py",
+    "verification/merge_only.py", "verification/retry_charges.py",
     "verification/specialist_rerun.py", "verification/rerun_proof.py", "verification/plan_review.py",
-    "verification/preview_material.py", "verification/preview.py",
     "projections/guarded_resume.py", *(f"verification/definition/{m}.py" for m in ("decode", "model", "rules", "views")))]
 _HARDENING_TARGETS = [*PURE_CORE_TARGETS[1:6], *(p for p in PURE_CORE_TARGETS if "/panel_parts/" in p)]
 # Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles*` only.
@@ -1052,8 +1051,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_starter_helpers"] if p.endswith("harness/structure_starter.py") else
                           ["tests.test_otlp_core"] if p.endswith("metrics/otlp.py") else
                           ["tests.test_mutation_hardening_land_gate"] if p.endswith("verification/land_gate.py") else
-                          ["tests.test_target_consent.TestTargetConsentGuardCore",
-                           "tests.test_integration_verify.TestIntegrationVerifyGuardCore"]
+                          ["tests.test_target_consent.TestTargetConsentGuardCore"]
                           if p.endswith("verification/delivery_target.py") else
                           ["tests.test_deferred_criteria"] if p.endswith("verification/deferred_criteria.py") else
                           ["tests.test_build_progress.TestBuildProgressCore"] if p.endswith("metrics/build_progress.py") else
@@ -1065,15 +1063,12 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.review_correction_cases", "tests.test_findings_ledger"]
                           if p.endswith("/review_correction.py") else
                           ["tests.test_plan_review.TestPlanCore"] if p.endswith("/plan_review.py") else
-                          ["tests.test_preview_material.TestRouting", "tests.test_preview_material.TestMaterialRules"] if p.endswith("/preview_material.py") else
                           ["tests.test_merge_only_build.TestMergeOnlyCore"] if p.endswith("/merge_only.py") else
                           ["tests.test_specialist_rerun.TestRerunCore"]
                           if p.endswith(("/retry_charges.py", "/specialist_rerun.py", "/rerun_proof.py")) else
-                          [f"tests.test_preview_state.Test{c}Core" for c in ("Generation", "Recovery", "Schema")]
-                          if p.endswith("/preview.py") else
                           ["tests.test_definition_format"] if "/verification/definition/" in p else
                           ["tests.test_guarded_resume.TestDecision"] if p.endswith("/guarded_resume.py") else
-                          ["tests.test_retry_limit"] if p.endswith(("/retry_assessment.py", "/retry_wake_notice.py")) else [
+                          ["tests.test_retry_limit"] if p.endswith("/retry_assessment.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening",
                                 *(["tests.test_mutation_hardening_panel"]

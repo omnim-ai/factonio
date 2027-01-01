@@ -130,8 +130,8 @@ def _start() -> dict[str, Any]:
 def _stop() -> dict[str, Any]:
     global _recording
     seen, _recording = _recording, None
-    tools = _module("entrypoints.agent_tools")
-    return {"seen": seen, "approvals": len(tools._PENDING_ESCALATIONS) + len(tools._AUTHORIZED_ESCALATIONS)}
+    ledger = _module("ledger")
+    return {"seen": seen, "approvals": sum(e.type == "decision.asked" for events in ledger.histories("decision.asked").values() for e in events)}
 
 
 def _start_run() -> dict[str, Any]:

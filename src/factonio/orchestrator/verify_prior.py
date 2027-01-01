@@ -1,27 +1,23 @@
 """Read-only inputs of a new Code Check / Behavior Check Card: its lane's ``## Prior Findings`` and, apart from them,
 its ``## Prior Review History``, the repeat-Build public-surface rule and the recurring non-code findings that refuse
-Verify (kanban.db and trail.db reads only; the rules live in `verification.findings_ledger` and
+Verify (board and ledger reads only; the rules live in `verification.findings_ledger` and
 `verification.review_correction`)."""
 
 from __future__ import annotations
 
-import sqlite3
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..trail import merge_only_card_ids, query_decisions_in_append_order
 from ..verification.findings_ledger import (
-    REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger,
-    completed_verdict_lanes, non_code_recurrences, parse_prior_findings_stamp, parse_prior_sources_stamp,
-    prior_findings, prior_findings_stamp, prior_sources_stamp, recorded_findings, render_prior_findings,
-    requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section, unit_builds,
+    REPRO_CONTRACT_STAMP, build_findings_ledger,
+    non_code_recurrences, resolved_recurrences, prior_findings, recorded_findings, render_prior_findings,
+    requires_repro_detail, review_reports, surface_rule_section,
     verdict_report_section,
 )
-from ..verification.merge_only import repair_cards
 from ..verification.review_correction import (
-    REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
+    REVIEW_CONTRACT_STAMP, render_review_history, requires_review_contract,
 )
-from .guards import finding_sources, linked_cards, restricted_scenario_names, unit_label
+from .guards import linked_cards, restricted_scenario_names, unit_label
 
 
 def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str]) -> dict[str, Any]:
@@ -37,72 +33,64 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
     if status == "unreadable":
         raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; the Verify Cards' Prior Findings cannot be "
                          "assembled.")
-    lanes = completed_verdict_lanes(tasks, runs, unit=unit) & set(VERIFY_LANES)
-    out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {}}
+    from ..ledger import read
+    from ..ledger.builds import UnitBuilds, builds, review_inputs
+    from ..verification.review_record import check_inputs, reviews
+    events = read(workstream)
+    groups = builds(events)
+    group = groups.get(unit, UnitBuilds())
+    history = reviews(events)
+    tasks = check_inputs(history, groups, review_inputs(groups, tasks))
+    lanes = {c.lane for r in history.get(unit, ()) for c in (*r.checks, *r.controlling) if c.report}
+    out: dict[str, Any] = {"code": None, "behavior": None, "builds": len(group.attempts), "history": {}}
     if lanes:
         cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
         recorded = recorded_findings(cards, runs, unit=unit)
         out.update({lane: prior_findings(ledger, lane, recorded) for lane in lanes})
-        builds, reports = unit_builds(repair_cards(cards, merge_only_card_ids()), unit), review_reports(cards, runs, unit=unit)
-        corrections = build_corrections(str(builds[-1]["id"]), runs.get(builds[-1]["id"])) if builds else None
+        reports = review_reports(cards, runs, unit=unit)
+        last = group.ordinary[-1] if group.ordinary else None
+        corrections = ({"card_id": last.card_id, "run_id": last.report.id, "items": last.report.data["corrections"]}
+                       if last and last.report and last.report.data["corrections"] else None)
         out["history"] = {lane: render_review_history(lane, ledger["entries"], reports, corrections, hidden)
-                          for lane in lanes}
+                          for lane in lanes if lane in ("code", "behavior")}
     return out
 
 
 def lane_additions(inputs: dict[str, Any], lane: str) -> tuple[str, str]:
-    """``(header stamp lines, trailing sections)`` a ``lane`` Card adds: the Prior findings stamp, the source run and
-    head each listed id was read from and the section when the lane has earlier Verdicts, then its review history,
-    plus (Code Check) the ``repro_detail`` and review contract stamps and, on a repeat Build, the public-surface rule."""
+    """Render prior findings for the worker. The round records what the worker must address."""
     entries = inputs.get(lane)
-    stamp, sections = ("", "") if entries is None else (
-        prior_findings_stamp(entries) + prior_sources_stamp(finding_sources(entries)), render_prior_findings(entries))
+    sections = "" if entries is None else render_prior_findings(entries)
     sections += (inputs.get("history") or {}).get(lane, "")
-    stamp = (f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else "") + stamp
+    stamp = f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else ""
     if lane == "code" and inputs.get("builds", 0) > 1:
         sections += surface_rule_section(inputs["builds"])
     return stamp, sections
 
 
 def lane_body(inputs: dict[str, Any], lane: str, header_body: Callable[[str], str], tail: str) -> str:
-    """A ``lane`` Verify Card body: ``header_body(prior stamp line)`` + ``tail``, then the `## Verdict Report` and the
-    lane's additions (`lane_additions`); the stamp must parse back (`require_prior_stamp`)."""
     stamp, sections = lane_additions(inputs, lane)
     body = header_body(stamp) + tail + verdict_report_section(lane) + sections
-    require_prior_stamp(body, inputs, lane)
+    if requires_repro_detail(body) != (lane == "code") or requires_review_contract(body) != (lane == "code"):
+        raise ValueError("Generated Verification card body: incorrect report contract.")
     return body
-
-
-def require_prior_stamp(body: str, inputs: dict[str, Any], lane: str) -> None:
-    """A generated Card body must parse back to exactly the ids, kinds and severities it lists, each bound to its
-    source run and head, and a Code Check Card (only) to the ``repro_detail`` and review contracts, before any Card
-    exists."""
-    entries = inputs.get(lane)
-    expected = None if entries is None else {e["id"]: (e["kind"], e["severity"]) for e in entries}
-    sources = None if entries is None else parse_prior_sources_stamp(prior_sources_stamp(finding_sources(entries)))
-    if parse_prior_findings_stamp(body) != expected or requires_repro_detail(body) != (lane == "code") \
-            or requires_review_contract(body) != (lane == "code") \
-            or parse_prior_sources_stamp(body) != sources or set(sources or {}) != set(expected or {}):
-        raise ValueError("Generated Verification card body: the Prior findings stamp does not parse back.")
 
 
 def guard_recurrences(workstream: str, board: Optional[str], unit: Optional[str]) -> None:
     """Refuse Verify (``ValueError``) while a non-code finding of ``unit`` recurred (`non_code_recurrences`) with no
-    ``verification_fix`` row resolving that exact ``F@C`` token. Read-only, so it runs before Mechanical
-    Verification: a refusal leaves no receipt, Card or trail row. Unreadable stores refuse too (fail closed)."""
+    recorded ``verification_fix`` resolving that exact ``F@C`` token. Read-only, so it runs before Mechanical
+    Verification: a refusal leaves no receipt, Card or event. Unreadable stores refuse too (fail closed)."""
     status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
     if status == "unreadable":
         raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; recurring findings cannot be checked.")
-    tokens = non_code_recurrences(tasks, runs, unit=unit)
-    if not tokens:
-        return
-    try:
-        rows = query_decisions_in_append_order((VERIFICATION_FIX,), workstream=workstream)
-    except (sqlite3.Error, OSError, ValueError):
-        raise ValueError(f"{unit_label(unit)}: trail.db is unreadable; recurring findings cannot be checked.") from None
-    resolved = resolved_recurrences(rows, unit)
-    unresolved = [t for t in tokens if t not in resolved]
+    from ..ledger import read
+    from ..ledger.builds import builds, review_inputs
+    from ..verification.review_record import check_inputs, reviews
+    events = read(workstream)
+    groups = builds(events)
+    tasks = check_inputs(reviews(events), groups, review_inputs(groups, tasks))
+    resolved = resolved_recurrences([e.data for e in events if e.type == "observation.recorded"], unit)
+    unresolved = [t for t in non_code_recurrences(tasks, runs, unit=unit) if t not in resolved]
     if unresolved:
         raise ValueError(
             f"{unit_label(unit)}: non-code findings recurred with no fix record: {', '.join(unresolved)}. Fix the "

@@ -73,8 +73,8 @@ describe('parseV2Error', () => {
   })
 
   test('the capture / Bun harness `{status, body: {detail}}` rejection', () => {
-    expect(parseV2Error({ status: 503, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } }))
-      .toEqual({ status: 503, code: 'store_unavailable', message: 'trail.db is unreadable.' })
+    expect(parseV2Error({ status: 503, body: { detail: { code: 'store_unavailable', message: 'The ledger is unreadable.' } } }))
+      .toEqual({ status: 503, code: 'store_unavailable', message: 'The ledger is unreadable.' })
     expect(parseV2Error({ status: 409, body: '{"detail":{"code":"conflict","message":"Key reused."}}'})).toEqual({ status: 409, code: 'conflict', message: 'Key reused.' })
     expect(parseV2Error({ status: 404, body: { detail: 'Not Found' } })).toEqual({ status: 404, code: 'not_found', message: 'Not Found' })
     expect(parseV2Error({ status: 500 })).toEqual({ status: 500, code: 'server_error', message: 'Factonio answered HTTP 500.' })

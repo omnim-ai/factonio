@@ -1,11 +1,13 @@
 // The confirmation of a review of finished Workstreams (`api/workDone.ts`): what is read, what is sent and how often, and what
 // an answer, a refusal or none at all says. The page that shows it: `tests/test_work_done_page.py`, in Chromium.
 import { describe, expect, test } from 'bun:test'
+import './harness'
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { DoneRuns, OLDER_BACKEND, readDoneReview } from '../api/workDone'
 import type { DoneReview } from '../api/workDone'
-import { countsOf } from '../views/work/DoneReview'
 import { env } from './harness'
+
+const { DoneRuns, OLDER_BACKEND, readDoneReview } = await import('../api/workDone')
+const { countsOf } = await import('../views/work/DoneReview')
 
 type Rest = PluginContext['rest']
 const entry = (workstream: string) => ({ workstream, title: `Work ${workstream}`, repo: 'synthetic/orchard', pin: `p-${workstream}` })

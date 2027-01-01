@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._repo_fixtures import _cli, _commit, _complete, _git, _git_env, _proc, _trail_rows, known_workstream
+from tests._repo_fixtures import _cli, _commit, _complete, _git, _git_env, _proc, _trail_rows, definition, known_workstream, seed_plan
 from tests.test_stacked_prs import StackFixture, StackGh, _pr_node, _register
 from tests.test_workstream_done import _client
 
@@ -26,7 +26,7 @@ def _cards(parent: str, child: str) -> None:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio import trail
+    from tests._repo_fixtures import seed_review
 
     known_workstream(WS)
     header = f"- Repository: `{REPO}`\n"
@@ -36,20 +36,23 @@ def _cards(parent: str, child: str) -> None:
             return kb.create_task(conn, title=title, body=header + body, assignee="factonio", tenant=WS,
                                   skills=[f"factonio:{phase}"])
 
-    _complete(card("[define] Plan", "", "define"), None, planned_units=2)
+    _plan(card("[define] Plan", "", "define"), "child")
     for unit, number, sha, base in (("parent", 5, parent, "main"), ("child", 7, child, "feat/parent")):
         body = f"- Unit: `{unit}`\n- Target base branch: `{base}`\n"
         if unit == "child":
             body += f"- Stack parent Change: `{REPO}#5`\n"
         _complete(card(f"[build] {unit}", body, "build"), None, repo=REPO, unit=unit, branch=f"feat/{unit}",
                   base_branch=base, head_sha=sha, pr_number=number, published_pr=f"https://github.com/{REPO}/pull/{number}")
+    from tests._repo_fixtures import record_board
+    from factonio.foundation.store_kanban import resolve_kanban_db_path
+    record_board(resolve_kanban_db_path(), WS, REPO)
     checks = {}
     for kind in ("code", "behavior"):
         check = card(f"[verify:{kind}] {REPO}#5", f"- Unit: `parent`\n- Expected HEAD SHA: `{parent}`\n", f"verify-{kind}")
         _complete(check, "pass", head_sha=parent)
-        checks[f"verify_{kind}_task_id"] = check
-    trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="spawned",
-                       evidence={"pr_number": 5, "unit": "parent", "head_sha": parent, **checks}, result="spawned")
+        checks[kind] = check
+    seed_review(WS, checks, repository=REPO, unit="parent", change=5, head=parent,
+                verdicts={"code": "pass", "behavior": "pass"})
 
 
 class TestAbsorbedStack(unittest.TestCase):
@@ -87,7 +90,7 @@ class TestAbsorbedStack(unittest.TestCase):
                 return gh(args, **kwargs)
 
             with mock.patch("factonio.repos._run_gh", forge), mock.patch("factonio.adapters.forges.github.run_gh", forge):
-                cli = _cli()
+                cli = _cli(owner=True)
                 rc, out, err = cli("land-change", REPO, "5", "--expected-head-sha", head, "--method", "squash",
                                    "--workstream", WS, "--json")
                 self.assertEqual(rc, 0, (out, err))
@@ -151,17 +154,19 @@ def _world() -> Iterator[Path]:
         yield home
 
 
-def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any = True, planned: int = 2,
+def _plan(card: str, *children: str) -> None:
+    seed_plan(WS, definition("parent", *children), repository=REPO, card=card)
+    _complete(card, None, planned_units=1 + len(children))
+
+
+def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any = True, unstarted: tuple[str, ...] = (),
           child_repo: str = REPO, child_url: Optional[str] = None, handoff: Optional[dict[str, Any]] = None,
           url: Callable[[str, int], str] = lambda repo, n: f"https://github.com/{repo}/pull/{n}") -> dict[str, str]:
-    """`_cards` generalized: one Build Card per child ``(unit, number, head, base)`` (its ``published_pr`` is
-    ``child_url`` when given; ``handoff`` overrides any recorded handoff field) and the parent's Verify: a pinned round (``True``), ``False`` (none), or legacy Code and
-    Behavior Checks with no round that pin the head (``"legacy pinned"``) or record none (``"legacy"``), or a round
-    that records no head (``"unpinned round"``)."""
+    """Record each Build and, unless omitted, the parent's review of the exact head."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio import trail
+    from tests._repo_fixtures import seed_review
 
     known_workstream(WS)
     ids: dict[str, str] = {}
@@ -171,26 +176,27 @@ def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any
             return kb.create_task(conn, title=title, body=f"- Repository: `{repo}`\n" + body, assignee="factonio",
                                   tenant=WS, skills=[f"factonio:{phase}"])
 
-    _complete(card("[define] Plan", "", "define"), None, planned_units=planned)
+    _plan(card("[define] Plan", "", "define"), *(unit for unit, *_ in children), *unstarted)
     for unit, number, sha, base in [("parent", 5, parent, "main"), *children]:
         repo = REPO if unit == "parent" else child_repo
         ids[unit] = card(f"[build] {unit}", f"- Unit: `{unit}`\n- Target base branch: `{base}`\n", "build", repo)
-        _complete(ids[unit], None, **{"repo": repo, "unit": unit, "branch": f"feat/{unit}", "base_branch": base,
-                                      "head_sha": sha, "pr_number": number, "published_pr": url(repo, number),
-                                      **({"published_pr": child_url} if unit != "parent" and child_url else {}),
-                                      **((unit != "parent" and handoff) or {})})
+        from tests._repo_fixtures import seed_build
+        meta = {"repo": repo, "unit": unit, "branch": f"feat/{unit}", "base_branch": base,
+                "head_sha": sha, "pr_number": number, "published_pr": url(repo, number),
+                **({"published_pr": child_url} if unit != "parent" and child_url else {}),
+                **((unit != "parent" and handoff) or {})}
+        with connect_closing() as conn:
+            seq, created = conn.execute("SELECT rowid, created_at FROM tasks WHERE id=?", (ids[unit],)).fetchone()
+        seed_build(WS, ids[unit], unit, repository=meta["repo"], seq=seq, created=created,
+                   handoff=meta if meta["branch"] or meta["pr_number"] else None)
+        _complete(ids[unit], None, **meta)
     if verify:
-        pin = verify in (True, "legacy pinned")
-        checks = {}
-        for kind in ("code", "behavior"):
-            stamp = f"- Expected HEAD SHA: `{parent}`\n" if pin else ""
-            check = card(f"[verify:{kind}] {REPO}#5", f"- Unit: `parent`\n{stamp}", f"verify-{kind}")
-            _complete(check, "pass", **({"head_sha": parent} if pin else {}))
-            checks[f"verify_{kind}_task_id"] = check
-        if verify in (True, "unpinned round"):
-            trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="spawned",
-                               evidence={"pr_number": 5, "unit": "parent", **({"head_sha": parent} if pin else {}), **checks},
-                               result="spawned")
+        checks = {kind: card(f"[verify:{kind}] {REPO}#5", f"- Unit: `parent`\n- Expected HEAD SHA: `{parent}`\n",
+                             f"verify-{kind}") for kind in ("code", "behavior")}
+        seed_review(WS, checks, repository=REPO, unit="parent", build=ids["parent"], change=5, head=parent,
+                    verdicts={"code": "pass", "behavior": "pass"})
+        for check in checks.values():
+            _complete(check, "pass", head_sha=parent)
     return ids
 
 
@@ -260,7 +266,7 @@ class _Stack:
 
     def land(self, head: Optional[str] = None) -> tuple[int, dict[str, Any]]:
         with self.patched():
-            rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", head or self.head, "--method",
+            rc, out, err = _cli(owner=True)("land-change", REPO, "5", "--expected-head-sha", head or self.head, "--method",
                                   "squash", "--workstream", WS, "--json")
         return rc, json.loads(out) if out.strip() else {"stderr": err}
 
@@ -275,6 +281,24 @@ class _Stack:
 _UNREADABLE = {"truncated JSON": '{"repo": "acme/sample", "pr_number": 7', "an array": "[7]",
                "a JSON string": '"acme/sample#7"', "a JSON number": "7"}
 _BLANK = {"none": None, "empty": "", "whitespace": "  ", "empty object": "{}"}
+
+
+def _damaged_report(raw: Optional[str], older: bool) -> Any:
+    """Damage one claim at the record boundary, after the parent has landed."""
+    from dataclasses import replace
+    from factonio.repos import absorbed_stack
+    from factonio.ledger.changes import reported_changes
+
+    def damaged(streams: Any) -> Any:
+        history = {es[0].stream: list(es) for es in streams}
+        if raw in _UNREADABLE.values():
+            events = history[WS]
+            good = next(e for e in events if e.type == "attempt.reported" and e.data["unit"] == "child")
+            bad = replace(good, data={**good.data, "change_id": raw})
+            events.insert(events.index(good) + int(not older), bad)
+        return reported_changes(history.values())
+
+    return mock.patch.object(absorbed_stack, "reported_changes", damaged)
 
 
 def _add_run(task_id: str, metadata: Optional[str], *, older: bool) -> None:
@@ -306,14 +330,15 @@ def _rival(kind: str, base: str, workstream: Optional[str], url: str = CANONICAL
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio import trail
+    from tests._publication import publication
 
     if workstream and workstream.strip():
         known_workstream(workstream)
-    if kind == "publication":
-        trail.log_decision("publish_change", workstream=workstream, repo_slug="acme-sample", phase="publish",
+    # An attempt cannot have a blank stream. Only a publication can leave its owner unknown.
+    if kind == "publication" or not (workstream and workstream.strip()):
+        publication(workstream=workstream or "", repo_slug="acme-sample", phase="publish",
                            why="published", result="published",
-                           evidence={"repo": REPO, "change_id": 7, "head_sha": SHA_C, "branch": "feat/child",
+                           evidence={"repo": REPO, "change_id": change, "head_sha": SHA_C, "branch": "feat/child",
                                      "base_branch": base, "url": url})
         return
     with connect_closing() as conn:
@@ -322,8 +347,11 @@ def _rival(kind: str, base: str, workstream: Optional[str], url: str = CANONICAL
                               skills=["factonio:build"])
         conn.execute("UPDATE tasks SET tenant = ? WHERE id = ?", (workstream, task))
         conn.commit()
-    _complete(task, None, repo=REPO, unit="child", branch="feat/child", base_branch=base, head_sha=SHA_C,
-              pr_number=change, published_pr=url)
+    from tests._repo_fixtures import seed_build
+    meta = dict(repo=REPO, unit="child", branch="feat/child", base_branch=base, head_sha=SHA_C,
+                pr_number=change, published_pr=url)
+    seed_build(workstream, task, "child", repository=REPO, created=1, seq=1, handoff=meta)
+    _complete(task, None, **meta)
 
 
 def _unrelated_unscoped_build(ids: dict[str, str], url: str = f"https://github.com/{REPO}/pull/8") -> None:
@@ -447,23 +475,12 @@ class TestCoverage(_Case):
                 self.assert_unsettled(stack, res)
 
     def test_a_parent_without_its_own_verify_pass_delivers_no_child(self) -> None:
-        """The untracked parent (no Verify round) lands alone: exit 0, merged, one parent row."""
+        """A parent without a review cannot land, let alone deliver its child."""
         with _world() as home:
-            stack, rc, res = self.run_stack(home, verify=False)
-            self.assertEqual((rc, res.get("verified_head_sha")), (0, None), res)
-            self.assert_unsettled(stack, res)
-
-    def test_only_verify_pinned_to_the_landed_head_proves_it(self) -> None:
-        """Legacy Verdicts or a round that record no head land the parent as before, alone; legacy Verdicts that
-        pin the landed head prove it."""
-        for verify, settled in (("legacy", False), ("unpinned round", False), ("legacy pinned", True)):
-            with self.subTest(verify), _world() as home:
-                stack, rc, res = self.run_stack(home, verify=verify)
-                self.assertEqual((rc, res.get("verified_head_sha")), (0, stack.head if settled else None), res)
-                if settled:
-                    self.assertEqual((len(_merged_rows(5)), len(_merged_rows(7))), (1, 1))
-                else:
-                    self.assert_unsettled(stack, res)
+            _, rc, res = self.run_stack(home, verify=False)
+            self.assertEqual((rc, res["merged"], res["refused"], res.get("verified_head_sha")), (1, False, True, None), res)
+            self.assertIn("no review was recorded", res["error"])
+            self.assertEqual((_merged_rows(5), _merged_rows(7)), ([], []))
 
     def test_queued_or_refused_parents_settle_nothing(self) -> None:
         """Queued: the pinned merge is submitted and its live readback still reads OPEN (exit 0, ``queued``). A stale
@@ -518,14 +535,14 @@ class TestAttribution(_Case):
         """One conflicting or unreadable identity item (a Build handoff, an older or a newer active publication)
         refuses the child, with or without a correct locator beside it and in either row order: the parent's landing
         stands, the child gets no merged row and is not even looked up. Items that all agree settle it once."""
-        from factonio import trail
+        from tests._publication import publication
 
         def cell(handoff: Optional[str], publications: tuple[str, ...], conflict: tuple[dict[str, Any], ...]
                  ) -> tuple[Any, ...]:
             def publish(stack: _Stack) -> None:
                 known_workstream(WS)
                 for kind in publications:
-                    trail.log_decision("publish_change", workstream=WS, repo_slug="acme-sample", phase="publish",
+                    publication(workstream=WS, repo_slug="acme-sample", phase="publish",
                                        why="published", result="published",
                                        evidence={"repo": REPO, "change_id": 7, "head_sha": stack.fx.child_sha,
                                                  "branch": "feat/child", "base_branch": "feat/parent",
@@ -576,7 +593,7 @@ class TestAttribution(_Case):
     def test_a_recorded_closed_child_is_never_absorbed(self) -> None:
         """A child with an active close record gets no merged row though its forge later reads it merged; a refused
         close recorded nothing closed. The parent's landing stands either way."""
-        from factonio import trail
+        from factonio.ledger import closures
 
         cases = {"abandoned": ("abandoned", {"change_closed": True}, False), "closed": ("closed", {"closed": True}, False),
                  "partial close": ("error", {"change_closed": True}, False),
@@ -585,17 +602,17 @@ class TestAttribution(_Case):
             with self.subTest(name), _world() as home:
                 def close(stack: _Stack, result: str = result, flags: dict[str, Any] = flags) -> None:
                     known_workstream(WS)
-                    trail.log_decision("close_change", workstream=WS, repo_slug="acme-sample", phase="merge",
-                                       why="closed", evidence={"repo": REPO, "change_id": 7, **flags}, result=result)
+                    request = closures.request(WS, "close_change", "owner", change_id=7)
+                    closures.settle(request, dict(workstream=WS, repo_slug="acme-sample", phase="merge", why="closed",
+                                                  evidence={"repo": REPO, "change_id": 7, **flags}, result=result),
+                                    "refused" if result == "refused" else "done")
 
                 stack, rc, res = self.run_stack(home, setup=close)
                 self.assertEqual((rc, res.get("merged"), len(_merged_rows(5))), (0, True, 1), res)
                 self.assertEqual((len(_merged_rows(7)), "absorbed_changes" in res), (int(settled), settled))
 
     def test_the_build_record_locators_keep_each_callers_failure_policy(self) -> None:
-        """The pause gate and absorption share `build_records`: an unparseable Build target is a pause-gate match
-        (fail closed) but no absorption locator; an unreadable board is state_unknown to the pause gate and an error
-        the absorption lookup logs."""
+        """Both lookups stop on unreadable ownership. No fallback to the still readable board."""
         import sqlite3
 
         from factonio.config.config import get_repo
@@ -608,10 +625,10 @@ class TestAttribution(_Case):
             entry = get_repo(REPO)
             self.assertEqual(tracked_children(entry, 5, "feat/parent"), {7: (WS, self.ids["child"])})
             self.assertEqual(recording_workstreams(REPO, 99), [])
-            with mock.patch("factonio.repos.build_records.card_targets", side_effect=ValueError("unparseable")):
-                self.assertEqual(tracked_children(entry, 5, "feat/parent"), {})
-                self.assertEqual(recording_workstreams(REPO, 99), [WS])
-            with mock.patch("factonio.repos.build_records.open_board_ro", side_effect=sqlite3.OperationalError("x")):
+            with mock.patch("factonio.ledger.histories", side_effect=ValueError("unparseable")):
+                self.assertRaises(ValueError, tracked_children, entry, 5, "feat/parent")
+                self.assertEqual((forge_pause_refusal(None, REPO, 99, "landing") or {}).get("blocked_by"), "state_unknown")
+            with mock.patch("factonio.ledger.histories", side_effect=sqlite3.OperationalError("x")):
                 self.assertRaises(sqlite3.Error, tracked_children, entry, 5, "feat/parent")
                 self.assertEqual((forge_pause_refusal(None, REPO, 7, "landing") or {}).get("blocked_by"),
                                  "state_unknown")
@@ -673,12 +690,12 @@ class TestAttribution(_Case):
             self.assertEqual({o["decision_id"] for o in outcomes}, {child["id"]})
 
     def test_a_direct_landing_is_never_duplicated_or_overwritten(self) -> None:
-        from factonio import trail
 
         with _world() as home:
             def direct(stack: _Stack) -> None:
                 known_workstream(WS)
-                trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="direct",
+                from tests._landing import landing
+                landing(workstream=WS, repo_slug="acme-sample", phase="merge", why="direct",
                                    evidence={"change_id": 7, "repo": REPO, "merged": True}, result="merged")
 
             stack, rc, res = self.run_stack(home, setup=direct)
@@ -697,24 +714,21 @@ class TestAttribution(_Case):
                 _stack, rc, res = self.run_stack(home)
             (parent,) = _merged_rows(5)
             merge = ChangeMerge(7, "merged", "feat/child", "feat/parent", SHA_B, "2026-12-17T10:00:00Z", SHA_C, False)
-            trail.log_decision("land_change_note", workstream=WS, why="supersede", supersedes_id=parent["id"])
-            for row in ({"id": "d_unknown"}, parent):
+            with self.assertRaisesRegex(ValueError, "Only notes can be corrected; system events are reserved"):
+                trail.log_decision("land_change_note", workstream=WS, why="supersede", supersedes_id=parent["id"])
+            from tests._landing import landing
+            refused = landing(workstream=WS, repo_slug="acme-sample", evidence={"change_id": 5}, result="refused")
+            for row in ({"id": "d_unknown"}, refused):
                 with self.subTest(row=row["id"]), self.assertRaises(ParentNotActive):
                     record_absorbed(REPO, REPO, row, parent_landing(5, res), None, merge, workstream=WS, card_id="",
                                     actor="orchestrator")
             self.assertEqual(_merged_rows(7), [])
 
     def test_an_unreadable_build_handoff_refuses_the_child_whatever_its_age(self) -> None:
-        """A child Build run whose recorded metadata is not a readable handoff object is an unknown identity claim,
-        older or newer than its canonical handoff: the parent lands alone. Blank metadata records nothing and settles;
-        the pause gate's `run_handoffs` still reads either as ``{}``."""
-        from factonio.repos.build_records import readable_handoffs, run_handoffs
-
+        """An unreadable report before or after a valid one blocks absorption. Empty runs don't."""
         for name, raw in {**_UNREADABLE, **_BLANK}.items():
-            runs = [{"metadata": raw}]
-            self.assertEqual((run_handoffs(runs), readable_handoffs(runs)), ([{}], [None if name in _UNREADABLE else {}]))
             for older in (True, False):
-                with self.subTest(name, older=older), _world() as home:
+                with self.subTest(name, older=older), _world() as home, _damaged_report(raw, older):
                     stack, rc, res = self.run_stack(
                         home, seeded=lambda ids, raw=raw, older=older: _add_run(ids["child"], raw, older=older))
                     self.assertEqual(rc, 0, res)
@@ -814,7 +828,7 @@ def land_gitlab(test: Any, home: Path, child: dict[str, Any], *, parent: Optiona
             mock.patch.object(GitLabForgeAdapter, "_api", api), \
             mock.patch.object(GitLabForgeAdapter, "source_branch_exists", return_value=True), \
             mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid, **_: mrs[iid]):
-        rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
+        rc, out, err = _cli(owner=True)("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                               "--workstream", WS, "--json")
     test.assertEqual(rc, 0, (out, err))
     return stack, json.loads(out)
@@ -846,8 +860,6 @@ class TestMixedStack(_Case):
             with self.subTest(name):
                 got = merge_from_mr(_mr(7, "feat/child", "feat/parent", SHA_A, merged_at="t", **extra))
                 self.assertEqual((got.merge_sha, got.is_cross_repository), (sha, cross))
-        refs = {"head_sha": SHA_A, "base_sha": SHA_C}
-        self.assertIsNone(merge_from_mr({**_mr(7, "a", "b", SHA_A), "diff_refs": refs}).base_sha, "a stored diff attests no base")
         opened = merge_from_mr(_mr(7, "a", "b", SHA_A, "opened", merged_at="t", merge_commit_sha=SHA_B))
         self.assertEqual((opened.state, opened.merged_at, opened.merge_sha), ("open", None, None))
         listed = merge_from_view({"number": 7, "state": "OPEN", "mergeCommit": {"oid": SHA_B}, "mergedAt": "t"})
@@ -860,62 +872,6 @@ class TestMixedStack(_Case):
             self.assertRaisesRegex(ForgeError, "not !7", GitLabForgeAdapter().inspect_merge, repo, 7)
         with mock.patch.object(GitHubForgeAdapter, "_pr_view", lambda self, r, ref, f, **_: {"number": 8, "state": "OPEN"}):
             self.assertRaisesRegex(ForgeError, "not #7", GitHubForgeAdapter().inspect_merge, repo, 7)
-        view = {"number": 7, "state": "MERGED", "baseRefName": "release/1", "mergeCommit": {"oid": SHA_B},
-                "mergedAt": "2026-12-17T00:00:00Z"}
-        rows = [{"before": SHA_A, "after": SHA_C}, {"before": SHA_C, "after": SHA_B}]
-        first = f"repos/{REPO}/activity?ref=refs%2Fheads%2Frelease%2F1&activity_type=pr_merge&per_page=100"
-
-        def page(answer: Any, cursor: str = "") -> Any:
-            links = '<https://x/y?before=p>; rel="prev"' + (f', <https://x/y?per_page=100&after={cursor}>; rel="next"' if cursor else "")
-            return _proc(f"HTTP/2.0 200 OK\r\nEtag: x\r\nLink: {links}\r\n\r\n{json.dumps(answer)}")
-
-        later, older = [{**rows[0], "timestamp": "2026-12-16T23:59:59Z"}], [{**rows[0], "timestamp": "2026-12-15T10:00:00Z"}]
-        one, two = [first], [first, f"{first}&after=c%3D1"]
-        for name, state, answers, full, base, asked in (
-                ("named", "MERGED", [page(rows, "c%3D1")], True, SHA_C, one), ("not asked", "MERGED", [], False, None, []),
-                ("open", "OPEN", [], True, None, []), ("not named", "MERGED", [page(rows[:1])], True, None, one),
-                ("no commit", "MERGED", [page([{"before": "x", "after": SHA_B}])], True, None, one),
-                ("unreadable", "MERGED", [page({"message": "Not Found"})], True, None, one),
-                ("no headers", "MERGED", [_proc(json.dumps(rows))], True, None, one),
-                ("on the next page", "MERGED", [page(later, "c%3D1"), page(rows[1:])], True, SHA_C, two),
-                ("next page unreadable", "MERGED", [page(later, "c%3D1"), page({})], True, None, two),
-                ("before that day", "MERGED", [page(older, "c%3D1")], True, None, one)):
-            with self.subTest("base before", github=name), \
-                    mock.patch.object(GitHubForgeAdapter, "_pr_view", return_value={**view, "state": state}), \
-                    mock.patch.object(GitHubForgeAdapter, "_gh", side_effect=answers) as gh_api:
-                self.assertEqual(GitHubForgeAdapter().inspect_merge(repo, 7, full=full).base_sha, base)
-                self.assertEqual([c.args[1] for c in gh_api.call_args_list], [["api", path, "--include"] for path in asked])
-        def pushed(start: Any, to: str, ref: str = "b", kind: str = "branch") -> dict[str, Any]:
-            return {"push_data": {"ref_type": kind, "ref": ref, "commit_from": start, "commit_to": to}}
-
-        ours, head = [pushed(SHA_A, SHA_C), pushed(SHA_C, SHA_B)], [pushed(SHA_C, SHA_A)]
-        for name, extra, answer, full, base in (
-                ("merge", {"merge_commit_sha": SHA_B}, ours, True, SHA_C), ("squash", {"squash_commit_sha": SHA_B}, ours, True, SHA_C),
-                ("fast-forward", {}, head, True, SHA_C), ("not asked", {}, head, False, None),
-                ("open", {"state": "opened"}, head, True, None), ("not named", {}, ours, True, None),
-                ("another branch", {}, [pushed(SHA_C, SHA_A, ref="c")], True, None),
-                ("a tag", {}, [pushed(SHA_C, SHA_A, kind="tag")], True, None),
-                ("pushed twice from one commit", {}, head * 2, True, SHA_C),
-                ("pushed from two commits", {}, [*head, pushed(SHA_B, SHA_A)], True, None),
-                ("no commit", {}, [pushed(None, SHA_A)], True, None), ("a new branch", {}, [pushed("0" * 40, SHA_A)], True, None),
-                ("no push", {}, [{"push_data": None}], True, None), ("unreadable", {}, {"message": "403"}, True, None)):
-            with self.subTest("base before", gitlab=name), \
-                    mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid, extra=extra, **_: _mr(7, "a", "b", SHA_A, **extra)), \
-                    mock.patch.object(GitLabForgeAdapter, "_project_path", return_value=None), \
-                    mock.patch.object(GitLabForgeAdapter, "_api", return_value=_proc(json.dumps(answer))) as api:
-                self.assertEqual(GitLabForgeAdapter().inspect_merge(repo, 7, full=full).base_sha, base)
-                self.assertEqual([c.args[1] for c in api.call_args_list],
-                                 ["/events?action=pushed&per_page=100&page=1"] if full and name != "open" else [])
-        at = {"merged_at": "2026-12-17T00:30:00+01:00"}
-        for name, second, base in (("on the next page", head, SHA_C), ("on both pages, from two commits", [pushed(SHA_B, SHA_A)], None)):
-            pages = [[*(head if base is None else ours[:1]), *ours[:1] * 99], second]
-            with self.subTest("base before", gitlab=name), \
-                    mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid, **_: _mr(7, "a", "b", SHA_A, **at)), \
-                    mock.patch.object(GitLabForgeAdapter, "_project_path", return_value=None), \
-                    mock.patch.object(GitLabForgeAdapter, "_api", side_effect=[_proc(json.dumps(p)) for p in pages]) as api:
-                self.assertEqual(GitLabForgeAdapter().inspect_merge(repo, 7, full=True).base_sha, base)
-                self.assertEqual([c.args[1] for c in api.call_args_list], [
-                    f"/events?action=pushed&after=2026-12-14&before=2026-12-18&per_page=100&page={n}" for n in (1, 2)])
         self.assertRaises(ForgeError, LocalForgeAdapter().inspect_merge, RepoIdentity("local", None, "local/x", "x"), "b")
         landed = _mr(5, "feat/parent", "main", SHA_A, merged_at=PARENT_AT, squash_commit_sha=SHA_C)
         with mock.patch.object(GitLabForgeAdapter, "_mr", side_effect=[_mr(5, "feat/parent", "main", SHA_A, "opened"),
@@ -947,13 +903,10 @@ class TestMixedStack(_Case):
                 self.assertEqual((len(_merged_rows(5)), _merged_rows(7)), (1, []))
         for raw in _UNREADABLE.values():
             for older in (True, False):
-                with self.subTest(raw, older=older), _world() as home:
+                with self.subTest(raw, older=older), _world() as home, _damaged_report(raw, older):
                     stack, res = self.land_gitlab(
                         home, {}, seeded=lambda ids, raw=raw, older=older: _add_run(ids["child"], raw, older=older))
                     self.assertEqual((res["merged"], len(_merged_rows(5)), _merged_rows(7)), (True, 1, []))
-        with _world() as home:  # a legacy Verify that records no head lands the merge request alone
-            stack, res = self.land_gitlab(home, {}, verify="legacy")
-            self.assertEqual((res["merged"], res["verified_head_sha"], _merged_rows(7)), (True, None, []), res)
 
     def test_another_workstreams_claim_on_a_gitlab_child_refuses_it(self) -> None:
         url = f"https://gitlab.com/{REPO}/-/merge_requests/7"
@@ -988,7 +941,7 @@ class TestMixedStack(_Case):
             stack.failing_views.add(10)
             stack.open_children = [{"number": 8, "headRefName": "feat/c8"}]
             _seed(stack.head, [(CHILD[0], CHILD[1], stack.fx.child_sha, CHILD[2]),
-                               *[(f"c{n}", n, shas[n], "feat/parent") for n in (8, 9, 10)]], planned=5)
+                               *[(f"c{n}", n, shas[n], "feat/parent") for n in (8, 9, 10)]])
             rc, res = stack.land()
             self.assertEqual(rc, 0, res)
             self.assertEqual([c["change_id"] for c in res["absorbed_changes"]], [7])
@@ -1003,7 +956,7 @@ class TestMixedStack(_Case):
     def test_progress_and_manual_done_follow_the_settled_child(self) -> None:
         for name, setup, done in (("absorbed", None, True), ("unsettled", _Stack.rewrite_parent, False)):
             with self.subTest(name), _world() as home:
-                stack, rc, res = self.run_stack(home, setup=setup, planned=3)
+                stack, rc, res = self.run_stack(home, setup=setup, unstarted=("docs",))
                 self.assertEqual(rc, 0, res)
                 detail = stack.detail()
                 self.assertEqual((detail["status"], detail["done_units"]), ("waiting", 1 + int(done)))

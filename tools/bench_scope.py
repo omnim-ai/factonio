@@ -68,10 +68,10 @@ def locations(code: Path, home: Path) -> dict[str, str]:
     from dashboard import plugin_api
     from factonio.config.config import repos_store_file
     from factonio.foundation.store_kanban import resolve_kanban_db_path
-    from factonio.trail.store import trail_db_path
+    from factonio.ledger import ledger_path
 
     found = {"factonio": (factonio.__file__, code), "dashboard": (plugin_api.__file__, code),
-             "board": (resolve_kanban_db_path(), home), "trail": (trail_db_path(), home),
+             "board": (resolve_kanban_db_path(), home), "ledger": (ledger_path(), home),
              "registry": (repos_store_file(), home), "cache": (os.environ["XDG_CACHE_HOME"], home),
              "temporary": (tempfile.gettempdir(), home)}
     for name, (path, root) in found.items():
@@ -152,15 +152,6 @@ def counted() -> Iterator[Counter[str]]:
 
     seen: Counter[str] = Counter()
 
-    def rows_of(family: str, real: Any, slot: int) -> Any:
-        def read(*args: Any) -> Any:
-            rows = real(*args)
-            repo = str(args[slot]["repo"]).lower()
-            seen[f"{family}_reads:{repo}"] += 1
-            seen[f"{family}_rows:{repo}"] += len(rows)
-            return rows
-        return read
-
     def calls(name: str, real: Any, size: Optional[Callable[..., int]] = None) -> Any:
         def call(*args: Any, **kwargs: Any) -> Any:
             seen[f"{name}_calls"] += 1
@@ -169,17 +160,14 @@ def counted() -> Iterator[Counter[str]]:
             return real(*args, **kwargs)
         return call
 
-    class Rounds(gate.RepoRounds):
-        def __init__(self, rows: Any) -> None:
+    class Rounds(gate._Records):
+        def __init__(self) -> None:
+            super().__init__()
             seen["round_index_builds"] += 1
-            seen["round_index_rows"] += len(rows)
-            super().__init__(rows)
+            seen["round_index_rows"] += len(self.rounds)
 
-    with patch.object(gate, "_query_rows", rows_of("rounds", gate._query_rows, 1)), \
-            patch.object(gate, "_landing_rows", rows_of("landings", gate._landing_rows, 0)), \
-            patch.object(gate, "RepoRounds", Rounds), \
-            patch.object(gate, "parse_roster", calls("roster_parse", gate.parse_roster)), \
-            patch.object(gate, "_card_rows", calls("card_read", gate._card_rows, lambda _conn, ids: len(ids))), \
+    with patch.object(gate, "_Records", Rounds), \
+            patch.object(gate, "reviews", calls("review_fold", gate.reviews, lambda events, **kw: len(events))), \
             patch.object(specialists, "roster_index", calls("roster_index", specialists.roster_index)), \
             patch.object(specialists, "specialist_reviews",
                          calls("decision_batch", specialists.specialist_reviews, lambda reqs, *_a, **_k: len(reqs))), \
@@ -232,6 +220,24 @@ def pages(http: Any, query: str) -> list[dict[str, Any]]:
         before = f"&before={quote(cursor, safe='')}"
 
 
+def separate_reviews(details: dict[str, Any]) -> bool:
+    """The same Change and head in two Workstreams: the one without a review must not borrow the other's."""
+    reviewed, waiting = set(), set()
+    for name, detail in details.items():
+        for unit in detail["units"]:
+            review = unit["specialist_review"]
+            if not review or not unit.get("change"):
+                continue
+            target = unit["key"], unit["change"]["head_sha"]
+            if current := review["round"]:
+                if current["workstream"] != name:
+                    return False
+                reviewed.add(target)
+            elif review["state"] == "blocked":
+                waiting.add(target)
+    return bool(reviewed & waiting)
+
+
 def control(expected: dict[str, Any]) -> dict[str, Any]:
     """Untimed, from an empty cache: both request bodies, every page, session membership, the Inbox totals, details
     of the first Workstreams (every scenario turn) and the error envelopes."""
@@ -243,20 +249,22 @@ def control(expected: dict[str, Any]) -> dict[str, Any]:
     details = {name: http.get(f"{API}/v2/workstreams/{name}").json() for name in sorted(names)[:32]}
     owned = [(name, u["specialist_review"]) for name, d in details.items() for u in d["units"] if u["specialist_review"]]
     reviews = [review for _, review in owned]
+    inbox = http.get(API + PATHS["inbox"]).json()["items"]
+    options = [a["pins"]["option"] for item in inbox for a in item["actions"] if a["kind"] == "decide"]
     statuses = [http.get(API + path).status_code for path in ("/v2/workstreams?scope=session", "/v2/workstreams/absent")]
     focused = {r["workstream"] for r in listed if r["in_session"]}
     return {
         "bodies": bodies, "listed": len(names), "unique": len(set(names)), "focused": len(focused),
         "digests": {"pages": digest(listed), "session": digest(session), "details": digest(details)},
         "review_states": dict(Counter(r["state"] for r in reviews)),
-        "review_actions": dict(Counter(a["kind"] for r in reviews for a in r["actions"])),
+        "review_actions": dict(Counter(options)),
         "history_rounds": sum(len(r["history"]) for r in reviews),
         "valid": {
             "requests": all(b["outcome"] == "ok" for b in bodies.values()),
             "pages": len(names) == len(set(names)) == expected["workstreams"],
             "focus": len(focused) == expected["focus"], "session": {r["workstream"] for r in session} == focused,
             "errors": statuses == [422, 404], "attention": bool(bodies["inbox"].get("items")),
-            "cross_workstream": any(r["round"] and r["round"]["workstream"] != name for name, r in owned),
+            "cross_workstream": separate_reviews(details),
             "private_text_withheld": "/home/synthetic" not in json.dumps(details)}}
 
 

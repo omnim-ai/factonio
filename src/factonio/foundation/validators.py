@@ -16,8 +16,10 @@ from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from .vocabulary import (
-    OPT_IN_DEFAULT, OPT_IN_STATES, REPO_OPT_IN_FIELDS, WORKSTREAM_MODES, contains_holdout_reference, is_utf8_text,
+    OPT_IN_DEFAULT, OPT_IN_STATES, REPO_OPT_IN_FIELDS, WORKSTREAM_MODES, contains_holdout_reference, is_utf8_text, scrub_public,
 )
+
+_SESSION_KEY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,255}\Z")
 
 
 def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -299,7 +301,7 @@ def stamp_token(value: Any, default: str) -> str:
 
 
 def require_clean_str(value: Any, field: str, *, optional: bool = False, non_empty: bool = False) -> None:
-    """The one preflight check for every caller string that can reach git, gh, a UTF-8 file or trail.db."""
+    """The one preflight check for every caller string that can reach git, gh, a UTF-8 file or the ledger."""
     if value is None and optional:
         return
     if not isinstance(value, str):
@@ -546,6 +548,11 @@ def validate_idempotency_key(value: Any, field: str = "idempotency_key") -> str:
     if contains_holdout_reference(value):
         raise ValueError(f"{field} must not contain Information Barrier references")
     return value
+
+
+def valid_session(session: Optional[str]) -> bool:
+    """No session, or a well-formed key that is stored as it is: one that redaction would rewrite could never be notified."""
+    return session is None or bool(_SESSION_KEY_RE.fullmatch(session)) and scrub_public(session) == session
 
 
 def _fingerprint_text(value: Any) -> str:

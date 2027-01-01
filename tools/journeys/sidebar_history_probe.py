@@ -29,6 +29,8 @@ PROPOSAL = ROOT / "docs/examples/journey-contracts/factonio-sidebar-history.json
 KINDS = {"first-useful": "first-useful", "complete": "complete", "concurrent-batch": "batch"}
 CASES = ("restart-1x", "restart-2x", "rebuild-1x", "rebuild-2x")
 
+_HUNG_S = 400  # the seed hangs; not a speed limit: a healthy 2x seed took 94 to 163 seconds in CI
+
 
 def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -119,7 +121,7 @@ def child(command: list[str], directory: Path, cache: Path | None = None) -> dic
     env["XDG_CACHE_HOME"] = str(cache or directory.parent / "cache")
     directory.mkdir(parents=True, exist_ok=True)
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), *command], env=env,
-                            cwd=ROOT, capture_output=True, text=True, timeout=150, check=False)
+                            cwd=ROOT, capture_output=True, text=True, timeout=_HUNG_S, check=False)
     if result.returncode:
         raise RuntimeError("isolated child failed: " + result.stderr[-2000:])
     return json.loads(result.stdout)

@@ -228,11 +228,10 @@ class TestColdSidebarProbe(unittest.TestCase):
         self.assertEqual(self.smoke.returncode, 0, self.smoke.stderr)
         return parse_journey_evidence(self.out.read_bytes())
 
-    def test_seeding_creates_the_trail_a_workstream_start_creates(self) -> None:
-        """Trail writers never create `trail.db`; the seeder creates it first, as a Workstream start would."""
+    def test_seeding_creates_the_ledger_before_the_first_card(self) -> None:
         import importlib.util
 
-        from factonio import trail
+        from factonio import ledger, trail
         from tests._env import isolated_hermes_home
 
         spec = importlib.util.spec_from_file_location("cold_sidebar_probe_seed", PROBE)
@@ -240,8 +239,10 @@ class TestColdSidebarProbe(unittest.TestCase):
         probe = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(probe)
         with isolated_hermes_home(fresh=True):
-            self.assertFalse(trail.trail_db_path().exists())
+            self.assertFalse(ledger.ledger_path().exists())
             self.assertEqual(probe.seed_home(SMOKE_SCALE), {"workstreams": 3})
+            self.assertEqual(list(ledger.ledger_path().parent.glob("*.db")), [ledger.ledger_path()])
+            self.assertTrue(ledger.ledger_path().exists())
             self.assertEqual(len(trail.query_decisions(limit=50)), SMOKE_SCALE["trail-rows"])
 
     def test_a_smoke_run_writes_parseable_exact_head_evidence_for_every_journey(self) -> None:
@@ -609,8 +610,13 @@ def check_pinned_scale(case: _HistoryProbeCase, scale: str, counts: tuple[int, i
                 case.assertEqual(conn.execute("SELECT count(*) FROM task_comments").fetchone()[0], 233)
                 sizes = sorted(row[0] for row in conn.execute("SELECT count(*) FROM tasks WHERE status != 'archived' GROUP BY tenant"))
                 case.assertEqual((statistics.median(sizes), sizes[(9 * len(sizes) + 9) // 10 - 1], max(sizes)), (15, 58, 238))
-        with sqlite3.connect(f"{(home / 'plugin-data/factonio/trail.db').as_uri()}?mode=ro", uri=True) as conn:
-            trail_rows = conn.execute("SELECT count(*) FROM decisions").fetchone()[0]
+        with sqlite3.connect(f"{(home / 'plugin-data/factonio/ledger.db').as_uri()}?mode=ro", uri=True) as conn:
+            runs, trail_rows = conn.execute(
+                "SELECT sum(json_extract(data, '$.kind') IS 'checks'), count(*) FROM events "
+                "WHERE type IN ('note.recorded', 'observation.recorded')").fetchone()
+        case.assertGreater(min(runs, trail_rows - runs), 0)
+        case.assertEqual(sorted(p.name for p in (home / 'plugin-data/factonio').glob('*.db')),
+                         ['ledger.db', 'summaries.db'])
         case.assertEqual((*physical, trail_rows), counts)
         case.assertEqual(tuple(result[k] for k in ("workstreams", "listed", "cards", "trail_rows")), counts)
         read = untraced("read", "--dir", str(directory))

@@ -1230,9 +1230,9 @@ def _fire(hook: str, tid: str, assignee: str | None = "factonio") -> Any:
 
 
 def _trail_bytes() -> bytes | None:
-    from factonio.trail import trail_db_path
+    from factonio.ledger import ledger_path
 
-    db = trail_db_path()
+    db = ledger_path()
     return db.read_bytes() if db.exists() else None
 
 

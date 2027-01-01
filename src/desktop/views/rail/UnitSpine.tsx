@@ -42,7 +42,7 @@ const checksOf = (u: UnitDetailV2, group: string) => u.checks.filter(c => c.grou
 const mechChecks = (u: UnitDetailV2) => [...checksOf(u, 'harness'), ...checksOf(u, 'formal')]
 const notGreen = (rows: readonly CheckV2[]) => rows.filter(c => c.state !== 'pass' && c.state !== 'skipped')
 /** Served unit actions that render inside a stage detail rather than in the need strip; `null`: Inspector only. */
-const STAGE_ACTIONS: Readonly<Record<string, StageCode | null>> = { recheck_panel: null, revoke_countersign: 'ai_verification', refresh_gate: 'merge_gate' }
+const STAGE_ACTIONS: Readonly<Record<string, StageCode | null>> = { recheck_panel: null, refresh_gate: 'merge_gate' }
 const idPart = (part: string) => part.replace(/[^A-Za-z0-9]/gu, ch => `_${(ch.codePointAt(0) ?? 0).toString(16)}_`)
 /** A collision-free DOM id from served parts: each part escapes anything outside `[A-Za-z0-9]` as `_<hex>_`. */
 export const domId = (...parts: string[]) => ['fc2', ...parts.map(idPart)].join('-')
@@ -82,7 +82,7 @@ interface StageProps { ctx: PluginContext; unit: UnitDetailV2; stage: StageV2; t
 
 function aiChips(unit: UnitDetailV2): string[] {
   const out = unit.panel === null ? [] : ['Panel']
-  return unit.countersign === null ? out : [...out, 'Countersigned']
+  return unit.countersign === null ? out : [...out, 'Accepted']
 }
 
 /** The served-flag chips of one stage row (Build has none: its rounds and retries live on the unit head). */
@@ -175,7 +175,7 @@ function MechDetail({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   ]
 }
 
-/** The served unit actions placed in `stage`'s detail (`Revoke countersign`, `Refresh gate`). */
+/** The served unit actions placed in `stage`'s detail (`Refresh gate`). */
 function StageActions({ ctx, unit, stage }: { ctx: PluginContext; unit: UnitDetailV2; stage: StageCode }) {
   const mine = (unit.actions ?? []).filter(a => STAGE_ACTIONS[a.kind] === stage)
   if (mine.length === 0) return null
@@ -397,6 +397,7 @@ export function UnitSpine(p: SpineProps) {
   const retryRow = retry === null ? null
     : <RetryLimitStage key={RETRY_STAGE} workstream={p.workstream} unit={unit} retry={retry} taxonomy={p.taxonomy} {...wiring(RETRY_STAGE)} />
   return <div className="fc2-u-body" id={p.bodyId}>
+    {unit.review_acceptance ? <p key="accepted" className="fc2-note fc2-iv-pre">{unit.review_acceptance}</p> : null}
     <NeedLine key="p" ctx={p.ctx} unit={unit} asks={p.asks} workstream={p.workstream} />
     <NeedStrip key="n" ctx={p.ctx} unit={unit} />
     <ol key="sp" className="fc2-sp" aria-label="Stages, oldest to newest">

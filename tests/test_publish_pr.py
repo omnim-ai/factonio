@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from tests._publication import publication
+
 import contextlib
 import json
 import os
@@ -10,37 +12,19 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start, write_spec
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import (
-    SHA,
-    SHA256,
-    TWO_VENDORS,
-    PublishFixture,
-    PublishGh,
-    _cli,
-    _commit,
-    _complete,
-    _FakeCtx,
-    _get_task,
-    _git,
-    _git_env,
-    _register,
-    _set_repo_field,
-    _store,
-    _task_count,
-    _tools,
-    _trail_rows,
-    auto_policy_gate,
-    seed_local_verification,
+    SHA, SHA256, TWO_VENDORS, PublishFixture, PublishGh, _cli, _commit, _complete, _FakeCtx, _get_task,
+    _git, _git_env, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows, auto_policy_gate,
+    complete_build, seed_local_verification,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -58,9 +42,9 @@ def _register_stub(home: Path, spec: str = "acme/sample", **kw: Any) -> dict:
 
 
 def _publish_rows() -> list[dict]:
-    from factonio import trail
+    from factonio.ledger.publications import publications
 
-    return [r for r in trail.query_decisions(limit=500) if r["decision"] == "publish_change"]
+    return publications()
 
 
 class TestPublishPolicyConfig(unittest.TestCase):
@@ -226,7 +210,7 @@ class TestRepoPublishPolicy(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_stub(home, merge_policy="ask")
-            res = update_repo("acme/sample", publish_policy="ASK")
+            res = update_repo("acme/sample", publish_policy="ASK", actor="human")
             self.assertEqual(res["updated_fields"], ["publish_policy"])
             stored = _store(home)["acme-sample"]
             self.assertEqual((stored["publish_policy"], stored["merge_policy"]), ("ask", "ask"))
@@ -283,10 +267,11 @@ class TestPublishPr(unittest.TestCase):
                  "--title", "Add x second line", "--body-file", gh.body_path],
             )
             self.assertNotIn("--draft", create)
-            self.assertEqual(gh.body_text, "## Why\nbecause\n")
+            self.assertRegex(gh.body_text, r"\A## Why\nbecause\n\n\nPublication: [0-9a-f]{32}\Z")
             self.assertFalse(Path(gh.body_path).exists())
             view = next(c for c in gh.calls if c[:2] == ["pr", "view"])
-            self.assertEqual(view[-1], "number,url,headRefOid,baseRefName,state,isDraft")
+            self.assertEqual(view[-1], "number,url,headRefOid,baseRefName,state,isDraft,headRefName,isCrossRepository,"
+                                       "headRepository,headRepositoryOwner,body")
 
             rows = _publish_rows()
             self.assertEqual(len(rows), 1)
@@ -319,7 +304,7 @@ class TestPublishPr(unittest.TestCase):
             create = next(c for c in gh.calls if c[:2] == ["pr", "create"])
             self.assertIn("--draft", create)
             self.assertEqual(create[create.index("--base") + 1], "release")
-            self.assertEqual(gh.body_text, "Ünïcode body `$(rm -rf /)`\n")
+            self.assertRegex(gh.body_text, re.escape("Ünïcode body `$(rm -rf /)`\n") + r"\n\nPublication: [0-9a-f]{32}\Z")
             self.assertFalse(Path(gh.body_path).exists())
             self.assertTrue(body.exists())
 
@@ -537,19 +522,27 @@ class TestPublishPr(unittest.TestCase):
             gh = PublishGh(head=fx.sha)
             made: list[str] = []
             import tempfile as _tempfile
-            real_mkstemp = _tempfile.mkstemp
+            real_mkstemp, real_open = _tempfile.mkstemp, os.fdopen
+            body_fds = set()
 
             def mkstemp(*a: Any, **k: Any) -> tuple[int, str]:
                 fd, path = real_mkstemp(*a, **k)
-                made.append(path)
+                if k.get("prefix") == "factonio-pr-body-":
+                    body_fds.add(fd)
+                    made.append(path)
                 return fd, path
 
-            with mock.patch("factonio.repos.tempfile.mkstemp", mkstemp), \
-                    mock.patch("factonio.repos._require_clean_str", lambda *a, **k: None):
-                res, _ = self._publish(fx, gh, body="bad \ud800 body")
+            def fail_write(fd, *args, **kwargs):
+                if fd not in body_fds:
+                    return real_open(fd, *args, **kwargs)
+                body_fds.remove(fd)
+                os.close(fd)
+                raise OSError("disk error")
+            with mock.patch("factonio.repos.tempfile.mkstemp", mkstemp), mock.patch("os.fdopen", fail_write):
+                res, _ = self._publish(fx, gh, body="valid body")
             self.assertEqual((res["ok"], res["pushed"], res["created"], res["refused"]), (False, True, False, False))
             self.assertIn("its request could not be prepared", res["error"])
-            self.assertEqual(gh.calls, [])
+            self.assertEqual([c[:2] for c in gh.calls], [["pr", "list"]] * 2)
             self.assertTrue(made)
             self.assertFalse(any(Path(p).exists() for p in made))
             self.assertEqual([r["result"] for r in _publish_rows()], ["error"])
@@ -578,7 +571,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertFalse(res["refused"])
             self.assertEqual((res["pushed"], res["created"], res["published"]), (False, False, False))
             self.assertIn("git push failed", res["error"])
-            self.assertEqual(gh.calls, [])
+            self.assertEqual([c[:2] for c in gh.calls], [["pr", "list"]])
             self.assertEqual(_publish_rows()[0]["result"], "error")
 
     def test_create_failure_cleans_body_file(self):
@@ -595,19 +588,16 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual(_publish_rows()[0]["result"], "error")
 
     def test_readback_failure_or_mismatch_is_not_published(self):
-        with isolated_hermes_home(stores=True) as home, _git_env():
-            fx = PublishFixture(home)
-            for name, gh in {
-                "view fails": PublishGh(head=fx.sha, view_rc=1),
-                "invalid json": PublishGh(head=fx.sha, view_stdout="not json"),
-                "head mismatch": PublishGh(head=fx.base_sha),
-                "base mismatch": PublishGh(head=fx.sha, base="develop"),
-            }.items():
-                with self.subTest(case=name):
-                    res, _ = self._publish(fx, gh)
-                    self.assertEqual((res["ok"], res["published"], res["created"]), (False, False, True))
-                    self.assertTrue(res["error"])
-            self.assertEqual({r["result"] for r in _publish_rows()}, {"error"})
+        for name, kw in {"view fails": {"view_rc": 1}, "invalid json": {"view_stdout": "not json"},
+                         "head mismatch": {}, "base mismatch": {"base": "develop"}}.items():
+            with self.subTest(case=name), isolated_hermes_home(stores=True) as home, _git_env():
+                fx = PublishFixture(home)
+                gh = PublishGh(head=fx.base_sha if name == "head mismatch" else fx.sha, **kw)
+                res, _ = self._publish(fx, gh)
+                self.assertEqual((res["ok"], res["published"], res["created"]), (False, False, True))
+                self.assertTrue(res["error"])
+                # A request that goes elsewhere is a fact. The other three only mean that it could not be read yet.
+                self.assertEqual([r["result"] for r in _publish_rows()], ["refused" if name == "base mismatch" else "pending"])
 
     def test_unverified_or_rebased_target_is_refused_before_push(self):
         with isolated_hermes_home(stores=True) as home, _git_env():
@@ -622,7 +612,7 @@ class TestPublishPr(unittest.TestCase):
                     self.assertEqual((res["check"], res["verification"]["verified"]), ("local_verification", False))
             fx.verify("release", sha=fx.base_sha)  # another commit verified: never this one
             res, _ = self._publish(fx, PublishGh(head=fx.sha))
-            self.assertIn("Not locally verified", res["error"])
+            self.assertIn(f"recorded for head {fx.base_sha[:12]} but feat/x is at {fx.sha[:12]}", res["error"])
             fx.verify("main")
             res, _ = self._publish(fx, PublishGh(head=fx.sha))
             self.assertIn("rejected or were inconclusive", res["error"])  # the reject still blocks this SHA
@@ -633,7 +623,7 @@ class TestPublishPr(unittest.TestCase):
                     gh = PublishGh(head=fx.sha)
                     res, git_calls = self._publish(fx, gh, **kw)
                     self._assert_refused_before_push(fx, res, gh, git_calls)
-                    self.assertIn("differs from the verified base 'develop'", res["error"])
+                    self.assertIn("review covered base 'develop', not 'main'", res["error"])
             self.assertEqual({r["evidence"]["gate"]["check"] for r in _publish_rows()}, {"local_verification"})
 
     def test_barrier_tainted_title_or_body_is_refused_before_push(self):
@@ -672,7 +662,7 @@ class TestPublishPr(unittest.TestCase):
             gh = PublishGh(head=fx.sha)
             res, _ = self._publish(fx, gh, body=None, body_file="docs/pr.md")
             self.assertTrue(res["published"], res)
-            self.assertEqual(gh.body_text, "## Why\nok\n")
+            self.assertRegex(gh.body_text, r"\A## Why\nok\n\n\nPublication: [0-9a-f]{32}\Z")
             if Path("/proc/self/fd").is_dir():
                 from factonio.repos.publish_merge import _read_confined_body_file
 
@@ -688,10 +678,8 @@ class TestPublishPr(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home)
-            trail.log_decision(
-                "verify_local", workstream="t-pub", card_id="t_card", phase="verify", why="awaiting publish approval",
-                evidence={"head_sha": fx.sha}, result="needs_input",
-            )
+            from tests._repo_fixtures import seed_checks
+            seed_checks("t-pub", dict(status="fail", head_sha=fx.sha), card_id="t_card")
             self._publish(fx, PublishGh(head=fx.sha), expected_head_sha="0" * 40)
             self.assertFalse(trail.audit_trail_evidence(workstream="t-pub")["clean"])
             res, _ = self._publish(fx, PublishGh(head=fx.sha))
@@ -699,21 +687,24 @@ class TestPublishPr(unittest.TestCase):
             audit = trail.audit_trail_evidence(workstream="t-pub")
             self.assertTrue(audit["clean"], audit["findings"])
 
-            trail.log_decision("publish_change", workstream="t-weak", phase="publish", why="no artifact",
+            publication(workstream="t-weak", phase="publish", why="no artifact",
                                evidence={"note": "x"}, result="published")
             kinds = {f["kind"] for f in trail.audit_trail_evidence(workstream="t-weak")["findings"]}
             self.assertEqual(kinds, {"weak_evidence"})
 
+    def test_only_a_cause_that_needs_no_check_proves_that_no_change_was_opened(self) -> None:
+        from factonio.repos.publish_rules import CREATE_CAUSES, NOT_OPENED
+
+        self.assertEqual({code for code, text in CREATE_CAUSES.items() if "heck {forge}" not in text}, NOT_OPENED)
+
 
 def _run_cli(*argv: str) -> tuple[int, str, str]:
-    return _cli()(*argv)
+    return _cli(owner=True)(*argv)
 
 
 class TestPublishToolAndCli(unittest.TestCase):
     def setUp(self) -> None:
-        gate = auto_policy_gate()
-        gate.start()
-        self.addCleanup(gate.stop)
+        self.enterContext(auto_policy_gate())
 
     def test_tools_registered_with_manifest_parity(self):
         import hermes_yaml as yaml
@@ -965,7 +956,8 @@ class TestPublishToolAndCli(unittest.TestCase):
                 self.assertIn("publish_policy", err)
                 self.assertEqual(_store(home)["acme-sample"]["publish_policy"], bad)
 
-    def test_cli_publish_pr_exit_codes_and_json_placement(self):
+    @mock.patch("factonio.entrypoints.commands_decision_host._interactive", return_value=True)
+    def test_cli_publish_pr_exit_codes_and_json_placement(self, terminal):
         code, out, _ = _run_cli("publish-change", "--help")
         self.assertEqual(code, 0)
         self.assertIn("--expected-head-sha", out)
@@ -974,7 +966,9 @@ class TestPublishToolAndCli(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("not allowed with", err)
 
-        with isolated_hermes_home(stores=True) as home, _git_env():
+        from tests._promise_world import _owners_terminal
+
+        with isolated_hermes_home(stores=True) as home, _git_env(), _owners_terminal():
             fx = PublishFixture(home)
             with mock.patch("factonio.repos._run_gh", PublishGh(head=fx.sha)):
                 code, out, err = _run_cli("publish-change", "acme/sample", "feat/x", "--expected-head-sha", fx.base_sha,
@@ -1090,6 +1084,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            record_start("t-x")
             _set_repo_field("acme-svc", publish_policy="sometimes")
             with self.assertRaisesRegex(ValueError, "publish_policy"):
                 start_workstream("acme/svc", "Fix", mode="quick")
@@ -1101,7 +1096,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
         from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, publish_policy="ask")
+            _register(home, specs=("t-ask", "t-auto"), publish_policy="ask")
             _set_repo_field("acme-svc", has_required_checks=True)
             res = spawn_build_card("acme/svc", "t-ask", "Unit 1", "Do the thing")
             self.assertEqual((res["publish_policy"], res["completion_contract"]), ("ask", "local-only"))
@@ -1147,6 +1142,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
             for slug, command in expected.items():
                 with self.subTest(slug=slug):
                     _set_repo_field(slug, ci_contract="auto", has_required_checks=True)
+                    record_start(f"t-{slug}", slug)
                     built = spawn_build_card(slug, f"t-{slug}", "Unit 1", "Do it")
                     quick = start_workstream(slug, "Fix the widget", mode="quick", title=f"q {slug}")
                     for res in (built, quick):
@@ -1159,6 +1155,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
                 with self.subTest(slug=slug, policy="ask"):
                     if slug != "local-loc":
                         _set_repo_field(slug, publish_policy="ask")
+                    record_start(f"t-ask-{slug}", slug)
                     body = _get_task(spawn_build_card(slug, f"t-ask-{slug}", "Unit 1", "Do it")["task_id"]).body
                     self._assert_local_only(body, "main")
                     for command in ("glab mr create", "gh pr create", "Change Publication"):
@@ -1235,7 +1232,7 @@ class TestLocalVerifyTargetValidation(unittest.TestCase):
             self.assertTrue(ok["ok"], ok)
             self.assertEqual((ok["target_mode"], ok["branch"], ok["base_branch"]), ("local", "feat/x", "main"))
             self.assertEqual((ok["head_sha"], ok["pr_number"]), (SHA, None))
-            pr = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "change_id": 4}))
+            pr = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "change_id": 4, "head_sha": SHA}))
             self.assertEqual((pr["target_mode"], pr["pr_number"], pr["branch"]), ("pr", 4, None))
 
 
@@ -1299,7 +1296,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertEqual((ev["target_mode"], ev["branch"], ev["base_branch"], ev["head_sha"]),
                              ("local", "feat/x", "develop", SHA256))
             self.assertIsNone(ev["pr_number"])
-            self.assertIn("feat/x", row["why"])
+            self.assertEqual(row["workstream"], "t-loc")
 
     def test_pr_target_unchanged(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -1473,20 +1470,16 @@ class TestLocalTargetMetrics(unittest.TestCase):
         self.assertIsNone(_extract_local_target({"body": "- Local branch target: `x` (base=`m`, head=`abc`)"}, []))
 
     def test_panel_branch_filter_consensus_trail_and_cli(self):
-        from factonio import trail
+        from factonio import ledger, trail
         from factonio.metrics import thread_cards
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair, workstream_status
 
         with isolated_hermes_home(stores=True) as home:
             _register(home, git_repo=True)
             write_spec("t-lp")
-            pr_panel = spawn_verification_pair("acme/svc", "t-lp", 9, rigor="high", panel_models=TWO_VENDORS)
-            loc = spawn_verification_pair(
-                "acme/svc", "t-lp", branch="feat/x#12", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
-            )
-            other = spawn_verification_pair(
-                "acme/svc", "t-lp", branch="feat/other", head_sha=SHA256, rigor="high", panel_models=TWO_VENDORS,
-            )
+            pr_panel = spawn_verification_pair("acme/svc", "t-lp", 9, head_sha=SHA, rigor="high", panel_models=TWO_VENDORS)
+            loc = spawn_verification_pair("acme/svc", "t-lp", branch="feat/x#12", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS)
+            other = spawn_verification_pair("acme/svc", "t-lp", branch="feat/other", head_sha=SHA256, rigor="high", panel_models=TWO_VENDORS)
             pid = loc["panel"]["panel_id"]
             ev = evaluate_verification_panel(workstream="t-lp", branch="feat/x#12", record_trail=False)
             self.assertTrue(ev["ok"], ev)
@@ -1509,30 +1502,38 @@ class TestLocalTargetMetrics(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "branch"):
                 evaluate_verification_panel(branch="  ")
 
+            from tests._repo_fixtures import seed_check
             for lane in loc["panel"]["lanes"][:-1]:
+                seed_check("t-lp", lane["verify_code_task_id"], "pass")
                 _complete(lane["verify_code_task_id"], "pass", branch="feat/x#12", head_sha=SHA)
+            seed_check("t-lp", loc["verify_behavior_task_id"], "pass", scenarios_run=2)
             _complete(loc["verify_behavior_task_id"], "pass", scenarios_run=2)
             ev = evaluate_verification_panel(branch="feat/x#12")
-            self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["recorded"]), ("pass", True, True))
-            rows = _trail_rows("verify_panel_consensus", "t-lp")
-            self.assertEqual(len(rows), 1)
-            evidence = rows[0]["evidence"]
+            self.assertEqual((ev["consensus"], ev["merge_allowed"]), ("pass", True))
+            [round_row] = [r for r in _trail_rows("spawn_verify", "t-lp") if r["evidence"].get("panel_id") == pid]
+            evidence = round_row["evidence"]
             self.assertEqual((evidence["panel_id"], evidence["branch"], evidence["base_branch"], evidence["head_sha"]),
                              (pid, "feat/x#12", "main", SHA))
             self.assertIsNone(evidence["pr_number"])
-            self.assertEqual(rows[0]["repo_slug"], "acme-svc")
+            self.assertEqual(round_row["repo_slug"], "acme-svc")
             audit = trail.audit_trail_evidence(workstream="t-lp")
             self.assertTrue(audit["clean"], audit["findings"])
-            self.assertFalse(evaluate_verification_panel(branch="feat/x#12")["recorded"])
+            before = ledger.read("t-lp")
+            self.assertEqual(evaluate_verification_panel(branch="feat/x#12"), ev)
+            self.assertEqual(ledger.read("t-lp"), before)
 
             for lane in other["panel"]["lanes"][:-1]:
+                seed_check("t-lp", lane["verify_code_task_id"], "reject", findings=[{"rule": "bad"}])
                 _complete(lane["verify_code_task_id"], "reject", findings=["bad"])
             rej = evaluate_verification_panel(branch="feat/other")
             self.assertEqual((rej["consensus"], rej["merge_allowed"]), ("reject", False))
             # A rejected local panel is a real open escalation, never weak evidence.
             findings = trail.audit_trail_evidence(workstream="t-lp")["findings"]
             self.assertEqual([(f["kind"], f["result"]) for f in findings], [("unclosed_escalation", "reject")])
-            self.assertEqual(_trail_rows("verify_panel_consensus", "t-lp")[0]["evidence"]["branch"], "feat/other")
+            seed_check("t-lp", other["verify_behavior_task_id"], "pass", scenarios_run=2)
+            _complete(other["verify_behavior_task_id"], "pass", scenarios_run=2)
+            self.assertEqual(trail.audit_trail_evidence(workstream="t-lp")["findings"], findings)
+            self.assertEqual(rej["local_target"]["branch"], "feat/other")
 
             tools = _tools()
             props = tools["factonio_evaluate_panel"]["schema"]["parameters"]["properties"]
@@ -1545,7 +1546,8 @@ class TestLocalTargetMetrics(unittest.TestCase):
             cards = {c["id"]: c for c in thread_cards(home / "kanban.db", workstream="t-lp")["cards"]}
             card = cards[loc["verify_code_task_id"]]
             self.assertIsNone(card["pr"])
-            self.assertEqual((card["local_target"]["branch"], card["local_target"]["source"]), ("feat/x#12", "card"))
+            self.assertEqual(card["local_target"], {"repo": "acme/svc", "branch": "feat/x#12", "head_sha": SHA,
+                                                    "base_branch": "main"})
             self.assertIsNone(cards[pr_panel["verify_code_task_id"]]["local_target"])
             self.assertEqual(cards[pr_panel["verify_code_task_id"]]["pr"]["number"], 9)
 
@@ -1579,7 +1581,9 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertEqual(json.loads(text)["settings_publish_policy"], "ask")
 
     def test_pr_panel_worker_metadata_never_shadows_local_branch_panel(self):
-        from factonio.metrics import load_panel_lanes, thread_cards
+        from factonio import ledger
+        from factonio.metrics import thread_cards
+        from factonio.verification.review_record import reviews
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair
 
         with isolated_hermes_home(stores=True) as home:
@@ -1588,8 +1592,11 @@ class TestLocalTargetMetrics(unittest.TestCase):
             loc = spawn_verification_pair(
                 "acme/svc", "t-sh2", branch="feat/x", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
             )
+            from tests._repo_fixtures import seed_check
             for lane in loc["panel"]["lanes"][:-1]:
+                seed_check("t-sh2", lane["verify_code_task_id"], "pass")
                 _complete(lane["verify_code_task_id"], "pass", branch="feat/x", head_sha=SHA)
+            seed_check("t-sh2", loc["verify_behavior_task_id"], "pass", scenarios_run=1)
             _complete(loc["verify_behavior_task_id"], "pass", scenarios_run=1)
             pr = spawn_verification_pair("acme/svc", "t-sh2", 9, head_sha=SHA, rigor="high", panel_models=TWO_VENDORS)
             leaked = pr["panel"]["lanes"][0]["verify_code_task_id"]
@@ -1600,15 +1607,14 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertEqual((ev["panel_id"], ev["consensus"], ev["pr"]), (loc["panel"]["panel_id"], "pass", None))
             self.assertEqual(ev["missing_lane_ids"], [])
 
-            grouped = load_panel_lanes(home / "kanban.db", workstream="t-sh2")
-            pr_lanes = grouped[pr["panel"]["panel_id"]]
-            self.assertEqual(len(pr_lanes), 3)
-            for lane in pr_lanes:
-                self.assertEqual(lane["pr"]["number"], 9)
-                self.assertIsNone(lane["local_target"])
-            self.assertEqual(
-                set(load_panel_lanes(home / "kanban.db", workstream="t-sh2", branch="feat/x")), {loc["panel"]["panel_id"]}
-            )
+            local, hosted = reviews(ledger.read("t-sh2"))[None]
+            self.assertEqual(hosted.opened.data["panel_id"], pr["panel"]["panel_id"])
+            self.assertEqual(len(hosted.checks), 3)
+            for check in hosted.checks:
+                lane = check.vote(hosted.opened)
+                self.assertEqual((lane["pr"]["number"], lane["local_target"], lane["verdict"]), (9, None, None))
+            self.assertEqual({r.opened.data["panel_id"] for r in (local, hosted) if r.opened.data["branch"] == "feat/x"},
+                             {loc["panel"]["panel_id"]})
             card = next(c for c in thread_cards(home / "kanban.db", workstream="t-sh2")["cards"] if c["id"] == leaked)
             self.assertEqual((card["pr"]["number"], card["local_target"]), (9, None))
 
@@ -1636,8 +1642,8 @@ class TestLocalTargetMetrics(unittest.TestCase):
         from factonio.metrics import thread_cards
         from factonio.orchestrator import workstream_status
 
-        _complete(task_id, None, branch=branch, base_branch="main", head_sha=SHA,
-                  pr_title="Fix widget", pr_body="## Why\nx", repo="acme/svc")
+        complete_build(workstream, task_id, branch=branch, base_branch="main", head_sha=SHA,
+                       pr_title="Fix widget", pr_body="## Why\nx", repo="acme/svc")
         want = {"repo": "acme/svc", "branch": branch, "base_branch": "main", "head_sha": SHA, "source": "metadata",
                 "pr_title": "Fix widget", "pr_body": "## Why\nx"}
         card = next(c for c in thread_cards(home / "kanban.db", workstream=workstream)["cards"] if c["id"] == task_id)
@@ -1665,6 +1671,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home, publish_policy="ask")
+            record_start("t-stk")
             res = spawn_build_card("acme/svc", "t-stk", "Unit 2", "Next", base_branch="feat/u1",
                                             stack_parent_pr=12)
             self.assertIn("- Stack parent Change: `acme/svc#12`", _get_task(res["task_id"]).body)
@@ -1708,9 +1715,10 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home, publish_policy="ask")
+            record_start("t-hand")
             impl = spawn_build_card("acme/svc", "t-hand", "Unit", "Do it")
-            _complete(impl["task_id"], None, branch="factonio/t_1", base_branch="main", head_sha=SHA,
-                      pr_title="Add x", pr_body="## Why\nx", repo="acme/svc")
+            complete_build("t-hand", impl["task_id"], branch="factonio/t_1", base_branch="main", head_sha=SHA,
+                           pr_title="Add x", pr_body="## Why\nx", repo="acme/svc")
             card = next(c for c in thread_cards(home / "kanban.db", workstream="t-hand")["cards"] if c["id"] == impl["task_id"])
             self.assertEqual(card["local_target"], {"repo": "acme/svc", "branch": "factonio/t_1", "base_branch": "main",
                                                     "head_sha": SHA, "source": "metadata",
@@ -1731,13 +1739,14 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
 
 class TestPublishPromotionAndGateKick(unittest.TestCase):
-    """A published local branch promotes to its Change on `GET /cards` (read-only overlay, fail closed), and a
+    """A published local branch promotes to its Change in the Card projection (read-only overlay, fail closed), and a
     successful `POST /publish-change` kicks a non-blocking Merge Gate refresh without changing its response."""
 
     def _cards(self, client: Any, ws: str) -> list[dict]:
-        r = client.get(f"/api/plugins/factonio/cards?workstream={ws}")
-        self.assertEqual(r.status_code, 200, r.text)
-        return r.json()["cards"]
+        from tests.test_watchdog_metrics_api import _cards
+        r = client.post("/api/plugins/factonio/v2/refresh", json={"workstream": ws})
+        self.assertEqual(r.status_code, 202, r.text)
+        return _cards(workstream=ws)["cards"]
 
     def test_promotion_fails_closed_then_promotes_every_lane_without_writing_kanban(self):
         import hashlib
@@ -1755,20 +1764,20 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
             fx._insert_verified_local_unit(home / "kanban.db")
             mod = fx._load_plugin_api("factonio_publish_promote_matrix")
             client = fx._client(mod)
-            superseded = trail.log_decision("publish_change", workstream=fx.WS, why="x", evidence=good, result="published")
-            trail.log_decision("note", workstream=fx.WS, why="retracted", supersedes_id=superseded["id"])
+            publication(workstream=fx.WS, evidence=good, result="pending")
+            trail.log_decision("note", workstream=fx.WS, why="not proof", evidence=good)
             for over in bad:
                 ev = {k: v for k, v in {**good, **over}.items() if k != "result"}
-                trail.log_decision("publish_change", workstream=fx.WS, why="bad", evidence=ev,
+                publication(workstream=fx.WS, why="bad", evidence=ev,
                                    result=over.get("result", "published"))
             digest = hashlib.sha256((home / "kanban.db").read_bytes()).hexdigest()
             with mock.patch.object(mod._repos, "kick_gate_refresh_if_due") as kick:
                 cards = self._cards(client, fx.WS)
                 self.assertEqual([(c["pr"], c["local_target"] is not None) for c in cards], [(None, True)] * 3)
                 kick.assert_called_once_with([])
-                trail.log_decision("publish_change", workstream="", why="cli", evidence=good, result="published")
+                publication(workstream="", why="cli", evidence=good, result="published")
                 cards = self._cards(client, fx.WS)
-            self.assertEqual({(c["pr"]["number"], c["pr"]["published"], c["change"]["change_id"]) for c in cards},
+            self.assertEqual({(c["pr"]["number"], c["pr"]["published"], c["pr"]["change_id"]) for c in cards},
                              {(fx.CHANGE_ID, True, fx.CHANGE_ID)})
             self.assertTrue(all(c["local_target"]["branch"] == fx.BRANCH for c in cards))
             self.assertEqual([(t["change_id"], t["head_sha"], t["merged"]) for t in kick.call_args.args[0]],
@@ -1778,30 +1787,19 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
     @staticmethod
     def _insert_round(db_path: Path, tag: str, sha: str, branch: str, offset: int) -> None:
         """A second done local Build at ``(branch, sha)`` plus passing Code / Behavior lanes stamped on that head."""
-        from hermes_cli.kanban_db_connect import connect_closing
+        from tests.test_merged_pr_unit_settlement import _insert_cards
         from tests import test_publish_promote_and_trail_path_scrub as fx
+        from tests._repo_fixtures import record_board
 
-        stamp = (f"- Repository: `{fx.REPO}`\n- Local branch target: `{branch}` (base=`main`, head=`{sha}`)\n"
-                 "- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n")
-        rows = [(f"t_{tag}_build", "build", "", {"repo": fx.REPO, "branch": branch, "base_branch": "main",
-                                                  "head_sha": sha}),
-                (f"t_{tag}_code", "verify-code", f"## Factonio Code Check Card\n{stamp}", {"verdict": "pass"}),
-                (f"t_{tag}_beh", "verify-behavior", f"## Factonio Behavior Check Card\n{stamp}", {"verdict": "pass"})]
-        base = time.time() - 1000 + offset
-        with connect_closing(db_path=db_path) as conn:
-            for i, (tid, skill, body, meta) in enumerate(rows):
-                conn.execute(
-                    "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at,"
-                    " started_at, completed_at, body) VALUES (?, ?, 'factonio', 'done', ?, ?, ?, ?, ?, ?, ?)",
-                    (tid, f"[{skill}] {branch}", fx.WS, fx.SESSION, json.dumps([f"factonio:{skill}"]), base + i,
-                     base + i, base + i + 5, body))
-                conn.execute(
-                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
-                    " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
-                    (tid, base + i, base + i + 5, json.dumps(meta)))
-                if i:
-                    conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (rows[0][0], tid))
-            conn.commit()
+        build, code, behavior = (f"t_{tag}_{suffix}" for suffix in ("build", "code", "beh"))
+        target = dict(repo=fx.REPO, branch=branch, base_branch="main", head_sha=sha)
+        unit = "other" if branch != fx.BRANCH else None
+        rows = [dict(id=cid, title=f"[{skill}] {branch}", skill=f"factonio:{skill}", status="done", offset=offset+i,
+                     body=f"- Unit: `{unit}`\n" if unit else "", meta=target if i == 0 else {"verdict": "pass"})
+                for i, (cid, skill) in enumerate(((build, "build"), (code, "verify-code"), (behavior, "verify-behavior")))]
+        _insert_cards(db_path, fx.WS, rows, links=[(build, code), (build, behavior)])
+        record_board(db_path, fx.WS, fx.REPO, starts={code: dict(cards={"code": code, "behavior": behavior},
+                     unit=unit, head=sha, branch=branch, build=build, verdicts={"code": "pass", "behavior": "pass"})})
 
     def test_only_the_newest_verified_round_of_a_branch_asks_to_publish(self):
         from factonio import trail
@@ -1810,13 +1808,17 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
         def publish(sha: str, branch: str = fx.BRANCH, workstream: str = fx.WS) -> dict:
             ev = {"repo": fx.REPO, "branch": branch, "base_branch": "main", "head_sha": sha, "change_id": fx.CHANGE_ID,
                   "url": f"https://github.com/{fx.REPO}/pull/{fx.CHANGE_ID}"}
-            return trail.log_decision("publish_change", workstream=workstream, why="p", evidence=ev, result="published")
+            return publication(workstream=workstream, why="p", evidence=ev, result="published")
 
         def view(client: Any) -> tuple[dict[str, Any], Any, list[tuple[str, str]]]:
             # A live refresh of this fictional Change could settle as unavailable before the Workstreams read.
             with mock.patch("factonio.repos.kick_gate_refresh_if_due", return_value=None):
                 cards = {c["id"]: c for c in self._cards(client, fx.WS)}
             units, badge = fx._units(client)
+            if len(units) == 2 and cards["t_r2_build"]["local_target"]["branch"] == fx.BRANCH:
+                # Publishing one head separates the old pass for display, not for landing or completion.
+                self.assertNotIn(units[1]["state"], ("done", "countersigned", "human"))
+                self.assertFalse(units[1]["is_complete"])
             return cards, badge, [(u["key"], u["badge"]) for u in units]
 
         new = "e" * 40
@@ -1827,8 +1829,9 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
             self._insert_round(home / "kanban.db", "r2", new, fx.BRANCH, 100)
             client = fx._client(fx._load_plugin_api("factonio_publish_newest_round"))
             self.assertEqual(view(client)[1:], ("Ready to publish", [(f"local:{fx.BRANCH}", "Ready to publish")]))
-            old = publish(fx.SHA)
-            trail.log_decision("note", workstream=fx.WS, why="retracted", supersedes_id=old["id"])
+            publication(workstream=fx.WS, result="refused", evidence={"head_sha": fx.SHA, "branch": fx.BRANCH,
+                                                                     "change_id": fx.CHANGE_ID, "repo": fx.REPO})
+            trail.log_decision("note", workstream=fx.WS, why="not proof")
             publish(new, workstream="")
             cards, badge, units = view(client)
             self.assertEqual({cid: (c["pr"] or {}).get("number") for cid, c in cards.items()}, {
@@ -1864,16 +1867,15 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             fx._register(home)
+            fx._insert_verified_local_unit(home / "kanban.db")
             mod = fx._load_plugin_api("factonio_publish_route_kick")
             client = fx._client(mod)
             body = {"repo": fx.REPO, "branch": fx.BRANCH, "expected_head_sha": fx.SHA, "title": "t", "confirmed": True}
-            status = {"verified": True, "mode": "standard", "base_branch": "main"}
             ok = {"ok": True, "published": True, "change_id": fx.CHANGE_ID, "head_sha": fx.SHA, "url": "u"}
             cases = [(ok, None, 1), (ok, RuntimeError("boom"), 1), ({**ok, "change_id": "7"}, None, 0),
                      ({**ok, "change_id": True}, None, 0), ({**ok, "published": False}, None, 0)]
             for res, err, calls in cases:
                 with self.subTest(res=res, err=err), \
-                        mock.patch.object(mod._metrics, "local_branch_verification_status", return_value=status), \
                         mock.patch.object(mod._repos, "publish_pr", return_value=dict(res)), \
                         mock.patch.object(mod._repos, "kick_gate_refresh_if_due", side_effect=err) as kick:
                     r = client.post("/api/plugins/factonio/publish-change", json=body)
@@ -1907,11 +1909,12 @@ class TestPublishKeepsThePushedBranch(unittest.TestCase):
             if seed:
                 _git(fx.local, "push", "-q", "origin", f"{getattr(fx, seed)}:refs/heads/feat/x")
             create = mock.Mock(side_effect=gh or (lambda args, **_k: subprocess.CompletedProcess(args, 1, "", stderr)))
-            with mock.patch.object(repos, "_run_gh", create), patch or contextlib.nullcontext(), \
+            with mock.patch.object(repos, "_run_gh", lambda args, **kw: subprocess.CompletedProcess(args, 0, "[]", "")
+                                   if args[:2] == ["pr", "list"] else create(args, **kw)), patch or contextlib.nullcontext(), \
                     mock.patch.object(repos, "_run_git", wraps=repos._run_git) as git:
                 res = repos.publish_pr("acme/sample", "feat/x", expected_head_sha=fx.sha, title="T", workstream="t-pub")
             pushes = [c.args[0] for c in git.call_args_list if c.args[0][0] == "push"]
-            self.assertEqual(pushes, [["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"]])
+            self.assertEqual(pushes, [] if seed == "sha" else [["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"]])
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
             (row,) = _publish_rows()
             self.assertEqual([res[k] for k in ("ok", "refused", "check", "pushed", "created", "published")],
@@ -1929,8 +1932,8 @@ class TestPublishKeepsThePushedBranch(unittest.TestCase):
         noise = "HTTP 403: Resource not accessible token=ghp_s3cret /home/me/.config (https://api.github.com/graphql)"
         for seed in (None, "base_sha", "sha"):
             with self.subTest(seed=seed):
-                self.assertEqual(self._attempt(seed=seed, stderr=noise)[0],
-                                 "Kept origin/feat/x. GitHub denied permission to open a pull request on acme/sample.")
+                self.assertEqual(self._attempt(seed=seed, stderr=noise),
+                                 ("Kept origin/feat/x. GitHub denied permission to open a pull request on acme/sample.", 1))
 
     def test_a_call_that_never_returned_a_result_keeps_the_branch(self):
         from factonio import repos
@@ -1984,7 +1987,9 @@ class TestPublishMissingBase(unittest.TestCase):
                 self.assertIs(result[key], False)
             self.assertIn("redesign", result["error"])
             self.assertIn("acme/sample", result["error"])
-            rows = [r for r in trail.query_decisions(workstream="t-pub") if r["decision"] == "publish_change"]
+            rows = _trail_rows("publish_change", "t-pub")
+            self.assertEqual([r["id"] for r in trail.query_decisions(workstream="t-pub")
+                              if r["decision"] == "publish_change"], [rows[0]["id"]])
             self.assertEqual([r["result"] for r in rows], ["refused"])
             self.assertEqual(rows[0]["evidence"]["gate"], {
                 "check": "base_missing", "pushed": False, "created": False, "published": False,

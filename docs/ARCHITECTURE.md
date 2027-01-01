@@ -63,11 +63,19 @@ flowchart TB
 
 | Container | Process boundary | Responsibility |
 | --- | --- | --- |
-| Plugin Runtime ([src/factonio/__init__.py](../src/factonio/__init__.py) behind the thin root [__init__.py](../__init__.py) shim, [agent_tools.py](../src/factonio/entrypoints/agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog, summary drain and [Retry continuation](#first-action-of-a-retry-decision); Verify runs that outlast their `factonio_spawn_verify` call (`orchestrator/verify_runs.py`: one thread each, in-memory handles only, read by `factonio_status`); the Workstream pause gate (`orchestrator/pause.py`, installed into `store_kanban.create_workstream_task`, the single Card creation point; no hook reads pause state), its forge gates (`repos/pause_gate.py`, called first by publish, land and restack, which refuse while paused or when pause state is unknown) and the paused-worker push guard in `pre_tool_call`; the Workstream closure board gate (`pause_actions.require_archive_board`, shared by Archive, Close with Archive and manual Done; registered through `foundation/host_bindings.py` because `repos` cannot import `orchestrator`, and called by `repos/close_archive.py`, for Archive once Cards match and for `close-change --archive-workstream` once the Workstream is resolved, before the forge is contacted, since a closed Change or deleted branch cannot be rolled back; called directly by `orchestrator/workstream_done.py` before a stored key can replay, and rechecked in the write transaction): before any Card, hold, cleanup, forge or successful Trail change it compares the real path of the one `kanban.db` the operation uses throughout with the board the Trail records for the Workstream (newest pause or resume, else its origin), and refuses another board (`other_board`) or an unreadable Trail (`state_unknown`); a healthy Trail that names no board allows all three, and so does a pause on the owning board; a Change-only close has no board gate; `pre_tool_call` approval gate for publish and merge, Define handoff gate and Verify handoff gate (a Code Check / Behavior Check Verdict must be a complete report and a Retry Build must report `corrections` for its mandatory findings: `agent_tools_verify_handoff.py`, rules in `verification/findings_ledger.py` and `verification/review_correction.py`) on `kanban_complete` and Define role-drift guard on every Define Card tool call but `kanban_block`, over the Card's own worktree and its 1,800-second primary-output deadline (`orchestrator/define_guardrails.py`), and the `kanban_block` needs-input handoff check (`agent_tools_intervention.py`); the Retry limit (`orchestrator/retry_limit.py` over the pure `verification/retry_assessment.py`; when only advisories are open, `orchestrator/gate_retry.py` reads the Merge Gate of the Unit's own Change once and `repos/gate_rules.py` `repair_state` decides whether it needs a repair): a refused Build spawns one read-only `assess` Card, whose `kanban_complete` is gated on a valid outcome, and the owner's reserved `retry_limit_decision` is written only by the Desktop Inbox (the dashboard's `POST /retry-decision`, which then wakes the driving session through `orchestrator/retry_wake.py`; a wake is a courtesy, the work starts as [below](#first-action-of-a-retry-decision)), `hermes factonio retry-decision` or the always-approval-gated `factonio_record_retry_decision` (`agent_tools_retry.py`), and `factonio_spawn_amendment` spawns the Define amendment Card that decision (or an open non-code finding) calls for, whose `kanban_complete` the Define handoff gate refuses with `promise_changed` when a digest-stamped promise changed, unless the owner's reserved `promise_approval` (`retry-decision --approve-promise` or Desktop) binds to that Card; the owner's sidebar Design decision (`POST /trail/decisions`, `orchestrator/design_decision.py` over the pure `metrics/design_decision.py`) is recorded once per Workstream and Design Card and wakes the Workstream's starting session through the same seam; the import publishes every registration but loads no domain package: the `repos`, `harness`, `orchestrator`, `metrics`, `trail` and `summaries` facades resolve their names on first access ([lazy_exports.py](../src/factonio/foundation/lazy_exports.py)), callbacks import what they need when they run, and a gate that cannot import its rules refuses (`tests/test_plugin_first_use.py`; paired cold timings: `tools/bench_discovery.py`); on a non-POSIX host it registers only an explanatory CLI that exits 1 |
-| Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh; `POST /workstreams/{ws}/done` records the owner's confirmed manual Done and `POST /workstreams/{ws}/pause` / `/resume` run the owner's pause and resume (`dashboard/control_actions.py`, `409` with `blocked_by` when refused); the owner's Plan, Promise and Merge-only decisions (`dashboard/owner_gates.py`, a mounted sub-router); additive `/v2/*` read-model routes are thin shells over [projections/](../src/factonio/projections/__init__.py) (see below) |
+| Plugin Runtime ([src/factonio/__init__.py](../src/factonio/__init__.py) behind the thin root [__init__.py](../__init__.py) shim, [agent_tools.py](../src/factonio/entrypoints/agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog, summary drain and [owner actions](#direct-owner-decisions-in-desktop); Verify runs that outlast their `factonio_spawn_verify` call (`orchestrator/verify_runs.py`: one thread each, in-memory handles only, read by `factonio_status`); the Workstream pause gate (`orchestrator/pause.py`, installed into `store_kanban.create_workstream_task`, the single Card creation point; no hook reads pause state), its forge gates (`repos/pause_gate.py`, called first by publish, land and restack, which refuse while paused or when pause state is unknown) and the paused-worker push guard in `pre_tool_call`; the Workstream closure board gate (`pause_actions.require_archive_board`, shared by Archive, Close with Archive and manual Done; registered through `foundation/host_bindings.py` because `repos` cannot import `orchestrator`, and called by `repos/close_archive.py`, for Archive once Cards match and for `close-change --archive-workstream` once the Workstream is resolved, before the forge is contacted, since a closed Change or deleted branch cannot be rolled back; called directly by `orchestrator/workstream_done.py` before a stored key can replay, and rechecked in the write transaction): before any Card, hold, cleanup, forge or successful Trail change it compares the real path of the one `kanban.db` the operation uses throughout with the board the Trail records for the Workstream (newest pause or resume, else its origin), and refuses another board (`other_board`) or an unreadable Trail (`state_unknown`); a healthy Trail that names no board allows all three, and so does a pause on the owning board; a Change-only close has no board gate; `pre_tool_call` approval gate for publish and merge, Define handoff gate and Verify handoff gate (a Code Check / Behavior Check Verdict must be a complete report and a Retry Build must report `corrections` for its mandatory findings: `agent_tools_verify_handoff.py`, rules in `verification/findings_ledger.py` and `verification/review_correction.py`) on `kanban_complete` and Define role-drift guard on every Define Card tool call but `kanban_block`, over the Card's own worktree and its 1,800-second primary-output deadline (`orchestrator/define_guardrails.py`), and the `kanban_block` needs-input handoff check (`agent_tools_intervention.py`); the Retry limit (`orchestrator/retry_limit.py` over the pure `verification/retry_assessment.py`; when only advisories are open, `orchestrator/gate_retry.py` reads the Merge Gate of the Unit's own Change once and `repos/gate_rules.py` `repair_state` decides whether it needs a repair): a refused Build spawns one read-only `assess` Card, whose `kanban_complete` is gated on a valid outcome, and Factonio asks the owner on the [decision path](#direct-owner-decisions-in-desktop). A digest-stamped amendment cannot hand off a changed promise without approval for exactly that change; plans and designs use the same path (`POST /v2/decide`, `orchestrator/decisions.py`): approval tells the starting session and a request for changes starts one revision Card with the owner's note; the import publishes every registration but loads no domain package: the `repos`, `harness`, `orchestrator`, `metrics`, `trail` and `summaries` facades resolve their names on first access ([lazy_exports.py](../src/factonio/foundation/lazy_exports.py)), callbacks import what they need when they run, and a gate that cannot import its rules refuses (`tests/test_plugin_first_use.py`; paired cold timings: `tools/bench_discovery.py`); on a non-POSIX host it registers only an explanatory CLI that exits 1 |
+| Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `POST /v2/refresh` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh; `POST /workstreams/{ws}/done` records the owner's confirmed manual Done and `POST /workstreams/{ws}/pause` / `/resume` run the owner's pause and resume (`dashboard/control_actions.py`, `409` with `blocked_by` when refused); owner answers (`POST /v2/decide` in `dashboard/owner_gates.py`, a mounted sub-router); additive `/v2/*` read-model routes are thin shells over [projections/](../src/factonio/projections/__init__.py) (see below) |
 | Desktop UI ([src/desktop/index.tsx](../src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Thin Presentation Adapter over the `GET /status` + `/v2` projections of `dashboard/plugin_api.py`: zero-build bundle on public `@hermes/plugin-sdk` surfaces; one long-poll change feed, server-served `ActionV2` mutations; never renders HTML, never mirrors domain logic |
-| Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `countersign`, `retry-decision` (the owner's Retry-limit decision), `plan review` (the owner reads the current Define result, `orchestrator/plan_review.py` over the Pure Core `verification/plan_review.py`; with `--choice` the owner approves it, holds it or returns it to Define, `orchestrator/plan_choice.py` and `orchestrator/plan_revision.py`, and every new Design and Build passes `orchestrator/plan_checkpoint.py` (a Build also `orchestrator/plan_design.py`) under the board's spawn lock and `plan_approval_lock`), `plan policy --set` (`repos/plan_policy.py`) and `done` (manual Workstream Done, both refused inside a worker) |
-| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; a worker-only prompt section ([worker_execution.py](../src/factonio/foundation/worker_execution.py)) says how to get reliable evidence and names [report_field.py](../tools/report_field.py), which reads one field of a complete JSON report from stdin; a Define Card names [define_outcomes.py](../tools/define_outcomes.py) of the installed plugin, which generates `acceptance.md` from `spec.md` by the same pure decision ([define_outputs.py](../src/factonio/verification/define_outputs.py)) the Define handoff gate and the plan review compare the pair with; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db`; at registration it copies the installed package into memory ([agent_tools_revision.py](../src/factonio/entrypoints/agent_tools_revision.py)) and every later Factonio import of the run reads that copy, so an installation updated in place reaches only new workers; when the copy cannot be taken, further imports are refused and the gates fail closed |
+| Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `questions`, `decide`, `plan review` (the owner reads the current Define result, `orchestrator/plan_review.py` over the Pure Core `verification/plan_review.py`; with `decide` the owner approves it, holds it or returns it to Define, `orchestrator/decisions.py` and `orchestrator/plan_revision.py`, and every new Design and Build passes `orchestrator/plan_checkpoint.py` (a Build also `orchestrator/plan_design.py`) under the board's spawn lock and `plan_approval_lock`), `plan policy --set` (`repos/plan_policy.py`) and `done` (manual Workstream Done, both refused inside a worker) |
+| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; a worker-only prompt section ([worker_execution.py](../src/factonio/foundation/worker_execution.py)) says how to get reliable evidence and names [report_field.py](../tools/report_field.py), which reads one field of a complete JSON report from stdin; a Define Card names [define_outcomes.py](../tools/define_outcomes.py) of the installed plugin, which validates `definition.json` with the handoff decoder; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db`; at registration it copies the installed package into memory ([agent_tools_revision.py](../src/factonio/entrypoints/agent_tools_revision.py)) and every later Factonio import of the run reads that copy, so an installation updated in place reaches only new workers; when the copy cannot be taken, further imports are refused and the gates fail closed |
+
+### Change of record
+
+The owner switches offline in the CLI, not through the running Desktop whose decision store is being replaced.
+The ledger lock excludes readers and writers while a tested backup and a fresh ledger are prepared. Moving the old
+`trail.db` into its archive publishes the switch. Until then normal operations refuse. The first owner decision
+contains where each board stood, repository policies and command approvals. Every connection to a board sees only the
+Cards created after that point. Hermes keeps the original Cards. No old history is imported.
 
 ### One owner for each decision
 
@@ -94,8 +102,17 @@ model judgment never supply or change a decision. Refuse an unknown fact and nam
 `definition.json` declares each criterion's ID, kind, outcome and scope and each Unit's direct dependencies. It is accepted or
 refused whole, only `decode.py` builds its records, and `spec.md`, `acceptance.md` and the contract of one Unit are views that
 nothing reads back. `TestBoundary` in [tests/test_definition_format.py](../tests/test_definition_format.py) enforces the
-imports and the one constructor. Only the offline author commands use it so far. Cards, handoffs and plan reviews still read
-the Markdown pair of [define_outputs.py](../src/factonio/verification/define_outputs.py).
+imports and the one constructor. Define checks the definition and its lineage at handoff, records the submission
+and publishes the generated views. [The ledger](../src/factonio/ledger/plans.py) selects the newest request, its latest submission
+and its adoption. Readers check the retained documents against their recorded fingerprints.
+
+A built-in review is a record too. [review_record.py](../src/factonio/verification/review_record.py) (Pure Core) is the one
+rule that reads it. A round starts with its Cards, commit, base and plan version in one append. Each reviewer's handoff adds
+the verdict before its Card completes, and nothing changes it afterwards. Cards, runs and Trail rows never supply a verdict.
+The newest round of a Unit governs, as long as the plan in force promises that Unit the same.
+[round_scope.py](../src/factonio/repos/round_scope.py) finds the rounds that a publication or landing depends on. Every Unit
+that was built into a Change needs its own pass or the owner's acceptance, and a review by another Workstream never stands in
+for it. Specialist reviewers still report through their Cards and the Trail.
 
 Evidence can change between a check and the write that relies on it. Ask the same rule again at the write, with the facts as
 they are then. An earlier answer can explain or offer an action, but it cannot authorize a write on changed facts.
@@ -144,40 +161,10 @@ that started the server, not the gateway's own environment, which gains agent se
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
 
-The same Dashboard page and caller rules record the owner's dismissal of one rejected round and its undo.
-[projections/rejection_dismissal.py](../src/factonio/projections/rejection_dismissal.py) (pure) decides, after every
-retirement, whether a rejection is dismissed and which choice is open, for the `/v2` reads and for
-`POST /v2/inbox/{item_id}/rejection` alike. That write re-reads the Inbox under the Trail write lock and appends one
-reserved row ([trail/rejection_dismissals.py](../src/factonio/trail/rejection_dismissals.py)). The rows move the owner's
-prompt only. No gate reads them.
-
-A Workstream may deliver through an integration branch on the owner's fork. Its newest governing Trail row
-([trail/integration.py](../src/factonio/trail/integration.py)) is the start entry or an owner's reserved
-`integration_binding` row, and [verification/delivery_target.py](../src/factonio/verification/delivery_target.py) (pure)
-decides what it means. An `integration_sighting` row binds nothing: it keeps that the fork had the branch. An
-`integration_lookup` row precedes the lookup that may see it, and without an answer of the same `lookup_id` it counts as a
-sighting. A reserved `publish_intent` row precedes the writes to the fork, and another one the request for the Change. The
-`publish_change` row with their `attempt_id` is the outcome.
-[`repos/land_fork.py`](../src/factonio/repos/land_fork.py) gates and lands a published Unit there. Its `land_change` row names the
-fork, and it settles the Unit by its local branch (`landed_as`), because a Change number of the fork can equal one upstream.
-Gate snapshots add the fork to their key for the same reason.
-The same two modules deliver the combined release: one upstream Change from the fork's integration branch, with nothing
-pushed. [`repos/bound_proof.py`](../src/factonio/repos/bound_proof.py) reads its proof. The combined local round counts only
-through the `publish_change` row that opened the Change, and any later round of the Change replaces it.
-[orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
-changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
-[`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) only ever creates the local branch, under
-Git's own locks. When the Trail row was not committed, it takes back what was just created for it, a quick start's seed
-branch too, only while the branch's reflog still holds nothing but that one creation. It never moves an existing branch
-and never writes to a remote. A binding that cannot be established blocks
-Build and delivery. Every publish, landing, restack and base-only update judges the binding again under the locks a change
-takes, board then registry, and holds them through its forge calls ([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).
-
-Verify of such a Workstream is one of two local stages ([`repos/verify_stage.py`](../src/factonio/repos/verify_stage.py)): a Unit
-branch against the local integration branch, or that branch against the default branch at the live upstream tip. Any other
-pair of branches is refused. Each round and its Mechanical Verification receipt record the stage, base commit and binding
-decision they proved, and a local landing counts a round only while all three are still current. Both stages keep the
-Repository's rigor. Only the Unit stage owes no specialist review.
+[orchestrator/review_questions.py](../src/factonio/orchestrator/review_questions.py) asks about rejected and
+inconclusive rounds at completion and recovers missed questions on the dispatcher's turn. A later choice points to
+the earlier answer. [ledger/reviews.py](../src/factonio/ledger/reviews.py) folds the answers. Publication and landing
+match the exact governing round, head, base and failures. Only the built-in acceptance follows a publication link.
 
 ### Direct owner decisions in Desktop
 
@@ -186,39 +173,29 @@ documents an exception ([the product rule](PRODUCT.md#goals)). Retry-limit decis
 decisions use it. It is separate from the decision-host protocol above, whose `decision_support` report neither enables nor
 disables it: the host authenticates the plugin route, and the server refuses a worker before it reads the body.
 
-[dashboard/owner_gates.py](../dashboard/owner_gates.py) mounts `POST /v2/plan-decision`, `/v2/promise-approval` and
-`/v2/merge-only-limit`. A body is exactly the served pins, the declared inputs and `confirmed: true`. The CLI and Desktop
-each prove the owner in their own way, then share one locked write per gate, recorded as actor `cli` or `human`:
+For orchestrator questions, `factonio_ask_owner` stores the terms and asking session. Desktop's confirmed
+`POST /v2/decide` and the owner's typed CLI `decide` share `orchestrator/decisions.py`. One ledger append records
+both the choice and its notification request. `orchestrator/actions.py` checks the outstanding request and pause
+under the board lock, sends outside the ledger transaction and settles on host acceptance. The dispatcher retries
+unsettled notices. This is at-least-once messaging, not authority to repeat work. Inbox and Trail read the ledger.
+The change feed fingerprints its latest event.
 
-| Gate | Served from | Shared write |
-| --- | --- | --- |
-| Plan | [plan_source.py](../src/factonio/projections/plan_source.py), [plan_pins.py](../src/factonio/verification/plan_pins.py) | `plan_choice.commit_choice`, then `plan_revision.deliver_recorded` |
-| Promise | [promise_wait.py](../src/factonio/verification/promise_wait.py) | `retry_limit.record_promise_approval` |
-| Merge-only | `verification/merge_only.py` `open_questions` | `orchestrator/merge_only.py` `_commit_choice` |
+Plan and Design questions bind the producing Card, run and exact files. An approval notifies the driving session.
+A request for changes starts one revision Card keyed by the action and reports the result to that session.
+Worker questions and merge-only requests use the same path. The dispatcher recovers missed questions from the board and Trail.
 
-`POST /retry-decision` has two strict bodies. Without `terms_digest` it keeps its one `why`, which in a `quick` Workstream is
-also the direction. With it, the decision is *reviewed*:
+For a repair question, the Card and its newest run identify the handoff.
 [promise_wait.py](../src/factonio/verification/promise_wait.py) `retry_terms` (pure) digests what the choice rests on:
 the assessed run and Build, the delivered Change and head, the round's built-in reviews, budget, mode and `spec.md`. It also
 digests every Trail row that states the Change's base (`BASE_DECISIONS`), so a recorded move retires the terms. Evidence of the round that names another target makes the terms unprovable.
 Specialist rulings are not part of them: they keep their own gate and no Retry choice accepts one.
-`retry_review.record_reviewed_decision` reads all of it again in the append transaction. The row keeps the owner's reason in
-`why` and the direction in `evidence.instructions`, and only the latter reaches the amendment or the quick Build.
-[foundation/retry_decision.py](../src/factonio/foundation/retry_decision.py) owns that stored shape (schema 2). A process that
-predates it sees no valid decision and waits, so it cannot take a reason for a direction. A damaged schema-2 row authorizes
-nothing. The Build and the served Unit both read the run the decision pins, never a later one.
 
-[owner_gate_reads.py](../src/factonio/projections/owner_gate_reads.py) reads the facts in the `/v2` snapshot and
-[owner_gates.py](../src/factonio/projections/owner_gates.py) (pure) turns them into actions. A served action is never a permission.
+[ledger.py](../src/factonio/projections/ledger.py) overlays questions on the `/v2` snapshot and
+[inbox.py](../src/factonio/projections/inbox.py) turns them into actions. A served action is never a permission.
 
-To add a decision:
-
-1. Put its rule and its pins in `verification/`: every identity the owner reviews, in full.
-2. Give it one write in `orchestrator/` that reads the pins again under the locks, and in the append transaction. A repeat returns the original.
-3. Serve it: an `ActionV2` builder in `actions.py`, one waiting item in `inbox.py`, the same action on the Workstream or Unit, its count, its taxonomy entry and everything it reads in the memo key.
-4. Add the literal route, its strict models, its capability and the Harness route inventory. Regenerate the TypeScript types.
-5. Render it with `ActionControl` in the Inbox, Sidebar and Inspector. TypeScript decides nothing.
-6. Test the mounted route: a worker with a malformed body, stale pins, a replay, a concurrent repeat, and the CLI before and after Desktop (`tests/test_v2_owner_gates.py`). Test each surface (`v2-owner-gates.test.tsx`) and look at it in a capture scene (`?scene=direct-gates`).
+To add a decision, give `_KINDS` in [decisions.py](../src/factonio/orchestrator/decisions.py) its terms and
+admission check. Use the existing question views, owner confirmation and `decide` write. If it starts work, register
+its action with the runner. Test stale terms, an unavailable read, replay after interruption and the session receipt.
 
 ### Specialist reruns
 
@@ -243,45 +220,16 @@ the one admission above, which proves them again, live.
 
 ### First action of a Retry decision
 
-Both recorders (`retry_limit.record_retry_decision` and `retry_review.record_reviewed_decision`) commit a `retry_limit_decision`
-together with one `retry_continuations` row. Its immutable pins are the evidence the owner decided on. The assessment, its Build,
-the round and the round's reports must name one delivery, by the proof a reviewed decision needs (`promise_wait.retry_terms`).
-After merge-only Builds, the repair Build gives the scope and the newest reviewed head is the delivery. A decision whose proof is
-missing or contradicted, or whose Specification cannot be read as text, starts nothing, by hand either, and no later repair
-completes it. Hermes's public `on_kanban_dispatch_tick` runs one indexed lookup, and only a due row starts the board's one drain
-thread ([orchestrator/retry_continuation.py](../src/factonio/orchestrator/retry_continuation.py)), never in a worker.
+[repair_questions.py](../src/factonio/orchestrator/repair_questions.py) reads the assessment after completion or the
+changed promise when Define blocks. The Workstream's starting session is the asker. The owner sees the reasons,
+recommendation and consequences before choosing, and can add a note to any answer. The choice and action request
+commit together. [retry_assessment.py](../src/factonio/verification/retry_assessment.py) reads these events to
+apply the Unit's allowance or check that the amendment still proposes exactly the approved Goals and Non-goals.
 
-[retry_pins.py](../src/factonio/orchestrator/retry_pins.py) keeps two questions apart for the drain, a request by hand, a replayed
-key and a later Build, under the same locks. The rules are those of
-[verification/retry_wake_notice.py](../src/factonio/verification/retry_wake_notice.py) (Pure Core).
-
-- **What was started?** `settled_action` reads one exact first action, proven absence or a conflict. The Card commits in one board
-  transaction with a comment on the assessment Card that names it. A rollback leaves neither, and a deleted Card leaves the
-  comment, so only an attempt without that comment may be made again. The Trail's record of an attempt proves no commit. A Card
-  whose text or recorded admission does not prove the decision, delivery, scope and obligations is a conflict.
-- **May it start now?** `admit_first_action` allows the first action only after proven absence and on unchanged evidence, and a
-  later Build only after the proven first action of a decision that allows several. A decision recorded before schedules existed
-  keeps the manual rules. A reviewed decision outlives a later run of its assessment, for a request by hand only.
-
-The last step of the Card's board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. The Repository
-registration and the settings stay locked from before that transaction until it ends, in the order spawn lock, plan lock,
-settings, registry, board. The fence reads every pin again and then, last, the live delivery. A change rolls the Card back, and so
-does a Trail row, setting or Specification written during that last read. What was observed is stored on the schedule row
-(`admitted`) before the Card commits. Board writes wait for its one read of the forge
-(`forge.inspect_forge_change_identity`), which is stopped after 10 seconds. The Build's branch is created at the reviewed commit,
-also for a hosted Change. Git, the forge and the board share no transaction, so either can still move between that read and the
-commit. The Card then stays on the reviewed delivery, and its first check reports the `drift`, unless a worker already ran.
-
-A stale, unproven or conflicting outcome ends the automatic start. A first action by hand is still observed after it, without
-credit. A hold counts only when every other check would have let the action start. Each changed outcome is one reserved
-`retry_continuation` row on the assessment Card, and the first that meets the target counts. `hermes factonio trail --json` adds
-the schedule's `current_check`. Only the check that holds the claim starts work or settles the row.
-
-An assessment Card is decided once. `retry_decision.governing_rows` ends an unproven decision, and an unpinned (schema 1) one
-whose assessment ran again, for the guards and the read model alike. No older decision or raised budget stands in for it. Both
-name the way on: archive the Card, then request the Build again. An archived Build is completed work, so it stays archived: the
-refusal names it and the missing evidence. The PM reconciles the delivery it already made, before a new assessment can be
-eligible and the owner can decide again. Neither starts by itself.
+[actions.py](../src/factonio/orchestrator/actions.py) looks up the action key before creating a Build or amendment.
+A promise answer comments on the same Card and releases that block. A pause holds work. A failed read establishes
+nothing. Changed facts at confirmation withdraw the question. Changed facts before creation refuse the action.
+When another choice is possible, the owner sees the new terms. A separate session notification reports the result.
 
 ### Merge-only builds
 
@@ -289,11 +237,10 @@ eligible and the owner can decide again. Neither starts by itself.
 because Hermes and provider APIs drop or reject top-level schema alternatives, so each tool's schema states its own required fields.
 [verification/merge_only.py](../src/factonio/verification/merge_only.py) (Pure Core) owns the closed request, the cap of 2 per
 Change, the owner grant, the Retry exemption and the fresh-Verify rule.
-[orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) admits one: `store_kanban.board_txn` holds the
-Card in Hermes's own `kanban.db` transaction while the reserved `spawn_build` row commits to the separate Decision Trail, so a
-failed append leaves no Card. The count is checked again inside the Trail's write transaction, so boards cannot race.
-Past the cap, one reserved `merge_only_request` asks the owner. `hermes factonio merge-only-limit` or Desktop records the one
-`merge_only_choice` through the owner boundaries above, and the admission that uses a grant names it.
+[orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) uses `build_delivery.deliver` to create the
+Card on the board and checks the ledger for the recorded attempt before confirming the Build.
+Past the cap, a reserved `merge_only_request` makes a `merge_only` question due. The owner answers through `decide`.
+A grant starts nothing. The next matching admission names that ledger decision and consumes it.
 Retry accounting reads Cards through `merge_only.repair_cards`, which drops only Cards the Decision Trail admitted.
 [merge_freshness.py](../src/factonio/repos/merge_freshness.py) gives the Verify gate the facts to refuse a round from
 before the admission. It judges the round that `round_scope` selected and never selects one itself. Verify reuse
@@ -304,27 +251,35 @@ before the admission. It judges the round that `round_scope` selected and never 
 | Store | Location | Writer | Readers |
 | --- | --- | --- | --- |
 | `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](../src/factonio/foundation/store_kanban.py), or a `query_only` snapshot (`projections/watermark.py`) |
-| `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](../src/factonio/trail/store.py), append-only (a parent's `land_change` may append one absorbed `land_change` per proven stacked child, linked by `parent_land_decision_id`); only the schedule and `admitted` columns of `retry_continuations` ([trail/retry_continuations.py](../src/factonio/trail/retry_continuations.py)) are updated | CLI, Dashboard, Orchestrator |
+| `ledger.db` (event ledger) | `<root HERMES_HOME>/plugin-data/factonio/` | Only [ledger/](../src/factonio/ledger/__init__.py) opens the store. A rule reads its stream and appends under one `BEGIN IMMEDIATE`. `ledger.lock` remembers first use and protects every open connection against replacement. Checked online backups live in `backups/`; restore keeps the prior file and atomically replaces it. | Doctor checks readability. Owner questions, publication and landing use the ledger. The CLI, Dashboard and Orchestrator read the [Decision Trail](../src/factonio/trail/decisions.py) from events. `ledger/publications.py` and `ledger/landings.py` project receipts for the gates, history and screens. |
 | `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](../src/factonio/summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
 | `observations.db` (worker model-call measurements) | `<root HERMES_HOME>/plugin-data/factonio/` (file `0600`, never through a symlink) | [metrics/worker_observation.py](../src/factonio/metrics/worker_observation.py): the observer hooks of a `factonio` Kanban worker apply turn / compaction markers in memory and hand whitelisted timing / output-token scalars to one bounded, non-blocking writer thread, which proves board generation / Card / run / admitted primary-loop attribution read-only and stores them through [metrics/observation_store.py](../src/factonio/metrics/observation_store.py) (rules in [metrics/observation.py](../src/factonio/metrics/observation.py)); per-call rows expire after 30 days, compact per-run summaries stay | `card_repos.observation_run_keys` scopes board-proven runs by explicit registered Repository evidence before `observation_store.read_run_summaries` / `read_run_calls`, read-only. Complete means no detected gap, not a census: a hard exit or shutdown timeout can lose in-flight evidence. |
 | `repos.json` and `config.yaml` | Plugin data / root Hermes home | [config/config/](../src/factonio/config/config/) atomic writes | Every layer through `config` |
 | `runs/` | `<HERMES_HOME>/plugin-data/factonio/runs/<workstream>/` | Orchestrator and Define/Design workers (`spec.md`, `acceptance.md`, `holdout/`, `design/`, `designs/<key>/`) | Workers within their Information Barrier |
+| `digest-key/key` | `<root HERMES_HOME>/plugin-data/factonio/digest-key/key` (`0700`, file `0600`, 32 random bytes) | [foundation/run_files.py](../src/factonio/foundation/run_files.py), made once by whoever needs it first, never replaced | `private_digest` in [config/settings.py](../src/factonio/config/config/settings.py): every fingerprint on record of text that may hold something the ledger withholds. It is in no ledger, backup or export: with it, a short secret could be tried out against the record. Without it, earlier plans stay readable, but earlier promises and delivery targets count as changed and are asked again |
 | `runs/<workstream>/acceptance-versions/` (assigned Acceptance Contracts) | `<root HERMES_HOME>/plugin-data/factonio/runs/<workstream>/acceptance-versions/<sha256>.md` (`0700`, files `0400`, one link, never through a symlink) | [orchestrator/run_documents.py](../src/factonio/orchestrator/run_documents.py) under the board's spawn lock, before any Card of a new round with a Behavior Check: the whole eligible `acceptance.md`, else only the Goals of `spec.md`, as the pure [verification/use_cases.py](../src/factonio/verification/use_cases.py) selects. Never overwritten or repaired, and kept as long as the run's documents | The round's Behavior Check, through its Card's one contract link. Trail reads only check that the bytes are intact ([projections/assignments.py](../src/factonio/projections/assignments.py)) |
-| `runs/<workstream>/amendment-records/` (amendment contracts) | `<root HERMES_HOME>/plugin-data/factonio/runs/<workstream>/amendment-records/` (`0700`, files `0400`): `<card_id>.record` commits with the amendment Card, `<submission>.record` is written for each checked handoff and holds only until a completed run's metadata names it (`define_submission`). They hold identities and digests. The bytes are in `acceptance-versions/` | [orchestrator/run_documents.py](../src/factonio/orchestrator/run_documents.py) writes them and [orchestrator/amendment_history.py](../src/factonio/orchestrator/amendment_history.py) reads them back with the board, read-only. `judge_amendment` in [define_outputs.py](../src/factonio/verification/define_outputs.py) decides what they prove |
-| `pr-gates/` | `<HERMES_HOME>/plugin-data/factonio/pr-gates/` | [trail/gate_snapshots.py](../src/factonio/trail/gate_snapshots.py) atomic per-Change files, captured by every remote Merge Gate inspection and [`repos/gate_refresh.py`](../src/factonio/repos/gate_refresh.py) | `GET /cards` (`change_gates`), read-only; `GET /v2/events` `os.stat` fingerprints only |
+| Plan submissions and adoptions | Workstream ledger events name both public documents in `acceptance-versions/` by fingerprint | [Define handoff](../src/factonio/orchestrator/plan_submission.py) records a submission before completion; adoption follows in the same append or with the owner's approval | [Governing plan](../src/factonio/ledger/plans.py) selects the newest request and its latest submission. An amendment starts from the previous adopted version. |
+| Built-in reviews | Workstream ledger events: a round with its Cards, and one verdict per reviewer | [verify.py](../src/factonio/orchestrator/verify.py) starts a round; [the handoff gate](../src/factonio/entrypoints/agent_tools_verify_handoff.py) records each verdict | [review_record.py](../src/factonio/verification/review_record.py), for the gates, repairs, figures and screens |
+| `pr-gates/` | `<HERMES_HOME>/plugin-data/factonio/pr-gates/` | [trail/gate_snapshots.py](../src/factonio/trail/gate_snapshots.py) atomic per-Change files, captured by every remote Merge Gate inspection and [`repos/gate_refresh.py`](../src/factonio/repos/gate_refresh.py) | `GET /v2/workstreams/{workstream}`, read-only; `GET /v2/events` `os.stat` fingerprints only |
 | `publish-bases/` | `<HERMES_HOME>/plugin-data/factonio/publish-bases/` | [trail/remote_bases.py](../src/factonio/trail/remote_bases.py) atomic per-target observations of a remote base branch, written by the live Publish check and [`repos/base_refresh.py`](../src/factonio/repos/base_refresh.py) | `/v2` Workstream reads (Publish availability), read-only; `GET /v2/events` `os.stat` fingerprints only |
-| `previews/` (publish preview reviews) | `<root HERMES_HOME>/plugin-data/factonio/previews/` (`0700`, files `0600`, never through a symlink) | [config/preview_store.py](../src/factonio/config/preview_store.py): one strict-JSON record per Repository, Workstream and Unit, replaced atomically under one short `flock`; every change is a transition of the pure [verification/preview.py](../src/factonio/verification/preview.py), which owns the record's schema and is passed in as its codec. It stores pins, never a command or a host path | The same store, lock-free; an unreadable record is an error, never an empty review |
-| `traces/factory-traces.jsonl` (live OTLP file sink, opt-in) | `<root HERMES_HOME>/plugin-data/factonio/traces/` (`0700`, file `0600`) or the owner's `otlp_file_path` | [runtime/otlp_sinks.py](../src/factonio/runtime/otlp_sinks.py): one `flock`ed `O_APPEND` JSON line per written decision / Card run event, only when `otlp_export` is `file` or `both`; never written through a symlink | The owner's OTLP tooling |
+| `traces/factory-traces.jsonl` (opt-in) and delivery receipts | `<root HERMES_HOME>/plugin-data/factonio/traces/` (new directories `0700`, files `0600`) or the owner's `otlp_file_path` and adjacent `.ack` | [runtime/otlp_sinks.py](../src/factonio/runtime/otlp_sinks.py) locks and appends one JSON line per exported event for `file` or `both`; refuses symlink targets. After syncing the line it records the event ID and end offset. Recovery reads only the unacknowledged tail. HTTP receipts under `traces/` are separate per collector URL. | The owner's OTLP tooling reads JSONL. Only the sender reads receipts. |
 | Repository checkouts and Worktrees | `<repos_root>/<owner>/<name>` and its Worktrees | [`repos/`](../src/factonio/repos/__init__.py) operations and Build workers | Mechanical Verification copies at `head_sha` |
 | `work/` (throwaway checkouts) | `<root HERMES_HOME>/plugin-data/factonio/work/` (`0700`; system temp fallback unless it and `plugin-data/factonio/` are both owned, writable, real directories, `work/` with no group/other bits and `plugin-data/factonio/` with no group/other write bits) | [harness/work_root.py](../src/factonio/harness/work_root.py): one owner-`flock`ed `prove-*` run dir per `prove-red` run (and `mv-*` when no slot is usable), removed when it ends; dead owners' dirs swept on the next run; Mechanical Verification reuses a `flock`-held `mv-slots/<sha256(approval_key)[:16]>/slot-<n>/` (lowest free of 8), emptied before use and before its lock is released, never swept; [harness/storage.py](../src/factonio/harness/storage.py) `harness check` diagnostics only `lstat` it and clone one `.factonio-cow-probe-*` file into it, removed at once | That run's setup, hooks and read-only probes only; `harness check` `storage` |
-| `work/preview/` (publish preview hosts) | `<root HERMES_HOME>/plugin-data/factonio/work/preview/` (`0700`, no temp fallback; never swept by `work_root` nor listed by `cache prune`) | [`repos/preview_space.py`](../src/factonio/repos/preview_space.py): one `<preview_id>/` per attempt (self-contained checkout `wt/`, `data/`, `result.json`), port reservations and one `flock`ed lock per run. [`repos/preview_host.py`](../src/factonio/repos/preview_host.py) stores a transition and spawns a detached process ([`entrypoints/commands_preview_job.py`](../src/factonio/entrypoints/commands_preview_job.py)) that runs [`repos/preview_run.py`](../src/factonio/repos/preview_run.py): checkout, setup and start, or cleanup. A free run lock is the only proof that a run died. Removed after a successful cleanup or Clear | Its own runs; the preview readers in [`repos/preview_files.py`](../src/factonio/repos/preview_files.py) |
 | `host-locks/` | `<root HERMES_HOME>/plugin-data/factonio/host-locks/` (`0700`, files `0600`, never through a symlink) | [harness/runtime_parts/host_lock.py](../src/factonio/harness/runtime_parts/host_lock.py): `hooks.lock` (`flock` exclusive for an `exclusive` hook, else shared) behind the `hooks.turnstile`, held around scheduled hooks; never swept | Scheduled runs on the host. The owner can exclude non-exclusive Repositories via [host policy](configuration.md#exclusive-hooks). |
 | `resources.json` (host resource policy) | `<root HERMES_HOME>/plugin-data/factonio/resources.json` (one link, no group/other write bits, never through a symlink) | The host owner: `{"<pool>": <slots>}`. `PUT /v2/resources` replaces the whole list (`replace_policy` in [harness/runtime_parts/resource_slots.py](../src/factonio/harness/runtime_parts/resource_slots.py) over the pure [harness/resource_policy.py](../src/factonio/harness/resource_policy.py)): refused in any worker origin, previewed first, then saved by an atomic `0600` replace under the `resource-queue/` lock, and never lowering or removing a pool with live requests. When editing the file by hand, let running jobs finish before lowering a capacity or removing a pool. Until then requests to that pool are refused. | [harness/runtime_parts/resource_slots.py](../src/factonio/harness/runtime_parts/resource_slots.py), re-read under the queue lock at every enqueue and admission; `GET /v2/resources` |
 | `resource-queue/` | `<root HERMES_HOME>/plugin-data/factonio/resource-queue/` (`0700`, files `0600`, never through a symlink) | [harness/runtime_parts/resource_slots.py](../src/factonio/harness/runtime_parts/resource_slots.py) over the pure [harness/resource_queue.py](../src/factonio/harness/resource_queue.py): one `<pool>.<seq>` ticket per live request, `flock`ed by its owner; changes are serialized by an `flock` on the directory; unlocked tickets are removed by the next change to that pool. Never delete it while jobs run. A managed command ([managed_job.py](../src/factonio/harness/runtime_parts/managed_job.py), Linux only, refused elsewhere) runs under [job_guardian.py](../src/factonio/harness/runtime_parts/job_guardian.py): two nested child subreapers that keep the ticket locked until the kernel reports no process of the job left, even after the worker dies. Processes an outside service starts for the job (`systemd-run`, a container daemon) are not tracked, and killing both supervisors at once frees the slots early. | Every process on the host sharing the root; `hermes factonio resources` and `GET /v2/resources` (read-only). [hook_slots.py](../src/factonio/harness/runtime_parts/hook_slots.py) requests them for every hook that declares `resource`, before the host lock. |
 | `caches/<id>/` (persistent Repository caches) | `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval_key)[:16]>/` (`{cache_dir}`; `harness check` `storage` compares its filesystem with the checkout's and `work/`'s and may clone one probe file from it) | [harness/runtime.py](../src/factonio/harness/runtime.py): `cache_root_scope` holds a shared `flock` on `.inuse.lock` while setup, hooks and read-only probes use the `cache_env` tool caches and `slot-<n>.lock` slots; [`repos/cache_gc.py`](../src/factonio/repos/cache_gc.py): read-only `cache status` and owner-only `cache prune` (exclusive non-blocking locks, busy entries kept, rename to `caches/.trash-*` / `work/.trash-*`, symlink-safe removal; refuses a symlinked or foreign `caches/` / `work/`) | Runs of the same approval key; `cache status` |
 | `caches/<id>/deps/` (dependency snapshots) | `{cache_dir}/deps/` (`0700`) | [harness/dep_snapshot.py](../src/factonio/harness/dep_snapshot.py): lockfile-keyed copy-on-write snapshots sealed by setup (`<key>/` `0500` with `meta.json` + `tree/`, `<key>.lock`/`.store.lock` `flock`s, `<key>.used` LRU stamp); keys, entry and eviction policy are pure in [harness/dep_policy.py](../src/factonio/harness/dep_policy.py); `cache prune --deps` evicts unlocked entries | Setup of the same approved Repository only, through clones; `cache status` |
 
-Inside the plugin process only SQLite opens `kanban.db`, `trail.db` and their sidecars. Closing any other descriptor of those files drops SQLite's POSIX record locks. So `store_kanban.store_health` inspects them by `lstat` / `access` and probes only through SQLite.
+Inside the plugin process only SQLite opens existing `kanban.db`, `ledger.db` and their sidecars. Closing any other descriptor of those files drops SQLite's POSIX record locks. Board health checks use metadata and SQLite probes. The ledger checks its own availability.
+
+### Trace delivery
+
+The ledger is the queue. The dispatcher schedules a background drain, and `trail export-otlp` uses the same
+[projection](../src/factonio/metrics/otlp.py). Within a stream, an end points to its start by cause. Several reviewers
+can share a start. Only the end has a delivery ID. A check receipt travels with all its child spans. Other facts are
+instants. There is no board or Trail listener. The sender checks each destination independently. Live HTTP and
+explicit `--send` share acknowledgements. After a lost reply the collector must deduplicate `Idempotency-Key`.
 
 ## Enforced layering & placement rules
 
@@ -337,7 +292,7 @@ production component, and an unmapped component fails closed.
 | Layer | Holds | Placement rule |
 | --- | --- | --- |
 | Foundation | Vocabularies, validators, subprocess and Kanban seams, ports and registries | Stdlib-first, no upward imports, zero policy duplication |
-| Config & Storage | Settings, `trail.db` and `summaries.db` stores | Owns persistence; fails closed on corrupt or unreadable stores |
+| Config & Storage | Settings, `ledger.db` (including Decision Trail history) and `summaries.db` | Owns persistence; fails closed on corrupt or unreadable stores |
 | Pure Core | Verification, Formal Check, Harness, Arena, metrics | Decisions and state transitions; I/O imports only under the shrink-only `PURE_CORE_RATCHET` |
 | Domain Operations | Repositories, Orchestrator, issues, watchdog, summary hooks, `/v2` read-model projections | Compose core decisions with forge and storage effects (`projections/` composes them read-only) |
 | Adapters | CLI, agent tools, Dashboard router, forge adapters, Env Runners, Report Parsers, Formal Backends, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
@@ -399,8 +354,11 @@ with `$FACTONIO_TLA2TOOLS_JAR`, rejecting a replay whose distinct-states count i
 
 Landing never asks a remote forge to delete the source branch, because that can close the open Changes based on it.
 The pure [child_protection.py](../src/factonio/repos/child_protection.py) decides which open children may move
-to the branch their parent merged into, and builds the `child_protection` report shared by the land result and its
-`land_change` row. Its thin shell [land_children.py](../src/factonio/repos/land_children.py) lists the children
+to the branch their parent merged into, and builds the `child_protection` report after the landing receipt.
+The `land` action reads the target before acting, repeats the gates and confirms the result on the forge or in Git.
+For a local squash, it records the proposed commit before moving the ref. A retry can recognize it even if the source is gone.
+The receipt makes `finish_land` due. Proven absorbed children link to that receipt by `parent_land_decision_id`.
+The child protection shell [land_children.py](../src/factonio/repos/land_children.py) lists the children
 through the Forge Adapter. Changes based on a long-lived branch (default or protected on the forge) never move. After a confirmed GitHub merge with `delete_branch` it retargets each eligible one and reads
 it back. GitLab children are reported, not moved. A `local` landing releases only its own local branch.
 
@@ -429,10 +387,10 @@ contract: every label, state, eligibility and change notification a `/v2` client
   canonical entry, plus the recordable `phases[]`) and the `ActionV2` builders. A builder's endpoint, pins and inputs
   post unchanged to an existing mutation route, and `accepts_idempotency_key` marks the endpoints that replay an
   `idempotency_key`.
-- `watermark.py` reads `kanban.db` / `trail.db` `mode=ro` plus `os.stat` fingerprints of `pr-gates/` with `publish-bases/`, `repos.json`,
-  `harness_approvals.json` and the root `config.yaml`. The long scope read of `workstreams.load_scope` and the
-  target read of `intervention_reads.load_recheck` hold one `query_only` WAL snapshot per store instead (`pin_kanban`,
-  `pin_trail`), so commits neither tear them nor wait for them.
+- `watermark.py` tracks the latest non-heartbeat board event (`k`) and ledger sequence (`t`), plus fingerprints of
+  `pr-gates/` with `publish-bases/`, `repos.json`, the latest relevant ledger event and the root `config.yaml`.
+  `workstreams.load_scope` and `intervention_reads.load_recheck` pin one board snapshot (`pin_kanban`) and one
+  ledger snapshot (`open_ledger_snapshot`, via `ledger.page_snapshot`) so concurrent commits cannot split a page.
   SQLite removes its sidecars when it closes, which the last of this process's overlapping reads does
   (`foundation/shared_reads.py`). A read-only connection of another process that joined that WAL and closes last leaves
   them until the store's next quiet writer or scope read closes.
@@ -445,16 +403,16 @@ contract: every label, state, eligibility and change notification a `/v2` client
   Each enters under its stored version, so the normal read hits or misses as if the writer had stayed alive and the
   store adds no freshness rule. Nothing is loaded at import, and `memo.clear()` never reloads.
 - `ledger.py` serves `GET /v2/trail`: a pure opaque `(ts, id)` keyset cursor, presets, taxonomy-driven search and
-  facets over one `trail.db` read snapshot (count, facets and page agree). `POST /v2/trail/decisions` records the
+  facets over one ledger read snapshot (count, facets and page agree). `POST /v2/trail/decisions` records the
   kind in `evidence.decision_kind`. `trail/audit.py` treats a matching `note` / `correction` row as non-enacting.
 - `assignments.py` adds the `state` of `evidence.behavior_assignment` to each `spawn_verify` row that the CLI Trail,
-  `GET /trail*` and `GET /v2/trail` return. The pure `verification/use_cases.py` judges the stored receipt, and
+  `GET /trail/{decision_id}` and `GET /v2/trail` return. The pure `verification/use_cases.py` judges the stored receipt, and
   `foundation/run_files.py` checks each distinct version once per read. It changes no stored row, filter or count.
 - `insights.py` (`GET /v2/insights`) dates loaded cards into facts with the `metrics.kpi` rules, buckets them per UTC
   day (hourly for `24h`) and folds every KPI tile from that one bucket list. Its loader reads the stores once per
   watermark (memoized). Opt-in `performance=1` adds `performance.py` (pure) series over the same buckets: finished
   worker runs from `task_runs` with their scoped `observations.db` summaries (read per request) and successful
-  Mechanical Verification receipts from `trail.db`. The quality inputs share their one transaction per store, retried
+  Mechanical Verification receipts from ledger events. The quality inputs share their one transaction per store, retried
   boundedly while the watermark moves. No other read model opens `observations.db`.
   `GET /v2/insights/detail` re-derives that selection from the same paired read at the snapshot's time cut (`409`
   when it changed, `503` while the stores keep moving) and pages one point's contributors and breakdowns. Only one
@@ -508,7 +466,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   missing receipt with one that holds nothing, so it never adds, drops or replaces a hold on landing.
 - `stack_parent.py` explains a Queued Unit whose passed Build is stacked on an unlanded PR or MR of its own
   Workstream (`queue_reason` `stack_parent`). The view memoizes clock-free candidates. The router decides per request
-  which still hold, by the stored Merge Gate snapshot's own deadline and one Decision Trail read of recorded landings.
+  which still hold, by the stored Merge Gate snapshot's own deadline and one ledger projection of confirmed landings.
   Unclear evidence keeps the ordinary reason. It is display only.
 - `workstream_pause.py` serves `paused` on both reads, `null` when the pause state cannot be established. It is read
   per request, outside every memo. The list reads only its page's rows, in one batch (`orchestrator.listed_paused`).
@@ -543,25 +501,19 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `guarded_resume.py` (pure) decides whether a saved answer still addresses the exact worker wait it was given for.
   `orchestrator/guarded_resume.py` releases that wait at most once through Hermes's `unblock_task`, on a single-use
   connection whose TEMP trigger vetoes any update the decision does not prove inside the same transaction. It supports
-  only the complete Hermes source sets and the board schema it pins. Only `orchestrator/worker_answer.py` calls it.
-- `worker_answers.py` (pure) decides whether the owner can answer a worker's question from its inbox item, serves one
-  action per option (or, once an answer is saved, only its resume) and words every refusal. `POST
-  /v2/inbox/{item_id}/answer` (`dashboard/worker_answer.py`, mounted by `dashboard/plugin_api.py`) refuses a worker
-  before it reads anything. `orchestrator/worker_answer.py` holds the board's spawn lock, so no pause slips past the
-  release. It writes the comment and its reserved `worker_answer` Trail row inside one Hermes board transaction. The
-  Trail commits first, and a row counts only while the exact comment it names is on the Card. Without it, `GET
-  /v2/trail` serves the row as an unconfirmed attempt. The row stores the wait that `guarded_resume` releases, so a
-  retry never rebuilds it. A lost outcome is read back, never sent again. A refused release is read again too: the Card
-  is reported as not resumed only while that question still waits. In the Desktop every Inbox read goes through
-  `api/workerAnswer.ts:readInbox`, so the newest read, not the list drawn last, says what an answered Card shows.
-- `specialists.py` serves a Unit's `specialist_review`, the `specialist_rejection` inbox item and the Repository
+  only the complete Hermes source sets and the board schema it pins.
+- `orchestrator/worker_questions.py` binds the worker's request, board, Card, run and block to `worker_question`.
+  The answer and release request commit together in the ledger. Under the spawn lock, the action checks the same wait,
+  finds or writes its one comment with the decision id, then asks `guarded_resume` to release it. A pause or an
+  unrecognized Hermes holds delivery, not the answer. The dispatcher retries without a second press.
+- `specialists.py` serves a Unit's `specialist_review`, its history and the Repository
   policy view. It never decides a review. Its shell calls `repos/specialist_gate.specialist_reviews`, the reader the
-  publication and landing gates use, over the Workstream read's lent `trail.db` / `kanban.db` snapshots. One batch
+  publication and landing gates use, over the Workstream read's shared ledger and board snapshots. One batch
   covers every projected Workstream, so each Repository's history is read and indexed once. A failed Card read
   is repeated per Workstream, so it blocks only the Workstreams whose rounds need the unreadable Card. It reads
   only for a Unit whose Repository stores a policy or whose exact target any Workstream recorded a roster for (one
-  roster index per `trail.db` revision). Its pure core adds served labels,
-  tones and the pinned `countersign_specialists` / `revoke_countersign` actions. `GET /status` advertises
+  roster index per ledger revision). Its pure core adds served labels,
+  tones and attempt history. `GET /status` advertises
   `specialist_reviewers`. Which attempt of a reviewer counts is folded once, in the pure
   `verification/rounds.py`. `repos/specialist_gate.py` applies it to every roster it reads.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
@@ -569,7 +521,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   `schemas_insights.py`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`. It computes pure Repository > global > default inheritance
   with an explicit `source` per setting, and approval policies fail closed to `ask`. It derives harness trust from
-  direct `.factonio/` and approval store reads, and builds a Doctor summary that spawns nothing. A corrupt
+  direct `.factonio/` and ledger reads, and builds a Doctor summary that spawns nothing. A corrupt
   `config.yaml` / `repos.json` is a `503`. Its `telemetry` block is `metrics.otlp.telemetry_view` plus an env
   auth-header count (never a path, invalid endpoint or header name / value). It creates no `traces/` file and opens no
   socket.
@@ -580,8 +532,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   settings and registry. A preview's proof is signed with a key held only in the Dashboard process, so a restart or a
   later save means reviewing again.
 - `POST /v2/refresh` (capability `v2_refresh`) is the one `/v2` kick. It runs the summary drainer and, for a
-  `workstream`, the TTL-throttled Merge Gate refresher over the memoized view's `gate_targets` (v1
-  `GET /cards?workstream=` semantics). It returns `202` without waiting on the forge.
+  `workstream`, the TTL-throttled Merge Gate refresher over the memoized view's `gate_targets`. It returns `202` without waiting on the forge.
 - `/v2` GETs never write, spawn or start a background refresh / drain: `TestV2ReadModelsHaveNoSideEffects` in
   [tests/test_architecture_invariants.py](../tests/test_architecture_invariants.py) enforces it on the AST.
 
@@ -593,7 +544,7 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 
 - `src/desktop/` is a Thin Presentation Adapter over [dashboard/plugin_api.py](../dashboard/plugin_api.py) projections.
   It reads only `GET /status` and the `/v2/*` routes (plus, at most, the `GET /workstreams/{ws}/report` document). No
-  v1 read route (`/cards`, `/trail`, `/metrics`, `/models`, `/repos`, `/doctor`, the `/workstreams` list) is requested,
+  other read route is requested,
   as [src/desktop/test/v2-cutover.test.ts](../src/desktop/test/v2-cutover.test.ts) enforces.
 - `api/v2.ts` is the typed `/v2` client (shapes from the generated `types/api.generated.ts`), with capability gating
   from `GET /status.capabilities`. `api/live.ts` runs one long-poll change feed per plugin instance
@@ -647,10 +598,10 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | [git_cli.py](../src/factonio/foundation/git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [confined_fs.py](../src/factonio/foundation/confined_fs.py) | Symlink-confined reads: the no-follow directory walk from a trusted root (`open_parent`) and the bounded regular-file read (`read_confined`) shared by hook reports and Workstream `spec.md` input | Open a confined input path that follows a symlinked component |
 | [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation; Hermes's write transaction (`board_txn`, or `require_board_txn` ahead of earlier side effects); the one lazy host import behind `unblock_task_lookup` and `archive_task_lookup` (specialist rerun) and `host_add_comment` (worker answer), whose callers keep their own connection, checks and transaction | Raw Kanban DML from Factonio, Hermes's `write_txn` anywhere else, or a Hermes import in those callers |
-| [kanban_subscribe.py](../src/factonio/foundation/kanban_subscribe.py) | Hermes's session context, notifier profile and Card subscriptions as routing facts: who a new Card notifies (`auto_subscribe_task`), who is calling (`resolve_calling_session_id`, `calling_session_identity`), and the read-back for the post-decision wake (`subscription_reads`) | Decide who may be woken (`retry_wake_notice.wake_session_key`), treat a fact as consent or delivery, or read these host calls elsewhere, except the reviewed readers in `tests/test_native_boundaries.py` |
+| [kanban_subscribe.py](../src/factonio/foundation/kanban_subscribe.py) | Hermes's session context, notifier profile and Card subscriptions as routing facts: who a new Card notifies (`auto_subscribe_task`), who is calling (`resolve_calling_session_id`, `calling_session_identity`), and the read-back for the post-decision wake (`subscription_reads`) | Decide who may be woken, treat a fact as consent or delivery, or read these host calls elsewhere, except the reviewed readers in `tests/test_native_boundaries.py` |
 | [panel.py](../src/factonio/config/config/panel.py) `active_config_reader` | The one import of Hermes's active-configuration reader, for settings, model slots, the Verification Panel and the approval gate. It is imported per call, holds no value and lets a missing reader or a failed read raise | Answer for its caller: settings fall back to the root file, unreadable approvals refuse. `kanban_subscribe`, below `config`, keeps its own import; `SETTINGS_READERS` in `tests/test_native_boundaries.py` lists every reader and the consent facts only the approval gate may read |
 | [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter (Change source and target repositories: [change_identity.py](../src/factonio/foundation/change_identity.py); including `inspect_merge`, the forge-attested `ChangeMerge` that [absorbed_stack.py](../src/factonio/repos/absorbed_stack.py) reads when a verified parent lands to settle a stacked child already merged into its branch, `inspect_change_base`, the live base a Change's `review_key` binds, `source_branch_exists`, which [land_children.py](../src/factonio/repos/land_children.py) reads after a confirmed landing only to report whether the source branch is still there: true, false or not known, and `source_branch_protected`, which it reads before a GitHub merge: children move only on a definite no), Env Runner, Report Parser and Formal Backend protocols, `StackPack` (with its `StackToolkitEntry` toolkit) / `EnvRunnerConfig` / `ReportConfig` (with its `RequiredEvent` and `QuarantinedTest` entries) / `ReportSummary` (with its `EventPresence` tallies) / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
-| [workstream_closure.py](../src/factonio/metrics/workstream_closure.py) | The one Workstream closure rule: done only when the planned unit count (quick: 1) is merged or a standing manual Done (`close_workstream` Trail row) holds, shared by the `/v2` status and the spawn guard (`orchestrator/guards.py`); manual Done over one snapshot (`manual_done_decision`: eligibility, where a recorded duplicate side Build owes no Change (`duplicate_side_units`), then this rule as is and with the candidate Done row), recorded only by [orchestrator/workstream_done.py](../src/factonio/orchestrator/workstream_done.py) for CLI `done`, `POST /workstreams/{ws}/done` and the owner / orchestrator tool `factonio_mark_done` | Infer `done` from merged Changes elsewhere or write a Done row outside `workstream_done.py` |
+| [workstream_closure.py](../src/factonio/metrics/workstream_closure.py) | The one Workstream closure rule: done only when the planned unit count (quick: 1) is merged or a standing manual Done (Done event in the ledger) holds, shared by the `/v2` status and the spawn guard (`orchestrator/guards.py`); manual Done over one snapshot (`manual_done_decision`: eligibility, where a recorded duplicate side Build owes no Change (`ledger.changes.deliveries`), then this rule as is and with the candidate Done row), recorded only by [orchestrator/workstream_done.py](../src/factonio/orchestrator/workstream_done.py) for CLI `done`, `POST /workstreams/{ws}/done` and the owner / orchestrator tool `factonio_mark_done` | Infer `done` from merged Changes elsewhere or write a Done row outside `workstream_done.py` |
 | `registries.validate_report_config` / `validate_formal_config` | Turning a hook `report` object or a formal trace config into its immutable, registry-validated config | Validate report or formal configs anywhere else |
 | `registries.forge_repo_identity` | Reading a Repository path or URL as one comparable `RepoIdentity` (forge, host, path) with the registration parser, e.g. the Repository claims of a selected Retry's completions | Compare Repository names or URLs without their forge and host |
 

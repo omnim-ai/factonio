@@ -181,8 +181,12 @@ class TestArchivedWorkstreamRefusesEverySurface(unittest.TestCase):
             after_cards, after_trail = _snapshot()
             self.assertEqual([c for c, _ in after_cards], [c for c, _ in cards])
             self.assertEqual(dict(after_cards), {**dict(cards), hold: "done"})
+            from factonio import ledger as events
+            [(release, end)] = events.attempts(events.read(WS), "release_hold")
+            assert end
+            self.assertEqual((release.cause, end.data["outcome"]), (row["id"], "done"))
             self.assertEqual((after_trail, _open_holds(), [r["id"] for r in _pause_rows("resume_workstream")]),
-                             (trail_ids, [], [row["id"]]))
+                             (sorted([*trail_ids, release.id, end.id]), [], [row["id"]]))
             before = _snapshot()
             for name, run in (("resume", lambda: _cli("resume", WS)), ("pause", lambda: _cli("pause", WS))):
                 with self.subTest(name):
@@ -236,6 +240,8 @@ class TestArchivedWorkstreamRefusesEverySurface(unittest.TestCase):
                 live = _create(conn, "[define] still live", skill="factonio:define")
                 kb.archive_task(conn, ctx["queued"])
                 _create(conn, "[define] other", ws=OTHER, skill="factonio:define")
+            from tests._env import record_start
+            record_start(OTHER, ctx["slug"])
             res = _tool("spawn_build", repo=ctx["slug"], workstream=WS, title="t", body="b")
             self.assertTrue(res["ok"], res)
             with _board() as conn:
@@ -259,7 +265,7 @@ class TestArchiveWinsAndClosureAdviceIsTruthful(unittest.TestCase):
 
     def _closed(self) -> Any:
         return mock.patch("factonio.orchestrator.guards.facade", **{
-            "return_value._closure_snapshot.side_effect": lambda ws, board, trail_db: (
+            "return_value._closure_snapshot.side_effect": lambda ws, board: (
                 {"ok": True, "closed": True, "reason": "marked_done"}, *self._tasks_runs(ws, board))})
 
     @staticmethod

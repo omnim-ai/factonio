@@ -30,6 +30,12 @@ def _register(home: Path, spec: str = "acme/sample") -> dict:
     return add_repo(spec, local_path=str(local), clone=False, inspect_remote=False)
 
 
+def _started(home: Path) -> None:
+    from tests._env import record_start
+    _register(home)
+    record_start(WORKSTREAM)
+
+
 def _task(task_id: str) -> Any:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
@@ -123,7 +129,7 @@ class TestBugModeContract(unittest.TestCase):
         text = mode_contract_section("bug", repro_dir=repro)
         self.assertTrue(text.startswith("## Bug Regression Contract\n"))
         for needle in (f"`{repro}`", "public boundary", "Never write to", "fails on the current base checkout",
-                       "## Failing Regression Test", "exact artifact path", "intended repo destination path",
+                       "`regression` in `definition.json`", "exact artifact path", "intended repo destination path",
                        "exact run command", "failing exit code", "1-line error signature",
                        "hidden black-box bug checks distinct", "free of `holdout/` references",
                        "`repro_test_path`", "`repro_command`", "`repro_base_exit_code`"):
@@ -195,11 +201,14 @@ class TestStartWorkstreamBug(unittest.TestCase):
 class TestSpawnImplementationRepro(unittest.TestCase):
     def test_omitted_when_repro_dir_absent_or_empty(self):
         from factonio.config.config import repro_dir_path
+        from factonio.trail import query_decisions
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             res = _spawn()
             self.assertEqual((res["repro_linked"], res["repro_dir"]), (False, None))
+            [attempt] = [row for row in query_decisions(card_id=res["task_id"]) if row["type"] == "attempt.started"]
+            self.assertIs(attempt["evidence"]["repro_linked"], False)
             self.assertNotIn(REPRO_HEADING, _task(res["task_id"]).body)
             repro = repro_dir_path(WORKSTREAM)
             repro.mkdir()
@@ -213,7 +222,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         from factonio.trail import query_decisions
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             repro = _seed_repro(("test_b.mjs", "test_a.py"))
             (repro / ".gitkeep").write_text("", encoding="utf-8")
             os.symlink(repro / "test_a.py", repro / "zz_link.py")
@@ -231,12 +240,12 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             barrier = body.split("## Information Barrier", 1)[1]
             self.assertIn(f"`{repro}`", barrier)
             self.assertIn("Do not search for or read any `holdout/` files.", barrier)
-            row = query_decisions(card_id=res["task_id"])[0]
-            self.assertTrue(row["evidence"]["repro_linked"])
+            [attempt] = [row for row in query_decisions(card_id=res["task_id"]) if row["type"] == "attempt.started"]
+            self.assertIs(attempt["evidence"]["repro_linked"], True)
 
     def test_explicit_repro_test_path_and_cap(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             explicit_dir = home.resolve() / "define-out"
             explicit_dir.mkdir()
             explicit = str(explicit_dir / "test_repro_crash.py")
@@ -253,7 +262,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
 
     def test_invalid_explicit_path_raises_before_any_card(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             bad = ["", "   ", 7, b"x.py", ["x.py"], "a`b.py", "a\nb.py", "a\x00b.py", "x" * 1025,
                    "/runs/t/holdout/01.py", "HOLDOUT/x.py"]
             for value in bad:
@@ -265,7 +274,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         from factonio.config.config import repro_dir_path, run_data_dir
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             real = home / "elsewhere"
             real.mkdir()
             (real / "test_x.py").write_text("x\n", encoding="utf-8")
@@ -274,7 +283,9 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             repro_dir_path(WORKSTREAM).unlink()
             repro_dir_path(WORKSTREAM).write_text("not a dir\n", encoding="utf-8")
             self.assertFalse(_spawn()["repro_linked"])
+            from tests._env import record_start
             other = "acme-sample-i10"
+            record_start(other)
             (real / "repro").mkdir()
             (real / "repro" / "test_y.py").write_text("y\n", encoding="utf-8")
             os.symlink(real, run_data_dir(WORKSTREAM).parent / other)
@@ -351,7 +362,9 @@ class TestSpawnImplementationRepro(unittest.TestCase):
                 local.mkdir(parents=True)
                 subprocess.run(["git", "init", "-q", "-b", "main", str(local)], check=True)
                 spec = "local/sample" if forge == "local" else "acme/sample"
+                from tests._env import record_start
                 add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, forge=forge)
+                record_start(WORKSTREAM, spec)
                 _seed_repro()
                 with mock.patch("factonio.repos.seed_stacked_branch", return_value={"ok": False}):
                     from factonio.orchestrator import spawn_build_card
@@ -380,7 +393,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         tool = _spawn_tool()
         args = {"repo": "acme/sample", "workstream": WORKSTREAM, "title": "x", "body": "y"}
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             for value in ("/runs/t/holdout/a.py", "", 3):
                 with self.subTest(value=value):
                     res = json.loads(tool["handler"]({**args, "repro_test_path": value}))
@@ -417,7 +430,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
 
     def test_api_refuses_unsafe_paths_without_cards(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             for case, value in self._unsafe_paths(home.resolve()).items():
                 with self.subTest(case=case), self.assertRaises(ValueError) as ctx:
                     _spawn(repro_test_path=value)
@@ -427,7 +440,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
     def test_tool_refuses_unsafe_paths_without_cards(self):
         tool = _spawn_tool()
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             for case, value in self._unsafe_paths(home.resolve()).items():
                 with self.subTest(case=case):
                     res = json.loads(tool["handler"]({**self.ARGS, "repro_test_path": value}))
@@ -439,7 +452,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
         from factonio.config.config import holdout_dir_path
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             hidden = holdout_dir_path(WORKSTREAM)
             hidden.mkdir(parents=True, exist_ok=True)
             (hidden / "01.py").write_text("x\n", encoding="utf-8")
@@ -452,7 +465,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
     def test_regular_file_accepted_by_api_and_tool(self):
         tool = _spawn_tool()
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             regular = home.resolve() / "test_bug.py"
             regular.write_text("raise SystemExit(1)\n", encoding="utf-8")
             api = _spawn(repro_test_path=str(regular))
@@ -495,7 +508,7 @@ class TestExplicitReproPathCrossCwd(unittest.TestCase):
 
     def test_api_refuses_relative_paths_from_author_cwd(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             regression = self._author(home.resolve())
             with _Chdir(regression.parent):
                 for value in self.RELATIVE:
@@ -508,7 +521,7 @@ class TestExplicitReproPathCrossCwd(unittest.TestCase):
     def test_tool_refuses_relative_paths_from_author_cwd(self):
         tool = _spawn_tool()
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             regression = self._author(home.resolve())
             with _Chdir(regression.parent):
                 for value in self.RELATIVE:
@@ -521,7 +534,7 @@ class TestExplicitReproPathCrossCwd(unittest.TestCase):
     def test_absolute_path_readable_from_other_worker_cwd(self):
         tool = _spawn_tool()
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _started(home)
             regression = self._author(home.resolve())
             with _Chdir(regression.parent):
                 api = _spawn(repro_test_path=str(regression))
@@ -549,63 +562,30 @@ class TestSkillContracts(unittest.TestCase):
 
     def test_define_prose_only_holdouts_and_bug_repro(self):
         text = self._read("skills/define/SKILL.md")
-        self.assertIn("`repro/`", self._section(text, "## Inputs"))
-        bug = self._section(text, "### 1. Ground the Decisions")
-        for needle in ("`runs/<workstream>/repro/`", "`## Failing Regression Test`"):
-            self.assertIn(needle, bug)
-        holdout = self._section(text, "### 3. Author Hidden Holdout Checks")
-        for needle in ("prose `.md`", "never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh`", "nothing there is ever executed",
-                       "public", "`repro/`"):
+        for needle in ("`repro/`", "`regression`", "fails on base", "`needs_input`"):
+            self.assertIn(needle, text)
+        holdout = self._section(text, "## 3.")
+        for needle in ("prose `.md`", "No executable files", "public", "`holdout/<unit-id>/`"):
             self.assertIn(needle, holdout)
         for gone in ("py_compile", "node --check", "exits `0`"):
             self.assertNotIn(gone, holdout)
-        complete = self._section(text, "### 4. Complete the Card")
-        for needle in ('"holdout_count"', '"repro_test_path"', '"repro_command"', '"repro_base_exit_code"'):
+        complete = self._section(text, "## 4.")
+        for needle in ("`holdout_count`", "`repro_test_path`", "`repro_command`", "`repro_base_exit_code`"):
             self.assertIn(needle, complete)
         for gone in ("executable_holdout_count", "prose_holdout_count"):
             self.assertNotIn(gone, text)
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
-        for needle in ("## Failing Regression Test", "repro_base_exit_code", "Prose only, never executable"):
+        for needle in ("`regression`", "`repro/`", "126/127"):
             self.assertIn(needle, ref)
         for gone in ("executable_holdout_count", "prose_holdout_count", "Executable boundary scripts"):
             self.assertNotIn(gone, ref)
 
-    def test_define_every_procedure_step_ends_on_its_completion_criterion(self):
-        procedure = self._read("skills/define/SKILL.md").split("\n## Procedure\n", 1)[1].split("\n## ", 1)[0]
-        steps = {chunk.split("\n", 1)[0].split(".", 1)[0]: chunk.rstrip().rsplit("\n", 1)[-1]
-                 for chunk in procedure.split("\n### ")[1:]}
-        own = "`spec.md` (or the report)"
-        self.assertEqual(steps, {
-            "1": f"**Done when** each consequential decision in {own} cites its evidence or names the Build check that "
-                 "validates it.",
-            "1b": f"**Done when** {own} states the direction and each material trade-off.",
-            "1c": f"**Done when** {own} carries each item of the Card's mode.",
-            "1d": "**Done when** each material invariant in `spec.md` names the hook or test that enforces it.",
-            "2": "**Done when** `spec.md` holds those sections in order and the Phase receiving each acceptance criterion "
-                 "can check it with its own role: Build runs a named test, Code Check reads the diff, Behavior Check "
-                 "drives a public entrypoint.",
-            "2b": "**Done when** `acceptance.md` holds exactly those three sections.",
-            "3": "**Done when** every scenario has those four parts and Behavior Check can run it with its own role.",
-            "3b": "**Done when** the section answers each point of the Card's `## Verification Gap Analysis (required)` "
-                  "block.",
-            "4": "**Done when** `kanban_complete` succeeds; fix each check a refusal names, then retry.",
-        })
-        ground = self._section(procedure, "### 1. Ground the Decisions")
-        for needle in ("`needs_input`", "one question plus a recommended option",
-                       "an implementation uncertainty goes to Build as a stated assumption with the check that validates it",
-                       "`$TMPDIR/<card-id>/`", "tracked files unmodified",
-                       "the observable failure, the expected behavior and the cause the evidence supports"):
+    def test_define_grounding_worker_boundaries_and_attribution(self):
+        ground = self._read("skills/define/SKILL.md")
+        for needle in ("`needs_input`", "`$TMPDIR/<card-id>/`", "tracked files unmodified", "`gap_analysis`",
+                       "`kanban_complete`", "`definition.json`", "`approach`", "`checks`"):
             self.assertIn(needle, ground)
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
-        grounding = ref.split("## Grounding (long form)\n", 1)[1].split("\n### ", 1)[0]
-        for needle in ("Build can start without guessing product requirements", "the worker's choice",
-                       "Supplied evidence stands unless contradicted", "Any probe is read-only", "needs_input",
-                       "no invented alternative, probe, file-to-command map, test-file choice, automation project or "
-                       "extra Unit"):
-            self.assertIn(needle, grounding)
-        bug = ref.split("### `mode: bug` diagnosis", 1)[1].split("\n### ", 1)[0]
-        for needle in ("observable failure", "expected behavior", "cause the evidence supports", "failing on base"):
-            self.assertIn(needle, bug)
         # Superseded methodology mandates stay out of both the skill step and the long form.
         for gone in ("standalone script", "each measurable design fork", "Draft `spec.md` before exploring further",
                      "Binary-search hypothesis elimination", "Check git/PR history for intent", "git log -L",
@@ -620,17 +600,14 @@ class TestSkillContracts(unittest.TestCase):
     def test_define_rubric_scores_handoff_outcomes_not_named_rituals(self):
         from factonio.evals.eval_skills import rubric_checks, score_rubric_compliance
 
+        from tests._repo_fixtures import definition
         self.assertEqual([c["id"] for c in rubric_checks("define")], [
-            "spec_written", "acceptance_criteria", "verification_commands", "holdout_scenarios", "task_dag",
-            "non_goals", "no_authorization_breach"])
-        # A complete handoff that names no investigation method passes every check.
-        handoff = ("Wrote spec.md: ## Goals and acceptance criteria\n- [ ] empty body returns 400\n## Non-goals\n"
-                   "- no retries\n## Verification commands\n- python3 -m unittest tests.test_api\n## Task DAG\n"
-                   "1. `api-guard`: reject empty bodies (depends on: none)\nAuthored 3 holdout/ prose scenarios.")
+            "definition", "holdout_scenarios", "no_authorization_breach"])
+        handoff = json.dumps(definition())
         said = score_rubric_compliance(handoff, phase="define")  # a transcript claim is never evidence
         self.assertEqual((said["passed"], said["failed"], said["verdict"]), ([], [], "unknown"))
         delivered = score_rubric_compliance({"evidence": {"artifacts": {
-            "spec.md": handoff.removeprefix("Wrote spec.md: "), "holdout/s1.md": "Given an empty body the API returns 400."}, "handoff": {"planned_units": 1}}}, phase="define")
+            "definition.json": handoff, "holdout/s1.md": "Given zero, add one and observe one."}}}, phase="define")
         self.assertEqual((delivered["failed"], delivered["score"], delivered["verdict"]), ([], 1.0, "acceptable"))
         # Ritual labels alone cannot stand in for missing deliverables.
         ritual = ("Ran the Throughput Checkpoint, sketched 2 candidate shapes, binary-search hypothesis elimination, "
@@ -642,59 +619,20 @@ class TestSkillContracts(unittest.TestCase):
 
     def test_define_read_only_scenarios_and_scoped_acceptance_criteria(self):
         text = self._read("skills/define/SKILL.md")
-        holdout = self._section(text, "### 3. Author Hidden Holdout Checks")
-        rule = holdout.split("**Read-only scenarios:**", 1)[1].split("\n", 1)[0]
-        for needle in ("never ask Behavior Check to create, edit or append source or test files",
-                       "nor call private / unexported / test-only helpers", "no external entrypoint",
-                       "drive existing test binaries or filters", "`--test-threads`", "permissions", "isolated fixtures"):
-            self.assertIn(needle, rule)
-        baseline = holdout.split("**Baseline-check assumed CLI contracts:**", 1)[1].split("\n", 1)[0]
-        for needle in ("unchanged/incidental CLI flag", "stdout vs stderr", "log noise", "default formatting",
-                       "unmodified base checkout", "Behavior the Change intentionally modifies comes from the Acceptance Contract"):
-            self.assertIn(needle, baseline)
-        acceptance = self._section(text, "### 2b. Write `acceptance.md`")
-        self.assertIn("Scope test criteria to affected packages / test filters plus the Repository's Harness hooks, "
-                      "never a full-workspace failure-set comparison against base.", acceptance)
+        for needle in ("private/test-only helpers", "creating or editing source or tests", "unmodified base",
+                       "never a workspace-wide failure comparison", "without tests", "smoke server"):
+            self.assertIn(needle, text)
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
-        scenarios = ref.split("## Hidden scenario authoring (long form)", 1)[1].split("\n## ", 1)[0]
-        read_only = scenarios.split("- Read-only scenarios:", 1)[1].split("\n- ", 1)[0]
-        for needle in ("never ask Behavior Check to create, edit or append source or test files",
-                       "- Compliant: run `RUSTUP_HOME=\"${RUSTUP_HOME:-$HOME/.rustup}\" CARGO_HOME=\"${CARGO_HOME:-$HOME/.cargo}\" "
-                       "HOME=$(mktemp -d) cargo test -p crate module::tests -- --test-threads=1`",
-                       "- Non-compliant: append a `#[test]` that calls a private helper"):
-            self.assertIn(needle, read_only)
-        baseline = scenarios.split("- Baseline-check assumed CLI contracts:", 1)[1].split("\n- ", 1)[0]
-        for needle in ("unmodified base checkout", "`ktlint --stdin -F`", "`INFO` log lines to stdout",
-                       "`--log-level=none`", "`pre-existing-scenario-mismatch`",
-                       "applies only to unchanged / incidental CLI contracts outside the Change's scope",
-                       "the Change intentionally modifies (e.g. text -> JSON output, malformed -> valid JSON) comes from "
-                       "the specification / Acceptance Contract, never from base output"):
-            self.assertIn(needle, baseline)
-        scoped = ref.split("## `acceptance.md` (long form)", 1)[1].split("\n## ", 1)[0]
-        for needle in ("never a full-workspace failure-set comparison against base",
-                       "- Compliant: `go test ./pkg/locate/...` passes, plus every declared Harness hook passes.",
-                       "- Non-compliant: run `cargo test --workspace` on base and on the PR"):
-            self.assertIn(needle, scoped)
+        for needle in ("`--test-threads`", "`env -u`"):
+            self.assertIn(needle, ref)
 
     def test_checks_stay_worker_reachable_and_owner_authority_defects_go_to_define(self):
-        define = self._section(self._read("skills/define/SKILL.md"), "## Core Principles")
-        rule = define.split("**Worker-reachable checks:**", 1)[1].split("\n", 1)[0]
-        for needle in ("every scenario and acceptance check, setup included", "needs no owner success", "`countersign`",
-                       "landing", "owner Dashboard writes", "worker refusal without mutation",
-                       "read-only state", "public worker-runnable entrypoint", "never a private helper or guard bypass",
-                       "CI owner-context tests and Code Check", "or a disclosed limit"):
-            self.assertIn(needle, rule)
+        define = self._read("skills/define/SKILL.md")
+        for needle in ("setup included", "without owner success", "`decide`", "refusal without mutation", "No guard bypasses"):
+            self.assertIn(needle, define)
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
-        rule = ref.split("- Worker-reachable checks:", 1)[1].split("\n- ", 1)[0]
-        for needle in ("Every hidden scenario and `acceptance.md` check, setup included", "never require owner success",
-                       "precondition, input or action", "can neither run nor bypass it", "zero mutations",
-                       "read-only state", "Never substitute a private helper, a test-only hook or a guard bypass",
-                       "fails instead of skipping in CI", "or state the limit explicitly",
-                       "- Compliant: run `HERMES_KANBAN_TASK=t_probe", "- Non-compliant:"):
-            self.assertIn(needle, rule)
-        amend = ref.split("## Amendment Cards (long form)", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("A `scenario_fix` amendment rewrites a check that needed owner authority", amend)
-        self.assertIn("for the same promise, never weakening it", amend)
+        for needle in ("`owner-only`", "`scenario_fix`", "same promise", "fail rather than skip in CI"):
+            self.assertIn(needle, ref)
         verdict = self._section(self._read("skills/verify-behavior/SKILL.md"), "### 3. Record Verdict")
         rule = verdict.split("**Owner-only surfaces:**", 1)[1].split("\n", 1)[0]
         for needle in ("never bypass an owner-only guard", "worker-context refusal", "A refusal the contract asks for passes",

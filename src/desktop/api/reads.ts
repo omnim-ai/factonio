@@ -63,6 +63,16 @@ export class ReadLog {
     if (data !== undefined && !this.answers.has(queryKey)) boundedSet(this.answers, queryKey, { started: 0, data }, KEPT)
   }
 
+  /** Successful list reads only, newest request first. A host cache is not a read. */
+  inboxes: readonly (ReadAnswer & { scope: 'session' | 'global' })[] = []
+
+  private listRead(key: QueryKey, answer: ReadAnswer) {
+    const scope = key[3]
+    if (key[2] !== 'inbox' || (scope !== 'global' && scope !== 'session')) return
+    const others = this.inboxes.filter(list => list.key !== answer.key && this.answers.has(list.key))
+    this.inboxes = [{ ...answer, scope } as const, ...others].sort((a, b) => b.started - a.started)
+  }
+
   /** Each query's last good answer. */
   latest(): readonly (readonly [string, unknown])[] { return [...this.answers].map(([key, a]) => [key, a.data] as const) }
 
@@ -79,17 +89,20 @@ export class ReadLog {
     for (const listener of [...this.startListeners]) listener()
     try {
       const data = await read()
-      this.settle({ key, started, ok: true, data })
+      this.settle({ key, started, ok: true, data }, queryKey)
       return data
     } catch (err) {
-      this.settle({ key, started, ok: false, data: undefined })
+      this.settle({ key, started, ok: false, data: undefined }, queryKey)
       throw err
     }
   }
 
-  private settle(answer: ReadAnswer): void {
+  private settle(answer: ReadAnswer, key: QueryKey): void {
     this.open.delete(answer.started)
-    if (answer.ok && !this.superseded(answer)) boundedSet(this.answers, answer.key, { started: answer.started, data: answer.data }, KEPT)
+    if (answer.ok && !this.superseded(answer)) {
+      boundedSet(this.answers, answer.key, { started: answer.started, data: answer.data }, KEPT)
+      this.listRead(key, answer)
+    }
     for (const listener of [...this.listeners]) listener(answer)
   }
 }

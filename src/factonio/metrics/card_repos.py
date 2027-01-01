@@ -7,12 +7,8 @@ looked up on the `metrics` facade at call time, so ``mock.patch("factonio.metric
 
 from __future__ import annotations
 
-import os
 import re
-import sqlite3
-import stat
 import sys
-from pathlib import Path
 from types import ModuleType
 from collections.abc import Mapping
 from typing import Any, Iterable, Optional, Sequence
@@ -24,10 +20,9 @@ from ..foundation.validators import (
     SLUG_RE,
     is_full_sha,
     is_local_only_entry,
-    safe_workstream_dirname,
     validate_repo_path,
 )
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, on_fork
+from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
 from ..verification.panel_parts.stamps import card_header_block
 from .observation import PHASES, RunContext
 from .workstream_summary.core import positive_int
@@ -39,32 +34,6 @@ def _facade() -> ModuleType:
 
 
 _REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
-
-
-_REPORT_NAME = "investigation.md"
-_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-_FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-
-
-def investigation_report_exists(runs_root: Path, workstream: str) -> bool:
-    """True when ``<runs_root>/<safe workstream>/investigation.md`` is a non-empty regular file.
-
-    Only the trusted ``runs_root`` anchor is resolved (``realpath``); the workstream directory and the report are
-    opened relative to pinned descriptors with ``O_NOFOLLOW`` and checked with ``fstat``, so a card can never
-    point this check at another path and a symlink, directory or FIFO reads as absent (``False``).
-    """
-    fds: list[int] = []
-    try:
-        fds.append(os.open(os.path.realpath(runs_root), _DIR_FLAGS))
-        fds.append(os.open(safe_workstream_dirname(workstream), _DIR_FLAGS, dir_fd=fds[-1]))
-        fds.append(os.open(_REPORT_NAME, _FILE_FLAGS, dir_fd=fds[-1]))
-        st = os.fstat(fds[-1])
-        return stat.S_ISREG(st.st_mode) and st.st_size > 0
-    except (OSError, ValueError, NotImplementedError):
-        return False
-    finally:
-        for fd in fds:
-            os.close(fd)
 
 
 def _card_repo(card: Mapping[str, Any]) -> Optional[str]:
@@ -286,19 +255,9 @@ def promote_published_cards(
                           "head_sha": entry["head_sha"], "published": True}
 
 
-def lent_trail_conn(trail_conn: Optional[sqlite3.Connection]) -> dict[str, Any]:
-    """``conn=`` for a `trail` reader only when the caller lends its open `trail.db` (patched seams keep their
-    historical signature otherwise)."""
-    return {"conn": trail_conn} if trail_conn is not None else {}
-
-
-def promote_published_groups(
-    workstream_ids: Sequence[str], trail_db: Optional[Path], *card_groups: Iterable[dict[str, Any]],
-    trail_conn: Optional[sqlite3.Connection] = None,
-) -> None:
+def promote_published_groups(workstream_ids: Sequence[str], *card_groups: Iterable[dict[str, Any]]) -> None:
     """`promote_published_cards` over every card group against the workstreams' published Changes (read-only)."""
-    published = _facade().published_changes_from_trail(
-        workstream_ids, db_path=trail_db, **lent_trail_conn(trail_conn)) if workstream_ids else {}
+    published = _facade().published_changes_from_trail(workstream_ids) if workstream_ids else {}
     if published:
         for group in card_groups:
             promote_published_cards(group, published)
@@ -337,11 +296,10 @@ def remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, str
 
 
 def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """``{forge, repo, repo_slug, change_id, head_sha}``, for a Change on the integration fork (a ``pr`` with that ``target``)
-    also ``target`` and ``target_repo``, of each distinct numbered remote Change (GitHub PR / GitLab MR) on
+    """``{forge, repo, repo_slug, change_id, head_sha}`` of each distinct numbered remote Change (GitHub PR / GitLab MR) on
     ``cards`` whose repository is registered on a numbered forge; ``head_sha`` is the first full SHA in card order."""
     index = remote_repo_index(repos)
-    out: dict[tuple[str, int, str], dict[str, Any]] = {}
+    out: dict[tuple[str, int], dict[str, Any]] = {}
     for card in cards:
         pr = card.get("pr")
         if not isinstance(pr, Mapping) or not isinstance(pr.get("repo"), str):
@@ -349,9 +307,8 @@ def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, 
         hit, number = index.get(pr["repo"].strip().lower()), positive_int(pr.get("number"))
         if hit is None or number is None:
             continue
-        fork = {k: pr.get(k) for k in ("target", "target_repo")} if on_fork(pr) else {}
-        target = out.setdefault((hit[0], number, str(fork.get("target_repo") or "").lower()), {
-            "forge": hit[1], "repo": hit[2], "repo_slug": hit[0], "change_id": number, "head_sha": None, **fork})
+        target = out.setdefault((hit[0], number), {"forge": hit[1], "repo": hit[2], "repo_slug": hit[0],
+                                                   "change_id": number, "head_sha": None})
         if target["head_sha"] is None and is_full_sha(pr.get("head_sha")):
             target["head_sha"] = str(pr["head_sha"]).lower()
     return list(out.values())
@@ -364,7 +321,7 @@ def open_gate_targets(entry: Mapping[str, Any], targets: Iterable[Mapping[str, A
         return []
     merged = {(str(m.get("repo") or "").lower(), m.get("number")) for m in entry.get("merged_prs") or ()
               if isinstance(m, Mapping)}
-    return [{**t, "merged": not on_fork(t) and (str(t["repo"]).lower(), t["change_id"]) in merged} for t in targets]
+    return [{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged} for t in targets]
 
 
 def registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
@@ -373,7 +330,7 @@ def registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
     try:
         repos = _facade().list_repos()
         default_max = _facade().resolve_default_max_retries()
-    except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
+    except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades
         _facade().logger.debug("factonio metrics: repo registry unavailable: %s", exc)
         return None, None
     return (repos if isinstance(repos, dict) else None), default_max

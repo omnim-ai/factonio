@@ -138,11 +138,29 @@ def extras(conn: Any, card: str, index: int, n: int, ws_index: int, change: int,
         snapshot(change, "merged" if ws_index < 5 else "open")
 
 
+def seed_review(ws: str, change: int, card: str, retry: str | None) -> None:
+    """The synthetic completions bypass hooks. Seed their questions outside the measured process too."""
+    from factonio import ledger
+    from factonio.orchestrator.review_questions import _data
+
+    review = {"repo": "synthetic/app", "head_sha": f"{change:040x}", "base_branch": "main", "round_id": f"d_{change:012x}",
+              "verify_card_ids": [card], "verdicts": {card: "reject"}, "panel_id": None, "consensus": None}
+    facts = {"repository": review["repo"], "slug": "synthetic-app", "unit": "example", "round": review["round_id"],
+             "change_id": change, "scope": "built_in", "after": "", "before_publication": False, "reruns": {},
+             "review": review, "card_id": card, "findings": ["Code Check · Rejected: Synthetic finding."]}
+    events = [ledger.New("decision.asked", "system", _data(facts, ""))]
+    if retry:
+        events.append(ledger.New("decision.withdrawn", "system", {"reason": "A repair started.", "successor": retry},
+                                 cause=ledger.PREVIOUS))
+    ledger.append(ws, lambda _: events)
+
+
 def seed_workstream(conn: Any, ws: str, count: int, ws_index: int, index: int,
                     expected: dict[str, int], smoke: bool, phases: list[str]) -> int:
     from hermes_cli import kanban_db as kb
     parent: str | None = None
     change = index + 1
+    failed = ""
     for n in range(count):
         phase = phases[index]
         retry = not smoke and ws_index == 6 and n == 3
@@ -153,12 +171,19 @@ def seed_workstream(conn: Any, ws: str, count: int, ws_index: int, index: int,
         parents = [parent] if parent and phase.startswith("verify") else []
         if ws_index >= expected["listed"]:
             parents = []
+        body = text(size_at(index, expected["cards"], 512, 4582, 7814, 10000, 1.5))
+        if retry or (not smoke and ws_index < 7 and n == 0):
+            stamp = f"## Factonio Build Card\n- Repository: `synthetic/app`\n- Workstream: `{ws}`\n- Unit: `example`\n\n"
+            body = stamp + body[len(stamp):]
         card = kb.create_task(conn, title=f"[{phase}] Synthetic unit {n}", tenant=ws,
-                              assignee="factonio", workspace_kind="scratch", parents=parents,
-                              body=text(size_at(index, expected["cards"], 512, 4582, 7814, 10000, 1.5)))
+                              assignee="factonio", workspace_kind="scratch", parents=parents, body=body)
         rejected = not smoke and ws_index < 7 and n == 1
         metadata = metadata_for(phase, change, index, expected["cards"], rejected)
         finish_card(conn, card, metadata, running, index < round(expected["cards"] * 366 / 4310) - round(expected["cards"] * 5 / 4310))
+        if rejected:
+            failed = card
+        if retry or (rejected and ws_index != 6):
+            seed_review(ws, change, failed, card if retry else None)
         if build and not running:
             parent = card
         extras(conn, card, index, n, ws_index, change, expected, smoke)
@@ -222,7 +247,7 @@ def trail_content(phase: str, index: int, gate_change: int) -> tuple[str, str, d
     result = {"build": "published", "merge": "merged"}.get(phase, "pass")
     if phase == "gate":
         change = gate_change
-        decision = "mechanical_verify"
+        decision = "checks"
         evidence = {"target_mode": "pr", "pr_number": change, "status": "pass", "head_sha": f"{change:040x}",
                     "ok": True, "harness_present": False, "mechanical_checks": {"status": "skipped"}}
         if index % 10 >= 8:
@@ -251,21 +276,24 @@ def gate_changes() -> dict[str, list[int]]:
 
 
 def seed_trail(names: list[str], count: int, rng: random.Random) -> None:
+    from factonio.ledger import checks
     from factonio.trail import log_decision
-    from factonio.trail.store import connect
-    connect(create=True).close()  # the store a Workstream start creates; Trail writers never create it
-    previous = None
+    previous: dict[tuple[str, str], str] = {}
     changes = gate_changes()
     for i in range(count):
-        phase = rng.choices(["gate", "verify", "harness", "build", "merge", "define"],
-                            [54, 22, 7, 7, 4, 6])[0]
-        numbers = changes[names[i % len(names)]]
+        phase = rng.choices(["gate", "verify", "harness", "build", "merge", "define"], [54, 22, 7, 7, 4, 6])[0]
+        stream = names[i % len(names)]
+        numbers = changes[stream]
         change = numbers[i // len(names) % len(numbers)]
         decision, result, evidence = trail_content(phase, i, change)
-        row = log_decision(decision, workstream=names[i % len(names)], repo_slug="synthetic-app", phase=phase,
-                           actor="factonio", why="Synthetic benchmark history", evidence=evidence, result=result,
-                           supersedes_id=previous if i and i % 143 == 0 else None)
-        previous = row["id"]
+        if phase == "gate":
+            checks.record(stream, {**evidence, "repo": "synthetic/app"}, slug="synthetic-app",
+                          card="", why="Synthetic benchmark history")
+            continue
+        row = log_decision(decision, workstream=stream, repo_slug="synthetic-app", phase=phase,
+                           actor="system", why="Synthetic benchmark history", evidence=evidence, result=result,
+                           supersedes_id=previous.get((stream, decision)) if i % 143 == 0 else None)
+        previous[stream, decision] = row["id"]
 
 
 def mutate(change: str) -> dict[str, Any]:
@@ -296,8 +324,8 @@ def mutate(change: str) -> dict[str, Any]:
     if change in ("trail-row", "superseding-row"):
         previous = None
         if change == "superseding-row":
-            with sqlite3.connect(f"{(home / 'plugin-data/factonio/trail.db').as_uri()}?mode=ro", uri=True) as conn:
-                previous = conn.execute("SELECT id FROM decisions ORDER BY ts, id LIMIT 1").fetchone()[0]
+            from factonio import ledger
+            previous = next(e.id for e in ledger.read(row["tenant"]) if e.type == "note.recorded")
         log_decision("Synthetic changed history", workstream=row["tenant"], phase="build", supersedes_id=previous)
     elif change in ("summary", "unrelated-summary"):
         key = row["id"] if change == "summary" else "synthetic-unrelated"
@@ -340,8 +368,12 @@ def seed_config() -> None:
 
 
 def seed(scale: str) -> dict[str, Any]:
+    from factonio import ledger
     from hermes_cli import kanban_db as kb
+    ledger.append("factory", lambda _: [])
     from factonio.config.config import save_repos_store
+    from factonio import ledger
+    ledger.append("factory", lambda _: [])
     save_repos_store({"synthetic-app": {"repo": "synthetic/app", "forge": "github"}})
     expected = dict(SCALES[scale])
     rng = random.Random(20261211)
@@ -350,8 +382,9 @@ def seed(scale: str) -> dict[str, Any]:
     # Fix identities and clocks only in this seeder process, never in the measured interpreter.
     with patch.object(kb, "_new_task_id", side_effect=lambda: f"t_{next(ids):08x}"), \
             patch("uuid.uuid4", side_effect=lambda: uuid.UUID(int=next(ids) << 80)), \
-            patch("time.time", side_effect=lambda: 1796990400 + next(clock)), \
-            patch("factonio.trail.decisions.now_iso", return_value=STAMP):
+            patch("time.time", new=lambda: 1796990400 + next(clock)), \
+            patch("factonio.ledger.store.now_iso", return_value=STAMP.replace("+00:00", ".000000Z")), \
+            patch("factonio.ledger.store.new_id", side_effect=lambda: f"e_{next(ids):012x}"):
         names = seed_cards(expected, scale, rng)
         seed_event_history(expected["cards"])
         fill_snapshots(expected["cards"])

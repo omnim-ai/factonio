@@ -13,11 +13,11 @@ DISPATCH_FIRST = r"""(() => {
   if (!window.orderProbe) {
     const probe = window.orderProbe = {}, answer = window.__fcV2Scene;
     window.__fcV2Scene = (path, ...args) => {
-      if (path !== '/countersign' || probe.dispatch) return answer(path, ...args);
+      if (path !== '/v2/decide' || probe.dispatch) return answer(path, ...args);
       probe.dispatch = read();
       const response = answer(path, ...args);
       const observer = new MutationObserver(() => {
-        const line = document.querySelector('.fc2-asks [data-kind="countersign"] [data-part="progress"]');
+        const line = document.querySelector('.fc2-asks [data-kind="decide"] [data-part="progress"]');
         if (line?.checkVisibility() && !probe.pending) probe.pending = [read().posts, line.innerText];
       });
       observer.observe(document.body, {subtree: true, childList: true, characterData: true});
@@ -27,7 +27,7 @@ DISPATCH_FIRST = r"""(() => {
   }
   const p = window.orderProbe;
   if (p.dispatch && !p.delivered) { p.delivered = true; return p.dispatch; }
-  return {...read(), order: [p.dispatch?.posts, p.dispatch?.hint, p.pending, p.delivered]};
+  return {...read(), order: [p.dispatch?.posts, p.dispatch?.progress, p.pending, p.delivered]};
 })()"""
 
 
@@ -36,7 +36,7 @@ class TestDispatchOrder(unittest.TestCase):
         case = sign.TestCountersignInChromium
         suite = unittest.TestSuite([
             case('test_the_receipt_replaces_every_offer_and_takes_the_focus_until_fresh_reads_retire_the_item'),
-            case('test_only_a_full_hold_sends_and_letting_go_keeps_the_reason'),
+            case('test_only_confirm_sends_and_cancel_keeps_the_reason'),
         ])
         with mock.patch.object(sign, 'STATE', DISPATCH_FIRST % sign.STATE):
             result = suite.run(unittest.TestResult())

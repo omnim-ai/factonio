@@ -261,6 +261,9 @@ def init_factonio_profile(
     if workers < 1:
         raise ValueError("max_concurrent_workers must be >= 1")
 
+    from .. import ledger
+    if ledger.present():
+        ledger.back_up()
     created = False
     if not profile_exists(WORKER_PROFILE):
         profile_dir = create_profile(
@@ -417,6 +420,29 @@ def _forge_doctor_checks(*, probe: bool = True) -> list[dict[str, Any]]:
     return rows
 
 
+def _ledger_check(warnings: list[str]) -> dict[str, Any]:
+    from .. import ledger
+
+    try:
+        if not ledger.present():
+            return {"name": "ledger", "ok": True, "detail": "not created yet"}
+    except ledger.LedgerUnavailable as exc:
+        detail = str(exc).removeprefix("state_unknown: ")
+        if not exc.workstream:
+            detail += " Check permissions; if damaged, restore a checked backup."
+        return {"name": "ledger", "ok": False, "detail": detail}
+    else:
+        ok, detail = True, "present and readable"
+    age = ledger.backup_age()
+    if age is None:
+        warnings.append("No ledger backup found. Check the backup directory and run `hermes factonio ledger backup`.")
+    else:
+        detail += f"; newest backup is {age:.2f} hours old"
+        if age > 48:
+            warnings.append("The newest ledger backup is over 48 hours old. Run `hermes factonio ledger backup`.")
+    return {"name": "ledger", "ok": ok, "detail": detail}
+
+
 def run_doctor(plugin_dir: Path, *, probe_commands: bool = True) -> dict[str, Any]:
     """Run clean-room readiness checks for Factonio; ``probe_commands=False`` spawns no process (tools are only looked
     up on PATH and forge auth checks are omitted), for read-only callers such as `GET /v2/policy`."""
@@ -427,6 +453,13 @@ def run_doctor(plugin_dir: Path, *, probe_commands: bool = True) -> dict[str, An
 
     checks.append(_cmd_check("git", ["--version"], probe=probe_commands))
     checks.extend(_forge_doctor_checks(probe=probe_commands))
+    if probe_commands:
+        from .. import ledger
+
+        checks.append(_ledger_check(warnings))
+        if checks[-1]["ok"]:
+            checks.extend({"name": "stuck", "ok": False, "detail": f"{item['workstream']}: {item['sentence']}"}
+                          for item in ledger.delayed())
 
     has_profile = profile_exists(WORKER_PROFILE)
     profile_dir = get_profile_dir(WORKER_PROFILE)

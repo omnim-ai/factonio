@@ -2,7 +2,7 @@
 
 The two briefs in ``docs/examples/specialist-reviewers/`` are configured with the owner CLI on disposable local Git
 Repositories built from ``walkthrough-fixture.json``. Every step after that is a real Factonio decision path: ``verify``
-(Mechanical Verification plus Card spawn), ``specialists status``, ``land-change`` and ``countersign --specialist``.
+(Mechanical Verification plus Card spawn), ``specialists status``, ``land-change`` and an owner decision.
 Only the specialist workers' judgment is replaced, by `_stand_in_review`, a deterministic script that applies each
 brief's rule with nothing but the Card body, the base branch and checked-in files. No forge, network or SDK download is
 used, and the isolated Hermes home is deleted afterwards.
@@ -44,7 +44,8 @@ def _cli(*argv: str) -> tuple[int, Any]:
     parser = argparse.ArgumentParser(prog="hermes factonio")
     setup_parser(parser)
     out, code = io.StringIO(), 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+    from tests._repo_fixtures import owner_terminal
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), owner_terminal():
         try:
             handle_cli(parser.parse_args(list(argv)), PLUGIN_ROOT)
         except SystemExit as exc:
@@ -217,23 +218,24 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
         _git(repo, "checkout", "-q", "-b", case["branch"], "main")
         head = self._commit(repo, case["changes"], case["message"])
         _git(repo, "checkout", "-q", "main")
-        write_spec(WORKSTREAM)
-        code, verify = _cli("verify", slug, "--workstream", WORKSTREAM, "--branch", case["branch"],
+        stream = f"{WORKSTREAM}-{slug}"
+        write_spec(stream, repository=slug)
+        code, verify = _cli("verify", slug, "--workstream", stream, "--branch", case["branch"],
                             "--head-sha", head, "--json")
         self.assertEqual(code, 0, verify)
         roster = verify["specialists"]["reviewers"]
         self.assertEqual([(r["id"], r["role"], r["status"]) for r in roster],
                          [("sdk-compat", "required", "pending"), ("maintainability", "advisory", "pending")])
         for card in verify["spawned_cards"]:
-            _complete(card, "pass")  # the built-in checks pass in every case
+            _complete(card, "pass", check=True)  # the built-in checks pass in every case
         results = {}
         for entry in roster:
             body = _get_task(entry["card_id"]).body
             others = [f for rid, _name, _role, f in POLICY if rid != entry["id"]]
             self.assertFalse([f for f in others if (EXAMPLES / f).read_text(encoding="utf-8") in body])
             results[entry["id"]] = meta = _stand_in_review(repo, body)
-            _complete(entry["card_id"], meta["verdict"], **{k: v for k, v in meta.items() if k != "verdict"})
-        return {"slug": slug, "branch": case["branch"], "head": head, "verify": verify, "results": results}
+            _complete(entry["card_id"], check=True, **meta)
+        return {"slug": slug, "stream": stream, "branch": case["branch"], "head": head, "verify": verify, "results": results}
 
     def _status(self, run: dict[str, Any]) -> dict[str, Any]:
         code, res = _cli("specialists", "status", run["slug"], "--branch", run["branch"], "--head-sha", run["head"],
@@ -243,7 +245,7 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
 
     def _land(self, run: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return _cli("land-change", run["slug"], run["branch"], "--expected-head-sha", run["head"], "--keep-branch",
-                    "--workstream", WORKSTREAM, "--json")
+                    "--workstream", run["stream"], "--json")
 
     @staticmethod
     def _states(review: dict[str, Any]) -> dict[str, tuple[str, str]]:
@@ -282,20 +284,20 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
         self.assertEqual(self._states(review)["sdk-compat"], ("required", "reject"))
         code, refused = self._land(run)
         self.assertEqual((code, refused["merged"], refused["check"]), (1, False, "specialist_review"), refused)
-        sign = ("countersign", run["slug"], run["branch"], "--expected-head-sha", run["head"],
-                "--policy-revision", review["policy_revision"], "--why", "Intentional break: 2.0 drops close()",
-                "--confirm", "--json")
-        code, wrong = _cli(*sign, "--specialist", "maintainability")  # an advisory reviewer is never failing
-        self.assertEqual((code, wrong["ok"]), (1, False), wrong)
-        self.assertIn("exactly the failing required reviewers ['sdk-compat']", wrong["error"])
-        code, signed = _cli(*sign, "--specialist", "sdk-compat")
-        self.assertEqual((code, signed["countersign"]["decision"]), (0, "countersign_specialist"), signed)
+        from tests._review import pending, answer
+        [asked] = pending(run["stream"], "specialist")
+        evidence = asked.data["facts"]["review"]
+        self.assertEqual((evidence["head_sha"], evidence["policy_revision"]), (run["head"], review["policy_revision"]))
+        self.assertEqual([r["id"] for r in evidence["reviewers"]], ["sdk-compat"])
+        self.assertNotIn("retry_maintainability", [o["id"] for o in asked.data["options"]])
+        signed = answer(asked, note="Intentional break: 2.0 drops close()")
+        self.assertFalse(signed["replayed"], signed)
         self.assertEqual(self._status(run)["state"], "countersigned")
         code, landed = self._land(run)
         self.assertEqual((code, landed["merged"]), (0, True), landed)
         row = _trail_rows("land_change")[0]["evidence"]
         self.assertEqual((row["specialist_review"]["state"], row["specialist_countersign_decision_id"]),
-                         ("countersigned", signed["countersign"]["id"]))
+                         ("countersigned", signed["decision_id"]))
 
     def _docs_only_is_reviewed_by_both(self) -> None:
         run = self._case("docs-only")

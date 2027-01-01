@@ -56,8 +56,9 @@ def base_missing_error(base: str, repo: str) -> str:
 
 
 def check_failed_error(base: str, repo: str) -> str:
+    """Also true after a crash, when an earlier push may have arrived."""
     named = _name(f"base branch '{base}'", "the base branch")
-    return f"Could not check {named} on {_name(repo, 'the Repository')}. Nothing was pushed."
+    return f"Could not check {named} on {_name(repo, 'the Repository')}, so nothing was sent this time."
 
 
 def unavailable_reason(state: str, base: Optional[str], repo: str) -> Optional[str]:
@@ -101,13 +102,24 @@ CREATE_CAUSES: Mapping[str, str] = {
     "denied": "{forge} denied permission to open a {change} on {repo}.",
     "not_found": _COULD_NOT + "it did not find {repo}, or this account cannot see it.",
     "rejected": "{forge} rejected the {change} (HTTP {status}).",
+    "no_drafts": _COULD_NOT + "{repo} does not support drafts.",
+    "too_long": _COULD_NOT + "its title or description is too long.",
 }
 # The causes that prove that no Change was opened. After any other the request may have arrived, or may still.
 NOT_OPENED = frozenset({
     "not_installed", "not_started", "not_prepared", "signed_out", "rate_limited", "existing", "missing_ref", "no_commits",
-    "denied", "not_found", "rejected",
+    "denied", "not_found", "rejected", "no_drafts", "too_long",
 })
 Cause = tuple[str, Optional[int]]  # a `CREATE_CAUSES` code and its HTTP status or exit code
+
+
+def push_refused(code: int, output: str) -> bool:
+    """A per-ref rejection or an access failure, not a connection lost during delivery."""
+    status = re.search(r"^\s*! .*\[(?:remote )?rejected\](.*)$", output, re.MULTILINE)
+    if status:
+        return not re.search("stale info|already exists", status[1], re.I)
+    return (code > 0 and not re.search(r"timed out|connection |hung up|disconnect|broken pipe|\beof\b|remote failure|failed to report", output, re.I)
+            and bool(re.search(r"authentication failed|permission denied|repository not found|returned error: 4(?!08)\d\d", output, re.I)))
 
 _GH_SIGNED_OUT = 4  # `gh help exit-codes`
 _SPAWN_FAILED = 128  # `git_cli.run_command` with ``capture_errors``: its own error text, which may repeat the command
@@ -165,6 +177,31 @@ def failed_cause(returncode: int, output: str) -> Cause:
     return (_STATUS_CAUSES.get(statuses[0], "rejected"), statuses[0]) if statuses else ("unknown", returncode)
 
 
+def merge_failure(code: int, reply: str) -> str:
+    """A lost reply or an error below the mutation cannot tell us whether the merge ran."""
+    cause, _ = failed_cause(code, reply)
+    if not reply.strip() or code < 0 or cause in ("timeout", "unreachable", "server_error", "incomplete", "unreadable"):
+        return "uncertain"
+    reply = re.sub(r"""[\w./-]*#\d+|"[^"\n]*"|'[^'\n]*'|`[^`\n]*`""", "", reply)  # a repository, a PR or a check says nothing about the network by its name
+    if re.search(r"\(mergePullRequest\.|\b(?:timeout|timed out|network|connection|dns|tls|eof|broken pipe|disconnect\w*|"
+                 r"dial tcp|no route to host|could not resolve host|temporary failure|server error|something went wrong|bad gateway|service unavailable|"
+                 r"status(?: code)?:? *(?:408|5\d\d))\b", reply, re.I):
+        return "uncertain"
+    if re.search(r"\b(?:rate[ -]?limit\w*|too many requests|429)\b", reply, re.I):
+        return "rate_limited"
+    return cause
+
+
+def github_failure(returncode: int, stderr: str, stdout: str) -> Cause:
+    if returncode == 1 and not stdout.strip():
+        prefix = r"(?:pull request create failed: )?(?:GraphQL: )?"
+        if re.fullmatch(prefix + r"Draft pull requests are not supported in this repository\. \(createPullRequest\)", stderr.strip()):
+            return "no_drafts", None
+        if re.fullmatch(prefix + r"(?:Title|Body) is too long \(maximum is \d+ characters\) \(createPullRequest\)", stderr.strip()):
+            return "too_long", None
+    return failed_cause(returncode, f"{stderr}\n{stdout}".strip())
+
+
 def raised_cause(exc: BaseException) -> Cause:
     """`failed_cause` of a create call that raised ``exc`` instead of returning a result."""
     if isinstance(exc.__cause__, subprocess.CalledProcessError):
@@ -187,22 +224,3 @@ def create_failed_error(cause: Cause, *, github: bool, repo: str, base: str, rem
         forge=forge, tool=tool, change=change, status=status, repo=_name(repo, "the Repository"),
         base=_name(base, "the base branch"), branch=_name(branch, "the pushed branch"))
     return f"Kept {_name(f'{remote}/{branch}', 'the pushed branch')}. {why}"
-
-
-# --- failed push ----------------------------------------------------------------------------------------------------
-
-_REF_REFUSED_RE = re.compile(r"^(?!remote:).*\[(?:remote )?rejected\](.*)$", re.MULTILINE)  # Git's own status of the ref
-_REF_WAS_THERE = _said(r"stale info|already exists")
-_PUSH_LOST = _said(r"timed out|connection |hung up|disconnect|broken pipe|\beof\b|remote failure|failed to report")
-_PUSH_DENIED = _said(r"(?<![\w/-])denied(?![\w/-])|returned error: 4(?!08)\d\d|authentication failed|repository not found|"
-                     r"does not appear to be a git repository")
-
-
-def push_refused(returncode: int, output: str) -> bool:
-    """Whether a failed ``git push`` that printed ``output`` proves that its commit did not arrive and never will: the ref
-    was rejected, or access was denied. Anything else, a lost connection above all, leaves that open. So does a rejection
-    because the ref was there: whoever made it, it is not one that never existed."""
-    status = _REF_REFUSED_RE.search(output)
-    if status is not None:
-        return _REF_WAS_THERE.search(status.group(1)) is None
-    return returncode > 0 and _PUSH_LOST.search(output) is None and _PUSH_DENIED.search(output) is not None

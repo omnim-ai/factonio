@@ -43,7 +43,7 @@ const LAND = v2Action({
 
 // ===== v2 fixtures: status (Beacon, capability gate) =====
 export const V2_CAPABILITIES = [
-  'arena_evaluate', 'countersign', 'harness_approve', 'harness_audit', 'land_change', 'metrics_history', 'panel_evaluate', 'publish_change',
+  'arena_evaluate', 'harness_approve', 'harness_audit', 'land_change', 'panel_evaluate', 'publish_change',
   'record_decision', 'refresh_gate', 'repo_settings', 'trail_audit', 'workstream_archive', 'workstream_report', 'v2_events', 'v2_inbox',
   'v2_insights', 'v2_insights_detail', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_resources', 'v2_resources_write', 'v2_trail', 'v2_trail_decisions',
   'v2_work_active', 'v2_work_all', 'v2_workstreams',
@@ -75,7 +75,7 @@ export const V2_TAXONOMY = {
   stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
   workstream_statuses: [{ code: 'needs_you', label: 'Needs you' }, { code: 'attention', label: 'Attention' }, { code: 'in_progress', label: 'In progress' }, { code: 'waiting', label: 'Waiting' }, { code: 'done', label: 'Done' }],
   inbox_kinds: [['land_change', 'Land change'], ['approve_design', 'Approve design'], ['approve_harness', 'Approve harness'], ['reply_blocked', 'Blocked card'],
-    ['review_rejection', 'Rejected'], ['publish_change', 'Publish change'], ['audit_finding', 'Audit finding']].map(([code, label]) => ({ code, label })),
+    ['decision', 'Decision'], ['publish_change', 'Publish change'], ['audit_finding', 'Audit finding']].map(([code, label]) => ({ code, label })),
   inbox_lanes: [['needs_you', 'Needs you'], ['handled', 'Being handled'], ['maintenance', 'Maintenance']].map(([code, label]) => ({ code, label })),
   merge_states: [['not_started', 'Not started'], ['checking', 'Checking'], ['held', 'Held'], ['ready', 'Ready to merge'], ['merged', 'Merged']]
     .map(([code, label]) => ({ code, label })),
@@ -89,7 +89,7 @@ export const V2_EVENTS_FIRST = { cursor: 'c1', reset: false, events: [] };
 export const V2_REFRESH = { summaries_kicked: true, gate_refresh_kicked: false };
 
 // ===== v2 fixtures: inbox (Unit 3) =====
-// Four needs-you items (the V2_ATTENTION previews) and one being-handled rejection whose countersign waits on a retry;
+// Four needs-you items (the V2_ATTENTION previews) and one being-handled rejection whose acceptance waits on a retry;
 // one open audit finding is counted (`summary.audit_count`), never listed.
 const V2_LAND_ID = 'land_change-3f9a1c2b7d4e5f60';
 const V2_REPLY_ID = 'reply_blocked-7a2e4c91d0b35f86';
@@ -98,7 +98,7 @@ const V2_WS_RATE = 'acme-payments-api-rate-limit-i42';
 const V2_HARNESS_ID = 'approve_harness-8c1d0e7a2b9f4a63';
 /** Who can act on each gate kind (`interventions.GATE_WHO`). */
 const GATE_WHO = { approve_design: 'The Repository owner.', publish_change: 'The Repository owner. The publish policy of {repo} is \u201cask\u201d.',
-  land_change: 'The Repository owner. The landing policy of {repo} is \u201cask\u201d.', review_rejection: 'The Repository owner, by countersigning the round.',
+  land_change: 'The Repository owner. The landing policy of {repo} is \u201cask\u201d.', decision: 'The Repository owner.',
   approve_harness: 'The Repository owner. Workers cannot approve a harness.' };
 /** An opaque fixture `request_key` of item `id`. */
 const fixtureKey = (id) => `k${[...String(id)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16).padStart(8, '0')}`;
@@ -145,12 +145,14 @@ export const V2_INBOX = {
       endpoint: `/repos/${V2_REPO}/harness/approve`, pins: { expected_digest: 'feedbeef00' }, confirmation: 'hold_or_sha',
     })], in_session: null, intervention: gateBrief(V2_HARNESS_ID, 'approve_harness', 'Harness commands changed in omnim-ai/factonio', V2_REPO),
   }, {
-    id: 'review_rejection-51b7e09c3a2d8f14', kind: 'review_rejection', needs_you: false, title: 'Rail, Beacon popover and ::your-turn',
-    sentence: 'Retry 2 of 4 is running.', context: 'Build Retry 2 of 4 is running; countersign opens when it ends.',
+    id: 'decision-51b7e09c3a2d8f14', kind: 'decision', needs_you: false, title: 'Rail, Beacon popover and ::your-turn',
+    sentence: 'Retry 2 of 4 is running.', context: 'Build Retry 2 of 4 is running; acceptance opens when it ends.',
     workstream: V2_WS, unit_key: 'pr:356', repo: V2_REPO, card_id: 't_6e2a90b1', created_ms: V2_NOW - 2400000, deep_link: `/v2/workstreams/${V2_WS}`, actions: [v2Action({
-      kind: 'countersign', label: 'Countersign', consequence_label: 'Accepts the rejected round of change 356 at 51b7e09 and sends it to the Merge Gate.',
-      endpoint: '/countersign', enabled: false, disabled_reason: 'A Build retry is running; countersign opens when it ends.', accepts_idempotency_key: true,
-    })], in_session: null, intervention: gateBrief('review_rejection-51b7e09c3a2d8f14', 'review_rejection', 'Rail, Beacon popover and ::your-turn', V2_REPO),
+      kind: 'decide', label: 'Accept review', consequence_label: 'Accepts responsibility for this round only.',
+      endpoint: '/v2/decide', enabled: false, disabled_reason: 'A Build retry is running; acceptance opens when it ends.',
+      pins: { stream: V2_WS, question: 'e_51b7e09c3a2d', digest: '5'.repeat(64), option: 'accept_review' },
+      inputs: [{ name: 'note', label: 'Note', type: 'multiline', required: true, max_length: 4000 }],
+    })], in_session: null, intervention: gateBrief('decision-51b7e09c3a2d8f14', 'decision', 'Rail, Beacon popover and ::your-turn', V2_REPO),
   }],
 };
 
@@ -169,7 +171,7 @@ const V2_SUMMARY = {
   framing_need: { item_id: V2_REPLY_ID, kind: 'reply_blocked' }, framing_active: null, in_session: null,
   units: [V2_UNIT, { key: 'pr:356', title: 'Rail, Beacon popover and ::your-turn', state: 'running', spine: ['running', 'pending', 'fail', 'pending'],
     badge: 'Retry 2 of 4', tone: 'info', change: { ...V2_CHANGE, change_id: 356 }, featured_stage: 'build',
-    status_line: 'Build Retry 2 of 4 is running; countersign opens when it ends.', active_seconds: 1500, live_anchors_ms: [V2_NOW - 252000], need: null }],
+    status_line: 'Build Retry 2 of 4 is running; acceptance opens when it ends.', active_seconds: 1500, live_anchors_ms: [V2_NOW - 252000], need: null }],
 };
 const V2_SUMMARY_DONE = {
   ...V2_SUMMARY, workstream: 'omnim-ai-factonio-ws6-stack-matrix', title: 'WS-6: stack support matrix', status: 'done', status_label: 'Done', tone: 'ok',
@@ -540,14 +542,13 @@ const P = 'pass';
 export const RAIL_LAND_ID = `land_change:${V2_REPO}:352`;
 const RAIL_DESIGN_ID = `approve_design:${V2_REPO}:pill`;
 const RAIL_REPLY_ID = `reply_blocked:${V2_REPO}:idem`;
-const RAIL_RETRY_LINE = 'Retry 2 of 4 is queued; countersign opens when it ends.';
-/** The served design decisions (`approve_design` / `request_design_revision`): a Why form posted to `/trail/decisions`. */
-const designAction = (kind, label, consequence_label, workstream) => v2Action({ kind, label, consequence_label, endpoint: '/trail/decisions',
-  pins: { decision: kind, phase: 'design', workstream, card_id: 't_des_pill' },
-  inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] });
+const RAIL_RETRY_LINE = 'Retry 2 of 4 is queued; acceptance opens when it ends.';
+const designAction = (option, label, consequence_label, stream) => v2Action({ kind: 'decide', label, consequence_label, endpoint: '/v2/decide',
+  pins: { option, stream, question: 'e_ae2234ee0501', digest: 'c'.repeat(64) },
+  inputs: [{ name: 'note', label: 'Note', type: 'multiline', required: option === 'change_design', max_length: 4000 }] });
 export const railDesignActions = (workstream) => [
   designAction('approve_design', 'Approve design', 'Records the design as approved; Build may start.', workstream),
-  designAction('request_design_revision', 'Request revision', 'Records a design revision request; the design is reworked before Build.', workstream)];
+  designAction('change_design', 'Request revision', 'Records a design revision request; the design is reworked before Build.', workstream)];
 // ===== v2 fixtures: Define and Design rows (UI-v2.2 Unit 5) =====
 // Served `framing_steps` with cards, latest timers, Arenas and a need, `framing_cards` / `arenas` in the details, and
 // `human_decision_count`: a running Define (queued Design) and a Design awaiting approval.
@@ -626,7 +627,7 @@ export const RAIL_INBOX = railInbox('session', [
       [['per-intent', 'One key per payment intent', 'Every retry of a capture is deduplicated, so a timed-out capture is safe to resend. A partial capture needs a new intent.'],
         ['per-attempt', 'One key per capture attempt', 'Partial captures work on one intent. A retry after a timeout can charge twice unless the attempt id is stored first.']],
       'per-intent', 'It makes the timeout retry safe today. Partial captures are not offered yet.') }),
-  railItem(`review_rejection:${V2_REPO}:68`, 'review_rejection', false, 'Code Check rejected PR #68', { workstream: RW_CHK, unit_key: 'pr:68', ago: 50,
+  railItem(`decision:${V2_REPO}:68`, 'decision', false, 'Code Check rejected PR #68', { workstream: RW_CHK, unit_key: 'pr:68', ago: 50,
     context: RAIL_RETRY_LINE, sentence: RAIL_RETRY_LINE }),
 ], 1);
 export const RAIL_GLOBAL_INBOX = railInbox('global', [
@@ -668,7 +669,7 @@ export const RAIL_DETAILS = Object.fromEntries(RAIL_WORKSTREAMS.workstreams.map(
 export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: { human: 3 }, by_repo: { [V2_REPO]: 3 }, by_result_tone: { ok: 2, info: 1 }, by_actor_kind: { human: 3 } },
   items: [
     ledgerItem({ id: 'd_railfixture003', ts_ms: V2_NOW - 1500000, canonical_code: 'reply', label: 'Reply', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, phase: 'build', why: 'One open set per chat; the sidebar remembers it across remounts.' }),
-    ledgerItem({ id: 'd_railfixture002', ts_ms: V2_NOW - 7200000, canonical_code: 'approve_design', label: 'Design approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'design', why: 'The 320 px previews read well in both themes.' }),
+    ledgerItem({ id: 'd_railfixture002', ts_ms: V2_NOW - 7200000, canonical_code: 'decision.made', label: 'Design approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'design', why: 'The 320 px previews read well in both themes.' }),
     ledgerItem({ id: 'd_railfixture001', ts_ms: V2_NOW - 86400000, canonical_code: 'approve_harness', label: 'Harness approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'verify', why: 'Reviewed the four harness commands before Mechanical Verification.' }),
   ] };
 export const RAIL_TRAIL_PATH = `/v2/trail?workstream=${RW_UI}&preset=human&limit=5`;
@@ -751,14 +752,11 @@ export function v2RailFixture(route, query) {
 
 // ===== v2 fixtures: served lanes, `?scene=calm|blocking` (UI-v2.2 Unit 4) =====
 // Every inbox item carries its served `lane`; five maintenance items nothing waits on (Changes merged or closed on the
-// forge without a countersign, a harness no workstream uses). `calm`: nothing blocks (no warn tone, no hold control);
+// forge without an acceptance, a harness no workstream uses). `calm`: nothing blocks (no warn tone, no hold control);
 // `blocking`: today's blockers, then the same five maintenance items. Sidebar and dashboard read the same answers.
-const MAINT_COUNTERSIGN = (n) => v2Action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', accepts_idempotency_key: true, confirmation: 'hold_or_sha',
-  consequence_label: `Accepts the rejected round of change ${n} without another Verify run.`, pins: { repo: 'omnim-ai/factonio', change_id: n, expected_head_sha: V2_HEAD, verify_card_ids: [`t_${n}c`] },
-  inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] });
-const maintRejection = (n, verb, ago) => ({ ...railItem(`review_rejection:${V2_REPO}:${n}`, 'review_rejection', false, `Code Check rejected PR #${n}`,
-  { ago, sentence: 'Verification did not pass this unit; countersign the round to accept it.' }), actions: [MAINT_COUNTERSIGN(n)],
-  lane: 'maintenance', lane_reason: `Change #${n} was ${verb} on the forge without a countersign.` });
+const maintRejection = (n, verb, ago) => ({ ...railItem(`decision:${V2_REPO}:${n}`, 'decision', false, `Code Check rejected PR #${n}`,
+  { ago, sentence: 'The change closed without an acceptance.' }),
+  lane: 'maintenance', lane_reason: `Change #${n} was ${verb} on the forge without an acceptance.` });
 export const LANE_MAINTENANCE = [maintRejection(314, 'merged', 2880), maintRejection(307, 'merged', 4320), maintRejection(52, 'closed', 20160),
   maintRejection(14, 'merged', 40320), { ...railItem('approve_harness:tozes-factonio', 'approve_harness', false, 'Approve the harness of tozes-factonio',
     { repo: 'tozes-factonio', ago: 10080, sentence: 'The live .factonio/ harness is not approved.' }),
@@ -817,7 +815,7 @@ const SERVED_BADGES = new Set(['Queued', 'Building', 'Verifying', 'Rejected', 'I
 const STATE_BADGE = { attention: 'Rejected', needs_input: 'Needs reply', human: 'Ready to publish', queued: 'Queued', gate_wait: 'Checking' };
 const STATE_ACTIVITY = { attention: 'attention', running: 'running', gate_wait: 'running', queued: 'queued' };
 const KIND_REASON = { land_change: 'Merge Gate ready: land #352', approve_design: 'Design waits for your approval',
-  approve_harness: 'Harness waits for your approval', publish_change: 'Verified branch ready to publish', review_rejection: 'AI review rejected',
+  approve_harness: 'Harness waits for your approval', publish_change: 'Verified branch ready to publish', decision: 'Owner question',
   reply_blocked: 'Decision \u00b7 Build' };
 /** A fixture unit's Merge Gate readiness: its fixture-only `landable` fact, else its served `merge_gate.ready_to_land`,
  * else a `land_change` need (removing a need never removes readiness: `calmUnit` keeps it as `landable`). */

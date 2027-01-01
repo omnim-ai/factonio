@@ -19,7 +19,7 @@ class TestRejectionRetry(unittest.TestCase):
 
         from dashboard.plugin_api import router
         from factonio.repos import add_repo
-        from factonio.trail import capture_gate_snapshot, log_decision
+        from factonio.trail import capture_gate_snapshot
 
         ws, repo, slug = "omnim-ai-factonio-i583", "omnim-ai/factonio", "omnim-ai-factonio"
         unit, panel = "reuse-active-verify", "vp_cef2ca580a"
@@ -27,7 +27,6 @@ class TestRejectionRetry(unittest.TestCase):
         target = {"repo": repo, "pr_number": 634, "head_sha": head}
         stamp = f"- Workstream: `{ws}`\n- Unit: `{unit}`\n"
         build = f"## Factonio Build Card\n- Repository: `{repo}`\n{stamp}- Default branch: `main`\n"
-        spawn: dict[str, Any] = {"unit": unit, "base_branch": "main", "parents": [], "seed_branch": None, "branch_seeded": False}
         api = "/api/plugins/factonio"
         app = FastAPI()
         app.include_router(router, prefix=api)
@@ -46,12 +45,12 @@ class TestRejectionRetry(unittest.TestCase):
                            "VALUES (?,'factonio',?,?,?,?,?)", (cid, "completed" if meta else status, at,
                            at + 5 if meta else None, "completed" if meta else None, json.dumps(meta) if meta else None))
                 db.commit()
-
-            def record(name: str, evidence: dict[str, Any], cid: str | None = None) -> None:
-                log_decision(name, workstream=ws, repo_slug=slug, card_id=cid, result="spawned", evidence=evidence)
+                if phase == "build":
+                    from tests._repo_fixtures import seed_build
+                    seq = db.execute("SELECT rowid FROM tasks WHERE id=?", (cid,)).fetchone()[0]
+                    seed_build(ws, cid, unit, repository=repo, created=at, seq=seq, handoff=meta)
 
             card("t_654ee448", "[build] Reuse active Verify", build, "build", 1797710271, target)
-            record("spawn_build", spawn, "t_654ee448")
             lanes = []
             for vendor, verdict, code, behavior in (("openai", "reject", "t_1c90839f", "t_36ccb23a"),
                                                      ("anthropic", "pass", "t_6f1ca6a9", "t_d1b12a8d")):
@@ -62,17 +61,25 @@ class TestRejectionRetry(unittest.TestCase):
                             f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`demo/model`)\n")
                     card(cid, f"[verify:{lane}] {repo}#634 [panel:{vendor}]", body, f"verify-{lane}",
                          1797713173, {**target, "verdict": verdict})
-            record("spawn_verify", {**target, "unit": unit, "target_mode": "pr", "rigor": "high", "panel_id": panel,
-                                    "panel_lanes": lanes, "vendors": ["openai", "anthropic"]})
+            from tests._repo_fixtures import seed_check, seed_review
+            for lane in lanes:
+                lane.update(code_model={}, behavior_model={})
+            seed_review(ws, {"code": "t_1c90839f", "behavior": "t_36ccb23a"}, repository=repo, unit=unit, head=head,
+                        change=634, rigor="high", panel_id=panel, vendors=["openai", "anthropic"], panel_lanes=lanes)
+            for lane in lanes:
+                for kind in ("code", "behavior"):
+                    seed_check(ws, lane[f"verify_{kind}_task_id"], "reject" if lane["vendor"] == "openai" else "pass")
             capture_gate_snapshot({"ok": True, "repo": repo, "head_sha": head, "state": "OPEN", "base_branch": "main"},
                                   repo_slug=slug, forge="github", change_id=634)
 
             def rejection() -> tuple[dict[str, Any], dict[str, Any]]:
-                response = client.get(f"{api}/v2/inbox")
-                self.assertEqual(response.status_code, 200, response.text)
-                [item] = [i for i in response.json()["items"] if i["workstream"] == ws and i["kind"] == "review_rejection"]
-                [sign] = [a for a in item["actions"] if a["kind"] == "countersign"]
-                self.assertEqual(sign["pins"]["panel_id"], panel)
+                from tests.test_rejection_retry_repos import _needs
+                from factonio import ledger
+                item, _ = _needs(client, ws, "decision", "accept_review")
+                assert item
+                sign = item["sign"]
+                asked = next(e for e in ledger.read(ws) if e.id == sign["pins"]["question"])
+                self.assertEqual(asked.data["facts"]["review"]["panel_id"], panel)
                 return item, sign
 
             item, sign = rejection()
@@ -80,7 +87,6 @@ class TestRejectionRetry(unittest.TestCase):
             detail = client.get(f"{api}/v2/workstreams/{ws}").json()
             self.assertEqual(detail["units"][0]["panel"]["dissent_lead"], "openai reject vs anthropic pass")
             card("t_30dd11d0", "[build] Retry: fix panel findings on PR #634 (#583)", build, "build", 1797713610, None)
-            record("spawn_build", spawn, "t_30dd11d0")
             item, sign = rejection()
             self.assertEqual((item["lane"], item["needs_you"], sign["enabled"]), ("handled", False, False))
             self.assertIn("Retry", sign["disabled_reason"])

@@ -9,29 +9,13 @@ and never re-derives them.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import time
 import unittest
 from pathlib import Path
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
-
-def _load_plugin_api(name: str):
-    spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / "dashboard" / "plugin_api.py")
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _client(mod):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    app = FastAPI()
-    app.include_router(mod.router, prefix="/api/plugins/factonio")
-    return TestClient(app)
+from tests._env import isolated_hermes_home
+from tests.test_merged_pr_unit_settlement import _client, _load_plugin_api
 
 
 def _seed_sequential_cards(db_path: Path, now_ts: float, *, child_unit: str) -> None:
@@ -46,7 +30,7 @@ def _seed_sequential_cards(db_path: Path, now_ts: float, *, child_unit: str) -> 
                 "factonio:build",
                 0,
                 "- Unit: `registry-rulesets-and-clone-paths`\n",
-                {"repo": "omnim-ai/factonio", "pr_number": 123},
+                {"repo": "omnim-ai/factonio", "pr_number": 123, "head_sha": "a" * 40},
             ),
             (
                 "t_u2_diff",
@@ -90,6 +74,15 @@ def _seed_sequential_cards(db_path: Path, now_ts: float, *, child_unit: str) -> 
         )
         conn.commit()
 
+    from tests._repo_fixtures import record_board
+    from tests.test_merge_method_and_ask_defaults import _register
+
+    repo, unit = "omnim-ai/factonio", "registry-rulesets-and-clone-paths"
+    _register(db_path.parent, repo, checkout=False)
+    record_board(db_path, "ws-seq", repo, starts={"t_u2_diff": dict(
+        cards={"code": "t_u2_diff"}, unit=unit, build="t_u2_impl", change=123, head="a" * 40,
+        mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True}, verdicts={"code": "reject"})})
+
 
 class TestPrePrSequentialUnitFolding(unittest.TestCase):
     """Pre-PR sequential Build cards must not fold into a parent Delivery Unit."""
@@ -104,9 +97,9 @@ class TestPrePrSequentialUnitFolding(unittest.TestCase):
             res = metrics.thread_cards(home / "kanban.db", workstream="ws-seq")
             self.assertEqual(res["counts"]["unresolved_attention"], 1)
             client = _client(_load_plugin_api("factonio_test_seq_folding_distinct"))
-            r_cards = client.get("/api/plugins/factonio/cards?workstream=ws-seq")
+            r_cards = client.get("/api/plugins/factonio/v2/workstreams/ws-seq")
             self.assertEqual(r_cards.status_code, 200, r_cards.text)
-            self.assertEqual(r_cards.json()["counts"]["unresolved_attention"], 1)
+            self.assertEqual(r_cards.json()["status"], "attention")
             r_status = client.get("/api/plugins/factonio/status")
             self.assertEqual(r_status.status_code, 200, r_status.text)
             self.assertEqual(r_status.json()["counts"]["unresolved_attention"], 1)

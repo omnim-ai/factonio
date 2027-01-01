@@ -56,7 +56,7 @@ class TestNativeStatus(unittest.TestCase):
 
     def _rows(self) -> list[list[str]]:
         rows = []
-        for store in (self.board, self.home / "plugin-data" / "factonio" / "trail.db"):
+        for store in (self.board, self.home / "plugin-data" / "factonio" / "ledger.db"):
             with contextlib.closing(sqlite3.connect(f"{store.as_uri()}?mode=ro", uri=True)) as conn:
                 rows.append(list(conn.iterdump()))
         return rows

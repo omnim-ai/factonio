@@ -1,7 +1,7 @@
 """`GET /v2/events` change feed: which `/v2` entities changed between a cursor and the current watermark.
 
 Stateless and restart-safe: the cursor *is* a watermark, so the feed is derived from `kanban.db` ``task_events``
-(heartbeats ignored), `trail.db` ``decisions`` rowids and file fingerprints, all read ``mode=ro``.
+(heartbeats ignored), ledger event sequences and file fingerprints, all read-only.
 """
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Optional
 
-from .. import trail
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN
 from ..foundation.validators import validate_workstream_slug
 from .watermark import (
@@ -19,7 +18,7 @@ from .watermark import (
     encode_cursor,
     has_table,
     open_kanban,
-    open_trail,
+    open_ledger_snapshot,
     read_watermark,
     same_lineage,
     workstream_versions,
@@ -32,10 +31,10 @@ ALL = "*"
 _KANBAN_ENTITIES = frozenset({"inbox", "insights", "status"})
 _TRAIL_ENTITIES = frozenset({"trail", "inbox", "insights", "status"})
 # Effective policy (config.yaml, repos.json) drives workstream land readiness and `actions[]`, so it invalidates every
-# workstream; harness approvals only feed repo-level `approve_harness` items, never a workstream projection.
+# workstream. Ledger changes can also affect Repository command approvals.
 _FINGERPRINT_ENTITIES: dict[str, frozenset[str]] = {
-    "a": frozenset({"repos", "inbox", "status"}),  # harness approvals
     "c": frozenset({"workstream", "repos", "policy", "inbox", "insights", "status"}),  # root config.yaml
+    "e": frozenset({"workstream", "repos", "inbox", "trail", "status"}),  # ledger questions and answers
     "g": frozenset({"workstream", "inbox", "status"}),  # stored Merge Gate snapshots
     "r": frozenset({"workstream", "repos", "policy", "inbox", "insights", "status"}),  # repos.json
 }
@@ -64,15 +63,9 @@ def _kanban_workstreams(conn: Optional[sqlite3.Connection], since: int, until: i
 
 
 def _trail_workstreams(conn: Optional[sqlite3.Connection], since: int, until: int) -> set[str]:
-    if conn is None or not has_table(conn, "decisions"):
+    if conn is None:
         return set()
-    col = trail.workstream_column(conn, "decisions")
-    # A correction also changes the workstream of the row it supersedes (that row now reads as superseded).
-    rows = conn.execute(
-        f"SELECT {col} FROM decisions WHERE rowid > ? AND rowid <= ? UNION SELECT d.{col} FROM decisions c "
-        "JOIN decisions d ON d.id = c.supersedes_id WHERE c.rowid > ? AND c.rowid <= ?",
-        (since, until, since, until),
-    )
+    rows = conn.execute("SELECT DISTINCT stream FROM events WHERE seq > ? AND seq <= ?", (since, until))
     return _slugs([r[0] for r in rows.fetchall()])
 
 
@@ -101,7 +94,7 @@ def changes_since(since: Optional[Watermark], current: Optional[Watermark] = Non
         if before.get(key) != after.get(key):
             changed |= entities
     try:
-        with open_kanban() as kconn, open_trail() as tconn:
+        with open_kanban() as kconn, open_ledger_snapshot() as tconn:
             if not same_lineage(since, mark, kconn, tconn):
                 return [], cursor, True
             names: set[str] = set()

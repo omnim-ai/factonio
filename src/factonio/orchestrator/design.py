@@ -21,9 +21,11 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
     state_unknown_boundary,
 )
+from .. import ledger
+from ..ledger.observations import assign_design
 from ..summaries import enqueue_best_effort
-from ..trail import record_transition
 from ..foundation.validators import validate_workstream_slug
+from ..verification.plan_review import DEFINE
 from .common import facade, phase_model_kwargs, strict_flag
 from .guards import guard_closed_workstream
 from .plan_checkpoint import admit_design, admit_replay, create_admitted_task
@@ -54,7 +56,7 @@ def spawn_design_card(
     """Create a Design card (pure-Hermes prototyping by default, or opt-in Claude Design `/design`).
 
     A closed workstream (`workstream_closure_status`) is refused before any card or directory exists unless
-    ``allow_closed_workstream=True`` (recorded as ``closed_workstream_override`` in trail.db). The guard and card
+    ``allow_closed_workstream=True`` (recorded as ``closed_workstream_override`` in the ledger). The guard and card
     creation run under `kanban_spawn_lock`; replaying an existing non-archived ``idempotency_key`` returns that card.
     While plan approval is required, a Design whose plan the owner has not approved is refused, ``parents`` or not
     (`plan_checkpoint.admit_design`); an ``off`` provider still skips.
@@ -75,6 +77,8 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
                         board: Optional[str], idempotency_key: Optional[str], allow_closed: bool) -> dict[str, Any]:
     """`spawn_design_card` under `kanban_spawn_lock` and `plan_approval_lock`: an idempotent replay skips the
     closed-workstream refusal and the plan approval."""
+    from .pause_history import require_writable
+    require_writable(workstream)
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before skip_design is recorded
     replay = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key)
     closed_override = False if replay else guard_closed_workstream(workstream, board, allow_closed)[0]
@@ -85,15 +89,10 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
     design_info = resolve_design_provider(repo_slug=slug, override=provider)
 
     if design_info["effective"] == "off":
-        record_transition(
-            "skip_design",
-            workstream=workstream,
-            repo_slug=slug,
-            phase="design",
-            why=str(design_info["reason"]),
-            evidence={"design_provider": design_info["configured"]},
-            result="skipped",
-        )
+        ledger.append(workstream, lambda _: [ledger.New("observation.recorded", "orchestrator", {
+            "kind": "transition", "code": "skip_design", "phase": "design", "repo": slug,
+            "text": design_info["reason"], "result": "skipped", "evidence": {"provider": design_info["configured"]},
+        })])
         return {
             "ok": False,
             "skipped": True,
@@ -106,7 +105,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
 
     admitted = None
     if replay is None:
-        admitted = admit_design(repo, workstream)
+        admitted = admit_design(repo, workstream, board)
     else:
         admit_replay(repo, workstream, board, replay, "Design")
     if design_info["configured"] == "claude-design" and not design_info["claude_available"]:
@@ -126,6 +125,11 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
     short_title = (title or f"UI/UX design for {workstream}").strip()[:108]
     brief_block = f"\n## Design Brief\n{brief.strip()}\n" if (brief and brief.strip()) else ""
 
+    # Hermes's goal judge reads the Card. Without the rest of this line it waits for the owner before the worker may hand over.
+    approval = f"- Approval policy: `{design_info['approval']}`" + (
+        ". Completing this Card is what asks the owner. Their answer comes later and is not part of this Card."
+        if design_info["approval"] == "ask" else "")
+
     body = (
         f"## Factonio Design Card\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
@@ -133,7 +137,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
         f"- Specification: `{spec_path}`\n"
         f"- Design output directory: `{design_dir}`\n"
         f"- Design provider: `{design_info['effective']}` (configured: `{design_info['configured']}`)\n"
-        f"- Approval policy: `{design_info['approval']}`\n"
+        f"{approval}\n"
         f"{admitted.card_line if admitted else ''}"
         f"{brief_block}\n"
         f"## Information Barrier\n"
@@ -177,25 +181,14 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
             session_id=effective_session_id,
             board=board,
             completion_contract="local-only",
+            fence=assign_design(workstream, full_repo, DEFINE, version=admitted.version if admitted else None,
+                                key=design_dir.name if admitted else None,
+                                started=dict(repo=slug, design_provider=design_info["effective"], approval=design_info["approval"],
+                                             parents=list(parents or []), closed_workstream_override=closed_override,
+                                             **(admitted.evidence if admitted else {}))),
         )
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
 
-    record_transition(
-        "spawn_design",
-        workstream=workstream,
-        repo_slug=slug,
-        phase="design",
-        card_id=task_id,
-        why=short_title,
-        evidence={
-            "design_provider": design_info["effective"],
-            "approval": design_info["approval"],
-            "parents": list(parents or []),
-            **({"closed_workstream_override": True} if closed_override else {}),
-            **(admitted.evidence if admitted else {}),
-        },
-        result="spawned",
-    )
     enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "design", "brief": brief or ""},
                         repo_slug=slug)
 

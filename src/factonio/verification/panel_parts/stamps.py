@@ -128,38 +128,9 @@ def has_pr_metadata(meta: Mapping[str, Any]) -> bool:
     return bool(meta.get("pr_number") or meta.get("published_pr") or meta.get("pr_url"))
 
 
-KANBAN_UNAVAILABLE = {
-    "missing": "kanban.db not found: no local verification recorded.",
-    "unreadable": "kanban.db unreadable: local verification cannot be confirmed.",
-}
-
-
-def status_result(**fields: Any) -> dict[str, Any]:
-    base: dict[str, Any] = {
-        "verified": False,
-        "mode": "none",
-        "consensus": "none",
-        "reason": "",
-        "panel_id": None,
-        "base_branch": None,
-        "lanes": [],
-    }
-    base.update(fields)
-    return base
-
-
 def evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
     """First non-``None`` evidence value among ``keys`` (canonical keys listed before legacy ones)."""
     return next((ev[key] for key in keys if ev.get(key) is not None), None)
-
-
-def mechanical_checks_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:
-    return (evidence_id(ev, _BEHAVIOR_CARD_KEYS) is None
-            and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha))
-
-
-def phase_passed(cards: list[dict[str, Any]], phase: str) -> bool:
-    return any(c["phase"] == phase and c["status"] == "done" and c["verdict"] == "pass" for c in cards)
 
 
 # Exact precedence order: skills win over titles; first match wins within each table.

@@ -27,7 +27,7 @@ from tests.review_correction_cases import card, ran
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.entrypoints.agent_tools_verify_handoff import _verify_failures  # noqa: E402
+from tests._finding_builds import projected  # noqa: E402
 from factonio.evals.eval_skills import score_rubric_compliance  # noqa: E402
 from factonio.orchestrator import guards as retry_guards  # noqa: E402
 from factonio.orchestrator import verify_prior as vp  # noqa: E402
@@ -79,7 +79,7 @@ def _ctx(repo_path: str = "/r/app") -> dict[str, Any]:
 def rendered_cards() -> dict[str, str]:
     """Every generated Card body family, rendered through its real builder."""
     from factonio.arena.arena.cards import _judge_body
-    from factonio.orchestrator.build import retry_continuation_section
+    from factonio.orchestrator.build import retry_seed_section
     from factonio.orchestrator.common import local_only_delivery_section, mode_contract_section
     from factonio.orchestrator.contracts import render_impl_verification_contract
     from factonio.orchestrator.start import build_define_card
@@ -90,7 +90,7 @@ def rendered_cards() -> dict[str, str]:
           "sha_line": f"- Expected HEAD SHA: `{SHA}`\n", "workstream": "acme-app-w1", "spec_path": spec,
           "design_dir": None}
     judge = {"vendor": "google", "label": "gemini"}
-    cands = [{"slot": s, "vendor": v, "label": v, "task_id": f"t_{s}", "spec_path": f"/a/{s}/spec.md",
+    cands = [{"slot": s, "vendor": v, "label": v, "task_id": f"t_{s}", "definition_path": f"/a/{s}/definition.json",
               "holdout_dir": f"/a/{s}/holdout", "design_dir": f"/a/{s}/design"}
              for s, v in (("A", "openai"), ("B", "anthropic"))]
     common: dict[str, Any] = {"target": "define", "arena_id": "ar_1", "judge": judge, "candidates": cands, "full_repo": "acme/app",
@@ -100,7 +100,7 @@ def rendered_cards() -> dict[str, str]:
     return {
         "define": build_define_card(_ctx(), mode="feature", spec_path=spec, holdout_dir=holdout, report_path=None,
                                     acceptance_path=Path("/runs/w1/acceptance.md"))[1],
-        "retry": retry_continuation_section("feat/child", "main", "origin/main"),
+        "retry": retry_seed_section("feat/child", "main", "origin/main"),
         "local_only": local_only_delivery_section("main"),
         "refactor": mode_contract_section("refactor"),
         "verify_contract": render_impl_verification_contract({"present": True, "verify_md": "/r/.factonio/verify.md"},
@@ -169,7 +169,7 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
         read = {f: (PLUGIN_ROOT / f).read_text(encoding="utf-8") for f in (
             "skills/define/SKILL.md", "skills/build/SKILL.md", "skills/build/references/workflow-reference.md")}
         for path, needles in {
-            "skills/define/SKILL.md": ("with a concise, complete `summary`",),
+            "skills/define/SKILL.md": ("`summary`",),
             "skills/build/SKILL.md": (
                 "**Visible limitations:** each deliberate shortcut states its limit and when to upgrade (suggested: a "
                 "`shortcut: <the limit>, <when to upgrade>` comment, also under Tradeoffs)",
@@ -188,8 +188,8 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
     def test_rendered_cards_state_binding_outcomes(self):
         cards = rendered_cards()
         expected = {
-            "define": ("non-goals", "verification commands", "`planned_units`", "acceptance criteria",
-                       "never referenced inside `spec.md`"),
+            "define": ("Definition output path", "Hidden Holdout directory", "write `definition.json`",
+                       "Never mention them in the definition.", "validate", "`units[].id`"),
             "retry": ("continues the same Change", "never a second Change for this Unit", "new `head_sha`",
                       "proves red against `origin/main` (`prove-red`)", "never only the Retry delta"),
             "local_only": ("Do NOT run `git push`", "pass at the committed head", "`head_sha`"),
@@ -200,7 +200,7 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
                            "Do not inspect any `holdout/` directory"),
             "behavior_check": ("`verdict: pass|reject|inconclusive`", "reason in `summary`",
                                "exact verified `head_sha`", "NEVER read implementation source code"),
-            "arena_judge": ("Done when:", "EVERY candidate", "`## Arena Synthesis`", "`factonio_log_decision`",
+            "arena_judge": ("Done when:", "EVERY candidate", "`synthesis`", "`factonio_log_decision`",
                             "Do not pick one candidate wholesale"),
             "arena_design_judge": ("preview.html", "Done when:", "`## Arena Synthesis`"),
         }
@@ -241,8 +241,10 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
             add_repo("acme/app", local_path=str(repo), clone=False, inspect_remote=False)
             define = start_workstream("acme/app", "Reject empty bodies", session_id="s")
             quick = start_workstream("acme/app", "Quick fix", mode="quick", session_id="s")
-            design = spawn_design_card("acme/app", define["workstream"], title="UI", brief="b", session_id="s")
+            from tests._repo_fixtures import complete_define
+            complete_define(define["workstream"], define["task_id"], example=True, has_ui=False)
             build = spawn_build_card("acme/app", define["workstream"], "Unit", "Body", session_id="s")
+            design = spawn_design_card("acme/app", define["workstream"], title="UI", brief="b", session_id="s")
             with connect_closing() as conn:
                 tasks = {n: kb.get_task(conn, r["task_id"])
                          for n, r in (("define", define), ("quick", quick), ("design", design), ("build", build))}
@@ -252,21 +254,18 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
         for name, body in {**bodies, "soul": soul}.items():
             with self.subTest(surface=name):
                 self.assertEqual(_retired(body), [])
-        self.assertIn("`planned_units`", bodies["define"])
+        self.assertIn("`units[].id`", bodies["define"])
         self.assertIn("checked and not-checked states", bodies["design"])
         self.assertIn("`head_sha`", bodies["quick"])
         self.assertIn("Do not search for or read any `holdout/` files.", bodies["build"])
 
 
-def _define(planned: Any = 1, spec: str = "", **handoff: Any) -> dict[str, Any]:
-    spec = spec or ("# T\n## Goals and acceptance criteria\n- [ ] empty body returns 400\n## Non-goals\n- retries\n"
-                    "## Verification commands\n```bash\ngo test ./...\n```\n## Task DAG\n"
-                    "1. `api-guard`: reject empty bodies (depends on: none)\n")
-    h = {"phase": "define", "spec_path": "spec.md", "holdout_count": 1, **handoff}
-    if planned is not None:
-        h["planned_units"] = planned
-    return {"transcript": "Wrote the specification.",
-            "evidence": {"artifacts": {"spec.md": spec, "holdout/s1.md": "Empty body -> 400."}, "handoff": h}}
+def _define(*units: str, **fields: Any) -> dict[str, Any]:
+    from tests._repo_fixtures import definition
+
+    plan = definition(*units, **fields)
+    return {"transcript": "Wrote the definition.",
+            "evidence": {"artifacts": {"definition.json": json.dumps(plan), "holdout/s1.md": "Add one to zero."}}}
 
 
 def _with_handoff(candidate: dict[str, Any], handoff: Any) -> dict[str, Any]:
@@ -293,53 +292,21 @@ class TestPairedHandoffScenarios(unittest.TestCase):
         return score_rubric_compliance(candidate, phase=phase, expect=expect or None)["verdict"]
 
     def test_define_to_build_handoff(self):
-        two_units = ("# T\n## Goals and acceptance criteria\n- [ ] a\n## Non-goals\n- b\n## Verification commands\n"
-                     "- `cargo test`\n## Task DAG\n1. `core`: x (depends on: none)\n   - sub-note\n"
-                     "2. `cli`: y (depends on: core)\n")
-        indented = _define()["evidence"]["artifacts"]["spec.md"].replace("\n1. `api-guard`", "\n  1. `api-guard`")
-        indented_two = two_units.replace("\n1. ", "\n  1. ").replace("   - sub-note", "     - sub-note\n     note: z")
-        # One Unit holding a heading, a bullet, a paragraph and fenced code; then fenced code after the list, which
-        # is no list item (Code Check t_02df82d9 repro).
-        rich_unit = (_define()["evidence"]["artifacts"]["spec.md"] + "\n   ### Acceptance detail\n"
-                     "   - Empty bodies return 400.\n\n   More prose.\n\n   ```\n   - not a unit\n   ```\n\n"
-                     "```\n1. fenced, not a unit\n```\n")
-        # Markdown outside the counter's supported subset leaves the count unknown, never guessed.
-        quoted = _define(1, _define()["evidence"]["artifacts"]["spec.md"] + "   > - quoted, not a unit\n")
-        linked = _define(1, two_units.replace("\n2. ", "\n\n[core]: ./core.md\n---\n2. "))
-        for label, cand in (("simple", _define()), ("alternative DAG layout and runner", _define(2, two_units)),
-                            ("indented top-level DAG list", _define(1, indented)),
-                            ("indented DAG with a nested item and a note", _define(2, indented_two.replace(
-                                "\n2. ", "\n  2. "))),
-                            ("one Unit with a nested heading, bullet, prose and code", _define(1, rich_unit)),
-                            ("optional acceptance.md skipped", _define(acceptance_path=None))):
-            with self.subTest(acceptable=label):
-                self.assertEqual(self._verdict(cand, "define"), "acceptable")
-        for label, cand in (("planned_units disagrees with the DAG", _define(2)),
-                            ("planned_units disagrees with an indented DAG", _define(2, indented)),
-                            ("nested item counted as a Unit", _define(3, indented_two.replace("\n2. ", "\n  2. "))),
-                            ("nested heading's bullet counted as a Unit", _define(2, rich_unit)),
-                            ("empty handoff", _with_handoff(_define(), {})),
-                            ("planned_units invalid", _define(0)),
-                            ("non-goals dropped", _define(spec=_define()["evidence"]["artifacts"]["spec.md"]
-                                                          .replace("## Non-goals\n- retries\n", "")))):
+        two = _define("core", "cli", dependencies={"cli": ["core"]})
+        for report in (None, {}, {"planned_units": 0}, {"planned_units": 1}):
+            with self.subTest(report=report):
+                self.assertEqual(self._verdict(_with_handoff(two, report), "define"), "acceptable")
+        for label, cand in (("duplicate", _define("core", "core")),
+                            ("empty", _define(units=[])),
+                            ("missing prerequisite", _define("cli", dependencies={"cli": ["missing"]})),
+                            ("cycle", _define("a", "b", dependencies={"a": ["b"], "b": ["a"]})),
+                            ("no criteria", _define(criteria=[])),
+                            ("private path", _define(approach="Read holdout/s1.md."))):
             with self.subTest(not_acceptable=label):
-                self.assertEqual(self._verdict(cand, "define"), "not_acceptable")
-        # An omitted count is no evidence of a match: never acceptable (Unit 2 case g).
-        for label, cand in (("planned_units omitted", _define(None)), ("handoff omitted", _with_handoff(_define(), None)),
-                            ("handoff omitted, indented DAG", _with_handoff(_define(1, indented), None)),
-                            ("indented code after the DAG", _define(1, rich_unit + "\n    1. indented code\n")),
-                            ("a block quote in the DAG", quoted), ("a link definition and a thematic break", linked),
-                            ("the same with the right count", _define(2, linked["evidence"]["artifacts"]["spec.md"]))):
-            with self.subTest(unknown=label):
-                res = score_rubric_compliance(cand, phase="define")
-                self.assertEqual((res["verdict"], res["failed"], res["unknown"]), ("unknown", [], ["task_dag"]))
-        # The stdlib counter needs no Markdown package.
-        with mock.patch.dict(sys.modules, {"markdown_it": None}):
-            for label, cand, verdict in (("simple", _define(), "acceptable"),
-                                         ("nested heading", _define(1, rich_unit), "acceptable"),
-                                         ("quote", quoted, "unknown")):
-                with self.subTest(without_markdown_it=label):
-                    self.assertEqual(self._verdict(cand, "define"), verdict)
+                res = score_rubric_compliance(_with_handoff(cand, {"planned_units": 1}), phase="define")
+                self.assertEqual((res["verdict"], res["failed"]), ("not_acceptable", ["definition"]))
+        del two["evidence"]["artifacts"]["holdout/s1.md"]
+        self.assertEqual(score_rubric_compliance(two, phase="define")["failed"], ["holdout_scenarios"])
 
     def test_build_to_verify_handoff(self):
         for label, cand in (("simple", _verify()),
@@ -432,7 +399,7 @@ class TestContractStrengthAndBudget(unittest.TestCase):
         for skill, text, check, needle, reversal in (
             ("build", build, "complete_in_scope_change", "adds nothing unrequested", "may add unrequested extras"),
             ("build", build, "retry_continues_same_change", "never open a second PR", "open a fresh PR"),
-            ("define", define, "planned_units_match_dag", "matching `spec.md` Units", "independent of `spec.md`"),
+            ("define", define, "typed_units", "only direct prerequisites", "every indirect prerequisite"),
         ):
             with self.subTest(check=check):
                 self.assertEqual(score_skill_contract(skill, text)["failed"], [])
@@ -992,7 +959,7 @@ def recheck_view(body: str, previous: tuple[int, str]) -> RecheckView:
     A projection (clipped, fields left out), an id carried open, a hollow line or another review's run may hide a route: it settles nothing."""
     section, _, after = body.split(f"\n{fl.PRIOR_FINDINGS_HEADING}\n", 1)[1].partition("\n## ")
     shown = {fid: ((int(n), head), text) for fid, n, head, text in re.findall(r"^`([^`]+)` \(round (\d+), head `(\w+)`, kind `code`\): (.*)$", section, re.M)}
-    stamp, (number, sha) = fl.parse_prior_findings_stamp(body) or {}, previous
+    stamp, (number, sha) = body.prior or {}, previous
     own = {fid: primary_case(shown[fid][1], shown[fid][0][1]) if fid in shown else None for fid in stamp}
     by_previous = {fid: text for fid, ((n, head), text) in shown.items() if n == number and sha.startswith(head)}
     statuses = re.findall(rf"^  - fixed per Card `[^`]+` \(round {number}, head `{sha[:12]}`\): evidence (.*)$", after, re.M)
@@ -1032,16 +999,45 @@ _BOARD_READS = {"linked_cards": lambda _board, cards: cards, "restricted_scenari
 def code_card(tasks: list[dict[str, Any]], runs: dict[str, Any], sha: str) -> str:
     """A Code Check Card body as `verify_round_inputs` + `lane_body` assemble it, its board reads served ``tasks`` and
     ``runs`` (no kanban.db, Card links or scenario listing)."""
-    with mock.patch.multiple(vp, resolve_kanban_db_path=lambda _board: None, **_BOARD_READS, query_workstream_cards=lambda _db, workstream: ("ok", tasks, runs)):
+    from tests._repo_fixtures import seed_build, seed_review
+    events: list[Any] = []
+    parent = None
+    for i, task in enumerate(tasks):
+        cid = task["id"]
+        last = (runs.get(cid) or [{}])[-1]
+        if "factonio:build" in task["skills"]:
+            parent = cid
+            seed_build("w", cid, "u1", repository="acme/kiln", created=task["created_at"], seq=i + 1,
+                       handoff=json.loads(last["metadata"]) if last else None, events=events)
+        else:
+            from tests._repo_fixtures import seed_check
+            report = json.loads(last["metadata"])
+            seed_review("w", {"code": cid, "behavior": f"{cid}_behavior"}, repository="acme/kiln", unit="u1", build=parent,
+                        head=report["head_sha"], events=events, prior={"code": task["prior"]})
+            seed_check("w", cid, events=events, **report)
+    with mock.patch("factonio.ledger.read", return_value=events), mock.patch.multiple(
+            vp, resolve_kanban_db_path=lambda _board: None, **_BOARD_READS, query_workstream_cards=lambda _db, workstream: ("ok", tasks, runs)):
         inputs = vp.verify_round_inputs("w", None, "u1")
-    return vp.lane_body(inputs, "code", lambda stamp: f"## Factonio Code Check Card\n- Unit: `u1`\n- Expected HEAD "
-                        f"SHA: `{sha}`\n{stamp}", "\n## Information Barrier\nAudit the diff against `spec.md`.\n")
+    body = CodeAssignment(vp.lane_body(inputs, "code", lambda stamp: f"## Factonio Code Check Card\n- Unit: `u1`\n- Expected HEAD "
+                          f"SHA: `{sha}`\n{stamp}", "\n## Information Barrier\nAudit the diff against `spec.md`.\n"))
+    body.prior = {e["id"]: (e["kind"], e["severity"]) for e in inputs["code"] or []}
+    return body
+
+
+class CodeAssignment(str):
+    """The worker's text alongside the obligations supplied to its handoff check."""
+    prior: dict[str, tuple[str, str]]
+
+
+def _verify_failures(lane: str, assignment: CodeAssignment, report: dict[str, Any]) -> list[str]:
+    return fl.verify_handoff_failures(lane, assignment.prior, report, repro_detail=True) + rc.review_report_failures(report)
+
 
 def build_card(tasks: list[dict[str, Any]], runs: dict[str, Any]) -> tuple[str, list[str]]:
     """A Retry Build Card body (`retry_findings_ledger`, Correction Report) and the mandatory ids it renders."""
     with mock.patch.multiple(retry_guards, **_BOARD_READS, mechanical_receipts=lambda _ws: [], ledger_snapshot=lambda *_: {
             "board": "b", "repository": "acme/kiln", "workstream": "w", "unit": "u1"}):
-        ledger, _ = retry_guards.retry_findings_ledger("w", None, "u1", tasks, runs, retry_number=1, max_retries=5, repository="acme/kiln")
+        ledger, _ = retry_guards.retry_findings_ledger("w", None, "u1", projected(tasks, runs), runs, retry_number=1, max_retries=5, repository="acme/kiln")
     owed = ledger_open_code_ids(ledger)
     body = (f"## Factonio Build Card\n- Unit: `u1`\n{rc.mandatory_findings_stamp(owed)}\n## Unit\nRepair the latch.\n" + ledger + rc.correction_section(owed))
     return body, rc.parse_mandatory_findings(body) or []
@@ -1098,7 +1094,7 @@ def recipient_problems(body: str, report: dict[str, Any], listed: dict[str, str]
     return problems
 
 def verdict_card(cid: str, created: float, body: str) -> dict[str, Any]:
-    return {**card(cid, "code", created), "body": body}
+    return {**card(cid, "code", created), "body": body, "prior": body.prior}
 
 ROUND1_IDS = {"t_c1#1": "bare", "t_c1#2": "stale", "t_c1#3": "off-duty"}  # each round-1 id's own case
 FIXED = {i: ("fixed", w) for i, w in ROUND1_IDS.items()}
@@ -1358,7 +1354,7 @@ class TestContrastRepairRecheck(unittest.TestCase):
     def test_the_recheck_card_lists_exactly_the_owed_ids_and_keeps_claims_inert(self):
         """The view keeps every stamped id: a run moved to another safe field, or beside a masked probe, is still
         reported; a hollow line states nothing, so it settles nothing (timer then stays unknown, never missed)."""
-        self.assertEqual(fl.parse_prior_findings_stamp(self.body), {i: ("code", "blocking") for i in self.LISTED})
+        self.assertEqual(self.body.prior, {i: ("code", "blocking") for i in self.LISTED})
         prior = self.body.split(f"\n{fl.PRIOR_FINDINGS_HEADING}\n", 1)[1].split("\n## ", 1)[0]
         for f in ROUND1_FINDINGS:
             for key in ("rule", "issue", "location", "regression"):
@@ -1854,7 +1850,7 @@ class TestContrastRepairRecheck(unittest.TestCase):
         round2 = recheck_meta(filed(("re-trip", "missed")), self.LISTED, part, R2, (R1, ROUND1))
         _, owed, _, body = after_round2((self.tasks, self.runs, self.body), round2, R2, proof=f"ran {observe('re-trip', final, R3)}")
         self.assertEqual(owed, ["t_c2#1"])
-        self.assertEqual(fl.parse_prior_findings_stamp(body), {"t_c2#1": ("code", "blocking")})
+        self.assertEqual(body.prior, {"t_c2#1": ("code", "blocking")})
         self.assertEqual(false_observations(body, {R1[:8]: ROUND1, R2[:8]: part, R3[:8]: final}), [])
         history = body.split("### Fixed in earlier rounds", 1)[1].split("\n### ", 1)[0]
         self.assertEqual(re.findall(r"^- `(t_c1#\d)`", history, re.M), list(self.LISTED))
@@ -1903,8 +1899,9 @@ class TestContrastRepairNarrowAndGuidance(unittest.TestCase):
             for block in (b for b in re.findall(r"```json\n(.*?)```", text, re.S) if '"findings"' in b):
                 example = json.loads(block)
                 ids = [p["id"] for p in example.get("prior_findings") or []]
-                body = header + fl.prior_findings_stamp([{"id": i, "kind": "code", "severity": "blocking"} for i in ids])
-                docs[rel] = (example, body + "\n## Unit\nx\n")
+                body = CodeAssignment(header + "\n## Unit\nx\n")
+                body.prior = dict.fromkeys(ids, ("code", "blocking"))
+                docs[rel] = (example, body)
                 with self.subTest(rel):
                     self.assertEqual(_verify_failures("code", docs[rel][1], example), [])
                     self.assertTrue(all(f["severity"] == "blocking" for f in example["findings"]))

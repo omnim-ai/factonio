@@ -1,5 +1,4 @@
-"""The `/v2` JSON body reader, strict `POST /v2/trail/decisions` and `POST /retry-decision` body validation (v1 `HTTPException`s; the routes map
-them to the `/v2` envelope) and the owner's Retry-limit decision write (`record_retry_decision`)."""
+"""Strict `/v2` JSON body validation and Trail writes."""
 
 from __future__ import annotations
 
@@ -14,14 +13,11 @@ from fastapi.routing import APIRoute
 from . import bootstrap, validation
 
 _projection_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.ledger")
+_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.ledger")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
-_retry_limit = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry_limit")
 _watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
-_retry_wake = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry_wake")
-_retry_decision = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.retry_decision")
-_actions = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.actions")
-STORE_DOWN = "trail.db or kanban.db is unavailable: the decision was not recorded."
+STORE_DOWN = "the ledger or kanban.db is unavailable: the decision was not recorded."
 
 
 V2_DECISION_FIELDS = (
@@ -93,11 +89,11 @@ def evidence_draft_decision_id(body: dict[str, Any]) -> str:
 
 def reject_override_target(supersedes_id: str, error: Callable[[int, str, str], Exception]) -> None:
     """``409 conflict`` when a correction targets an override row; ``404`` when it targets no row; ``503`` when
-    `trail.db` exists but is unreadable."""
+    `the ledger` exists but is unreadable."""
     try:
         is_override = _projection_ledger.load_override_target(supersedes_id)
     except _watermark.StoreUnavailableError:
-        raise error(503, "store_unavailable", "trail.db is unreadable: the decision was not recorded.") from None
+        raise error(503, "store_unavailable", "the ledger is unreadable: the decision was not recorded.") from None
     if is_override is None:
         raise error(404, "not_found", "supersedes_id does not reference an existing decision.")
     if is_override:
@@ -159,73 +155,6 @@ def is_json_media_type(content_type: Optional[str]) -> bool:
     return not media or media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
 
 
-RETRY_DECISION_FIELDS = ("repo", "workstream", "unit", "assessment_card_id", "expected_run_id", "choice", "confirmed")
-RETRY_DECISION_OPTIONAL = ("why",)  # served as a required input only where the choice directs the next Build
-RETRY_RESPONSE_FIELDS = ("ok", "decision_id", "choice", "assessment_card_id", "workstream", "unit")
-RETRY_OWNER_ONLY = ("The Retry-limit decision is owner-only: it cannot be recorded from a Factonio worker; the owner "
-                    f"uses {_retry_limit.OWNER_SURFACES}.")
-RECORDED = "Decision recorded. The Workstream's session was asked to continue with it."
-RECORDED_NO_WAKE = ("Decision recorded, but Factonio could not wake the Workstream's session: tell the Workstream's "
-                    "session to continue.")
-ATTEMPTS = 3
-
-
-def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
-    """The arguments of a strictly validated `POST /retry-decision` body: exactly the served pins (``unit`` ``null``
-    for the implicit Unit, ``expected_run_id`` the assessed run, a positive integer), ``confirmed: true`` and the
-    optional served ``why`` input (a clean multiline string of at most `actions.WHY_MAX_LENGTH`; ``None`` when absent)
-    (``HTTPException`` 422 on anything else; nothing is coerced, no actor or idempotency key is accepted). Whether
-    this choice requires or refuses ``why`` is decided by the recorder, never by the key's presence. A ``terms_digest``
-    makes it a reviewed decision (`_reviewed_decision_request`), whatever else the body holds."""
-    if "terms_digest" in body:
-        return _reviewed_decision_request(body)
-    if not set(RETRY_DECISION_FIELDS) <= set(body) <= {*RETRY_DECISION_FIELDS, *RETRY_DECISION_OPTIONAL}:
-        raise validation.unprocessable(f"The body takes exactly: {', '.join(RETRY_DECISION_FIELDS)}, and the "
-                                       "served why input where the action asks for it.")
-    out = _retry_pins(body)
-    out["why"] = validation.require_clean_str(body, "why", max_len=_actions.WHY_MAX_LENGTH, multiline=True)
-    return out
-
-
-def _reviewed_decision_request(body: dict[str, Any]) -> dict[str, Any]:
-    """The arguments of the pinned variant: exactly the served pins, ``terms_digest``, the required ``why`` and, only for
-    a choice that takes a direction, the required ``instructions``. Text the Trail would alter is refused."""
-    directed = isinstance(body.get("choice"), str) and body["choice"] in _retry_decision.INSTRUCTED_CHOICES
-    texts = ("why", "instructions") if directed else ("why",)
-    if set(body) != {*RETRY_DECISION_FIELDS, "terms_digest", *texts}:
-        raise validation.unprocessable(f"With terms_digest the body takes exactly: {', '.join(RETRY_DECISION_FIELDS)}, "
-                                       "terms_digest, why, and instructions for different_approach and spec_conflict.")
-    out = _retry_pins(body)
-    if not _retry_decision.is_terms_digest(body["terms_digest"]):
-        raise validation.unprocessable("terms_digest must be 64 lowercase hexadecimal characters.")
-    public = _projection_ledger.redactor(_projection_ledger.path_prefixes(validation.registered_repos()))
-    for name in texts:
-        out[name] = str(validation.require_clean_str(body, name, required=True, max_len=_retry_decision.OWNER_TEXT_MAX,
-                                                     multiline=True)).strip()
-        if public(validation.scrub_public(out[name])) != out[name]:
-            raise validation.unprocessable(f"{name} holds text the Decision Trail cannot show back unchanged (a host path, "
-                                           "a hidden scenario or a carriage return); remove it.")
-    return {**out, "terms_digest": body["terms_digest"]}
-
-
-def _retry_pins(body: dict[str, Any]) -> dict[str, Any]:
-    """The confirmed pins both variants share, each strictly typed."""
-    validation.require_confirmed(body)
-    out: dict[str, Any] = {name: validation.require_clean_str(body, name, required=True)
-                           for name in ("repo", "assessment_card_id")}
-    out["workstream"] = validation.validate_workstream_slug(body["workstream"])
-    out["unit"] = None if body["unit"] is None else validation.require_clean_str(body, "unit", required=True)
-    run_id = body["expected_run_id"]
-    if type(run_id) is not int or run_id < 1:
-        raise validation.unprocessable("expected_run_id must be a positive integer (the assessed run).")
-    out["expected_run_id"] = run_id
-    choice = body["choice"]
-    if not isinstance(choice, str) or choice not in _retry_limit.OUTCOMES:
-        raise validation.unprocessable(f"choice must be one of {', '.join(_retry_limit.OUTCOMES)}.")
-    out["choice"] = choice
-    return out
-
-
 def log_human_decision(decision: str, fields: dict[str, Any], key: Optional[str],
                        error: Callable[[int, str, str], Exception]) -> tuple[dict[str, Any], bool]:
     """`POST /v2/trail/decisions`' one idempotent human row (``(row, replayed)``); refusals raise ``error``."""
@@ -238,75 +167,16 @@ def log_human_decision(decision: str, fields: dict[str, Any], key: Optional[str]
         raise error(404, "not_found", "supersedes_id does not reference an existing decision.") from None
     except ValueError as exc:
         raise error(422, "invalid_request", str(exc)) from None
-    except (sqlite3.Error, OSError):
-        raise error(503, "store_unavailable", "trail.db is unavailable: the decision was not recorded.") from None
+    except (_ledger.LedgerUnavailable, sqlite3.Error, OSError):
+        raise error(503, "store_unavailable", "the ledger is unavailable: the decision was not recorded.") from None
 
 
 def recorded_item(decision_id: str, registered: Any, error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
-    """The just-recorded row as its `LedgerItemV2` (``503`` when `trail.db` cannot serve it back)."""
+    """The just-recorded row as its `LedgerItemV2` (``503`` when `the ledger` cannot serve it back)."""
     try:
         item = _projection_ledger.load_item(decision_id, registered)
     except _watermark.StoreUnavailableError as exc:
         raise error(503, "store_unavailable", str(exc)) from None
     if item is None:
-        raise error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
+        raise error(503, "store_unavailable", "the ledger is unavailable: the recorded decision cannot be read.")
     return dict(item)
-
-
-def refuse_retry_worker(error: Callable[[int, str, str], Exception]) -> None:
-    """`POST /retry-decision`'s ``403`` in worker context, naming the owner's surfaces; writes nothing."""
-    if _config.in_worker_context():
-        raise error(403, "forbidden", RETRY_OWNER_ONLY)
-
-
-def retry_decision(payload: Any, error: Callable[[int, str, str], Exception], *,
-                   record_reviewed: Callable[..., dict[str, Any]]) -> dict[str, Any]:
-    """`POST /retry-decision`: the worker refusal first (``403``), then the strict body, then the one write, then the
-    wake of the Workstream's driving session (``notified``: the host accepted it; never proof of a Build). A reviewed
-    body is written only by ``record_reviewed`` (`retry_review.record_reviewed_decision`), never by the unpinned write."""
-    refuse_retry_worker(error)
-    args = retry_decision_request(validation.require_json_object(payload))
-    row = record_retry_decision(
-        args, error, record_reviewed if "terms_digest" in args else _retry_limit.record_dashboard_decision)
-    notified = _retry_wake.wake_driving_session(row)
-    return {**{k: row[k] for k in RETRY_RESPONSE_FIELDS if k in row}, "notified": notified,
-            "message": RECORDED if notified else RECORDED_NO_WAKE}
-
-
-def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str], Exception],
-                          record: Callable[..., dict[str, Any]]) -> dict[str, Any]:
-    """Record the owner's one decision through ``record`` (actor ``human``; unpinned, the why is the owner's typed reason
-    where the choice directs the next Build, else the assessed run's recommendation; reviewed, the owner's reason; it
-    revalidates the Card, run, binding and choice and writes at most one row per assessment Card). Refusals write
-    nothing and raise ``error(status, code, message)``: 403 worker, 409
-    already decided / replaced, 422 refused, 503 store unavailable. A store failure on the way (a read torn by a
-    concurrent decision's commit) is settled by the once-only key under the Trail write lock: a decision recorded
-    meanwhile is 409, none is retried up to `ATTEMPTS` times, an unreadable store is 503."""
-    validation.registered_repos()  # 503 when repos.json is unreadable, never a "not registered" refusal
-    names = ("repo", "workstream", "unit", "assessment_card_id", "choice")
-    for attempt in range(ATTEMPTS):
-        try:
-            return dict(record(*(args[n] for n in names), **{k: x for k, x in args.items() if k not in names}))
-        except PermissionError:
-            raise error(403, "forbidden", RETRY_OWNER_ONLY) from None
-        except _retry_limit.RetryDecisionConflict as exc:
-            raise error(409, "conflict", str(exc)) from None
-        except (_retry_limit.RetryStoreUnavailable, sqlite3.Error, OSError):
-            _settle_store_failure(args["assessment_card_id"], attempt, error)
-        except ValueError as exc:
-            raise error(422, "invalid_request", str(exc)) from None
-    raise AssertionError("unreachable")
-
-
-def _settle_store_failure(card_id: str, attempt: int, error: Callable[[int, str, str], Exception]) -> None:
-    """After a store failure: ``409`` when a decision on ``card_id`` is committed (read under the Trail write lock),
-    ``503`` when the Trail is unreadable or this was the last attempt, else return (the caller tries again)."""
-    try:
-        decided = _trail.retry_decided_locked(card_id)
-    except (sqlite3.Error, OSError):  # TrailUnavailable is an sqlite3.OperationalError
-        raise error(503, "store_unavailable", STORE_DOWN) from None
-    if decided is not None:
-        raise error(409, "conflict", f"the owner already decided on assessment Card {card_id} ({decided}); it is "
-                                     "decided once") from None
-    if attempt == ATTEMPTS - 1:
-        raise error(503, "store_unavailable", STORE_DOWN) from None

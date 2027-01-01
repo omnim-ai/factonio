@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start, write_spec
+from tests._repo_fixtures import _set_repo_field, complete_define
 from tests.test_verify_panel import _register
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -131,8 +132,16 @@ class TestOrchestratorTriggers(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            _set_repo_field("acme-svc", design_approval="auto")
             started = start_workstream("acme/svc", "Add rate limiting", mode="feature")
-            spawn_design_card("acme/svc", started["workstream"], title="Rate limit UI")
+            from factonio.config.config import run_data_dir
+            from tests._repo_fixtures import definition, seed_design
+            (run_data_dir(started["workstream"]) / "definition.json").write_text(json.dumps(definition("bucket", has_ui=True)))
+            complete_define(started["workstream"], started["task_id"], has_ui=True)
+            design = spawn_design_card("acme/svc", started["workstream"], title="Rate limit UI")
+            (Path(design["design_dir"]) / "DESIGN.md").write_text("# Rate limit UI\n")
+            seed_design(design["task_id"])
+            _complete(design["task_id"], "pass", "Rate limit UI")
             spawn_build_card("acme/svc", started["workstream"], "Token bucket", "Add a token bucket", unit="bucket")
             start_workstream("acme/svc", "Fix typo", mode="quick")
             self.assertFalse(_db(home).exists())
@@ -171,6 +180,7 @@ class TestOrchestratorTriggers(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             workstream = "acme-svc-ws"
+            write_spec(workstream)
             with _enabled():
                 design = spawn_design_card("acme/svc", workstream, title="Rate limit settings", brief="A settings panel")
                 impl = spawn_build_card("acme/svc", workstream, "Token bucket", "Add a token bucket",
@@ -192,6 +202,7 @@ class TestOrchestratorTriggers(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            record_start("acme-svc-ws")
             with _enabled():
                 first = spawn_build_card("acme/svc", "acme-svc-ws", "Token bucket", "Body", unit="bucket",
                                                   idempotency_key="k1")
@@ -214,6 +225,7 @@ class TestOrchestratorTriggers(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            record_start("acme-svc-ws")
             with _enabled():
                 card = spawn_design_card("acme/svc", "acme-svc-ws", title="Panel", brief="see holdout/s1.md")
             self.assertNotIn("holdout/", json.dumps(_input(home, "card_name", card["task_id"])))
@@ -247,12 +259,12 @@ class TestPanelAttention(unittest.TestCase):
     def test_evaluate_panel_enqueues_only_when_recording(self):
         from factonio import orchestrator
 
-        lanes = {"vp_abc123": [{"task_id": "t_1"}]}
-        with isolated_hermes_home(stores=True) as home, _enabled(), \
-                mock.patch.object(orchestrator, "load_panel_lanes", return_value=lanes), \
-                mock.patch.object(orchestrator, "summarize_panel", return_value={**self.SUMMARY, "lanes": [],
-                                                                                 "merge_allowed": False}), \
-                mock.patch.object(orchestrator, "expected_panel_lane_ids", return_value=None):
+        from tests._repo_fixtures import seed_panel
+        with isolated_hermes_home(stores=True) as home, _enabled():
+            _register(home)
+            seed_panel("ws", {"openai": "t_1", "anthropic": "t_2"}, "t_3", panel_id="vp_abc123",
+                       repository="acme/svc", change=7, head="a" * 40,
+                       verdicts={"t_1": "reject", "t_2": "pass", "t_3": "pass"})
             orchestrator.evaluate_verification_panel(panel_id="vp_abc123", record_trail=False)
             self.assertFalse(_db(home).exists())
             orchestrator.evaluate_verification_panel(panel_id="vp_abc123", record_trail=True)
@@ -427,16 +439,16 @@ class TestGateTriggers(unittest.TestCase):
         self.assertFalse(_only_waiting_on_ci(_gate(blockers=[])))
 
     def test_merge_refusals_are_queued_and_merges_are_not(self):
-        from factonio.repos.publish_merge import record_land
+        from factonio.repos import publish_merge as merge
 
-        common = dict(expected_head_sha=None, method="squash", delete_branch=True, allow_patch_continuity=False,
-                      allow_stacked_merge=False, workstream=None, card_id=None, actor=None)
         with isolated_hermes_home(stores=True) as home:
-            with _enabled():
-                record_land("acme/svc", 12, {"ok": False, "error": "PR failed merge gate: Failed checks: ci",
-                                               "gate": _gate()}, **common)
-                record_land("acme/svc", 20, {"ok": False, "error": "HEAD mismatch", "gate": None}, **common)
-                record_land("acme/svc", 21, {"ok": True, "merged": True, "gate": _gate(pr_number=21)}, **common)
+            with _enabled(), mock.patch.object(merge, "_prepare", side_effect=[
+                dict(refused=True, error="PR failed merge gate: Failed checks: ci", gate=_gate()),
+                dict(refused=True, error="HEAD mismatch", gate=None),
+                dict(refused=False, merged=True, gate=_gate(pr_number=21)),
+            ]):
+                for number in (12, 20, 21):
+                    merge.land_change("acme/svc", number)
             self.assertEqual(_keys(home), [("gate_hold", "acme/svc#12"), ("gate_hold", "acme/svc#20")])
             fields = _input(home, "gate_hold", "acme/svc#20")
             self.assertEqual((fields["decision"], fields["result"], fields["reason"]),
@@ -528,6 +540,11 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             inconclusive = _create_card("[verify:behavior] PR #7", "factonio:verify-behavior")
             passed = _create_card("[verify:code] PR #8", "factonio:verify-code")
             build = _create_card("[implement] x", "factonio:build")
+            from tests._repo_fixtures import seed_review
+            seed_review("acme-svc-ws", {"code": rejected, "behavior": inconclusive}, repository="acme/svc",
+                        head="a" * 40, change=7, verdicts={"code": "reject", "behavior": "inconclusive"})
+            seed_review("acme-svc-ws", {"code": passed, "behavior": "t_pending"}, repository="acme/svc",
+                        head="b" * 40, change=8, verdicts={"code": "pass"})
             _complete(rejected, "reject", "Missing test for holdout/scenario.md path")
             _complete(inconclusive, "inconclusive", "Could not start server")
             _complete(passed, "pass", "ok")
@@ -540,6 +557,17 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             fields = _input(home, "card_attention", rejected)
             self.assertEqual((fields["event"], fields["verdict"]), ("verdict", "reject"))
             self.assertNotIn("holdout/", json.dumps(fields))
+            before = _rows(home)
+            from hermes_cli.kanban_db_connect import connect_closing
+            with connect_closing() as conn:
+                for tid, forged in ((rejected, "pass"), (inconclusive, "reject"), (passed, "reject")):
+                    conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?", (json.dumps({"verdict": forged}), tid))
+                    conn.execute("UPDATE tasks SET title = ? WHERE id = ?", ("Edited holdout/scenario.md", tid))
+                conn.commit()
+            with _enabled():
+                for tid in (rejected, inconclusive, passed):
+                    on_task_completed(task_id=tid, assignee="factonio", summary="Changed holdout/scenario.md")
+            self.assertEqual(_rows(home), before)
 
     def test_worker_exit_failures_and_triage_are_queued_clean_exits_are_not(self):
         from factonio.runtime.summary_hooks import on_worker_exited

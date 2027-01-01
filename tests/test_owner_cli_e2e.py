@@ -1,5 +1,5 @@
-"""Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`,
-`specialists set|remove`, `pause`, `resume`) and the owner-only fork settings of `add|update`.
+"""Real `hermes factonio` CLI subprocesses for worker refusals, setup, checks, cache, specialists, pause and
+resume. Owner approvals use the registered CLI in process with a simulated owner terminal.
 
 The worker-context refusal controls always run, Kanban workers included (the worker-ancestor ones need Linux
 `/proc`). The owner-context flows (register ->
@@ -37,10 +37,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.config.config import in_worker_context  # noqa: E402
 from factonio.harness import bootstrap_verify_harness  # noqa: E402
-from factonio.config import config as config_module  # noqa: E402
 from tests import test_merge_only_build as merge_only  # noqa: E402
 
-_REAL_ANCESTORS = config_module._ancestor_environs  # `isolated_hermes_home` replaces it for the suite
 CLI = (sys.executable, "-m", "hermes_cli.main", "factonio")
 CLI_TIMEOUT = 300
 # The setup step: fills the `node_modules` dep_cache tree from deps.lock and writes into the shared tool cache.
@@ -118,7 +116,14 @@ class _Hermes:
         return code, json.loads(out.getvalue())
 
     def run(self, *argv: str, **extra: str) -> tuple[int, Any]:
-        """``hermes factonio <argv> --json`` in a real subprocess: ``(exit code, parsed stdout)``."""
+        """Use the owner's terminal fixture for approvals; keep refusals and other commands in real subprocesses."""
+        owner = argv[:2] in (("harness", "approve"), ("specialists", "set"), ("specialists", "remove"))
+        if (owner or argv[0] in ("done", "resume")) and not extra:
+            from tests._promise_world import _in_terminal
+
+            with mock.patch.dict(os.environ, self.env(), clear=True):
+                code, text, _ = _in_terminal(argv)
+            return code, json.loads(text)
         proc = subprocess.run([*CLI, *argv, "--json"], env=self.env(**extra), capture_output=True, text=True,
                               timeout=CLI_TIMEOUT, check=False)
         try:
@@ -142,8 +147,9 @@ class _Hermes:
         assert not {"HERMES_KANBAN_TASK", "HERMES_PROFILE"} & set(env), env
 
     def approvals(self) -> dict[str, Any]:
-        path = self.data / "harness_approvals.json"
-        return json.loads(path.read_text(encoding="utf-8"))["approvals"] if path.exists() else {}
+        from factonio.harness.approval import load_approval_snapshot
+        with mock.patch.dict(os.environ, self.env(), clear=True):
+            return load_approval_snapshot()
 
 
 def _remove_home(home: Path) -> None:
@@ -161,14 +167,6 @@ def _remove_home(home: Path) -> None:
         except OSError:
             time.sleep(0.25)
     shutil.rmtree(home)
-
-
-def _offline_path(root: Path) -> str:
-    """A ``PATH`` whose ``gh`` always fails, so registration reads nothing from GitHub."""
-    (root / "bin").mkdir()
-    (root / "bin" / "gh").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    (root / "bin" / "gh").chmod(0o755)
-    return f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}"
 
 
 @contextlib.contextmanager
@@ -236,18 +234,16 @@ class TestWorkerContextRefusal(unittest.TestCase):
                                   capture_output=True, text=True, timeout=CLI_TIMEOUT, check=True)
             self.assertEqual(proc.stdout.strip(), "True")
 
-    def test_a_worker_marker_refuses_a_specialist_countersign_and_its_revoke_with_zero_mutations(self) -> None:
+    def test_a_worker_marker_refuses_accepting_and_taking_back_a_review_with_zero_mutations(self) -> None:
         with _hermes() as h:
             before = (_tree(h.data), _tree(h.repo))
-            sign = ("countersign", h.slug, "feat/x", "--expected-head-sha", "a" * 40, "--specialist", "sdk",
-                    "--policy-revision", "b" * 64, "--why", "accept", "--confirm")
-            for argv in (sign, ("countersign", h.slug, "feat/x", "--revoke", "d_0123456789ab", "--why", "no",
-                                "--confirm")):
+            for option in ("accept_review", "take_back"):
+                argv = ("decide", "e_0123456789ab", "--option", option, "--note", "Review.")
                 code, res = h.run(*argv, HERMES_KANBAN_TASK="t_probe")
                 self.assertEqual((code, res["ok"]), (1, False), (argv, res))
                 self.assertIn("owner-only", res["error"], argv)
             self.assertEqual((_tree(h.data), _tree(h.repo)), before)
-            self.assertFalse((h.data / "trail.db").exists())
+            self.assertFalse(list(h.data.glob("*.db")))
 
     def test_a_worker_marker_or_ancestor_refuses_specialist_policy_writes_with_zero_mutations(self) -> None:
         with _hermes() as h:
@@ -265,7 +261,7 @@ class TestWorkerContextRefusal(unittest.TestCase):
                     self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))
                     self.assertIn("owner-only", res["error"], (name, argv))
             self.assertEqual((_tree(h.data), _tree(h.repo)), before)
-            self.assertFalse((h.data / "trail.db").exists())
+            self.assertFalse(list(h.data.glob("*.db")))
 
     def test_a_worker_marker_or_ancestor_refuses_done_with_zero_mutations(self) -> None:
         with _hermes() as h:
@@ -278,22 +274,7 @@ class TestWorkerContextRefusal(unittest.TestCase):
                 self.assertEqual((code, res["ok"]), (1, False), (name, res))
                 self.assertIn("owner-only", res["error"], name)
             self.assertEqual(_tree(h.data), before)
-            self.assertFalse((h.data / "trail.db").exists())
-
-    def test_a_worker_marker_or_ancestor_refuses_fork_settings_with_zero_mutations(self) -> None:
-        with _hermes() as h:
-            before = (_tree(h.data), _tree(h.repo))
-            runners: list[tuple[str, Any]] = [("env marker", lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe"))]
-            if os.path.isdir("/proc"):
-                runners.append(("ancestor marker", h.via_worker_ancestor))
-            for name, run in runners:
-                for argv in (("update", h.slug, "--integration-merge-policy", "auto", "--max-retries", "9"),
-                             ("update", h.slug, "--clear-integration"),
-                             ("add", "acme/app", "--no-clone", "--integration-publish-policy", "auto")):
-                    code, res = run(*argv)
-                    self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))
-                    self.assertIn("Owner-only field(s) integration_", res["error"], (name, argv))
-            self.assertEqual((_tree(h.data), _tree(h.repo)), before)
+            self.assertFalse(list(h.data.glob("*.db")))
 
     def test_ci_never_skips_the_owner_context_flows(self) -> None:
         ci = (PLUGIN_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -315,11 +296,12 @@ class TestOwnerContextCli(unittest.TestCase):
         return git("rev-parse", "HEAD"), git("status", "--porcelain=v1", "-z", "--untracked-files=all")
 
     def test_done_marks_a_between_units_workstream_done_once(self) -> None:
-        from factonio import trail
-        from factonio.trail.store import bootstrap_store
+        from tests._env import record_start
         from hermes_cli.kanban_db_connect import connect_closing
 
         with _hermes() as h:
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                record_start("acme-svc-ws", h.slug)
             with connect_closing(db_path=h.home / "kanban.db") as conn:
                 conn.execute("INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at) VALUES "
                              "('t_a', '[build] A', '', 'factonio', 'done', 'acme-svc-ws', '[\"factonio:build\"]', 100)")
@@ -327,45 +309,30 @@ class TestOwnerContextCli(unittest.TestCase):
                              "VALUES ('t_a', 'factonio', 'completed', 100, 101, 'completed', ?)",
                              (json.dumps({"pr_number": 5, "repo": "acme/svc"}),))
                 conn.commit()
-            db = h.data / "trail.db"
-            bootstrap_store(db)  # the Trail this Workstream's start created; Workstream writers never create it
-            trail.log_decision("land_change", workstream="acme-svc-ws", repo_slug="acme/svc", phase="merge",
-                               evidence={"change_id": 5}, result="merged", db_path=db)
+            from tests._landing import landing
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                landing(workstream="acme-svc-ws", repo_slug="acme/svc", phase="merge", why="merged",
+                        evidence={"change_id": 5}, result="merged")
             code, res = h.run("done", "acme-svc-ws", "--why", "No more units planned")
             self.assertEqual((code, res["ok"], res["done"], res["already_done"]), (0, True, True, False), res)
             code, again = h.run("done", "acme-svc-ws")
             self.assertEqual((code, again["already_done"], again["decision_id"]), (0, True, res["decision_id"]), again)
-            rows = trail.query_decisions(workstream="acme-svc-ws", db_path=db)
-            done = [r for r in rows if r["decision"] == "close_workstream"]
-            self.assertEqual([(r["id"], r["actor"], r["why"]) for r in done],
-                             [(res["decision_id"], "cli", "No more units planned")])
+            from factonio import ledger
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                done = ledger.commands(["done"], ["acme-svc-ws"])
+            self.assertEqual([(r.id, r.actor, r.data["note"]) for r in done],
+                             [(res["decision_id"], "owner", "No more units planned")])
             code, missing = h.run("done", "acme-svc-none")
             self.assertEqual((code, missing["ok"], missing["not_found"]), (1, False, True), missing)
-
-    def test_fork_settings_add_update_and_clear(self) -> None:
-        from factonio import trail
-
-        with _hermes() as h, isolated_hermes_home() as fixtures:
-            checkout = _make_repo(fixtures, "app")
-            _git(checkout, "remote", "add", "origin", "https://github.com/acme/app.git")
-            _git(checkout, "remote", "add", "fork", "git@github.com:me/app.git")
-            code, res = h.run("add", "acme/app", "--path", str(checkout), "--no-clone", "--integration-remote", "fork",
-                              "--integration-repo", "me/app", PATH=_offline_path(fixtures))
-            self.assertEqual((code, res["repo"]["integration_repo"]), (0, "me/app"), res)
-            code, res = h.run("update", "acme/app", "--integration-publish-policy", "auto")
-            self.assertEqual((code, res["repo"]["integration_publish_policy"]), (0, "auto"), res)
-            code, res = h.run("update", "acme/app", "--integration-repo", "acme/app")
-            self.assertEqual((code, res["ok"]), (1, False), res)
-            code, res = h.run("update", "acme/app", "--clear-integration")
-            self.assertEqual((code, "integration_repo" in res["repo"]), (0, False), res)
-            rows = trail.query_decisions(repo="acme-app", db_path=h.data / "trail.db")
-            self.assertEqual([(r["decision"], r["actor"]) for r in rows], [("update_repo", "cli")] * 3)
 
     def test_specialist_rerun_starts_once_replays_and_refuses_a_stale_attempt(self) -> None:
         from hermes_cli import kanban_db
         from hermes_cli.kanban_db_connect import connect_closing
 
         def complete(card_id: str, verdict: str) -> None:
+            from tests._repo_fixtures import seed_check
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                seed_check("acme-ws", card_id, verdict, reason="r")
             with connect_closing(db_path=h.home / "kanban.db") as conn:
                 self.assertTrue(kanban_db.complete_task(conn, card_id, summary=verdict, metadata={
                     "verdict": verdict, "reviewer_id": "sdk", "head_sha": head, "reason": "r", "findings": []}))
@@ -383,9 +350,9 @@ class TestOwnerContextCli(unittest.TestCase):
             self.assertEqual(h.run("harness", "approve", h.slug)[0], 0)
             self.assertEqual(h.run("specialists", "set", h.slug, "sdk", "--name", "SDK", "--role", "required", "--brief",
                                    "Flag removed methods.", "--confirm")[0], 0)
-            spec = h.data / "runs" / "acme-ws" / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- It behaves.\n", encoding="utf-8")
+            from tests._env import write_spec
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                write_spec("acme-ws", repository=h.slug)
             with connect_closing(db_path=h.home / "kanban.db"):  # creates the board a first `hermes kanban init` would
                 pass
             code, res = h.run("verify", h.slug, "--workstream", "acme-ws", "--branch", "feat/x", "--head-sha", head)
@@ -428,7 +395,7 @@ class TestOwnerContextCli(unittest.TestCase):
 
             code, res = h.run("harness", "approve", h.slug)
             self.assertEqual((code, res["ok"], res["approved"]), (0, True, True), res)
-            self.assertEqual([g["digest"] for g in h.approvals()[res["approval_key"]]["grants"]], [res["approved_digest"]])
+            self.assertEqual([g["digest"] for g in h.approvals()[res["approval_key"]]], [res["approved_digest"]])
 
             code, setup = h.run("harness", "setup", str(h.repo))
             self.assertEqual((code, setup["ok"], setup["setup"]["status"]), (0, True, "pass"), setup)
@@ -506,10 +473,8 @@ class TestOwnerContextCli(unittest.TestCase):
         with _hermes() as h:
             seed = ("from hermes_cli import kanban_db as kb\n"
                     "from hermes_cli.kanban_db_connect import connect_closing\n"
-                    "from factonio import trail\n"  # as `start` does: create the Trail, its entry precedes the Card
-                    "from factonio.trail.store import bootstrap_store\n"
-                    "bootstrap_store()\n"
-                    "trail.log_decision('start_workstream', workstream='acme-ws', phase='build', result='spawned')\n"
+                    "from factonio.orchestrator.run_documents import record_request\n"
+                    "record_request('acme-ws', None, mode=None, first_card=True, title='q', repo='', repository='', request='q')\n"
                     "with connect_closing() as c:\n"
                     "    print(kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws',"
                     " skills=['factonio:build']))\n")
@@ -518,6 +483,7 @@ class TestOwnerContextCli(unittest.TestCase):
             code, paused = h.run("pause", "acme-ws", "--why", "owner check")
             self.assertEqual((code, paused["paused"], paused["held"]), (0, True, [card]), paused)
             code, again = h.run("pause", "acme-ws")
+            self.assertEqual(code, 0, again)
             self.assertEqual((code, again["already_paused"], again["decision_id"]), (0, True, paused["decision_id"]))
             code, status = h.run("status", "--workstream", "acme-ws")
             self.assertEqual((code, status["paused"], status["pause"]["held"]), (0, True, [card]), status)
@@ -537,9 +503,8 @@ class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
     setUp = TestOwnerContextCli.setUp
 
     def _answer(self, fx: Any, *argv: str, typed: str = "") -> tuple[int, dict[str, Any], str]:
-        """``(exit code, JSON result, what the terminal showed)`` of ``merge-only-limit``. ``typed`` replaces the shown
-        code; ``"^D"`` closes the terminal's input. The caller check reads this process's real ancestors; only the CI
-        runner's own markers are hidden from it."""
+        """``(exit code, JSON result, what the terminal showed)`` of ``decide``. ``typed`` replaces the shown
+        code; ``"^D"`` closes the terminal's input. Use the same owner shell as the other decision tests."""
         controller, terminal = pty.openpty()
         shown: list[str] = []
 
@@ -552,16 +517,12 @@ class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
                         os.write(controller, b"\x04" if typed == "^D" else f"{typed or asked[-1]}\n".encode())
                         return
 
-        def owned(env: Any) -> dict[str, str]:
-            return {k: v for k, v in env.items() if k not in ("CI", "GITHUB_ACTIONS")}
+        from tests._promise_world import _owners_terminal
 
-        ancestors = [owned(env) for env in _REAL_ANCESTORS()]
         thread = threading.Thread(target=owner, daemon=True)
         out, code = io.StringIO(), 0
         with open(terminal, encoding="utf-8") as tin, \
-                open(os.dup(terminal), "w", encoding="utf-8") as tout, \
-                mock.patch.object(config_module, "_ancestor_environs", return_value=ancestors), \
-                mock.patch.dict(os.environ, owned(os.environ), clear=True), \
+                open(os.dup(terminal), "w", encoding="utf-8") as tout, _owners_terminal(), \
                 mock.patch("factonio.repos._run_gh", fx.forge), mock.patch.object(sys, "stdin", tin), \
                 mock.patch.object(sys, "stderr", tout), contextlib.redirect_stdout(out):
             thread.start()
@@ -577,46 +538,49 @@ class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
         with merge_only.fixture(merge_only.CONFLICT) as fx:
             source, request_id = self._asked(fx)
             refs, cards, retries = fx.refs(), merge_only.cards(), merge_only.retries()
-            code, res, shown = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
-            self.assertEqual((code, res["ok"], res["choice"], res["admitted_card_id"]), (0, True, "grant", None), res)
-            for exact in (request_id, fx.ref("feat/unit"), fx.ref("main"), *res["earlier_card_ids"]):
+            code, res, shown = self._answer(fx, "decide", request_id, "--option", "grant")
+            self.assertEqual((code, res["ok"], merge_only.answers(request_id)), (0, True, ["grant"]), res)
+            terms = merge_only.limit_question(request_id).asked.data["facts"]["terms"]
+            self.assertEqual((terms["old_head_sha"], terms["target_base_sha"]), (fx.ref("feat/unit"), fx.ref("main")))
+            self.assertEqual([r["evidence"]["choice_id"] for r in merge_only._merge_rows("spawn_build")], [None, None])
+            for exact in (request_id, fx.ref("feat/unit")[:12], fx.ref("main")[:12], *terms["earlier_card_ids"]):
                 self.assertIn(exact, shown)
             self.assertEqual((fx.refs(), merge_only.cards(), merge_only.retries()), (refs, cards, retries))
-            code, again, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
+            code, again, _ = self._answer(fx, "decide", request_id, "--option", "grant")
             self.assertEqual((code, again["decision_id"]), (0, res["decision_id"]))
-            code, other, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "decline")
+            code, other, _ = self._answer(fx, "decide", request_id, "--option", "decline")
             self.assertEqual((code, other["ok"]), (1, False))
             built = merge_only.ask(fx, "mo-3", card_id=source)
             self.assertEqual((built["ok"], built["count_used"]), (True, 3), built)
             self.assertFalse(merge_only.ask(fx, "mo-4", card_id=source)["ok"])
-            self.assertEqual([r["result"] for r in merge_only._trail_rows("merge_only_choice")], ["grant"])
+            self.assertEqual(merge_only.answers(request_id), ["grant"])
             for name in ("land_change", "publish_change", "retry_limit_decision", "rebase_change"):
                 self.assertEqual(merge_only._trail_rows(name), [], name)
 
     def test_merge_only_decline_keeps_the_cap_closed(self) -> None:
         with merge_only.fixture(merge_only.CONFLICT) as fx:
             source, request_id = self._asked(fx)
-            code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "decline")
-            self.assertEqual((code, res["choice"]), (0, "decline"), res)
+            code, res, _ = self._answer(fx, "decide", request_id, "--option", "decline")
+            self.assertEqual((code, merge_only.answers(request_id)), (0, ["decline"]), res)
             self.assertFalse(merge_only.ask(fx, "mo-3", card_id=source)["ok"])
 
     def test_merge_only_wrong_code_cancellation_and_drift_record_nothing(self) -> None:
         with merge_only.fixture(merge_only.CONFLICT) as fx:
             _, request_id = self._asked(fx)
             for typed, why in (("00000000", "does not match"), ("yes", "does not match"), ("^D", "Cancelled")):
-                code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant", typed=typed)
+                code, res, _ = self._answer(fx, "decide", request_id, "--option", "grant", typed=typed)
                 self.assertEqual((code, res["ok"]), (1, False), (typed, res))
                 self.assertIn(why, res["error"])
             fx.move_base({"drift.txt": "d\n"})
-            code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
+            code, res, _ = self._answer(fx, "decide", request_id, "--option", "grant")
             self.assertEqual((code, res["ok"]), (1, False), res)
-            self.assertIn("not the live head of main", res["error"])
-            self.assertEqual(merge_only._trail_rows("merge_only_choice"), [])
+            self.assertIn("Change, its base or its earlier Builds changed", res["error"])
+            self.assertEqual(merge_only.answers(request_id), [])
 
     def test_merge_only_grant_does_not_survive_a_moved_base(self) -> None:
         with merge_only.fixture(merge_only.CONFLICT) as fx:
             source, request_id = self._asked(fx)
-            self.assertEqual(self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")[0], 0)
+            self.assertEqual(self._answer(fx, "decide", request_id, "--option", "grant")[0], 0)
             fx.move_base({"drift.txt": "d\n"})
             res = merge_only.ask(fx, "mo-3", card_id=source)
             self.assertEqual((res["ok"], res["blocked_by"]), (False, "merge_only_limit"))

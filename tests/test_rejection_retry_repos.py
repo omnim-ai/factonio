@@ -28,8 +28,9 @@ def _register(home: Any, repo: str) -> None:
 
 
 def _needs(client: Any, ws: str, kind: str, sign_kind: str) -> tuple[Optional[dict[str, Any]], int]:
-    """``(the rejection item of ``kind`` with its ``sign_kind`` action, Needs you count)``; the Workstream detail,
-    `GET /status` attention and the inbox agree on that count."""
+    """The ledger decision and its exact answer, checking all four attention counts."""
+    from factonio.orchestrator.handoffs import check_questions
+    check_questions()
     items = [i for i in client.get(f"{API}/v2/inbox").json()["items"] if i["workstream"] == ws]
     count = sum(1 for i in items if i["needs_you"])
     detail = client.get(f"{API}/v2/workstreams/{ws}").json()
@@ -41,7 +42,7 @@ def _needs(client: Any, ws: str, kind: str, sign_kind: str) -> tuple[Optional[di
     if not found:
         return None, count
     [item] = found
-    [sign] = [a for a in item["actions"] if a["kind"] == sign_kind]
+    [sign] = [a for a in item["actions"] if a["kind"] == "decide" and a["pins"]["option"] == sign_kind]
     return {**item, "sign": sign}, count
 
 
@@ -90,7 +91,8 @@ class TestReviewRejectionByRepository(_Steps):
         from hermes_cli.kanban_db import SCHEMA_SQL
 
         from dashboard.plugin_api import router
-        from factonio.trail import capture_gate_snapshot, log_decision
+        from factonio.trail import capture_gate_snapshot
+        from tests._repo_fixtures import seed_build
 
         ws, repo, slug, unit, panel = ("omnim-ai-factonio-i583", "omnim-ai/factonio", "omnim-ai-factonio",
                                        "reuse-active-verify", "vp_cef2ca580a")
@@ -119,8 +121,8 @@ class TestReviewRejectionByRepository(_Steps):
                 body = (f"## Factonio Build Card\n- Repository: `{stamped}`\n- Workstream: `{ws}`\n"
                         f"- Unit: `{stamped_unit}`\n- Default branch: `main`\n")
                 card(cid, body, "build", at or clock[0], meta, status)
-                log_decision("spawn_build", workstream=ws, repo_slug=stamped.replace("/", "-"), card_id=cid,
-                             result="spawned", evidence={"unit": stamped_unit, "base_branch": "main", "parents": []})
+                seq = db.execute("SELECT rowid FROM tasks WHERE id=?", (cid,)).fetchone()[0]
+                seed_build(ws, cid, stamped_unit, repository=stamped, created=at or clock[0], seq=seq, handoff=meta)
 
             def finish(cid: str) -> None:
                 db.execute("UPDATE tasks SET status='blocked', result='stopped' WHERE id=?", (cid,))
@@ -139,13 +141,19 @@ class TestReviewRejectionByRepository(_Steps):
                             f"- Unit: `{unit}`\n"
                             f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`demo/model`)\n")
                     card(cid, body, f"verify-{lane}", 1797713173, {**target, "verdict": verdict}, "done")
-            log_decision("spawn_verify", workstream=ws, repo_slug=slug, result="spawned",
-                         evidence={**target, "unit": unit, "target_mode": "pr", "rigor": "high", "panel_id": panel,
-                                   "panel_lanes": lanes, "vendors": ["openai", "anthropic"]})
+            from tests._repo_fixtures import seed_check, seed_review
+
+            for lane in lanes:
+                lane.update(code_model={}, behavior_model={})
+            seed_review(ws, {"code": "t_1c90839f", "behavior": "t_36ccb23a"}, repository=repo, unit=unit, head=head,
+                        change=634, rigor="high", panel_id=panel, vendors=["openai", "anthropic"], panel_lanes=lanes)
+            for lane in lanes:
+                for kind in ("code", "behavior"):
+                    seed_check(ws, lane[f"verify_{kind}_task_id"], "reject" if lane["vendor"] == "openai" else "pass")
             capture_gate_snapshot({"ok": True, "repo": repo, "head_sha": head, "state": "OPEN", "base_branch": "main"},
                                   repo_slug=slug, forge="github", change_id=634)
             self.repo, self.unit = repo, unit
-            yield (lambda: _needs(client, ws, "review_rejection", "countersign"),
+            yield (lambda: _needs(client, ws, "decision", "accept_review"),
                    lambda cid, stamped, u, status: build(cid, stamped, u, status), finish)
 
     def test_only_a_build_stamped_for_the_changes_repository_retires_its_review_rejection(self):
@@ -164,7 +172,7 @@ class TestSpecialistRejectionByRepository(v2s._Home, _Steps):
             conn.execute("UPDATE tasks SET body=? WHERE id='t_b21'", (stamp,))
             conn.commit()
         _register(self.home, FOREIGN)
-        cards = lg._round(v2s.POLICY)
+        cards = v2s._review.specialist_round(v2s.POLICY, unit=unit, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk")
         offset = [1000]  # `_insert_cards` dates a card ``now - 1000 + offset``: after the roster round
 
@@ -174,6 +182,10 @@ class TestSpecialistRejectionByRepository(v2s._Home, _Steps):
             v2s.fx._fixtures()[1]._insert_cards(db, v2s.WS, [{"id": cid, "title": f"[build] {cid}", "status": status,
                                                               "skill": "factonio:build", "offset": offset[0],
                                                               "body": body}])
+            from tests._repo_fixtures import seed_build
+            with closing(sqlite3.connect(db)) as conn:
+                created, seq = conn.execute("SELECT created_at, rowid FROM tasks WHERE id=?", (cid,)).fetchone()
+            seed_build(v2s.WS, cid, stamped_unit, repository=stamped, created=int(created), seq=seq)
 
         def finish(cid: str) -> None:
             with closing(sqlite3.connect(db)) as conn:
@@ -182,7 +194,7 @@ class TestSpecialistRejectionByRepository(v2s._Home, _Steps):
 
         def read() -> tuple[Optional[dict[str, Any]], int]:
             v2s.memo.clear()
-            return _needs(self._client(), v2s.WS, "specialist_rejection", "countersign_specialists")
+            return _needs(self._client(), v2s.WS, "decision", "accept_review")
 
         self.walk(read, add, finish, repo, unit)
 

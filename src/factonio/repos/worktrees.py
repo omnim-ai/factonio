@@ -18,7 +18,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo, list_repos
 from ..foundation.git_cli import clean_git_env, git_err, parse_status_z, run_git, run_git_ro
-from ..foundation.ports import CloseChangeReq
+from ..foundation.ports import CloseChangeReq, ForgeError
 from ..foundation.validators import full_sha_or_none, validate_change_id, validate_full_sha
 from ..foundation.vocabulary import WORKTREE_BUCKETS
 from ..harness.audit import audit_regenerable_dirs
@@ -887,11 +887,14 @@ def _release_local_branch(
         repo=repo_identity(entry), change_id=branch, reason="superseded", delete_branch=True,
         expected_head_sha=sha, checkout=checkout,
     ))
-    return None if closed.ok else f"{kept}: {closed.error}"
+    if not closed.ok:
+        # Safety holds returned above are final; failure of the actual deletion is retryable.
+        raise ForgeError(closed.error or "could not delete the branch")
+    return None
 
 
 # Implicit housekeeping (`worktree_housekeeping`), judging holders with this module's `_release_holder`.
-housekeep_branch = partial(_housekeep_branch, holder=_release_holder)
+housekeep_branch: partial[WorktreeCleanup] = partial(_housekeep_branch, holder=_release_holder)
 housekeep_card_exit = partial(_housekeep_card_exit, holder=_release_holder)
 sweep_archived_cards = partial(_sweep_archived_cards, holder=_release_holder)
 

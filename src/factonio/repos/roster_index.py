@@ -1,4 +1,4 @@
-"""Which targets of `trail.db` may hold a specialist roster: the index a read asks before it decides any review
+"""Which ledger targets may hold a specialist roster: the index a read asks before it decides any review
 (pure; `specialist_gate.roster_index` reads its rows, and `specialist_gate` alone decides a review)."""
 
 from __future__ import annotations
@@ -24,8 +24,6 @@ class GoverningRound(NamedTuple):
     row: Mapping[str, Any]
     roster: Mapping[str, Any]
     binding: Mapping[str, Any]
-
-from ..foundation.vocabulary import on_fork
 
 
 def repo_spellings(entry: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -80,12 +78,12 @@ def index_rosters(rows: Iterable[tuple[str, Any, Any, Mapping[str, Any]]]) -> Ro
     links: set[tuple[str, Any, str]] = set()
     for repo, decision, result, ev in rows:
         pr, branch = ev.get("pr_number"), ev.get("branch")
-        if decision == "spawn_verify" and ev.get("specialists") is not None:
+        if decision == "round.opened" and ev.get("specialists") is not None:
             if isinstance(pr, _SCALAR):
                 rostered.add((repo, ("pr", pr)))
             elif pr is None and isinstance(branch, str):
                 rostered.add((repo, ("branch", branch)))
-        elif decision == "publish_change" and result == "published" and not on_fork(ev) and isinstance(branch, str) \
+        elif decision == "publish_change" and result == "published" and isinstance(branch, str) \
                 and isinstance(ev.get("change_id"), _SCALAR):
             links.add((repo, ev["change_id"], branch))
     return RosterIndex(frozenset(rostered), frozenset(links))

@@ -3,11 +3,12 @@ strip, reviewers, pull request status and lines changed, and that the list and t
 
 from __future__ import annotations
 
+from tests._landing import landing as seed_landing
+
 import collections
 import itertools
 import json
 import random
-import sqlite3
 import subprocess
 import sys
 import time
@@ -30,11 +31,10 @@ from factonio.projections import workstreams as ws  # noqa: E402
 from factonio.projections.retry_limit import RetryInputs  # noqa: E402
 from factonio.trail.reserved_rows import NO_LINKS, TrailLinks  # noqa: E402
 from factonio.verification.retry_charges import RetryRecords  # noqa: E402
-from tests._repeat_fixtures import unpinned_decisions  # noqa: E402
+from tests.test_retry_limit import decision, events  # noqa: E402
 from tests.test_v2_retry_history import _decided, _done_runs, _iso, _receipt, _reviewer  # noqa: E402
 from tests.test_v2_workstreams import OTHER_SHA, SHA, T0, _card, _gate, _pr, _schemas, _verified_pr_unit  # noqa: E402
 
-setUpModule = unpinned_decisions
 KEY = "pr:acme/api#7"
 STAGES = ["build", "mechanical_verification", "ai_verification", "merge_gate"]
 DIFF = {"added": 120, "removed": 4, "files": 3, "generated": 20, "head_sha": SHA}
@@ -64,7 +64,9 @@ def _opened(cards: list[dict[str, Any]], runs: Optional[dict[str, Any]] = None, 
     runs = _done_runs([c for c in cards if c["status"] in ("running", "done")]) if runs is None else runs
     spans = {k: [(r["started_at"], r["ended_at"]) for r in v] for k, v in runs.items()}
     builds = [c for c in cards if c["phase"] == "build"]
-    live = [c for c in cards if c["status"] != "archived"]
+    from tests._review import review_cards
+    projected, kw["retries"] = review_cards(cards, kw.get("retries"), runs)
+    live = [c for c in projected if c["status"] != "archived"]
     kw = {"repo_policies": {"acme/api": ("ask", "squash", "acme-api")}, "builds": builds, **kw}
     detail = ws.project_workstream(fx._facts(live, attempts=ws.card_attempts(live, spans), runs=runs, **kw))
     _schemas().WorkstreamDetailResponse.model_validate(detail)
@@ -451,11 +453,6 @@ class TestRounds(unittest.TestCase):
                     self.assertEqual(_boxes(side(verdict, _decided("blocked", reviewers)))[0], ("round", 1, want))
         self.assertEqual(_boxes(side("pass", _decided("blocked", [_reviewer("ux", "required", "missing")])))[0][2], "warn")  # still owed
 
-    def test_unreadable_reruns_leave_the_count_unknown(self):
-        rounds = _side(self._rejected(1), retries=RetryRecords(reruns=None))["rounds"]
-        self.assertEqual((rounds["current"], rounds["label"]), (None, "Rounds unknown"))
-        self.assertNotIn("remaining", [b["kind"] for b in rounds["boxes"]])
-
 
 class TestReviewers(unittest.TestCase):
     def _review(self, state: str, *reviewers: dict[str, Any], **review: Any) -> dict[str, Any]:
@@ -493,8 +490,20 @@ class TestReviewers(unittest.TestCase):
         self.assertEqual((never["state"], never["label"], never["blocks"]), ("not_started", "Not started", True))
 
     def test_a_retry_apart_borrows_reviewers_from_its_own_unit_only_and_follows_a_later_linked_retry(self):
+        from factonio.verification.panel_parts.stamps import specialist_stamp_line
+
         cards, kw = _verified()
-        decided = _decided("blocked", [{**_reviewer("sec", "required", "reject"), "findings": ["old finding"]}])
+        # The built-ins passed. The required specialist's report is what charged the retry.
+        stamp = specialist_stamp_line("sec", "required", "e" * 64, "a" * 64)
+        cards.append(_card("t_sec", "verify-specialist", "done", T0 + 70, pr=_pr(), parents=["t_b1"],
+                           unit="u1", body=stamp, verdict="reject"))
+        kw["runs"] = _done_runs(cards)
+        kw["runs"]["t_sec"][0]["metadata"] = json.dumps({"verdict": "reject"})
+        code = next(c for c in cards if c["phase"] == "verify-code")
+        code.update(specialists=dict(schema_version=1, policy_revision="a" * 64, base_branch="main", reviewers=[
+            dict(id="sec", name="Security", model={}, role="required", brief_sha256="e" * 64, card_id="t_sec")]),
+            specialist_verdicts={"specialist:sec": "reject"}, specialist_findings={"specialist:sec": ["old finding"]})
+        decided = _decided("blocked", [{**_reviewer("sec", "required", "reject"), "findings": ["old finding"], "card_id": "t_sec"}])
         decided["review"]["round"]["ts"] = _iso(T0 + 70)
         kw.update(specialist_reviews={KEY: decided}, repo_policies={"acme/api": ("ask", "squash", "acme-api"),
                                                                     "acme/web": ("ask", "squash", "acme-web")})
@@ -632,11 +641,13 @@ class TestServedReads(sp._Home):
         from factonio.orchestrator import spawn_verification_pair
         from hermes_cli.kanban_db_connect import connect_closing
         from tests._env import write_spec
-        from tests._repo_fixtures import _complete
+        from tests._repo_fixtures import _complete, seed_build, seed_check
         from tests.test_verify_identity import _answer, _pull
 
         write_spec(sp.WS)
         lg._round(lg.POLICY)
+        seed_build(sp.WS, "t_b21", "u1", repository=lg.REPO, created=int(time.time()), seq=1,
+                   handoff={"pr_number": 21, "head_sha": lg.SHA})
         body = "- Unit: `u1`\n- Repository: `acme/sample` (`/r`)\n"
         with connect_closing(db_path=self.home / "kanban.db") as conn:
             conn.execute("UPDATE tasks SET body = ? WHERE id = 't_b21'", (body,))
@@ -664,6 +675,7 @@ class TestServedReads(sp._Home):
         time.sleep(1.1)
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", sp.WS, [
             {"id": "t_b2", "title": "[build] replacement", "status": "ready", "skill": "factonio:build", "offset": 1000, "body": body}])
+        seed_build(sp.WS, "t_b2", "u1", repository=lg.REPO, created=int(time.time()), seq=2)
         time.sleep(1.1)
         before = sides()
         self.assertEqual(len(before), 2)
@@ -672,6 +684,7 @@ class TestServedReads(sp._Home):
             with self.subTest(step):
                 if step == "completed":
                     for card in cards:
+                        seed_check(sp.WS, card, "reject", findings=[{"rule": "late finding"}])
                         _complete(card, "reject", repo=lg.REPO, pr_number=21, head_sha=lg.SHA, findings=["late finding"])
                 now = sides()
                 self.assertEqual({k: (_statuses(v), set(_states(v).values()) or {"not_started"}, _boxes(v)) for k, v in now.items()},
@@ -684,15 +697,17 @@ class TestServedReads(sp._Home):
         self.assertEqual(_statuses(alone)[:3], ["pass", "skipped", "fail"])
 
     def test_no_acceptance_or_withdrawal_shows_in_a_past_round_and_the_current_one_shows_what_is_in_force(self):
-        from factonio.repos import countersign
-        from tests.test_countersign import _FakeForge, _SpecialistFixture
+        from tests._review import answer, pending
 
         def sign() -> None:
-            self.signed = _SpecialistFixture._sign(expected_head_sha=lg.SHA)["countersign"]["id"]
+            with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=lg.SHA):
+                [asked] = pending("t-sp", "specialist")
+                self.signed = answer(asked)["decision_id"]
 
         def withdraw() -> None:
-            with mock.patch.object(countersign, "repo_forge", _FakeForge()):
-                countersign.revoke_countersign(lg.REPO, 21, self.signed, why="no longer accepted", actor="cli")
+            with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=lg.SHA):
+                [asked] = pending("t-sp", "specialist")
+                answer(asked, "take_back", "no longer accepted")
 
         def shown() -> tuple[list[Any], bool]:
             side = self._sidebar()
@@ -705,7 +720,7 @@ class TestServedReads(sp._Home):
                                            ("accepted and withdrawn after", (), (sign, withdraw), False), ("never", (), (), False)):
             with self.subTest(name):
                 self.setUp()
-                cards = lg._round(lg.POLICY)
+                cards = lg._round(lg.POLICY, reviewed_base_branch="main", builtins={"code": "pass", "behavior": "pass"})
                 lg._finish(cards["sdk"], "reject", "sdk", findings=["removed Client.close"])
                 lg._finish(cards["maint"], "pass", "maint")
                 accepted = False
@@ -727,7 +742,7 @@ class TestServedReads(sp._Home):
 class TestAcceptedVerdict(unittest.TestCase):
     def test_an_accepted_ai_rejection_shows_in_the_current_round_and_never_in_a_past_one(self):
         def row(at: float) -> dict[str, Any]:
-            return {"id": "d_cs", "decision": "countersign_rejection", "actor": "cli", "result": "countersigned", "is_superseded": False,
+            return {"id": "d_cs", "decision": "review_rejected", "actor": "owner", "result": "accepted", "is_superseded": False,
                     "ts": _iso(at), "evidence": {"schema_version": 1, "repo": "acme/api", "change_id": 7, "head_sha": SHA,
                                                  "verify_card_ids": ["t_vc"], "panel_id": None}}
 
@@ -760,7 +775,7 @@ class _Change(sr.Fx):
         self.forge.live = sr.ChangeBase("main", self.base, self.head, None)  # type: ignore[assignment]
         self.local_runs, self.seen = 0, dict[str, dict[str, Any]]()
         self.build = spawn_build_card("acme/svc", sr.WS, "U", "b", unit=sr.UNIT)["task_id"]
-        sr._complete(self.build, None, repo="acme/svc", pr_number=7, head_sha=self.head)
+        sr.complete_build(sr.WS, self.build, repo="acme/svc", pr_number=7, head_sha=self.head)
 
     def force(self, card: str, status: str) -> None:
         """The board as if a worker had moved ``card``; the edit leaves no event, so no warm read could notice it."""
@@ -784,7 +799,7 @@ class _Change(sr.Fx):
             subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "fix"], check=True)
             self.head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
             self.forge.live = sr.ChangeBase("main", self.base, self.head, None)  # type: ignore[assignment]
-        sr._complete(self.build, None, repo="acme/svc", pr_number=7, head_sha=self.head)
+        sr.complete_build(sr.WS, self.build, repo="acme/svc", pr_number=7, head_sha=self.head)
 
     def snapshot(self, ci: str = "passed", state: str = "OPEN") -> dict[str, Any]:
         from factonio.trail.gate_snapshots import capture_gate_snapshot
@@ -817,25 +832,32 @@ class _Change(sr.Fx):
 
     def end(self, how: str, round_id: Optional[str] = None) -> None:
         """The pull request ends: ``merged`` or ``closed`` as the forge says, or ``landed`` by Factonio, on ``round_id``'s review."""
-        from factonio import trail
 
         if how != "landed":
             self.snapshot(state=how.upper())
             return
-        review = {"specialist_review": {"state": "pass", "round_id": round_id, "policy_revision": self.row["evidence"]["specialists"]["policy_revision"]}} if round_id else {}
-        trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
+        from factonio import ledger
+        from factonio.verification.review_record import reviews
+        review = {}
+        if round_id:
+            roster = next(r.roster for r in reviews(ledger.read(sr.WS))[self.unit] if r.row["id"] == round_id)
+            review = {"specialist_review": {"state": "pass", "round_id": round_id, "policy_revision": roster["policy_revision"],
+                                            "reviewers": [{"id": r["id"], "card_id": r["card_id"]} for r in roster["reviewers"]]}}
+        seed_landing(workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
             "change_id": 7, "repo": "acme/svc", "head_sha": self.head, "landed_sha": "c" * 40, **review})
 
     def begin(self) -> None:
         """A full Verify, whose Cards all wait."""
         out = self.verify("passed")
         assert out["ok"], out
-        self.row = max(sr._trail_rows("spawn_verify"), key=lambda r: str(r["ts"]))
+        self.row = sr._opened()[0]
         self.round_id = self.row["id"]
         self.cards = {r["id"]: r["card_id"] for r in (self.row["evidence"].get("specialists") or {"reviewers": ()})["reviewers"]}
 
     def finish_checks(self, code: str = "pass") -> None:
+        from tests._repo_fixtures import seed_check
         for lane, verdict in zip(LANES, (code, "pass"), strict=True):
+            seed_check(sr.WS, self.row["evidence"][lane], verdict, findings=[{"rule": "f"}] if verdict == "reject" else [])
             sr._complete(self.row["evidence"][lane], verdict, repo="acme/svc", pr_number=7, head_sha=self.head, findings=["f"] if verdict == "reject" else [])
 
     def review(self, sdk: str = "reject", wait: float = 1.1) -> dict[str, Any]:
@@ -933,31 +955,32 @@ class TestRecordedRuns(unittest.TestCase):
                 self.assertEqual((after["reviewers"]["items"] is None, _boxes(after)), (how == "merged", [("round", 1, "unknown" if how == "merged" else settled)]))
 
     def test_every_lane_of_a_panel_names_the_receipt_of_its_own_workstream_and_unit_its_round_was_started_on(self):
-        from factonio import trail
+        from factonio import ledger
         from factonio.trail.reserved_rows import round_links_on
-        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from tests._repo_fixtures import seed_checks
 
-        def log(decision: str, name: str = sr.WS, card: str = "t_b1", **evidence: Any) -> dict[str, Any]:
-            return trail.log_decision(decision, workstream=name, repo_slug="acme-svc", phase="verify", card_id=card, why="w", result="recorded", evidence=evidence)
-
-        def verify(receipt: Any, card: str, name: str = sr.WS, **evidence: Any) -> str:
-            return str(log("spawn_verify", name, unit="u1", verify_code_task_id=card, mechanical_verify_decision_id=receipt, **evidence)["id"])
+        def verify(rid: str, receipt: Any, cards: dict[str, str], name: str = sr.WS) -> str:
+            ledger.append(name, lambda _: [
+                ledger.New("round.opened", "orchestrator", dict(round_id=rid, parent="t_b1", mechanical_verify_decision_id=receipt,
+                                                                unit="u1", head="a" * 40, base="main", lanes=list(cards))),
+                ledger.New("action.requested", "orchestrator", dict(kind="review_cards", cards=list(cards.values())), cause=ledger.PREVIOUS)])
+            return rid
 
         self.enterContext(isolated_hermes_home(stores=True))
-        run, foreign, elsewhere = (log("mechanical_verify", name, unit=unit)["id"] for name, unit in ((sr.WS, "u1"), (sr.WS, "u2"), ("other", "u1")))
-        lanes = [{"verify_code_task_id": "t_c1", "verify_behavior_task_id": None}, {"verify_code_task_id": "t_c2"}, "x", {"verify_behavior_task_id": "t_b"}]
-        rounds = [verify(run, "t_c1", panel_lanes=lanes), *(verify(receipt, "t_no", panel_lanes=1) for receipt in (foreign, elsewhere, "d_gone", None))]
-        other = verify(elsewhere, "t_o", "other")
-        asked = {"t_b1": log("spawn_build")["ts"]}
-        log("spawn_build", replayed=True)
-        conn = query_trail_ro(resolve_db_path(None))
-        empty = sqlite3.connect(":memory:")
-        self.addCleanup(conn.close)
-        self.addCleanup(empty.close)
+        run, foreign, elsewhere = (seed_checks(name, {"unit": unit, "status": "pass"}, repo_slug="acme-svc")["id"]
+                                  for name, unit in ((sr.WS, "u1"), (sr.WS, "u2"), ("other", "u1")))
+        build = ledger.append(sr.WS, lambda _: [ledger.New("action.requested", "orchestrator", {"kind": "build_card"}),
+                                               ledger.New("action.settled", "system", {"outcome": "done", "result": {"build_card_id": "t_b1"}},
+                                                          cause=ledger.PREVIOUS)])
+        asked = {"t_b1": build[0].at}
+        rounds = [verify("d_000000000001", run, {"code": "t_c1", "maint": "t_c2", "behavior": "t_b"})]
+        rounds.extend(verify(f"d_{i:012d}", receipt, {"code": "t_no"}) for i, receipt in enumerate((foreign, elsewhere, "d_gone", None), 2))
+        other = verify("d_000000000006", elsewhere, {"code": "t_o"}, "other")
+        histories = ledger.histories("round.opened")
         mine = dict.fromkeys(("t_c1", "t_c2", "t_b"), run)
-        self.assertEqual(round_links_on(conn, [sr.WS]), (dict.fromkeys(rounds, "t_b1"), mine, asked))
-        self.assertEqual(round_links_on(conn, [sr.WS, "other"])[:2], (dict.fromkeys((*rounds, other), "t_b1"), {**mine, "t_o": elsewhere}))
-        self.assertEqual((round_links_on(None, [sr.WS]), round_links_on(empty, [sr.WS])), (NO_LINKS, NO_LINKS))
+        self.assertEqual(round_links_on([sr.WS], histories), (dict.fromkeys(rounds, "t_b1"), mine, asked))
+        self.assertEqual(round_links_on([sr.WS, "other"], histories)[:2], (dict.fromkeys((*rounds, other), "t_b1"), {**mine, "t_o": elsewhere}))
+        self.assertEqual((round_links_on([sr.WS], {}), round_links_on([sr.WS], {sr.WS: []})), (NO_LINKS, NO_LINKS))
 
     def test_nothing_that_ends_after_a_reviewer_rerun_puts_a_result_in_the_past_box(self):
         for late, wait in (("checks", 0.0), ("checks", 1.1), ("sdk", 0.0), ("sdk", 1.1)):
@@ -982,7 +1005,6 @@ class TestRecordedRuns(unittest.TestCase):
                     self.assertEqual((_boxes(side)[:2], _said(side)), ([("round", 1, None), ("round", 2, now)], ["earlier round", WORDS[now]]))
 
     def test_the_last_round_after_every_ending_and_the_past_ones_before_it(self):
-        from factonio import trail
 
         def end(change: _Change, how: str, sdk: str) -> None:
             if how in ("merged", "closed"):
@@ -990,7 +1012,12 @@ class TestRecordedRuns(unittest.TestCase):
                 return
             review = {"state": "pass" if sdk == "pass" else "countersigned", "round_id": "d_gone" if how == "round gone" else change.round_id,
                       "policy_revision": change.row["evidence"]["specialists"]["policy_revision"]} if how != "no review" else None
-            trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
+            if review:
+                from factonio import ledger
+                from factonio.verification.review_record import reviews
+                roster = reviews(ledger.read(sr.WS))[change.unit][-1].roster
+                review["reviewers"] = [{"id": r["id"], "card_id": r["card_id"]} for r in roster["reviewers"]]
+            seed_landing(workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
                 "change_id": 7, "repo": "acme/svc", "head_sha": change.head, "landed_sha": "c" * 40, **({"specialist_review": review} if review else {})})
 
         for how, passed, rejected in (("merged", "unknown", "unknown"), ("no review", "unknown", "unknown"), ("round gone", "unknown", "unknown"),
@@ -1010,7 +1037,6 @@ class TestRecordedRuns(unittest.TestCase):
         self.assertEqual(change.full, {"sdk": "pass", "maint": "pass"})
 
     def test_a_merged_unit_no_reviewer_applied_to_keeps_either_result_whoever_merged_it(self):
-        from factonio import trail
 
         for code, want in (("pass", "pass"), ("reject", "fail")):
             for how in ("factonio", "forge"):
@@ -1023,7 +1049,7 @@ class TestRecordedRuns(unittest.TestCase):
                     if how == "forge":
                         change.snapshot(state="MERGED")
                     else:
-                        trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged",
+                        seed_landing(workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged",
                                            evidence={"change_id": 7, "repo": "acme/svc", "head_sha": change.head, "landed_sha": "c" * 40})
                     after = change.sidebar()
                     self.assertEqual((after["pr_status"], after["reviewers"]["state"]), ("merged", "not_applicable"))
@@ -1119,7 +1145,7 @@ class TestRecordedRuns(unittest.TestCase):
                 for row in change.units.values():
                     self.assertEqual(row["reviewers"], side["reviewers"])
                 before = side
-        self.assertEqual({r["actor"] for r in sr._trail_rows("rerun_specialist")}, {"human"})
+        self.assertEqual({r["actor"] for r in sr._rows()}, {"human"})
 
     def test_a_retry_that_names_no_change_owes_the_reviewers_of_its_pull_request_before_and_after_the_merge(self):
         for stamps in ("- Unit: `u1`\n", "- Unit: `u1`\n- Repository: `acme/svc` (`/r`)\n"):
@@ -1127,6 +1153,8 @@ class TestRecordedRuns(unittest.TestCase):
             change.review()
             fx._fixtures()[1]._insert_cards(change.home / "kanban.db", sr.WS, [
                 {"id": "t_b2", "title": "[build] again", "status": "ready", "skill": "factonio:build", "offset": 1000, "body": stamps}])
+            from tests._repo_fixtures import record_board
+            record_board(change.home / "kanban.db", sr.WS, "acme/svc")
             for step in ("ready", "running", "blocked", "done", "merged"):
                 with self.subTest(step, stamps=stamps):
                     if step == "merged":
@@ -1208,6 +1236,7 @@ class _Walk:
         self.assessments: list[dict[str, Any]] = []
         self.links = TrailLinks({}, {}, {})
         self.decisions: list[dict[str, Any]] = []
+        self.history: list[Any] = []
         self.amendments: list[dict[str, Any]] = []
         self.merge_only: set[str] = set()
         self.of: dict[str, str] = {}
@@ -1219,8 +1248,9 @@ class _Walk:
     # --- what happens ---
 
     def new_build(self, cid: str, **kw: Any) -> None:
-        stamp = f"- Retry decision: `{self.decisions[-1]['id']}`\n" if self.decisions and cid not in self.merge_only else ""
-        self.build = _card(cid, "build", "ready", int(self.now), unit="u1", repo_stamp="acme/api", seq=next(self.ids), body=f"- Unit: `u1`\n{stamp}", **kw)
+        decision_id = self.decisions[-1]["id"] if self.decisions and cid not in self.merge_only else None
+        self.build = _card(cid, "build", "ready", int(self.now), unit="u1", repo_stamp="acme/api", seq=next(self.ids),
+                           body="- Unit: `u1`\n", decision_id=decision_id, **kw)
         self.cards.append(self.build)
         self.links.asked[cid] = _iso(self.now)  # type: ignore[index]
 
@@ -1237,8 +1267,11 @@ class _Walk:
     def new_round(self, parent: str, receipt: str) -> None:
         round_id = f"d_r{next(self.ids)}"
         self.links.rounds[round_id] = parent  # type: ignore[index]
-        for phase in ("verify-code", "verify-behavior"):
-            self.links.started_on[self.add(phase, parent)["id"]] = receipt  # type: ignore[index]
+        lanes = {lane: self.add(f"verify-{lane}", parent) for lane in ("code", "behavior")}
+        for card in lanes.values():
+            self.links.started_on[card["id"]] = receipt  # type: ignore[index]
+        lanes["code"]["review_start"] = dict(cards={lane: c["id"] for lane, c in lanes.items()}, unit="u1", build=parent,
+                                            head=self.head, change=7, round_id=round_id)
         self.signed = False
         self.rounds.append({"id": round_id, "index": len(self.rounds) + 1, "ts": _iso(self.now), "build": parent,
                             "head_sha": self.head, "policy_revision": "e" * 64, "pr_number": 7, "rostered": True, "reviewers": [
@@ -1256,6 +1289,10 @@ class _Walk:
         if self.build["id"] not in self.merge_only and self.build["id"] != "t_b1" and self.random.random() < 0.5:  # else the same commit
             self.head = next(self.heads)
         self.build.update(status="done", completed_at=int(self.now), pr=_pr(head=self.head))
+        if self.build["id"] not in self.merge_only:
+            from tests._repo_fixtures import seed_build
+            seed_build("ws-a", self.build["id"], "u1", repository="acme/api", created=self.build["created_at"],
+                       seq=self.build["seq"], handoff={"head_sha": self.head}, events=self.history)
         return True
 
     def verify(self, status: str = "pass") -> bool:
@@ -1348,9 +1385,15 @@ class _Walk:
     def assess(self) -> bool:
         if self.build["status"] != "done" or self.open_cards() or not self.rounds:
             return False
+        from tests._repo_fixtures import seed_assessment
+
         cid = f"t_a{next(self.ids)}"
-        self.assessments.append({**_card(cid, "assess", "done", int(self.now), seq=next(self.ids)), "skills": '["factonio:assess"]', "build": self.asked(),
-                                 "body": "- Repository: `acme/api` (`/r`)\n- Workstream: `ws-a`\n- Unit: `u1`\n"})
+        prior = "".join(f"- Previous Build Card: `{c['id']}` ({c['title']})\n" for c in self.cards
+                        if c["phase"] == "build" and c["id"] not in self.merge_only)
+        card = _card(cid, "assess", "done", int(self.now), seq=next(self.ids), current_run_id=1,
+                     body="- Repository: `acme/api` (`/r`)\n- Workstream: `ws-a`\n- Unit: `u1`\n" + prior)
+        seed_assessment(card, dict(outcome="spec_conflict", why="w", recommendation="r"), events=self.history)
+        self.assessments.append(dict(card, build=self.asked(), assessment=self.history[-1].id))
         return True
 
     def asked(self) -> str:
@@ -1362,12 +1405,31 @@ class _Walk:
         if self.amended or not self.assessments or self.assessments[-1]["build"] != self.asked() or self.build["status"] != "done" or self.open_cards():
             return False
         reason, choice = self.random.choice((("approach", "different_approach"), ("spec_conflict", "spec_conflict")))
-        did, status = f"d_{next(self.ids):012x}", self.random.choice(("ready", "done", "done"))
-        self.decisions.append({"id": did, "decision": "retry_limit_decision", "ts": _iso(self.now), "repo_slug": "acme-api", "why": "w", "evidence": {
-            "schema": 1, "workstream": "ws-a", "unit": "u1", "choice": choice, "assessment_card_id": self.assessments[-1]["id"]}})
-        self.amendments.append({**_card(f"t_d{next(self.ids)}", "define", status, int(self.now), seq=next(self.ids)), "body": (
+        from dataclasses import replace
+        from factonio.ledger.plans import submit
+        from tests._repo_fixtures import _record, definition
+
+        did, status = f"e_d{next(self.ids):011x}", self.random.choice(("ready", "done", "done"))
+        assessment = self.assessments[-1]
+        row = decision(did, choice, workstream="ws-a", repo_slug="acme-api", why="w", at=_iso(self.now),
+                       card_id=assessment["id"], assessment=assessment["assessment"], build=self.asked())
+        self.decisions.append(row)
+        cid = f"t_d{next(self.ids)}"
+        self.amendments.append({**_card(cid, "define", status, int(self.now), seq=next(self.ids)), "body": (
             f"- Workstream: `ws-a`\n- Unit: `u1`\n- Amendment: `{reason}`\n- Amendment for decision: `{did}`\n"
             + (f"- Promise digest: `{'0' * 64}`\n" if reason == "approach" else ""))})
+        asked, made, action, settled = events(row)
+        asked.data.update(question="How should the Unit continue?", why="Repairs ran out.", recommended="spec_conflict",
+                          blocks="Build", session="")
+        action.data["requests_plan"] = True
+        settled.data["result"]["card_id"] = cid
+        for event in (asked, made, action, settled):
+            n = len(self.history) + 1
+            self.history.append(replace(event, seq=n, n=n, at=row["at"], id=did if event is made else f"e_{n:012x}",
+                                        cause=None if event is asked else self.history[-1].id))
+        if status == "done":
+            data = definition("u1", card_id=cid, version=cid, waits=False, documents={"spec.md": cid, "acceptance.md": "same"})
+            _record("ws-a", self.history, lambda rows: submit(rows, data))
         self.amended = True
         return True
 
@@ -1456,12 +1518,21 @@ class _Walk:
         return {**decided, "landed": self.landed}
 
     def read(self, *live: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        records = RetryRecords(merge_only=frozenset(self.merge_only), reruns=self.reruns)
-        outcome = [{"id": 1, "metadata": json.dumps({"outcome": "spec_conflict", "why": "w", "recommendation": "r"})}]
-        inputs = RetryInputs({"slug": "acme-api", "repo": "acme/api"}, 3, [
-            c for c in (*self.cards, *self.assessments, *self.amendments) if c["id"] not in self.merge_only], self.cards,
-            {a["id"]: outcome for a in self.assessments}, {a["id"]: f"retry-assessment:u1:{a['build']}" for a in self.assessments},
-            self.decisions, [], records=records)
+        from factonio.ledger.observations import assessment_inputs
+        from tests._repo_fixtures import build_records
+        charges: dict[str, Any] = {}
+        verdicts = {card["id"]: card["verdict"] for card in self.cards}
+        for card in self.cards:
+            if review := card.get("review_start"):
+                review["verdicts"] = {lane: verdicts[cid] for lane, cid in review["cards"].items()}
+        records = build_records(self.cards, {}, charges=charges, records=RetryRecords(merge_only=frozenset(self.merge_only), reruns=self.reruns))
+        for card in self.cards:
+            if card["id"] in charges:
+                card["charge"] = charges[card["id"]].retries
+        tasks = [c for c in (*self.cards, *self.amendments) if c["id"] not in self.merge_only]
+        inputs = RetryInputs({"slug": "acme-api", "repo": "acme/api"}, 3, assessment_inputs(self.history, tasks), self.cards,
+                             {}, {a["id"]: f"retry-assessment:u1:{a['build']}" for a in self.assessments},
+                             self.history, [], records=records)
         receipts = [*self.receipts, *live]
         self.opened = _opened(self.cards, retries=records, retry=inputs, receipts=receipts, links=self.links,
                       specialist_reviews={KEY: self._review()} if self.roster else {},
@@ -1581,7 +1652,22 @@ class TestEveryOrder(unittest.TestCase):
         self.assertLess(quick.now, T0 + 1)
 
 
-class TestAssessments(unittest.TestCase):
+class TestAssessments(rl._Case):
+    def assess(self, mode="feature", unit="u1", *, delivery=None):
+        rl._mode(mode)
+        if mode == "feature":
+            rl._seed([rl._define_card()], {})
+        # Two revisions of one PR fold into one row. Give this Unit two distinct Changes so
+        # the next, targetless Build must be shown separately, and check all three rows.
+        for n, change, head, findings in ((1, 6, rl.SHA1, rl.REVIEW),
+                                          (2, 7, rl.SHA2, [{"rule": "r2", "kind": "code", "issue": "still"}])):
+            build, check = f"t_b{n}", f"t_c{n}"
+            rl._seed([rl.card(build, "build", 2 * n - 2, unit=unit),
+                      dict(rl.card(check, "code", 2 * n - 1, unit=unit), parents=(build,))],
+                     {build: [rl.run(pr_number=change, repo=rl.REPO, head_sha=head, base_branch="main")],
+                      check: [rl.run("reject", findings, head_sha=head)]})
+        return str(self.build(unit)["retry_limit"]["assessment_task_id"])
+
     def test_a_reviewer_rerun_after_an_assessment_is_the_next_round_and_the_assessment_stays_where_it_was(self):
         from factonio.projections import memo
         from factonio.repos.registry import update_repo
@@ -1603,7 +1689,7 @@ class TestAssessments(unittest.TestCase):
             sr._complete(assessment, None, outcome="verification_problem", why="w", recommendation="r")
             past = [("round", 1, None, False), ("round", 2, None, False)]
             self.assertEqual(strip(rounds()), [*past, ("assessment", 2, "pass", True)])
-            update_repo("acme/svc", max_retries=3)
+            update_repo("acme/svc", actor="human", max_retries=3)
             rerun = fixture.tool(expected_attempt=2)
             self.assertTrue(rerun["ok"], rerun)
             got = rounds()
@@ -1620,9 +1706,13 @@ class TestAssessments(unittest.TestCase):
             self.assertEqual(got["label"], "Round 4 of 4")
 
     def test_an_assessment_follows_its_round_and_a_chosen_amendment_clears_every_stage(self):
-        api, tools = rl._Api(), rl._tools()
-        with rl._home():
-            card_id = rl._assessed(tools)
+        api = self.api
+        with self.home():
+            card_id = self.assess()
+            # Even in the same board second, the assessment follows the review it assesses.
+            from factonio.foundation.vocabulary import parse_iso
+            opened = rl._events("round.opened")[-1]
+            rl.sql("UPDATE tasks SET created_at=? WHERE id=?", int(parse_iso(opened.at).timestamp()), card_id)
             rounds = api.unit()["sidebar"]["rounds"]
             self.assertEqual([(b["kind"], b["index"]) for b in rounds["boxes"]],
                              [("round", 1), ("round", 2), ("assessment", 2)])
@@ -1633,14 +1723,13 @@ class TestAssessments(unittest.TestCase):
             unit = api.unit()
             self.assertEqual(unit["sidebar"]["rounds"]["boxes"][-1]["result"], "pass")
             self.assertEqual(unit["sidebar"]["stages"][0]["status"], "pass")  # a recommendation alone clears nothing
-            act = next(a for a in unit["actions"] if a.get("pins", {}).get("choice") == "spec_conflict")
-            posted = api.post(rl._pins(act))
-            self.assertEqual(posted.status_code, 201, posted.text)
+            rl.question(rl.WS, card_id)
+            self.started(self.record("spec_conflict"))
             self.assertEqual({s["status"] for s in api.unit()["sidebar"]["stages"]}, {"pending"})
 
     def test_a_build_that_follows_the_chosen_amendment_counts_at_once_on_every_entry_of_its_unit(self):
         from factonio.projections import memo
-        from tests import test_retry_limit as limit
+        api = self.api
 
         def shown() -> list[dict[str, Any]]:
             """Each entry's ``sidebar``: list and detail, warm and cold."""
@@ -1654,24 +1743,23 @@ class TestAssessments(unittest.TestCase):
             self.assertEqual(read, [read[0]] * 4)
             return read[0]
 
-        for choice, reason in (("different_approach", "approach"), ("spec_conflict", "spec_conflict")):
+        for choice in ("different_approach", "spec_conflict"):
             for wait in (0.0, 1.1):
-                with self.subTest(choice=choice, wait=wait), rl._home():
-                    api, tools = rl._Api(), rl._tools()
-                    assessment = rl._assessed(tools)
-                    rl._seed([limit._define_card()], {})
-                    rl._complete(assessment, {"outcome": "spec_conflict", "why": "w", "recommendation": "r"})
-                    act = next(a for a in api.unit()["actions"] if a.get("pins", {}).get("choice") == choice)
+                with self.subTest(choice=choice, wait=wait), self.home():
+                    self.ready(outcome="spec_conflict", inventory=None)
                     time.sleep(1.02 - time.time() % 1)  # the board dates its Cards to the second
-                    self.assertEqual(api.post(rl._pins(act)).status_code, 201)
-                    amendment = limit._amend(tools, reason)
-                    rl._complete(amendment["task_id"], {"phase": "define", "planned_units": 1})
+                    amendment = self.started(self.record(choice))
+                    from tests._repo_fixtures import definition, seed_plan
+                    seed_plan(rl.WS, definition("u1", approach="Fix the conflict."), repository=rl.REPO, card=amendment)
+                    rl._complete(amendment, {"phase": "define", "planned_units": 1})
                     self.assertEqual({s["status"] for side in shown() for s in side["stages"]}, {"pending"})
                     time.sleep(wait)
-                    build = rl._call_tool(tools, "factonio_spawn_build", repo=rl.REPO, workstream=rl.WS, title="Amended", body="Build it", unit="u1")
+                    build = self.build()
                     rl._set(build["task_id"], "running", started=T0)
                     sides = shown()
-                    self.assertEqual(len(sides), 2)
+                    self.assertEqual(len(sides), 3)
+                    self.assertCountEqual([row["key"] for row in api.detail()["units"]],
+                                          [f"pr:{rl.REPO}#6", f"pr:{rl.REPO}#7", f"card:{build['task_id']}"])
                     for side in sides:
                         self.assertEqual((_statuses(side), side["stages"][0]["started_ms"]), (["running", "pending", "pending", "pending"], _ms(T0)))
 

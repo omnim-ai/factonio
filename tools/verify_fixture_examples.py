@@ -50,11 +50,11 @@ SPECIALIST = {"repos": [{**REPO, "specialist_reviewers": REVIEWERS}], "workstrea
 ]}
 
 # A completed Design awaiting the owner's decision (#644) beside an approved one.
-DESIGN = {"workstreams": [
-    {"name": "badge", "cards": [{"id": "t_d1000001", "phase": "design", "status": "done", "title": "Badge colours"}]},
-    {"name": "palette", "cards": [{"id": "t_d2000001", "phase": "design", "status": "done", "title": "Palette tokens"}],
-     "trail": [{"decision": "approve_design", "phase": "design", "card_id": "t_d2000001", "result": "pass",
-                "why": "The tokens read well in both themes."}]},
+DESIGN = {"repos": [REPO], "workstreams": [
+    {"name": "badge", **REPO, "cards": [{"id": "t_d1000001", "phase": "design", "status": "done", "title": "Badge colours"}],
+     "design_review": {"card_id": "t_d1000001"}},
+    {"name": "palette", **REPO, "cards": [{"id": "t_d2000001", "phase": "design", "status": "done", "title": "Palette tokens"}],
+     "design_review": {"card_id": "t_d2000001", "approval": "The tokens read well in both themes."}},
 ]}
 
 # A registered Repository without a reviewer policy: a worker's first policy write is still refused.
@@ -65,30 +65,25 @@ FRESH_POLICY = {"repos": [REPO], "workstreams": [
 # name -> (heading, seed, expected reads, each `<request>  # <what it shows>`)
 EXAMPLES: dict[str, tuple[str, dict[str, Any], tuple[str, ...]]] = {
     "rosters": ("standard and panel Verify, two Workstreams on one head (#634)", ROSTERS, (
-        '"$B/cards?workstream=verify-a"      # only t_a1000001..3: the Build, its Code and Behavior Check',
-        '"$B/trail?workstream=verify-a"      # start_workstream, then one spawn_verify (rigor standard) naming '
-        't_a1000002 and t_a1000003',
-        '"$B/trail?workstream=verify-b"      # one spawn_verify (rigor high): panel_id and panel_lanes bind all four '
-        'lanes',
+        '"$B/v2/trail?workstream=verify-a"   # one round.opened (standard) naming t_a1000002 and t_a1000003',
+        '"$B/v2/trail?workstream=verify-b"   # one round.opened (high): panel_id and panel_lanes bind all four lanes',
         '"$B/v2/workstreams/verify-b"        # units[0].panel: expected_lanes 4, decided_lanes 3 (t_b1000005 is '
         'running)')),
     "specialist": ("a required specialist rejecting an open Change (#642)", SPECIALIST, (
         '"$B/v2/workstreams/sdk-review"      # units[0].specialist_review: state blocked, failing_reviewer_ids '
-        '["sdk"], one enabled countersign_specialists pinned to acme-sample, change 21, its head, base main and '
-        'policy revision',
-        '"$B/v2/inbox?scope=global"          # a needs-you specialist_rejection for sdk-review with that same action',
+        '["sdk"], head and base main',
+        '"$B/v2/inbox?scope=global"          # one decision for sdk-review on Change #21, including Accept review and Leave it',
         '"$B/v2/workstreams/advisory-only"   # the advisory reject alone: specialist_review state pass, no action, '
         'no Inbox item')),
     "design": ("a completed Design awaiting a decision, with capture (#644)", DESIGN, (
-        '"$B/v2/workstreams/badge"           # framing.design awaiting; actions approve_design and '
-        'request_design_revision pinned to badge and t_d1000001',
+        '"$B/v2/workstreams/badge"           # framing.design awaiting; approve_design and change_design '
+        'answer the same question about t_d1000001',
         '"$B/v2/inbox?scope=global"          # one approve_design item, "Badge colours", with both actions',
         '"$B/v2/workstreams/palette"         # approved: framing.design done, no Design action')),
     "fresh-policy": ("the fresh-policy refusal", FRESH_POLICY, (
         '"$B/status"                         # repos_count 1, the Repository has no reviewer policy',
         '-X PATCH --json \'{"specialist_reviewers":[]}\' "$B/repos/acme-sample"   # 404: policy edits are not served',
-        '-X POST --json \'{}\' "$B/countersign"                                    # 404, like Design decisions at '
-        '"$B/trail/decisions"')),
+        '-X POST --json \'{}\' "$B/v2/decide"  # 404: the fixture serves no review or Design writes')),
 }
 
 

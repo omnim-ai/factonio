@@ -280,8 +280,8 @@ describe('Ledger surface', () => {
   test('loading, error (V2 message), empty with Clear, and a paused refresh keeps the rows', () => {
     v2Env({ trail: () => LOADING })
     expect(find(mountLedger().at(), byAttr('data-state', 'loading'))).not.toBeNull()
-    v2Env({ trail: () => ({ data: undefined, isError: true, error: new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unreadable."}}') }) as QueryResult })
-    expect(normText(get(mountLedger().at(), byAttr('data-state', 'error')))).toBe('trail.db is unreadable.')
+    v2Env({ trail: () => ({ data: undefined, isError: true, error: new Error('503: {"detail":{"code":"store_unavailable","message":"The ledger is unreadable."}}') }) as QueryResult })
+    expect(normText(get(mountLedger().at(), byAttr('data-state', 'error')))).toBe('The ledger is unreadable.')
     v2Env({ trail: () => ok(page([])) })
     const m = mountLedger('&q=nothing&since=2026-12-01')
     const empty = m.at()
@@ -514,7 +514,7 @@ describe('Ledger composer', () => {
     await settle()
     const note = ['why', 'phase', 'fc2-led-kind', 'fc2-led-kind', 'Evidence 1 key', 'Evidence 1 value', 'Remove evidence row 1', 'ev-add']
     expect(locked()).toEqual(note.map(n => [n, true]))
-    must(gates[0]).reject(new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable: the decision was not recorded."}}'))
+    must(gates[0]).reject(new Error('503: {"detail":{"code":"store_unavailable","message":"The ledger is unavailable: the decision was not recorded."}}'))
     await settle()
     expect(locked()).toEqual(note.map(n => [n, false]))
     click(act(m.at(), 'cancel'))
@@ -605,7 +605,7 @@ describe('Ledger composer', () => {
       calls++
       if (calls === 1) throw new Error('403: {"detail":{"code":"forbidden","message":"Overrides are owner-only: they cannot be recorded from a Factonio worker."}}')
       if (calls === 3) return gate.promise
-      throw new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable: the decision was not recorded."}}')
+      throw new Error('503: {"detail":{"code":"store_unavailable","message":"The ledger is unavailable: the decision was not recorded."}}')
     })
     let tree = m.at()
     click(act(tree, 'note-new'))
@@ -676,12 +676,12 @@ describe('Ledger composer', () => {
     click(act(t.at(), 'save'))
     await settle()
     t.select('insights')
-    gate.reject(new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable: the decision was not recorded."}}'))
+    gate.reject(new Error('503: {"detail":{"code":"store_unavailable","message":"The ledger is unavailable: the decision was not recorded."}}'))
     await settle()
     t.select('ledger')
     const tree = t.at()
     expect([named(tree, 'why').props['value'], normText(get(get(tree, n => n.type === 'form'), byAttr('role', 'alert'))), act(tree, 'save').props['disabled']])
-      .toEqual(['Owner note', 'trail.db is unavailable: the decision was not recorded.', false])
+      .toEqual(['Owner note', 'The ledger is unavailable: the decision was not recorded.', false])
     click(act(tree, 'save'))
     await settle()
     change(named(t.at(), 'why'), 'Owner note, edited')

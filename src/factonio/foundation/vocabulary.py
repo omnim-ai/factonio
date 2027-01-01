@@ -27,45 +27,15 @@ DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
 LEGACY_DESIGN_PROVIDERS: tuple[str, ...] = ("auto",)
 DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
-PLAN_CHOICES: tuple[str, ...] = ("approve", "hold", "request-changes")
-# The owner's choice on one exact reviewed plan (`verification.plan_review`): written only by `hermes factonio plan`.
-PLAN_DECISION = "plan_decision"
-# A further merge-only Build past the cap: the question, and the owner's one answer (`hermes factonio merge-only-limit`).
+# The admission request that obliges the dispatcher to ask the owner.
 MERGE_ONLY_REQUEST = "merge_only_request"
-MERGE_ONLY_CHOICE = "merge_only_choice"
-MERGE_ONLY_DECISIONS = (MERGE_ONLY_REQUEST, MERGE_ONLY_CHOICE)
-# One accepted replacement of a specialist reviewer's attempt (`verification.rounds`), and one attempt's
-# result as its Card run ended (`repos.specialist_results`: audit only, never read by a gate).
-RERUN_SPECIALIST_DECISION = "rerun_specialist"
 RERUN_OWNER_ONLY_ERROR = ("a specialist rerun is owner-only: the owner or the Orchestrator requests it, and it is refused in "
                           "the factonio worker profile and Kanban worker runs")
-SPECIALIST_RESULT_DECISION = "specialist_result"
-SPECIALIST_ATTEMPT_DECISIONS = (RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION)
-# Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
-# Card run that decided it.
-DECIDING_RUNS = "_deciding_run_ids"
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 # Every method a `land_change` row may record: a local checkout also lands a pure fast-forward.
 LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
-# Where a Change is delivered: the owner's integration fork, or the registered Repository.
-DELIVERY_TARGETS: tuple[str, ...] = ("integration", "upstream")
-
-
-def on_fork(evidence: Mapping[str, Any]) -> bool:
-    """Whether a delivery row's Change is on the integration fork, whose Change numbers never name an upstream one."""
-    return evidence.get("target") == "integration"
-
-
-def landed_as(evidence: Mapping[str, Any]) -> tuple[Any, Any]:
-    """``(Change number or branch, reviewed head)`` a ``land_change`` row settles. A landing on the fork settles its Unit's
-    local branch at the verified commit, which a clean rebase there may have replaced."""
-    if on_fork(evidence):
-        return evidence.get("source_branch"), evidence.get("verified_head_sha")
-    return evidence.get("change_id"), evidence.get("head_sha")
-
-
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".
@@ -86,7 +56,7 @@ DEFERRED_CRITERIA_CONTRACT = (
     "is deferred_criteria; omit it or send [] when nothing is deferred")
 # Mechanical Verification states (overall, Mechanical Checks, formal spec and CI sub-gates).
 MECHANICAL_VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
-# Live Mechanical Verification progress (`GET /cards` wire contract): check_groups, their states and per-hook statuses.
+# Live Mechanical Verification progress (Card projection): check_groups, their states and per-hook statuses.
 MECHANICAL_CHECK_GROUPS: tuple[str, ...] = ("harness", "formal", "ci")
 MECHANICAL_CHECK_STATES: tuple[str, ...] = ("queued", "running", "pass", "fail", "pending", "skipped")
 MECHANICAL_HOOK_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "fail")
@@ -97,51 +67,23 @@ WORK_ROOT_WARNING = "throwaway checkout root unusable; using the system temp dir
 # A receipt's optional `failure_log_ref` when a failed hook's private log could not be captured or stored (else
 # the log's opaque name: 32 lowercase hex characters).
 FAILURE_LOG_UNAVAILABLE = "unavailable"
-# `trail.db` decision name of the immutable, `head_sha`-pinned Mechanical Verification receipt.
+# Public display and export label for a run of the project's checks, never a stored decision.
 MECHANICAL_VERIFY_DECISION = "mechanical_verify"
-# Every decision name a reader accepts: the canonical one, then the historical pre-rename `trail.db` name.
-MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "deterministic_verify")
-# `trail.db` decision name of an owner's exact acceptance of one Change's journey-contract loosening (reserved).
-JOURNEY_ACCEPTANCE_DECISION = "journey_contract_acceptance"
+MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION,)
+# Evidence schema of an owner's exact acceptance of a weakened journey check.
 JOURNEY_ACCEPTANCE_SCHEMA_VERSION = 1
-# `trail.db` decision names of an owner's Workstream pause / resume (reserved); the latest of the two is authoritative.
-PAUSE_WORKSTREAM_DECISION = "pause_workstream"
-RESUME_WORKSTREAM_DECISION = "resume_workstream"
+# Reserved Decision Trail names for an owner's Workstream pause / resume; the latest of the two is authoritative.
+PAUSE_WORKSTREAM_DECISION = "pause"
+RESUME_WORKSTREAM_DECISION = "resume"
 WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME_WORKSTREAM_DECISION)
-# `trail.db` decision name of the board a Workstream's first Card was created on, when no start entry recorded one
+# Decision Trail name for the board a Workstream's first Card was created on, when no start entry recorded one
 # (reserved); with ``start_workstream`` these are the origin rows naming the one board a Workstream lives on.
 WORKSTREAM_BOARD_DECISION = "workstream_board"
 ORIGIN_DECISIONS: tuple[str, ...] = ("start_workstream", WORKSTREAM_BOARD_DECISION)
-# `trail.db` decision name of an owner's change of a Workstream's integration branch (reserved). It and ``start_workstream``
-# are the only rows that bind one: the newest carrying `BINDING_KEY` governs, in append order, and ``null`` unbinds.
-INTEGRATION_BINDING_DECISION = "integration_binding"
-BINDING_DECISIONS: tuple[str, ...] = ("start_workstream", INTEGRATION_BINDING_DECISION)
-BINDING_KEY, BINDING_FORK_KEY = "integration_branch", "integration_fork"
-# Where a bound branch was read from: ``fork``, or ``upstream`` when the fork positively had none yet.
-BINDING_SEED_KEY = "integration_seed"
-# `trail.db` decision name of a start, owner request or publication that saw the branch on the fork (reserved), with the
-# keys of a binding. It binds nothing: it only keeps that the fork had the branch, also when the request changed nothing or
-# was refused.
-INTEGRATION_SIGHTING_DECISION = "integration_sighting"
-# `trail.db` decision name of such a request about to look for the branch on the fork (reserved), with an `LOOKUP_ID_KEY`. Its
-# answer repeats that id: a sighting, or a second row of this name whose `LOOKUP_ANSWER_KEY` says that the fork showed none.
-# Without an answer the branch counts as possibly seen.
-INTEGRATION_LOOKUP_DECISION = "integration_lookup"
-LOOKUP_ID_KEY, LOOKUP_ANSWER_KEY = "lookup_id", "answer"
-# `trail.db` decision name of a fork publication about to write there (reserved). The ``publish_change`` row with the same
-# ``attempt_id`` is its outcome; without one, everything it may have done counts as possibly done.
-PUBLISH_INTENT_DECISION = "publish_intent"
-# The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
-# ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
-DESIGN_DECISION_CHOICES: dict[str, str] = {
-    "approve_design": "approve_design", "design_approved": "approve_design",
-    "request_design_revision": "request_design_revision", "design_revision_requested": "request_design_revision",
-}
 # Idempotency-key prefix of a pause's unassigned hold Card.
 PAUSE_HOLD_KEY_PREFIX = "factonio-pause:"
 # Idempotency-key prefix of a Verify Card the owner's resume creates: ``<prefix><pause id>:<run nonce>:...``.
 RESUME_CARD_KEY_PREFIX = "factonio-resume:"
-JOURNEY_ACCEPTANCE_ACTOR = "cli"  # only the owner CLI writes one
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 # The modes whose Define Card writes `spec.md`, `acceptance.md` and hidden scenarios.
 SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")
@@ -195,13 +137,16 @@ CAPABILITY_CATEGORIES: tuple[str, ...] = (
 # Schema v1 hook kinds that schema v2 refuses on live manifests (decision d_878d99b03add).
 DEPRECATED_HOOK_KINDS: frozenset[str] = frozenset({"invariant"})
 
-# Every `trail.db` decision phase a human (or tool) may record.
+# Every Decision Trail phase a human (or tool) may record.
 TRAIL_PHASES: tuple[str, ...] = (
     "define", "design", "build", "verify", "publish", "gate", "merge", "intake", "harness", "eval",
     "escape", "watchdog", "retro",
 )
 TRAIL_SIGNALS: tuple[str, ...] = ("all", "key", "attention")
-AUDIT_FINDING_KINDS: tuple[str, ...] = ("missing_evidence", "weak_evidence", "unclosed_escalation", "gate_loosening")
+AUDIT_FINDING_KINDS: tuple[str, ...] = (
+    "missing_evidence", "weak_evidence", "unclosed_escalation", "gate_loosening",
+    "unsettled_action", "orphan_answer", "missing_report", "damaged_record",
+)
 # Evidence keys that name a verifiable artifact: one closes `weak_evidence`, and an evidence draft proposes only these.
 ARTIFACT_KEYS: tuple[str, ...] = (
     "change_id", "pr_number", "head_sha", "commit", "patch_id", "command", "proof", "proof_command", "repro",
@@ -244,8 +189,8 @@ SPECIALIST_PHASE = "verify-specialist"
 ASSESS_PHASE = "assess"
 
 # --- GLOSSARY.md read-compatibility ----------------------------------------------------------------
-# Writers emit the canonical names (`build`, `verify-code`, `verify-behavior`); historical `kanban.db` /
-# `trail.db` spellings (`implement`, `verify-diff`, `verify-blackbox`) are accepted on read and normalized.
+# Writers emit the canonical names (`build`, `verify-code`, `verify-behavior`); historical Card and receipt
+# spellings (`implement`, `verify-diff`, `verify-blackbox`) are accepted on read and normalized.
 PHASE_ALIASES: dict[str, str] = {"implement": "build"}
 # Card / eval phases: every canonical key plus legacy and separator spellings.
 CARD_PHASES: tuple[str, ...] = (
@@ -344,7 +289,7 @@ def normalize_verify_subphase_keys(subphase: Any) -> tuple[str, ...]:
 
 
 def normalize_trail_phase(phase: Any) -> str:
-    """`trail.db` decision phase (`TRAIL_PHASES`, or historical ``implement``) -> the canonical key; ``ValueError``
+    """Decision Trail phase (`TRAIL_PHASES`, or historical ``implement``) -> the canonical key; ``ValueError``
     otherwise."""
     key = _phase_key(phase, "phase")
     key = TRAIL_PHASE_ALIASES.get(key, key)
@@ -376,7 +321,7 @@ INCONCLUSIVE_VERDICTS: frozenset[str] = frozenset({"inconclusive"})
 # or the zero-LLM Mechanical Checks receipt alone.
 BEHAVIOR_CHECK_MODE_FULL = "full"
 BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY = "mechanical_only"
-# Every Mechanical-Checks-only value a reader accepts: canonical, then the historical pre-rename `trail.db` value.
+# Every Mechanical-Checks-only value a reader accepts: canonical, then the pre-rename value.
 BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY: tuple[str, ...] = (BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, "layer_a_deterministic")
 # Boolean sub-flags of a Mechanical Checks receipt (`harness.run_mechanical_checks`); any other `*_ok` key is one too.
 MECHANICAL_CHECK_BOOL_FLAGS: frozenset[str] = frozenset({
@@ -515,9 +460,8 @@ ROUTER_PROVIDERS: frozenset[str] = frozenset(
 # full-width letters or "hold-out" spellings cannot smuggle a reference past the barrier.
 # Whitespace-interleaved spellings ("hol\tdout/x") count only when followed by a path separator, so
 # prose such as "hold out for review" stays readable.
-HOLDOUT_RE = re.compile(
-    r"hold[_./\\-]*outs?|h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]", re.IGNORECASE
-)
+_HOLDOUT_PATH = re.compile(r"h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]", re.IGNORECASE)
+HOLDOUT_RE = re.compile(r"hold[_./\\-]*outs?|" + _HOLDOUT_PATH.pattern, re.IGNORECASE)
 HOLDOUT_REDACTED = "[redacted]"
 
 
@@ -630,6 +574,13 @@ def redact_holdout_text(text: str) -> str:
     return HOLDOUT_REDACTED if has_holdout_reference(text, folded) else folded
 
 
+def contains_holdout_path(text: str) -> bool:
+    """The scenario directory followed by a separator, not the word in ordinary prose."""
+    if text.isascii() and text.isprintable():
+        return _HOLDOUT_PATH.search(text) is not None
+    return bool(_HOLDOUT_PATH.search(fold_text(text)) or _HOLDOUT_PATH.search(fold_text_plain(text)))
+
+
 def contains_holdout_reference(text: Any) -> bool:
     """True when ``text`` mentions a holdout path or name (after the same folding the redactor uses)."""
     s = str(text or "")
@@ -698,6 +649,14 @@ def duration_or_none(value: Any) -> Optional[float]:
     return round(seconds, 3) + 0.0 if math.isfinite(seconds) else None
 
 
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds").removesuffix("+00:00") + "Z"
+
+
+def now_iso() -> str:
+    return iso(datetime.now(timezone.utc))
+
+
 def parse_iso(value: str) -> datetime:
     """Parse ISO-8601 as an aware UTC datetime; ``ValueError`` for anything unrepresentable."""
     text = value.strip()
@@ -736,7 +695,7 @@ def is_public_hook_name(value: Any) -> bool:
     """A display-safe hook name: non-empty, unpadded, printable UTF-8 text that never looks like a filesystem path.
 
     Fail closed: control and format characters, unpaired surrogates, ``/``, ``\\`` and ``..`` are rejected, so a
-    POSIX or Windows filesystem path never reaches the Decision Trail or `GET /cards`."""
+    POSIX or Windows filesystem path never reaches the Decision Trail or the Card projection."""
     return (is_utf8_text(value) and value != "" and value == value.strip() and value.isprintable()
             and not any(marker in value for marker in ("/", "\\", "..")))
 
@@ -783,7 +742,7 @@ def stored_text(value: Any) -> str:
 HOST_PATH_RE = re.compile(
     r"(?:^|[\s\"'=(\[:,])(?:/[\w.~-]|~/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data", re.IGNORECASE,
 )
-# Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /cards`` survive.
+# Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /status`` survive.
 _HOST_PATH_START_RE = re.compile(r"(?:/|~/|~\\|[A-Za-z]:[\\/])")
 _HOST_PATH_MARKER_RE = re.compile(r"\.hermes|hermes_home|hermes-home|plugin-data", re.IGNORECASE)
 # The path of a URI without an authority (``sqlite:///home/...``) counts; ``https://b.example/home/x`` does not.
@@ -813,12 +772,28 @@ def is_host_path_value(value: Any) -> bool:
     return _HOST_PATH_ANY_RE.search(value.strip()) is not None
 
 
+REDACTED_PATH = "<path>"
+# A file URI, or a URI whose path starts at a host directory (including ssh:/~/x).
+_URI_HOST_PATH_RE = re.compile(
+    r"(?:^|[^\w+.-])(?:file:/|[A-Za-z][\w+.-]*:/*(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/))",
+    re.IGNORECASE,
+)
+
+
+def is_host_path_token(token: str, *, prose: bool = False) -> bool:
+    """In prose a leading slash alone may name an API route, not a local file."""
+    if prose and token.startswith("/"):
+        return bool(_HOST_PATH_TOKEN_RE.match(token) or _HOST_PATH_MARKER_RE.search(token)
+                    or token.startswith(("/etc/", "/usr/", "/data/", "/run/")))
+    return is_host_path_value(token) or _URI_HOST_PATH_RE.search(token) is not None
+
+
 def scrub_host_paths(value: Any) -> Any:
     """``value`` with every dict entry / list element whose string value `is_host_path_value` omitted, at any depth."""
     if isinstance(value, Mapping):
-        return {k: scrub_host_paths(v) for k, v in value.items() if not is_host_path_value(v)}
+        return {k: scrub_host_paths(v) for k, v in value.items() if v != REDACTED_PATH and not is_host_path_value(v)}
     if isinstance(value, (list, tuple)):
-        return [scrub_host_paths(v) for v in value if not is_host_path_value(v)]
+        return [scrub_host_paths(v) for v in value if v != REDACTED_PATH and not is_host_path_value(v)]
     return value
 
 
@@ -836,23 +811,26 @@ _HTTP_METHODS = ("GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS")
 _HTTP_ROUTE = "".join(f"(?<!{method} )" for method in _HTTP_METHODS)
 _PATH_START = (r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\]"
                rf"|{_HTTP_ROUTE}/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
-_LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
-SENSITIVE_TEXT_RE = re.compile("|".join((
+LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
+CREDENTIAL_RE = re.compile("|".join((
     r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",
     r"(?i:(?<![\w-])(?=[\w-]*?(?:authorization|bearer|passw(?:or)?d|secret|token|api[-_]?key|access[-_]?key|"
     r"private[-_]?key|credential|cookie))[\w-]*+\\?[\"']?[ \t]*[:=]++>?[ \t]*(?:(?:bearer|basic|token)[ \t]+)?"
     r"|(?<![\w-])bearer[ \t]+)(?:\"[^\"\\\r\n]*\"|'[^'\\\r\n]*'|[^\s\"'`\\]++(?=\s|\Z)|[\s\S]*)",
     r"(?<![\w-])(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|AIza)[\w-]{8,}",
     r"(?<![\w-])eyJ[\w-]{8,}\.[\w-]+\.[\w-]*",
+)))
+SENSITIVE_TEXT_RE = re.compile("|".join((
+    CREDENTIAL_RE.pattern,
     r"(?<![\w+.-])[A-Za-z][\w+.-]*://\S+",
     *(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
-    rf"(?<![\w./~-]){_PATH_START}{_LINE_TAIL}",
-    rf"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\]){_LINE_TAIL}",
+    rf"(?<![\w./~-]){_PATH_START}{LINE_TAIL}",
+    rf"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\]){LINE_TAIL}",
 )))
 
 WITHHELD_BARRIER = "[withheld: barrier]"
 WITHHELD_SENSITIVE = "[withheld: secret or unsafe reference]"
-_PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
+PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -891,7 +869,7 @@ def hidden_names(item: Any, restricted_names: Any) -> Optional[frozenset[str]]:
             or not all(isinstance(n, str) for n in restricted_names):
         return None
     names = {r for n in restricted_names for r in _name_readings(n)}
-    for token in (t for text in _strings(item) for r in _readings(text) for t in _PATH_TOKEN_RE.findall(r)):
+    for token in (t for text in _strings(item) for r in _readings(text) for t in PATH_TOKEN_RE.findall(r)):
         if contains_holdout_reference(token):
             names |= _name_readings(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1])
     return frozenset(n for n in names if not contains_holdout_reference(n))
@@ -928,8 +906,7 @@ def norm_token_text(text: str) -> str:
 def scrub_loosening_hints(why: str, fallback: str) -> str:
     """Drop clauses that merely *mention* a gate-loosening knob (e.g. a refusal's override hint).
 
-    `trail.audit_trail_evidence` flags `GATE_LOOSENING_TOKENS` anywhere in `why`; real overrides are
-    recorded in `evidence`, so a hint in refusal prose would be a permanent false positive.
+    Keep refusal hints out of summaries. Only structured evidence identifies a real override.
     """
     tokens = [norm_token_text(t) for t in GATE_LOOSENING_TOKENS]
     clauses = re.split(r"\s*;\s*|,\s+or\s+", why)
@@ -941,7 +918,7 @@ class StateUnknown(Exception):
     """``state_unknown``: a store (the board or the Decision Trail) or a Workstream's history cannot be established, so
     nothing was created or decided. Every surface renders it as ``{ok: false, workstream, blocked_by: "state_unknown",
     error}``; the stores raise it themselves, as their own failure type (`store_kanban.CardStateUnknown`, a refused
-    Card, and `trail.store.TrailUnavailable`, a ``sqlite3.OperationalError``)."""
+    Card, and `trail.common.TrailUnavailable`, a ``sqlite3.OperationalError``)."""
 
     blocked_by = "state_unknown"
 

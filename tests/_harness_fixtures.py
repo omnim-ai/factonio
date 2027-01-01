@@ -75,11 +75,20 @@ def _make_repo(root: Path, name: str = "svc") -> Path:
     return repo
 
 
+def approve_harness(repo_spec: str, *, actor: str = "cli", dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
+    from factonio.orchestrator.command_owner import approve_harness as approve
+    from factonio.verification.decision_host import Caller
+
+    caller = Caller("desktop" if actor == "human" else actor, False, (), True)
+    if actor == "cli":
+        with mock.patch("factonio.runtime.decision_host.ancestor_environs", return_value=[{}]):
+            return approve(repo_spec, caller=caller, dry_run=dry_run, **kwargs)
+    return approve(repo_spec, caller=caller, dry_run=dry_run, **kwargs)
+
+
 def approve_test_repo(repo: Path | str) -> dict[str, Any]:
     """Owner-approve ``repo``'s live `.factonio/` command digest (a path or registered slug) in the isolated test
     HERMES_HOME; never writes outside `isolated_hermes_home()`."""
-    from factonio.harness import approve_harness
-
     assert "factonio-test-home-" in os.environ.get("HERMES_HOME", ""), "approve only inside isolated_hermes_home()"
     res = approve_harness(str(repo))
     assert res["approved"], res
@@ -234,7 +243,10 @@ def harness_cli() -> Callable[..., tuple[int, str, str]]:
     def run(*argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        from factonio.verification.decision_host import Caller
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch(
+                "factonio.entrypoints.commands_decision_host.cli_caller", return_value=Caller("cli", False, (), True)), mock.patch(
+                "factonio.runtime.decision_host.ancestor_environs", return_value=[{}]):
             try:
                 entry["handler_fn"](parser.parse_args(list(argv)))
             except SystemExit as exc:

@@ -58,6 +58,14 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, a
                 (card_id, title, assignee, status, workstream, json.dumps([skill]), 100 + i, *claim),
             )
             if meta is not None:
+                if assignee == "factonio" and workstream and (meta.get("pr_number") or meta.get("branch")):
+                    from tests._repo_fixtures import seed_build, seed_review
+                    repo = meta.get("repo", REPO)
+                    if title.startswith("[verify") and meta.get("pr_number"):
+                        seed_review(workstream, {"code": card_id, "behavior": f"{card_id}-behavior"}, repository=repo,
+                                    head=SHA, change=meta["pr_number"], unit=card_id)
+                    else:
+                        seed_build(workstream, card_id, card_id, repository=repo, created=100 + i, seq=i + 1, handoff=meta)
                 conn.execute(
                     "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
                     "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
@@ -80,9 +88,15 @@ def _digest(path: Path) -> str:
 
 
 def _rows(decision: str) -> list[dict[str, Any]]:
-    from factonio import trail
+    from factonio import ledger
+    from factonio.ledger.closures import closure_rows
+    return [r for r in reversed(closure_rows(ledger.histories("action.requested").values())) if r["decision"] == decision]
 
-    return list(reversed([r for r in trail.query_decisions(limit=500) if r["decision"] == decision]))
+
+def _reject(stream: str, card: str, change: int | None) -> None:
+    from tests._repo_fixtures import seed_review
+    seed_review(stream, {"code": card, "behavior": f"{card}-behavior"}, repository=REPO, head=SHA,
+                change=change, branch=None if change else "feature", unit=card, verdicts={"code": "reject"})
 
 
 def _pr(number: int) -> dict[str, Any]:
@@ -185,13 +199,17 @@ def _card(card_id: str, status: str, *, number: Optional[int] = 21, workstream: 
           title: str = "[implement] x", assignee: str = "factonio") -> tuple[dict[str, Any], list[dict[str, Any]]]:
     task = {"id": card_id, "title": title, "status": status, "workstream": workstream, "assignee": assignee,
             "skills": json.dumps(["factonio:implement"]), "body": "", "result": "", "created_at": 1}
-    runs = [{"metadata": json.dumps({"repo": repo, "pr_number": number})}] if number else []
-    return task, runs
+    targets = [dict(id=card_id, repo=repo, number=number, workstream=workstream, build=True, seq=1)] if number and assignee == "factonio" else []
+    return task, targets
+
+
+def plan(repo: str, number: int, cards: list[Any], **kwargs: Any) -> dict[str, Any]:
+    from factonio.repos.close_archive import plan_pr_close_scope
+    return plan_pr_close_scope(repo, number, [t for t, _ in cards], [r for _, rows in cards for r in rows], **kwargs)
 
 
 class TestPlanPrCloseScope(unittest.TestCase):
     def test_scopes_to_the_pr_and_leaves_sibling_prs_alone(self):
-        from factonio.repos.close_archive import plan_pr_close_scope as plan
 
         cards = [_card("t_a", "done"), _card("t_v", "blocked"), _card("t_s", "done", number=22),
                  _card("t_old", "archived"), _card("t_o", "done", assignee="someone")]
@@ -203,7 +221,6 @@ class TestPlanPrCloseScope(unittest.TestCase):
         self.assertEqual(wide["archivable_card_ids"], ["t_a", "t_s", "t_v"])
 
     def test_running_in_scope_refuses_but_sibling_running_does_not(self):
-        from factonio.repos.close_archive import plan_pr_close_scope as plan
 
         cards = [_card("t_a", "done"), _card("t_r", "running", number=22)]
         self.assertFalse(plan(REPO, 21, cards, workstream=None, archive_workstream=False)["refused"])
@@ -212,7 +229,6 @@ class TestPlanPrCloseScope(unittest.TestCase):
         self.assertIn("t_r", wide["error"])
 
     def test_workstream_resolution_fails_closed(self):
-        from factonio.repos.close_archive import plan_pr_close_scope as plan
 
         ambiguous = [_card("t_a", "done"), _card("t_b", "done", workstream=OTHER_WS)]
         got = plan(REPO, 21, ambiguous, workstream=None, archive_workstream=False)
@@ -229,7 +245,6 @@ class TestPlanPrCloseScope(unittest.TestCase):
         self.assertEqual((explicit["archivable_card_ids"], explicit["card_id"]), (["t_q"], "t_me"))
 
     def test_archived_pr_cards_keep_workstream_identity_but_are_never_mutated(self):
-        from factonio.repos.close_archive import plan_pr_close_scope as plan
 
         cards = [_card("t_a", "archived"), _card("t_def", "done", number=None), _card("t_x", "running", number=30, workstream=OTHER_WS)]
         narrow = plan(REPO, 21, cards, workstream=None, archive_workstream=False)
@@ -240,7 +255,6 @@ class TestPlanPrCloseScope(unittest.TestCase):
         self.assertEqual((wide["archivable_card_ids"], wide["running_card_ids"]), (["t_def"], []))
 
     def test_archived_and_live_cards_in_two_workstreams_stay_ambiguous(self):
-        from factonio.repos.close_archive import plan_pr_close_scope as plan
 
         cards = [_card("t_a", "archived"), _card("t_b", "done", workstream=OTHER_WS)]
         for wide in (False, True):
@@ -300,18 +314,34 @@ class TestArchiveWorkstream(_Base):
         _seed([
             ("t_def", "[define] spec", WS, "done", None),
             ("t_imp", "[implement] a", WS, "blocked", _pr(21)),
-            ("t_vd", "[verify:diff] acme/sample#21", WS, "done", {"verdict": "reject"}),
+            ("t_vd", "[verify:diff] acme/sample#21", WS, "done", {**_pr(21), "verdict": "reject"}),
             ("t_rdy", "[implement] b", WS, "ready", _pr(22)),
             ("t_old", "[implement] c", WS, "archived", None),
             ("t_sib", "[implement] other", OTHER_WS, "running", _pr(30)),
         ])
+
+    def test_interrupted_archive_settles_once_without_archiving_twice(self):
+        from factonio import ledger
+        from factonio.ledger import closures
+        from factonio.repos import archive_workstream
+
+        self._seed_ws()
+        with mock.patch.object(closures, "settle", side_effect=ledger.LedgerUnavailable("offline")):
+            self.assertFalse(archive_workstream(WS)["ok"])
+        [pending] = ledger.outstanding(ledger.read(WS))
+        self.assertTrue(archive_workstream(WS)["already_archived"])
+        self.assertTrue(archive_workstream(WS)["already_archived"])
+        [(request, settlement)] = ledger.attempts(ledger.read(WS), "archive_workstream")
+        self.assertEqual((request.id, settlement.cause, settlement.data["outcome"]), (pending.id, pending.id, "done"))
+        with contextlib.closing(sqlite3.connect(_board())) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM task_events WHERE kind='archived'").fetchone()[0], 4)
 
     def test_archives_every_live_card_atomically_and_leaves_live_views(self):
         from factonio.metrics import thread_cards
         from factonio.repos import archive_workstream
 
         self._seed_ws()
-        self.assertEqual(len(thread_cards(_board(), workstream=WS)["cards"]), 4)
+        self.assertEqual(len(thread_cards(_board(), workstream=WS)["cards"]), 5)  # includes the recorded Behavior Check
         res = archive_workstream(WS, why="superseded by a new plan", actor="cli")
         self.assertTrue(res["ok"] and res["archived"])
         self.assertEqual(res["archived_card_ids"], ["t_def", "t_imp", "t_rdy", "t_vd"])
@@ -325,11 +355,11 @@ class TestArchiveWorkstream(_Base):
         with contextlib.closing(sqlite3.connect(_board())) as conn:
             events = conn.execute("SELECT task_id, payload FROM task_events WHERE kind = 'archived' ORDER BY task_id").fetchall()
         self.assertEqual([e[0] for e in events], ["t_def", "t_imp", "t_rdy", "t_vd"])
-        self.assertEqual({e[1] for e in events}, {None}, "Hermes archive_task: reason/actor live in trail.db")
+        self.assertEqual({e[1] for e in events}, {None}, "Hermes archive_task: reason/actor live in the ledger")
         rows = _rows("archive_workstream")
         self.assertEqual(len(rows), 1)
         row = rows[0]
-        self.assertEqual((row["phase"], row["result"], row["workstream"], row["actor"]), ("gate", "archived", WS, "cli"))
+        self.assertEqual((row["phase"], row["result"], row["workstream"], row["actor"]), ("gate", "archived", WS, "owner"))
         self.assertEqual(row["evidence"]["gate"], {"check": "no_running_cards", "archived_count": 4, "running_count": 0})
         self.assertEqual(row["evidence"]["archived_card_ids"], res["archived_card_ids"])
         self.assertIn("superseded by a new plan", row["why"])
@@ -405,7 +435,7 @@ class TestArchiveWorkstream(_Base):
         with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
             conn.execute("UPDATE tasks SET consecutive_failures = 3, last_failure_error = 'boom' WHERE id = 't_bl'")
         before = _digest(_board())
-        res = archive_workstream(WS, record_trail=False)
+        res = archive_workstream(WS)
         self.assertEqual((res["refused"], res["running_card_ids"], res["archived_count"]), (True, ["t_r"], 0))
         self.assertEqual(_digest(_board()), before, "zero writes")
         with contextlib.closing(sqlite3.connect(_board())) as conn:
@@ -628,8 +658,7 @@ class TestArchiveWorkstream(_Base):
         self._seed_ws()
         for workstream, card, pr in ((WS, "t_vd", 21), (WS, "t_gone", 22), (WS, "t_unrelated", 99),
                                  (OTHER_WS, "t_sib", 30), (OTHER_WS, "t_vd", 21)):
-            trail.log_decision("verify_diff", workstream=workstream, repo_slug=REPO, phase="verify", card_id=card,
-                               why="Diff check rejected", evidence={"pr_number": pr, "verdict": "reject"}, result="reject")
+            _reject(workstream, card, pr)
         self.assertEqual(trail.audit_trail_evidence()["counts"]["unclosed_escalation"], 5)
         self.assertTrue(archive_workstream(WS)["ok"])
         open_rows = sorted((f["workstream"], f["card_id"]) for f in trail.audit_trail_evidence()["findings"]
@@ -642,10 +671,34 @@ class TestArchiveWorkstream(_Base):
 
 
 class TestClosePr(_Base):
+    def test_interrupted_close_reuses_the_request_and_reads_back_the_forge(self):
+        from factonio import ledger
+        from factonio.ledger import closures
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21))])
+        with mock.patch.object(closures, "settle", side_effect=ledger.LedgerUnavailable("offline")):
+            first, gh = self._close(workstream=WS)
+        self.assertFalse(first["ok"])
+        self.assertEqual(first["blocked_by"], "state_unknown")
+        [pending] = ledger.outstanding(ledger.read(WS))
+        second, _ = self._close(gh, workstream=WS)
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(len(gh.mutations()), 1)
+        [(request, settlement)] = ledger.attempts(ledger.read(WS), "close_change")
+        self.assertEqual((request.id, settlement.cause), (pending.id, pending.id))
+
+    def test_no_close_or_archive_without_a_request(self):
+        from factonio import ledger
+        from factonio.repos import archive_workstream
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21))])
+        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("offline")):
+            close, gh = self._close(workstream=WS)
+            archive = archive_workstream(WS)
+        self.assertEqual((close["ok"], archive["ok"], gh.mutations(), _statuses()), (False, False, [], {"t_a": "done"}))
+
     def _seed_two_prs(self, *, sibling_status: str = "done") -> None:
         _seed([
             ("t_imp21", "[implement] a", WS, "done", _pr(21)),
-            ("t_vd21", "[verify:diff] acme/sample#21", WS, "done", {"verdict": "reject"}),
+            ("t_vd21", "[verify:diff] acme/sample#21", WS, "done", {**_pr(21), "verdict": "reject"}),
             ("t_imp22", "[implement] b", WS, sibling_status, _pr(22)),
             ("t_def", "[define] spec", WS, "done", None),
         ])
@@ -860,20 +913,19 @@ class TestClosePr(_Base):
                 st = _statuses()
                 self.assertEqual((st["t_imp21"], st["t_vd21"]), ("archived", "done"))
 
-    def test_workstreamless_pr_cards_archive_but_not_after_moving_into_a_workstream(self):
+    def test_workstreamless_runs_alone_never_authorize_archiving_a_card(self):
         _seed([("t_n1", "[implement] n1", None, "done", _pr(21)), ("t_n2", "[implement] n2", None, "done", _pr(21))])
         res = self._close_moving_workstream("t_n2", OTHER_WS)
         self.assertTrue(res["ok"], res)
-        self.assertEqual((res["workstream"], res["archived_card_ids"]), (None, ["t_n1"]))
-        self.assertEqual(_statuses(), {"t_n1": "archived", "t_n2": "done"})
+        self.assertEqual((res["workstream"], res["archived_card_ids"]), (None, []))
+        self.assertEqual(_statuses(), {"t_n1": "done", "t_n2": "done"})
 
     def test_wide_close_resolves_card_scoped_escalations_of_archived_cards(self):
         from factonio import trail
 
         self._seed_two_prs()
         for workstream in (WS, OTHER_WS):
-            trail.log_decision("verify_diff", workstream=workstream, repo_slug=REPO, phase="verify", card_id="t_def",
-                               why="Diff check rejected", evidence={"verdict": "reject"}, result="reject")
+            _reject(workstream, "t_def", None)
         res, _gh = self._close(archive_workstream=True)
         self.assertTrue(res["ok"], res)
         self.assertIn("t_def", res["archived_card_ids"])
@@ -885,8 +937,7 @@ class TestClosePr(_Base):
         from factonio import trail
 
         self._seed_two_prs()
-        trail.log_decision("verify_diff", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_vd21",
-                           why="Diff check rejected", evidence={"pr_number": 21, "verdict": "reject"}, result="reject")
+        _reject(WS, "t_vd21", 21)
         self.assertEqual(trail.audit_trail_evidence(workstream=WS)["counts"]["unclosed_escalation"], 1)
         res, _gh = self._close(reason="superseded", superseded_by_pr=22)
         self.assertTrue(res["ok"])
@@ -1069,82 +1120,108 @@ class TestCloseViaForge(_Base):
 
 class TestResolvingResults(unittest.TestCase):
     def test_archiving_rows_cover_listed_cards_and_only_successful_ones_their_prs(self):
-        from factonio.trail.audit import _archived_scope
+        from factonio import trail
+
+        def resolved(code: str, result: str, evidence: Any) -> tuple[set[str], set[int]]:
+            with isolated_hermes_home():
+                targets = {"t_a": "t_a", "t_b": "t_b", **{f"t_{n}": n for n in (1, 21, 22, 23)}}
+                for card, target in targets.items():
+                    trail.log_decision("verify_diff", workstream=WS, card_id=card, result="reject", why="check",
+                                       evidence={"pr_number": target} if isinstance(target, int) else {"verdict": "reject"})
+                trail.log_decision(code, workstream=WS, result=result, evidence=evidence, why="put away")
+                report = trail.audit_trail_evidence(workstream=WS)
+                self.assertTrue(report["ok"])
+                for finding in report["findings"]:
+                    if finding["kind"] == "unclosed_escalation":
+                        targets.pop(finding["card_id"])
+                return ({t for t in targets.values() if isinstance(t, str)}, {t for t in targets.values() if isinstance(t, int)})
 
         ev = {"archived_card_ids": ["t_a", "", 7, " "], "change_ids": [21, True, 0, -3, "22", 23]}
-        self.assertEqual(_archived_scope("archive_workstream", " Archived ", ev),
+        self.assertEqual(resolved("archive_workstream", " Archived ", ev),
                          (frozenset({"t_a"}), frozenset({21, 23})))
         for result in ("superseded", " Abandoned "):
-            self.assertEqual(_archived_scope("close_change", result, {"archived_card_ids": ["t_a", ""]}),
+            self.assertEqual(resolved("close_change", result, {"archived_card_ids": ["t_a", ""]}),
                              (frozenset({"t_a"}), frozenset()))
         for decision in ("archive_workstream", "close_change"):  # a partial error / refused row: its cards, never its PRs
-            self.assertEqual(_archived_scope(decision, " Error ", ev), (frozenset({"t_a"}), frozenset()))
-            self.assertEqual(_archived_scope(decision, " Refused ", ev), (frozenset({"t_a"}), frozenset()))
+            self.assertEqual(resolved(decision, " Error ", ev), (frozenset({"t_a"}), frozenset()))
+            self.assertEqual(resolved(decision, " Refused ", ev), (frozenset({"t_a"}), frozenset()))
             for result in ("error", "refused"):  # a partial row listing no archived card resolves nothing
-                self.assertEqual(_archived_scope(decision, result, {**ev, "archived_card_ids": []}),
+                self.assertEqual(resolved(decision, result, {**ev, "archived_card_ids": []}),
                                  (frozenset(), frozenset()))
         for decision, result, evidence in (("close_change", "archived", ev), ("other", "refused", ev),
                                            ("other", "error", ev), ("archive_workstream", "pending", ev),
                                            ("other", "superseded", ev),
                                            ("archive_workstream", "archived", None),
                                            ("archive_workstream", "archived", {"archived_card_ids": "t_a", "change_ids": 21})):
-            self.assertEqual(_archived_scope(decision, result, evidence), (frozenset(), frozenset()))
-
-    def test_historical_close_pr_and_pr_numbers_are_read_only_archiving_scope(self):
-        from factonio.trail.audit import _archived_scope
-
-        legacy = {"archived_card_ids": ["t_a"], "pr_numbers": [21, True, 0, "22"]}
-        self.assertEqual(_archived_scope("archive_workstream", "archived", legacy),
-                         (frozenset({"t_a"}), frozenset({21})))
-        for result in ("superseded", "abandoned"):
-            self.assertEqual(_archived_scope("close_pr", result, legacy), (frozenset({"t_a"}), frozenset({21})))
-        self.assertEqual(_archived_scope("close_pr", "error", legacy), (frozenset({"t_a"}), frozenset()))
-        self.assertEqual(_archived_scope("close_pr", "archived", legacy), (frozenset(), frozenset()))
-        # An explicit canonical key wins even when malformed: never masked by the legacy list (fail closed).
-        self.assertEqual(_archived_scope("close_change", "abandoned", {**legacy, "change_ids": None}),
-                         (frozenset({"t_a"}), frozenset()))
+            self.assertEqual(resolved(decision, result, evidence), (frozenset(), frozenset()))
 
     def test_close_and_archive_results_resolve_escalations(self):
-        from factonio.trail.audit import _RESOLVING_RESULTS
+        from factonio import trail
         from factonio.foundation.vocabulary import CLOSE_CHANGE_REASONS
 
         self.assertEqual(CLOSE_CHANGE_REASONS, ("superseded", "abandoned"))
-        self.assertTrue({"superseded", "abandoned", "archived"} <= _RESOLVING_RESULTS)
+        for result in (*CLOSE_CHANGE_REASONS, "archived"):
+            with self.subTest(result=result), isolated_hermes_home():
+                _reject(WS, "t_review", 21)
+                self.assertEqual(len(self._unclosed(trail.audit_trail_evidence())), 1)
+                trail.log_decision("archive_workstream" if result == "archived" else "close_change",
+                                   workstream=WS, result=result, evidence={"change_ids": [21]}, why=result)
+                self.assertTrue(trail.audit_trail_evidence()["clean"])
 
     @staticmethod
     def _unclosed(audit_result: dict[str, Any]) -> list[str]:
         return [f["decision_id"] for f in audit_result["findings"] if f["kind"] == "unclosed_escalation"]
 
     @staticmethod
-    def _naive_unclosed() -> list[str]:
-        """Oracle: every active escalation checked against the flat list of all active resolvers (no index)."""
-        from factonio import trail
-        from factonio.trail import audit
-        from factonio.trail.store import row_to_dict
+    def _passed(a, b, same_pr, same_card):
+        if b["result"] not in ("pass", "merged", "published") or a["repo"] != b["repo"]:
+            return False
+        left, right = a["evidence"], b["evidence"]
+        if "pr_number" in left or "change_id" in left:
+            return same_pr
+        if "branch" not in left:
+            return same_card
+        return left["branch"] == right.get("branch") and len({ev["base_branch"] for ev in (left, right) if "base_branch" in ev}) <= 1
 
-        with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT rowid AS _seq, * FROM decisions ORDER BY ts ASC, rowid ASC").fetchall()
-        superseded = {r["supersedes_id"] for r in rows if r["supersedes_id"]}
-        active = [r for r in rows if r["id"] not in superseded]
-        resolvers = [audit._resolver(r) for r in active
-                     if str(r["result"]).strip().lower() in audit._RESOLVING_RESULTS
-                     or (str(r["decision"]).strip() in audit._ARCHIVING_RESULTS
-                         and str(r["result"]).strip().lower() in audit._PARTIAL_ARCHIVE_RESULTS)]
-        out = []
-        for raw in active:
-            row = row_to_dict(raw)
-            result_l = str(row["result"] or "").strip().lower()
-            if audit.is_non_enacting_kind(row["decision"], row["evidence"]) or result_l in audit._RESOLVING_RESULTS:
-                continue
-            if not (audit.phase_family(row["phase"]) == "escape" or result_l in audit._ESCALATION_RESULTS):
-                continue
-            matches = audit._same_target if result_l == "fail" else audit._scope_resolves
-            ws = audit._audit_scope(row)[0]
-            if not any((r.ts, r.seq) > (raw["ts"], raw["_seq"]) and r.scope[0] == ws and matches(row, row["evidence"], r)
-                       for r in resolvers):
-                out.append(row["id"])
-        return out
+    @classmethod
+    def _naive_unclosed(cls) -> list[str]:
+        """Oracle: every active escalation checked against the flat list of all active resolvers (no index)."""
+        from factonio import ledger
+
+        events = [e for batch in ledger.histories(tuple(ledger.TYPES)).values() for e in batch]
+        superseded = {e.cause for e in events if e.data.get("correction")}
+        active = sorted((e for e in events if e.id not in superseded), key=lambda e: -e.seq)
+        success = {"pass", "merged", "published", "resolved", "archived", "superseded"}
+        archives = {"archive_workstream": {"archived"}, "close_change": {"superseded", "abandoned"}}
+
+        def number(ev):
+            return ev.get("pr_number", ev.get("change_id"))
+
+        def resolves(earlier, later):
+            if earlier.seq >= later.seq or earlier.stream != later.stream:
+                return False
+            if later.type == "note.recorded" and earlier.type != later.type:
+                return False
+            a, b = earlier.data, later.data
+            left, right = a["evidence"], b["evidence"]
+            result, card, pr = b["result"], a["card_id"], number(left)
+            same_card = bool(card and card == b["card_id"])
+            same_pr = bool(pr and pr == number(right))
+            if a["result"] == "fail":
+                return cls._passed(a, b, same_pr, same_card)
+            if b["code"] in archives:
+                listed = card in right.get("archived_card_ids", [])
+                if result in ("error", "refused"):
+                    return listed
+                return result in archives[b["code"]] and (listed or same_pr or pr in right.get("change_ids", []))
+            return result in success and (not card or same_card or same_pr)
+
+        def escalates(data):
+            if data["result"] in success or data["code"] in archives and data["result"] in ("error", "refused"):
+                return False
+            return data["phase"] == "escape" or data["result"] in ("fail", "reject", "blocked")
+
+        return [e.id for e in active if escalates(e.data) and not any(resolves(e, r) for r in active)]
 
     def test_indexed_audit_matches_a_naive_oracle_on_seeded_random_trails(self):
         from factonio import trail
@@ -1156,7 +1233,7 @@ class TestResolvingResults(unittest.TestCase):
         for seed in range(12):
             with self.subTest(seed=seed), isolated_hermes_home(), _no_worker_env():
                 rng = random.Random(seed)
-                ids: list[str] = []
+                ids: dict[tuple[str, str], list[str]] = {}
                 for _ in range(60):
                     evidence: dict[str, Any] = {"note": "seeded"}
                     target = rng.choice(["pr", "branch", "none"])
@@ -1169,14 +1246,17 @@ class TestResolvingResults(unittest.TestCase):
                     if rng.random() < 0.3:
                         evidence["archived_card_ids"] = rng.sample(cards[1:], rng.randint(1, 2))
                         evidence["change_ids"] = [rng.choice([21, 22])]
-                    supersedes = rng.choice(ids) if ids and rng.random() < 0.1 else None
+                    code = rng.choice(["verify_diff", "merge_pr", "archive_workstream", "close_change"])
+                    ws, repo = rng.choice(workstreams), rng.choice([REPO, "acme/other"])
+                    scope = ws or repo, code
+                    candidates = ids.setdefault(scope, [])
+                    supersedes = rng.choice(candidates) if candidates and rng.random() < 0.1 else None
                     row = trail.log_decision(
-                        rng.choice(["verify_diff", "merge_pr", "archive_workstream", "close_change"]),
-                        workstream=rng.choice(workstreams), repo_slug=rng.choice([REPO, "acme/other"]),
+                        code, workstream=ws, repo_slug=repo,
                         phase=rng.choice(["verify", "escape", "merge"]), card_id=rng.choice(cards),
                         why="seeded property row", evidence=evidence, result=rng.choice(results),
                         supersedes_id=supersedes)
-                    ids.append(row["id"])
+                    candidates.append(row["id"])
                 expected = self._naive_unclosed()
                 self.assertTrue(expected, "the seed exercises at least one unclosed escalation")
                 self.assertEqual(self._unclosed(trail.audit_trail_evidence()), expected)
@@ -1184,35 +1264,22 @@ class TestResolvingResults(unittest.TestCase):
     def test_escalation_lookup_scans_only_its_own_workstreams_resolvers(self):
         from factonio import trail
         from factonio.trail import audit
+        from tests._repo_fixtures import seed_checks
 
         n, k = 12, 3
         with isolated_hermes_home(), _no_worker_env():
             for i in range(n):
                 ws = f"ws-{i}"
-                trail.log_decision("mechanical_verify", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
-                                   why="blocked", evidence={"pr_number": 1}, result="fail")
+                seed_checks(ws, {"status": "fail", "pr_number": 1}, repo_slug=REPO, card_id=f"t_{i}", why="blocked")
                 for _ in range(k):  # later passes for another PR: each is a same-workstream candidate that never closes
-                    trail.log_decision("verify_diff", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
-                                       why="passed", evidence={"pr_number": 2}, result="pass")
-            iterated: list[int] = []
-
-            class _Counting(list):
-                def __iter__(self) -> Iterator[Any]:
-                    for r in super().__iter__():
-                        iterated.append(1)
-                        yield r
-
-            real = audit._active_resolvers
-
-            def counting_index(*a: Any) -> dict[str, list[Any]]:
-                return {ws: _Counting(rs) for ws, rs in real(*a).items()}
-
-            with mock.patch.object(audit, "_active_resolvers", side_effect=counting_index), \
-                    mock.patch.object(audit, "_same_target", wraps=audit._same_target) as same, \
-                    mock.patch.object(audit, "_scope_resolves", wraps=audit._scope_resolves) as scope:
+                    seed_checks(ws, {"status": "pass", "pr_number": 2}, repo_slug=REPO, card_id=f"t_{i}", why="passed")
+            with mock.patch.object(audit, "_closes", wraps=audit._closes) as visits:
                 self.assertEqual(len(self._unclosed(trail.audit_trail_evidence())), n)
-            self.assertEqual((same.call_count, scope.call_count, len(iterated)), (n * k, 0, n * k),
-                             "each escalation visits only its own workstream's resolvers, never all n * k")
+            self.assertEqual(visits.call_count, n * k)
+            for call in visits.call_args_list:
+                earlier, later = call.args
+                self.assertEqual(earlier["workstream"], later["workstream"])
+                self.assertEqual((earlier["result"], later["result"]), ("fail", "pass"))
 
 
 # --- CLI ------------------------------------------------------------------------------------------------
@@ -1234,7 +1301,10 @@ def _cli(*argv: str) -> tuple[int, str, str]:
     parser = argparse.ArgumentParser(prog="hermes factonio")
     ctx.cli["factonio"]["setup_fn"](parser)
     out, err, code = io.StringIO(), io.StringIO(), 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    from factonio.runtime.decision_host import Caller
+    script = Caller(surface="cli", worker=False, automation=(), interactive=False)
+    with (contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+          mock.patch("factonio.runtime.decision_host.cli_caller", return_value=script)):
         try:
             ctx.cli["factonio"]["handler_fn"](parser.parse_args(list(argv)))
         except SystemExit as exc:
@@ -1252,7 +1322,7 @@ class TestCli(_Base):
             self.assertEqual(code, 0, out)
             res = json.loads(out)
             self.assertEqual((res["ok"], res["archived_card_ids"], res["superseded_by_pr"]), (True, ["t_imp21"], 22))
-            self.assertEqual(_rows("close_change")[-1]["actor"], "cli")
+            self.assertEqual(_rows("close_change")[-1]["actor"], "system")
             code, out, _ = _cli("--json", "close-change", REPO, "21")
             self.assertEqual((code, json.loads(out)["pr_already_closed"]), (0, True))
             code, out, err = _cli("close-change", REPO, "21", "--superseded-by", "5")
@@ -1274,7 +1344,7 @@ class TestCli(_Base):
         code, _out, err = _cli("archive", "no-such-ws")
         self.assertEqual(code, 1)
         self.assertIn("No Factonio cards", err)
-        self.assertEqual(_rows("archive_workstream")[0]["actor"], "cli")
+        self.assertEqual(_rows("archive_workstream")[0]["actor"], "system")
 
 # --- implicit worktree cleanup (`worktree_cleanup`) ------------------------------------------------------------
 

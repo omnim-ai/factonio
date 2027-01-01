@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start
 from tests._repo_fixtures import _commit, _git, _git_env, _proc, _trail_rows
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -158,12 +158,14 @@ def _register(local: Path) -> None:
     from factonio.repos import add_repo
 
     add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, publish_policy="auto")
+    record_start("acme-sample-t1")
 
 
 def _register_ask(local: Path) -> None:
     from factonio.repos import add_repo
 
     add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, publish_policy="ask")
+    record_start("acme-sample-t1")
 
 
 def _side_effects(repo: Path) -> tuple[int, str, int]:
@@ -355,7 +357,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertIn("proves red against `origin/main` (`prove-red`)", task.body)
             self.assertIn("`base_branch` (`main`)", task.body)
             ev = {r["card_id"]: r for r in _trail_rows("spawn_build")}[res["task_id"]]["evidence"]
-            self.assertEqual((ev["seed_branch"], ev["is_stacked"], ev["base_branch"], ev["branch_name"]),
+            self.assertEqual((ev["seed_branch"], ev["is_stacked"], ev["base_branch"], ev["worktree_branch"]),
                              ("feat/child", False, "main", branch))
 
     def test_seeded_stacked_retry_seeds_from_seed_branch_not_parent_tip(self):
@@ -391,6 +393,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = StackFixture(home)
             add_repo("local/sample", local_path=str(fx.local))
+            record_start("local-sample-t1")
             res = spawn_build_card("local/sample", "local-sample-t1", "Unit A retry", "Fix A", seed_branch="feat/child")
             self.assertEqual(_git(fx.local, "rev-parse", f"refs/heads/{res['branch_name']}"), fx.child_sha)
             with connect_closing() as conn:
@@ -487,7 +490,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertTrue(exclude.read_text(encoding="utf-8").endswith("/.worktrees/\n"))
             self.assertFalse((fx.local / ".gitignore").exists())
             rows = [r for r in _trail_rows("spawn_build") if r["card_id"] == first["task_id"]]
-            self.assertEqual(sorted(r["evidence"]["worktrees_excluded"] for r in rows), [False, True])
+            self.assertEqual([r["evidence"]["worktrees_excluded"] for r in rows], [True])  # replay starts no second attempt
             again = spawn_build_card("acme/sample", "acme-sample-t1", "Unit B", "Do B")
             self.assertEqual(again["worktrees_excluded"], True)
             self.assertEqual(exclude.read_text(encoding="utf-8").count("/.worktrees/"), 1)
@@ -500,6 +503,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             local = home / "dev" / "fake"
             (local / ".git").mkdir(parents=True)
             add_repo("acme/fake", local_path=str(local), clone=False, inspect_remote=False)
+            record_start("acme-fake-t")
             res = spawn_build_card("acme/fake", "acme-fake-t", "Unit", "Body", base_branch="feat/x")
             self.assertEqual((res["is_stacked"], res["branch_seeded"], res["branch_name"], res["worktrees_excluded"]),
                              (True, False, None, False))
@@ -533,6 +537,9 @@ class TestTrueBaseGateMergeAndPatchId(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = StackFixture(home)
             _register(fx.local)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-child", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=7,
+                        head=fx.child_sha, base="feat/parent", verdicts={"code": "pass", "behavior": "pass"})
             # Upstream merges the child into feat/parent.
             _git(fx.seed, "checkout", "-q", "-B", "feat/parent", "origin/feat/parent")
             _git(fx.seed, "merge", "-q", "--ff-only", "origin/feat/child")
@@ -574,7 +581,15 @@ class TestTrueBaseGateMergeAndPatchId(unittest.TestCase):
     def test_merge_refuses_stacked_pr_by_default(self):
         from factonio.repos import merge_pr
 
-        with isolated_hermes_home(stores=True):
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _register
+
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, checkout=False)
+            for change, head, base in ((7, "c" * 40, "feat/parent"), (8, "d" * 40, "main")):
+                seed_review(f"t-stack-{change}", {"code": f"t_c{change}", "behavior": f"t_b{change}"},
+                            repository="acme/sample", head=head, change=change, base=base,
+                            verdicts={"code": "pass", "behavior": "pass"})
             gh = StackGh(
                 {7: _pr_node(7, "feat/child", "c" * 40, "feat/parent")},
                 views={7: {"state": "MERGED", "mergedAt": "2026-11-25T00:00:00Z", "baseRefName": "feat/parent"}},
@@ -947,6 +962,7 @@ class TestRestackCliAndTools(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = StackFixture(home)
             _register(fx.local)
+            record_start("t")
             refused = json.loads(spawn({**base_args, "seed_branch": "feat/child"}))
             self.assertFalse(refused["ok"])
             bad = json.loads(spawn({"repo": "acme/sample", "workstream": "t", "title": "x", "body": "y", "stack_parent_change_id": -1}))

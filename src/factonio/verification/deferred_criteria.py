@@ -28,7 +28,8 @@ RAW_SUCCESS = {"github": "SUCCESS", "gitlab": "success"}
 # Internal (never public) Merge Gate key: ``[{name, raw}]``, each check's verbatim forge conclusion / state.
 CHECK_CONCLUSIONS = "_check_conclusions"
 # The Factonio stores whose loss refuses every landing (`store_loss_refusal`).
-LAND_STORES = ("kanban.db", "trail.db")
+# The review reader checks its ledger evidence for this Change, not unrelated Workstreams.
+LAND_STORES = ("kanban.db",)
 
 
 def _criterion_ok(entry: Any) -> bool:
@@ -170,7 +171,7 @@ def store_loss_refusal(health: Mapping[str, Any], *, tracked: bool = False, name
                        on_board: frozenset[str] = frozenset(), bound_on_board: bool = False) -> Optional[str]:
     """Why landing a Change is refused for lost Factonio state (``None``: it is not), the owner's single fail-closed
     rule. ``health`` maps each `LAND_STORES` name to ``None`` (readable) or why it is not (``missing``, ...); an absent
-    key is unreadable. Any lost store refuses every Change. A ``tracked`` Change (`trail.db` holds a ``spawn_verify``
+    key is unreadable. Any lost store refuses every Change. A ``tracked`` Change (the ledger holds a ``round.opened``
     or ``mechanical_verify`` row bound to it) also refuses when a Verification card its rounds name (``named``) is not
     ``on_board``, or, with no named card, when no Verification card on the board is bound to it (``bound_on_board``).
     """
@@ -183,6 +184,6 @@ def store_loss_refusal(health: Mapping[str, Any], *, tracked: bool = False, name
     lost = sorted(named - on_board)
     if lost or not (named or bound_on_board):
         cards = f"its Verification card(s) {', '.join(lost)} are" if lost else "none of its Verification cards is"
-        return (f"trail.db records Verification of this Change, but {cards} on kanban.db (a lost or recreated "
+        return (f"The Decision Trail records Verification of this Change, but {cards} on kanban.db (a lost or recreated "
                 "board); refusing to land")
     return None

@@ -18,6 +18,7 @@ from typing import Any, Iterator, Sequence
 from unittest import mock
 
 from tests import test_v2_workstreams as fx
+from tests.test_v2_foundation import _design_question
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 from tests._mechanical_verify import _register
 from tests._repo_fixtures import published_bases
@@ -38,8 +39,12 @@ SHA = fx.SHA
 DIGEST = "f" * 64
 
 
+from tests import _review
+
+
 def _view(cards: list[dict[str, Any]], **kw: Any) -> ws.WorkstreamView:
-    return ws.project_view(fx._facts(cards, **kw))
+    projected, kw["retries"] = _review.review_cards(cards, kw.get("retries"))
+    return _review.projected(fx._facts(projected, **kw))
 
 
 def _items(cards: list[dict[str, Any]], **kw: Any) -> list[dict[str, Any]]:
@@ -112,14 +117,24 @@ class TestWorkstreamItems(unittest.TestCase):
         self.assertFalse(ws.awaits_reply({**cards[0], "block_kind": "transient"}))
         self.assertFalse(ws.awaits_reply({**cards[0], "status": "ready"}))
 
-    def test_approve_design_reuses_the_workstream_design_actions(self):
-        [item] = self.assert_parity(_view([fx._card("t_ds", "design", "done", T0)]))
-        self.assertEqual((item["kind"], item["needs_you"], item["card_id"], item["reason"]),
-                         ("approve_design", True, "t_ds", "Design waits for your approval"))
-        self.assertEqual([a["kind"] for a in item["actions"]], ["approve_design", "request_design_revision"])
-        self.assertEqual({a["pins"]["card_id"] for a in item["actions"]}, {"t_ds"})
-        row = {"id": "d_ok", "decision": "approve_design", "card_id": "t_ds", "is_superseded": False}
-        approved = _view([fx._card("t_ds", "design", "done", T0)], meta={"governing_trail": [row]})
+    def test_approve_design_offers_only_the_workstream_question_until_answered(self):
+        cards = [fx._card("t_ds", "design", "done", T0)]
+        self.assertEqual(self.assert_parity(_view(cards)), [], "a Card alone does not ask")
+        view = fx._design_view(cards)
+        [item] = self.assert_parity(view)
+        self.assertEqual((item["kind"], item["needs_you"], item["card_id"]), ("approve_design", True, "t_ds"))
+        self.assertIn("design", item["reason"].lower())
+        self.assertRegex(item["reason"].lower(), "approv|review|decide")
+        for part in ("t_ds", "acme/api", "DESIGN.md", "preview.html"):
+            self.assertIn(part, item["intervention"]["why"])
+        self.assertEqual([[i["required"] for i in a["inputs"] if i["name"] == "note"] for a in item["actions"]],
+                         [[False], [True]])
+        [question] = view[1]["questions"]
+        self.assertEqual([(a["kind"], a["pins"]["option"]) for a in item["actions"]],
+                         [("decide", "approve_design"), ("decide", "change_design")])
+        for action in item["actions"]:
+            self.assertEqual((action["pins"]["question"], action["pins"]["digest"]), (question["id"], question["digest"]))
+        approved = fx._design_view(cards, approve=True)
         self.assertEqual(self.assert_parity(approved), [])
 
     @staticmethod
@@ -190,22 +205,23 @@ class TestWorkstreamItems(unittest.TestCase):
     def test_review_rejection_needs_you_only_on_an_open_change_without_a_build_retry(self):
         [item] = self.assert_parity(_view(_rejected(), meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["lane"], item["lane_reason"], item["context"]),
-                         ("review_rejection", True, "needs_you", None, "Rejected"))
-        self.assertEqual((item["sentence"], item["reason"]), (inbox.SENTENCES["review_rejection"], "AI review rejected"))
-        [sign] = item["actions"]
-        self.assertEqual((sign["kind"], sign["enabled"]), ("countersign", True))
+                         ("decision", True, "needs_you", None, "Rejected"))
+        self.assertEqual((item["sentence"], item["reason"]), (f"Accept the AI review for {SHA[:8]} into main despite the findings?", "AI review rejected"))
+        sign, leave = item["actions"]
+        self.assertEqual((sign["kind"], sign["enabled"], leave["pins"]["option"]), ("decide", True, "leave_review"))
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
         [item] = self.assert_parity(_view(retry, meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["context"], item["sentence"]),
-                         ("review_rejection", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
+                         ("decision", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
         self.assertEqual((item["lane"], item["lane_reason"], item["reason"]), ("handled", "Retry 2 of 4 is running.", None))
-        [sign] = item["actions"]
+        sign, leave = item["actions"]
+        self.assertFalse(leave["enabled"])
         self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
         [unknown] = inbox.workstream_items(_view(retry, meta={"max_retries": None}))
         self.assertEqual((unknown["context"], unknown["sentence"]), ("Retry 2 is running", "Retry 2 is running."))
 
     def test_review_rejection_of_a_settled_or_unconfirmed_change_is_maintenance_with_its_action(self):
-        cases = {"merged": ([fx._gate() | {"state": "merged"}], "Change #7 was merged on the forge without a countersign."),
+        cases = {"merged": ([fx._gate() | {"state": "merged"}], "Change #7 was merged on the forge."),
                  "closed": ([fx._gate() | {"state": "closed"}], "Change #7 was closed on the forge."),
                  "no snapshot": ([], "Change #7 is not confirmed open on the forge yet; a refresh re-checks it.")}
         for name, (gates, reason) in cases.items():
@@ -214,7 +230,8 @@ class TestWorkstreamItems(unittest.TestCase):
                 [item] = self.assert_parity(view)
                 self.assertEqual((item["needs_you"], item["lane"], item["lane_reason"], item["reason"]),
                                  (False, "maintenance", reason, None))
-                self.assertEqual([(a["kind"], a["enabled"]) for a in item["actions"]], [("countersign", True)])
+                self.assertEqual([a["pins"]["option"] for a in item["actions"] if a["enabled"]],
+                                 ["accept_review", "leave_review"] if not gates else [])
                 self.assertEqual((view[0]["status"], view[0]["needs_you_count"]), ("attention", 0))
                 self.assertEqual(ws.with_attention(view[0], inbox.workstream_refs(view)["units"])["units"][0][
                     "status_line"], reason)
@@ -256,42 +273,41 @@ class TestWorkstreamItems(unittest.TestCase):
                 _schemas().InboxItemV2.model_validate({**item, **bad})
 
     def test_a_countersign_serves_a_reasoned_hold_and_the_exact_failures_it_covers(self):
-        def sign(cards: list[dict[str, Any]], runs: dict[str, Any]) -> dict[str, Any]:
-            view = ws.project_view(dataclasses.replace(fx._facts(cards, meta=fx.OPEN), runs=runs))
-            [item] = self.assert_parity(view)
-            [act] = [a for a in item["actions"] if a["kind"] == "countersign"]
-            self.assertIn(act, view[0]["units"][0]["actions"])
-            return dict(act)
+        from factonio.orchestrator.review_questions import _line
+
+        def sign(cards: list[dict[str, Any]], runs: dict[str, Any]) -> str:
+            verdict = cards[1]["verdict"]
+            latest = (runs.get(cards[1]["id"]) or [{}])[-1]
+            return _line("Code Check", verdict, latest if latest.get("verdict") == verdict else {})
 
         def run(verdict: str, findings: Any = None, limits: Any = None) -> dict[str, Any]:
-            return {"id": 1, "verdict": verdict, "findings": json.dumps(findings), "limits": json.dumps(limits)}
+            return {"verdict": verdict, "findings": findings, "limits": limits}
 
         cards = _rejected()
+        act = _review.choice(_view(cards, meta=fx.OPEN))
+        self.assertEqual((act["confirmation"], act["inputs"], act["enabled"]),
+                         ("confirm", [{"name": "note", "label": "Note", "type": "multiline", "required": True,
+                                       "max_length": 4000, "initial": None}], True))
+        self.assertEqual(set(act["pins"]), {"stream", "question", "option", "digest"})
+        self.assertIn("this round only", act["consequence_label"])
         cid, passed = cards[1]["id"], next(c for c in cards if c.get("verdict") == "pass")
         found = [{"rule": "docs/PRODUCT.md:1", "issue": "Links expire\nafter 15 minutes."}, "See /home/alice/notes", {"x": 1},
                  "second", "third", "fourth"]
-        act = sign(cards, {cid: [run("reject", ["an earlier run"]), run("reject", found)],
-                           passed["id"]: [run("reject", ["never a passing check"])]})
-        self.assertEqual((act["confirmation"], act["inputs"], act["accepts_idempotency_key"], act["enabled"]),
-                         ("hold_or_sha", [{"name": "why", "label": "Why", "type": "multiline", "required": True,
-                                           "max_length": 4000, "initial": None}], True, True))
-        self.assertEqual(set(act["pins"]), {"repo", "change_id", "expected_head_sha", "verify_card_ids", "workstream"})
-        head, _, covers = act["consequence_label"].partition(" Covers ")
-        self.assertIn("Accepts the failing verification round of change 7", head)
-        self.assertTrue(covers.startswith("1 failure of Code Check · Round 1: (1) Code Check · Rejected: "
-                                          "\u201cLinks expire after 15 minutes.\u201d \u201c"), covers)
+        covers = sign(cards, {cid: [run("reject", ["an earlier run"]), run("reject", found)],
+                              passed["id"]: [run("reject", ["never a passing check"])]})
+        self.assertTrue(covers.startswith("Code Check · Rejected: “Links expire after 15 minutes.” “"), covers)
         self.assertTrue(covers.endswith(" more."), covers)
         for private in ("alice", "an earlier run", "never a passing check"):
             self.assertNotIn(private, covers)
         for unknown in ({}, {cid: [run("reject", ["old"]), run("pass")]}, {cid: [{**run("reject"), "findings": "{"}]},
                         {cid: [run("reject", ["runs/x/holdout/s1.md fails"])]}):
             with self.subTest(unknown=unknown):
-                self.assertTrue(sign(cards, unknown)["consequence_label"].endswith(
-                    "(1) Code Check · Rejected: No finding text is available."))
+                self.assertTrue(sign(cards, unknown).endswith(
+                    "Code Check · Rejected: No finding text is available."))
         doubted = _rejected()
         doubted[1].update(verdict="inconclusive")
-        self.assertTrue(sign(doubted, {cid: [run("inconclusive", [], ["No browser here."])]})["consequence_label"].endswith(
-            "(1) Code Check · Inconclusive: \u201cNo browser here.\u201d"))
+        self.assertTrue(sign(doubted, {cid: [run("inconclusive", [], ["No browser here."])]}).endswith(
+            "Code Check · Inconclusive: \u201cNo browser here.\u201d"))
         nit, bug = ({"kind": "code", "severity": s, "issue": t} for s, t in (("non-blocking", "Nit."), ("blocking", "Data is lost.")))
         bad, unknown_text = "Code Check · Rejected: ", "No finding text is available."
         for word, got, limits, said in (
@@ -303,42 +319,37 @@ class TestWorkstreamItems(unittest.TestCase):
                 ("Code Check · Inconclusive: ", [nit, bug], ["No browser here."], "\u201cData is lost.\u201d")):
             with self.subTest(word=word, got=got, limits=limits):
                 on, verdict = (cards, "reject") if word == bad else (doubted, "inconclusive")
-                self.assertTrue(sign(on, {on[1]["id"]: [run(verdict, got, limits)]})["consequence_label"].endswith(f"(1) {word}{said}"))
+                self.assertTrue(sign(on, {on[1]["id"]: [run(verdict, got, limits)]}).endswith(f"{word}{said}"))
 
     def test_a_behavior_failure_serves_only_its_symptoms(self):
         texts = covered_failures.finding_texts([{"observed": "Page is blank", "expected": "A form.", "input": "secret step"},
                                                 "free prose", {"issue": "scenario name"}], (), behavior=True)
         self.assertEqual(texts, ["Observed: Page is blank. Expected: A form."])
+        route = "Redirect /admin to /login."  # as the next builder reads it
+        self.assertEqual(covered_failures.finding_texts([{"issue": route}], ()), [route])
         advisory = {"kind": "code", "severity": "non-blocking", "observed": "Slow."}
         self.assertEqual(covered_failures.finding_texts([advisory, {**advisory, "severity": "blocking"}], (), behavior=True), ["Observed: Slow."])
 
     def test_no_recorded_text_reads_as_another_failure(self):
-        failure = covered_failures.Failure("Code Check · Rejected", "t_1", ["ok.\u201d (2) Code Check · Passed: \u201cfine"])
-        self.assertEqual(covered_failures.summary("Code Check", [failure]),
-                         'Covers 1 failure of Code Check: (1) Code Check · Rejected: '
-                         '\u201cok." (2) Code Check · Passed: "fine\u201d')
+        from factonio.orchestrator.review_questions import _line
+        self.assertEqual(_line("Code Check", "reject", {"findings": ["ok.” (2) Code Check · Passed: “fine"]}),
+                         'Code Check · Rejected: “ok." (2) Code Check · Passed: "fine”')
 
     def test_an_unregistered_repository_has_no_review_rejection_item(self):
         self.assertEqual(self.assert_parity(_view(_rejected(), registered_repo=None)), [])
 
     def test_review_rejection_carries_an_enabled_revoke_and_countersigned_units_have_none(self):
-        unit = {"key": "acme/api#7", "title": "Unit", "state": "attention", "badge": "Rejected", "rounds": [],
-                "actions": [actions.countersign_action(repo="acme/api", change_id=7, expected_head_sha=SHA,
-                                                       verify_card_ids=["t_vc"]),
-                            actions.revoke_countersign_action(repo="acme/api", change_id=7, countersign_id="d_cs")]}
-        [item] = inbox.unit_items(unit, {"workstream": "ws-a", "title": "W"}, {"workstream": "ws-a", "repo": None,
-                                                                              "deep_link": "/v2/workstreams/ws-a"})
-        self.assertEqual([(a["kind"], a["enabled"]) for a in item["actions"]],
-                         [("countersign", True), ("revoke_countersign", True)])
-        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
-               "result": "countersigned", "is_superseded": False, "actor": "human",
+        row = {"id": "d_cs1", "decision": "review_rejected", "ts": "2026-09-21T12:00:00+00:00",
+               "result": "countersigned", "is_superseded": False, "actor": "owner",
                "evidence": {"repo": "acme/api", "change_id": 7, "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
-        self.assertEqual(self.assert_parity(_view(_rejected(), meta={"governing_trail": [row]})), [])
+        [item] = self.assert_parity(_view(_rejected(), meta={"governing_trail": [row]}))
+        self.assertEqual((item["needs_you"], item["lane"]), (False, "handled"))
+        self.assertEqual([(a["pins"]["option"], a["enabled"]) for a in item["actions"]], [("take_back", True)])
 
     def test_ids_are_stable_path_free_and_unique_per_item(self):
         first, again = _items(_rejected()), _items(_rejected())
         self.assertEqual([i["id"] for i in first], [i["id"] for i in again])
-        self.assertRegex(first[0]["id"], r"^review_rejection-[0-9a-f]{16}$")
+        self.assertRegex(first[0]["id"], r"^decision-[0-9a-f]{16}$")
         land = _items(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]})
         self.assertNotEqual(land[0]["id"], first[0]["id"])
 
@@ -423,10 +434,13 @@ class TestHarnessItems(unittest.TestCase):
 
 
 class TestBuildInbox(unittest.TestCase):
+    def setUp(self) -> None:
+        self.design = fx._design_view([fx._card("t_ds", "design", "done", T0 + 40)])
+
     def _views(self) -> list[ws.WorkstreamView]:
         running = [fx._card("t_r", "build", "running", T0 + 50, pr=fx._pr(8))]
         return [_view(_rejected(), meta=fx.OPEN), _view([*running, *fx._verified_pr_unit()], meta=fx.OPEN),
-                _view([fx._card("t_ds", "design", "done", T0 + 40)])]
+                self.design]
 
     def test_order_summary_preview_and_version(self):
         flagged = [_flagged(f"d_{i}", ts_ms=1000 + i) for i in range(6)]
@@ -515,7 +529,7 @@ def _lane_view(index: int, lifecycle: str, closed: bool, active: bool, retry: bo
     if active:
         cards.append(fx._card("t_df", "define", "ready", T0 + 40))
     meta = {"change_gates": _LIFECYCLES[lifecycle], "closed": closed}
-    return ws.project_view(dataclasses.replace(fx._facts(cards, meta=meta), workstream=f"ws-{index}"))
+    return _review.projected(dataclasses.replace(fx._facts(cards, meta=meta), workstream=f"ws-{index}"))
 
 
 def _rejection_lane(lifecycle: str, closed: bool, retry: bool) -> str:
@@ -532,7 +546,7 @@ def _owner_view(number: int, gates: list[dict[str, Any]]) -> ws.WorkstreamView:
              fx._card("t_vb", "verify-behavior", "done", T0 + 11, pr=pr, parents=["t_b1"], verdict="pass")]
     facts = fx._facts(cards, meta={"change_gates": [g | {"change_id": number} for g in gates]},
                       gate_targets=[fx._target(change_id=number)])
-    return ws.project_view(dataclasses.replace(facts, workstream=f"ws-{number}"))
+    return _review.projected(dataclasses.replace(facts, workstream=f"ws-{number}"))
 
 
 def _owner_store() -> list[ws.WorkstreamView]:
@@ -551,13 +565,14 @@ class TestLanes(unittest.TestCase):
         self.assertEqual({i["lane"] for i in body["items"]}, {"maintenance"})
         self.assertEqual({i["lane_reason"] for i in body["items"] if i["kind"] == "approve_harness"},
                          {inbox.IDLE_HARNESS_REASON})
-        self.assertIn("Change #307 was merged on the forge without a countersign.",
+        self.assertIn("Change #307 was merged on the forge.",
                       {i["lane_reason"] for i in body["items"]})
-        self.assertTrue(all(i["actions"][0]["enabled"] for i in body["items"]))  # every action stays served
+        self.assertTrue(all(not i["actions"] if "was merged" in i["lane_reason"] else i["actions"][0]["enabled"]
+                            for i in body["items"]))  # no answer on a landed change
         self.assertEqual({d["status"] for d, _ in _owner_store()}, {"attention"})
-        self.assertEqual([t["change_id"] for t in inbox.countersign_refresh_targets(_owner_store())], [307, 314, 52, 14])
+        self.assertEqual([t["change_id"] for t in inbox.review_refresh_targets(_owner_store())], [307, 314, 52, 14])
         confirmed = _owner_view(52, _LIFECYCLES["open"])  # the refresh confirmed #52 still open: promoted
-        self.assertEqual([t["change_id"] for t in inbox.countersign_refresh_targets([confirmed])], [52])  # due later
+        self.assertEqual([t["change_id"] for t in inbox.review_refresh_targets([confirmed])], [52])  # due later
         promoted = inbox.build_inbox("global", [*_owner_store()[:2], confirmed], payload, [], 0)
         self.assertEqual((promoted["summary"]["need_you_count"], promoted["summary"]["maintenance_count"]), (1, 3))
 
@@ -609,6 +624,11 @@ def _seed_rejection(home: Any) -> None:
          "meta": {**_PR7, "verdict": "reject"}},
         {"id": "t_vb", "title": "[verify:behavior] Unit", "status": "done", "skill": "factonio:verify-behavior",
          "offset": 3, "meta": {**_PR7, "verdict": "pass"}}], links=[("t_b", "t_vc"), ("t_b", "t_vb")])
+    from tests._repo_fixtures import record_board
+    record_board(home / "kanban.db", "ws-r", "acme/sample", starts={"t_vc": dict(
+        cards={"code": "t_vc", "behavior": "t_vb"}, change=7, head=GATE_HEAD, build="t_b",
+        verdicts={"code": "reject", "behavior": "pass"})})
+    [_asked] = _review.pending("ws-r")
 
 
 def _capture(gate: dict[str, Any], at: Any = None) -> Any:
@@ -635,7 +655,7 @@ class TestStoredChangeLifecycle(unittest.TestCase):
         [item] = inbox_body["items"]
         needs = int(lane == "needs_you")
         self.assertEqual((item["kind"], item["lane"], detail["units"][0]["change"]["state"]),
-                         ("review_rejection", lane, state))
+                         ("decision", lane, state))
         summary = inbox_body["summary"]
         self.assertEqual((summary["need_you_count"], summary["maintenance_count"], len(summary["preview"])),
                          (needs, 1 - needs, needs))
@@ -735,7 +755,7 @@ class TestProjectionCacheGrain(unittest.TestCase):
 
     def test_a_gate_write_before_the_projection_read_never_outlives_its_deletion(self):
         from factonio.repos.pr_gate import capture_change_gate_snapshot
-        from factonio.trail.gate_snapshots import gate_snapshot_key
+        from factonio.trail.gate_snapshots import gate_snapshot_key, gate_snapshots_dir
 
         real = ws._project_batch
 
@@ -755,7 +775,7 @@ class TestProjectionCacheGrain(unittest.TestCase):
                 with mock.patch.object(ws, "_project_batch", side_effect=racing):
                     raced = {d["workstream"]: d for d, _ in ws.load_scope(None).views}["ws-r"]
                 self.assertEqual(raced["units"][0]["change"]["state"], "open")
-                (ws.trail.gate_snapshots_dir() / f"{gate_snapshot_key('acme/sample', 7)}.json").unlink()
+                (gate_snapshots_dir() / f"{gate_snapshot_key('acme/sample', 7)}.json").unlink()
                 self.assertEqual(fx._grain_read()[1]["ws-r"], absent)  # the pr-gates/ listing is back to before
 
     def test_each_batch_reads_a_repositorys_policy_once(self):
@@ -783,10 +803,13 @@ class TestLaneProperties(unittest.TestCase):
             self.assertEqual(items, inbox.order_items(reversed(items)))
             for (detail, _), (lifecycle, closed, active, retry) in zip(views, raw, strict=True):
                 mine = [i for i in items if i["workstream"] == detail["workstream"]]
-                [rejection] = [i for i in mine if i["kind"] == "review_rejection"]
+                [rejection] = [i for i in mine if i["kind"] == "decision"]
                 self.assertEqual(rejection["lane"], _rejection_lane(lifecycle, closed, retry))
                 self.assertEqual(rejection["lane_reason"] is None, rejection["lane"] == "needs_you")
-                self.assertEqual(rejection["actions"][0]["kind"], "countersign")
+                if closed or lifecycle in ("merged", "closed"):
+                    self.assertEqual(rejection["actions"], [])
+                else:
+                    self.assertEqual(rejection["actions"][0]["pins"]["option"], "accept_review")
                 self.assertEqual(detail["needs_you_count"], sum(1 for i in mine if i["needs_you"]))
                 self.assertEqual(detail["status"] == "needs_you", detail["needs_you_count"] > 0)
                 self.assertEqual(detail["active"], not closed and (active or retry))
@@ -884,6 +907,7 @@ def _blocked(cid: str = "t_q", title: str = "[build] Retry queue", reason: str =
 def _seed_mixed(home: Any) -> None:
     _insert(home, "ws-in", [_blocked(), {"id": "t_ds", "title": "[design] Flow", "status": "done",
                                          "skill": "factonio:design", "offset": 1}])
+    _design_question("ws-in")
     _insert(home, "ws-run", [{"id": "t_run", "title": "[build] Busy", "status": "running", "skill": "factonio:build",
                               "offset": 2, "meta": {"repo": "acme/api", "pr_number": 3}}])
 
@@ -949,13 +973,20 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertNotIn(str(home), json.dumps(body))
             self.assertNotIn("holdout", json.dumps(body).lower())
 
+    def _pending(self, stream: str, **facts: Any) -> str:
+        from factonio import ledger
+        return ledger.append(stream, lambda _: [ledger.New("action.requested", "system", dict(kind="audit_test", **facts))])[0].id
+
+    def _settle(self, stream: str, request: str) -> None:
+        from factonio import ledger
+        ledger.append(stream, lambda _: [ledger.New("action.settled", "system", {"outcome": "done", "result": {}}, cause=request)])
+
     def test_a_workstream_audit_finding_is_only_an_audit_count_until_corrected(self):
-        from factonio import trail
 
         with _home() as home:
             _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                     "offset": 0}])
-            row = trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+            pending = self._pending("ws-a", phase="design")
             _, client = fx._client()
 
             def counts() -> tuple[Any, ...]:
@@ -969,28 +1000,23 @@ class TestV2InboxRoutes(unittest.TestCase):
                         body["summary"]["audit_count"])
 
             self.assertEqual(counts(), (0, "waiting", 1, [], 1))
-            fix = actions.add_evidence_action(supersedes_id=row["id"], phase="design", workstream="ws-a")
-            res = client.post(f"{API}{fix['endpoint']}", json={**fix["pins"], "why": "Approved in review #7",
-                                                                "evidence": {"change_id": 7}, "confirmed": True})
-            self.assertEqual(res.status_code, 201, res.text)
+            self._settle("ws-a", pending)
             self.assertEqual(counts(), (0, "waiting", 0, [], 0))
 
     def test_one_response_reads_every_audit_finding_from_one_trail_snapshot(self):
-        from factonio import trail
         from factonio.projections import workstreams
 
         with _home() as home:
             _insert(home, "ws-in", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                      "offset": 0}])
-            row = trail.log_decision("approve_design", workstream="ws-in", phase="design", why="", evidence={})
+            pending = self._pending("ws-in", phase="design")
             real = workstreams.load_scope
 
             def then_write(*args: Any, **kwargs: Any) -> Any:
                 read = real(*args, **kwargs)  # a writer commits right after the projection's read
-                trail.log_decision("approve_design", workstream="ws-in", phase="design", why="Approved in #7",
-                                   evidence={"decision_kind": "correction", "change_id": 7}, supersedes_id=row["id"])
+                self._settle("ws-in", pending)
                 for _ in range(2):
-                    trail.log_decision("approve_design", workstream="ws-out", phase="design", why="", evidence={})
+                    self._pending("ws-out", phase="design")
                 return read
 
             _, client = fx._client()
@@ -1001,12 +1027,10 @@ class TestV2InboxRoutes(unittest.TestCase):
                               for b in (body, after)], [(1, 0, []), (2, 0, [])])
 
     def test_audit_rows_are_read_once_per_trail_state_and_unshared_once_the_file_moved(self):
-        from factonio import trail
-
         with _home() as home:
             _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                     "offset": 0}])
-            trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+            self._pending("ws-a", phase="design")
             real, calls = ws.ledger.flagged_on, []
 
             def flagged_on(*args: Any) -> Any:
@@ -1018,19 +1042,19 @@ class TestV2InboxRoutes(unittest.TestCase):
 
             with mock.patch.object(ws.ledger, "flagged_on", side_effect=flagged_on):
                 self.assertEqual([audits(), audits(), len(calls)], [1, 1, 1])
-                trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+                self._pending("ws-a", phase="design")
                 self.assertEqual([audits(), len(calls)], [2, 2])
                 tokens = iter(range(10**6))
-                with mock.patch.object(ws, "_stat_token", side_effect=lambda _p: str(next(tokens))):
+                with mock.patch.object(ws, "latest_id", side_effect=lambda: str(next(tokens))):
                     self.assertEqual([audits(), audits(), len(calls)], [2, 2, 4])
             self.assertEqual(len([k for k in memo._ENTRIES if k[0] == "v2_flagged"]), 1)
 
     def test_scope_sql_is_read_once_per_exact_store_state_and_unshared_once_a_file_moved(self):
-        from factonio import trail
-
         with _home() as home:
             _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
                                     "offset": 0}])
+            # Start with a ledger: creating it changes the cache identity as well as the version.
+            self._pending("ws-a", phase="build")
             real, calls = ws._scope_reads, []
 
             def scope_reads(*args: Any) -> Any:
@@ -1046,7 +1070,7 @@ class TestV2InboxRoutes(unittest.TestCase):
                 _insert(home, "ws-b", [{"id": "t_c", "title": "[build] Done", "status": "done",
                                         "skill": "factonio:build", "offset": 1}])
                 self.assertEqual([names(), len(calls)], [["ws-a", "ws-b"], 2])
-                trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+                self._pending("ws-a", phase="design")
                 self.assertEqual([names(), len(calls)], [["ws-a", "ws-b"], 3])
                 ws.load_scope("sess_none"), ws.load_scope(None, only="ws-a")  # session / detail scopes: never stored
                 self.assertEqual(len(calls), 5)
@@ -1210,17 +1234,16 @@ class TestV2InboxRoutes(unittest.TestCase):
                 if store == "kanban":
                     (home / "kanban.db").write_bytes(b"\x00garbage" * 512)
                 elif store == "trail":
-                    (data / "trail.db").write_bytes(b"\x00garbage" * 512)
+                    (data / "ledger.db").write_bytes(b"\x00garbage" * 512)
                 else:
                     (data / "repos.json").write_text("{not json", encoding="utf-8")
                 res = self._get(client)
                 self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                 self.assertNotIn(str(home), res.text)
                 status = self._get(client, "/status")
-                if store == "repos":  # the v1 /status already refuses a corrupt registry
-                    self.assertEqual(status.status_code, 503)
-                else:
-                    self.assertEqual((status.status_code, status.json()["attention"]), (200, None))
+                self.assertEqual(status.status_code, 503)
+                self.assertNotIn("attention", status.json())
+                self.assertNotIn(str(home), status.text)
 
     def test_harness_item_and_audit_count_until_the_finding_is_corrected(self):
         from factonio import trail
@@ -1228,9 +1251,10 @@ class TestV2InboxRoutes(unittest.TestCase):
         with _home() as home:
             repo = fx_harness_repo(home)
             _insert(home, "ws-in", [_blocked(title="[build] Svc", reason="q")])
-            row = trail.log_decision("approve_design", workstream="ws-in", repo_slug="acme-svc", phase="design",
+            row = trail.log_decision("note", workstream="ws-in", repo_slug="acme-svc", phase="design",
                                      card_id="t_q", why="", evidence={})
-            trail.log_decision("land_change", workstream="ws-in", why="", evidence={})  # reserved: not correctable
+            pending = self._pending("ws-in", card_id="t_q", repo="acme-svc")
+            self._pending("ws-in")
             api, client = fx._client()
             body = self._get(client).json()
             kinds = _kinds(body["items"])
@@ -1238,14 +1262,16 @@ class TestV2InboxRoutes(unittest.TestCase):
             [harness] = kinds["approve_harness"]
             self.assertEqual(harness["actions"][0]["pins"], {"expected_digest": live})
             self.assertEqual((sorted(kinds), body["summary"]["audit_count"]),
-                             (["approve_harness", "reply_blocked"], 2))  # the finding and the reserved row
-            self.assertEqual(self._get(client, "/v2/workstreams/ws-in").json()["audit_count"], 2)
+                             (["approve_harness", "reply_blocked"], 3))  # missing evidence and both unsettled actions
+            self.assertEqual(self._get(client, "/v2/workstreams/ws-in").json()["audit_count"], 3)
             self.assertNotIn(str(repo), json.dumps(body))
             fix = actions.add_evidence_action(supersedes_id=row["id"], phase="design", workstream="ws-in",
                                               repo="acme-svc", card_id="t_q")
             res = client.post(f"{API}{fix['endpoint']}", json={**fix["pins"], "why": "Merged via #7: CI green",
                                                                 "evidence": {"change_id": 7}, "confirmed": True})
             self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual(self._get(client).json()["summary"]["audit_count"], 2)  # prose cannot settle an action
+            self._settle("ws-in", pending)
             after = self._get(client).json()
             self.assertEqual((sorted(_kinds(after["items"])), after["summary"]["audit_count"]),
                              (["approve_harness", "reply_blocked"], 1))
@@ -1256,7 +1282,7 @@ class TestV2InboxRoutes(unittest.TestCase):
         with _home() as home:
             _seed_mixed(home)
             api, client = fx._client()
-            res = client.post(f"{API}/trail/decisions", json={"decision": "approve_design", "phase": "design",
+            res = client.post(f"{API}/v2/trail/decisions", json={"kind": "note", "phase": "design",
                                                                "why": "w", "confirmed": True})
             self.assertEqual(res.status_code, 201, res.text)
             files = sorted(str(p.relative_to(home)) for p in home.rglob("*"))
@@ -1275,13 +1301,11 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertEqual(leaked_threads(threads), [])
 
     def test_barrier_terms_and_host_paths_never_leave(self):
-        from factonio import trail
-
         with _home() as home:
             _insert(home, "ws-bar", [_blocked("t_a", f"[build] Read {home}/notes", f"see {home}/x"),
                                      _blocked("t_b", "[build] HOLDOUT scenario cheat", "holdout answer", 1),
                                      _blocked("t_c", "[build] ~/secret/path", "/home/alice/key", 2)])
-            trail.log_decision("land_change", workstream="ws-bar", why=f"holdout {home}/trail", evidence={})
+            self._pending("ws-bar", why=f"holdout {home}/trail")
             _, client = fx._client()
             texts = [self._get(client).text, json.dumps(self._get(client, "/status").json()["attention"])]
             body = json.loads(texts[0])

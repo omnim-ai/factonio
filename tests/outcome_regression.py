@@ -22,6 +22,9 @@ def check_cli_outcome(test: unittest.TestCase, unit: str) -> None:
         parser = argparse.ArgumentParser(prog="hermes factonio")
         setup_parser(parser)
         if unit == "retry-budget":
+            from tests._env import init_ledger_store
+            with patch.dict(os.environ, HERMES_HOME=tmp, HERMES_KANBAN_DB=str(db)):
+                init_ledger_store()
             with contextlib.closing(sqlite3.connect(db)) as conn:
                 conn.executescript("""
                     CREATE TABLE tasks (id, title, status, tenant, skills, created_at, completed_at,
@@ -45,6 +48,9 @@ def check_cli_outcome(test: unittest.TestCase, unit: str) -> None:
         output = io.StringIO()
         with patch.dict(os.environ, HERMES_HOME=tmp, HERMES_KANBAN_DB=str(db),
                         HERMES_KANBAN_WORKSPACES_ROOT=str(home / "workspaces")), contextlib.redirect_stdout(output):
+            if unit == "retry-budget":
+                from tests._repo_fixtures import seed_build
+                seed_build("proof", "a", "alpha", repository="acme/widgets", created=1, seq=1)
             handle_cli(parser.parse_args(argv), Path.cwd())
         result = json.loads(output.getvalue())
         if unit == "retry-budget":

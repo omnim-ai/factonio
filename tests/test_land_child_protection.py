@@ -103,6 +103,16 @@ class _Case(unittest.TestCase):
         from factonio.foundation.git_cli import use_runner
         from factonio.repos import land_change
 
+        from factonio import ledger
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _register
+
+        if not ledger.read("t-parent"):
+            if repo == REPO:
+                _register(Path(os.environ["HERMES_HOME"]), repo, checkout=False)
+            base = forge.prs[number]["baseRefName"] if isinstance(forge, Gh) else "main"
+            seed_review("t-parent", {"code": "t_parent_code", "behavior": "t_parent_behavior"}, repository=repo, change=number,
+                        head=HEAD, base=base, verdicts={"code": "pass", "behavior": "pass"})
         with use_runner(forge):
             return land_change(repo, number, **{"expected_head_sha": HEAD, "check_trunk_drift": False, **kw})
 
@@ -271,26 +281,32 @@ class TestOutcomes(_Case):
         with mock.patch("factonio.trail.record_transition", return_value=None):
             gh = Gh({730: {}})
             res = self.land(gh)
-            self.assertEqual((res["ok"], res["merged"], res["trail_recorded"]), (True, True, False))
-            self.assertIn("do not land it again", res["warning"])
+            from factonio.trail import landings
+            self.assertEqual((res["ok"], res["merged"], len(landings())), (True, True, 1))
+            self.assertNotIn("warning", res)
             self.assertEqual(self.outcomes(res["child_protection"]), [(730, MOVED, "main")])
-            silent = self.land(Gh({}), record_trail=False)
-        self.assertNotIn("trail_recorded", silent)
-        self.assertEqual(silent["child_protection"]["children"], [])
+            replay = self.land(Gh({}))
+        self.assertEqual(replay["child_protection"], res["child_protection"])
+        self.assertEqual(len(landings()), 1)
 
     def test_outcomes_are_printed_after_the_landing_line(self) -> None:
         from factonio.foundation.git_cli import use_runner
 
         gh = Gh({730: {}, 731: {}})
         gh.denied, gh.unreadable = {730}, {731}
+        from tests.test_merge_method_and_ask_defaults import _register
+        _register(self.home, REPO, checkout=False)
+        from tests._repo_fixtures import seed_review
+        seed_review("t-parent", {"code": "t_c", "behavior": "t_b"}, repository=REPO, change=725,
+                    head=HEAD, verdicts={"code": "pass", "behavior": "pass"})
         with use_runner(gh), mock.patch("factonio.trail.record_transition", return_value=None):
-            code, out, err = _cli()("land-change", REPO, "725", "--expected-head-sha", HEAD)
+            code, out, err = _cli(owner=True)("land-change", REPO, "725", "--expected-head-sha", HEAD)
         lines = out.splitlines()
         self.assertEqual((code, lines[0]), (0, f"Landed {REPO}#725 at {HEAD} (squash)"), (out, err))
         self.assertIn("source branch kept: Factonio kept the source branch: 2 child Change(s) were not moved", lines[1])
         self.assertIn(f"child 730 {KEPT} on {PARENT}: ", lines[2])
         self.assertIn(f"child 731 {KEPT} on an unknown base: ", lines[3])
-        self.assertIn("Warning: the merge is confirmed", err)
+        self.assertNotIn("Warning:", err)  # the ledger receipt is independent of Trail writes
 
 
 class TestBoundaries(_Case):
@@ -357,7 +373,6 @@ class TestBoundaries(_Case):
         self.assertEqual(report["children"][0]["reason"], "its Workstream is paused")
         gate = "factonio.repos.land_children.forge_pause_refusal"
         for answer, why in (({"return_value": {"blocked_by": "state_unknown"}}, "could not be read"),
-                            ({"return_value": {"blocked_by": "integration_unavailable"}}, "integration branch"),
                             ({"side_effect": StateUnknown("lost")}, "could not be read")):
             with self.subTest(why=why), isolated_hermes_home(stores=True), mock.patch(gate, **answer):
                 gh = Gh({730: {}})

@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from tests.test_desktop_rail_chromium import _probe
 from tests.test_projection_store import _restart
 from tests.test_v2_workstreams import API, _client
+from tests._repo_fixtures import definition, seed_plan
 from tests.test_work_active import DAG, ERRORS_JS, REPO, _build, _insert, _merge, _start, _store
 
 from factonio.projections import memo, work, work_all, workstreams  # isort: skip
@@ -71,13 +72,14 @@ class Route(unittest.TestCase):
 @contextlib.contextmanager
 def _named(case: Route) -> Iterator[Path]:
     """`_store`, and Workstreams whose titles, Unit titles, plan and Changes a search tells apart."""
-    from factonio import trail
+    from factonio.orchestrator.run_documents import record_request
 
     with _store() as home:
         _insert(home, "copper-kettle", [_build("t_c1", 70421, title="[build] Copper Finch"), _build("t_c2", 70422, title="[build] Copper Finch again")])
         _insert(home, "rates", [_build("t_r1", 31, title="[build] 100%_done. Straße")])
         _insert(home, "ratesx", [_build("t_r2", 32, title="[build] 100 and done")])
-        trail.record_transition("start_workstream", workstream="tides", phase="build", why="Rebuild the tide tables", result="spawned")
+        record_request("tides", None, mode=None, first_card=True, title="Rebuild the tide tables", request="Rebuild",
+                       repo="acme-api", repository=REPO)
         _insert(home, "tides", [_build("t_t1", 33)])
         memo.clear()
         case.client = _client()[1]
@@ -164,22 +166,15 @@ class TestUnread(Route):
         self.assertEqual(body["total_count"], len(_names(body)))
         return body["partial"], sorted(_names(body))
 
-    def plan(self, home: Path, name: str, text: str = DAG) -> Path:
-        spec = home / "plugin-data" / "factonio" / "runs" / name / "spec.md"
-        spec.parent.mkdir(parents=True, exist_ok=True)
-        spec.write_text(text, encoding="utf-8")
-        return spec
-
     def test_an_unread_plan_is_never_no_match_open_or_done_alone_or_beside_other_matches(self) -> None:
-        from factonio import trail
-
         with _store() as home:
             _start("ws-past")
             _insert(home, "ws-past", [_build("t_p", 15, body="- Unit: `core`\n")])
             _merge("ws-past", 15)
-            trail.log_decision("close_workstream", workstream="ws-past", phase="merge", why="done", result="done", evidence={"card_ids": ["t_p"]})
+            from factonio.orchestrator.decisions import record_command
+            left, done = seed_plan("ws-left", DAG), seed_plan("ws-past", DAG)
+            record_command("ws-past", "done", "owner", {"card_ids": ["t_p"]}, note="done")
             self.client = _client()[1]
-            left, done = self.plan(home, "ws-left"), self.plan(home, "ws-past")
             self.assertEqual(self.said(q="docs"), (False, ["ws-left", "ws-past"]))
             with _locked(left):
                 self.assertEqual(self.said(q="docs"), (True, ["ws-past"]))
@@ -205,14 +200,15 @@ class TestUnread(Route):
             (home / "dev" / "web").mkdir()
             add_repo("acme/web", local_path=str(home / "dev" / "web"), clone=False, inspect_remote=False)
             self.client = _client()[1]
-            with _locked(self.plan(home, "ws-left")):
+            with _locked(seed_plan("ws-left", DAG)):
                 self.assertEqual([self.said(q="docs", repo=r) for r in ("acme-web", "acme-api")], [(False, []), (True, [])])
 
     def test_no_plan_and_a_plan_whose_units_cannot_be_listed_hide_nothing(self) -> None:
-        with _store() as home:
+        with _store():
             self.client = _client()[1]
             self.assertEqual(self.said(q="no such river"), (False, []))  # most have no plan
-            self.plan(home, "ws-fin", "# Goals\n## Task DAG\n1. the docs still needed\n")
+            with self.assertRaisesRegex(ValueError, r"units\[0\]"):
+                seed_plan("ws-fin", definition(units=[{"title": "The docs still needed"}]))
             self.assertEqual(self.said(q="still needed"), (False, []))
 
     def test_an_unread_name_counts_as_an_unread_plan_does(self) -> None:
@@ -286,7 +282,7 @@ class TestUnread(Route):
                                 if restarted:
                                     _restart()
                                 self.assertEqual(self.said(q=title, **only), (False, [workstream]))
-                                self.assertEqual([r["title"] for w in self.get(q=workstream)["weeks"] for r in w["rows"]], [title])
+                                self.assertEqual([r["title"] for w in self.get(q=workstream)["weeks"] for r in w["rows"]], [workstream])
                     self.name(workstream, title := f"Lantern {status} {fault} elsewhere")
                     with self.subTest(workstream=workstream, fault=fault, excluded_by=other), self.failing(fault):
                         self.assertEqual(self.said(q=title, status=other), (False, []))
@@ -336,7 +332,8 @@ class TestUnread(Route):
             _add(home, {f"docs-{i}": _utc(2026, 11, 2 + i) for i in range(4)})
             _start(*(f"docs-{i}" for i in range(4)))
             self.client = _client()[1]
-            left, other = self.plan(home, "ws-left"), self.plan(home, "ws-fin", DAG.replace("docs", "maps"))
+            left = seed_plan("ws-left", DAG)
+            other = seed_plan("ws-fin", definition("core", "maps", dependencies={"maps": ["core"]}))
 
             def first() -> dict[str, Any]:
                 return self.get(q="docs", limit=2)
@@ -419,7 +416,7 @@ class TestPages(Route):
                 with self.subTest(url=url):
                     self.assertNotIn("nope", self.refused(url))
             self.assertNotIn(str(home), self.client.get(ALL).text)
-            for store in ("kanban.db", "plugin-data/factonio/trail.db", "plugin-data/factonio/repos.json"):
+            for store in ("kanban.db", "plugin-data/factonio/ledger.db", "plugin-data/factonio/repos.json"):
                 kept = (home / store).read_bytes()
                 (home / store).write_bytes(b"\x00garbage" * 512)
                 memo.clear()
@@ -479,13 +476,13 @@ class TestAgreement(Route):
         return out
 
     def test_all_active_and_the_detail_call_a_workstream_the_same_before_and_after_a_change(self) -> None:
-        from factonio import trail
         with _store() as home:
             api, self.client = _client()
             before = self.labels()
             self.assertEqual({n: v[0] for n, v in before.items()}, {"ws-ask": "Needs you", "ws-fin": "Finished", "ws-left": "Waiting", "ws-idle": "Waiting",
                                                                      "ws-run": "In progress", "ws-done": "Done"})
-            trail.log_decision("close_workstream", workstream="ws-fin", phase="merge", why="done", result="done", evidence={"card_ids": ["t_f"]})
+            from factonio.orchestrator.decisions import record_command
+            record_command("ws-fin", "done", "owner", {"card_ids": ["t_f"]}, note="done")
             with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
                 conn.execute("UPDATE tasks SET status = 'done', completed_at = created_at + 9 WHERE id IN ('t_a1', 't_a2')")
             memo.clear()
@@ -499,9 +496,9 @@ class TestAgreement(Route):
                         self.assertEqual(len(set(said)), 1, said)
 
     def test_a_fact_that_could_not_be_read_makes_only_a_result_that_holds_or_may_hold_it_partial(self) -> None:
-        with _store() as home:
+        with _store():
             self.client = _client()[1]
-            (home / "plugin-data" / "factonio" / "runs" / "ws-fin" / "spec.md").mkdir(parents=True)
+            seed_plan("ws-fin", DAG).unlink()
             self.assertEqual([self.get(q=q)["partial"] for q in ("ws-fin", "ws-", "ws-done")], [True, True, True])  # its plan may name the last
             self.assertEqual([self.get(q=q, status="done")["partial"] for q in ("ws-fin", "ws-", "ws-done")], [False] * 3)
 

@@ -1,7 +1,7 @@
-"""Unit 3 (`summary-api-enrichment`): additive, read-only `summaries.db` fields on `GET /cards` / `GET /trail`.
+"""Unit 3 (`summary-api-enrichment`): additive, read-only `summaries.db` fields on Card and ledger reads.
 
 Covers the card / workstream names and attention summaries, the Decision Trail ``?q=`` human-name match,
-`summary` on `GET /models` / `GET /status`, the read-time barrier re-check, fail-closed degradation on a
+`summary` on `GET /status`, the read-time barrier re-check, fail-closed degradation on a
 missing / corrupt / unreadable store (HTTP 200), zero backfill on reads and the non-blocking drainer kick.
 """
 
@@ -115,14 +115,17 @@ def _api(name: str) -> Any:
 
 class TestCardsEnrichment(unittest.TestCase):
     def _cards(self, name: str, **params: Any) -> dict[str, Any]:
-        resp = _api(name).get(f"{BASE}/cards", params={"session_id": "sess_n", **params})
-        self.assertEqual(resp.status_code, 200, resp.text)
-        return resp.json()
+        from tests.test_watchdog_metrics_api import _cards
+        return _cards(session_id="sess_n", **params)
 
     def test_workstream_and_card_fields_are_additive_and_raw_fields_stay(self):
         with isolated_hermes_home() as home:
             now = time.time()
             _seed_cards(home, now)
+            from tests._repo_fixtures import seed_panel
+            seed_panel(WORKSTREAM, {"openai": "t_vd", "google": "t_google"}, "t_behavior", panel_id=PANEL,
+                       repository="acme/api", change=9, head="a" * 40,
+                       verdicts={"t_vd": "reject", "t_google": "pass", "t_behavior": "pass"})
             _seed_summaries(now)
             body = self._cards("factonio_test_sum_cards_full")
             ws = body["workstreams"][WORKSTREAM]
@@ -179,9 +182,9 @@ class TestCardsEnrichment(unittest.TestCase):
             _seed_cards(home, time.time())
             with _enabled():
                 body = self._cards("factonio_test_sum_cards_missing")
-                trail = _api("factonio_test_sum_trail_missing").get(f"{BASE}/trail", params={"q": "webhook"})
+                trail = _api("factonio_test_sum_trail_missing").get(f"{BASE}/v2/trail", params={"q": "webhook"})
             self.assertEqual(trail.status_code, 200)
-            self.assertEqual(trail.json()["workstream_names"], {})
+            self.assertEqual(trail.json()["items"], [])
             ws = body["workstreams"][WORKSTREAM]
             self.assertEqual((ws["display_name"], ws["unit_names"], ws["panel_summaries"], ws["gate_summaries"]),
                              (None, {}, {}, {}))
@@ -201,8 +204,8 @@ class TestCardsEnrichment(unittest.TestCase):
                     make()
                     body = self._cards(f"factonio_test_sum_cards_{label}")
                     self.assertIsNone(body["workstreams"][WORKSTREAM]["display_name"])
-                    trail = _api(f"factonio_test_sum_trail_{label}").get(f"{BASE}/trail")
-                    self.assertEqual((trail.status_code, trail.json()["workstream_names"]), (200, {}))
+                    trail = _api(f"factonio_test_sum_trail_{label}").get(f"{BASE}/v2/trail")
+                    self.assertEqual((trail.status_code, trail.json()["items"]), (200, []))
                     if db.is_dir():
                         db.rmdir()
                     else:
@@ -214,7 +217,7 @@ class TestCardsEnrichment(unittest.TestCase):
             try:
                 body = self._cards("factonio_test_sum_cards_unreadable")
                 self.assertIsNone(body["workstreams"][WORKSTREAM]["display_name"])
-                self.assertEqual(_api("factonio_test_sum_trail_unreadable").get(f"{BASE}/trail").status_code, 200)
+                self.assertEqual(_api("factonio_test_sum_trail_unreadable").get(f"{BASE}/v2/trail").status_code, 200)
             finally:
                 db.chmod(0o600)
 
@@ -233,13 +236,14 @@ class TestBarrierRecheck(unittest.TestCase):
                 conn.execute("UPDATE summaries SET input_json = ? WHERE kind = 'watchdog_alert' AND entity_key = "
                              "'t_imp'", (bad_input,))
                 conn.commit()
-            body = _api("factonio_test_sum_barrier_rows").get(f"{BASE}/cards", params={"workstream": WORKSTREAM}).json()
+            from tests.test_watchdog_metrics_api import _cards
+            body = _cards(workstream=WORKSTREAM)
             self.assertIsNone(body["workstreams"][WORKSTREAM]["display_name"])
             alert = {c["id"]: c for c in body["cards"]}["t_imp"]["watchdog_alert"]
             self.assertEqual((alert["kind"], alert["raw_reason"]), ("watchdog", ""))
             self.assertNotIn("holdout", json.dumps(body))
-            trail = _api("factonio_test_sum_barrier_trail").get(f"{BASE}/trail").json()
-            self.assertEqual(trail["workstream_names"], {})
+            trail = _api("factonio_test_sum_barrier_trail").get(f"{BASE}/v2/trail").json()
+            self.assertNotIn("holdout", json.dumps(trail))
 
     def test_api_drops_tainted_enrichment_from_the_reader_seam(self):
         def reader(kind: str, keys: list[str]) -> dict[str, Any]:
@@ -249,7 +253,8 @@ class TestBarrierRecheck(unittest.TestCase):
         with isolated_hermes_home() as home:
             _seed_cards(home, time.time())
             with mock.patch("factonio.metrics.read_summary_details", side_effect=reader):
-                body = _api("factonio_test_sum_barrier_seam").get(f"{BASE}/cards", params={"workstream": WORKSTREAM}).json()
+                from tests.test_watchdog_metrics_api import _cards
+                body = _cards(workstream=WORKSTREAM)
             ws = body["workstreams"][WORKSTREAM]
             self.assertIsNone(ws["display_name"])
             self.assertEqual((ws["unit_names"], ws["panel_summaries"], ws["gate_summaries"]), ({}, {}, {}))
@@ -269,8 +274,8 @@ class TestNoBackfillAndKick(unittest.TestCase):
             before = _rows(home)
             with _enabled(), mock.patch("factonio.summaries.worker.kick_drainer") as kick:
                 for name in ("a", "b"):
-                    _api(f"factonio_test_sum_nobackfill_{name}").get(f"{BASE}/cards", params={"workstream": WORKSTREAM})
-                    _api(f"factonio_test_sum_nobackfill_t{name}").get(f"{BASE}/trail", params={"q": "define"})
+                    _api(f"factonio_test_sum_nobackfill_{name}").get(f"{BASE}/v2/workstreams")
+                    _api(f"factonio_test_sum_nobackfill_t{name}").get(f"{BASE}/v2/trail", params={"q": "define"})
                 _api("factonio_test_sum_nobackfill_status").get(f"{BASE}/status")
             self.assertEqual(_rows(home), before)
             kick.assert_not_called()  # no due pending rows: nothing to drain
@@ -281,16 +286,16 @@ class TestNoBackfillAndKick(unittest.TestCase):
             with _enabled():
                 self.assertIsNotNone(summaries.enqueue_summary("card_name", "t_def", {"title": "x"}))
             with mock.patch("factonio.summaries.worker.kick_drainer") as kick:
-                self.assertEqual(_api("factonio_test_sum_kick_cards").get(f"{BASE}/cards").status_code, 200)
-                self.assertEqual(_api("factonio_test_sum_kick_trail").get(f"{BASE}/trail").status_code, 200)
+                for _ in range(2):
+                    self.assertEqual(_api("factonio_test_sum_kick_cards").post(f"{BASE}/v2/refresh", json={}).status_code, 202)
             self.assertEqual(kick.call_count, 2)
 
     def test_kick_failure_never_breaks_a_read(self):
         with isolated_hermes_home() as home:
             _seed_cards(home, time.time())
             with mock.patch("factonio.summaries.kick_drainer_if_pending", side_effect=RuntimeError("no threads")):
-                self.assertEqual(_api("factonio_test_sum_kick_err_c").get(f"{BASE}/cards").status_code, 200)
-                self.assertEqual(_api("factonio_test_sum_kick_err_t").get(f"{BASE}/trail").status_code, 200)
+                self.assertEqual(_api("factonio_test_sum_kick_err_c").post(f"{BASE}/v2/refresh", json={}).status_code, 202)
+                self.assertEqual(_api("factonio_test_sum_kick_err_t").get(f"{BASE}/v2/trail").status_code, 200)
 
 
 class TestTrailHumanNames(unittest.TestCase):
@@ -305,16 +310,14 @@ class TestTrailHumanNames(unittest.TestCase):
     def test_q_matches_human_name_and_raw_slug(self):
         with isolated_hermes_home():
             self._seed()
-            client = _api("factonio_test_sum_trail_q")
+            from factonio import trail
+            names = summaries.read_ready("workstream_name")
+            self.assertEqual(names, {WORKSTREAM: "Reliable webhook retries"})
             for q in ("WEBHOOK retries", WORKSTREAM):
-                body = client.get(f"{BASE}/trail", params={"q": q}).json()
+                body = trail.trail_payload(q=q, extra_workstream_names=names)
                 self.assertEqual({d["workstream"] for d in body["decisions"]}, {WORKSTREAM}, q)
                 self.assertEqual(body["summary"]["total"], 1, q)
-            body = client.get(f"{BASE}/trail").json()
-            self.assertEqual(body["workstream_names"], {WORKSTREAM: "Reliable webhook retries"})
-            self.assertEqual(body["filters"], {"workstream": None, "repo": None, "phase": None, "card_id": None,
-                                               "limit": 100})
-            self.assertEqual(client.get(f"{BASE}/trail", params={"q": "holdout webhook"}).json()["decisions"], [])
+            self.assertEqual(trail.trail_payload(q="holdout webhook", extra_workstream_names=names)["decisions"], [])
 
     def test_trail_payload_ignores_tainted_or_malformed_names(self):
         from factonio import trail
@@ -335,7 +338,7 @@ class TestModelsAndStatusSummarySlot(unittest.TestCase):
         with isolated_hermes_home() as home:
             (home / "config.yaml").write_text("model:\n  provider: openai\n  default: m\n", encoding="utf-8")
             client = _api("factonio_test_sum_models_off")
-            for route in ("models", "status"):
+            for route in ("status",):
                 self.assertEqual(client.get(f"{BASE}/{route}").json()["models"]["summary"],
                                  {"phase": "summary", "provider": None, "model": None, "source": "off",
                                   "reasoning_effort": None, "reasoning_effort_source": "unset",
@@ -343,7 +346,7 @@ class TestModelsAndStatusSummarySlot(unittest.TestCase):
             (home / "config.yaml").write_text(
                 "model:\n  provider: openai\n  default: m\nauxiliary:\n  factonio_summary:\n"
                 "    provider: openrouter\n    model: cheap-1\n", encoding="utf-8")
-            summary = _api("factonio_test_sum_models_on").get(f"{BASE}/models").json()["models"]["summary"]
+            summary = _api("factonio_test_sum_models_on").get(f"{BASE}/status").json()["models"]["summary"]
             self.assertEqual((summary["model"], summary["source"]), ("cheap-1", "auxiliary.factonio_summary"))
             self.assertFalse(_db(home).exists())
 

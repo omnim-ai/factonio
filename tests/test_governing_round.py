@@ -7,7 +7,6 @@ import contextlib
 import dataclasses
 import io
 import json
-import sqlite3
 import time
 import unittest
 from collections.abc import Iterator
@@ -17,10 +16,10 @@ from unittest import mock
 
 from tests._env import isolated_hermes_home, write_spec
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
-from tests._repo_fixtures import _complete
+from tests._repo_fixtures import _complete, seed_build, seed_check, seed_review
 from tests.test_land_gate_wiring import POLICY, _finish, _round
 from tests.test_merge_method_and_ask_defaults import (
-    REPO, SHA, FakeGh, _Ctx, _api_client, _cli, _register, _spawn_row, _tool, _verify_card,
+    REPO, SHA, FakeGh, _Ctx, _api_client, _cli, _register, _tool, _verify_card,
 )
 
 from factonio.verification import rounds as r
@@ -38,8 +37,8 @@ class TestGoverningRound(unittest.TestCase):
             def record(workstream: str, verdict: str) -> str:
                 code = _verify_card("code", workstream, stamps)
                 behavior = _verify_card("behavior", workstream, stamps)
-                _spawn_row(workstream, unit="index", head_sha=SHA, base_branch="main",
-                           verify_code_task_id=code, verify_behavior_task_id=behavior)
+                seed_review(workstream, {"code": code, "behavior": behavior}, repository=REPO, change=21,
+                            unit="index", head=SHA, verdicts={"code": "pass", "behavior": verdict})
                 _complete(code, "pass")
                 _complete(behavior, verdict)
                 return behavior
@@ -65,8 +64,8 @@ def _clock(step: int) -> Iterator[None]:
     """The system clock set ``step`` seconds off, for the board and the Decision Trail."""
     real = time.time
     with mock.patch("time.time", lambda: real() + step), mock.patch(
-            "factonio.trail.decisions.now_iso", lambda: datetime.fromtimestamp(time.time(), timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ")):
+            "factonio.ledger.store.now_iso", lambda: datetime.fromtimestamp(time.time(), timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.000000Z")):
         yield
 
 
@@ -76,32 +75,37 @@ def _stamps(unit: Optional[str], head: Optional[str] = SHA) -> str:
 
 
 def _pair(workstream: str, unit: Optional[str], code: Optional[str] = "pass", behavior: Optional[str] = "pass",
-          head: Optional[str] = SHA) -> list[str]:
+          head: str = SHA, *, build: str | None = None, specialist: str | None = None) -> list[str]:
     """A Code Check and a Behavior Check of the Unit on #21 (``None``: still active)."""
-    cards = []
-    for kind, verdict in (("code", code), ("behavior", behavior)):
-        cards.append(_verify_card(kind, workstream, _stamps(unit, head)))
+    cards = {kind: _verify_card(kind, workstream, _stamps(unit, head)) for kind in ("code", "behavior")}
+    verdicts = {"code": code, "behavior": behavior}
+    if specialist:
+        roster = _round(POLICY, workstream=workstream, unit=unit, reviewed_base_branch="main",
+                        verify_code_task_id=cards["code"], verify_behavior_task_id=cards["behavior"],
+                        builtins={"code": "pass", "behavior": "pass"})
+        _finish(roster["sdk"], specialist, "sdk")
+    else:
+        seed_review(workstream, cards, repository=REPO, unit=unit, change=21, head=head, build=build,
+                    reviewed_base_branch="main", verdicts=verdicts)
+    for kind, verdict in verdicts.items():
         if verdict is not None:
-            _complete(cards[-1], verdict)
-    return cards
-
-
-def _record(workstream: str, unit: Optional[str], cards: list[str], head: Optional[str] = SHA, **evidence: Any) -> str:
-    _spawn_row(workstream, **({"unit": unit} if unit else {}), head_sha=head, verify_code_task_id=cards[0],
-               verify_behavior_task_id=cards[1], **evidence)
-    return str(_rows()[-1]["id"])
+            _complete(cards[kind], verdict)
+    return list(cards.values())
 
 
 def _rows() -> list[dict[str, Any]]:
-    from factonio.trail import query_decisions_in_append_order
-
-    return query_decisions_in_append_order(("spawn_verify",), workstream=None)
+    from factonio import ledger
+    return sorted((dict(id=e.data["round_id"], event=e.id, workstream=e.stream, evidence=e.data, seq=e.seq)
+                   for events in ledger.histories("round.opened").values() for e in events if e.type == "round.opened"),
+                  key=lambda r: r["seq"])
 
 
 def _supersede(decision_id: str) -> None:
     from factonio import trail
 
-    trail.log_decision("note", why="correction", supersedes_id=decision_id)
+    row = next(r for r in _rows() if r["id"] == decision_id)
+    with unittest.TestCase().assertRaisesRegex(ValueError, "system events are reserved"):
+        trail.log_decision("note", workstream=row["workstream"], why="correction", supersedes_id=row["event"])
 
 
 def _cli_help(command: str) -> str:
@@ -142,6 +146,12 @@ class _Landing(unittest.TestCase):
         self.assertEqual(bool(gh.merge_flags()), res["merged"], res)
         return res
 
+    def _unit(self, workstream: Optional[str], card: Optional[str] = None) -> Any:
+        from factonio.repos.publish_verify import verify_state_outcome
+        from factonio.repos.round_scope import landing_claim
+
+        return verify_state_outcome(REPO, 21, head_sha=SHA, base_branch="main", claim=landing_claim(workstream, card))
+
     def _ready(self, *claim: Optional[str]) -> None:
         res = self._land(*claim)
         self.assertEqual((res["merged"], res["check"]), (False, "merge_policy"), res)
@@ -163,47 +173,51 @@ class TestIsolation(_Landing):
                     pairs = []
                     for ws, unit, verdict in zip(workstreams, units, (first, second), strict=True):
                         pairs.append(_pair(ws, unit, behavior=verdict))
-                        _record(ws, unit, pairs[-1])
                     for ws, cards, verdict in zip(workstreams, pairs, (first, second), strict=True):
                         for claim in ((ws, cards[0]), (None, cards[1]), *([(ws,)] if len(set(workstreams)) == 2 else [])):
-                            if verdict == "pass":
-                                self._ready(*claim)
-                            else:
-                                self._refused(f"{cards[1]} is done with verdict reject", *claim)
+                            outcome = self._unit(*claim)
+                            self.assertEqual(dict(outcome.verdicts), {} if verdict == "pass" else {cards[1]: "reject"})
+                            self.assertEqual(outcome.refusal is None, verdict == "pass")
+                            rejected = pairs[0 if first == "reject" else 1][1]
+                            self._refused(f"{rejected} is done with verdict reject", *claim)
 
     def test_isolation_foreign_pending_work_blocks_only_its_own_unit(self):
         ours, theirs, sibling = _pair("ws-a", "one"), _pair("ws-b", "one", None, None), _pair("ws-a", "two", None, None)
-        _record("ws-a", "one", ours)
-        _record("ws-b", "one", theirs)
-        self._ready("ws-a", ours[0])  # the sibling's Cards have no receipt: their Unit stamp alone sets them apart
-        self._refused("Verification is pending", "ws-b")
-        self._refused("Verification is pending", "ws-a", sibling[0])
-        loose = _verify_card("code", "ws-a", _stamps(None))
-        self._refused(f"card(s) {loose} are still active", "ws-a", ours[0])  # nothing proves it another Unit's
+        self.assertIsNone(self._unit("ws-a", ours[0]).refusal)
+        self._refused(f"missing a done explicit pass for {', '.join(theirs)}", "ws-a", ours[0])
+        self._refused(f"missing a done explicit pass for {', '.join(theirs)}", "ws-b")
+        self._refused(f"missing a done explicit pass for {', '.join(sibling)}", "ws-a", sibling[0])
+
+    def test_pending_work_on_another_change_does_not_hold_this_one(self):
+        _pair("ws-a", "one")
+        seed_review("ws-a", {"code": "t_other_c", "behavior": "t_other_b"}, repository=REPO,
+                    head=SHA, change=22, unit="two")
+        self._ready("ws-a")
+        self.assertTrue(self._land("ws-a", merge_policy="auto")["merged"])
 
     def test_isolation_a_round_names_the_unit_of_its_unstamped_cards(self):
-        ours, theirs = _pair("ws-a", "one"), _pair("ws-a", None, None, None)
-        _record("ws-a", "one", ours)
-        _record("ws-a", "two", theirs)
-        self._ready("ws-a", ours[0])
+        ours = _pair("ws-a", "one")
+        theirs = {kind: _verify_card(kind, "ws-a", _stamps(None)) for kind in ("code", "behavior")}
+        seed_review("ws-a", theirs, repository=REPO, unit="two", change=21, head=SHA)
+        self.assertIsNone(self._unit("ws-a", ours[0]).refusal)
+        self._refused("Unit two of Workstream ws-a", "ws-a", ours[0])
+        self._refused(f"missing a done explicit pass for {', '.join(theirs.values())}", "ws-a", theirs["code"])
 
-    def test_isolation_specialists_of_another_unit_neither_clear_nor_block(self):
+    def test_a_rejection_of_the_same_change_by_another_workstream_blocks_both(self):
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
-        ours, theirs = _pair("ws-a", None), _pair("ws-b", None)
-        mine = _round(POLICY, workstream="ws-a", verify_code_task_id=ours[0], verify_behavior_task_id=ours[1])
-        _finish(mine["sdk"], "pass", "sdk")
-        other = _round(POLICY, workstream="ws-b", verify_code_task_id=theirs[0], verify_behavior_task_id=theirs[1])
-        _finish(other["sdk"], "reject", "sdk")
-        rounds = {row["workstream"]: row["id"] for row in _rows()}
+        _pair("ws-a", None, specialist="pass")
         res = self._land("ws-a")
         self.assertEqual((res["check"], res["specialist_review"]["state"], res["specialist_review"]["round"]["id"]),
-                         ("merge_policy", "pass", rounds["ws-a"]), res)
-        res = self._land("ws-b")
-        self.assertEqual((res["check"], res["specialist_review"]["round"]["id"]), ("specialist_review", rounds["ws-b"]), res)
-        bare = _pair("ws-c", None)  # required policy, but its own round has no roster
-        _record("ws-c", None, bare)
+                         ("merge_policy", "pass", _rows()[0]["id"]), res)
+        _pair("ws-b", None, specialist="reject")
+        rounds = {row["workstream"]: row["id"] for row in _rows()}
+        # Both own this same Change and head. Neither can land around the other's rejection.
+        for ws in rounds:
+            res = self._land(ws)
+            self.assertEqual((res["check"], res["specialist_review"]["round"]["id"]), ("specialist_review", rounds["ws-b"]), res)
+        _pair("ws-c", None)  # required policy, but its own round has no roster
         self.assertEqual(self._land("ws-c")["check"], "specialist_review")
 
     def test_isolation_a_specialist_round_recorded_in_between_blocks_only_the_same_unit(self):
@@ -211,11 +225,10 @@ class TestIsolation(_Landing):
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
-        ours = {"verify_code_task_id": (cards := _pair("ws-a", None))[0], "verify_behavior_task_id": cards[1]}
-        _finish(_round(POLICY, workstream="ws-a", **ours)["sdk"], "pass", "sdk")
+        _pair("ws-a", None, specialist="pass")
         before = publish_verify.read_landing_round(REPO, {"pr_number": 21})
         for workstream, check in (("ws-b", "merge_policy"), ("ws-a", "specialist_review")):
-            _finish(_round(POLICY, workstream=workstream, **(ours if workstream == "ws-a" else {}))["sdk"], "pass", "sdk")
+            _pair(workstream, None, specialist="pass")
             with mock.patch.object(publish_verify, "read_landing_round", return_value=before):
                 res = self._land("ws-a")
             self.assertEqual(res["check"], check, res)
@@ -223,53 +236,54 @@ class TestIsolation(_Landing):
 
     def _specialist_round(self, unit: str, verdict: str, workstream: str = "ws-a") -> tuple[list[str], str]:
         """A round of the Unit whose built-in checks passed and whose required specialist said ``verdict``."""
-        cards = _pair(workstream, unit)
-        roster = _round(POLICY, workstream=workstream, unit=unit, verify_code_task_id=cards[0], verify_behavior_task_id=cards[1])
-        _finish(roster["sdk"], verdict, "sdk")
+        cards = _pair(workstream, unit, specialist=verdict)
         return cards, str(_rows()[-1]["id"])
 
     def test_isolation_a_round_recorded_after_the_specialist_read_refuses_until_it_is_judged(self):
         from factonio.repos import specialist_gate
         from tests._repo_fixtures import _set_repo_field
 
-        real = specialist_gate._gather
+        real = specialist_gate._Records.matching
         for late, during in ((None, "merge_policy"), ("foreign", "merge_policy"), ("one", "specialist_review")):
             with self.subTest(late=late):
                 self.setUp()
                 _set_repo_field("acme-sample", specialist_reviewers=POLICY)
                 ours, old = self._specialist_round("one", "pass")
-                self._specialist_round("foreign", "reject")
+                def foreign() -> None:
+                    cards = _round(POLICY, workstream="ws-a", unit="foreign", pr=22, builtins={"code": "pass", "behavior": "pass"})
+                    _finish(cards["sdk"], "reject", "sdk")
+
+                foreign()
 
                 def gather(*args: Any, late: Optional[str] = late) -> Any:
                     read = real(*args)
-                    if late is not None:
+                    if late == "foreign":
+                        foreign()
+                    elif late is not None:
                         self._specialist_round(late, "reject")
                     return read
 
-                with mock.patch.object(specialist_gate, "_gather", gather):
+                with mock.patch.object(specialist_gate._Records, "matching", gather):
                     res = self._land("ws-a", ours[0])
                 self.assertEqual(res["check"], during, res)
                 newest = str(_rows()[-1]["id"])
                 if late == "one":
-                    self.assertIn(f"Verify round {newest} was recorded while the review was read", res["error"])
+                    self.assertIn("The review changed while it was read. Try again.", res["error"])
                     self.assertIsNone(res["specialist_review"]["round"])
                 else:
                     self.assertEqual(res["specialist_review"]["round"]["id"], old)
                 res = self._land("ws-a", ours[0])
                 self.assertEqual((res["check"], res["specialist_review"]["round"]["id"]), (during, newest if late == "one" else old), res)
 
-    def _sign_specialist(self) -> dict[str, Any]:
-        from factonio.foundation.ports import ChangeState
-        from factonio.repos import countersign
-        from tests.test_land_gate_wiring import _revision
+    def _accept(self, asked: Any) -> dict[str, Any]:
+        from tests._review import answer
 
-        live = ChangeState(forge="github", change_id=21, state="open", head_sha=SHA, head_branch="feat/a", base_branch="main")
-        with mock.patch.object(countersign, "_live_change", return_value=live):
-            return countersign.countersign_specialists(REPO, 21, expected_head_sha=SHA, specialist_reviewer_ids=["sdk"],
-                                                       policy_revision=_revision(POLICY), why="ok", actor="cli")
+        with mock.patch("factonio.orchestrator.review_questions.live_repair_head", return_value=SHA):
+            return answer(asked)
 
     def test_isolation_a_specialist_countersign_covers_the_one_unit_that_failed(self):
-        from factonio.repos.countersign import CountersignConflictError
+        from factonio.ledger.reviews import review_rows
+        from tests._review import pending
         from tests._repo_fixtures import _set_repo_field
 
         for workstream, unit in (("ws-b", "one"), ("ws-a", "two")):
@@ -279,137 +293,121 @@ class TestIsolation(_Landing):
                 ours, rejected = self._specialist_round("one", "reject")
                 theirs, passed = self._specialist_round(unit, "pass", workstream)
                 self.assertTrue(self._land("ws-a", ours[0])["specialist_review"]["countersignable"])
-                row = self._sign_specialist()["countersign"]
+                [asked] = pending("ws-a", "specialist")
+                receipt = self._accept(asked)
+                [row] = review_rows(specialists=True)
+                self.assertEqual(receipt["decision_id"], row["id"])
                 self.assertEqual((row["workstream"], row["evidence"]["round_id"]), ("ws-a", rejected))
                 self._ready("ws-a", ours[0])
                 self._ready(workstream, theirs[0])
-                self.assertTrue(self._sign_specialist()["already_countersigned"])
+                self.assertTrue(self._accept(asked)["replayed"])
                 self._specialist_round("one", "pass")  # the rejection no longer governs its Unit
-                with self.assertRaisesRegex(CountersignConflictError, "there is no failing reviewer"):
-                    self._sign_specialist()
+                self.assertEqual(pending("ws-a", "specialist"), [])
 
     def test_unresolved_a_specialist_countersign_that_several_units_match(self):
-        from factonio.repos.countersign import CountersignConflictError
-        from factonio.trail import query_decisions_in_append_order
+        from factonio.ledger.reviews import review_rows
+        from tests._review import pending
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
         rounds = [self._specialist_round(unit, "reject")[1] for unit in ("one", "two")]
-        with self.assertRaisesRegex(CountersignConflictError, f"Several Units.*{rounds[1]}.*{rounds[0]}"):
-            self._sign_specialist()
-        self.assertEqual(query_decisions_in_append_order(("countersign_specialist",), workstream=None), [])
+        offered = pending("ws-a", "specialist")
+        self.assertCountEqual([q.data["facts"]["round"] for q in offered], rounds)
+        self.assertEqual(len({q.id for q in offered}), 2, "No answer can name both Units")
+        self.assertEqual(review_rows(specialists=True), [])
         self._specialist_round("two", "pass")
-        self.assertEqual(self._sign_specialist()["countersign"]["evidence"]["round_id"], rounds[0])
+        [asked] = pending("ws-a", "specialist")
+        self._accept(asked)
+        self.assertEqual([r["evidence"]["round_id"] for r in review_rows(specialists=True)], [rounds[0]])
 
     def test_isolation_a_countersign_covers_the_unit_whose_cards_it_names(self):
-        from factonio.repos import countersign
-        from factonio.foundation.ports import ChangeState
+        from tests._review import pending
 
         ours, theirs = _pair("ws-a", "one", behavior="reject"), _pair("ws-a", "two", behavior="reject")
-        _record("ws-a", "one", ours)
-        _record("ws-a", "two", theirs)
-        live = ChangeState(forge="github", change_id=21, state="open", head_sha=SHA, head_branch="feat/a", base_branch="main")
-        with mock.patch.object(countersign, "_live_change", return_value=live):
-            res = countersign.countersign_change(REPO, 21, expected_head_sha=SHA, verify_card_ids=[ours[1]], why="ok", actor="cli")
-        self.assertTrue(res["ok"], res)
+        [asked] = [q for q in pending("ws-a") if q.data["facts"]["review"]["verify_card_ids"] == [ours[1]]]
+        res = self._accept(asked)
+        self.assertFalse(res["replayed"], res)
+        for card in (ours[0], theirs[0]):
+            self._refused(f"{theirs[1]} is done with verdict reject", "ws-a", card)
+        [other] = [q for q in pending("ws-a") if q.data["facts"]["review"]["verify_card_ids"] == [theirs[1]]]
+        self._accept(other)
         self._ready("ws-a", ours[0])
-        self._refused(f"{theirs[1]} is done with verdict reject", "ws-a", theirs[0])
 
     def test_isolation_another_units_lost_cards_are_not_our_store_loss(self):
-        ours = _pair("ws-a", "one")
-        _record("ws-a", "one", ours)
-        _record("ws-b", "one", ["t_gone", "t_lost"])
+        _pair("ws-a", "one")
+        seed_review("ws-b", {"code": "t_gone", "behavior": "t_lost"}, unit="one", repository=REPO, change=21, head=SHA)
+        for ws in ("ws-a", "ws-b"):
+            self._refused("missing a done explicit pass for t_gone, t_lost", ws)
+        for card in ("t_gone", "t_lost"):
+            seed_check("ws-b", card, "pass")
         self.assertTrue(self._land("ws-a", merge_policy="auto")["merged"])
-        self._refused("the code check card t_gone was not found", "ws-b")
 
 
 class TestUnresolved(_Landing):
     def test_unresolved_several_units_and_only_their_workstream(self):
         pairs = {unit: _pair("ws-a", unit) for unit in ("one", "two")}
-        for unit, cards in pairs.items():
-            _record("ws-a", unit, cards)
         for claim in ((), ("ws-a",), ("ws-a", "t_landing_card")):
             self._refused("the Unit to land cannot be determined: ws-a/one, ws-a/two each reviewed this target", *claim)
             self._refused("the Unit to land cannot be determined", *claim)  # asking again changes nothing
         self._ready("ws-a", pairs["two"][0])
 
     def test_unresolved_a_claim_the_evidence_contradicts(self):
-        ours, theirs = _pair("ws-a", "one"), _pair("ws-b", "one")
-        _record("ws-a", "one", ours)
+        _pair("ws-a", "one")
+        theirs = _pair("ws-b", "one")
         self._refused("belongs to ws-b/one, not to Workstream ws-a", "ws-a", theirs[0])
         self._refused("Workstream ws-c has no Verification of this target; ws-a/one, ws-b/one reviewed it", "ws-c")
+        from tests._repo_fixtures import seed_review
+        _register(self.home, "acme/other", checkout=False)
         with mock.patch("tests.test_merge_method_and_ask_defaults.REPO", "acme/other"):
-            elsewhere = _verify_card("code", "ws-a")
+            elsewhere = _verify_card("code", "ws-elsewhere")
+            seed_review("ws-elsewhere", {"code": elsewhere, "behavior": _verify_card("behavior", "ws-elsewhere")},
+                        repository="acme/other", change=21, head=SHA, verdicts={"code": "pass", "behavior": "pass"})
         self._refused("belongs to a review of another target", "ws-a", elsewhere)
 
     def test_unresolved_a_passing_review_of_another_workstream_never_lands_ours(self):
-        _record("ws-a", "one", _pair("ws-a", "one"))
+        _pair("ws-a", "one")
         self._refused("Workstream ws-b has no Verification of this target; ws-a/one reviewed it", "ws-b")
 
-    def test_unresolved_an_old_unstamped_pass_never_stands_for_a_reviewed_unit(self):
-        old, new = _pair("ws-a", None, head=None), _pair("ws-a", "one", behavior="reject")
-        _record("ws-a", "one", new)
-        self._refused("does not prove which Unit it reviewed", "ws-a", old[0])
-        self._refused(f"{new[1]} is done with verdict reject", "ws-a")
-
     def test_unresolved_a_build_names_a_unit_only_when_its_rounds_agree(self):
-        from factonio import trail
-
-        for unit, build in (("one", "t_build1"), ("two", "t_build2"), ("two", "t_both"), ("one", "t_both")):
-            cards = _pair("ws-a", unit)
-            trail.log_decision("spawn_verify", workstream="ws-a", repo_slug="acme-sample", phase="verify", why="spawned",
-                               card_id=build, evidence={"pr_number": 21, "unit": unit, "head_sha": SHA,
-                                                        "verify_code_task_id": cards[0], "verify_behavior_task_id": cards[1]})
+        for seq, unit in enumerate(("one", "two"), 1):
+            build = f"t_build{seq}"
+            seed_build("ws-a", build, unit, repository=REPO, created=seq, seq=seq,
+                       handoff={"pr_number": 21, "head_sha": SHA})
+            _pair("ws-a", unit, build=build)
         self._ready("ws-a", "t_build1")
+        with self.assertRaisesRegex(ValueError, "Build does not belong to this Unit"):
+            _pair("ws-a", "two", build="t_build1")
         self._refused("the Unit to land cannot be determined", "ws-a", "t_both")
 
     def test_unresolved_a_newer_round_that_proves_nothing_never_yields_to_an_older_pass(self):
         cards = _pair("ws-a", "one")
-        older = _record("ws-a", "one", cards)
-        unusable = {"names no Card": lambda: _record("ws-a", "one", ["", ""]),
-                    "is at another head": lambda: _record("ws-a", "one", cards, HEAD_B),
-                    "records no head": lambda: _record("ws-a", "one", cards, None),
-                    "mixes another Unit's Cards": lambda: _record("ws-a", "one", _pair("ws-a", "two")),
-                    "mixes another Workstream's Cards": lambda: _record("ws-a", "one", _pair("ws-b", "one"))}
-        needles = ("check card (none) was not found", f"recorded for head {HEAD_B}", "records no head",
-                   "belongs to another review", "belongs to another review")
-        for (name, record), needle in zip(unusable.items(), needles, strict=True):
-            with self.subTest(name):
-                newer = record()
-                self._refused(needle, "ws-a", cards[0])
-                _supersede(newer)
-                self._ready("ws-a", cards[0])
-        _supersede(older)
-        self._refused("every recorded Verify round of this Unit is superseded", "ws-a", cards[0])
+        _pair("ws-a", "one", head=HEAD_B)
+        self._refused(f"{HEAD_B[:12]}", "ws-a", cards[0])
+        pending = _pair("ws-a", "one", behavior=None)
+        self._refused(f"missing a done explicit pass for {pending[1]}", "ws-a", cards[0])
+        seed_check("ws-a", pending[1], "pass")
+        self._ready("ws-a", cards[0])
 
-    def test_unresolved_an_undecodable_newer_round_refuses_until_verify_runs_again(self):
-        from factonio import trail
+    def test_unresolved_an_undecodable_newer_round_refuses_until_restored(self):
+        from factonio import ledger
 
         cards = _pair("ws-a", "one")
-        _record("ws-a", "one", cards)
-        broken = _record("ws-a", "one", cards)
-        for raw in ("{torn", "[1]", '{"pr_number": "21"}', '{"pr_number": 21, "unit": 5}'):
-            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn, conn:
-                conn.execute("DROP TRIGGER IF EXISTS trg_decisions_no_update")
-                conn.execute("UPDATE decisions SET evidence_json = ? WHERE id = ?", (raw, broken))
-            with self.subTest(raw):
-                self._refused(f"the recorded Verify round {broken} cannot be read", "ws-a", cards[0])
-        _record("ws-a", "one", cards)
+        _pair("ws-a", "one")
+        records = ledger.histories(("round.opened",))
+        newest = [e for e in records["ws-a"] if e.type == "round.opened"][-1]
+        for field, value in (("head", None), ("pr_number", "21"), ("unit", 5)):
+            with self.subTest(field=field), mock.patch.dict(newest.data, {field: value}), \
+                    mock.patch.object(ledger, "histories", return_value=records):
+                self._refused("review record could not be read", "ws-a", cards[0])
         self._ready("ws-a", cards[0])
 
     def test_unresolved_append_order_decides_whatever_the_clock_says(self):
-        from factonio import trail
-
-        rejected, passed = _pair("ws-a", "one", behavior="reject"), _pair("ws-a", "one")
-        _record("ws-a", "one", passed)
-        last = _record("ws-a", "one", rejected)
-        with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn, conn:
-            conn.execute("DROP TRIGGER IF EXISTS trg_decisions_no_update")
-            conn.execute("UPDATE decisions SET ts = '2001-01-01T00:00:00Z' WHERE id = ?", (last,))
+        _pair("ws-a", "one")
+        with _clock(-3600):
+            rejected = _pair("ws-a", "one", behavior="reject")
         self._refused(f"{rejected[1]} is done with verdict reject", "ws-a")
 
     def test_unresolved_a_published_local_round_decides_its_own_change(self):
-        from factonio import trail
         from factonio.repos.round_scope import read_landing_round
 
         def local(workstream: str, verdict: str) -> tuple[list[str], str]:
@@ -417,21 +415,25 @@ class TestUnresolved(_Landing):
             cards = [_verify_card(kind, workstream, body) for kind in ("code", "behavior")]
             _complete(cards[0], "pass")
             _complete(cards[1], verdict)
-            return cards, _record(workstream, "one", cards, pr_number=None, branch="feat/a", base_branch="main")
+            return cards, seed_review(workstream, {"code": cards[0], "behavior": cards[1]}, repository=REPO,
+                                      head=SHA, branch="feat/a", unit="one", verdicts={"code": "pass", "behavior": verdict})
 
         cards, round_id = local("ws-a", "reject")
-        self._ready()  # a shared head is no link: the Change was never reviewed
-        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+        self._refused("no review was recorded")  # a shared head is no link
+        from tests._publication import publication
+        publication(repo_slug="acme-sample", phase="publish", why="link", result="published",
                            evidence={"branch": "feat/a", "change_id": 21, "head_sha": SHA, "base_branch": "main"})
         self._refused(f"{cards[1]} is done with verdict reject", "ws-a")
         self.assertEqual(read_landing_round(REPO, {"pr_number": 21}).row["id"], round_id)  # type: ignore[index]
-        local("ws-b", "pass")
-        self._ready("ws-b")
-        self._refused(f"{cards[1]} is done with verdict reject", "ws-a")
+        _, second = local("ws-b", "pass")
+        outcome = self._unit("ws-b")
+        self.assertEqual((outcome.round_id, outcome.refusal), (second, None))
+        for ws in ("ws-a", "ws-b"):
+            self._refused(f"{cards[1]} is done with verdict reject", ws)
 
     def test_unresolved_is_a_nonzero_cli_exit_and_an_http_409(self):
         for unit in ("one", "two"):
-            _record("ws-a", unit, _pair("ws-a", unit))
+            _pair("ws-a", unit)
         reason = "the Unit to land cannot be determined: ws-a/one, ws-a/two"
         gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", gh):
@@ -474,23 +476,30 @@ class TestLocalAndGitLab(unittest.TestCase):
                        vendors: tuple[str, ...] = (), panel: str = "vp_0123456789", receipt: Any = None, **meta: Any) -> list[str]:
                 """A round of the Unit, a standard pair, a Panel of ``vendors`` or a Code Check with a Mechanical Checks
                 ``receipt``; its first Code and Behavior Check."""
-                lanes = []
-                for vendor in vendors or ("",):
-                    body = f"- Unit: `{unit}`\n- Local branch target: `feat/x` (base=`main`, head=`{head}`)\n" + (
-                        f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n" if vendor else "")
-                    with mock.patch("tests.test_merge_method_and_ask_defaults.REPO", "local/app"):
-                        cards = [_verify_card(kind, workstream, body) for kind in (("code", "behavior") if receipt is None else ("code",))]
-                    _complete(cards[0], "pass")
-                    if verdict is not None and receipt is None:
-                        _complete(cards[1], verdict, **meta)
-                    lanes.append(dict(zip(("verify_code_task_id", "verify_behavior_task_id"), cards, strict=False)))
-                roster = {"rigor": "high", "panel_id": panel,
-                          "panel_lanes": [{**lane, "vendor": v} for lane, v in zip(lanes, vendors, strict=True)]} if vendors else lanes[0]
-                if receipt is not None:
-                    roster = {**roster, "blackbox_mode": "mechanical_only", "mechanical_checks_receipt": receipt}
-                _spawn_row(workstream, "local-app", pr_number=None, branch="feat/x", base_branch="main", unit=unit,
-                           head_sha=head, **roster)
-                return list(lanes[0].values())
+                from tests._repo_fixtures import seed_check, seed_panel, seed_review
+
+                target = dict(repository="local/app", branch="feat/x", base=meta.pop("base", "main"), head=head, unit=unit)
+                body = f"- Unit: `{unit}`\n- Local branch target: `feat/x` (base=`main`, head=`{head}`)\n"
+                with mock.patch("tests.test_merge_method_and_ask_defaults.REPO", "local/app"):
+                    codes = {v: _verify_card("code", workstream, body) for v in vendors or ("",)}
+                    code = next(iter(codes.values()))
+                    if receipt is not None:
+                        seed_review(workstream, {"code": code}, mechanical_checks_receipt=receipt,
+                                    verdicts={"code": "pass"}, **target)
+                        _complete(code, "pass")
+                        return [code]
+                    behavior = _verify_card("behavior", workstream, body)
+                if vendors:
+                    seed_panel(workstream, codes, behavior, panel_id=panel, **target)
+                else:
+                    seed_review(workstream, {"code": code, "behavior": behavior}, **target)
+                for cid in codes.values():
+                    seed_check(workstream, cid, "pass")
+                    _complete(cid, "pass")
+                if verdict is not None:
+                    seed_check(workstream, behavior, verdict, **meta)
+                    _complete(behavior, verdict, **meta)
+                return [code, behavior]
 
             def land(workstream: Optional[str], card: Optional[str], **kw: Any) -> dict[str, Any]:
                 res = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False,
@@ -508,29 +517,29 @@ class TestLocalAndGitLab(unittest.TestCase):
                 self.assertIn("the Unit to land cannot be determined", land(workstream, None)["error"])
                 self.assertIn(rejected[1], land(workstream, rejected[0])["error"])
                 self.assertFalse(land(workstream, active[0])["merged"])
-                ready = land(workstream, passed[0], merge_policy="ask")
-                self.assertIn("requires an explicit human approval to land", ready["error"])
+                self.assertIn(rejected[1], land(workstream, passed[0], merge_policy="ask")["error"])
+            from tests._review import answer, pending
+            [asked] = pending("ws-a")
+            self.assertEqual(asked.data["facts"]["review"]["verify_card_ids"], [rejected[1]])
+            self.assertFalse(answer(asked)["replayed"])
+            self.assertIn(active[1], land(None, passed[1])["error"])
+            seed_check("ws-a", active[1], "pass")
+            self.assertIn("requires an explicit human approval to land", land(None, passed[1], merge_policy="ask")["error"])
             landed = land(None, passed[1])
             self.assertEqual((landed["merged"], landed["workstream"]), (True, "ws-a"), landed)
 
     def test_unresolved_local_newer_round_never_yields_to_an_older_pass(self):
         with self._local() as (review, land):
             cards = review("one", "pass")
-            named = {"verify_code_task_id": cards[0], "verify_behavior_task_id": cards[1]}
-            for evidence, needle in (({**named, "head_sha": HEAD_B}, f"recorded for head {HEAD_B}"), ({}, "was not found"),
-                                     ({**named, "base_branch": "dev"}, "reviewed base 'dev', not 'main'"),
-                                     (named, "records no head")):
-                _spawn_row("ws-a", "local-app", **{"pr_number": None, "branch": "feat/x", "unit": "one", "base_branch": "main",
-                                                   **evidence})
-                newer = str(_rows()[-1]["id"])
+            for fields, needle in (({"head": HEAD_B}, f"recorded for head {HEAD_B[:12]}"),
+                                   ({"base": "dev"}, "review covered base 'dev', not 'main'")):
+                review("one", "pass", **fields)
                 for card in (None, cards[0]):
                     res = land("ws-a", card)
                     self.assertFalse(res["merged"], res)
                     self.assertIn(needle, res["error"])
-                _supersede(newer)
+            review("one", "pass")
             self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
-            _supersede(str(_rows()[0]["id"]))
-            self.assertIn("is superseded", land("ws-a", None)["error"])
 
     def test_unresolved_local_newer_rejection_at_another_head_never_yields_to_an_older_pass(self):
         panel = ("openai", "anthropic")
@@ -545,52 +554,51 @@ class TestLocalAndGitLab(unittest.TestCase):
                     claims = [("ws-a", cards[0])] + ([] if foreign else [("ws-a", None), (None, None)])
                     for claim in claims:
                         for policy in ("auto", "ask"):
-                            self.assertIn(f"recorded for head {HEAD_B}", land(*claim, merge_policy=policy)["error"])
-                    _supersede(newer)
+                            self.assertIn(f"recorded for head {HEAD_B[:12]}", land(*claim, merge_policy=policy)["error"])
+                    review("one", "pass")
+                    if foreign:
+                        self.assertIn("Unit two of Workstream ws-a", land(*claims[0], merge_policy="ask")["error"])
+                        from tests._review import answer, pending
+                        [asked] = [q for q in pending("ws-a") if q.data["facts"]["unit"] == "two"]
+                        self.assertFalse(answer(asked)["replayed"])
                     self.assertIn("requires an explicit human approval", land(*claims[0], merge_policy="ask")["error"])
+                    # Even a Trail correction cannot turn the historical pass into the governing review.
+                    _supersede(newer)
+                    self.assertTrue(land(*claims[0], merge_policy="auto")["merged"])
 
     def test_unresolved_local_countersign_of_an_older_rejection_never_covers_a_newer_one(self):
-        from factonio.repos import countersign
-
-        def sign(card: str) -> dict[str, Any]:
-            head = str(_rows()[0]["evidence"]["head_sha"])
-            return countersign.countersign_change("local-app", "feat/x", expected_head_sha=head, verify_card_ids=[card],
-                                                  why="ok", actor="cli")
+        from tests._review import answer, pending
 
         for signed_first in (False, True):
             with self.subTest(signed_first=signed_first), self._local() as (review, land):
                 old = review("one", "reject")
+                [asked] = pending("ws-a")
+                self.assertEqual(asked.data["facts"]["review"]["verify_card_ids"], [old[1]])
                 if signed_first:
-                    sign(old[1])
+                    answer(asked)
                     self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
                 review("one", "reject", HEAD_B)
-                with self.assertRaisesRegex(countersign.CountersignConflictError, f"recorded for head {HEAD_B}"):
-                    sign(old[1])
-                self.assertIn(f"recorded for head {HEAD_B}", land("ws-a", old[0])["error"])
+                self.assertEqual(pending("ws-a"), [])
+                self.assertIn(f"recorded for head {HEAD_B[:12]}", land("ws-a", old[0])["error"])
 
     def test_isolation_local_rejection_at_the_live_head_is_still_countersigned_and_landed(self):
-        from factonio.repos import countersign
+        from tests._review import answer, pending
 
         with self._local() as (review, land):
             review("one", "reject", HEAD_B)
             rejected = review("one", "reject")
             self.assertIn(rejected[1], land("ws-a", None)["error"])
-            countersign.countersign_change("local-app", "feat/x", expected_head_sha=str(_rows()[-1]["evidence"]["head_sha"]),
-                                           verify_card_ids=[rejected[1]], why="ok", actor="cli")
+            [asked] = pending("ws-a")
+            self.assertEqual(asked.data["facts"]["review"]["verify_card_ids"], [rejected[1]])
+            answer(asked)
             self.assertTrue(land("ws-a", None)["merged"])
         with self._local() as (review, land):  # a pass here after a rejection elsewhere
             review("one", "reject", HEAD_B)
             review("one", "pass")
             self.assertTrue(land("ws-a", None)["merged"])
 
-    def _sign(self, **failing: Any) -> dict[str, Any]:
-        from factonio.repos import countersign
-
-        head = str(_rows()[-1]["evidence"]["head_sha"])
-        return countersign.countersign_change("local-app", "feat/x", expected_head_sha=head, why="ok", actor="cli", **failing)
-
     def test_unresolved_local_append_order_decides_between_panels_whatever_the_clock_says(self):
-        from factonio.repos.countersign import CountersignConflictError
+        from tests._review import answer, pending
 
         old, new, vendors = "vp_00000000aa", "vp_00000000bb", ("openai", "anthropic")
         for step in CLOCK_STEPS:
@@ -599,16 +607,19 @@ class TestLocalAndGitLab(unittest.TestCase):
                     with self.subTest(step=step, older=older, newer=verdict), self._local() as (review, land):
                         review("one", older, vendors=vendors, panel=old)
                         if older == "reject":
-                            self._sign(panel_id=old)
+                            [asked] = pending("ws-a")
+                            self.assertEqual(asked.data["facts"]["review"]["panel_id"], old)
+                            answer(asked)
                             self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
                         with _clock(step):
                             cards = review("one", verdict, vendors=vendors, panel=new)
                         for claim in (("ws-a", None), (None, None), ("ws-a", cards[0])):
-                            self.assertIn(f"Panel {new} consensus is {verdict}", land(*claim)["error"])
-                        with self.assertRaises(CountersignConflictError) as refused:
-                            self._sign(panel_id=old)
-                        self.assertEqual(refused.exception.expected, {"verify_card_ids": [], "panel_id": new})
-                        self._sign(panel_id=new)
+                            self.assertIn(f"panel {new} consensus is {verdict}", land(*claim)["error"])
+                        [asked] = pending("ws-a")
+                        ev = asked.data["facts"]["review"]
+                        self.assertEqual((ev["verify_card_ids"], ev["panel_id"]), ([], new))
+                        self.assertNotEqual(ev["panel_id"], old)
+                        answer(asked)
                         self.assertTrue(land("ws-a", None)["merged"])
             with self.subTest(step=step, older="reject", newer="pass"), self._local() as (review, land):
                 review("one", "reject", vendors=vendors, panel=old)
@@ -616,16 +627,16 @@ class TestLocalAndGitLab(unittest.TestCase):
                     review("one", "pass", vendors=vendors, panel=new)
                 self.assertTrue(land("ws-a", None)["merged"])
 
-    def test_unresolved_local_a_superseded_panel_never_decides(self):
+    def test_a_trail_correction_cannot_undo_a_recorded_panel_rejection(self):
         vendors = ("openai", "anthropic")
         with self._local() as (review, land):
-            review("one", "reject", vendors=vendors, panel="vp_00000000aa")
-            review("one", "pass", vendors=vendors, panel="vp_00000000bb")
+            review("one", "pass", vendors=vendors, panel="vp_00000000aa")
+            review("one", "reject", vendors=vendors, panel="vp_00000000bb")
             _supersede(str(_rows()[-1]["id"]))
-            self.assertIn("Panel vp_00000000aa consensus is reject", land("ws-a", None)["error"])
+            self.assertIn("panel vp_00000000bb consensus is reject", land("ws-a", None)["error"])
 
     def test_unresolved_local_an_older_panel_never_stands_for_a_newer_standard_rejection(self):
-        from factonio.repos.countersign import CountersignConflictError
+        from tests._review import pending
 
         for step in CLOCK_STEPS:
             for older in ("pass", "reject"):
@@ -634,8 +645,7 @@ class TestLocalAndGitLab(unittest.TestCase):
                     with _clock(step):
                         rejected = review("one", "reject")
                     self.assertIn(rejected[1], land("ws-a", None)["error"])
-                    with self.assertRaises(CountersignConflictError):
-                        self._sign(panel_id="vp_0123456789")
+                    self.assertEqual([q.id for q in pending("ws-a") if q.data["facts"]["review"]["panel_id"]], [])
                     self.assertFalse(land("ws-a", None)["merged"])
 
     def test_unresolved_local_an_older_deferring_pass_never_supersedes_a_newer_inconclusive_round(self):
@@ -658,9 +668,11 @@ class TestLocalAndGitLab(unittest.TestCase):
             with self.subTest(step=step), self._local() as (review, land):
                 review("one", "pass", receipt=passing)
                 self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
-                with _clock(step):
+                from factonio.ledger import LedgerUnavailable
+                with _clock(step), self.assertRaisesRegex(LedgerUnavailable, "Mechanical Checks"):
                     review("one", "pass", receipt={**passing, "ok": False})
-                self.assertIn("Mechanical Checks receipt", land("ws-a", None)["error"])
+                pending = review("one", None)
+                self.assertIn(f"missing a done explicit pass for {pending[1]}", land("ws-a", None)["error"])
 
     def test_isolation_gitlab_units_of_one_merge_request(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
@@ -683,8 +695,8 @@ class TestLocalAndGitLab(unittest.TestCase):
                                for kind in ("code", "behavior")]
                 _complete(units[unit][0], "pass")
                 _complete(units[unit][1], verdict)
-                _spawn_row("ws-a", "grp-svc", unit=unit, head_sha=SHA, verify_code_task_id=units[unit][0],
-                           verify_behavior_task_id=units[unit][1])
+                seed_review("ws-a", {"code": units[unit][0], "behavior": units[unit][1]}, unit=unit,
+                            repository="grp-svc", change=21, head=SHA, verdicts={"code": "pass", "behavior": verdict})
 
             def land(card: Optional[str]) -> dict[str, Any]:
                 return land_change("grp-svc", 21, expected_head_sha=SHA, check_trunk_drift=False, delete_branch=False,
@@ -692,7 +704,10 @@ class TestLocalAndGitLab(unittest.TestCase):
 
             self.assertIn("the Unit to land cannot be determined", land(None)["error"])
             self.assertIn(units["two"][1], land(units["two"][0])["error"])
+            self.assertIn(units["two"][1], land(units["one"][0])["error"])
             lands.assert_not_called()
+            seed_review("ws-a", {"code": "t_again_c", "behavior": "t_again_b"}, unit="two", repository="grp-svc",
+                        change=21, head=SHA, verdicts={"code": "pass", "behavior": "pass"})
             self.assertTrue(land(units["one"][0])["merged"])
             lands.assert_called_once()
 
@@ -704,8 +719,10 @@ class TestAgreement(_Landing):
 
     def setUp(self) -> None:
         super().setUp()
-        for patcher in (change_base_stub(), mock.patch("factonio.orchestrator.run_mechanical_verify",
-                                                       side_effect=skipped_mechanical_verify)):
+        def gate(*args: Any, **kw: Any) -> dict[str, Any]:
+            return dict(skipped_mechanical_verify(*args, **kw), base_branch="main")
+
+        for patcher in (change_base_stub(), mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=gate)):
             patcher.start()
             self.addCleanup(patcher.stop)
         write_spec("ws-a", "ws-b")
@@ -730,46 +747,56 @@ class TestAgreement(_Landing):
                 again = self._verify(*request)
                 self.assertEqual((again["round_reused"], again["spawned_cards"]), (True, first[request]))
                 res = self._land(request[0], again["spawned_cards"][0])
-                self.assertIn(f"card(s) {', '.join(sorted(again['spawned_cards']))} are still active", res["error"])
+                self.assertIn(f"missing a done explicit pass for {', '.join(again['spawned_cards'])}", res["error"])
         self.assertEqual(len(_rows()), 3)
         # One Card stays active, so Verify still returns the round while its rejection already decides.
         settled = {request: self._round_of(cards) for request, cards in first.items()}
         for request, verdict in zip(self.REQUESTS, ("reject", "pass", "inconclusive"), strict=True):
             for card, result in zip(first[request], ("pass", verdict), strict=True):
+                seed_check(request[0], card, result)
                 _complete(card, result, head_sha=SHA)
         for request, verdict in zip(self.REQUESTS, ("reject", "pass", "inconclusive"), strict=True):
+            unit = self._unit(request[0], first[request][0])
+            self.assertEqual((unit.round_id, unit.refusal is None), (settled[request], verdict == "pass"))
             res = self._land(request[0], first[request][0])
-            self.assertEqual(self.judged[-1].round_id, settled[request])
-            self.assertEqual(res["check"], "merge_policy" if verdict == "pass" else "verify_state", res)
+            self.assertEqual(res["check"], "verify_state", res)
+            if verdict == "pass":
+                self.assertIn(first["ws-a", "one"][1], res["error"])
+            else:
+                self.assertEqual(self.judged[-1].round_id, settled[request])
         # A settled round allows a new one: Verify returns it and the gate moves to it, for that Unit alone.
         fresh = self._verify("ws-a", "one")["spawned_cards"]
         self.assertFalse(set(fresh) & set(first["ws-a", "one"]))
         self.assertEqual(self._verify("ws-a", "one")["spawned_cards"], fresh)
         self.assertIn(fresh[0], self._land("ws-a", first["ws-a", "one"][0])["error"])  # an old Card names the Unit only
         for card in fresh:
+            seed_check("ws-a", card, "pass")
+            _complete(card, "pass", head_sha=SHA)
+        self._refused(first["ws-b", "one"][1], "ws-a", first["ws-a", "one"][1])
+        self.assertEqual(self._unit("ws-a", first["ws-a", "one"][1]).round_id, self._round_of(fresh))
+        self._land("ws-b")
+        self.assertEqual(self.judged[-1].round_id, settled["ws-b", "one"])
+        for card in self._verify("ws-b", "one")["spawned_cards"]:
+            seed_check("ws-b", card, "pass")
             _complete(card, "pass", head_sha=SHA)
         self._ready("ws-a", first["ws-a", "one"][1])
         self.assertEqual(self.judged[-1].round_id, self._round_of(fresh))
-        self._land("ws-b")
-        self.assertEqual(self.judged[-1].round_id, settled["ws-b", "one"])
 
     def test_agreement_a_newer_unusable_round_stops_both(self):
         cards = self._verify("ws-a", "one")["spawned_cards"]
-        _spawn_row("ws-b", unit="one", head_sha=HEAD_B)
+        _pair("ws-b", "one", head=HEAD_B)
         self.assertEqual(self._verify("ws-a", "one")["spawned_cards"], cards)
-        for slug in ("acme-sample", REPO):  # any recorded spelling of the Repository
-            _spawn_row("ws-a", slug, unit="one", head_sha=HEAD_B)
-            newer = str(_rows()[-1]["id"])
-            refused = _tool("factonio_spawn_verify")({"repo": "acme-sample", "workstream": "ws-a", "unit": "one",
-                                                      "change_id": 21, "head_sha": SHA})
-            self.assertFalse(refused["ok"], refused)
-            self.assertIn(f"the newer round {newer} decides the Merge Gate", refused["error"])
-            _supersede(newer)
-        _spawn_row("ws-a", unit="one", head_sha=HEAD_B)
-        for card in cards:
-            _complete(card, "pass", head_sha=SHA)
-        self._refused("check card (none) was not found", "ws-a")
+        _pair("ws-a", "one", head=HEAD_B)
+        self._refused(HEAD_B[:12], "ws-a")
         self.assertEqual(self.judged[-1].round_id, str(_rows()[-1]["id"]))
+        # Verify must not return the older open pair. The new pair, not a late pass, decides.
+        fresh = self._verify("ws-a", "one")["spawned_cards"]
+        self.assertFalse(set(fresh) & set(cards))
+        for card in cards:
+            seed_check("ws-a", card, "pass")
+            _complete(card, "pass", head_sha=SHA)
+        self._refused(f"missing a done explicit pass for {', '.join(fresh)}", "ws-a")
+        self.assertEqual(self.judged[-1].round_id, self._round_of(fresh))
 
     def test_agreement_with_required_specialists(self):
         from tests._repo_fixtures import _set_repo_field
@@ -778,12 +805,16 @@ class TestAgreement(_Landing):
         first = {ws: self._verify(ws, "one") for ws in ("ws-a", "ws-b")}
         for ws, res in first.items():
             for card in res["spawned_cards"]:
-                _complete(card, "pass", head_sha=SHA)
+                _complete(card, "pass", check=True, head_sha=SHA)
             again = self._verify(ws, "one")
             self.assertEqual((again["round_reused"], again["specialist_cards"]), (True, res["specialist_cards"]))
+            for card, reviewer in zip(res["specialist_cards"], POLICY, strict=True):
+                _finish(card, "pass", reviewer["id"])
+        self.assertEqual(self._unit("ws-a", first["ws-a"]["spawned_cards"][0]).refusal, None)
         for ws, res in first.items():
-            review = self._land(ws)["specialist_review"]
-            self.assertEqual(review["round"]["id"], self._round_of(res["spawned_cards"]))
+            review = self._land(ws, res["spawned_cards"][0])["specialist_review"]
+            self.assertEqual(review["state"], "pass", review)
+            self.assertEqual(review["round"]["id"], self._round_of(res["spawned_cards"]), review)
             self.assertEqual([r["card_id"] for r in review["reviewers"]], res["specialist_cards"])
 
 
@@ -901,22 +932,3 @@ class TestSubjectSelection(unittest.TestCase):
         self.assertIn("v/(no Unit), w/a", self._resolve([one], [_on("c2", "v", None)])[1])
         self.assertIn("w/a, w/b", self._resolve([one], [_on("c2", unit="b")])[1])
         self.assertEqual(self._resolve([dataclasses.replace(one, superseded=True)], [_on("c1", unit=None)]), ("w", "a"))
-
-    def test_only_a_card_proven_another_units_is_foreign(self):
-        rounds = [_rec("d_1", cards=("mine", "odd")), _rec("d_2", ("w", "b"), ("named", "strayed")),
-                  _rec("d_3", ("w", "b"), ("past",), pr_number=8)]
-        cards = [_on("mine", unit=None), _on("odd", "v", "b"), _on("named", unit=None), _on("strayed", "", None),
-                 _on("far", "v"), _on("sibling", unit="b"), _on("ours"), _on("loose", unit=None), _on("blank", "", None),
-                 _on("past", unit=None), _on("away", "v", on_target=False)]
-        self.assertEqual(r.foreign_card_ids(self.subject, rounds, cards), {"named", "strayed", "far", "sibling"})
-
-    def test_a_roster_naming_another_reviews_card_is_not_one_review(self):
-        def mixed(card: r.SubjectCard, **evidence: Any) -> bool:
-            return r.mixed_roster(_rec("d_1", cards=("c1",), **evidence), [_on("c0", "v", "b"), card]) is not None
-
-        self.assertFalse(any(map(mixed, (_on("c1"), _on("c1", "", None), _on("c1", on_target=False)))))
-        self.assertTrue(all(map(mixed, (_on("c1", "v"), _on("c1", unit="b")))))
-        self.assertTrue(mixed(_on("c1", on_target=False), panel_id="vp_1"))
-        self.assertFalse(mixed(_on("c1"), panel_id="vp_1"))
-        self.assertIsNone(r.mixed_roster(_rec("d_1", ("", "u"), ("c1",)), [_on("c1", "v")]))
-        self.assertIn("d_1 of w/(no Unit) names Card c1", str(r.mixed_roster(_rec("d_1", ("w", None), ("c1",)), [_on("c1")])))

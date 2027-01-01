@@ -1,4 +1,4 @@
-"""Clean-room tests for the append-only `trail.db` decision trail, its API/CLI/tool surfaces,
+"""Clean-room tests for the append-only Decision Trail, its API/CLI/tool surfaces,
 automatic transition logging, the `/correct` retro prompt, escaped-regression gap analysis,
 vendor-family cross-model warnings, and pstack attribution."""
 
@@ -20,11 +20,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import auto_policy_gate
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio import ledger
+from factonio.metrics.history import resolve_since
 
 
 class _FakeCtx:
@@ -81,69 +84,26 @@ def _api_client(name: str):
 
 
 class TestTrailStore(unittest.TestCase):
-    def test_store_location_pragmas_schema_and_indexes(self):
-        from factonio import trail
-
-        with isolated_hermes_home(stores=True) as home:
-            profile_home = home / "profiles" / "factonio"
-            profile_home.mkdir(parents=True)
-            with mock.patch.dict(os.environ, {"HERMES_HOME": str(profile_home)}):
-                path = trail.trail_db_path()
-                self.assertEqual(path, home / "plugin-data" / "factonio" / "trail.db")
-                trail.log_decision("probe", workstream="t1")
-            self.assertTrue(path.is_file())
-
-            with contextlib.closing(trail._connect()) as conn:
-                self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
-                self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
-                self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-                meta = dict(conn.execute("SELECT key, value FROM schema_meta").fetchall())
-                self.assertEqual(meta["schema_version"], "6")
-                cols = [r[1] for r in conn.execute("PRAGMA table_info(decisions)").fetchall()]
-                self.assertEqual(
-                    cols,
-                    ["id", "ts", "workstream", "repo_slug", "phase", "card_id", "actor", "decision", "why",
-                     "evidence_json", "result", "supersedes_id"],
-                )
-                triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-                self.assertEqual(triggers, {
-                    "trg_decisions_no_update", "trg_decisions_no_delete",
-                    "trg_metric_snapshots_no_update", "trg_metric_snapshots_no_delete",
-                    "trg_decision_idempotency_no_update", "trg_decision_idempotency_no_delete",
-                    "trg_retry_continuations_pinned", "trg_retry_continuations_no_delete",
-                })
-                indexed = set()
-                for (idx,) in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='decisions' AND sql IS NOT NULL"
-                ):
-                    indexed.add(tuple(r[2] for r in conn.execute(f"PRAGMA index_info({idx})")))
-                self.assertTrue(
-                    {("workstream", "ts"), ("repo_slug", "ts"), ("card_id",), ("supersedes_id",)} <= indexed, indexed
-                )
-
     def test_rows_are_immutable_and_corrections_supersede(self):
         from factonio import trail
 
         with isolated_hermes_home(stores=True):
             first = trail.log_decision(
-                "choose_store", workstream="t1", phase="define", why="kanban.db is fenced", evidence={"pr_number": 3}
+                "choose_store", workstream="t1", phase="define", actor="orchestrator", why="kanban.db is fenced", evidence={"pr_number": 3}
             )
-            self.assertRegex(first["id"], r"^d_[0-9a-f]{12}$")
+            self.assertRegex(first["id"], r"^e_[0-9a-f]{12}$")
             self.assertRegex(first["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$")
             self.assertEqual(first["actor"], "orchestrator")
             self.assertEqual(first["evidence"], {"pr_number": 3})
             self.assertEqual((first["superseded_by"], first["is_superseded"]), ([], False))
 
-            with contextlib.closing(sqlite3.connect(str(trail.trail_db_path()), isolation_level=None)) as raw:
-                with self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
-                    raw.execute("UPDATE decisions SET why = 'rewritten' WHERE id = ?", (first["id"],))
-                with self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
-                    raw.execute("DELETE FROM decisions WHERE id = ?", (first["id"],))
-                raw.execute("PRAGMA foreign_keys=ON")
-                with self.assertRaises(sqlite3.IntegrityError):
-                    raw.execute(
-                        "INSERT INTO decisions(id, ts, decision, supersedes_id) VALUES ('d_x', 'now', 'x', 'd_missing')"
-                    )
+            with contextlib.closing(sqlite3.connect(str(ledger.ledger_path()), isolation_level=None)) as raw:
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "Cannot (edit|delete) an event"):
+                    raw.execute("UPDATE events SET data = '{}' WHERE id = ?", (first["id"],))
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "Cannot (edit|delete) an event"):
+                    raw.execute("DELETE FROM events WHERE id = ?", (first["id"],))
+            with self.assertRaises(ValueError):
+                ledger.append("t1", lambda _: [ledger.New("note.recorded", "worker", {"text": "x"}, cause=ledger.new_id())])
 
             with self.assertRaisesRegex(ValueError, "does not reference"):
                 trail.log_decision("fix", supersedes_id="d_000000000000")
@@ -169,11 +129,10 @@ class TestTrailStore(unittest.TestCase):
         with isolated_hermes_home(fresh=True) as home:
             self.assertEqual(trail.query_decisions(), [])
             self.assertEqual(trail.summarize_trail()["total"], 0)
-            self.assertFalse(trail.trail_db_path().exists(), "reads must not create trail.db")
+            self.assertFalse(ledger.ledger_path().exists(), "reads must not create the ledger")
 
             _register_repo(home)
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
-            trail.log_decision("a", workstream="t1", repo_slug="acme/sample", phase="define", card_id="t_1")
+            trail.log_decision("a", actor="orchestrator", workstream="t1", repo_slug="acme/sample", phase="define", card_id="t_1")
             trail.log_decision("b", workstream="t1", repo_slug="acme-sample", phase="implement", card_id="t_2",
                                actor="worker", evidence={"head_sha": "abc"}, result="spawned")
             trail.log_decision("c|pipe", workstream="t2", repo_slug="other", phase="implement", why="line1\nline2")
@@ -195,11 +154,11 @@ class TestTrailStore(unittest.TestCase):
 
             rows = trail.query_decisions()
             text = trail.render_trail_text(rows)
-            self.assertIn("worker: b -> spawned", text)
+            self.assertIn("worker: B -> spawned", text)
             self.assertIn("evidence: head_sha=abc", text)
             md = trail.render_trail_markdown(rows)
             self.assertTrue(md.startswith("## Decision Trail"))
-            self.assertIn("c\\|pipe", md)
+            self.assertIn("C\\|pipe", md)
             self.assertIn("line1 line2", md)
             self.assertEqual(len([ln for ln in md.splitlines() if ln.startswith("| ")]), 4)
             self.assertIn("No decisions", trail.render_trail_text([]))
@@ -213,12 +172,13 @@ from factonio import trail
 db, go, tag = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 while not go.exists():
     time.sleep(0.001)
-trail._connect(db_path=db, create=True).close()  # every first writer races the one create-capable open
+from factonio.ledger import store
+store.ledger_path = lambda: db
 if tag.endswith("a"):
-    ok = trail.record_transition("auto:" + tag, workstream="mp", db_path=db) is not None
+    ok = trail.record_transition("auto:" + tag, workstream="mp") is not None
 else:
     try:
-        trail.log_decision("explicit:" + tag, workstream="mp", db_path=db)
+        trail.log_decision("explicit:" + tag, workstream="mp")
         ok = True
     except Exception as exc:
         print(repr(exc), file=sys.stderr)
@@ -228,8 +188,7 @@ sys.exit(0 if ok else 3)
 
 
 class TestConcurrentColdStart(unittest.TestCase):
-    """First writers racing on a brand-new trail.db must never lose a decision: each initializes it through the one
-    create-capable open (Trail writers themselves append only to an existing store), then appends."""
+    """The first writers racing on a new ledger must never lose a decision."""
 
     STORES = 12
     WRITERS = 12
@@ -243,18 +202,19 @@ class TestConcurrentColdStart(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             failures: list[str] = []
             fail_lock = threading.Lock()
-            stores = [home / f"cold-{i}" / "trail.db" for i in range(self.STORES * self.ROUNDS)]
+            stores = [home / f"cold-{i}" / "ledger.db" for i in range(self.STORES * self.ROUNDS)]
+            local = threading.local()
 
             def writer(db: Path, n: int, barrier: threading.Barrier) -> None:
                 barrier.wait()
                 tag = f"{db.parent.name}-{n}"
-                trail._connect(db_path=db, create=True).close()
+                local.path = db
                 if n % 2:
-                    ok = trail.record_transition(f"auto:{tag}", workstream="cold", db_path=db) is not None
+                    ok = trail.record_transition(f"auto:{tag}", workstream="cold") is not None
                     err = "record_transition dropped the decision"
                 else:
                     try:
-                        trail.log_decision(f"explicit:{tag}", workstream="cold", db_path=db)
+                        trail.log_decision(f"explicit:{tag}", workstream="cold")
                         ok, err = True, ""
                     except Exception as exc:  # collected and asserted below
                         ok, err = False, repr(exc)
@@ -263,7 +223,7 @@ class TestConcurrentColdStart(unittest.TestCase):
                         failures.append(f"{tag}: {err}")
 
             total = 0
-            with warnings.catch_warnings(record=True) as caught:
+            with warnings.catch_warnings(record=True) as caught, mock.patch("factonio.ledger.store.ledger_path", lambda: local.path):
                 warnings.simplefilter("always", ResourceWarning)
                 for r in range(self.ROUNDS):
                     batch = stores[r * self.STORES : (r + 1) * self.STORES]
@@ -282,7 +242,8 @@ class TestConcurrentColdStart(unittest.TestCase):
 
             self.assertEqual(failures, [], f"{len(failures)}/{total} cold-start writes failed")
             for db in stores:
-                rows = trail.query_decisions(db_path=db, limit=1000)
+                with mock.patch("factonio.ledger.store.ledger_path", return_value=db):
+                    rows = trail.query_decisions(limit=1000)
                 self.assertEqual(len(rows), self.WRITERS, db)
                 self.assertEqual(len({r["id"] for r in rows}), self.WRITERS, db)
             leaked = [w for w in caught if issubclass(w.category, ResourceWarning)]
@@ -298,7 +259,7 @@ class TestConcurrentColdStart(unittest.TestCase):
             env = dict(os.environ)
             env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
             go = home / "go"
-            stores = [home / f"mp-{i}" / "trail.db" for i in range(4)]
+            stores = [home / f"mp-{i}" / "ledger.db" for i in range(4)]
             procs = []
             for db in stores:
                 for n in range(6):
@@ -315,24 +276,25 @@ class TestConcurrentColdStart(unittest.TestCase):
             failed = [r for r in results if r[0] != 0]
             self.assertEqual(failed, [], f"{len(failed)}/{len(procs)} cross-process cold-start writes failed")
             for db in stores:
-                self.assertEqual(len(trail.query_decisions(db_path=db, limit=1000)), 6, db)
+                with mock.patch("factonio.ledger.store.ledger_path", return_value=db):
+                    self.assertEqual(len(trail.query_decisions(limit=1000)), 6, db)
 
     def test_corrupt_store_fails_fast_without_retry(self):
         import time
 
         from factonio import trail
 
-        with isolated_hermes_home(stores=True) as home:
-            db = home / "bad" / "trail.db"
-            db.parent.mkdir(parents=True)
+        with isolated_hermes_home(stores=True):
+            db = ledger.ledger_path()
+            trail.log_decision("before")
             db.write_bytes(b"this is not a sqlite database" * 64)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", ResourceWarning)
                 started = time.monotonic()
-                with self.assertRaises(sqlite3.DatabaseError):
-                    trail.log_decision("x", db_path=db)
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    trail.log_decision("x")
                 elapsed = time.monotonic() - started
-                self.assertIsNone(trail.record_transition("y", db_path=db))
+                self.assertIsNone(trail.record_transition("y"))
                 gc.collect()
             self.assertLess(elapsed, 1.0)
             leaked = [w for w in caught if issubclass(w.category, ResourceWarning)]
@@ -353,7 +315,6 @@ class TestAutomaticTransitions(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_repo(home)
-            write_spec("acme-sample-i18")
             plain = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=5)
             with connect_closing() as conn:
                 plain_task = kb.get_task(conn, plain["task_id"])
@@ -372,7 +333,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertIn("## Verification Gap Analysis (required)", body)
             self.assertIn("`t_verify9`", body)
             self.assertIn("Architecture -> Types -> Lint/CI check naming the fix -> Behavioral test -> Skill text last", body)
-            self.assertIn("analyzes BOTH independent verification lanes", body)
+            self.assertIn("`gap_analysis` to analyze BOTH independent verification lanes", body)
             self.assertIn("naming a single gate, or CI alone, is not sufficient", body)
             self.assertIn("1. Why Code Check missed the bug", body)
             self.assertIn("2. Why Behavior Check missed the bug", body)
@@ -380,34 +341,41 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertNotIn("Names the gate that should have caught it", body)
             workstream = started["workstream"]
 
+            from tests._repo_fixtures import _complete, _set_repo_field, complete_define, definition
+            _set_repo_field("acme-sample", design_approval="auto")
+            draft = definition(regression="Duplicate delivery.", gap_analysis="Missed race. Tested one delivery.")
+            Path(started["spec_path"]).with_name("definition.json").write_text(json.dumps(draft))
+            complete_define(workstream, started["task_id"])
             design = spawn_design_card("acme/sample", workstream, provider="hermes", parents=[started["task_id"]])
+            (Path(design["design_dir"]) / "DESIGN.md").write_text("# Design\n")
+            _complete(design["task_id"], None)
             impl = spawn_build_card("acme/sample", workstream, "Idempotency keys", "Dedupe by delivery id")
-            ver = spawn_verification_pair("acme/sample", workstream, 21, impl_card_id=impl["task_id"], head_sha="abc1234def",
-                                          pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
-            spawn_design_card("acme/sample", workstream, provider="off")
-
-            rows = list(reversed(trail.query_decisions(workstream=workstream)))
-            self.assertEqual(
-                [(r["decision"], r["phase"]) for r in rows],
-                [
-                    ("start_workstream", "define"),
-                    ("escaped_regression", "escape"),
-                    ("spawn_design", "design"),
-                    ("spawn_build", "build"),
-                    ("spawn_verify", "verify"),
-                    ("skip_design", "design"),
-                ],
-            )
+            from tests._mechanical_verify import change_base_stub
+            with change_base_stub():
+                ver = spawn_verification_pair("acme/sample", workstream, 21, impl_card_id=impl["task_id"], head_sha="abc1234def" * 4,
+                                              pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
+            rows = list(reversed(trail.trail_payload(workstream=workstream)["decisions"]))
+            self.assertEqual([(r["decision"], r["phase"]) for r in rows], [
+                ("request.accepted", "define"), ("plan.submitted", "define"), ("plan.adopted", "define"),
+                ("observation.recorded", "design"), ("observation.recorded", "design"),
+                ("attempt.started", "build"), ("action.requested", "build"),
+                ("observation.recorded", "build"), ("action.settled", "build"), ("mechanical_verify", "verify"),
+                ("round.opened", "verify"), ("action.requested", "verify"), ("action.settled", "verify")])
             self.assertTrue(all(r["repo_slug"] == "acme-sample" for r in rows))
             self.assertEqual(rows[0]["card_id"], started["task_id"])
-            self.assertEqual(rows[1]["evidence"]["escaped_from"], "t_verify9")
-            self.assertEqual(rows[2]["card_id"], design["task_id"])
-            self.assertEqual(rows[3]["card_id"], impl["task_id"])
-            self.assertEqual(rows[4]["card_id"], impl["task_id"])
-            self.assertEqual(rows[4]["evidence"]["pr_number"], 21)
-            self.assertEqual(rows[4]["evidence"]["verify_code_task_id"], ver["verify_code_task_id"])
-            self.assertEqual(rows[5]["result"], "skipped")
+            self.assertEqual(rows[0]["evidence"]["escaped_from"], "t_verify9")
+            self.assertEqual(rows[3]["card_id"], design["task_id"])
+            self.assertEqual(rows[4]["card_id"], design["task_id"])
+            self.assertEqual(rows[5]["card_id"], impl["task_id"])
+            self.assertEqual(rows[9]["id"], ver["mechanical_verify_decision_id"])
+            self.assertEqual(rows[10]["card_id"], impl["task_id"])
+            self.assertEqual(rows[10]["evidence"]["pr_number"], 21)
+            self.assertEqual(rows[10]["evidence"]["verify_code_task_id"], ver["verify_code_task_id"])
             self.assertEqual(len(trail.query_decisions(workstream=plain["workstream"])), 1)
+            skip = spawn_design_card("acme/sample", workstream, provider="off")
+            row, = trail.query_decisions_by_name("skip_design", workstream=workstream)
+            self.assertTrue(skip["reason"])
+            self.assertEqual((row["result"], row["why"]), ("skipped", skip["reason"]))
 
     def test_a_start_whose_trail_entry_fails_creates_no_card(self):  # #476: the entry precedes the first Card
         from factonio.foundation.vocabulary import StateUnknown
@@ -415,7 +383,7 @@ class TestAutomaticTransitions(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_repo(home)
-            with mock.patch("factonio.trail.log_decision_once", side_effect=sqlite3.OperationalError("disk I/O error")):
+            with mock.patch("factonio.ledger.append", side_effect=ledger.LedgerUnavailable("disk I/O error")):
                 with self.assertRaisesRegex(StateUnknown, "disk I/O error"):  # a structured refusal, never raw
                     start_workstream("acme/sample", "Never recorded", mode="quick")
             with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
@@ -440,27 +408,30 @@ class TestAutomaticTransitions(unittest.TestCase):
             with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)), auto_policy_gate():
                 tools["factonio_land_change"]["handler"](
                     {"repo": "acme/sample", "change_id": 21, "expected_head_sha": "b" * 40, "workstream": "acme-sample-i18"})
+            from tests._repo_fixtures import seed_review
+            row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream="acme-sample-i18", phase="verify",
+                                     why="review", result="spawned", evidence=dict(pr_number=21, head_sha=head))
+            seed_review("acme-sample-i18", dict(code="t_c", behavior="t_b"), repository="acme/sample", change=21,
+                        round_id=row["id"], head=head, verdicts=dict(code="pass", behavior="pass"))
             with mock.patch("factonio.repos._run_gh", _FakeGh(green)), auto_policy_gate():
                 with mock.patch.dict(os.environ, {"HERMES_TENANT": "acme-sample-i18"}):
                     tools["factonio_land_change"]["handler"]({"repo": "acme/sample", "change_id": 21,
                                                            "expected_head_sha": head, "card_id": "t_w"})
 
-            rows = list(reversed(trail.query_decisions(workstream="acme-sample-i18")))
+            rows = trail.query_decisions_in_append_order(("change_gate", "land_change"), workstream="acme-sample-i18")
             self.assertEqual([(r["decision"], r["phase"], r["result"]) for r in rows], [
-                ("change_gate", "gate", "blocked"),
                 ("land_change", "merge", "refused"),
                 ("land_change", "merge", "merged"),
             ])
-            gate_row = rows[0]
-            self.assertEqual(gate_row["repo_slug"], "acme-sample")
-            self.assertEqual(gate_row["card_id"], "t_impl")
-            self.assertIn("CI check failed", gate_row["why"])
-            self.assertEqual(
-                (gate_row["evidence"]["checks_failed"], gate_row["evidence"]["blocker_category"]), (1, "ci_failed")
-            )
-            self.assertIn("HEAD mismatch", rows[1]["why"])
-            self.assertEqual(rows[1]["evidence"]["expected_head_sha"], "b" * 40)
-            self.assertEqual((rows[2]["actor"], rows[2]["card_id"]), ("orchestrator", "t_w"))
+            from factonio import ledger
+            [gate] = [e.data for e in ledger.read("repo:acme-sample") if e.type == "observation.recorded" and e.data["kind"] == "gate"]
+            self.assertEqual((gate["repo"], gate["workstream"], gate["result"]), ("acme-sample", "acme-sample-i18", "blocked"))
+            self.assertEqual(gate["card_id"], "t_impl")
+            self.assertIn("CI check failed", gate["why"])
+            self.assertEqual((gate["checks_failed"], gate["blocker_category"]), (1, "ci_failed"))
+            self.assertIn("HEAD mismatch", rows[0]["why"])
+            self.assertEqual(rows[0]["evidence"]["expected_head_sha"], "b" * 40)
+            self.assertEqual((rows[1]["actor"], rows[1]["card_id"]), ("system", "t_w"))
 
 
 def _gh_pr_fixture(*, head_sha: str, passed: list[str], failed: list[str]) -> dict[str, Any]:
@@ -527,7 +498,7 @@ class TestLogDecisionTool(unittest.TestCase):
 
             second = json.loads(handler({
                 "decision": "attack_the_premise", "why": "Probe was run on the wrong base",
-                "supersedes_id": row["id"], "evidence": json.dumps({"base": "main"}),
+                "workstream": "t1", "supersedes_id": row["id"], "evidence": json.dumps({"base": "main"}),
             }))
             self.assertTrue(second["ok"], second)
             self.assertEqual(second["decision"]["evidence"], {"base": "main"})
@@ -539,7 +510,7 @@ class TestLogDecisionTool(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HERMES_TENANT": "t-env", "HERMES_KANBAN_TASK": "t_card"}):
                 env_row = json.loads(handler({"decision": "countersign", "why": "both verdicts pass"}))["decision"]
             self.assertEqual((env_row["workstream"], env_row["card_id"], env_row["actor"]), ("t-env", "t_card", "worker"))
-            self.assertTrue(next(r for r in trail.query_decisions(workstream="t1"))["is_superseded"])
+            self.assertTrue(trail.get_decision(row["id"])["is_superseded"])
 
 
 class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
@@ -547,20 +518,22 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
         from factonio import trail
 
         self.assertEqual(trail.RESERVED_SYSTEM_DECISIONS, frozenset({
-            "deterministic_verify", "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel", "pause_workstream",
+            "decision.asked", "decision.withdrawn", "decision.made", "observation.recorded", "harness_approval",
+            "action.requested", "action.settled", "request.accepted", "plan.submitted", "plan.adopted", "attempt.started",
+            "attempt.reported", "round.opened", "check.reported", "note.recorded",
+            "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel", "pause_workstream",
             "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "rebase_change", "close_change",
             "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "intervention_request", "blocker_recheck",
             "close_workstream", "archive_workstream", "start_workstream", "resume_workstream", "escaped_regression", "spawn_implement",
-            "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
+            "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena",
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
-            "skill_eval", "countersign_rejection", "countersign_specialist", "update_specialist_policy", "journey_contract_acceptance", "role_drift", "retry_limit_decision", "promise_approval", "spawn_assessment",
-            "spawn_amendment", "spawn_revision", "workstream_board", "integration_binding", "integration_sighting", "integration_lookup", "publish_intent",
-            "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", "plan_decision",
-            "merge_only_request", "merge_only_choice", "rerun_specialist", "specialist_result",
-            "dismiss_rejection", "undo_rejection_dismissal", "worker_answer", "retry_continuation"}))
+            "skill_eval", "update_specialist_policy", "role_drift", "spawn_assessment",
+            "workstream_board",
+            "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation",
+            "merge_only_request"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
-                     "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "countersign_rejection", " Countersign_Specialist ",
-                     " Countersign_Rejection\n", "COUNTERSIGN_REJECTION", " Intervention_Request ", "BLOCKER_RECHECK"):
+                     "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "decision.asked", " Decision.Withdrawn ",
+                     " Decision.Made\n", "DECISION.MADE", " Intervention_Request ", "BLOCKER_RECHECK"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
                 trail.validate_user_decision(name)
         for name in ("pivot", "fork", "merge_countersign", "override", "note", "arena_synthesis", "harness_drift",
@@ -585,8 +558,8 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
         with isolated_hermes_home(stores=True), _no_worker_env():
             handler = _tools()["factonio_log_decision"]["handler"]
             self.assertNotIn("actor", _tools()["factonio_log_decision"]["schema"]["parameters"]["properties"])
-            for args in ({"decision": "Land_Change", "why": "x"}, {"decision": "deterministic_verify", "why": "x"},
-                         {"decision": " Countersign_Rejection ", "why": "x"},
+            for args in ({"decision": "Land_Change", "why": "x"}, {"decision": "mechanical_verify", "why": "x"},
+                         {"decision": " Decision.Made ", "why": "x"},
                          {"decision": "note", "why": "x", "actor": "human"},
                          {"decision": "note", "why": "x", "actor": "orchestrator"}):
                 with self.subTest(args=args):
@@ -623,11 +596,13 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True), _no_worker_env():
-            row = trail.log_decision("note", why="w", repo_slug="acme/holdout-x", phase="holdout/s1.md",
+            with self.assertRaisesRegex(ValueError, "Invalid history name"):
+                trail.log_decision("note", repo_slug="acme/holdout-x")
+            row = trail.log_decision("note", workstream="w", why="w", repo_slug="acme/holdout-x", phase="holdout/s1.md",
                                      reject_reserved=True)
             self.assertEqual((row["repo_slug"], row["phase"]), ("[redacted]", "[redacted]"))
-            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
-                stored = conn.execute("SELECT repo_slug, phase FROM decisions WHERE id = ?", (row["id"],)).fetchone()
+            with contextlib.closing(sqlite3.connect(ledger.ledger_path())) as conn:
+                stored = conn.execute("SELECT json_extract(data, '$.repo'), json_extract(data, '$.phase') FROM events WHERE id = ?", (row["id"],)).fetchone()
             self.assertEqual(stored, ("[redacted]", "[redacted]"))
             clean = trail.log_decision("note", why="w", repo_slug="acme/sample", phase="implement")
             self.assertEqual((clean["repo_slug"], clean["phase"]), ("acme/sample", "implement"))
@@ -684,7 +659,7 @@ class TestTrailCliAndApi(unittest.TestCase):
             code, out = run("trail", "--phase", "verify", "--card", "t_abc123", "--markdown")
             self.assertEqual(code, 0)
             self.assertIn("## Decision Trail", out)
-            self.assertIn("~~spawn_verify~~", out)
+            self.assertIn("~~Spawn verify~~", out)
             self.assertIn(f"supersedes {first['id']}", out)
 
             for argv in (("trail", "--repo", "acme-api", "--limit", "2", "--json"), ("--json", "trail", "--repo", "acme-api", "--limit", "2")):
@@ -715,8 +690,9 @@ class TestTrailCliAndApi(unittest.TestCase):
             self.assertFalse(trail.get_decision(correction["id"])["is_superseded"])
             self.assertIsNone(trail.get_decision("d_missing"))
             self.assertIsNone(trail.get_decision(""))
-            other_db = home / "other-trail.db"
-            self.assertIsNone(trail.get_decision(first["id"], db_path=other_db))
+            other_db = home / "other-ledger.db"
+            with mock.patch("factonio.ledger.store.ledger_path", return_value=other_db):
+                self.assertIsNone(trail.get_decision(first["id"]))
             self.assertFalse(other_db.exists())
 
             resp = client.get(f"/api/plugins/factonio/trail/{first['id']}")
@@ -726,41 +702,42 @@ class TestTrailCliAndApi(unittest.TestCase):
             self.assertEqual(api_row, row)
             self.assertEqual(
                 list(api_row),
-                ["id", "ts", "workstream", "repo_slug", "phase", "card_id", "actor", "decision", "why", "evidence",
-                 "result", "supersedes_id", "superseded_by", "is_superseded"],
+                ["decision", "phase", "card_id", "repo_slug", "why", "label", "evidence", "result", "type", "id", "ts",
+                 "seq", "actor", "workstream", "supersedes_id", "superseded_by", "is_superseded"],
             )
             missing = client.get("/api/plugins/factonio/trail/d_missing")
             self.assertEqual(missing.status_code, 404)
             self.assertIn("d_missing", missing.json()["detail"])
-            # The list route and its exact filters contract are untouched by the single-row route.
-            listing = client.get("/api/plugins/factonio/trail").json()
-            self.assertEqual(set(listing), {"decisions", "summary", "filters", "workstream_names"})
-            self.assertEqual(listing["workstream_names"], {})
-            self.assertEqual(listing["filters"], {"workstream": None, "repo": None, "phase": None, "card_id": None, "limit": 100})
+            from tests._landing import landing
+            receipt = landing(workstream="ws-a", evidence={"change_id": 42})
+            listed = trail.query_decisions(workstream="ws-a", phase="merge")
+            detail = client.get(f"/api/plugins/factonio/trail/{receipt['id']}")
+            self.assertEqual(detail.status_code, 200)
+            self.assertEqual(detail.json()["decision"], next(row for row in listed if row["id"] == receipt["id"]))
 
     def test_trail_api_contract_and_metrics_summary(self):
-        with isolated_hermes_home(stores=True):
+        from factonio import trail
+        from factonio.metrics import compute_metrics
+
+        with isolated_hermes_home(stores=True) as home:
             client = _api_client("factonio_test_plugin_api_trail")
-            empty = client.get("/api/plugins/factonio/trail").json()
+            empty = trail.trail_payload()
             self.assertEqual(empty["decisions"], [])
             self.assertEqual(empty["filters"], {"workstream": None, "repo": None, "phase": None, "card_id": None, "limit": 100})
             self.assertEqual(empty["summary"]["total"], 0)
-            m_empty = client.get("/api/plugins/factonio/metrics").json()
+            m_empty = compute_metrics(home / "kanban.db")
             self.assertEqual(
                 m_empty["trail"],
                 {"decision_count": 0, "active_count": 0, "superseded_count": 0, "by_workstream": {}, "by_phase": {}},
             )
 
             first = self._seed()
-            resp = client.get("/api/plugins/factonio/trail", params={"workstream": "acme-api-i42", "phase": "verify"})
-            self.assertEqual(resp.status_code, 200)
-            body = resp.json()
-            self.assertEqual(set(body), {"decisions", "summary", "filters", "workstream_names"})
+            body = trail.trail_payload(workstream="acme-api-i42", phase="verify")
             row = next(d for d in body["decisions"] if d["id"] == first["id"])
             self.assertEqual(
                 list(row),
-                ["id", "ts", "workstream", "repo_slug", "phase", "card_id", "actor", "decision", "why", "evidence",
-                 "result", "supersedes_id", "superseded_by", "is_superseded"],
+                ["decision", "phase", "card_id", "repo_slug", "why", "label", "evidence", "result", "type", "id", "ts",
+                 "seq", "actor", "workstream", "supersedes_id", "superseded_by", "is_superseded"],
             )
             self.assertEqual(row["evidence"], {"head_sha": "abc1234", "pr_number": 42})
             self.assertTrue(row["is_superseded"])
@@ -768,16 +745,16 @@ class TestTrailCliAndApi(unittest.TestCase):
             self.assertEqual(
                 {k: body["summary"][k] for k in ("total", "active", "superseded", "by_phase", "by_actor", "by_workstream")},
                 {"total": 2, "active": 1, "superseded": 1, "by_phase": {"verify": 2},
-                 "by_actor": {"orchestrator": 2}, "by_workstream": {"acme-api-i42": 2}},
+                 "by_actor": {"worker": 2}, "by_workstream": {"acme-api-i42": 2}},
             )
             self.assertTrue(body["summary"]["latest_ts"].endswith("Z"))
             self.assertEqual(body["filters"]["phase"], "verify")
 
-            by_card = client.get("/api/plugins/factonio/trail?card_id=t_abc123&limit=1").json()
+            by_card = trail.trail_payload(card_id="t_abc123", limit=1)
             self.assertEqual((len(by_card["decisions"]), by_card["summary"]["total"]), (1, 2))
-            self.assertEqual(client.get("/api/plugins/factonio/trail?limit=0").status_code, 422)
+            self.assertEqual(client.get("/api/plugins/factonio/v2/trail?limit=0").status_code, 422)
 
-            metrics = client.get("/api/plugins/factonio/metrics?range=30d").json()
+            metrics = compute_metrics(home / "kanban.db", range_key="30d")
             for key in ("range", "workstream", "totals", "phases", "verification", "rework", "escapes"):
                 self.assertIn(key, metrics)
             self.assertEqual(
@@ -786,17 +763,18 @@ class TestTrailCliAndApi(unittest.TestCase):
                  "by_workstream": {"acme-api-i42": 3, "other-i1": 1},
                  "by_phase": {"define": 1, "gate": 1, "verify": 2}},
             )
-            scoped = client.get("/api/plugins/factonio/metrics?workstream=other-i1").json()["trail"]
+            scoped = compute_metrics(home / "kanban.db", workstream="other-i1")["trail"]
             self.assertEqual((scoped["decision_count"], scoped["by_workstream"]), (1, {"other-i1": 1}))
-            cards = client.get("/api/plugins/factonio/cards").json()
+            from factonio.metrics import thread_cards
+            cards = thread_cards(home / "kanban.db")
             self.assertEqual(set(cards), {"cards", "counts", "workstreams", "arenas"})
 
-    def test_unreadable_trail_db_does_not_break_metrics(self):
-        from factonio import trail
+    def test_unreadable_archived_trail_db_does_not_break_metrics(self):
+        from factonio import ledger
         from factonio.metrics import compute_metrics
 
         with isolated_hermes_home(stores=True) as home:
-            path = trail.trail_db_path()
+            path = ledger.ledger_path().parent / "switch-e_000000000001" / "trail.db"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"this is not a sqlite database" * 64)
             with warnings.catch_warnings(record=True) as caught:
@@ -827,9 +805,10 @@ class TestTrailAudit(unittest.TestCase):
             self.assertTrue(audit["ok"] and audit["clean"])
             self.assertEqual((audit["inspected"], audit["active_inspected"], audit["findings"]), (0, 0, []))
             self.assertEqual(audit["counts"], {k: 0 for k in trail.AUDIT_FINDING_KINDS})
-            self.assertFalse(trail.trail_db_path().exists())
-            other = home / "elsewhere" / "trail.db"
-            self.assertTrue(trail.audit_trail_evidence(db_path=other)["clean"])
+            self.assertFalse(ledger.ledger_path().exists())
+            other = home / "elsewhere" / "ledger.db"
+            with mock.patch("factonio.ledger.store.ledger_path", return_value=other):
+                self.assertTrue(trail.audit_trail_evidence()["clean"])
             self.assertFalse(other.parent.exists())
 
     def test_existing_non_file_store_fails_closed_api_and_cli(self):
@@ -846,15 +825,14 @@ class TestTrailAudit(unittest.TestCase):
 
         for label, make in (("directory", make_dir), ("dangling symlink", make_dangling)):
             with self.subTest(label), isolated_hermes_home(fresh=True):
-                db = trail.trail_db_path()
+                db = ledger.ledger_path()
                 make(db)
                 audit = trail.audit_trail_evidence()
                 self.assertFalse(audit["ok"], audit)
                 self.assertFalse(audit["clean"], audit)
                 self.assertEqual(set(audit), self.KEYS | {"error"})
-                self.assertIn("trail.db unreadable", audit["error"])
-                self.assertEqual(audit["findings"], [])
-                self.assertFalse(trail.audit_trail_evidence(db_path=db)["clean"])
+                self.assertIn("An event record is damaged.", audit["error"])
+                self.assertEqual(audit["findings"], [dict(kind="damaged_record", decision_id=None, message=audit["error"])])
 
                 code, out = run("trail", "--audit", "--json")
                 self.assertEqual(code, 1, out)
@@ -871,17 +849,18 @@ class TestTrailAudit(unittest.TestCase):
             self.assertEqual(code, 0, out)
             data = json.loads(out)
             self.assertTrue(data["ok"] and data["clean"])
-            self.assertFalse(os.path.lexists(trail.trail_db_path()))
+            self.assertFalse(os.path.lexists(ledger.ledger_path()))
 
         with isolated_hermes_home() as home:
             trail.log_decision("spawn_verify", workstream="w", phase="verify", card_id="t_v", why="PR opened",
                                evidence={"pr_number": 3}, result="spawned")
-            link = home / "linked" / "trail.db"
+            link = home / "linked" / "ledger.db"
             link.parent.mkdir()
-            link.symlink_to(trail.trail_db_path())
-            audit = trail.audit_trail_evidence(db_path=link)
-            self.assertTrue(audit["ok"] and audit["clean"], audit)
-            self.assertEqual(audit["inspected"], 1)
+            link.symlink_to(ledger.ledger_path())
+            with mock.patch("factonio.ledger.store.ledger_path", return_value=link):
+                audit = trail.audit_trail_evidence()
+            self.assertFalse(audit["ok"] or audit["clean"], audit)
+            self.assertEqual(audit["counts"]["damaged_record"], 1)
 
     def test_each_finding_kind_and_superseded_rows_are_skipped(self):
         from factonio import trail
@@ -919,7 +898,7 @@ class TestTrailAudit(unittest.TestCase):
             self.assertEqual((audit["inspected"], audit["active_inspected"]), (10, 9))
             self.assertEqual(
                 audit["counts"],
-                {"missing_evidence": 2, "weak_evidence": 2, "unclosed_escalation": 0, "gate_loosening": 2},
+                {**dict.fromkeys(trail.AUDIT_FINDING_KINDS, 0), "missing_evidence": 2, "weak_evidence": 2, "unclosed_escalation": 0, "gate_loosening": 2},
             )
             self.assertFalse(audit["clean"])
             self.assertTrue(audit["ok"])
@@ -1091,15 +1070,11 @@ class TestTrailAudit(unittest.TestCase):
 
         with isolated_hermes_home(stores=True):
             trail.log_decision("seed", workstream="bulk", phase="define", why="seed", evidence={"files": ["x"]})
-            path = trail.trail_db_path()
+            from factonio import ledger
+            path = ledger.ledger_path()
             total = trail.MAX_LIMIT + 25
-            with contextlib.closing(sqlite3.connect(path)) as conn:
-                conn.executemany(
-                    "INSERT INTO decisions(id, ts, workstream, phase, decision, why, evidence_json)"
-                    " VALUES (?, ?, 'bulk', 'define', 'note', '', '{}')",
-                    [(f"d_bulk{i:07d}", f"2026-01-01T00:00:00.{i:06d}Z") for i in range(total)],
-                )
-                conn.commit()
+            ledger.append("bulk", lambda _: [ledger.New("note.recorded", "orchestrator", dict(code="note", text="", phase="define"))
+                                               for _ in range(total)])
             before = hashlib.sha256(path.read_bytes()).hexdigest()
             audit = trail.audit_trail_evidence(workstream="bulk")
             self.assertEqual(audit["inspected"], total + 1)
@@ -1128,7 +1103,7 @@ class TestTrailAudit(unittest.TestCase):
                                           (legacy_ready, "All stacked PRs clear every merge gate tier", "ready")):
                 trail.log_decision("change_gate", workstream="legacy", repo_slug="acme-sample", phase="gate",
                                    why=why, evidence=evidence, result=result)
-            path = trail.trail_db_path()
+            path = ledger.ledger_path()
             before = hashlib.sha256(path.read_bytes()).hexdigest()
             rows = trail.query_decisions(workstream="legacy")[1:]
             self.assertEqual([r["evidence"] for r in rows], [legacy_stack, legacy_single], "raw provenance as stored")
@@ -1146,7 +1121,7 @@ class TestTrailAudit(unittest.TestCase):
             self.assertIsNone(resolve_highest_blocker_category(legacy_ready))
             self.assertEqual(resolve_blocker_category(rows[0]["evidence"]["ceiling"]), "human_approval")
             self.assertEqual(rows, snapshot, "resolvers never mutate evidence")
-            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before, "reads never mutate trail.db")
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before, "reads never mutate ledger.db")
 
     def test_blocker_category_resolvers_cover_canonical_legacy_and_unknown(self):
         from factonio.repos.pr_gate import BLOCKER_CATEGORIES, resolve_blocker_category, resolve_highest_blocker_category
@@ -1186,13 +1161,13 @@ class TestTrailAudit(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True):
-            path = trail.trail_db_path()
+            path = ledger.ledger_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"this is not a sqlite database" * 64)
             audit = trail.audit_trail_evidence()
             self.assertFalse(audit["ok"])
             self.assertFalse(audit["clean"])
-            self.assertIn("trail.db unreadable", audit["error"])
+            self.assertIn("An event record is damaged.", audit["error"])
             self.assertIn("ERROR", trail.render_trail_audit_text(audit))
             self.assertIn("**Error:**", trail.render_trail_audit_markdown(audit))
 
@@ -1247,7 +1222,7 @@ class TestTrailAudit(unittest.TestCase):
                 self.assertEqual(data["filters"]["card_id"], "t_bad")
                 self.assertEqual(
                     data["counts"],
-                    {"missing_evidence": 1, "weak_evidence": 1, "unclosed_escalation": 1, "gate_loosening": 0},
+                    {**dict.fromkeys(trail.AUDIT_FINDING_KINDS, 0), "missing_evidence": 1, "weak_evidence": 1, "unclosed_escalation": 1, "gate_loosening": 0},
                 )
 
             code, out = run("trail", "--audit", "--markdown", "--workstream", "bad")
@@ -1261,7 +1236,7 @@ class TestRetroAndSkills(unittest.TestCase):
         from factonio import RETRO_BLUEPRINT_PROMPT as prompt
 
         self.assertIn("factonio_status", prompt)
-        self.assertIn("trail.db", prompt)
+        self.assertIn("append-only Decision Trail", prompt)
         self.assertIn("hermes factonio trail --json", prompt)
         self.assertIn(">= 2 occurrences", prompt)
         self.assertIn(
@@ -1274,11 +1249,10 @@ class TestRetroAndSkills(unittest.TestCase):
 
     def test_skills_document_gap_analysis_and_ketchup_handoffs(self):
         define = (PLUGIN_ROOT / "skills" / "define" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("### 3b. Verification Gap Analysis", define)
-        self.assertIn("`## Verification Gap Analysis`", define)
-        self.assertIn("analyzes **both** independent Verify lanes", define)
-        self.assertIn("**Why Code Check missed the bug:**", define)
-        self.assertIn("**Why Behavior Check missed the bug:**", define)
+        gap = next(line for line in define.splitlines() if "`gap_analysis`" in line)
+        for field in ("Escaped from:", "why Code Check missed", "why Behavior Check missed",
+                      "hermes factonio trail --card <card> --markdown", "`factonio_log_decision`", "`escape`"):
+            self.assertIn(field, gap)
         self.assertNotIn("Names the gate that should have caught the regression", define)
         orch = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("## Human Handoffs (Ketchup)", orch)
@@ -1352,12 +1326,12 @@ class TestCrossVendorWarning(unittest.TestCase):
 
 
 class TestIsoFormatting(unittest.TestCase):
-    """`_iso` pads years to 4 digits on every Python/platform (strftime("%Y") does not)."""
+    """Trail timestamps pad years to 4 digits on every Python/platform (strftime("%Y") does not)."""
 
     def test_iso_pads_sub_1000_years_and_converts_offsets(self):
         from datetime import datetime, timedelta, timezone
 
-        from factonio import trail
+        from factonio.trail.live_progress import iso_utc
 
         cases = [
             (datetime(1, 1, 1, 5, 30, 0, 123, tzinfo=timezone(timedelta(hours=2))), "0001-01-01T03:30:00.000123Z"),
@@ -1366,23 +1340,23 @@ class TestIsoFormatting(unittest.TestCase):
             (datetime(2026, 11, 26, 23, 30, tzinfo=timezone(timedelta(hours=-5))), "2026-11-27T04:30:00.000000Z"),
         ]
         for dt, expected in cases:
-            self.assertEqual(trail._iso(dt), expected)
-            self.assertEqual(trail.resolve_since(expected), expected)
+            self.assertEqual(iso_utc(dt), expected)
+            self.assertEqual(resolve_since(expected), expected)
 
     def test_resolve_since_normalizes_sub_1000_year_inputs(self):
-        from factonio import trail
 
-        self.assertEqual(trail.resolve_since("0042-07-04T14:34:56.000789+02:00"), "0042-07-04T12:34:56.000789Z")
-        self.assertEqual(trail.resolve_since("0999-12-31"), "0999-12-31T00:00:00.000000Z")
+        self.assertEqual(resolve_since("0042-07-04T14:34:56.000789+02:00"), "0042-07-04T12:34:56.000789Z")
+        self.assertEqual(resolve_since("0999-12-31"), "0999-12-31T00:00:00.000000Z")
 
     def test_now_iso_is_4_digit_utc_microseconds(self):
         import re
 
         from factonio import trail
 
-        stamp = trail._now_iso()
+        with isolated_hermes_home():
+            stamp = trail.log_decision("note", why="timestamp")["ts"]
         self.assertRegex(stamp, re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$"))
-        self.assertEqual(trail._iso(trail._parse_iso(stamp)), stamp)
+        self.assertEqual(resolve_since(stamp), stamp)
 
 
 def _trail_api(name: str):
@@ -1402,7 +1376,7 @@ _LEGACY_FILTERS = {"workstream": None, "repo": None, "phase": None, "card_id": N
 
 
 class TestTrailSignalFilters(unittest.TestCase):
-    """Additive read-only `GET /trail` filters: actor, q, signal, include_superseded."""
+    """Additive read-only Decision Trail filters: actor, q, signal, include_superseded."""
 
     def _seed(self) -> dict[str, dict[str, Any]]:
         from factonio import trail
@@ -1430,57 +1404,50 @@ class TestTrailSignalFilters(unittest.TestCase):
         return rows
 
     def test_legacy_filters_shape_and_read_only_store(self):
-        from factonio import trail
 
         with isolated_hermes_home(fresh=True):
-            client = _trail_api("factonio_test_trail_filters_legacy")
-            path = trail.trail_db_path()
-            empty = client.get("/api/plugins/factonio/trail")
-            self.assertEqual(empty.status_code, 200, empty.text)
-            self.assertEqual(empty.json()["filters"], _LEGACY_FILTERS)
-            self.assertFalse(path.exists(), "GET /trail must never create trail.db")
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
+            from factonio import trail
+            path = ledger.ledger_path()
+            self.assertEqual(trail.trail_payload()["filters"], _LEGACY_FILTERS)
+            self.assertFalse(path.exists(), "Listing history must never create ledger.db")
             self._seed()
             before = (path.read_bytes(), path.stat().st_mtime_ns)
-            listing = client.get("/api/plugins/factonio/trail").json()
+            listing = trail.trail_payload()
             self.assertEqual(listing["filters"], _LEGACY_FILTERS)
             self.assertEqual(len(listing["decisions"]), 10)
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
-            explicit = client.get("/api/plugins/factonio/trail?signal=all&include_superseded=true").json()
+            explicit = trail.trail_payload(signal="all", include_superseded=True)
             self.assertEqual(explicit["filters"], {**_LEGACY_FILTERS, "signal": "all", "include_superseded": True})
             self.assertEqual(len(explicit["decisions"]), 10)
 
     def test_actor_signal_superseded_and_attention(self):
         with isolated_hermes_home(stores=True):
             rows = self._seed()
-            client = _trail_api("factonio_test_trail_filters_signal")
-            base = "/api/plugins/factonio/trail"
+            from factonio import trail
 
-            def ids(query: str) -> set[str]:
-                r = client.get(f"{base}?{query}")
-                self.assertEqual(r.status_code, 200, r.text)
-                return {d["id"] for d in r.json()["decisions"]}
+            def ids(**filters: Any) -> set[str]:
+                return {d["id"] for d in trail.query_decisions(**filters)}
 
-            self.assertEqual(ids("actor=human"), {rows["human_gate"]["id"]})
-            key = ids("signal=key")
+            self.assertEqual(ids(actor="human"), {rows["human_gate"]["id"]})
+            key = ids(signal="key")
             self.assertNotIn(rows["tick1"]["id"], key)
             self.assertNotIn(rows["tick2"]["id"], key)
             for name in ("human_gate", "gate_err", "spawn", "orig", "fix", "escape"):
                 self.assertIn(rows[name]["id"], key, name)
-            active = ids("include_superseded=false")
+            active = ids(include_superseded=False)
             self.assertNotIn(rows["orig"]["id"], active)
             self.assertIn(rows["fix"]["id"], active)
-            attention = ids("signal=attention")
+            attention = ids(signal="attention")
             self.assertIn(rows["escape"]["id"], attention)
             self.assertIn(rows["gate_err"]["id"], attention)
             self.assertIn(rows["blank"]["id"], attention, "missing_evidence audit finding")
             self.assertNotIn(rows["tick1"]["id"], attention)
             self.assertNotIn(rows["orig"]["id"], attention)
-            summary = client.get(f"{base}?signal=key").json()["summary"]
+            summary = trail.summarize_trail(signal="key")
             self.assertEqual(summary["total"], len(key))
-            for bad in ("signal=keys", "signal=", "include_superseded=maybe", f"q={'x' * 201}"):
-                with self.subTest(bad=bad):
-                    self.assertEqual(client.get(f"{base}?{bad}").status_code, 422)
+            for bad in (dict(signal="keys"), dict(signal=""), dict(include_superseded="maybe"), dict(q="x" * 201)):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    trail.trail_payload(**bad)
 
     def test_keyword_search_is_parameterized_and_barrier_safe(self):
         from factonio import trail
@@ -1488,14 +1455,11 @@ class TestTrailSignalFilters(unittest.TestCase):
         with isolated_hermes_home(stores=True):
             rows = self._seed()
             pct = trail.log_decision("note", workstream="w", phase="define", why="coverage at 100% now", evidence={"k": "v"})
-            client = _trail_api("factonio_test_trail_filters_q")
-            base = "/api/plugins/factonio/trail"
 
             def search(q: str) -> list[str]:
-                r = client.get(base, params={"q": q})
-                self.assertEqual(r.status_code, 200, r.text)
-                self.assertEqual(r.json()["filters"]["q"], q)
-                return [d["id"] for d in r.json()["decisions"]]
+                body = trail.trail_payload(q=q)
+                self.assertEqual(body["filters"]["q"], q)
+                return [d["id"] for d in body["decisions"]]
 
             self.assertEqual(search("WEBHOOK retry"), [rows["spawn"]["id"]])
             self.assertEqual(search("t_v1"), [rows["spawn"]["id"]])
@@ -1507,11 +1471,10 @@ class TestTrailSignalFilters(unittest.TestCase):
             # Barrier oracle guard: no search can reveal which row held redacted holdout text.
             for probe in ("holdout", "HOLD-OUT/", "scenario-9", "hold\u200bout"):
                 with self.subTest(probe=probe):
-                    r = client.get(base, params={"q": probe})
-                    self.assertEqual(r.status_code, 200)
-                    self.assertEqual(r.json()["decisions"], [])
-                    self.assertEqual(r.json()["summary"]["total"], 0)
-                    self.assertNotIn("holdout", r.text.lower())
+                    body = trail.trail_payload(q=probe)
+                    self.assertEqual(body["decisions"], [])
+                    self.assertEqual(body["summary"]["total"], 0)
+                    self.assertNotIn("holdout", json.dumps(body).lower())
             self.assertEqual(search("c1"), [rows["secret"]["id"]], "unredacted evidence stays searchable")
 
     def test_attention_is_not_drowned_by_routine_gate_polls(self):
@@ -1527,13 +1490,12 @@ class TestTrailSignalFilters(unittest.TestCase):
             for i in range(60):
                 trail.log_decision("change_gate", workstream="w", phase="gate", why=f"CI pending {i}",
                                    evidence={"pr_number": 7, "poll": i}, result="blocked")
-            client = _trail_api("factonio_test_trail_attention_drown")
-            body = client.get("/api/plugins/factonio/trail?signal=attention&limit=50").json()
+            body = trail.trail_payload(signal="attention", limit=50)
             got = [d["id"] for d in body["decisions"]]
             self.assertEqual(set(got), {escape["id"], weak["id"], blocked["id"]})
             self.assertEqual(body["summary"]["total"], 3)
             self.assertFalse([d for d in body["decisions"] if d["decision"] == "change_gate"])
-            key = client.get("/api/plugins/factonio/trail?signal=key&limit=50").json()
+            key = trail.trail_payload(signal="key", limit=50)
             self.assertEqual(key["summary"]["total"], 3)
 
     def test_keyword_search_is_unicode_casefolded_on_decoded_evidence(self):
@@ -1546,12 +1508,10 @@ class TestTrailSignalFilters(unittest.TestCase):
                                         evidence={"note": 'alpha"beta', "path": "a\\b", "nested": [{"Stra\u00dfe": True}]})
             trail.log_decision("note", workstream="w", phase="define", why="z", evidence={"holdout_note": "zebra-secret",
                                                                                      "x": "see holdout/s.md quokka"})
-            client = _trail_api("factonio_test_trail_unicode_q")
 
             def search(q: str) -> tuple[set[str], int]:
-                r = client.get("/api/plugins/factonio/trail", params={"q": q})
-                self.assertEqual(r.status_code, 200, r.text)
-                return {d["id"] for d in r.json()["decisions"]}, r.json()["summary"]["total"]
+                body = trail.trail_payload(q=q)
+                return {d["id"] for d in body["decisions"]}, body["summary"]["total"]
 
             self.assertEqual(search("caf\u00e9"), ({upper["id"], cafe["id"]}, 2))
             self.assertEqual(search("CAF\u00c9"), ({upper["id"], cafe["id"]}, 2))
@@ -1570,9 +1530,9 @@ class TestTrailSignalFilters(unittest.TestCase):
             row = trail.log_decision("note", workstream="w", phase="eval", why="score", evidence={"score": float("nan"),
                                                                                               "hi": float("inf")})
             client = _trail_api("factonio_test_trail_filters_nan")
-            r = client.get("/api/plugins/factonio/trail")
+            r = client.get("/api/plugins/factonio/v2/trail")
             self.assertEqual(r.status_code, 200, r.text)
-            self.assertEqual(r.json()["decisions"][0]["evidence"], {"score": None, "hi": None})
+            self.assertEqual(r.json()["items"][0]["evidence"], {"score": None, "hi": None})
             self.assertEqual(client.get(f"/api/plugins/factonio/trail/{row['id']}").status_code, 200)
 
 
@@ -1586,8 +1546,7 @@ class TestTrailAuditApi(unittest.TestCase):
             empty = client.get(base)
             self.assertEqual(empty.status_code, 200, empty.text)
             self.assertEqual((empty.json()["clean"], empty.json()["inspected"]), (True, 0))
-            self.assertFalse(trail.trail_db_path().exists())
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
+            self.assertFalse(ledger.ledger_path().exists())
             bad = trail.log_decision("land_change", workstream="w", phase="merge", why="holdout/s1.md said ok",
                                      evidence={"holdout_files": 3}, result="merged")
             trail.log_decision("note", workstream="other", phase="define", why="", evidence={})
@@ -1600,27 +1559,25 @@ class TestTrailAuditApi(unittest.TestCase):
             self.assertNotIn("holdout", r.text.lower())
 
     def test_audit_unreadable_store_is_503(self):
-        from factonio import trail
 
         with isolated_hermes_home(fresh=True):
             client = _trail_api("factonio_test_trail_audit_503")
-            path = trail.trail_db_path()
+            path = ledger.ledger_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             path.mkdir()
             self.assertEqual(client.get("/api/plugins/factonio/trail/audit").status_code, 503)
             path.rmdir()
             path.write_bytes(b"not a sqlite database" * 100)
-            for url in ("/trail/audit", "/trail", "/trail/d_000000000000"):
+            for url in ("/trail/audit", "/v2/trail", "/trail/d_000000000000"):
                 with self.subTest(url=url):
                     self.assertEqual(client.get(f"/api/plugins/factonio{url}").status_code, 503)
 
 
 class TestHumanDecisionsApi(unittest.TestCase):
     URL = "/api/plugins/factonio/trail/decisions"
-    OK = {"decision": "approve_design", "phase": "design", "why": "Previews match DESIGN.md", "confirmed": True}
+    OK = {"decision": "review_previews", "phase": "design", "why": "Previews match DESIGN.md", "confirmed": True}
 
     def test_validation_is_strict(self):
-        from factonio import trail
 
         with isolated_hermes_home(fresh=True):
             client = _trail_api("factonio_test_human_decisions_validation")
@@ -1647,14 +1604,14 @@ class TestHumanDecisionsApi(unittest.TestCase):
                 {**self.OK, "evidence": "{}"},
                 {**self.OK, "evidence": {"blob": "x" * (17 * 1024)}},
                 {**self.OK, "spawn": True},
-                *({**self.OK, "decision": d} for d in ("land_change", "Spawn_Verify", "DETERMINISTIC_VERIFY", "skill_eval",
-                                                       " Countersign_Rejection ")),
+                *({**self.OK, "decision": d} for d in ("land_change", "Spawn_Verify", "MECHANICAL_VERIFY", "skill_eval",
+                                                       " Decision.Made ", "approve_design", "request_design_revision", "plan_decision")),
             ]
             for payload in bad:
                 with self.subTest(payload=payload):
                     self.assertEqual(client.post(self.URL, json=payload).status_code, 422)
             self.assertEqual(client.post(self.URL, content=b"[1]", headers={"content-type": "application/json"}).status_code, 422)
-            self.assertFalse(trail.trail_db_path().exists(), "rejected requests never write trail.db")
+            self.assertFalse(ledger.ledger_path().exists(), "rejected requests never write the ledger")
             missing = client.post(self.URL, json={**self.OK, "supersedes_id": "d_000000000000"})
             self.assertEqual(missing.status_code, 404, missing.text)
 
@@ -1669,8 +1626,8 @@ class TestHumanDecisionsApi(unittest.TestCase):
             row = first.json()["decision"]
             self.assertTrue(first.json()["ok"])
             self.assertEqual((row["actor"], row["decision"], row["phase"], row["workstream"], row["result"]),
-                             ("human", "approve_design", "design", "ws-1", "approved"))
-            fix = client.post(self.URL, json={"decision": "request_revision", "phase": "design", "confirmed": True,
+                             ("owner", "review_previews", "design", "ws-1", "approved"))
+            fix = client.post(self.URL, json={"decision": "request_revision", "phase": "design", "confirmed": True, "workstream": "ws-1",
                                               "why": "Contrast too low\nsee holdout/a.md", "supersedes_id": row["id"],
                                               "evidence": {"holdout_note": "x", "ok": 1}})
             self.assertEqual(fix.status_code, 201, fix.text)
@@ -1680,15 +1637,14 @@ class TestHumanDecisionsApi(unittest.TestCase):
             stored = trail.get_decision(row["id"])
             self.assertEqual(stored["superseded_by"], [fix.json()["decision"]["id"]])
             self.assertEqual(stored["result"], "approved", "the original row is never mutated")
-            self.assertEqual(trail.get_decision(fix.json()["decision"]["id"])["actor"], "human")
+            self.assertEqual(trail.get_decision(fix.json()["decision"]["id"])["actor"], "owner")
             stored_fix = trail.get_decision(fix.json()["decision"]["id"])
             self.assertEqual((stored_fix["why"], stored_fix["evidence"]), ("[redacted]", {"ok": 1}))  # scrubbed at rest
 
 
 def _decision_count(db: Path) -> tuple[int, int]:
     with contextlib.closing(sqlite3.connect(str(db))) as conn:
-        count = [conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("decisions", "decision_idempotency")]
-    return count[0], count[1]
+        return conn.execute("SELECT COUNT(*), COUNT(key) FROM events WHERE type='note.recorded'").fetchone()
 
 
 class TestDecisionIdempotency(unittest.TestCase):
@@ -1701,16 +1657,15 @@ class TestDecisionIdempotency(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(fresh=True):
-            db = trail.trail_db_path()
+            db = ledger.ledger_path()
             kw = {"workstream": "ws-1", "phase": "build", "why": "w", "actor": "human", "reject_reserved": True}
             for bad in ("", " k", "k\n", "a b", "x" * 129, "holdout-key", "k\x00", "\ud800", 7, b"k"):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     trail.log_decision_idempotent("note", idempotency_key=bad, **kw)
             with self.assertRaises(trail.DecisionNotFoundError):
                 trail.log_decision_idempotent("note", supersedes_id="d_000000000000", idempotency_key="k1", **kw)
-            self.assertFalse(db.exists(), "rejected requests never create trail.db")
+            self.assertEqual(ledger.read("ws-1"), [])
 
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
             row, replayed = trail.log_decision_idempotent("note", evidence={"a": 1, "b": [1, 2]},
                                                           idempotency_key="k1", **kw)
             self.assertFalse(replayed)
@@ -1735,11 +1690,11 @@ class TestDecisionIdempotency(unittest.TestCase):
             plain = trail.log_decision("note", **kw)
             self.assertNotEqual(trail.log_decision("note", **kw)["id"], plain["id"], "no key: every call appends")
             with contextlib.closing(sqlite3.connect(str(db))) as conn:
-                stored = conn.execute("SELECT key_hash, decision_id FROM decision_idempotency ORDER BY created_at").fetchall()
+                stored = conn.execute("SELECT substr(key,6), id FROM events WHERE key IS NOT NULL ORDER BY seq").fetchall()
                 self.assertEqual(stored, [(hashlib.sha256(b"k1").hexdigest(), row["id"]),
                                           (hashlib.sha256(b"k2").hexdigest(), fix["id"])], "only key digests persist")
-                for stmt in ("UPDATE decision_idempotency SET request_hash = ''", "DELETE FROM decision_idempotency"):
-                    with self.subTest(stmt=stmt), self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
+                for stmt in ("UPDATE events SET key = NULL", "DELETE FROM events"):
+                    with self.subTest(stmt=stmt), self.assertRaisesRegex(sqlite3.DatabaseError, "Cannot (edit|delete) an event"):
                         conn.execute(stmt)
 
     def test_concurrent_duplicate_requests_persist_one_row(self):
@@ -1767,14 +1722,13 @@ class TestDecisionIdempotency(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(len({row["id"] for row, _ in results}), 1)
             self.assertEqual(sorted(replayed for _, replayed in results), [False] + [True] * 7)
-            self.assertEqual(_decision_count(trail.trail_db_path()), (2, 1))
+            self.assertEqual(_decision_count(ledger.ledger_path()), (2, 1))
 
     def test_http_header_and_body_keys(self):
-        from factonio import trail
 
         with isolated_hermes_home(fresh=True):
             client = _trail_api("factonio_test_human_decisions_idempotency")
-            db = trail.trail_db_path()
+            db = ledger.ledger_path()
             for headers, body in (([("Idempotency-Key", "a"), ("Idempotency-Key", "a")], {}),
                                   ([("Idempotency-Key", "a")], {"idempotency_key": "b"}),
                                   ([("Idempotency-Key", "a b")], {}), ([], {"idempotency_key": ""}),
@@ -1785,9 +1739,8 @@ class TestDecisionIdempotency(unittest.TestCase):
                     self.assertEqual(res.status_code, 422, res.text)
             missing = client.post(self.URL, json={**self.OK, "supersedes_id": "d_000000000000", "idempotency_key": "k"})
             self.assertEqual(missing.status_code, 404, missing.text)
-            self.assertFalse(db.exists(), "rejected requests never write trail.db")
+            self.assertEqual(ledger.read("ws-1"), [])
 
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
             first = client.post(self.URL, json={**self.OK, "evidence": {"a": 1, "b": 2}}, headers={"Idempotency-Key": "k"})
             self.assertEqual(first.status_code, 201, first.text)
             self.assertEqual(set(first.json()), {"ok", "decision"})
@@ -1802,81 +1755,64 @@ class TestDecisionIdempotency(unittest.TestCase):
             self.assertEqual(conflict.status_code, 409, conflict.text)
             self.assertEqual(client.post(self.URL, json=self.OK).status_code, 201)
             self.assertEqual(_decision_count(db), (2, 1))
-            with mock.patch("factonio.trail._connect", side_effect=sqlite3.OperationalError("disk I/O error")):
+            with mock.patch("factonio.ledger.append", side_effect=ledger.LedgerUnavailable("disk I/O error")):
                 self.assertEqual(client.post(self.URL, json={**self.OK, "idempotency_key": "z"}).status_code, 503)
 
 
 def bulk_trail_rows(db: Path, count: int, *, workstream: str = "w", phase: str = "verify", decision: str = "change_gate") -> None:
-    """Append ``count`` newer unrelated rows in one transaction (the store must already exist)."""
-    with contextlib.closing(sqlite3.connect(str(db))) as conn:
-        conn.executemany(
-            "INSERT INTO decisions(id, ts, workstream, phase, decision, why, result) VALUES (?, ?, ?, ?, ?, 'poll', 'pending')",
-            [(f"d_noise{i:07d}", f"2999-01-01T00:00:{i % 60:02d}.{i:06d}Z", workstream, phase, decision) for i in range(count)],
-        )
-        conn.commit()
+    """Append unrelated polls in one transaction on the same ledger as the test."""
+    ledger.append(workstream, lambda _: [ledger.New("observation.recorded", "system", dict(
+        kind="transition", phase=phase, code=decision, text="poll", result="pending", evidence={"pr_number": 1}))
+        for _ in range(count)])
 
 
 class TestSingleSnapshotAndUnwindowedReads(unittest.TestCase):
-    """`GET /trail` pairs and governing lookups: one `trail.db` connection, one read snapshot, no recent-N window."""
+    """Decision Trail pairs and governing lookups: one `ledger.db` connection, one read snapshot, no recent-N window."""
 
     def test_trail_payload_reads_one_connection_and_never_tears_under_a_concurrent_append(self):
         from factonio import trail
-        from factonio.trail import decisions, store
+        from factonio.trail import decisions
+        from factonio.ledger import store
 
         with isolated_hermes_home(stores=True):
             trail.log_decision("escape", workstream="w", phase="escape", why="", evidence={})
             trail.log_decision("note", workstream="w", phase="define", why="ok", evidence={"k": 1})
             for kwargs in ({"signal": "attention"}, {"q": "ok"}, {}):
-                with self.subTest(**kwargs), mock.patch("factonio.trail._open_trail_ro", wraps=store.open_trail_ro) as op:
+                with self.subTest(**kwargs), mock.patch("factonio.ledger.store._snapshot", wraps=store._snapshot) as op:
                     payload = trail.trail_payload(limit=1000, **kwargs)
                     self.assertEqual(op.call_count, 1)
                     self.assertEqual(payload["summary"]["total"], len(payload["decisions"]))
                     self.assertGreater(len(payload["decisions"]), 0)
             for fn in (trail.query_decisions, trail.summarize_trail):
-                with mock.patch("factonio.trail._open_trail_ro", wraps=store.open_trail_ro) as op:
+                with mock.patch("factonio.ledger.store._snapshot", wraps=store._snapshot) as op:
                     fn(signal="attention")
                 self.assertEqual(op.call_count, 1, fn.__name__)
 
-            real = decisions._summarize_trail_on_conn
+            real = decisions._summary
 
             def append_then_summarize(*args: Any, **kwargs: Any) -> dict[str, Any]:
                 trail.log_decision("note", workstream="w", phase="define", why="concurrent", evidence={"k": 2})
                 return real(*args, **kwargs)
 
-            with mock.patch.object(decisions, "_summarize_trail_on_conn", side_effect=append_then_summarize):
+            with mock.patch.object(decisions, "_summary", side_effect=append_then_summarize):
                 payload = trail.trail_payload(limit=1000)
             self.assertEqual(payload["summary"]["total"], len(payload["decisions"]))
             self.assertEqual(len(trail.query_decisions(limit=1000)), len(payload["decisions"]) + 1)
 
-    def test_read_trail_snapshot_is_reentrant_and_always_rolls_back(self):
-        from factonio.trail import store
-
-        with store.read_trail_snapshot(None):
-            pass
-        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
-            with self.assertRaises(RuntimeError), store.read_trail_snapshot(conn):
-                self.assertTrue(conn.in_transaction)
-                with store.read_trail_snapshot(conn):
-                    pass
-                self.assertTrue(conn.in_transaction, "a nested snapshot joins the outer one")
-                raise RuntimeError("boom")
-            self.assertFalse(conn.in_transaction)
-
     def test_query_decisions_by_name_is_unwindowed_and_fails_closed(self):
         from factonio import trail
-        from factonio.trail import store
+        from factonio.ledger import store
 
         with isolated_hermes_home(fresh=True):
-            db = trail.trail_db_path()
+            db = ledger.ledger_path()
             self.assertEqual(trail.query_decisions_by_name("spawn_verify"), [])
-            self.assertFalse(db.exists(), "a missing trail.db is never created")
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
+            self.assertFalse(db.exists(), "a missing ledger is never created")
             spawn = trail.log_decision("spawn_verify", workstream="w", phase="verify", evidence={"pr_number": 7})
             trail.log_decision("spawn_verify", workstream="other", phase="verify", evidence={"pr_number": 8})
             bulk_trail_rows(db, 600)
             windowed = trail.query_decisions(workstream="w", phase="verify", limit=500)
             self.assertNotIn(spawn["id"], [r["id"] for r in windowed])
-            with mock.patch("factonio.trail._open_trail_ro", wraps=store.open_trail_ro) as op:
+            with mock.patch("factonio.ledger.store._snapshot", wraps=store._snapshot) as op:
                 rows = trail.query_decisions_by_name("spawn_verify", workstream="w", phase="verify",
                                                      include_superseded=False)
             self.assertEqual(op.call_count, 1)
@@ -1884,23 +1820,23 @@ class TestSingleSnapshotAndUnwindowedReads(unittest.TestCase):
             self.assertEqual(len(trail.query_decisions_by_name("spawn_verify")), 2)
             self.assertEqual(trail.query_decisions_by_name("spawn_verify", workstream="w", since="2999-12-31T00:00:00Z"), [])
             self.assertEqual(trail.query_decisions_by_name("spawn_verify", workstream="w", phase="design"), [])
-            fix = trail.log_decision("note", workstream="w", phase="verify", why="redo", supersedes_id=spawn["id"])
-            self.assertEqual(trail.query_decisions_by_name("spawn_verify", workstream="w", include_superseded=False), [])
+            fix = trail.log_decision("spawn_verify", workstream="w", phase="verify", why="redo", supersedes_id=spawn["id"])
+            self.assertEqual([r["id"] for r in trail.query_decisions_by_name("spawn_verify", workstream="w", include_superseded=False)], [fix["id"]])
             rows = trail.query_decisions_by_name("spawn_verify", workstream="w")
-            self.assertEqual([(r["is_superseded"], r["superseded_by"]) for r in rows], [(True, [fix["id"]])])
+            self.assertEqual([(r["is_superseded"], r["superseded_by"]) for r in rows], [(False, []), (True, [fix["id"]])])
             for bad in ({"decision": ""}, {"decision": "  "}, {"decision": 3}, {"include_superseded": "yes"}):
                 args = {"decision": "spawn_verify", **bad}
                 with self.subTest(**args):
                     with self.assertRaises(ValueError):
                         trail.query_decisions_by_name(args.pop("decision"), **args)
             self.assertIsNone(trail.query_decisions_by_name_safe(""))
-            self.assertEqual(len(trail.query_decisions_by_name_safe("spawn_verify", workstream="w") or []), 1)
+            self.assertEqual(len(trail.query_decisions_by_name_safe("spawn_verify", workstream="w") or []), 2)
             self.assertNotIn("query_decisions_by_name_safe", trail.__all__)
             for leftover in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
                 leftover.unlink(missing_ok=True)
             db.write_bytes(b"not a sqlite database" * 100)
             self.assertIsNone(trail.query_decisions_by_name_safe("spawn_verify"))
-            with self.assertRaises(sqlite3.DatabaseError):
+            with self.assertRaises(ledger.LedgerUnavailable):
                 trail.query_decisions_by_name("spawn_verify")
 
 
@@ -1911,7 +1847,7 @@ HOST_PATH_CASES: tuple[tuple[str, bool], ...] = (
     ("plugin-data/runs", True), ("X/.HERMES", True), ("hermes_home", True), ("hermes-home", True),
     ("at file:///home/u/x.js:3", True), ("-FILE://localhost/etc/p", True), ("db sqlite:///home/u/x", True),
     ("the file:// scheme", False), ("profile:/x", False), ("https://b.example/home/x", False), ("https://home/x", False),
-    ("a...b", False), ("3f80d2a..a0d89dd", False), ("GET /cards", False), ("feat/x", False), ("acme/api", False),
+    ("a...b", False), ("3f80d2a..a0d89dd", False), ("GET /status", False), ("feat/x", False), ("acme/api", False),
     ("", False), ("..", False), ("home/u", False), ("panel (a/b) disagreed...", False),
 )
 
@@ -1935,7 +1871,7 @@ class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
                 "repo_path": str(home / "r"), "files": [str(home / "r/.factonio/verify.md"), ".factonio/harness.json"],
                 "proof": {"log": "/tmp/p.log", "ok": True}, "disagreement_summary": "a...b", "range": "3f80d2a..a0d89dd"})
             client = _trail_api("factonio_trail_host_paths")
-            listed = client.get("/api/plugins/factonio/trail?workstream=w").json()["decisions"][0]["evidence"]
+            listed = client.get("/api/plugins/factonio/v2/trail?workstream=w").json()["items"][0]["evidence"]
             single = client.get(f"/api/plugins/factonio/trail/{row['id']}").json()["decision"]["evidence"]
             for ev in (listed, single):
                 self.assertEqual(ev, {"files": [".factonio/harness.json"], "proof": {"ok": True},
@@ -1947,29 +1883,28 @@ class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
         sha, url = "A" * 40, "https://github.com/acme/api/pull/42"
         good = {"repo": "acme/api", "branch": "feat/x", "base_branch": "main", "head_sha": sha, "change_id": 42, "url": url}
         with isolated_hermes_home(fresh=True):
-            self.assertEqual(trail.published_changes_from_trail(["w"]), {})  # absent trail.db
-            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
+            self.assertEqual(trail.published_changes_from_trail(["w"]), {"w": []})
+            self.assertFalse(ledger.ledger_path().exists())
             bad = [{"change_id": 0}, {"change_id": True}, {"change_id": "42"}, {"change_id": None}, {"repo": "x"},
                    {"repo": None}, {"branch": "a..b"}, {"branch": ""}, {"head_sha": "abc"}, {"head_sha": None}]
+            from tests._publication import publication
             for i, over in enumerate(bad):
-                trail.log_decision("publish_change", workstream="w", why=str(i), evidence={**good, **over},
+                publication(workstream="w", why=str(i), evidence={**good, **over},
                                    result="published")
-            trail.log_decision("publish_change", workstream="w", why="refused", evidence=good, result="refused")
-            trail.log_decision("publish_change", workstream="other", why="o", evidence=good, result="published")
+            publication(workstream="w", why="refused", evidence=good, result="refused")
+            publication(workstream="other", why="o", evidence=good, result="published")
             self.assertEqual(trail.published_changes_from_trail(["w"]), {"w": []})
-            old = trail.log_decision("publish_change", workstream="w", why="s", evidence=good, result="published")
-            trail.log_decision("note", workstream="w", why="undo", evidence={}, supersedes_id=old["id"])
+            publication(workstream="w", why="unconfirmed", evidence=good, result="error")
             self.assertEqual(trail.published_changes_from_trail(["w"]), {"w": []})
             legacy = {**good, "branch": "feat/y", "url": url}
             del legacy["change_id"]
-            trail.log_decision("publish_pr", workstream="w", why="legacy", result="published",
-                               evidence={**legacy, "pr_number": 8})  # url names another change: dropped
-            trail.log_decision("publish_pr", workstream="w", why="canonical wins", result="published",
+            publication(workstream="w", result="published", evidence={**legacy, "change_id": 8})  # mismatched URL
+            publication(workstream="w", why="canonical wins", result="published",
                                evidence={**legacy, "branch": "feat/q", "change_id": None, "pr_number": 9})
-            trail.log_decision("publish_change", workstream="", why="cli", result="published",
+            publication(workstream="", why="cli", result="published",
                                evidence={**good, "branch": "feat/cli", "change_id": 5, "base_branch": "a..b"})
-            trail.log_decision("publish_change", workstream="w", why="ok", evidence=good, result="published")
-            trail.log_decision("publish_change", workstream="w", why="dup", evidence=good, result="published")
+            publication(workstream="w", why="ok", evidence=good, result="published")
+            publication(workstream="w", why="dup", evidence=good, result="published")
             entries = trail.published_changes_from_trail(["w", "z"])
             cli = {**good, "branch": "feat/cli", "head_sha": sha.lower(), "change_id": 5, "url": None, "base_branch": None}
             self.assertEqual(entries["w"], [{**good, "head_sha": sha.lower()}, cli,
@@ -1983,7 +1918,7 @@ class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
             evs = [r["evidence"] for r in gov if r["decision"] in ("publish_change", "publish_pr")]
             low = {**legacy, "head_sha": sha.lower()}
             self.assertEqual(evs[:4], [{**good, "head_sha": sha.lower()}] * 2 + [
-                {**low, "branch": "feat/q"}, {**low, "pr_number": 8}])
+                {**low, "branch": "feat/q"}, {**low, "change_id": 8}])
 
 
 if __name__ == "__main__":

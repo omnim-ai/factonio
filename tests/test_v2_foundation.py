@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
+from tests._env import PLUGIN_ROOT, init_ledger_store, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -27,6 +27,25 @@ from factonio.projections import actions, memo, taxonomy, watermark  # noqa: E40
 from factonio.projections import events as feed  # noqa: E402
 
 API = "/api/plugins/factonio"
+
+
+def _design_question(stream: str, card: str = "t_ds", *, approve: bool = False) -> None:
+    """For a board seeded without files, supply only the worker's facts. Use the real question and answer writers."""
+    from factonio import ledger, orchestrator
+    from factonio.ledger.questions import questions
+    from factonio.orchestrator import decisions
+    from factonio.verification.decision_host import Caller
+
+    from factonio.orchestrator.run_documents import record_request
+    if not any(e.type == "request.accepted" for e in ledger.read(stream)):
+        record_request(stream, None, mode=None, first_card=True, title=stream, request="Plan", repo="acme-api", repository="acme/api")
+    facts = dict(stream=stream, card_id=card, run_id=1, repository="acme/api", slug="acme-api", unit=None,
+                 version="a" * 64, key="b" * 12, names=["DESIGN.md", "preview.html"], files="c" * 64)
+    question = decisions.ask(stream, "design", facts, None)["question_id"]
+    if approve:
+        digest = questions(ledger.read(stream))[question].asked.data["digest"]
+        with mock.patch.object(orchestrator, "review_facts", return_value=facts):
+            decisions.decide(stream, question, "approve_design", "Looks right", digest, Caller("desktop", False, (), True))
 
 
 def _client() -> tuple[Any, Any]:
@@ -97,18 +116,11 @@ def _all_actions(**disabled: Any) -> list[dict[str, Any]]:
         actions.land_change_action(repo="acme", change_id=7, expected_head_sha=SHA, method="squash", workstream="ws-a",
                             **disabled),
         actions.publish_change_action(repo="acme", branch="feat", expected_head_sha=SHA, title="Feat", **disabled),
-        actions.countersign_action(repo="acme", change_id=7, expected_head_sha=SHA, verify_card_ids=["t_1"], **disabled),
-        actions.revoke_countersign_action(repo="acme", change_id=7, countersign_id="d_1", **disabled),
-        actions.approve_design_action(workstream="ws-a", card_id="t_d", **disabled),
-        actions.request_design_revision_action(workstream="ws-a", **disabled),
         actions.approve_harness_action(slug="acme", expected_digest="f" * 64, **disabled),
         actions.revoke_harness_action(slug="acme", **disabled),
         actions.add_evidence_action(supersedes_id="d_9", phase="build", **disabled),
         actions.refresh_gate_action(slug="acme", change_id=7, expected_head_sha=SHA, workstream="ws-a", **disabled),
         actions.recheck_panel_action(panel_id="vp_0123abcdef", workstream="ws-a", **disabled),
-        actions.countersign_specialists_action(repo="acme", change_id=7, expected_head_sha=SHA,
-                                               specialist_reviewer_ids=["sdk"], policy_revision="e" * 64,
-                                               base_branch="main", **disabled),
     ]
 
 
@@ -123,23 +135,20 @@ class TestActions(unittest.TestCase):
         api, _ = _client()
         routes = {(m, r.path.removeprefix(API)) for r in api.router.routes for m in getattr(r, "methods", ())}
         allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
-                   "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS,
+                   "/trail/decisions": api._HUMAN_DECISION_FIELDS,
                    "/v2/trail/decisions": api._V2_DECISION_FIELDS,
                    "/repos/acme/harness/approve": ("confirmed", "expected_digest", "revoke"),
                    "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS,
                    f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
-                   "/retry-decision": (*api._v2_writes.RETRY_DECISION_FIELDS, *api._v2_writes.RETRY_DECISION_OPTIONAL),
                    **{path: tuple(getattr(_schemas(), model).model_fields) for path, model in (
-                       ("/v2/plan-decision", "PlanDecisionRequest"), ("/v2/promise-approval", "PromiseApprovalRequest"),
-                       ("/v2/merge-only-limit", "MergeOnlyLimitRequest"), ("/specialists/rerun", "SpecialistRerunRequest"))}}
-        built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM), actions.record_retry_decision_action(
-            repo="acme", workstream="ws-a", unit=None, assessment_card_id="t_as", expected_run_id=4, choice="complete_fix",
-            label="L", consequence="C"),
-            actions.plan_decision_action(pins=self._sample_pins("PlanDecisionRequest"), label="L", consequence="C", feedback=True),
-            actions.promise_approval_action(pins=self._sample_pins("PromiseApprovalRequest"), label="L", consequence="C"),
-            actions.merge_only_limit_action(pins=self._sample_pins("MergeOnlyLimitRequest"), label="L", consequence="C"),
-            actions.rerun_specialist_action(pins=self._sample_pins("SpecialistRerunRequest"), name="SDK", required=True)]
-        retry = next(a for a in built if a["kind"] == "record_retry_decision")
+                       ("/v2/plan/change", "PlanChangeRequest"),
+                       ("/v2/decide", "DecideRequest"),
+                       ("/specialists/rerun", "SpecialistRerunRequest"))}}
+        built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM),
+            actions.rerun_specialist_action(pins=self._sample_pins("SpecialistRerunRequest"), name="SDK", required=True),
+            actions.change_plan_action("ws-a", "f" * 64, "Send it back."),
+            actions.decide_action(pins={"stream": "ws-a", "question": "e_0123456789ab", "option": "ok", "digest": "f" * 64},
+                                  label="L", consequence="C")]
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
         for act in built:
             with self.subTest(kind=act["kind"]):
@@ -151,26 +160,21 @@ class TestActions(unittest.TestCase):
                 self.assertIn(("POST", path), routes)
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
-                if act["kind"] in ("plan_decision", "promise_approval", "merge_only_limit"):  # every pin is posted, null too
+                if act["kind"] == "decide":  # every pin is posted, null too
                     self.assertEqual(set(body), set(allowed[act["endpoint"]]))
                 if act["kind"] == "rerun_specialist":  # the client adds only its key
                     self.assertEqual({*body, "idempotency_key"}, set(allowed[act["endpoint"]]))
                 self.assertIs(act["accepts_idempotency_key"], "idempotency_key" in allowed[act["endpoint"]])
-        directed = actions.record_retry_decision_action(
-            repo="acme", workstream="ws-a", unit="u1", assessment_card_id="t_as", expected_run_id=4,
-            choice="spec_conflict", label="L", consequence="C", owner_why=True)  # quick: the owner's why directs
-        _schemas().ActionV2.model_validate(directed)
-        self.assertEqual((directed["inputs"], retry["inputs"]), ([actions.text_input(
-            "why", "Why", multiline=True, max_length=actions.WHY_MAX_LENGTH)], []))
-        self.assertEqual(set(directed["pins"]) | {"why", "confirmed"}, set(allowed["/retry-decision"]))
+        self.assertEqual([(i["name"], i["required"]) for i in built[-1]["inputs"]], [("note", False)])
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
-                         [False, False, True, True, True, True, False, False, True, False, False, True, False, False,
-                          False, False, False, True])
-        self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions",
+                         [False, False, False, False, True, False, False, False, True, False, False])
+        self.assertEqual(built[-2]["pins"], {"workstream": "ws-a", "version": "f" * 64})
+        self.assertEqual(built[-2]["inputs"], [{**built[-1]["inputs"][0], "label": "Note", "required": True}])
+        self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/v2/trail/decisions",
                                                         "/specialists/rerun"})
-        for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
+        for endpoint, accepts in (("/trail/decisions", True), ("/countersign", False), ("/v2/trail/decisions", True),
                                   ("/land-change", False), ("/publish-change", False), ("/trail/decisions/x", False),
                                   ("/v2/trail", False), ("/repos/acme/harness/audit", False), ("/countersign/", False)):
             with self.subTest(endpoint=endpoint):
@@ -181,25 +185,67 @@ class TestActions(unittest.TestCase):
         self.assertEqual((land["confirmation"], land["inputs"]), ("hold_or_sha", []))
         self.assertIn("aaaaaaaaaaaa (squash)", land["consequence_label"])
         self.assertNotIn("base_branch", built[1]["pins"])
-        self.assertEqual(built[2]["inputs"], [{"name": "why", "label": "Why", "type": "multiline", "required": True,
-                                               "max_length": 4000, "initial": None}])
-        self.assertEqual(built[4]["pins"], {"decision": "approve_design", "phase": "design", "workstream": "ws-a",
-                                            "card_id": "t_d"})
-        self.assertEqual(built[7]["pins"], {"revoke": True})
-        self.assertEqual(built[8]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
-        self.assertEqual(built[8]["endpoint"], "/v2/trail/decisions")
-        self.assertEqual((built[9]["endpoint"], built[9]["pins"], built[9]["confirmation"], built[9]["label"]),
+        self.assertNotIn(("POST", "/countersign"), routes)
+        for option in ("accept_review", "take_back"):
+            act = actions.decide_action(pins={**built[-1]["pins"], "option": option}, label="L", consequence="C", needs_note=True)
+            self.assertEqual(act["endpoint"], "/v2/decide")
+            self.assertEqual(act["inputs"], [{"name": "note", "label": "Note", "type": "multiline", "required": True,
+                                              "max_length": 4000, "initial": None}])
+        self.assertEqual(built[-1]["pins"], {"stream": "ws-a", "question": "e_0123456789ab", "option": "ok", "digest": "f" * 64})
+        self.assertEqual(built[3]["pins"], {"revoke": True})
+        self.assertEqual(built[4]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
+        self.assertEqual(built[4]["endpoint"], "/v2/trail/decisions")
+        self.assertEqual((built[5]["endpoint"], built[5]["pins"], built[5]["confirmation"], built[5]["label"]),
                          ("/changes/acme/7/refresh-gate", {"expected_head_sha": SHA, "workstream": "ws-a"}, "none",
                           "Refresh gate"))
-        self.assertEqual((built[10]["endpoint"], built[10]["pins"], built[10]["confirmation"], built[10]["label"]),
+        self.assertEqual((built[6]["endpoint"], built[6]["pins"], built[6]["confirmation"], built[6]["label"]),
                          ("/panels/evaluate", {"panel_id": "vp_0123abcdef", "workstream": "ws-a"}, "none",
                           "Re-evaluate panel"))
         self.assertEqual(api.PANEL_ID_RE, actions.PANEL_ID_RE)
-        self.assertEqual((built[12]["pins"], built[12]["confirmation"], built[12]["label"], built[12]["inputs"]),
+        self.assertEqual((built[7]["pins"], built[7]["confirmation"], built[7]["label"], built[7]["inputs"]),
                          ({}, "none", "Check again", []))
         for bad in ("reply_blocked-" + "A" * 16, "x", "../reply_blocked-" + "a" * 16, None):
             with self.assertRaisesRegex(ValueError, "inbox item id"):
                 actions.recheck_blocker_action(item_id=bad)  # type: ignore[arg-type]
+
+    def test_actions_validate_and_post_to_routes_accepting_their_pins(self):
+        from dashboard import plugin_api as api
+        from factonio.projections import inbox, workstreams as ws
+        from tests import test_v2_workstreams as fx
+
+        allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
+                   "/v2/decide": tuple(_schemas().DecideRequest.model_fields),
+                   "/changes/acme-api/7/refresh-gate": api._REFRESH_GATE_FIELDS,
+                   "/panels/evaluate": api._PANEL_EVALUATE_FIELDS}
+        from tests._review import review_cards
+        rejected = fx._verified_pr_unit()
+        rejected[1].update(verdict="reject")
+        panel = fx._verified_pr_unit(panel_id=fx.PANEL)
+        panel.insert(2, {**panel[1], "id": "t_other"})
+        panel[1]["review_start"] = dict(build="t_b1", change=7, head=fx.SHA, panel_id=fx.PANEL,
+                                        code={"openai": "t_vc", "google": "t_other"}, behavior="t_vb",
+                                        verdicts={c["id"]: "pass" for c in panel[1:]})
+        built = [ws.project_workstream(fx._facts(review_cards(panel)[0], meta={"change_gates": [fx._gate()]},
+                                              gate_targets=[fx._target()])),
+                 ws.project_workstream(fx._facts(review_cards(rejected)[0]))]
+        found = [a for d in built for a in [*d["actions"], *(a for u in d["units"] for a in u["actions"])]]
+        [design] = inbox.workstream_items(fx._design_view([fx._card("t_ds", "design", "done", fx.T0)]))
+        found.extend(design["actions"])
+        from tests._promise_world import world
+        with world() as w:
+            job = w.start()
+            job.build()
+            job.review(code="reject")
+            accept = w.offers(job.id, "rejection")["accept"].action
+            self.assertEqual((accept["kind"], accept["pins"]["option"]), ("decide", "accept_review"))
+            found.append(accept)
+        self.assertEqual({a["kind"] for a in found}, {"land_change", "decide", "refresh_gate", "recheck_panel"})
+        for act in found:
+            with self.subTest(kind=act["kind"]):
+                _schemas().ActionV2.model_validate(act)
+                body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
+                self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
+                self.assertEqual(act["disabled_reason"] is None, act["enabled"])
 
     def test_disabled_actions_carry_a_reason_and_bad_facts_fail(self):
         for act in _all_actions(disabled_reason="Retry 2 of 4 is running"):
@@ -225,7 +271,12 @@ class TestActions(unittest.TestCase):
             with self.subTest(panel_id=pid), self.assertRaisesRegex(ValueError, "panel_id"):
                 actions.recheck_panel_action(panel_id=pid)  # type: ignore[arg-type]
 
-    def test_approve_design_and_add_evidence_actions_post_as_built(self):
+    @staticmethod
+    def _design_note() -> dict[str, Any]:
+        return actions.action("note", "Record note", "Adds a note.", "/v2/trail/decisions",
+                              pins={"kind": "note", "phase": "design", "workstream": "ws-a"}, inputs=[actions.text_input("why", "Why")])
+
+    def test_design_note_and_add_evidence_actions_post_as_built(self):
         with isolated_hermes_home():
             _, client = _client()
 
@@ -235,13 +286,13 @@ class TestActions(unittest.TestCase):
                 self.assertEqual(res.status_code, 201, res.text)
                 return dict(res.json()["decision"])
 
-            design = post(actions.approve_design_action(workstream="ws-a"))
-            self.assertEqual(design["decision"], "approve_design")
+            design = post(self._design_note())
+            self.assertEqual(design["code"], "note")
             fix = post(actions.add_evidence_action(supersedes_id=design["id"], phase="design", workstream="ws-a"))
             from factonio import trail
 
             stored = trail.get_decision(fix["id"])
-        self.assertEqual((stored["decision"], stored["phase"], stored["actor"]), ("correction", "design", "human"))
+        self.assertEqual((stored["decision"], stored["phase"], stored["actor"]), ("correction", "design", "owner"))
         self.assertEqual((fix["code"], fix["kind"], fix["supersedes_id"], fix["workstream"]),
                          ("correction", "correction", design["id"], "ws-a"))
         self.assertEqual(fix["evidence"], {"decision_kind": "correction"})
@@ -278,7 +329,7 @@ class TestActions(unittest.TestCase):
                 body = {**act["pins"], "why": "Looks right", "confirmed": True, "idempotency_key": key}
                 return [client.post(f"{API}{act['endpoint']}", json=body) for _ in range(2)]
 
-            first, again = post_twice(actions.approve_design_action(workstream="ws-a"), "k-design")
+            first, again = post_twice(self._design_note(), "k-design")
             self.assertEqual((first.status_code, again.status_code, again.json()["replayed"]), (201, 200, True))
             self.assertEqual(again.json()["decision"]["id"], first.json()["decision"]["id"])
             fixes = post_twice(actions.add_evidence_action(supersedes_id=first.json()["decision"]["id"], phase="design",
@@ -286,7 +337,7 @@ class TestActions(unittest.TestCase):
             self.assertEqual([(r.status_code, r.json()["replayed"]) for r in fixes], [(201, False), (200, True)])
             self.assertEqual(fixes[0].json()["decision"]["id"], fixes[1].json()["decision"]["id"])
             rows = trail.query_decisions(workstream="ws-a", limit=10)
-        self.assertEqual(sorted(r["decision"] for r in rows), ["approve_design", "correction"])
+        self.assertEqual(sorted(r["decision"] for r in rows), ["correction", "note"])
 
 
 class TestV2Schemas(unittest.TestCase):
@@ -389,7 +440,7 @@ class TestV2Schemas(unittest.TestCase):
 # --- watermark, cursor codec, memo ----------------------------------------------------------------------------
 
 
-_FP = (("a", "0"), ("c", "1" * 16), ("g", "0"), ("r", "abcdef0123456789"))
+_FP = (("c", "1" * 16), ("e", "0"), ("g", "0"), ("r", "abcdef0123456789"))
 
 
 def _mark(k: int = 3, t: int = 4, **lineage: str) -> watermark.Watermark:
@@ -423,7 +474,7 @@ class TestCursorCodec(unittest.TestCase):
             _raw_cursor({k: v for k, v in body.items() if k != "t"}), _raw_cursor({**body, "x": 1}),
             _raw_cursor({**body, "k": -1}), _raw_cursor({**body, "k": True}), _raw_cursor({**body, "t": 1.0}),
             _raw_cursor({**body, "k": 2**63}), _raw_cursor({**body, "f": {**f, "z": "0"}}),
-            _raw_cursor({**body, "f": {k: v for k, v in f.items() if k != "a"}}),
+            _raw_cursor({**body, "f": {k: v for k, v in f.items() if k != "e"}}),
             _raw_cursor({**body, "f": {**f, "c": "XYZ"}}), _raw_cursor({**body, "f": {**f, "c": 0}}),
             _raw_cursor({**body, "f": []}), _raw_cursor({k: v for k, v in body.items() if k != "l"}),
             _raw_cursor({**body, "l": f}), _raw_cursor({**body, "l": {**lin, "ka": "A" * 16}}),
@@ -678,11 +729,15 @@ class TestWatermark(unittest.TestCase):
             self.assertEqual((m2.k, m2.t, m2.f), (m1.k, 1, m1.f))
             data = home / "plugin-data" / "factonio"
             for key, path in (("g", data / "pr-gates" / "acme__1.json"), ("r", data / "repos.json"),
-                              ("a", data / "harness_approvals.json"), ("c", home / "config.yaml")):
+                              ("e", data / "ledger.db"), ("c", home / "config.yaml")):
                 with self.subTest(source=key):
                     before = watermark.read_watermark()
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(f"{key}-{time.time_ns()}", encoding="utf-8")
+                    if key == "e":
+                        from factonio import ledger
+                        ledger.append("repo:acme", lambda _: [ledger.New("note.recorded", "system", {"text": "changed"})])
+                    else:
+                        path.write_text(f"{key}-{time.time_ns()}", encoding="utf-8")
                     after = watermark.read_watermark()
                     changed = {k for k in watermark.FINGERPRINT_KEYS
                                if before.fingerprints()[k] != after.fingerprints()[k]}
@@ -696,7 +751,7 @@ class TestWatermark(unittest.TestCase):
             _card(home, "t_1", "ws-a")
             _card(home, "t_2", "ws-b")
             _event(home, "t_1", "heartbeat")
-            with watermark.open_kanban() as kconn, watermark.open_trail() as tconn:
+            with watermark.open_kanban() as kconn, watermark.open_ledger_snapshot() as tconn:
                 both = {"until_k": 99, "until_t": 99}
                 self.assertEqual(watermark.workstream_versions(kconn, ["ws-a", "ws-b", "ws-z", "ws-a"], **both),
                                  {"ws-a": "k1", "ws-b": "k2", "ws-z": "k0"})
@@ -774,7 +829,7 @@ class TestWatermark(unittest.TestCase):
                 watermark.read_watermark()
             self.assertNotIn(str(home), str(ctx.exception))
         with isolated_hermes_home(fresh=True) as home:
-            (home / "plugin-data" / "factonio" / "trail.db").mkdir(parents=True)
+            (home / "plugin-data" / "factonio" / "ledger.db").mkdir(parents=True)
             with self.assertRaises(watermark.StoreUnavailableError):
                 watermark.read_watermark()
 
@@ -877,20 +932,20 @@ class TestV2Routes(unittest.TestCase):
                                      (policy, False))
                     cursor = body["cursor"]
 
-    def test_a_correction_also_changes_the_superseded_rows_workstream(self):
+    def test_a_correction_can_only_change_its_own_workstream(self):
         with isolated_hermes_home():
             _, client = _client()
             original = _decision_id(client, "ws-a")
             cursor = self._get(client, "/v2/events").json()["cursor"]
-            _decision_id(client, None, decision="correction", supersedes_id=original)
+            for name in (None, "ws-b"):
+                body = dict(decision="correction", phase="build", why="fix", confirmed=True, supersedes_id=original)
+                res = client.post(f"{API}/trail/decisions", json={**body, **({"workstream": name} if name else {})})
+                self.assertEqual(res.status_code, 404, res.text)
+            self.assertEqual(self._get(client, "/v2/events").json()["cursor"], cursor)
+            _decision_id(client, "ws-a", decision="correction", supersedes_id=original)
             res = self._get(client, "/v2/events", params={"since": cursor})
             self.assertEqual([(e["id"], e["version"]) for e in res.json()["events"] if e["entity"] == "workstream"],
                              [("ws-a", "k0.t2")])
-            cursor = res.json()["cursor"]
-            _decision_id(client, "ws-b", decision="correction", supersedes_id=original)
-            res = self._get(client, "/v2/events", params={"since": cursor})
-        self.assertEqual([(e["id"], e["version"]) for e in res.json()["events"] if e["entity"] == "workstream"],
-                         [("ws-a", "k0.t3"), ("ws-b", "k0.t3")])
 
     def test_versions_never_run_past_the_returned_cursor(self):
         with isolated_hermes_home():
@@ -984,11 +1039,13 @@ class TestV2Routes(unittest.TestCase):
                     _, client = _client()
                     self._rows(store, home, client, "old", 2)
                     old = self._get(client, "/v2/events").json()["cursor"]
-                    path = home / "kanban.db" if store == "kanban" else home / "plugin-data/factonio/trail.db"
+                    path = home / "kanban.db" if store == "kanban" else home / "plugin-data/factonio/ledger.db"
                     for suffix in ("", "-wal", "-shm"):
                         Path(f"{path}{suffix}").unlink(missing_ok=True)
+                    if store != "kanban":
+                        path.with_suffix(".lock").unlink()  # replace the store, not just its required data file
                     if store == "trail":
-                        init_trail_store()  # Trail writers never recreate a lost store
+                        init_ledger_store()  # Trail writers never recreate a lost store
                     self._rows(store, home, client, "new", new_rows)
                     current = self._get(client, "/v2/events").json()["cursor"]
                     self.assertNotEqual(current, old)
@@ -1007,7 +1064,7 @@ class TestV2Routes(unittest.TestCase):
         with isolated_hermes_home() as home:
             _, client = _client()
             with _kanban(home):
-                pass  # existing, empty kanban.db and trail.db (k == 0)
+                pass  # existing, empty kanban.db and ledger.db (k == 0)
             cursor = self._get(client, "/v2/events").json()["cursor"]
             for i in (1, 2, 3):
                 _decide(client, f"ws-{i}")  # its history first: a note never stands in for a lost one
@@ -1051,7 +1108,8 @@ class TestV2Routes(unittest.TestCase):
             (data / "pr-gates").mkdir(parents=True, exist_ok=True)
             (data / "pr-gates" / "acme__1.json").write_text("{}", encoding="utf-8")
             (data / "repos.json").write_text("{}", encoding="utf-8")
-            (data / "harness_approvals.json").write_text('{"approvals": {}}', encoding="utf-8")
+            from factonio import ledger
+            ledger.append("repo:acme", lambda _: [ledger.New("note.recorded", "system", {"text": "changed"})])
             before, threads = _snapshot(home), {t.ident for t in threading.enumerate()}
             boom = mock.Mock(side_effect=AssertionError("side effect on a /v2 GET"))
             with mock.patch("subprocess.Popen", boom), mock.patch.object(api, "_kick_summary_drainer", boom), \
@@ -1065,7 +1123,7 @@ class TestV2Routes(unittest.TestCase):
             # SQLite's own -wal / -shm sidecars may be reclaimed on close; every data file stays byte-identical.
             self.assertEqual({k for k in set(before) | set(after) if before.get(k) != after.get(k)
                               and not k.endswith(("-wal", "-shm"))}, set())
-            self.assertIn("plugin-data/factonio/trail.db", after)
+            self.assertIn("plugin-data/factonio/ledger.db", after)
             self.assertEqual(leaked_threads(threads), [])
             boom.assert_not_called()
 
@@ -1098,12 +1156,12 @@ class TestV2Refresh(unittest.TestCase):
             api._schemas.V2RefreshResponse.model_validate(res.json())
 
     def test_workstream_refresh_kicks_its_open_unmerged_remote_changes(self):
-        from factonio import trail
         from tests.test_mechanical_verify_dashboard import GATE_HEAD
 
         with isolated_hermes_home() as home:
             self._seeded(home)
-            trail.log_decision("land_change", workstream="ws-ci", repo_slug="acme-sample", phase="merge",
+            from tests._landing import landing
+            landing(workstream="ws-ci", repo_slug="acme-sample", phase="merge",
                                why="merged", evidence={"change_id": 8, "repo": "acme/sample"}, result="merged")
             api, client = _client()
             for started, kicked in ((object(), True), (None, False)):
@@ -1391,7 +1449,7 @@ class TestPublishAvailability(unittest.TestCase):
         res = self.client.post(url, json=pins)
         self.assertEqual((res.status_code, res.json()["detail"]["check"]), (502, "base_check_failed"))
         self.assertEqual(res.json()["detail"]["error"],
-                         "Could not check base branch 'main' on acme/sample. Nothing was pushed.")
+                         "Could not check base branch 'main' on acme/sample, so nothing was sent this time.")
         self.assertEqual(self._served(), self.CHECKING)
         fx.origin.with_name("gone.git").rename(fx.origin)
         self.rf._git(fx.origin, "update-ref", "refs/heads/main", fx.base_sha)

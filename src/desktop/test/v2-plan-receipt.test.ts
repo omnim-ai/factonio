@@ -1,30 +1,29 @@
 import { describe, expect, test } from 'bun:test'
-import { PLAN_UNCONFIRMED, planReceipt } from '../api/planReceipt'
+import './harness'
 
-const ID = 'd_a41bc51e80d2'
+const { failureOf, receiptOf } = await import('../api/actions')
+
+const ID = 'e_a41bc51e80d2'
 
 describe('a plan receipt', () => {
-  test('names the saved decision once, whether it is new, and only a proven delivery', () => {
-    for (const [choice, over, said] of [
-      ['approve', { replayed: false }, `Approval recorded (decision ${ID})`],
-      ['hold', { replayed: true }, `Hold already recorded (decision ${ID}). Nothing new was written`],
-      ['hold', { replayed: 'yes' }, `Hold recorded (decision ${ID})`],
-      ['approve', { delivery: 'pending' }, `Approval recorded (decision ${ID})`],
-      ['request-changes', { delivery: 'pending', revision_card_id: null }, `Request recorded (decision ${ID}). Delivery to Define is pending`],
-      ['request-changes', { delivery: 'pending', revision_card_id: 't_1' }, `Request recorded (decision ${ID}). Delivery to Define is pending`],
-      ['request-changes', { delivery: 'delivered', revision_card_id: 't_1' }, `Request recorded (decision ${ID}). Define Card t_1 delivers your request`],
-      ['request-changes', { delivery: 'delivered', revision_card_id: 't_1', replayed: true }, `Request already recorded (decision ${ID}). No new decision was written. Define Card t_1 delivers your request`],
-      ['request-changes', { delivery: 'delivered', revision_card_id: ' ' }, `Request recorded (decision ${ID})`],
-      ['request-changes', { revision_card_id: 't_1' }, `Request recorded (decision ${ID})`],
-    ] as const) expect(planReceipt(choice, { decision_id: ID, ...over })).toBe(said)
-  })
-
-  test('is none for an answer without a decision ID or a choice it does not know', () => {
-    for (const answer of [null, undefined, 'x', {}, { decision_id: null }, { decision_id: ' ' }, { decision_id: 7 }]) expect(planReceipt('approve', answer)).toBeNull()
-    for (const choice of ['grant', undefined, null]) expect(planReceipt(choice, { decision_id: ID })).toBeNull()
-  })
-
   test('an unknown write claims neither a recording nor its absence', () => {
-    expect(PLAN_UNCONFIRMED).toBe('We couldn\u2019t confirm whether your choice was recorded. Check Plan status before trying again.')
+    expect(failureOf({ kind: 'decide' }, new Error()).message).toBe('Could not confirm your answer. Check the question before trying again.')
+  })
+
+  test('names the saved decision once, whether it is new, and only a proven delivery', () => {
+    for (const message of [
+      'Approval recorded.', 'Hold already recorded. Nothing new was written.', 'Hold recorded.',
+      'Request recorded. Delivery to Define is pending.',
+      'Request recorded. Define Card t_1 delivers your request.',
+      'Request already recorded. No new decision was written. Define Card t_1 delivers your request.',
+    ]) expect(receiptOf('decide', { decision_id: ID, message })).toBe(`${message} (${ID})`)
+  })
+
+  test('does not invent a decision ID or a delivery for an answer without one', () => {
+    for (const answer of [null, undefined, 'x', {}, { decision_id: null }, { decision_id: ' ' }, { decision_id: 7 }]) expect(receiptOf('decide', answer)).toBe('Recorded')
+    for (const kind of ['decline', 'grant']) expect(receiptOf(kind, { decision_id: ID })).toBe('Recorded')
+    for (const delivery of [null, 'pending', 'refused', 'done']) {
+      expect(receiptOf('decide', { decision_id: ID, delivery })).toBe(`Answer recorded. (${ID})`)
+    }
   })
 })

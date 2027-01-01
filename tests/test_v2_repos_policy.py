@@ -509,7 +509,7 @@ class TestReposRoutes(unittest.TestCase):
                 self.assertEqual(len(calls), 3)
 
     def test_multi_digest_projection_serves_every_grant_and_agrees_on_every_route(self):
-        from factonio.harness import approve_harness
+        from tests._harness_fixtures import approve_harness
         from tests._harness_fixtures import _commit_all, _git
         from tests.test_harness_approval import _store_path
 
@@ -549,7 +549,7 @@ class TestReposRoutes(unittest.TestCase):
                              (True, live, both))
             self.assertEqual((other["approved"], other["approved_digest"], other["approved_digests"]), (False, None, []))
             self.assertEqual([a["kind"] for a in on_main["actions"]], ["revoke_harness"])
-            self.assertIn("every harness approval", on_main["actions"][0]["consequence_label"])
+            self.assertIn("every command approval", on_main["actions"][0]["consequence_label"])
             manifest_path.write_text(json.dumps(pr_manifest), encoding="utf-8")  # live now matches the PR grant
             on_pr, _ = views()
             self.assertEqual((on_pr["approved"], on_pr["approved_digest"], on_pr["approved_digests"]),
@@ -710,11 +710,10 @@ class TestPolicyRoute(unittest.TestCase):
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["hooks"][0]["command"] = "pytest --rootdir=file:///home/u/r file:~/x"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            store = config.repos_store_path().parent / "harness_approvals.json"
-            granted = {"hooks": ["make /Users/u/x"]}  # a consistent grant: its commands reproduce its digest
-            store.write_text(json.dumps({"approvals": {f"repo:{SLUG}": {
+            granted = {"hooks": ["make /Users/u/x"]}
+            self.enterContext(mock.patch.object(proj.approval, "load_approval_snapshot", return_value={f"repo:{SLUG}": [{
                 "digest": proj.approval.commands_digest(granted), "commands": granted, "approved_at": "~/when",
-                "actor": "/home/u/actor"}}}), encoding="utf-8")
+                "actor": "/home/u/actor"}]}))
             _patch_entry(repo="/home/u/r", host="~/h", default_branch=f"{home}/b", models={"build": "/home/u/m"})
             doc = {"auxiliary": {"factonio_verify": {"provider": "openrouter", "model": f"file://{home}/aux"}},
                    "plugins": {"entries": {"factonio": {"settings": {"verify_panel": ["/home/u/panel"]}}}}}

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from tests._env import isolated_hermes_home
+from tests._repair import answer
 from tests._mechanical_verify import _feature_repo, _register_repo
 from tests._repo_fixtures import _cli, _commit, _complete, _get_task, _git, _git_env, _task_count, _tools
 
@@ -33,12 +34,13 @@ class TestQuickRetryDecision(unittest.TestCase):
         request = {"repo": "acme/svc", "workstream": ws, "unit": "rows", "title": "Repair", "body": "Fix rows"}
 
         def reject(build: str, sha: str) -> None:
-            _complete(build, None, branch="feat", base_branch="main", head_sha=sha, repo="acme/svc")
+            from tests.test_retry_limit import _complete as finish
+            finish(build, dict(branch="feat", base_branch="main", head_sha=sha, repo="acme/svc"))
             pair = cli("verify", *target, "--branch", "feat", "--base-branch", "main", "--head-sha", sha,
                        "--impl-card-id", build, "--rigor", "standard")
-            _complete(pair["verify_code_task_id"], "reject", head_sha=sha,
+            _complete(pair["verify_code_task_id"], "reject", check=True, head_sha=sha,
                       findings=[{"rule": "keep rows", "kind": "code", "issue": "last row missing"}])
-            _complete(pair["verify_behavior_task_id"], "pass", head_sha=sha, findings=[])
+            _complete(pair["verify_behavior_task_id"], "pass", check=True, head_sha=sha, findings=[])
 
         reject(start["task_id"], head)
         retry = json.loads(spawn(request))
@@ -57,12 +59,14 @@ class TestQuickRetryDecision(unittest.TestCase):
         self.assertEqual(json.loads(spawn(request))["retry_limit"]["awaiting"], "owner_decision")
         reason = "Stream each row independently, including the last one."
         before = _task_count()
-        decision = cli("retry-decision", *target, "--assessment", assessment, "--choice", choice,
-                       "--why", reason, "--confirm")
-        resumed = json.loads(spawn(request))
-        self.assertTrue(resumed["ok"], resumed.get("error"))
+        decision = resumed = answer(ws, assessment, choice, reason)
+        self.assertFalse(resumed["replayed"])
         body = _get_task(resumed["task_id"]).body
-        self.assertIn(f"- Retry decision: `{decision['decision_id']}`", body.split("\n## ", 1)[0])
+        from factonio import ledger
+        from factonio.ledger.builds import builds
+        latest = builds(ledger.read(ws))["rows"].attempts[-1]
+        self.assertEqual((latest.card_id, latest.decision, latest.start.cause),
+                         (resumed["task_id"], decision["decision_id"], decision["decision_id"]))
         self.assertIn(reason, body)
         self.assertFalse(json.loads(spawn(request))["ok"])
         self.assertEqual(_task_count(), before + 1)
@@ -75,8 +79,6 @@ class TestQuickFinalCheck(unittest.TestCase):
                 self.check_final_round(home, choice)
 
     def check_final_round(self, home: Path, choice: str) -> None:
-        from factonio import trail
-
         repo, _, head = _feature_repo(home, harness=False)
         _register_repo(repo, max_retries=1)
         run = _cli()
@@ -98,12 +100,13 @@ class TestQuickFinalCheck(unittest.TestCase):
                 with _git_env():
                     sha = _commit(repo, {"svc/core.py": f"X = {n}\n"}, f"round {n}")
                 _git(repo, "checkout", "-q", "main")
-            _complete(build_id, None, branch="feat", base_branch="main", head_sha=sha, repo="acme/svc")
+            from tests.test_retry_limit import _complete as finish
+            finish(build_id, dict(branch="feat", base_branch="main", head_sha=sha, repo="acme/svc"))
             pair = cli("verify", "acme/svc", "--workstream", ws, "--unit", "rows", "--branch", "feat",
                        "--base-branch", "main", "--head-sha", sha, "--impl-card-id", build_id, "--rigor", "standard")
             findings = [{"rule": "keep rows", "kind": "code", "issue": "last row missing"}] if verdict == "reject" else []
-            _complete(pair["verify_code_task_id"], verdict, head_sha=sha, findings=findings)
-            _complete(pair["verify_behavior_task_id"], "pass", head_sha=sha, findings=[])
+            _complete(pair["verify_code_task_id"], verdict, check=True, head_sha=sha, findings=findings)
+            _complete(pair["verify_behavior_task_id"], "pass", check=True, head_sha=sha, findings=[])
 
         def build() -> str:
             result = json.loads(spawn(request))
@@ -114,12 +117,7 @@ class TestQuickFinalCheck(unittest.TestCase):
         verify(build(), 2, "reject")
         previous = json.loads(spawn(request))["retry_limit"]["assessment_task_id"]
         _complete(previous, None, outcome=choice, why="The last row is lost", recommendation="Use a buffer")
-        # Prior owner choice in the disposable history; no live owner action or approval.
-        trail.log_decision("retry_limit_decision", workstream=ws, repo_slug="acme-svc", phase="build",
-                           card_id=previous, why="Stream each row independently.", result="recorded",
-                           evidence={"schema": 1, "workstream": ws, "unit": "rows", "assessment_card_id": previous,
-                                     "choice": choice})
-        verify(build(), 3, "reject")
+        verify(answer(ws, previous, choice, "Stream each row independently.")["task_id"], 3, "reject")
         verify(build(), 4, "inconclusive")
         before = _task_count()
         first, replay = (json.loads(spawn(request)) for _ in range(2))
@@ -157,7 +155,8 @@ class TestQuickFinalCheck(unittest.TestCase):
             with _git_env():
                 sha = _commit(repo, {"svc/core.py": f"X = {n}\n"}, f"round {n}") if n > 1 else head
             _git(repo, "checkout", "-q", "main")
-            _complete(build_id, None, branch="feat", base_branch="main", head_sha=sha, repo="acme/svc")
+            from tests.test_retry_limit import _complete as finish
+            finish(build_id, dict(branch="feat", base_branch="main", head_sha=sha, repo="acme/svc"))
             return sha
 
         def pair(build_id: str, sha: str) -> dict[str, Any]:
@@ -167,9 +166,9 @@ class TestQuickFinalCheck(unittest.TestCase):
         def rejected(build_id: str, n: int) -> None:
             sha = built(build_id, n)
             lanes = pair(build_id, sha)
-            _complete(lanes["verify_code_task_id"], "reject", head_sha=sha,
+            _complete(lanes["verify_code_task_id"], "reject", check=True, head_sha=sha,
                       findings=[{"rule": "keep rows", "kind": "code", "issue": "last row missing"}])
-            _complete(lanes["verify_behavior_task_id"], "pass", head_sha=sha, findings=[])
+            _complete(lanes["verify_behavior_task_id"], "pass", check=True, head_sha=sha, findings=[])
 
         def build() -> str:
             result = json.loads(spawn(request))
@@ -187,17 +186,15 @@ class TestQuickFinalCheck(unittest.TestCase):
         rejected(build(), 2)
         previous = refused("assessment", created=1)
         _complete(previous, None, outcome=choice, why="The last row is lost", recommendation="Use a buffer")
-        cli("retry-decision", *target, "--assessment", previous, "--choice", choice, "--why", "Stream each row.",
-            "--confirm")
-        rejected(build(), 3)
+        rejected(answer(start["workstream"], previous, choice, "Stream each row.")["task_id"], 3)
         final = build()
         self.assertIsNone(refused("verify"))  # still running
         sha = built(final, 4)
         self.assertIsNone(refused("verify"))  # done, no evidence of its round
         lanes = pair(final, sha)
-        _complete(lanes["verify_code_task_id"], "inconclusive", head_sha=sha, findings=[])
+        _complete(lanes["verify_code_task_id"], "inconclusive", check=True, head_sha=sha, findings=[])
         self.assertIsNone(refused("verify"))  # one lane unfinished
-        _complete(lanes["verify_behavior_task_id"], "pass", head_sha=sha, findings=[])
+        _complete(lanes["verify_behavior_task_id"], "pass", check=True, head_sha=sha, findings=[])
         current = refused("assessment", created=1)
         self.assertNotIn(current, (None, previous))
         self.assertEqual(refused("assessment"), current)

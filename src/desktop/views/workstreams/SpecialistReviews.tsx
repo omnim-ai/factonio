@@ -1,7 +1,7 @@
 // The Unit Inspector's `Specialist reviews` section (`UnitDetailV2.specialist_review`): the served state and sentence, the
 // governing round's facts (`SpecialistFacts`), one row per reviewer (served label and tone, Verdict, model, the attempt that
 // counts, reason, findings, next action, Details, previous attempts and its Rerun), the countersign record, the served
-// actions (countersign, revoke) and earlier rounds. It is kept apart from Code Check, Behavior Check and the Verification
+// history and earlier rounds. It is kept apart from Code Check, Behavior Check and the Verification
 // Panel, and decides nothing: every word is served.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useFocusWhen, useReviewLink } from '../../api/host'
@@ -16,14 +16,12 @@ import type { Keep } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
 import { KeyValue } from '../../components/KeyValue'
 import { shortSha } from '../../pure/formatters'
-import type { InboxItemV2, SpecialistHistoryV2, SpecialistReviewV2, SpecialistReviewerV2, UnitDetailV2 } from '../../types/api.generated'
-import { RejectionChoice, besideChoice, rejectionChoice } from '../inbox/RejectionChoice'
+import type { SpecialistHistoryV2, SpecialistReviewV2, SpecialistReviewerV2, UnitDetailV2 } from '../../types/api.generated'
 import { VendorChip } from './Rounds'
 import { Controlling, PreviousAttempts, RerunWhy, attemptRows } from './SpecialistAttempts'
 import { SpecialistFacts } from './SpecialistFacts'
 import { RerunNotices, SpecialistRerun, useRerunWatch } from './SpecialistRerun'
 import type { RerunHost } from './SpecialistRerun'
-import { Actions } from './StagePanels'
 
 export const SECTION_ID = 'fc2-sr'
 const NOTE = 'separate from Code Check, Behavior Check and the Verification Panel'
@@ -109,29 +107,19 @@ function repoOf(review: SpecialistReviewV2, fallback: string | null): string | n
   return typeof pinned === 'string' ? pinned : fallback
 }
 
-/** The review-level choices, the round's owner choice (`item`) beside its Countersign. */
-function ReviewActions({ ctx, review, item }: { ctx: PluginContext; review: SpecialistReviewV2; item: InboxItemV2 | undefined }) {
-  const acts = besideChoice(item, review.actions)
-  if (review.actions.length === 0) return null
-  return <div className="fc2-sr-acts"><RejectionChoice ctx={ctx} item={item}>
-    {acts.length === 0 ? null : <Actions ctx={ctx} actions={acts} emphasis={review.countersignable && rejectionChoice(item) === null} />}
-  </RejectionChoice></div>
-}
 
 interface SectionProps {
   ctx: PluginContext; review: SpecialistReviewV2; unit: UnitDetailV2; workstream: string; keep: Keep
   /** The Workstream's Repository. */
   repo: string | null
-  item?: InboxItemV2 | undefined; focus: unknown
   /** The link just followed, when it names this section. */
   link: object | null
 }
 
-/** The section, with the round's owner choice (`item`: its inbox item) beside its Countersign; `focus` (a changing truthy value) scrolls to and focuses it (`Go to Specialist reviews`), as does
- * `link` (a sidebar link to `?section=specialist_reviews`, once the section mounts) or that link followed again. */
-export function SpecialistReviews({ ctx, review, unit, workstream, repo, item, keep, focus, link }: SectionProps) {
+/** Follow a sidebar link to this section once it mounts. */
+export function SpecialistReviews({ ctx, review, unit, workstream, repo, keep, link }: SectionProps) {
   const followed = useReviewLink(specialistsHref(workstream, unit.key))
-  const ref = useFocusWhen<HTMLElement>(focus, followed || link)
+  const ref = useFocusWhen<HTMLElement>(followed || link)
   const capable = hasCapability(useStatusQuery(ctx).status.data, RERUN_CAPABILITY)
   const host: RerunHost = { ctx, reruns: useSpecialistReruns(ctx), unit: rerunUnit(workstream, unit.key), roundId: review.round?.id ?? null, capable }
   useRerunWatch(host, review)
@@ -144,8 +132,7 @@ export function SpecialistReviews({ ctx, review, unit, workstream, repo, item, k
     <SpecialistFacts key="f" ctx={ctx} review={review} unit={unit} repo={repoOf(review, repo)} capable={capable} />
     <RerunNotices key="n" {...host} />
     {review.reviewers.length === 0 ? null : <ReviewerResults key="l" place={{ idBase: 'fc2-sr-current', round: null, host, keep }} rows={review.reviewers} />}
-    {review.countersign_id === null ? null : <p key="cs" className="fc2-note" data-countersign={review.countersign_id}>{`Countersigned by the owner · record ${review.countersign_id}`}</p>}
-    <ReviewActions key="a" ctx={ctx} review={review} item={item} />
+    {review.countersign_id === null ? null : <p key="cs" className="fc2-note" data-countersign={review.countersign_id}>Accepted by the owner</p>}
     <EarlierRounds key="e" keep={keep} history={review.history} current={review.round?.head_sha ?? review.head_sha} />
   </section>
 }

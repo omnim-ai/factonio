@@ -95,11 +95,14 @@ def code_of(res: Any) -> tuple[int, Any]:
 
 
 def trail(home: Path, sql: str, *params: Any) -> None:
-    """Change the throwaway Trail directly, past its append-only triggers, as no Factonio writer can."""
-    with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
-        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+    """Damage one event. Restore the triggers so the read tests the data, not a bad schema."""
+    with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "ledger.db")) as conn, conn:
+        triggers = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+        for name, _ in triggers:
             conn.execute(f'DROP TRIGGER "{name}"')
         conn.execute(sql, params)
+        for _, statement in triggers:
+            conn.execute(statement)
 
 
 # Stored evidence that no longer names its test, whatever damaged it.
@@ -108,18 +111,26 @@ TOO_DEEP = "[" * 200_000
 
 
 def damage(home: Path, decision: str, stored: Any, row_id: str = "%") -> None:
-    trail(home, "UPDATE decisions SET evidence_json = ? WHERE decision = ? AND id LIKE ?", stored, decision, row_id)
+    try:
+        value = json.loads(stored)
+    except (ValueError, RecursionError):
+        value = stored.decode(errors="replace") if isinstance(stored, bytes) else stored
+    # Keep the writer's identity independently of the broken probe fields.
+    fields = value if isinstance(value, dict) else {"damaged": value}
+    trail(home, "UPDATE events SET data=json_set(data,'$.evidence',json_set(json(?),'$.recorded_by',"
+                "json_extract(data,'$.evidence.recorded_by'))) WHERE json_extract(data,'$.code')=? AND id LIKE ?",
+          json.dumps(fields), decision, row_id.replace("d_", "e_"))
 
 
 def spent_keys(home: Path) -> int:
-    with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn:
-        return int(conn.execute("SELECT count(*) FROM decision_idempotency").fetchone()[0])
+    with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "ledger.db")) as conn:
+        return int(conn.execute("SELECT count(key) FROM events").fetchone()[0])
 
 
 def rewrite(home: Path, row_id: str, **fields: Any) -> None:
     for name, value in fields.items():
-        trail(home, f"UPDATE decisions SET evidence_json = json_set(evidence_json, '$.{name}', json(?)) WHERE id = ?",
-              json.dumps(value), row_id)
+        trail(home, f"UPDATE events SET data = json_set(data, '$.evidence.{name}', json(?)) WHERE id = ?",
+              json.dumps(value), "e_" + row_id[2:])
 
 
 def run_cli(*argv: str, tty: bool = True) -> tuple[int, str, str]:
@@ -268,7 +279,7 @@ class TestDesktopProbeOrigin(unittest.TestCase):
                 self.assertEqual(trail_rows(home), [OPENING])
         with owner_home() as home:
             test = api.test()
-            trail(home, "UPDATE decisions SET actor = 'human' WHERE id = ?", test["id"])
+            rewrite(home, test["id"], recorded_by="human")
             self.assertEqual(code_of(api.reserve(test)), (403, "forbidden"))
 
     def test_desktop_probe_origin_a_client_without_reservations_records_nothing(self):
@@ -439,14 +450,15 @@ class TestDesktopProbeCommit(unittest.TestCase):
     def test_desktop_probe_commit_revalidates_the_opening_inside_either_write(self):
         def superseded(home: Path, test: dict[str, Any]) -> None:
             api.test()
-            trail(home, "UPDATE decisions SET supersedes_id = ? WHERE rowid = (SELECT max(rowid) FROM decisions)", test["id"])
+            trail(home, "UPDATE events SET cause=?, data=json_set(data,'$.correction',1) WHERE seq=(SELECT max(seq) FROM events)",
+                  "e_" + test["id"][2:])
 
         def extended(home: Path, test: dict[str, Any]) -> None:
             rewrite(home, test["id"], expires_at=(datetime.now(timezone.utc) + timedelta(hours=9)).isoformat())
         api = Desktop()
         changes = {"generation": lambda home, test: rewrite(home, test["id"], generation=2), "terms": extended,
                    "session": lambda home, test: rewrite(home, test["id"], driver_session=SESSION),
-                   "gone": lambda home, test: trail(home, "UPDATE decisions SET phase = 'verify' WHERE id = ?", test["id"]),
+                   "gone": lambda home, test: trail(home, "UPDATE events SET data=json_set(data,'$.phase','verify') WHERE id=?", "e_" + test["id"][2:]),
                    "superseded": superseded}
         for name, change in changes.items():
             with self.subTest(change=name, step="reservation"), owner_home() as home:
@@ -472,8 +484,10 @@ class TestDesktopProbeCommit(unittest.TestCase):
         api = Desktop()
 
         def lost_choice(home: Path, stored: Any, _test: dict[str, Any]) -> None:
-            trail(home, "INSERT INTO decisions(id, ts, phase, actor, decision, evidence_json) VALUES ('d_000000000001', '', "
-                        "'decision_host', 'human', 'decision_host_choice', ?)", stored)
+            from factonio.trail import log_decision
+            log_decision("decision_host_choice", actor="human", phase="decision_host", row_id="e_000000000001",
+                         evidence={"recorded_by": "human"})
+            damage(home, "decision_host_choice", stored, "d_000000000001")
 
         def opening(home: Path, stored: Any, test: dict[str, Any]) -> None:
             damage(home, "decision_host_probe", stored, test["id"])
@@ -487,7 +501,7 @@ class TestDesktopProbeCommit(unittest.TestCase):
                 before = trail_rows(home)
                 with between_read_and_write(functools.partial(change, home, stored, test), step):
                     self.assertEqual(code_of(send()), (503, "store_unavailable"))
-                trail(home, "DELETE FROM decisions WHERE id = 'd_000000000001'")
+                trail(home, "DELETE FROM events WHERE id = 'e_000000000001'")
                 self.assertEqual((trail_rows(home), spent_keys(home)), (before, 0))
                 opening(home, intact, test)
                 self.assertEqual(send().status_code, 201, "the refusal spent nothing")
@@ -549,7 +563,7 @@ class TestDesktopProbeCommit(unittest.TestCase):
         api, locked = Desktop(), sqlite3.OperationalError("disk I/O error")
         with owner_home() as home:
             test = api.test()
-            with mock.patch("factonio.trail.decisions._append_in_transaction", side_effect=locked):
+            with mock.patch("factonio.ledger.append", side_effect=locked):
                 failed = api.reserve(test)
             self.assertEqual((code_of(failed), trail_rows(home)), ((503, "store_unavailable"), [OPENING]))
             self.assertNotIn("nothing was", failed.text)
@@ -598,16 +612,17 @@ class TestDesktopProbeReadback(unittest.TestCase):
 
     def test_desktop_probe_readback_a_damaged_reservation_is_never_an_unreserved_test(self):
         api = Desktop()
-        damage = {name: f"UPDATE decisions SET evidence_json = {value} WHERE decision = 'decision_host_reservation'"
-                  for name, value in {"cut off": "substr(evidence_json, 1, 40)", "empty": "''", "null": "'null'", "list": "'[]'",
-                                      "attempt": "json_remove(evidence_json, '$.attempt')",
-                                      "terms": "json_set(evidence_json, '$.terms_digest', 'x')",
-                                      "note": "json_set(evidence_json, '$.choice', 'confirm')",
-                                      "test": "json_set(evidence_json, '$.probe_id', 7)"}.items()}
-        for name, sql in damage.items():
+        changes = {"attempt": "json_remove(data, '$.evidence.attempt')",
+                   "terms": "json_set(data, '$.evidence.terms_digest', 'x')",
+                   "note": "json_set(data, '$.evidence.choice', 'confirm')",
+                   "test": "json_set(data, '$.evidence.probe_id', 7)"}
+        for name in (*changes, "cut off", "empty", "null", "list"):
             with self.subTest(damage=name), owner_home() as home:
                 (test, body), plain = api.reserved(), api.open(session=None)
-                trail(home, sql)
+                if name in changes:
+                    trail(home, f"UPDATE events SET data={changes[name]} WHERE json_extract(data,'$.code')='decision_host_reservation'")
+                else:
+                    damage(home, "decision_host_reservation", {"cut off": '{"attempt":', "empty": "", "null": "null", "list": "[]"}[name])
                 for res in (api.view(test["id"]), api.reserve(test, "key-0002"), api.submit(test["id"], body)):
                     self.assertEqual(code_of(res), (503, "store_unavailable"))
                 self.assertEqual(trail_rows(home), [OPENING, RESERVED, OPENING])
@@ -616,9 +631,11 @@ class TestDesktopProbeReadback(unittest.TestCase):
         for stored in (*UNREADABLE, TOO_DEEP):  # damaged between the read and the write
             with self.subTest(stored=stored[:20]), owner_home() as home:
                 test = api.test()
-                damaged = functools.partial(
-                    trail, home, "INSERT INTO decisions(id, ts, phase, actor, decision, evidence_json) VALUES "
-                    "('d_000000000001', '', 'decision_host', 'human', 'decision_host_reservation', ?)", stored)
+                def damaged(stored: Any = stored) -> None:
+                    from factonio.trail import log_decision
+                    log_decision("decision_host_reservation", actor="human", phase="decision_host",
+                                 evidence={"recorded_by": "human"})
+                    damage(home, "decision_host_reservation", stored)
                 with between_read_and_write(damaged, "reserve_attempt"):
                     self.assertEqual(code_of(api.reserve(test)), (503, "store_unavailable"))
                 self.assertEqual(trail_rows(home), [OPENING, RESERVED])
@@ -672,8 +689,10 @@ class TestDesktopProbeReadback(unittest.TestCase):
         api = Desktop()
         with owner_home() as home:
             test, _ = api.reserved()
-            trail(home, "INSERT INTO decisions(id, ts, actor, decision, evidence_json, supersedes_id) SELECT 'd_000000000001', "
-                        "ts, 'human', 'note', '{}', id FROM decisions WHERE decision = 'decision_host_reservation'")
+            from factonio.trail import log_decision
+            log_decision("note", actor="human", row_id="e_000000000001")
+            trail(home, "UPDATE events SET cause=(SELECT id FROM events WHERE json_extract(data,'$.code')="
+                        "'decision_host_reservation'), data=json_set(data,'$.correction',json('true')) WHERE id='e_000000000001'")
             self.assertTrue(api.view(test["id"]).json()["request"]["reserved"])
             self.assertEqual(code_of(api.reserve(test, "key-0002")), (409, "conflict"))
             free = api.test()

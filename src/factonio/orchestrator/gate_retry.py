@@ -19,7 +19,7 @@ from ..foundation.vocabulary import barrier_text, hidden_names
 from ..repos import inspect_pr_gate
 from ..repos.gate_rules import REPAIR_EVIDENCE, RepairEvidence, repair_state
 from ..repos.git_ops import is_local_only_repo
-from ..trail.countersign import active_publications
+from ..ledger.publications import publications as active_publications
 from ..verification.findings_ledger import unit_builds
 from ..verification.retry_assessment import round_reviews
 from ..verification.review_correction import (
@@ -99,7 +99,7 @@ def _route(build: Mapping[str, Any], target: ReviewTarget, asked: RetryRoute) ->
     base = validate_default_branch(target.base_branch)
     if asked.base_branch not in (None, base):
         raise ValueError("another base branch")
-    return RetryRoute(base, asked.seed_branch, asked.stack_parent_pr or stack_parent_on(build.get("body"), base))
+    return RetryRoute(base, asked.seed_branch, asked.stack_parent_pr or stack_parent_on(build["admission"], base))
 
 
 def _listed(label: str, values: list[str]) -> list[str]:

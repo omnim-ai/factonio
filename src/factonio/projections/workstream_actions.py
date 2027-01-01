@@ -1,19 +1,16 @@
-"""`/v2` workstream unit actions and retry facts (pure): land / publish / countersign / revoke / refresh / recheck
+"""`/v2` workstream unit actions and retry facts (pure): land / publish / refresh / recheck
 eligibility and the reasons a unit cannot land. Zero I/O.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from types import MappingProxyType
-from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED
 from ..metrics.workstream_summary import (
     can_publish,
     chrono_key,
-    countersign_target,
-    design_awaiting,
     local_target_landed,
     norm_phase,
     publish_target,
@@ -25,7 +22,6 @@ from ..metrics.workstream_summary import (
 from ..metrics.workstream_summary.core import unit_slug
 from ..repos.publish_rules import unavailable_reason
 from . import actions
-from .covered_failures import covered_checks, review_line, summary
 from .served import served_text
 from .workstream_units import (Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold,
                                unit_plan)
@@ -76,6 +72,8 @@ def _land(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: Wor
     merge_policy, method, slug = unit_policy(unit, facts)
     if unit["kind"] != "pr" or unit["number"] is None or not head or method is None:
         return []
+    if (facts.workstream, str(unit["repo"]).lower(), unit["number"], head) in facts.publish_bases.asked:
+        return []
     return [actions.land_change_action(
         repo=slug or str(unit["repo"]), change_id=unit["number"], expected_head_sha=head, method=method,
         workstream=facts.workstream, disabled_reason=land_block_reason(unit, gate, merge_policy))]
@@ -92,9 +90,9 @@ class PublishCandidate(NamedTuple):
 
 
 def publish_candidate(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> Optional[PublishCandidate]:
-    for card in sorted(unit["cards"], key=chrono_key, reverse=True) if unit["state"] == "human" else ():
+    for card in sorted(unit["cards"], key=chrono_key, reverse=True) if unit["state"] in ("human", "countersigned") else ():
         target = publish_target(card)
-        if target and can_publish(card, facts.cards, panels) and not local_target_landed(card, unit.get("merged_prs", ())):
+        if target and (unit["countersigned"] or can_publish(card, facts.cards, panels)) and not local_target_landed(card, unit.get("merged_prs", ())):
             return PublishCandidate(card, *target, verified_base(card, facts.cards))
     return None
 
@@ -113,6 +111,10 @@ def _publish(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> li
     if found is None:
         return []
     reason = unavailable_reason(facts.publish_bases.state(found.repo, found.base), found.base, found.repo)
+    if (facts.workstream, found.repo.lower(), found.branch, found.head_sha) in facts.publish_bases.asked:
+        return []
+    if not reason and (found.repo, found.branch, found.head_sha) in facts.publish_bases.pending:
+        return []
     return [actions.publish_change_action(
         repo=found.repo, branch=found.branch, expected_head_sha=found.head_sha, base_branch=found.base,
         title=served_text(unit["title"], 256, facts.host_roots) or found.branch, workstream=facts.workstream,
@@ -153,48 +155,10 @@ _UNRESOLVED: Policy = ("ask", None, None)
 
 @dataclass(frozen=True)
 class Retirements:
-    """One Workstream's retirement index (`retirements`), shared by both rejection kinds. ``units``: delivery group key
-    -> its rejections' ``(Unit stamp, registered slug)`` (`_rejection_identity`); ``builds``: that identity -> every
-    Build stamped with it (`_build_identity`), archived ones included, oldest first, as ``(chrono_key, its 1-based
-    round among them while queued or running, else None)``; ``order``: card id -> `chrono_key`; ``panels``: panel id
-    -> its earliest lane's `chrono_key`."""
+    """Index the stamped Builds of each Unit for the sidebar and delivery identity."""
 
     units: Mapping[str, tuple[str, str]]
     builds: Mapping[tuple[str, str], _Builds]
-    order: Mapping[str, Chrono]
-    panels: Mapping[str, Chrono]
-
-    def round_start(self, ids: Collection[Any]) -> Optional[Chrono]:
-        """Board creation order (`chrono_key`: ``created_at``, then the board's ``seq`` for a same-second tie) of a
-        specialist roster round's earliest Card (``ids``); ``None`` when none is on the board. Looks up only those ids."""
-        return min((at for i in ids if (at := self.order.get(str(i))) is not None), default=None)
-
-    def failing_start(self, ids: Collection[Any], panel_id: Any = None) -> Optional[Chrono]:
-        """Board creation order of a review's current failing set (`countersign_target`): the newest of its
-        independently replaceable failures, each failing Card (``ids``) on its own and its panel (``panel_id``) as one
-        failure dated by its earliest lane, so an older surviving failure never backdates a fresher one. ``None``
-        (never retired) when the set is empty or any failure is not on the board."""
-        starts = [self.order.get(str(i)) for i in ids]
-        if panel_id is not None:
-            starts.append(self.panels.get(panel_id) if isinstance(panel_id, str) else None)
-        known = [at for at in starts if at is not None]
-        return max(known) if known and len(known) == len(starts) else None
-
-    def retirement(self, key: str, start: Optional[Chrono], max_retries: Any) -> tuple[bool, Optional[str]]:
-        """``(retired, reason)`` of the rejection round governing delivery group ``key``: retired exactly when a Build
-        stamped with the same Unit and Repository was created after the round's start (``start``: `round_start`,
-        `failing_start`), whatever its status; with the `retry_reason` of the newest such Build while one is queued or
-        running, else ``None`` (superseded: nothing to decide). An unidentified rejection or an unattributed round
-        (``None``) is never retired."""
-        ident = self.units.get(key)
-        if ident is None or start is None:
-            return False, None
-        later = [i for at, i in self.builds.get(ident, ()) if at > start]
-        pending = [i for i in later if i is not None]
-        return bool(later), retry_reason(max(pending), max_retries) if pending else None
-
-
-NO_RETIREMENTS = Retirements(MappingProxyType({}), MappingProxyType({}), MappingProxyType({}), MappingProxyType({}))
 
 
 def _registered(repo: Any, facts: WorkstreamFacts) -> Optional[str]:
@@ -228,68 +192,15 @@ def retirements(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> R
     for build in facts.builds:
         if (ident := _build_identity(build, facts)) is not None:
             builds.setdefault(ident, []).append((chrono_key(build), build.get("status") in _PENDING_STATUSES))
-    order: dict[str, Chrono] = {}
-    panels: dict[str, Chrono] = {}
-    for card in facts.cards:
-        at = order[str(card.get("id"))] = chrono_key(card)
-        if isinstance(panel := card.get("panel_id"), str) and (panel not in panels or at < panels[panel]):
-            panels[panel] = at
     indexed = {ident: tuple((at, i if live else None) for i, (at, live) in enumerate(sorted(rows), 1))
                for ident, rows in builds.items()}
-    return Retirements(units_of, indexed, order, panels)
+    return Retirements(units_of, indexed)
 
 
 def unit_round_facts(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts
                      ) -> tuple[list[list[list[Card]]], Retirements]:
     """``(rounds, retired)``: each unit's rounds (`unit_plan`: its actions and detail) and the `retirements` index."""
     return [[list(r.cards) for r in unit_plan(u)] for u in units], retirements(units, facts)
-
-
-def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
-    """Registered slug of a Change's own repository (a local unit's ``repo`` is empty, so `unit_policy` of the unit
-    would fall back to the workstream repository), else ``None``."""
-    return unit_policy({"repo": repo}, facts)[2] if repo.strip() else None
-
-
-def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
-                 rounds: Optional[Sequence[Sequence[Card]]] = None, retired: Retirements = NO_RETIREMENTS
-                 ) -> list[dict[str, Any]]:
-    """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge),
-    pinned to the registered slug of the target's repository (none when it is unregistered); while a Build retry is
-    queued or running it pins the previous rounds and is disabled (a newer retry in another group of the same Unit:
-    ``retired``, `retirement`), and none once a Build newer than that round superseded it."""
-    if unit["countersigned"]:
-        return []
-    rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
-    retry = retry_round(unit["cards"], rounds)
-    cards = [c for rnd in rounds[:-1] for c in rnd] if retry is not None else unit["cards"]
-    target = countersign_target(unit["key"], cards, panels)
-    slug = _change_slug(target["repo"], facts) if target is not None else None
-    if target is None or slug is None:
-        return []
-    reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
-    if retry is None:
-        start = retired.failing_start(target["verify_card_ids"], target["panel_id"])
-        done, reason = retired.retirement(str(unit["key"]), start, facts.meta.get("max_retries"))
-        if done and reason is None:
-            return []
-    covered = covered_checks(cards, target, facts, rounds)
-    return [actions.countersign_action(
-        repo=slug, change_id=target["change_id"], expected_head_sha=target["head_sha"],
-        verify_card_ids=target["verify_card_ids"], panel_id=target["panel_id"], workstream=facts.workstream,
-        covers=covered and summary(review_line(covered.review, covered.round_index), covered.failures),
-        disabled_reason=reason)]
-
-
-def _revoke(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, Any]]:
-    """Revoke of the unit's countersign, pinned to the registered slug of the covered Change's repository (none when
-    unregistered) and that Change (`unit_change`: a PR number or a branch)."""
-    cid = safe_card_id(unit["countersign_id"])
-    change = unit_change(str(unit["key"]), unit["cards"]) if unit["countersigned"] else None
-    slug = _change_slug(change[0], facts) if change is not None else None
-    if cid is None or change is None or slug is None:
-        return []
-    return [actions.revoke_countersign_action(repo=slug, change_id=change[1], countersign_id=cid)]
 
 
 def refresh_target(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[Mapping[str, Any]]:
@@ -321,24 +232,9 @@ def _recheck_panel(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any)
 
 
 def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: WorkstreamFacts,
-                 panels: Any, rounds: Optional[Sequence[Sequence[Card]]] = None,
-                 retired: Retirements = NO_RETIREMENTS) -> list[dict[str, Any]]:
-    """The unit's `ActionV2` list: land, publish, countersign (disabled while a Build retry runs, none once
-    superseded: ``retired``), revoke, refresh gate and re-check panel; none once merged (``rounds``: the unit's
-    `unit_rounds`, when already computed)."""
+                 panels: Any) -> list[dict[str, Any]]:
+    """Land, publish, refresh and recheck. Review choices come from the ledger."""
     if unit["merged"]:
         return []
     return [*_land(unit, gate, facts), *_publish(unit, facts, panels),
-            *_countersign(unit, facts, panels, rounds, retired),
-            *_revoke(unit, facts), *_refresh_gate(unit, facts), *_recheck_panel(unit, facts, panels)]
-
-
-def design_actions(facts: WorkstreamFacts, trail_rows: Any) -> list[dict[str, Any]]:
-    """Approve / request revision of every design card awaiting the owner (`design_awaiting`)."""
-    out: list[dict[str, Any]] = []
-    for card in sorted(facts.cards, key=chrono_key):
-        if design_awaiting(card, facts.cards, trail_rows):
-            cid = safe_card_id(card.get("id"))
-            out += [actions.approve_design_action(workstream=facts.workstream, card_id=cid),
-                    actions.request_design_revision_action(workstream=facts.workstream, card_id=cid)]
-    return out
+            *_refresh_gate(unit, facts), *_recheck_panel(unit, facts, panels)]
