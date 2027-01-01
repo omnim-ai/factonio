@@ -15,6 +15,7 @@ from ..foundation.store_kanban import (
     CardStateUnknown, board_id, check_card_creation, open_board, query_workstream_cards, resolve_kanban_db_path, state_unknown_boundary,
 )
 from ..foundation.vocabulary import RERUN_OWNER_ONLY_ERROR
+from ..ledger.builds import builds, review_inputs
 from ..repos.specialist_gate import SpecialistStoreUnavailableError, recorded_subject
 from ..trail import IdempotencyConflictError
 from ..verification.findings_ledger import unit_builds
@@ -176,7 +177,8 @@ def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: 
         raise ValueError(problem)
     if binding["parent"] and not any(t["id"] == binding["parent"] for t in tasks):
         raise ValueError(deleted_build_problem(binding["parent"]))
-    if problem := build_problem(unit_builds(tasks, binding["unit"]), binding):
+    recorded = review_inputs(builds(before), tasks)
+    if problem := build_problem(unit_builds(recorded, binding["unit"]), binding):
         raise ValueError(problem)
     live = prove_target(repo, request.change_id, binding)
     with _settings_held(repo) as repo:

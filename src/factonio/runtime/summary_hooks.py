@@ -68,7 +68,9 @@ def _enqueue_card_attention(task: Mapping[str, Any], event: str, **fields: Any) 
     from .watchdog import repo_slug_for_workstream
 
     slug = repo_slug_for_workstream(task.get("workstream"), sorted(list_repos()))
-    payload = {"event": event, "title": task.get("title"), "phase": classify_phase(dict(task)), **fields}
+    payload = {"event": event, **fields}
+    if "phase" not in fields:
+        payload.update(title=task.get("title"), phase=classify_phase(dict(task)))
     return enqueue_best_effort("card_attention", str(task["id"]), payload, repo_slug=slug)
 
 

@@ -13,15 +13,12 @@ from ..foundation.ports import ChangeBase
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, check_card_creation,
                                        sqlite_problem)
 from ..foundation.validators import full_sha_or_none
-from ..foundation.vocabulary import SPECIALIST_PHASE, VERIFY_PHASES
-from ..metrics.kpi import card_expected_head
+from ..foundation.vocabulary import SPECIALIST_PHASE
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base, repo_identity
 from ..repos.git_ops import is_local_only_repo
 from ..repos.round_scope import round_records
 from ..trail import scrub_public
 from ..repos.merge_freshness import stale_for_reuse
-from ..verification.panel import card_targets, parse_unit_slug
-from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag
 from ..verification.review_correction import REVIEWED_BASE
 from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
                                    RoundRecord, RoundSubject, RoundTarget, controlling_evidence, decide_round,
@@ -132,26 +129,12 @@ def review_key_evidence(ctx: Mapping[str, Any], policy: ReviewPolicy) -> dict[st
         base_commit=target.base_commit, diff_base_sha=target.review_base, inputs=ctx["review_inputs"])}
 
 
-def _round_card(task: Mapping[str, Any], phase: str) -> RoundCard:
-    """``task``'s facts from its trusted header only, so no brief or prior finding can name another target."""
-    header = card_header_block(task["body"])
-    pr, local = card_targets({"phase": phase, "body": header}, [], header=header)
-    target, panel = pr or local or {}, parse_panel_tag(header)
-    return RoundCard(id=str(task["id"]), status=str(task["status"]), phase=phase, repo=target.get("repo"),
-                     unit=parse_unit_slug(header), change=target.get("number"), branch=target.get("branch"),
-                     base_branch=target.get("base_branch"), head_sha=card_expected_head({"body": header}),
-                     panel_id=panel["panel_id"] if panel else None, reviewer=None)
-
-
-def _verify_cards(conn: sqlite3.Connection, workstream: str) -> dict[str, RoundCard]:
-    """Only built-in scheduling facts. Specialist assignments come exclusively from delivered records."""
+def _scheduling(conn: sqlite3.Connection, workstream: str) -> dict[str, str]:
+    """The board tells us only which unfinished assignments are still live."""
     try:
-        rows = conn.execute(f"SELECT id, title, status, skills, body FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ?",
-                            (workstream,)).fetchall()
+        return dict(conn.execute(f"SELECT id, status FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ?", (workstream,)))
     except sqlite3.Error as exc:
         raise CardStateUnknown(f"the board kanban.db is {sqlite_problem(exc)} ({exc})", workstream) from None
-    phases = [(dict(row), classify_phase(dict(row))) for row in rows]
-    return {str(task["id"]): _round_card(task, phase) for task, phase in phases if phase in VERIFY_PHASES}
 
 
 def _specialist_reruns(workstream: str) -> list[dict[str, Any]]:
@@ -161,7 +144,7 @@ def _specialist_reruns(workstream: str) -> list[dict[str, Any]]:
 
 
 def _recorded_rounds(workstream: str, target: ReviewTarget, reruns: Sequence[Mapping[str, Any]],
-                     cards: dict[str, RoundCard]) -> list[RoundRecord]:
+                     cards: dict[str, RoundCard], statuses: Mapping[str, str]) -> list[RoundRecord]:
     """The Workstream's rounds in ``target``'s Repository, as the Merge Gate reads them (`round_scope.round_records`; a
     publication link may be recorded outside the Workstream), each with its reviewers' controlling Cards."""
     records, index = round_records(target.repository.path, target.repository.slug, target.change, branch=target.branch)
@@ -178,8 +161,9 @@ def _recorded_rounds(workstream: str, target: ReviewTarget, reruns: Sequence[Map
                                           data["repo"], data["unit"], data["pr_number"], data["branch"], data["base"],
                                           data["head"], None, check.lane.partition(":")[2])
         for check in review.checks:
-            if check.report:
-                cards[check.card] = RoundCard(check.card, "done", f"verify-{check.lane}", data["repo"], data["unit"],
+            status = "done" if check.report else statuses.get(check.card)
+            if status is not None:
+                cards[check.card] = RoundCard(check.card, status, f"verify-{check.lane}", data["repo"], data["unit"],
                                               data["pr_number"], data["branch"], data["base"], data["head"],
                                               data.get("panel_id"), None)
         result.append(_with_attempts(record, review.row, reruns, target.repository.path))
@@ -208,8 +192,9 @@ def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
     workstream = ctx["workstream"]
     check_card_creation(conn, workstream)
     target: ReviewTarget = ctx["review_target"]
-    reruns, cards = _specialist_reruns(workstream), _verify_cards(conn, workstream)
-    rounds = _recorded_rounds(workstream, target, reruns, cards)
+    cards: dict[str, RoundCard] = {}
+    reruns = _specialist_reruns(workstream)
+    rounds = _recorded_rounds(workstream, target, reruns, cards, _scheduling(conn, workstream))
     waiting = live_replacement(rounds, RoundSubject(RoundTarget(target.repository.slug, target.change, target.branch),
                                                     target.workstream, target.unit), target.head_sha,
                                {str(r["card_id"]): rerun_round_id(r) for r in reruns}, cards)

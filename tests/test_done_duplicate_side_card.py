@@ -266,21 +266,12 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _seed([DELIVERY, ("t_side", "[build] Check types", WS, "done", None)])
             _merged(5)
             header += _spawned("acme-svc-other", unit="types", base_branch="feat/parent", stack_parent_pr=4)[1]
-            from factonio.verification.retry_assessment import stamped_delivery_work
             _duplicate()
-            client, refused = _client(), set()
+            client = _client()
             for line in dict.fromkeys(line for line in header.split("\n") if line.startswith("- ")):
-                body = f"## Factonio Build Card\n{line}\n"
-                _side(_completed(RECORD), body=body)
+                _side(_completed(RECORD), body=f"## Factonio Build Card\n{line}\n")
                 res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
                 self.assertEqual(res.status_code, 200, res.text)  # later stamps cannot create a debt
-                label = line[2:].partition(":")[0]
-                if stamped_delivery_work(body):
-                    refused.add(label)
-                else:
-                    self.assertIn(label, {"Repository", "Workstream", "Specification", "Default branch",
-                                          "Publish policy", "Max retries"})
-            self.assertEqual(refused, {"Unit", "Mandatory findings", "Target base branch", "Stack parent Change"})
 
     def test_a_shared_fallback_unit_is_not_excused(self) -> None:
         with _home():

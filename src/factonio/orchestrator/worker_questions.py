@@ -40,7 +40,7 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
     if not row or row["decision"] != interventions.REQUEST_DECISION:
         return None
     request, _ = interventions.validate_request(row["evidence"])
-    repository, _, unit = assessment_stamps(task[1])
+    repository, unit = _worker_scope(stream, card, task[1])
     repo = facade().get_repo(repository) if repository else None
     if not request or not repo:
         raise StateUnknown("Cannot read the worker's request or Repository.", stream)
@@ -53,6 +53,30 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
                 board=board_id(), board_mark=mark if mark is not None else board_mark(conn),
                 slug=repo["slug"], repository=repo["repo"], unit=unit, terms=terms_digest(request),
                 **{k: brief[k] for k in ("headline", "why", "options", "recommendation")})
+
+
+def _worker_scope(stream: str, card: str, instructions: str) -> tuple[str | None, str | None]:
+    from .. import ledger
+    from ..ledger.builds import builds
+    from ..ledger.observations import assessment_assignments
+    from ..ledger.plans import governing_plan
+    from ..verification.review_record import assigned_check
+
+    events = ledger.read(stream)
+    for unit, group in builds(events).items():
+        for attempt in group.attempts:
+            if attempt.card_id == card:
+                return attempt.start.data["repo"], unit
+    if assigned := assessment_assignments(events).get(card):
+        return assigned["repository"], assigned["unit"]
+    if check := assigned_check(events, card):
+        return check[0].opened.data["repo"], check[0].opened.data["unit"]
+    plan = governing_plan(events)
+    if plan.card_id == card and plan.origin and plan.request:
+        return plan.origin.data["repository"], plan.request.data.get("unit")
+    # A worker may ask before its assignment has a start event (Design, for example).
+    repository, _, assigned_unit = assessment_stamps(instructions)
+    return repository, assigned_unit
 
 
 def worker_facts(stream: str, card: str, mark: list[Any] | None = None) -> dict[str, Any] | None:

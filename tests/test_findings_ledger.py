@@ -34,7 +34,7 @@ SPECIALIST = "- Specialist reviewer: `sec` (role=`{role}`, policy=`none`, brief=
 def card(cid: str, kind: str, n: int, *, unit: Optional[str] = "u1", status: str = "done", header: str = "") -> dict[str, Any]:
     stamp = f"- Unit: `{unit}`\n" if unit is not None else ""
     role = "advisory" if header == SPECIALIST.format(role="advisory") else "required"
-    return {"id": cid, "title": f"[{kind}] {cid}", "status": status, "workstream": WS, "created_at": 100 + n,
+    return {"id": cid, "unit": unit, "title": f"[{kind}] {cid}", "status": status, "workstream": WS, "created_at": 100 + n,
             **({"reviewer": ("sec", role)} if kind == "specialist" else {}),
             "skills": json.dumps([SKILLS[kind]]), "body": f"## Factonio Card\n{stamp}{header}\n## Unit\nwork\n"}
 
@@ -133,6 +133,13 @@ class TestLedgerUseCases(unittest.TestCase):
         rendered = fl.render_entry(entries["t_beh#1"])
         self.assertIn("`t_beh#1` (lane `behavior`, round 1", rendered)
         self.assertNotIn("scenario 3", rendered)
+
+    def test_only_a_recorded_unit_scopes_a_finished_build(self):
+        build = card("t_b", "build", 1)
+        self.assertEqual([t["id"] for t in fl.unit_cards([dict(build, body="")], "u1")], ["t_b"])
+        del build["unit"]
+        self.assertEqual(fl.unit_cards([build], "u1"), [])
+        self.assertEqual(fl.unit_cards([build], None), [])
 
     def test_unfinished_verify_cards_name_only_the_units_open_lanes(self):
         tasks, _ = round_two()

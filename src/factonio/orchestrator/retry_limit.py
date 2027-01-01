@@ -22,16 +22,16 @@ from ..metrics.card_scope import read_retry_records
 from ..trail import record_transition
 from ..verification.plan_review import Plan
 from ..verification.findings_ledger import (
-    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
+    GROUP_OPEN_CODE, GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
     newest_round_verdicts, open_advisories_only, render_findings_ledger, unfinished_verify_cards, unit_builds,
 )
 from ..verification.merge_only import repair_cards
 from ..verification.panel import card_targets, classify_phase_from_card
 from ..verification.retry_assessment import (
-    AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, advisory_only_retry, amendment_binding_failures,
-    amendment_idempotency_key, amendment_done, amendment_refusal, amendment_stamp_lines, assessment_awaiting,
+    AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, advisory_only_retry,
+    amendment_idempotency_key, amendment_done, amendment_refusal, amendment_stamp_lines,
     assessment_idempotency_key, bound_decision, build_assessment, can_assess, change_diff_command, decided_assessment,
-    decision_effect, newest_build_rejected, parse_promise_digest, render_amendment_card, render_assessment_card,
+    decision_effect, newest_build_rejected, render_amendment_card, render_assessment_card,
     repeat_reason, retry_allowance,
 )
 from ..verification.retry_charges import RetryRecords, admission_charge, build_budget, epoch_charges, unit_retries
@@ -64,12 +64,12 @@ def unit_retry_entry(repo: Mapping[str, Any], unit: Optional[str], tasks: list[d
 def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]],
                             runs: Mapping[str, Any]) -> RetryContext:
     """The `RetryContext` a Build and a specialist rerun of ``unit`` share. Must run under `kanban_spawn_lock`."""
-    records = read_retry_records(deciding=workstream)
+    rows = history(workstream)
+    records = read_retry_records(events={workstream: rows}, deciding=workstream)
     tasks = records.inputs(workstream, tasks)
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     tasks = repair_cards(tasks, records.merge_only)
     builds = unit_builds(tasks, unit)
-    rows = history(workstream) if builds else []
     decision = bound_decision(rows, repo=repo, workstream=workstream, unit=unit, tasks=tasks, runs=runs) if builds else None
     reruns = epoch_charges(records, workstream, unit, None if decision is None else str(decision["id"]))
     return RetryContext(limit, entry, tasks, builds, build_budget(entry, limit), decision,
@@ -172,28 +172,43 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
         return {"awaiting": "owner_decision", "assessment_task_id": asked["id"]}
     waiting = asked if repeats and asked else None
     if waiting is not None:
-        keep_wait(board, waiting, repeats)
+        if not waiting["repeated"]:
+            keep_wait(workstream, board, waiting, repeats)
     card_id = str(waiting["id"]) if waiting else find_idempotent_task(resolve_kanban_db_path(board), key)
+    if card_id is not None and not waiting and card_id != asked.get("id"):
+        raise ValueError("Cannot confirm the recorded assessment for this Build.")
     if not (repeats and card_id) and not can_assess(
             newest, has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit),
             unfinished=unfinished_verify_cards(tasks, unit)):
         return {"awaiting": "verify"}
     if card_id is None:
-        ledger = render_findings_ledger(
-            build_findings_ledger(linked, runs, receipts, unit=unit,
-                                  restricted_names=restricted_scenario_names(workstream)),
-            retry_number=int(payload["retries_used"]), max_retries=payload["max_retries"],
-            snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit))
-        card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger, key, payload, mode, repeats)
-    status = next((t.get("status") for t in tasks if str(t.get("id")) == card_id), None)
-    return {"awaiting": assessment_awaiting(status), "assessment_task_id": card_id}
+        findings = build_findings_ledger(linked, runs, receipts, unit=unit, restricted_names=restricted_scenario_names(workstream))
+        ledger = render_findings_ledger(findings, retry_number=int(payload["retries_used"]), max_retries=payload["max_retries"],
+                                        snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit))
+        ids = [e["id"] for e in ledger_groups(findings)[GROUP_OPEN_CODE]]
+        card_id = _spawn_assessment(workstream, board, repo, unit, builds, ids, ledger, key, payload, mode, repeats)
+    return {"awaiting": "assessment", "assessment_task_id": card_id}
 
 
 def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                      builds: list[dict[str, Any]], runs: Mapping[str, Any], ledger: str, key: str,
+                      builds: list[dict[str, Any]], ids: list[str], ledger: str, key: str,
                       payload: Mapping[str, Any], mode: Optional[str], repeats: list[str]) -> str:
+    from contextlib import contextmanager
+    from ..ledger import New, append
+
     slug, newest = str(repo["slug"]), builds[-1]
-    pr, local = card_targets(newest, list(runs.get(newest["id"]) or []))
+    if "handoff" not in newest:
+        raise ValueError("Cannot confirm the Build to assess.")
+    pr, local = card_targets(newest, [])
+
+    @contextmanager
+    def assignment() -> Any:
+        def commit(conn: Any, card_id: str) -> None:
+            data = dict(kind="assessment_assigned", repository=repo["repo"], card_id=card_id, unit=unit,
+                        builds=[b["id"] for b in builds], open_ids=ids, repeated=repeats)
+            append(workstream, lambda _: [New("observation.recorded", "system", data, cause=newest["report_id"])])
+        yield commit
+
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "unit_line": unit_line(unit),
         "retries_used": payload["retries_used"], "max_retries": payload["max_retries"],
@@ -208,7 +223,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
     cause = "Repeated blocker" if repeats else "Retry limit"
     task_id = _create_worker_card(repo, workstream, board, title=f"[assess] {cause}: {unit or workstream}",
                                   body=body, key=key, skill=ASSESS_SKILL, session_id=None, workspace_kind="scratch",
-                                  goal_mode=False)
+                                  goal_mode=False, fence=assignment)
     record_transition("spawn_assessment", workstream=workstream, repo_slug=slug, phase="build", card_id=task_id,
                       why=f"{cause} reached at {payload['retries_used']} of {payload['max_retries']} retries",
                       evidence={"idempotency_key": key, "newest_build_id": str(newest["id"]),
@@ -242,7 +257,7 @@ def load_assessment_card(card_id: str) -> Optional[dict[str, Any]]:
     """The Card ``card_id`` (read-only) when it is an assessment Card, else ``None`` (also with no `kanban.db`)."""
     from ..foundation.store_kanban import WORKSTREAM_SELECT
     card = read_task_row(resolve_kanban_db_path(None), card_id,
-                         f"id, title, body, skills, status, current_run_id, rowid AS seq, created_at, {WORKSTREAM_SELECT}")
+                         f"id, skills, status, current_run_id, rowid AS seq, created_at, {WORKSTREAM_SELECT}")
     return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
 
 
@@ -286,7 +301,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
     if mode not in SPEC_MODES:
         raise ValueError(f"Workstream mode {mode!r} has no Specification to amend (only {', '.join(SPEC_MODES)})")
     digest = _spec_promise(plan, reason)
-    records = read_retry_records(deciding=workstream)
+    records = read_retry_records(events={workstream: history(workstream)}, deciding=workstream)
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     group = records.units(workstream).get(unit)
     change = "none recorded for this Unit"
@@ -327,16 +342,16 @@ def _amendment_target(workstream: str, board: Optional[str], repo: Mapping[str, 
     return (None if reason == "scenario_fix" else decision), ledger
 
 
-def _require_bound_replay(card_id: str, tasks: list[dict[str, Any]], workstream: str, unit: Optional[str],
-                          reason: str, decision_id: Optional[str]) -> None:
-    """``ValueError`` unless the Card a replay key names is this Workstream's amendment of exactly this Unit, reason
-    and decision: a key never returns another Workstream's or Unit's Card."""
-    card = next((t for t in tasks if str(t.get("id")) == card_id), None)
-    failures = amendment_binding_failures(card, workstream=workstream, unit=unit, reason=reason,
-                                          decision_id=decision_id)
-    if failures:
-        raise ValueError(f"the replay key names Card {card_id}, which is not this amendment: {'; '.join(failures)}. "
-                         "No amendment Card was created.")
+def _require_bound_replay(card_id: str, workstream: str) -> Optional[str]:
+    """The promise it amends. The key names the Workstream, Unit and decision already; a Card nobody requested is none."""
+    from ..ledger.plans import amendment_request
+    from .run_documents import original_promise
+
+    events = history(workstream)
+    request = amendment_request(events, card_id)
+    if not request:
+        raise ValueError(f"the replay key names Card {card_id}, which is not this amendment. No amendment Card was created.")
+    return original_promise(events, request)
 
 
 def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
@@ -358,9 +373,8 @@ def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optio
     else:
         existing = find_idempotent_task(resolve_kanban_db_path(board), key) if key else None
     if existing is not None:
-        _require_bound_replay(existing, tasks, workstream, unit, reason, decision_id)
-        card = next(t for t in tasks if t["id"] == existing)
-        return {**result, "task_id": existing, "replayed": True, "promise_digest": parse_promise_digest(card["body"])}
+        digest = _require_bound_replay(existing, workstream)
+        return {**result, "task_id": existing, "replayed": True, "promise_digest": digest}
     from .run_documents import amendment_fence, amendment_source
     plan = amendment_source(repo, workstream, start.key if start else None, board)
     body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, plan)

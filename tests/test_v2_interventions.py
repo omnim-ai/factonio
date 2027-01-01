@@ -1613,13 +1613,13 @@ class TestRecheckRoute(unittest.TestCase):
             _git_checkout(local)
             _drift(home, conn, "t_rc", [local])
             run = _seed(home, conn, "t_dec", offset=1)
-            rf.seed_mode("ws-iv", "quick", "t_dec")
+            rf.seed_mode("ws-iv", "quick", "t_dec", repository="acme/sample")
             trail.log_decision("intervention_request", card_id="t_dec", workstream="ws-iv", actor="worker",
                                why="ask", result="recorded", evidence=_request(run))
             from hermes_cli import kanban_db
             self.assertTrue(kanban_db.block_task(conn, "t_dec", reason="Which?", kind="needs_input"))
             from factonio.orchestrator.handoffs import handoff_question
-            conn.execute("UPDATE tasks SET body=? WHERE id='t_dec'", (f"- Repository: `acme/sample` (`{local}`)\n",))
+            conn.execute("UPDATE tasks SET body=? WHERE id='t_dec'", (f"- Repository: `acme/other` (`{local}`)\n",))
             conn.commit()
             handoff_question(task_id="t_dec")
             items = _items()

@@ -397,6 +397,10 @@ def check(call_id, tool, **args):
     return manager.invoke_hook("pre_tool_call", tool_name=tool, args=args, tool_call_id=call_id)
 
 first = check("read", "read_file", path="notes.md")
+[ledger] = [m for name, m in sys.modules.items() if name.endswith(".src.factonio.ledger")]
+ledger.append(stream, lambda events: [ledger.New("observation.recorded", "system", dict(
+    kind="assessment_assigned", card_id=card, repository="acme/api", unit="u1",
+    builds=["t_first", "t_retry"], open_ids=[], repeated=[]), cause=events[-1].id)])
 if sys.argv[1] == "advance":
     # Model a compatible pair of changes, not a broken installation. Only B supplies and consumes the new name.
     package = Path("checkout/src/factonio")

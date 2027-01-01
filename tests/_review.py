@@ -54,12 +54,24 @@ def review_cards(cards: list[dict[str, Any]], records: Any = None, runs: Any = N
     return projected, records
 
 
+def failure_order(ids: list[str], order: dict[str, int], *, panel: bool = False) -> int | None:
+    """One Panel begins with its first lane. Independent failures survive until all have been retried."""
+    if not ids or not all(c in order for c in ids):
+        return None
+    return (min if panel else max)(order[c] for c in ids)
+
+
+def _successor(review: dict[str, Any], ids: list[str], order: dict[str, int], builds: list[str]) -> str | None:
+    failed = review["review"].get("verify_card_ids")
+    start = failure_order(failed or ids, order, panel=not failed)
+    return max((b for b in builds if start is not None and order[b] > start), key=order.__getitem__, default=None)
+
+
 def projected(facts: Any) -> Any:
     """Pair a pure board fixture with the matching ledger snapshot, then use the real overlay and item builders."""
     from factonio import ledger
     from factonio.ledger.questions import Question
     from factonio.metrics.workstream_summary.units import _failing_set, unit_change
-    from factonio.orchestrator.review_questions import _successor
     from factonio.projections import ledger as projection, workstream_actions as acts, workstreams as ws
 
     stream = facts.workstream

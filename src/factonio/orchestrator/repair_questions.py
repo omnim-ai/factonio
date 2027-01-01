@@ -31,8 +31,7 @@ from ..verification import retry_assessment as rules
 from ..verification.decision_host import terms_digest
 from ..verification.merge_only import repair_cards
 from ..verification.promise_wait import RetryFacts, awaits_reply, retry_terms
-from ..verification.panel import parse_unit_slug
-from ..verification.review_correction import ReviewTarget, RetryRoute, assessment_stamps
+from ..verification.review_correction import ReviewTarget, RetryRoute, stack_parent_on
 from .build import spawn_build_locked
 from .common import facade
 from .finding_retry import base_records, finding_facts
@@ -69,7 +68,7 @@ def _delivery(repo: dict[str, Any], target: ReviewTarget) -> ReviewTarget:
 
 
 def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any],
-                spec: str, local: bool, known_head: str | None) -> dict[str, Any]:
+                spec: str, local: bool, known_head: str | None, events: list[Event]) -> dict[str, Any]:
     card = next((t for t in reversed(tasks) if t.get("kind") == "assessment" and t["unit"] == unit), None)
     if not card:
         raise Changed("The newest assessment is not finished.")
@@ -77,7 +76,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
     meta, ids, run = card["result"], card["open_ids"], card["run_id"]
     if run is None or rules.assessment_handoff_failures(meta, ids):
         raise Changed("The assessment no longer has a usable result.")
-    records = read_retry_records(deciding=stream)
+    records = read_retry_records(events={stream: events}, deciding=stream)
     if records.reruns is None:
         raise StoreUnreadable("Cannot read the repair budget.")
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
@@ -98,7 +97,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
         raise Changed("The reviewed base is no longer known.")
     build = next(t for t in tasks if t["id"] == review["build_card_id"])
     admission = build["admission"]
-    route = RetryRoute(change.base_branch, change.branch, admission.get("stack_parent_pr") if admission["base"] == change.base_branch else None)
+    route = RetryRoute(change.base_branch, change.branch, stack_parent_on(admission, change.base_branch))
     if local and change.pr_number is not None:
         # The recorded delivery is enough to ask. A tick cannot undo a more recent forge observation.
         live = change._replace(head_sha=known_head or review["reviewed_head_sha"])
@@ -112,26 +111,20 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
             "assessment": card["report_id"], "context": _digest([build["report_id"], facts.ledger, facts.rounds])}
 
 
-def _promise(repo: dict[str, Any], stream: str, tasks: list[dict[str, Any]], runs: dict[str, Any],
+def _promise(unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any],
              card_id: str, block: dict[str, Any] | None, before: Definition, after: Definition) -> dict[str, Any]:
     card = next((t for t in tasks if t["id"] == card_id), None)
     if not card or not block or not awaits_reply(card):
         raise Changed("The amendment is no longer waiting for this answer.")
-    unit = parse_unit_slug(card["body"])
-    stamp = rules.amendment_stamps(card["body"])[1]
-    if not stamp or not stamp.digest or rules.promise_approval_failures(
-            card, repo_full=repo["repo"], workstream=stream, unit=unit):
-        raise Changed("The original promise cannot be established.")
-    if rules.promise_digest(before) != stamp.digest:
-        raise Changed("The original promise has changed.")
+    digest = rules.promise_digest(before)
     proposed = rules.promise_digest(after)
-    if proposed == stamp.digest:
+    if proposed == digest:
         raise Changed("There is no longer a changed promise to approve.")
     original, shown = public_promise(before), public_promise(after)
     if not original or not shown:
         raise Changed(PRIVATE_PROMISE)
-    return {"unit": unit, "card_id": card_id, "block": block["id"], "wait": _digest([block, card["body"]]),
-            "run_id": rules.newest_run_id(runs.get(card_id)), "original": stamp.digest,
+    return {"unit": unit, "card_id": card_id, "block": block["id"], "wait": _digest(block),
+            "run_id": rules.newest_run_id(runs.get(card_id)), "original": digest,
             "proposed": proposed, "before": original, "promise": shown}
 
 
@@ -161,21 +154,22 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
         events = ledger.read(stream)
         tasks = assessment_inputs(events, tasks)
         asking = next((t for t in tasks if t["id"] == card_id), {})
-        stamped = assessment_stamps(asking.get("body"))[0] if kind == "promise_change" else asking.get("repository")
+        record = governing_plan(events)
+        stamped = record.origin.data["repository"] if kind == "promise_change" and record.origin else asking.get("repository")
         repo = facade().get_repo(stamped) if stamped else None
         if not repo or repo["repo"] != stamped:
             raise Changed("The newest assessment is not finished." if not stamped and kind == "retry_limit" else
                           "The question no longer names one registered Repository.")
-        record = governing_plan(events)
         settings = _digest([repo, load_settings(use_root=True)])
         if kind == "promise_change":
-            if not record.request or record.card_id != card_id or record.submission:
+            if (not record.request or record.card_id != card_id or record.submission or
+                    record.request.data["reason"] not in rules.DIGEST_REASONS):
                 raise Changed("The amendment is no longer current.")
             prior = governing_plan(events[:record.request.n - 1]).submission
             if not prior:
                 raise Changed("The original promise is unavailable.")
             _, after = read_definition(run_data_dir(stream))
-            data = _promise(repo, stream, tasks, runs, card_id, block, recorded_definition(prior), after)
+            data = _promise(record.request.data["unit"], tasks, runs, card_id, block, recorded_definition(prior), after)
             token = data["proposed"]
         else:
             if record.request and record.request.data.get("requests_plan") and not record.submission:
@@ -188,7 +182,7 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             from ..verification.review_record import check_inputs, reviews
             attempts = builds(events)
             joined = check_inputs(reviews(events), attempts, review_inputs(attempts, tasks))
-            data = _assessment(repo, stream, unit, joined, runs, token, local, known_head)
+            data = _assessment(repo, stream, unit, joined, runs, token, local, known_head, events)
             # Even an identical Specification can answer a different plan request.
             data["submission"] = record.submission.id if record.submission else None
         return dict(data, slug=repo["slug"], repository=stamped, settings=settings, request=token, board=board_id(), board_mark=board)

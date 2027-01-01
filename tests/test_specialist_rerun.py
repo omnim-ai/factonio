@@ -1308,7 +1308,8 @@ class TestSharedRetries(_Case):
         charge = rc.unit_retries(tasks, runs, read_retry_records(), implicit_unit=True)["by_card"][build]
         if unit is None:  # the readers below serve stamped Units
             return charge, used
-        blocked = [{**t, "status": "blocked"} for t in tasks if t["id"] == build]
+        blocked = [{**t, "status": "blocked", "title": "", "body": "- Unit: `other`", "skills": "[]"}
+                   for t in tasks if t["id"] == build]
         self.assertEqual(workstream_status(workstream=WS)["workstreams"][WS]["units"][UNIT]["retries"], used)
         self.assertEqual(_blocked_unit_retries(db, blocked, "factonio"), {build: used})
         for card in thread_cards(db, workstream=WS)["cards"]:
@@ -1496,9 +1497,12 @@ class TestSharedRetries(_Case):
                 self._reviewed(fx, "reject", "reject")
                 card = fx.tool(expected_attempt=2)["assessment_task_id"]
                 if stamped:
-                    with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
-                        conn.execute("UPDATE tasks SET body = ? WHERE id = ?",
-                                     (ra.stamp_repeated_blockers(_get_task(card).body, ["t_x#1"]), card))
+                    from factonio.orchestrator.guards import keep_wait
+                    keep_wait(WS, None, {"id": card, "body": _get_task(card).body}, ["t_x#1"])
+                with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+                    # Text alone must neither pin nor release the assessment.
+                    body = "" if stamped else ra.stamp_repeated_blockers(_get_task(card).body, ["t_x#1"])
+                    conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body, card))
                 if archived:
                     _archive(card)
                 update_repo("acme/svc", actor="human", max_retries=3)
@@ -1583,6 +1587,12 @@ class TestSharedRetries(_Case):
                 conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (build,))
             self.assertEqual(alerts(build), [], "one of two Retries is spent")
             from factonio import ledger
+            from factonio.runtime.watchdog import _blocked_unit_retries
+            rows = [dict(id=i, workstream=stream, status="blocked", body="", title="")
+                    for i, stream in (("other", "broken"), (build, WS), ("unrelated", WS))]
+            with mock.patch.object(ledger, "read", side_effect=[ledger.LedgerUnavailable("broken"), ledger.read(WS)]) as read:
+                self.assertEqual(_blocked_unit_retries(resolve_kanban_db_path(), rows, ""), {"other": None, build: 1})
+                self.assertEqual(read.call_args_list, [mock.call("broken"), mock.call(WS)])
             with mock.patch("factonio.runtime.watchdog.read_retry_records", side_effect=ledger.LedgerUnavailable("malformed")):
                 self.assertEqual(alerts(build), [("retry_cap_reached",
                                                   "Blocked after 0 consecutive failures (Unit retries unknown): no reason")])

@@ -616,8 +616,10 @@ class TestFindingRetryBinding(FindingRetryCase):
 
     def test_finding_retry_binding_a_stacked_change_keeps_its_recorded_base(self):
         with self.factory():
-            cards = self.verify(self.build(base_branch="feat/parent", stack_parent_change_id=5))
+            build = self.build(base_branch="feat/parent", stack_parent_change_id=5)
+            cards = self.verify(build)
             self.reviewed(cards, code=[CODE])
+            self.edit("UPDATE tasks SET body = '' WHERE id = ?", build)
             fid, before = f"{cards['code']}#1", self.state()
             self.assert_refused(self.retry(fid, base_branch="main"), "base_branch contradicts", before)
             self.assert_refused(self.retry(fid, stack_parent_change_id=6), "stack_parent_pr contradicts", before)
@@ -1319,13 +1321,14 @@ class TestSelectedRetryBase(unittest.TestCase):
             self.assertEqual(again["task_id"], build, again)
             self.assertEqual(case.retry(finding)["base_branch"], "main")
 
-    def test_a_replay_of_a_card_without_a_base_is_refused(self):
+    def test_replay_needs_the_recorded_base_not_a_card_stamp(self):
         case = self.case()
         with case.factory():
             _, finding = self.reviewed_change(case)
             out = case.retry(finding, idempotency_key="k")
-            case.edit("UPDATE tasks SET body = replace(body, '- Default branch: `main`', '') WHERE id = ?", out["task_id"])
-            self.assert_unspent(case, "records no base branch", finding, idempotency_key="k")
+            case.edit("UPDATE tasks SET body = '' WHERE id = ?", out["task_id"])
+            again = case.retry(finding, idempotency_key="k")
+            self.assertEqual((again["task_id"], again["base_branch"]), (out["task_id"], "main"))
 
 
 if __name__ == "__main__":

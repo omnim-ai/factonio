@@ -230,7 +230,8 @@ class TestRepeatedBlockerCore(unittest.TestCase):
                 ("decided", ra.stamp_repeated_blockers(plain, stored), "t_b2", gov, fresh, []),
                 ("decided for another Build", plain, "t_b3", gov, fresh, fresh)):
             with self.subTest(name):
-                tasks = [{"id": "t_as", "title": "[assess] x", "body": body, "created_at": 1}]
+                tasks = [{"id": "t_as", "kind": "assessment_assigned", "unit": "u1", "builds": ["t_b1", "t_b2"],
+                          "repeated": ra.parse_repeated_blockers(body), "body": "", "created_at": 1}]
                 self.assertEqual(ra.early_wait(tasks, "u1", build_id, dec, repeats), expected)
                 self.assertEqual(ra.build_assessment(tasks, "u1", build_id) is not None, build_id == "t_b2")
         self.assertEqual(ra.early_wait([], "u1", "t_b2", gov, fresh), [], "the decision survives deletion")

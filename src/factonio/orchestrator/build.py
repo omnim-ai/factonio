@@ -232,7 +232,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     existing = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key)
     if existing is not None:
         admit_replay(repo, workstream, board, existing)
-        again = None if finding_ids is None else replay_selection(existing, workstream, board, repo, unit, finding_ids)
+        again = None if finding_ids is None else replay_selection(existing, workstream, repo, unit, finding_ids)
         return {}, existing, "", "", None, again
     closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
     selected = None if finding_ids is None else resolve_selection(workstream, board, repo, unit, finding_ids, asked,

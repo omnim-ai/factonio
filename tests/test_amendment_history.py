@@ -70,7 +70,7 @@ class Desk:
         limit._seed([define], {})
         limit.at_limit()
         review = limit.card("t_beh", "behavior", 6, unit="u1")
-        review["parents"] = ("t_b2",)
+        review.update(parents=("t_b2",), change=7)
         finding = {"rule": "r", "kind": "scenario", "severity": "blocking", "input": "i", "observed": "o", "expected": "e"}
         limit._seed([review], {"t_beh": [limit.run("inconclusive", [finding], head_sha=limit.SHA2)]})
         complete_define(WS, define["id"], seeded=count())

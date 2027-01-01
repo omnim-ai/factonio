@@ -119,6 +119,13 @@ class TestBringingBackFromTheArchive(RecordCase):
         self.assertIn("is archived", w.tool("factonio_spawn_build", repo=w.name, workstream=j.id, title="More", body="More.")["error"])
         return before
 
+    def drag_back(self, before: dict[str, str]) -> None:
+        def drag(kb: Any, conn: Any) -> None:
+            with conn:
+                conn.executemany("UPDATE tasks SET status=? WHERE id=?", [(s, c) for c, s in before.items()])
+
+        _host(drag)
+
     def test_it_goes_on_where_it_was(self) -> None:
         for how in ("command", "by hand"):
             for stage in ("passed", "built", "in review"):
@@ -129,12 +136,7 @@ class TestBringingBackFromTheArchive(RecordCase):
                         w.tick()
                     shown = {k: j.shown()[k] for k in ("status", "units")}
                     before = self.put_away(w, j, how)
-
-                    def drag(kb: Any, conn: Any, before: dict[str, str] = before) -> None:
-                        with conn:
-                            conn.executemany("UPDATE tasks SET status=? WHERE id=?", [(s, c) for c, s in before.items()])
-
-                    _host(drag)
+                    self.drag_back(before)
                     w.tick()
                     self.assertEqual({k: j.shown()[k] for k in shown}, shown)
                     if stage == "built":
@@ -142,6 +144,32 @@ class TestBringingBackFromTheArchive(RecordCase):
                     for role in REVIEWERS if stage != "passed" else ():
                         self.assertTrue(j.report(role)["ok"])
                     self.assertTrue(j.agent("land")["merged"])
+
+    def test_what_waited_for_the_owner_waits_again(self) -> None:
+        for about in ("rejection", "limit", "question"):
+            with self.subTest(about=about), world(hosted=True, publish_policy="auto", max_retries="1") as w:
+                j = w.start(mode="feature")
+                self.assertTrue(j.define()["ok"])
+                self.assertTrue(j.spawn_build(unit="value")["ok"])
+                if about == "question":
+                    w.question(j.ready("build").id)
+                else:
+                    self.assertTrue(j.build(3, opens_pr=True)["ok"])
+                    j.review(code="reject", unit="value")
+                if about == "limit":
+                    self.assertTrue(j.repair(4)["ok"])
+                    j.review(code="reject", issue="VALUE has another problem", unit="value")
+                    self.assertFalse(j.repair(5).get("ok"))
+                    self.assertTrue(j.assess()["ok"])
+                w.tick()
+                self.assertEqual(w.waiting(), [(j.id, about)])
+                for _ in range(2):
+                    before = self.put_away(w, j, "command")
+                    self.assertEqual(w.waiting(), [])
+                    self.drag_back(before)
+                    for _ in range(3):
+                        w.tick()
+                    self.assertEqual(w.waiting(), [(j.id, about)])
 
     def test_it_stays_away_when_its_cards_are_deleted(self) -> None:
         with world(hosted=True, publish_policy="auto") as w:

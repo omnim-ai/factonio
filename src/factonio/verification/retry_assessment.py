@@ -49,21 +49,18 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import (
     AMENDMENT_REASONS as AMENDMENT_REASONS, ASSESS_PHASE, REJECT_VERDICTS, RETRY_OUTCOMES as OUTCOMES,
-    SPECIALIST_PHASE, VERIFY_PHASES, contains_holdout_reference,
+    contains_holdout_reference,
 )
 from .findings_ledger import (
     GROUP_OPEN_CODE, LANE_VERDICTS, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, card_lane, finding_failures,
     ledger_groups, repair_saw, unfinished_verify_cards, unit_builds,
 )
 from .land_gate import SPECIALIST_VERDICTS
-from .panel import (
-    card_targets, classify_phase_from_card, parse_unit_slug,
-)
-from .panel_parts.stamps import REPO_LINE_RE, SELECTED_FINDINGS_LABEL, card_header_block
-from .pause import round_card_ids, round_lane_ids
+from .panel_parts.stamps import card_header_block
+from .pause import round_card_ids
 from .review_correction import (
-    MANDATORY_LABEL, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, completed_run,
-    delivered_target, header_stamp as _one, lane_cards, mandatory_findings_stamp, repaired_ids, reports_target,
+    FindingFacts, ReviewTarget, assessment_stamps as assessment_stamps, completed_run,
+    delivered_target, header_stamp as _one, lane_cards, repaired_ids, reports_target,
     round_mismatch, round_reviewed, selection_refusal, specialist_finding,
 )
 from .retry_charges import UNKNOWN_RETRIES, fresh_budget
@@ -81,12 +78,8 @@ INVENTORY_FIELDS: tuple[str, ...] = ("location", "violation", "fix")
 FIX_INVENTORY_HEADING = "## Fix Inventory"
 OWNER_DIRECTION_HEADING = "## Owner Direction"
 _DECISION_ID = r"e_[0-9a-f]{12}"
-_RETRY_LABELS = (MANDATORY_LABEL, SELECTED_FINDINGS_LABEL)
-_DELIVERY_RE = re.compile(r"^\s*- (?:Unit|Local branch target|Target base branch|Stack parent|Seed branch|Change|"
-                          rf"{'|'.join(label[2:-1] for label in _RETRY_LABELS)})\b", re.MULTILINE)
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
-_PREVIOUS_BUILD_RE = re.compile(r"^- Previous Build Card: `([^`\n]+)`", re.MULTILINE)
 REPEATED_LABEL = "- Repeated blockers:"
 _REPEATED_RE = re.compile(rf"^{REPEATED_LABEL} (`[^`\n]+`(?: `[^`\n]+`)*)[ \t]*$", re.MULTILINE)
 DIGEST_REASONS: tuple[str, ...] = ("approach", "scenario_fix")
@@ -105,30 +98,15 @@ def parse_amendment_stamp(body: Any) -> Optional[str]:
     return _one(_AMENDMENT_RE, body)
 
 
-def stamped_delivery_work(body: Any) -> bool:
-    """Does the header hold a delivery stamp, even malformed, besides one exact ``none`` line per findings stamp?"""
-    header = "\n" + card_header_block(body)
-    header = header.replace("\n" + mandatory_findings_stamp(()), "\n", 1)
-    return _DELIVERY_RE.search(header) is not None
-
-
 def assessment_idempotency_key(workstream: str, unit: Optional[str], newest_build_id: str) -> str:
     """One assessment Card per budget state: the Workstream, the Unit (``-``: implicit) and its newest Build Card."""
     return f"retry-assessment:{workstream}:{unit or '-'}:{newest_build_id}"
 
 
 def assessment_data(card: Mapping[str, Any], meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
-    """Freeze the worker's assignment and only the checked public fields of the report."""
+    """Public report fields only. Assignment and coverage are checked under the ledger lock."""
     from ..foundation.vocabulary import barrier_text, hidden_names
 
-    body = card["body"]
-    repo, stream, unit = assessment_stamps(body)
-    ids = ledger_open_code_ids(body)
-    failures = assessment_handoff_failures(meta, ids)
-    if failures:
-        raise ValueError("; ".join(failures))
-    if not repo or not stream or stream != card["workstream"]:
-        raise ValueError("The assessment needs a Repository and its assigned Workstream.")
     hidden = hidden_names(meta, restricted)
 
     def public(value: str) -> str:
@@ -137,9 +115,8 @@ def assessment_data(card: Mapping[str, Any], meta: dict[str, Any], restricted: l
     inventory = [dict(finding_ids=[public(i) for i in item["finding_ids"]], **{k: public(item[k]) for k in INVENTORY_FIELDS})
                  for item in meta.get("inventory") or []]
     result = dict(outcome=meta["outcome"], why=public(meta["why"]), recommendation=public(meta["recommendation"]), inventory=inventory)
-    return dict(kind="assessment", card_id=card["id"], run_id=card["current_run_id"], unit=unit, repository=repo,
-                created_at=card["created_at"], seq=card["seq"], builds=previous_builds(body), repeated=parse_repeated_blockers(body),
-                open_ids=ids, result=result)
+    return dict(kind="assessment", card_id=card["id"], run_id=card["current_run_id"],
+                created_at=card["created_at"], seq=card["seq"], result=result)
 
 
 def newest_run_id(runs: Any) -> Optional[int]:
@@ -205,15 +182,11 @@ def decided_assessment(decision: Optional[Mapping[str, Any]], runs: Mapping[str,
 
 def bound_amendments(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], workstream: str,
                      unit: Optional[str]) -> list[dict[str, Any]]:
-    """The Define amendment Cards of ``tasks`` stamped for exactly ``decision``, its reason, ``workstream`` and
-    ``unit`` (`amendment_binding_failures`), in Kanban Card order."""
-    if decision is None:
+    """Only the Card delivered by this amendment action belongs to the decision."""
+    if (not decision or decision["choice"] not in AMENDMENT_CHOICES or not decision.get("started")
+            or (decision["workstream"], decision["unit"]) != (workstream, unit)):
         return []
-    reason = next((r for r, c in _REASON_CHOICE.items() if c == decision["choice"]), None)
-    if reason is None:
-        return []
-    return board_order([t for t in tasks if isinstance(t, Mapping) and not amendment_binding_failures(
-        t, workstream=workstream, unit=unit, reason=reason, decision_id=decision["id"])])
+    return [dict(t) for t in tasks if isinstance(t, Mapping) and t.get("id") == decision["started"]]
 
 
 def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], workstream: str,
@@ -376,32 +349,16 @@ def _branch_roots(builds: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     return roots
 
 
-def _change(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], roots: Mapping[str, str], repo: str
-            ) -> Optional[tuple[str, Any]]:
-    """The recorded Build delivery and its Verify Card must agree on one Change."""
-    found = set()
-    for card in cards:
-        phase = classify_phase_from_card(card)
-        if phase == "build":
-            handoff = card.get("handoff")
-            if not handoff or not handoff["head"]:
-                return None
-            branch = handoff["branch"]
-            found.add((card["repo"].lower(), handoff["change_id"] or roots.get(branch, branch)))
-            continue
-        if "check_report" in card:
-            branch = card["branch"]
-            found.add((card["repo"].lower(), card["pr_number"] or roots.get(branch, branch)))
-            continue
-        named = {"phase": phase, "body": card_header_block(card.get("body"))}
-        pr, local = card_targets(named, [])
-        if pr is None and local is None:
-            pr, local = card_targets(named, list(runs.get(card["id"]) or []))
-        if pr is not None:
-            found.add((str(pr["repo"]).lower(), pr["number"]))
-        elif local is not None:
-            found.add((str(local["repo"] or repo).lower(), roots.get(local["branch"], local["branch"])))
-    return found.pop() if len(found) == 1 else None
+def _change(check: Mapping[str, Any], build: Mapping[str, Any], roots: Mapping[str, str]) -> Optional[tuple[str, Any]]:
+    """The reported Build and recorded review must name one Change."""
+    handoff = build.get("handoff")
+    if not handoff or not handoff["head"] or not check.get("check_report"):
+        return None
+    delivered = handoff["change_id"] or roots.get(handoff["branch"], handoff["branch"])
+    reviewed = check["pr_number"] or roots.get(check["branch"], check["branch"])
+    if not delivered or delivered != reviewed or build["repo"].lower() != check["repo"].lower():
+        return None
+    return build["repo"].lower(), delivered
 
 
 def _rejects(report: Optional[Mapping[str, Any]]) -> bool:
@@ -429,9 +386,9 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
                if r["lane"] in lanes and _rejects(r)}
 
     def moved(first: Mapping[str, Any], last: Mapping[str, Any]) -> bool:
-        change = _change([cards[first["card_id"]], builds[first["round"] - 1]], runs, roots, repo)
+        change = _change(cards[first["card_id"]], builds[first["round"] - 1], roots)
         return None not in (change, first["head_sha"], last["head_sha"]) and first["head_sha"] != last["head_sha"] \
-            and change == _change([cards[last["card_id"]], builds[-1]], runs, roots, repo)
+            and change == _change(cards[last["card_id"]], builds[-1], roots)
 
     def repeats(entry: Mapping[str, Any]) -> bool:
         if not repair_saw(builds[-1], by_card[entry["source"]["card_id"]], entry["id"]):
@@ -470,20 +427,10 @@ def stamp_repeated_blockers(body: Any, repeats: Sequence[str]) -> str:
     return stamped
 
 
-def previous_builds(body: Any) -> list[str]:
-    return _PREVIOUS_BUILD_RE.findall(card_header_block(body))
-
-
 def build_assessment(tasks: Any, unit: Optional[str], build_id: str) -> Optional[dict[str, Any]]:
-    """An assessment result or its still outstanding assignment, never a finished Card."""
-    for card in reversed(board_order(tasks)):
-        if card.get("kind") == "assessment":
-            if card["unit"] == unit and card["builds"][-1] == build_id:
-                return card
-        elif card.get("status") != "done" and classify_phase_from_card(card) == ASSESS_PHASE:
-            if assessment_stamps(card.get("body"))[2] == unit and previous_builds(card.get("body"))[-1:] == [build_id]:
-                return card
-    return None
+    """An assessment result or its outstanding assignment, never the Card's instructions."""
+    return next((card for card in reversed(board_order(tasks)) if card.get("kind") in ("assessment", "assessment_assigned")
+                 and card["unit"] == unit and card["builds"][-1] == build_id), None)
 
 
 def early_wait(tasks: Sequence[Any], unit: Optional[str], build_id: str, decision: Optional[Mapping[str, Any]],
@@ -497,9 +444,7 @@ def early_wait(tasks: Sequence[Any], unit: Optional[str], build_id: str, decisio
     if decision is not None and decision.get("build") == build_id:
         return []
     card = build_assessment(tasks, unit, build_id)
-    if card and card.get("kind") == "assessment":
-        return list(card["repeated"] or repeats)
-    return parse_repeated_blockers(card["body"] if card else None) or list(repeats)
+    return list(card["repeated"] or repeats) if card else list(repeats)
 
 
 # --- Assessment outcome ------------------------------------------------------------------------------------------
@@ -690,23 +635,6 @@ def amendment_idempotency_key(workstream: str, unit: Optional[str], decision_id:
     return None if client_key is None else f"{scope}:scenario_fix:{client_key}"
 
 
-def amendment_binding_failures(card: Optional[Mapping[str, Any]], *, workstream: str, unit: Optional[str],
-                               reason: str, decision_id: Optional[str]) -> list[str]:
-    """Why ``card`` is not the Define amendment Card of ``reason`` (and ``decision_id``) for ``unit`` in
-    ``workstream``: its trusted header must be stamped for exactly them (``[]``: it binds)."""
-    if card is None:
-        return [f"no Card of Workstream {workstream}"]
-    body = card.get("body")
-    out = [] if classify_phase_from_card(card) == "define" else [f"{card.get('id')} is no Define Card"]
-    stamps = amendment_stamps(body)[1]
-    got = (_one(WORKSTREAM_RE, body), parse_unit_slug(body), stamps.reason if stamps else None,
-           stamps.decision_id if stamps else None)
-    if got != (workstream, unit, reason, decision_id):
-        out.append(f"{card.get('id')} is stamped for Workstream {got[0]!r}, Unit {got[1]!r}, amendment {got[2]!r} "
-                   f"and decision {got[3]!r}, not {workstream!r}, {unit!r}, {reason!r}, {decision_id!r}")
-    return out
-
-
 def amendment_refusal(reason: Any, decision: Optional[Mapping[str, Any]], open_non_code_ids: Sequence[str]
                       ) -> Optional[str]:
     """Why a Define amendment of ``reason`` cannot be spawned (``None``: it can). ``decision`` is the Unit's governing
@@ -738,25 +666,6 @@ def promise_text(definition: Definition) -> str:
         for case in c.cases:
             lines.extend((f"Starting state: {case.start}", f"Action: {case.action}", f"Expected: {case.expected}"))
     return "\n".join([*lines, "Non-goals:", *definition.non_goals])
-
-
-def promise_approval_failures(card: Optional[Mapping[str, Any]], *, repo_full: str, workstream: str,
-                              unit: Optional[str]) -> list[str]:
-    """Why the owner cannot approve a promise change for ``card`` (``[]``: they can): it must be a not yet ``done``
-    Define amendment Card of ``repo_full`` / ``workstream`` / ``unit`` whose well-formed stamps carry a promise
-    digest (a ``spec_conflict`` amendment needs no approval)."""
-    if card is None:
-        return [f"no Card of Workstream {workstream}"]
-    stamps = amendment_stamps(card.get("body"))[1]
-    if stamps is None or stamps.digest is None:
-        return [f"{card.get('id')} is no amendment Card with one well-formed promise digest stamp"]
-    out = amendment_binding_failures(card, workstream=workstream, unit=unit, reason=stamps.reason,
-                                     decision_id=stamps.decision_id)
-    if _one(REPO_LINE_RE, card.get("body")) != repo_full:
-        out.append(f"{card.get('id')} is not stamped for Repository {repo_full!r}")
-    if str(card.get("status") or "").strip().lower() in ("done", "archived"):
-        out.append(f"{card.get('id')} has already handed off (status {card.get('status')!r})")
-    return out
 
 
 def promise_approved(events: Sequence[Any], *, card_id: str, workstream: str, unit: Optional[str],
@@ -869,18 +778,10 @@ def _current_delivery(facts: FindingFacts) -> tuple[Mapping[str, Any], Mapping[s
     return build, row, target
 
 
-def _reviewed(facts: FindingFacts, card_id: str, build: Mapping[str, Any], target: ReviewTarget) -> bool:
-    """Is ``card_id`` a Card of exactly this Build's round: it `reports_target`, one active round names it, it is
-    linked to no other Build and is newer than this one?"""
-    order = [str(t["id"]) for t in board_order(facts.tasks)]
+def _reviewed(facts: FindingFacts, card_id: str, target: ReviewTarget) -> bool:
+    """Only a delivered check can answer, and only the newest. Its round was already matched to the current Build."""
     card = next((t for t in facts.tasks if str(t["id"]) == card_id), None)
-    rostering = [r for r in facts.rounds if not r.get("is_superseded") and card_id in round_lane_ids(r["evidence"])]
-    if card and "check_report" in card:
-        return card["build_card_id"] == build["id"] and card["newest"] and reports_target(facts, card, target)
-    others = {str(t["id"]) for t in facts.tasks if classify_phase_from_card(t) == "build"} - {str(build["id"])}
-    return card is not None and reports_target(facts, card, target) and len(rostering) == 1 \
-        and not others & {str(p) for p in card.get("parents") or ()} \
-        and order.index(card_id) > order.index(str(build["id"]))
+    return bool(card and card.get("newest") and reports_target(facts, card, target))
 
 
 def _lane_reported(facts: FindingFacts, card_id: str, lane: str, row: Mapping[str, Any]) -> bool:
@@ -891,16 +792,6 @@ def _lane_reported(facts: FindingFacts, card_id: str, lane: str, row: Mapping[st
         and meta.get("verdict") in LANE_VERDICTS[lane]
 
 
-def _unrecorded_reviews(facts: FindingFacts, build: Mapping[str, Any]) -> list[str]:
-    """The Unit's Verify Cards newer than ``build`` that no recorded round names: which review is current is unknown."""
-    order = board_order(facts.tasks)
-    newer = order[[str(t["id"]) for t in order].index(str(build["id"])) + 1:]
-    named = {i for r in facts.rounds for i in round_lane_ids(r["evidence"])}
-    return [str(t["id"]) for t in newer if parse_unit_slug(t.get("body")) == facts.unit
-            and classify_phase_from_card(t) in (*VERIFY_PHASES, SPECIALIST_PHASE)
-            and str(t.get("status") or "").strip().lower() not in ("archived", "cancelled") and str(t["id"]) not in named]
-
-
 def round_reviews(facts: FindingFacts, build: Mapping[str, Any], row: Mapping[str, Any], target: ReviewTarget
                   ) -> tuple[dict[str, str], dict[str, Any]]:
     """``(built-in lanes, rostered reviewers)`` by Card id of ``row``'s round, once every built-in lane and required
@@ -909,8 +800,8 @@ def round_reviews(facts: FindingFacts, build: Mapping[str, Any], row: Mapping[st
     if needed is None or roster is None:
         raise selection_refusal("the newest Verify round's record is incomplete or malformed; run a fresh Verify")
     lanes, reviewers = lane_cards(row["evidence"]), {str(r["card_id"]): r for r in roster if r["card_id"]}
-    open_cards = unfinished_verify_cards(facts.tasks, facts.unit) or _unrecorded_reviews(facts, build)
-    bad = open_cards or [i for i in needed if not _reviewed(facts, i, build, target) or not (
+    open_cards = unfinished_verify_cards(facts.tasks, facts.unit)
+    bad = open_cards or [i for i in needed if not _reviewed(facts, i, target) or not (
         _lane_reported(facts, i, lanes[i], row) if i in lanes else reviewers[i]["state"] in SPECIALIST_VERDICTS)]
     if bad:
         raise selection_refusal(f"required review {', '.join(bad)} is unfinished or not bound to Build {build['id']}'s round; "
@@ -941,7 +832,7 @@ def select_findings(facts: FindingFacts, ids: Sequence[str]) -> tuple[ReviewTarg
     out = []
     for fid in ids:
         card_id, _, ordinal = fid.partition("#")
-        if card_id not in lanes and (card_id not in reviewers or not _reviewed(facts, card_id, build, target)):
+        if card_id not in lanes and (card_id not in reviewers or not _reviewed(facts, card_id, target)):
             raise selection_refusal(f"{fid} is not from the current Verify round of Build {build['id']}, or its Card reports "
                                     "another target")
         run, meta = completed_run(facts.runs, cards[card_id])

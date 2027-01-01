@@ -16,11 +16,13 @@ _FACTS = {
 }
 
 
-def observations(events: Sequence[Event], kind: str) -> list[Event]:
+def observations(events: Sequence[Event], kind: str, *, whole: bool = True) -> list[Event]:
+    """What workers handed over. A page that only shows can leave a damaged one out; a decision cannot (``whole``)."""
     found = [e for e in events if e.type == "observation.recorded" and e.actor == "worker" and e.data["kind"] == kind]
-    if not all(e.data.keys() >= _FACTS[kind] for e in found):
+    readable = [e for e in found if e.data.keys() >= _FACTS[kind]]
+    if whole and readable != found:
         raise LedgerUnavailable("A worker's handoff in the record is unreadable.")
-    return found
+    return readable
 
 
 def handoff(events: Sequence[Event], data: dict[str, Any], *, closed: bool = False) -> list[New]:
@@ -65,10 +67,39 @@ def _assignment(events: Sequence[Event], data: dict[str, Any]) -> str | None:
     return cause
 
 
-def assessment_inputs(events: Sequence[Event], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Use scheduling state only until the worker reports."""
+def _assigned(event: Event) -> bool:
+    d = event.data
+    return (event.actor == "system" and d.keys() >= {"card_id", "repository", "unit", "builds", "repeated", "open_ids"}
+            and all(isinstance(d[k], str) and d[k] for k in ("card_id", "repository"))
+            and (d["unit"] is None or isinstance(d["unit"], str) and bool(d["unit"]))
+            and all(isinstance(d[k], list) and all(isinstance(i, str) and i for i in d[k]) for k in ("builds", "repeated", "open_ids"))
+            and bool(d["builds"]))
+
+
+def assessment_assignments(events: Sequence[Event], *, whole: bool = True) -> dict[str, dict[str, Any]]:
+    """What each assessor was asked, whatever became of the text on its Card. ``whole`` as in `observations`."""
+    found: dict[str, dict[str, Any]] = {}
+    for event in events:
+        d = event.data
+        if event.type != "observation.recorded" or d.get("kind") != "assessment_assigned":
+            continue
+        previous = found.get(d["card_id"]) if _assigned(event) else None
+        if not _assigned(event) or previous and (
+                previous["repeated"] or not d["repeated"] or d != dict(previous, repeated=d["repeated"])):
+            if whole:
+                raise LedgerUnavailable("Cannot read what the assessor was asked.")
+            continue
+        found[d["card_id"]] = d
+    return found
+
+
+def assessment_inputs(events: Sequence[Event], tasks: list[dict[str, Any]], *, whole: bool = True) -> list[dict[str, Any]]:
+    """Use scheduling state only until the worker reports. An archived assessor can come back, a deleted one cannot: ask another."""
     by_id = {t["id"]: t for t in tasks}
-    for event in observations(events, "assessment"):
+    for cid, assignment in assessment_assignments(events, whole=whole).items():
+        if cid in by_id:
+            by_id[cid] = dict(by_id[cid], **assignment, phase="assess")
+    for event in observations(events, "assessment", whole=whole):
         d = event.data
         by_id[d["card_id"]] = dict(d, id=d["card_id"], workstream=event.stream, phase="assess", status="done",
                                    title="Retry assessment", body="", report_id=event.id)

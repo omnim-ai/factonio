@@ -1053,7 +1053,7 @@ class TestSidebarRetryWrite(_Case):
             with self.home(), self.subTest(base=base):
                 cid = self.assess()
                 self.rewrite("t_c2", {"verdict": "reject", "findings": ["x"], "head_sha": SHA2, "base_branch": "main"})
-                _seed([{**card("t_h", "behavior", 4), "parents": ("t_b2",)}], {"t_h": [run("pass", [], head_sha=SHA2, base_branch=base)]})
+                _seed([{**card("t_h", "behavior", 4), "parents": ("t_b2",), "change": 7}], {"t_h": [run("pass", [], head_sha=SHA2, base_branch=base)]})
                 _complete(cid, _full_fix(cid))
                 self.assertEqual(question(WS, cid) is not None, base == "main")
 

@@ -658,6 +658,13 @@ class TestPlanGate(_Case):
 
 
 class TestPromiseGate(_Case):
+    @staticmethod
+    def amend(stream: str, card_id: str, reason: str) -> None:
+        ledger.append(stream, lambda _: [
+            ledger.New("action.requested", "orchestrator", dict(kind="amendment", reason=reason, unit="u1")),
+            ledger.New("action.settled", "system", dict(outcome="done", result={"card_id": card_id}), cause=ledger.PREVIOUS),
+        ])
+
     @contextlib.contextmanager
     def waiting(self, reason: str = "approach", **kw: Any) -> Iterator[Any]:
         with isolated_hermes_home() as home:
@@ -671,7 +678,7 @@ class TestPromiseGate(_Case):
             self.proposal = checked(greeting("greets twice"))
             card["body"] = card["body"].replace("e" * 64, self.original)
             _seed([card], {})
-            record_start(WS, REPO, define=card["id"])
+            self.amend(WS, card["id"], reason)
             (run_data_dir(WS) / "definition.json").write_text(json.dumps(greeting("greets twice")))
             self.block(QUESTION)
             yield home
@@ -782,8 +789,13 @@ class TestPromiseGate(_Case):
         with self.waiting("spec_conflict"):
             self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
         with self.waiting():
+            before = self.offers()
+            self.assertEqual(set(before), {"approve_promise", "keep_promise"})
             with contextlib.closing(_db()) as conn, conn:
                 conn.execute("UPDATE tasks SET body = replace(body, ?, 'short') WHERE id = 't_am'", (self.original,))
+            check_questions()
+            self.assertEqual(self.offers(), before)
+            record_start(WS, REPO, define="another")
             check_questions()
             self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
 
@@ -817,7 +829,7 @@ class TestPromiseGate(_Case):
             card["body"] = card["body"].replace("Card\n", f"Card\n- Repository: `{OTHER}`\n", 1).replace("e" * 64, self.original)
             _seed([card], {})
             pr._board("UPDATE tasks SET tenant = ? WHERE id = 't_other'", other)
-            record_start(other, OTHER, define="t_other")
+            self.amend(other, "t_other", "approach")
             (run_data_dir(other) / "definition.json").write_text(json.dumps(greeting("greets twice")))
             self.block("May the other promise change?", card_id="t_other", stream=other)
             inbox = served()
@@ -838,6 +850,9 @@ class TestPromiseGate(_Case):
                 build_of(repo, WS)
                 self.assertEqual((self.offers(warm=True), self.offers()), (before, before))
                 self.assertEqual([i["repo"] for i in self.api.items("decision")], [REPO])
+                check_questions()
+                before = self.offers()
+                self.assertEqual(set(before), {"approve_promise", "keep_promise"})
                 stamp = f"- Repository: `{REPO}`\n"
                 for bad in ("", "- Repository: `acme/none`\n", f"- Repository: `{OTHER.upper()}`\n", stamp * 2,
                             f"{stamp}- Repository: `{OTHER}`\n"):
@@ -846,10 +861,10 @@ class TestPromiseGate(_Case):
                         with conn:
                             conn.execute("UPDATE tasks SET body = ? WHERE id = 't_am'", (text.replace(stamp, bad),))
                         check_questions()
-                        self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
+                        self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (0, before))
                         with conn:
                             conn.execute("UPDATE tasks SET body = ? WHERE id = 't_am'", (text,))
-                        repair_question(WS, "t_am")
+                        self.assertEqual(self.offers(), before)
                 self.recorded(self.api.post(PROMISE, body(self.offers()["approve_promise"])))
                 self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (0, {}))
             with self.subTest(repo=repo, reason="spec_conflict"), self.waiting("spec_conflict") as home:

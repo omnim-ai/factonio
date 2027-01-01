@@ -730,7 +730,6 @@ class TestDefineHandoffGate(unittest.TestCase):
         source = Path(res["spec_path"]).with_name("definition.json")
         variants = (body.replace("- Definition output path:", "- Spec path:"),
                     body.replace(f"`{source}`", "`definition.json`"),
-                    body.replace("- Mode: `feature`", "- Mode: `chore`").replace("- Workstream Mode: `feature`", ""),
                     body.replace(f"- Hidden Holdout directory: `{res['holdout_dir']}`\n",
                                  f"- Hidden Holdout directory: `{res['holdout_dir']}`\n- Hidden Holdout directory: `/x`\n"))
         for variant in variants:
@@ -741,6 +740,15 @@ class TestDefineHandoffGate(unittest.TestCase):
                     conn.commit()
                 self.dg.clear_define_card_cache()
                 self.assertEqual(self._failed(self._complete(res["task_id"])), ["outputs_undeclared"])
+
+        changed = body.replace("- Mode: `feature`", "- Mode: `chore`").replace("- Workstream Mode: `feature`", "")
+        self.assertNotEqual(changed, body)
+        with connect_closing() as conn, conn:
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (changed, res["task_id"]))
+        _claim(res["task_id"])
+        self.dg.clear_define_card_cache()
+        self.assertEqual(self.dg.load_define_card(res["task_id"]).mode, "feature")
+        self.assertIsNone(self._complete(res["task_id"]))
 
     def test_only_cards_carrying_the_define_skill_are_gated(self):
         from hermes_cli import kanban_db as kb

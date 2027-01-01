@@ -48,10 +48,8 @@ from .deferred_criteria import deferred_kinds
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
     parse_json_dict,
-    parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block
-from .pause import card_target_head as card_target_head
 from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
@@ -107,12 +105,12 @@ def card_lane(card: Mapping[str, Any]) -> Optional[str]:
 
 
 def unit_cards(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
-    """The Build and ledger-lane Verify Cards stamped ``unit`` (``None``: unstamped), input order, with ``phase``."""
+    """The Build and review inputs explicitly assigned to this Unit, in input order."""
     out: list[dict[str, Any]] = []
     for task in tasks if isinstance(tasks, (list, tuple)) else []:
         if not isinstance(task, Mapping) or task.get("id") is None:
             continue
-        if (task["unit"] if "unit" in task else parse_unit_slug(task.get("body"))) != unit:
+        if "unit" not in task or task["unit"] != unit:
             continue
         projected = {**task, "phase": classify_phase_from_card(task)}
         if projected["phase"] == "build" or card_lane(projected) is not None:

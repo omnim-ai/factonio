@@ -25,6 +25,7 @@ class RetryRecords(NamedTuple):
     rounds: Mapping[str, dict[str | None, tuple[Round, ...]]] | None = None
 
     handoffs: Mapping[str, Sequence[Any]] | None = None
+    deciding: str | None = None
 
     @classmethod
     def from_events(cls, events: Mapping[str, list[Event]], deciding: str | None = None) -> RetryRecords:
@@ -34,12 +35,12 @@ class RetryRecords(NamedTuple):
         merge_only = frozenset(a.card_id for groups in histories.values() for group in groups.values()
                                for a in group.attempts if a.start.data["kind"] == "merge_only")
         reruns = sorted((r for name, rows in events.items() for r in replacements(rows, whole=name == deciding)), key=lambda r: r["seq"])
-        return cls(merge_only, reruns=reruns, histories=histories, rounds=checks, handoffs=events)
+        return cls(merge_only, reruns=reruns, histories=histories, rounds=checks, handoffs=events, deciding=deciding)
 
     def inputs(self, stream: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from ..ledger.observations import assessment_inputs
         groups = dict(self.units(stream))
-        assigned = assessment_inputs((self.handoffs or {}).get(stream, ()), tasks)
+        assigned = assessment_inputs((self.handoffs or {}).get(stream, ()), tasks, whole=stream == self.deciding)
         return check_inputs((self.rounds or {}).get(stream, {}), groups, review_inputs(groups, assigned))
 
     def units(self, stream: str) -> Mapping[str | None, UnitBuilds]:

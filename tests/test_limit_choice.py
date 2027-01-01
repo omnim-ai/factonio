@@ -13,6 +13,7 @@ from typing import Any
 from unittest import mock
 
 from factonio import ledger
+from factonio.ledger.questions import questions
 from tests._promise_world import SESSION, Offer, Work, World, _host, nothing_is_asked, world
 
 CHOICES = {"one more Build", "another approach", "change the request", "fix the check"}
@@ -276,6 +277,17 @@ class TestItHoldsWhenThingsGoWrong(LimitCase):
         self.assertEqual(self.pressed(w, old, NOTE)[0], 201)
         w.tick()
         self.assertEqual(len(self.cards(j)), len(before) + 1)
+
+    def test_an_amendment_that_changes_the_promise_can_still_ask_a_question(self) -> None:
+        """The owner already agreed to another promise, so nobody asks for that again. What its worker asks reaches the owner."""
+        w, j = self.at_limit("feature")
+        self.assertEqual(self.pressed(w, w.offers(j.id, "limit")["change the request"], NOTE)[0], 201)
+        w.tick()
+        amendment = j.ready("define")
+        w.question(amendment.id)
+        asked = [q.asked.data["kind"] for q in questions(ledger.read(j.id)).values() if not q.end]
+        self.assertEqual(asked, ["worker_question"], "at once, not with the next tick")
+        self.assertEqual([about for stream, about in w.waiting() if stream == j.id], ["question"])
 
     def test_an_opened_question_says_the_same_as_the_inbox(self) -> None:
         w, j = self.at_limit()

@@ -63,7 +63,23 @@ def _read_define_card(db_path: str, card_id: str) -> Optional[DefineCard]:
         "r.started_at FROM task_runs r WHERE r.id = tasks.current_run_id AND r.task_id = tasks.id) AS run_started_at"))
     if row is None:
         return None
-    card, claimed = define_card_from_row(row), row["status"] == "running" or row["current_run_id"] is not None
+    from .. import ledger
+    from ..ledger.plans import amendment_request, governing_plan
+    from ..verification.retry_assessment import AmendmentStamps
+    from .run_documents import original_promise
+
+    mode = amendment = unit = None
+    if row["workstream"] and "factonio:define" in (row["skills"] or ""):
+        events = ledger.read(row["workstream"])
+        plan = governing_plan(events)
+        request = amendment_request(events, card_id)
+        if plan.origin and (plan.card_id == card_id or request):
+            mode = plan.origin.data["mode"]
+        if request:
+            unit = request.data["unit"]
+            amendment = AmendmentStamps(request.data["reason"], request.cause, original_promise(events, request))
+    card = define_card_from_row(row, requested_mode=mode, amendment=amendment, unit=unit)
+    claimed = row["status"] == "running" or row["current_run_id"] is not None
     if card is not None and claimed and not isinstance(card.run_started_at, int):
         raise RuntimeError(f"the current run of Card {card_id} has no readable start time")
     return card

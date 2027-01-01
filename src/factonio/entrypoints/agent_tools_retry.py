@@ -11,30 +11,37 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own assessment Card: block until its
     metadata holds a valid outcome (`retry_assessment.assessment_handoff_failures`); ``None`` for any other Card."""
     from ..orchestrator.retry_limit import load_assessment_card
-    from ..verification.retry_assessment import assessment_handoff_failures, ledger_open_code_ids
+    from .. import ledger
+    from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
+    from ..ledger.observations import assessment_assignments, handoff
+    from ..orchestrator.guards import restricted_scenario_names
+    from ..verification.retry_assessment import assessment_data, assessment_handoff_failures
+    from .agent_tools_verify_handoff import assigned_run
 
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_assessment_card(card_id) if card_id else None
     if card is None:
         return None
-    failures = assessment_handoff_failures(completion_metadata(args), ledger_open_code_ids(card.get("body")))
-    if not failures:
-        from .. import ledger
-        from ..ledger.observations import handoff
-        from ..orchestrator.guards import restricted_scenario_names
-        from ..verification.retry_assessment import assessment_data
+    assigned_run(card, "assessment")
+    stream = card["workstream"]
+    restricted = restricted_scenario_names(stream)
+    meta = completion_metadata(args)
 
-        from .agent_tools_verify_handoff import assigned_run
+    def write(events: list[ledger.Event]) -> list[ledger.New]:
+        assignment = assessment_assignments(events).get(card_id)
+        if not assignment:
+            raise ValueError("No recorded assessment assignment for this Card.")
+        failures = assessment_handoff_failures(meta, assignment["open_ids"])
+        if failures:
+            raise ValueError("; ".join(failures))
+        data = {**assignment, **assessment_data(card, meta, restricted)}
+        return handoff(events, data, closed=card["status"] in INACTIVE_CARD_STATUSES)
 
-        assigned_run(card, "assessment")
-        stream = card["workstream"]
-        data = assessment_data(card, completion_metadata(args), restricted_scenario_names(stream))
-        ledger.append(stream, lambda events: handoff(events, data))
-        return None
-    return {"action": "block", "message": (
-        "BLOCKED: kanban_complete of a Retry-limit assessment Card needs metadata with exactly one outcome, its why, "
-        f"a recommendation and, for complete_fix, the full inventory: {'; '.join(failures)}. Fix the metadata and "
-        "retry kanban_complete.")}
+    try:
+        ledger.append(stream, write)
+    except ValueError as exc:
+        return {"action": "block", "message": f"BLOCKED: kanban_complete of a Retry-limit assessment Card: {exc}"}
+    return None
 
 
 SPAWN_AMENDMENT = "factonio_spawn_amendment"

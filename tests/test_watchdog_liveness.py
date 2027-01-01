@@ -835,10 +835,13 @@ class TestWatchdogUnitRetries(_SeededHome):
                 self.assertEqual(found["t_l"]["kind"], "retry_cap_reached")
                 self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
 
-    def test_unreadable_workstream_query_falls_back_to_failures(self):
-        with mock.patch("factonio.runtime.watchdog.query_workstream_cards", return_value=("unreadable", [], {})):
+    def test_an_unreadable_history_leaves_the_charge_unknown(self):
+        from factonio import ledger
+
+        with mock.patch.object(ledger, "read", side_effect=ledger.LedgerUnavailable("unavailable")):
             found = self._scan(max_retries=2)
-        self.assertNotEqual(found.get("t_u2", {}).get("kind"), "retry_cap_reached")
+        self.assertEqual(found["t_u2"]["kind"], "retry_cap_reached")
+        self.assertIn("Unit retries unknown", found["t_u2"]["reason"])
 
     def test_tick_resolves_default_max_retries(self):
         from factonio.runtime import watchdog

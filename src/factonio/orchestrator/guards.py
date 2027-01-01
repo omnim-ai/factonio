@@ -301,10 +301,22 @@ def resolved_mode(workstream: str, tasks: list[dict[str, Any]], runs: Mapping[st
     return workstream_mode(workstream, tasks, runs, None)[0]
 
 
-def keep_wait(board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:
-    """Record the ``repeats`` a Build waits on in a reused assessment Card created without them."""
+def keep_wait(stream: str, board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:
+    """Pin a new wait on the existing assignment before updating the worker's instructions."""
     from hermes_cli import kanban_db
+    from ..ledger.observations import assessment_assignments, observations
 
+    def pin(events: list[ledger.Event]) -> list[ledger.New]:
+        cid = card["id"]
+        current = assessment_assignments(events).get(cid)
+        if not current or current["repeated"] or any(e.data["card_id"] == cid for e in observations(events, "assessment")):
+            raise ValueError("The assessment has changed. Check the latest result.")
+        source = next(e for e in reversed(events) if e.data is current)
+        return [ledger.New("observation.recorded", "system", dict(current, repeated=repeats), cause=source.id)]
+
+    ledger.append(stream, pin)
+    if not card.get("body"):
+        return
     body = stamp_repeated_blockers(card["body"], repeats)
     if body != card["body"]:
         with open_board(board) as conn:

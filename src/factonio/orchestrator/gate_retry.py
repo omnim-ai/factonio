@@ -99,7 +99,7 @@ def _route(build: Mapping[str, Any], target: ReviewTarget, asked: RetryRoute) ->
     base = validate_default_branch(target.base_branch)
     if asked.base_branch not in (None, base):
         raise ValueError("another base branch")
-    return RetryRoute(base, asked.seed_branch, asked.stack_parent_pr or stack_parent_on(build.get("body"), base))
+    return RetryRoute(base, asked.seed_branch, asked.stack_parent_pr or stack_parent_on(build["admission"], base))
 
 
 def _listed(label: str, values: list[str]) -> list[str]:

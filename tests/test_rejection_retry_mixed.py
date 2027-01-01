@@ -137,20 +137,6 @@ class TestMixedAgeFailingSet(unittest.TestCase):
                 late = {**_cards(phase, "reject")[2], "id": "t_late", "created_at": T0 + 12, "seq": 3}
                 self.assertEqual(self.observe([*_cards(phase, "reject"), late, rt._retry("done", seq=10)]), (None, 0))
 
-    def test_a_panel_is_one_failure_dated_by_its_earliest_lane_and_unknown_order_never_retires(self):
-        from factonio.orchestrator.review_questions import failure_order
-
-        order = {"t_a": 10, "t_lane": 50, "t_b": 20, "t_first": 5}
-        self.assertEqual(failure_order(["t_a", "t_b"], order), 20)
-        panel = failure_order(["t_first", "t_lane"], order, panel=True)
-        self.assertEqual(panel, 5)
-        assert panel is not None
-        self.assertEqual(failure_order(["t_a", "vp_1"], {**order, "vp_1": panel}), 10)
-        self.assertEqual(failure_order(["t_b", "vp_1"], {**order, "vp_1": panel}), 20)
-        for ids in ([], ["t_a", "t_gone"], ["t_a", "vp_gone"], ["t_a", "7"]):
-            self.assertIsNone(failure_order(ids, order), ids)
-        self.assertEqual(failure_order([c for c in ["t_a", "t_b", "t_gone"] if c in order], order, panel=True), 10)
-
 
 def _verify(phase: str) -> str:
     """A standard (non-panel) Verify Card body of `fresh.UNIT` on Change #634 at `fresh.HEAD`."""

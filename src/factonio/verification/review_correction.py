@@ -41,13 +41,10 @@ from ..foundation.registries import (
     validate_default_branch,
 )
 # Other names come through the `panel` facade (one edge, a stable module).
-from .panel import (
-    FULL_SHA_RE, classify_phase_from_card, local_target_from_body, parse_json_dict, parse_unit_slug,
-)
-from .panel_parts.refs import identity_claims
+from .panel import FULL_SHA_RE, parse_unit_slug
 from .panel_parts.stamps import (
     BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, SELECTED_FINDINGS_LABEL, SELECTED_ID_PATTERN, card_header_block,
-    evidence_id, selected_finding_ids,
+    evidence_id,
 )
 
 REVIEW_CONTRACT_STAMP = "- Review contract: `coverage.checked`, `cause`, `regression`"
@@ -71,9 +68,6 @@ _CHANGE_URL_RE = re.compile(r"(https?://[^/\s]+/([^\s?#]+?))/(pull|-/merge_reque
 _ROUTE_FORGES = {"pull": "github", "-/merge_requests": "gitlab"}
 WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 SEED_BRANCH_RE = re.compile(r"^- Seed branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
-_TARGET_BASE_RE = re.compile(r"^- Target base branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
-_DEFAULT_BRANCH_RE = re.compile(r"^- Default branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
-_STACK_PARENT_RE = re.compile(r"^- Stack parent Change: `[^`\n]+#([1-9][0-9]{0,17})`[ \t]*$", re.MULTILINE)
 REVIEWED_BASE = "reviewed_base_branch"  # `spawn_verify` evidence: the base a round's Change or branch was reviewed on
 _HISTORY_FIELDS = ("location", "issue", "cause", "input", "observed", "expected")
 
@@ -371,20 +365,11 @@ def completed_run(runs: Mapping[Any, Any], card: Mapping[str, Any]) -> tuple[Map
     if "check_report" in card:
         report = card["check_report"]
         return ({"id": report.id}, report.data) if report else ({}, {})
-    rows = runs.get(card["id"]) or []
-    run = rows[-1] if rows else {}
-    done = str(card.get("status") or "").strip().lower() == "done" and run.get("outcome") == "completed"
-    return (run, parse_json_dict(run.get("metadata"))) if done else ({}, {})
+    return {}, {}
 
 
 def _full_head(value: Any) -> Optional[str]:
     return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value) else None
-
-
-def stamped_for(body: Any, unit: Optional[str]) -> bool:
-    """Is the header stamped exactly once for ``unit`` (``None``: no ``- Unit:`` line, not even a malformed one)?"""
-    lines = [line for line in card_header_block(body).splitlines() if line.strip().startswith("- Unit:")]
-    return not lines if unit is None else len(lines) == 1 and parse_unit_slug(body) == unit
 
 
 def delivery_target(facts: FindingFacts, build: Mapping[str, Any]) -> Optional[ReviewTarget]:
@@ -466,23 +451,12 @@ def contradicts_change(meta: Mapping[str, Any], repo: Mapping[str, Any], target:
 
 
 def contradicts_target(facts: FindingFacts, card: Mapping[str, Any], said: Mapping[str, Any], target: ReviewTarget) -> bool:
-    """Does ``card`` claim another target than ``target``, in its trusted header (Repository, Change, or local branch with
-    base and head) or in the structured fields ``said`` of its completion (`contradicts_change`)? A claim it leaves out
-    states nothing; an unreadable one contradicts. `reports_target` needs the whole header identity instead."""
-    header = card_header_block(card.get("body"))
-    repos = {_claimed_repo(name, facts.repo) for name in REPO_LINE_RE.findall(header)}
-    local = local_target_from_body(header)
-    claims = identity_claims(card, classify_phase_from_card(card), header)
-    # a local Card's generated `- Change: none` names no Change; without the local stamp it is unreadable
-    named = {(c["repo"].lower(), c["number"]) if c else None for c in claims} - ({None} if local is not None else set())
-    return not repos <= {registered_repo(facts.repo)} or not named <= {(str(facts.repo["repo"]).lower(), target.pr_number)} \
-        or local is not None and ReviewTarget(None, local["branch"], local["base_branch"], local["head_sha"]) != target \
-        or contradicts_change(said, facts.repo, target)
+    """Compare only recorded checks and structured claims, including receipt-only rounds."""
+    return bool(card and not reports_target(facts, card, target)) or contradicts_change(said, facts.repo, target)
 
 
 def reports_target(facts: FindingFacts, card: Mapping[str, Any], target: ReviewTarget) -> bool:
-    """Is ``card`` completed on exactly ``target``: its trusted header carries this Repository, Workstream, Unit and
-    target, and its completion names no other one?"""
+    """The recorded check must have reported on this exact assignment and delivery."""
     if "check_report" in card:
         return bool(card["check_report"]) and card["unit"] == facts.unit and card["workstream"] == facts.workstream \
             and card["repo"].lower() == str(facts.repo["repo"]).lower() and card["head_sha"] == target.head_sha \
@@ -553,10 +527,9 @@ def recorded_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewT
     return bases.pop() if len(bases) == 1 and _UNREAD not in bases else None
 
 
-def continuation_route(target: ReviewTarget, build_body: Any, asked: RetryRoute, *, base: str) -> RetryRoute:
-    """How a Retry continues ``target`` on its settled ``base``: a local branch seeds from the reviewed branch; the stack
-    parent stays only while ``base`` is the branch the Build was stacked on. ``ValueError`` when ``asked`` contradicts it."""
-    route = RetryRoute(base, target.branch, stack_parent_on(build_body, base))
+def continuation_route(target: ReviewTarget, admission: Mapping[str, Any], asked: RetryRoute, *, base: str) -> RetryRoute:
+    """Keep the admitted parent only while the reviewed base is still its branch."""
+    route = RetryRoute(base, target.branch, stack_parent_on(admission, base))
     conflicts = [name for name, want, got in zip(RetryRoute._fields, route, asked, strict=True)
                  if got is not None and got != want]
     if conflicts:
@@ -564,27 +537,24 @@ def continuation_route(target: ReviewTarget, build_body: Any, asked: RetryRoute,
     return route
 
 
-def stack_parent_on(build_body: Any, base: str) -> Optional[int]:
-    """The stack parent a Build Card records, while ``base`` is the branch it was stacked on."""
-    parent = header_stamp(_STACK_PARENT_RE, build_body)
-    return int(parent) if parent and header_stamp(_TARGET_BASE_RE, build_body) == base else None
+def stack_parent_on(admission: Mapping[str, Any], base: str) -> Optional[int]:
+    parent = admission.get("stack_parent_pr")
+    if parent is not None and (type(parent) is not int or parent < 1):
+        raise selection_refusal("the recorded stack parent is malformed")
+    return parent if admission["base"] == base else None
 
 
-def replayed_route(body: Any, ids: Sequence[str], *, repo: Mapping[str, Any], workstream: str,
-                   unit: Optional[str]) -> RetryRoute:
-    """The route of the Build Card a replayed idempotency key names; ``ValueError`` unless that Card was created for
-    exactly this Repository, Workstream, Unit and selection. A Card without a target base stamp was created on the
-    default branch its own header names, whatever the default is now."""
-    if assessment_stamps(body) != (repo["repo"], workstream, unit) or selected_finding_ids(body) != set(ids):
+def replayed_route(admission: Mapping[str, Any], ids: Sequence[str], repository: str) -> RetryRoute:
+    """The selection and route of the delivered attempt, not today's default branch."""
+    selected = admission.get("retry_finding_ids")
+    if admission.get("repo") != repository or not isinstance(selected, list) or not selected \
+            or not all(isinstance(i, str) for i in selected) or sorted(selected) != sorted(ids):
         raise selection_refusal("the idempotency key names a Card that was not created for this selection; use a new key")
-    return card_route(body)
-
-
-def card_route(body: Any) -> RetryRoute:
-    """The route a Build Card's trusted header states."""
-    parent = header_stamp(_STACK_PARENT_RE, body)
-    base = header_stamp(_TARGET_BASE_RE, body) or header_stamp(_DEFAULT_BRANCH_RE, body)
-    return RetryRoute(base, header_stamp(SEED_BRANCH_RE, body), int(parent) if parent else None)
+    base = validate_default_branch(admission["base"])
+    if "seed_branch" not in admission or admission["seed_branch"] is not None and not isinstance(admission["seed_branch"], str):
+        raise selection_refusal("the recorded seed branch is unavailable")
+    seed = admission["seed_branch"]
+    return RetryRoute(base, validate_default_branch(seed) if seed is not None else None, stack_parent_on(admission, base))
 
 
 # --- Review history ----------------------------------------------------------------------------------------------

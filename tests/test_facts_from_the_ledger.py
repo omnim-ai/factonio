@@ -19,7 +19,7 @@ SHOWS_ONLY = ("projections", "metrics", "summaries", "trail", "evals")
 CARD_TEXT = frozenset({
     "card_header_block", "header_stamp", "header_once", "header_stamps", "classify_phase", "parse_arena_tag", "parse_workstream_mode",
     "parse_unit_slug", "parse_panel_tag", "parse_specialist_stamp", "parse_amendment_stamp", "parse_amendment_reason", "parse_promise_digest",
-    "amendment_stamps", "stamped_delivery_work", "parse_repeated_blockers", "parse_mandatory_findings", "stamped_for", "stamped_parent",
+    "amendment_stamps", "parse_repeated_blockers", "parse_mandatory_findings", "stamped_parent",
     "stamped_version", "declared_outputs", "define_card_from_row"})
 RUN_RESULTS = frozenset({
     "load_runs_by_task", "non_review_verdict", "metadata_verdict",
@@ -40,28 +40,25 @@ LEFT: dict[str, int] = {
     "orchestrator.common": 1,
     "orchestrator.define_guardrails": 1,
     "orchestrator.design": 2,
-    "orchestrator.handoffs": 2,
     "orchestrator.panel": 1,
     "orchestrator.pause": 1,  # running Card display only
     "orchestrator.plan_design": 3,
-    "orchestrator.repair_questions": 2,
-    "orchestrator.retry_limit": 2,
+    "orchestrator.retry_limit": 1,
     "orchestrator.specialists": 2,
     "orchestrator.start": 1,
-    "orchestrator.verify_identity": 4,
     "repos.issues": 2,
     "repos.registry": 1,
     "repos.worktree_hooks": 1,
     "runtime.otlp_sinks": 4,
     "runtime.summary_hooks": 1,
-    "runtime.watchdog": 3,
-    "verification.define_outputs": 8,
-    "verification.findings_ledger": 2,
+    "runtime.watchdog": 1,
+    "verification.define_outputs": 6,
+    "verification.findings_ledger": 1,
     "verification.panel": 12,
     "verification.panel_parts.stamps": 4,
-    "verification.pause": 2,  # classify unfinished Cards and check a newly created lane's head
-    "verification.retry_assessment": 16,
-    "verification.review_correction": 15,
+    "verification.pause": 1,  # classify unfinished Cards and check a newly created lane's head
+    "verification.retry_assessment": 7,
+    "verification.review_correction": 6,
 }
 
 

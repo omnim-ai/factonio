@@ -10,7 +10,6 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import resolve_publish_policy
 from ..foundation.host_bindings import CardFence
-from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.validators import validate_default_branch
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base
 from ..repos.git_ops import verify_commit
@@ -160,7 +159,7 @@ def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, 
     full_repo = str(repo["repo"])
     facts = finding_facts(workstream, board, repo, unit, tasks, runs)
     target, build, findings = select_findings(facts, ids)
-    route = continuation_route(target, build.get("body"), asked, base=_reviewed_base(facts, build, target))
+    route = continuation_route(target, build["admission"], asked, base=_reviewed_base(facts, build, target))
     if target.branch is not None:
         _require_reviewed_tip(repo, target)
     pushes = resolve_publish_policy(repo=dict(repo)) != "ask"
@@ -170,11 +169,12 @@ def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, 
                          if target.pr_number is not None else "")
 
 
-def replay_selection(card_id: str, workstream: str, board: Optional[str], repo: Mapping[str, Any],
-                     unit: Optional[str], ids: list[str]) -> SelectedRetry:
-    """The route of the Card a replayed key returns, which must have been created for exactly this selection."""
-    card = read_task_row(resolve_kanban_db_path(board), card_id, "id, body") or {}
-    route = replayed_route(card.get("body"), ids, repo=repo, workstream=workstream, unit=unit)
-    if route.base_branch is None:  # never the Repository's current default in its place
-        raise selection_refusal("the Card this idempotency key names records no base branch; use a new key")
-    return SelectedRetry(route)
+def replay_selection(card_id: str, workstream: str, repo: Mapping[str, Any], unit: Optional[str], ids: list[str]) -> SelectedRetry:
+    from ..ledger import read
+    from ..ledger.builds import UnitBuilds, builds
+
+    attempts = builds(read(workstream)).get(unit, UnitBuilds()).ordinary
+    matches = [a.start.data for a in attempts if a.card_id == card_id]
+    if len(matches) != 1:
+        raise selection_refusal("the idempotency key names no unique Build for this selection; use a new key")
+    return SelectedRetry(replayed_route(matches[0], ids, repo["repo"]))

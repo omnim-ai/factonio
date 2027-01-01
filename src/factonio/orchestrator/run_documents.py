@@ -236,6 +236,18 @@ def record_request(stream: str, board: Optional[str], **accepted: Any) -> None:
     ledger.append(stream, lambda events: [accept_request(stream, events, accepted)])
 
 
+def original_promise(events: list[ledger.Event], request: ledger.Event) -> str | None:
+    from ..projections.plan_source import recorded_definition
+    from ..verification.retry_assessment import DIGEST_REASONS, promise_digest
+
+    if request.data["reason"] not in DIGEST_REASONS:
+        return None
+    prior = governing_plan(events[:request.n - 1])
+    if not prior.submission:
+        raise ValueError("The original promise is unavailable.")
+    return promise_digest(recorded_definition(prior.submission))
+
+
 def _contract_side(stream: str, submission: ledger.Event | None) -> Gap | Version:
     if submission is None:
         return Gap(UNFINISHED)

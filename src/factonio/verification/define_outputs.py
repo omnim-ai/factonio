@@ -12,9 +12,9 @@ from ..foundation.run_files import Scenarios
 from ..foundation.store_kanban import task_workstream
 from ..foundation.vocabulary import contains_holdout_reference, hidden_names, names_any
 from .definition import Definition
-from .panel import classify_phase, parse_arena_tag, parse_unit_slug, parse_workstream_mode
+from .panel import classify_phase, parse_arena_tag, parse_workstream_mode
 from .panel_parts.stamps import card_header_block, parse_json_list
-from .retry_assessment import AmendmentStamps, amendment_stamps
+from .retry_assessment import AmendmentStamps
 
 INVESTIGATE_MODE = "investigate"
 DEFINE_SKILL = "factonio:define"
@@ -64,24 +64,26 @@ def declared_outputs(body: Any) -> dict[str, Optional[Path]]:
     return found
 
 
-def define_card_from_row(row: Mapping[str, Any]) -> Optional[DefineCard]:
+def define_card_from_row(row: Mapping[str, Any], *, requested_mode: str | None = None,
+                         amendment: AmendmentStamps | None = None, unit: str | None = None) -> Optional[DefineCard]:
     if classify_phase(dict(row)) != "define":
         return None
     body = row.get("body")
     tag = parse_arena_tag(body)
-    info = parse_workstream_mode(row)
-    mode = str(info["mode"]) if info else "feature" if tag else ""
+    mode = requested_mode
+    if mode is None:
+        info = parse_workstream_mode(row)
+        mode = str(info["mode"]) if info else "feature" if tag else ""
     outputs = declared_outputs(body)
     workspace = row.get("workspace_path")
-    stamped, stamps = amendment_stamps(body)
     return DefineCard(
         card_id=str(row["id"]), workstream=task_workstream(row), mode=mode,
         arena=tag["role"] if tag else None,
         factory=DEFINE_SKILL in {s.lower() for s in parse_json_list(row.get("skills"))},
         workspace=Path(workspace) if isinstance(workspace, str) and workspace.strip() else None,
         primary_path=outputs.get(REPORT_LABEL if mode == INVESTIGATE_MODE else DEFINITION_LABEL),
-        scenario_dir=outputs.get(SCENARIO_LABEL), amendment_stamped=stamped, amendment=stamps,
-        unit=parse_unit_slug(body), isolated=row.get("workspace_kind") == "worktree",
+        scenario_dir=outputs.get(SCENARIO_LABEL), amendment_stamped=amendment is not None, amendment=amendment,
+        unit=unit, isolated=row.get("workspace_kind") == "worktree",
         run_started_at=row.get("run_started_at"), escaped="\nEscaped from:" in card_header_block(body),
     )
 

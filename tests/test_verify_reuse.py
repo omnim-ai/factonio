@@ -284,6 +284,7 @@ class TestVerifyReuseProgress(_Rounds):
         with self._home():
             first = _cli_json()
             self.assertNotIn("round_reused", first)
+            _sql("UPDATE tasks SET title = '', body = '', skills = '[]' WHERE id = ?", first["spawned_cards"][0])
             again = _tool(rigor="standard", impl_card_id="")
             self.assertIs(again["round_reused"], True)
             self.assertEqual(set(again) - set(first), {"round_reused", "state"})

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, ContextManager
 
 from .. import ledger
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, open_board_ro, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import WORKSTREAM_SELECT, open_board_ro, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
@@ -30,9 +30,6 @@ from ..ledger.landings import landing_rows
 from ..ledger.publications import publication_rows
 from ..verification.review_record import Round, reviews as recorded_reviews
 from ..verification.decision_host import terms_digest
-from ..verification.panel import classify_phase_from_card
-from ..verification.pause import round_lane_ids
-from ..verification.review_correction import assessment_stamps
 from ..verification.rounds import SubjectClaim
 from ..verification.specialist_rerun import parse_request, rerun_availability
 from .common import facade
@@ -195,38 +192,25 @@ def _target(row: Row, rows: list[Row]) -> int | str | None:
     return None if landed else change
 
 
-def _board(stream: str) -> tuple[list[Row], Row, dict[str, int]]:
+def _board(stream: str) -> tuple[list[Row], Row]:
     db = resolve_kanban_db_path(None)
     with open_board_ro() as conn:
         status, tasks, runs = query_workstream_cards(db, workstream=stream, conn=conn)
-        order = {c: i for c, i in conn.execute(f"SELECT id, rowid FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN}=?", (stream,))}
     if status != "ok":
         raise OSError(_UNKNOWN)
-    return tasks, runs, order
-
-
-def failure_order(ids: list[str], order: dict[str, int], *, panel: bool = False) -> int | None:
-    """One Panel begins with its first lane. Independent failures survive until all have been retried."""
-    if not ids or not all(c in order for c in ids):
-        return None
-    return (min if panel else max)(order[c] for c in ids)
-
-
-def _successor(review: Row, ids: list[str], order: dict[str, int], builds: list[str]) -> str | None:
-    failed = review["review"].get("verify_card_ids")
-    start = failure_order(failed or ids, order, panel=not failed)
-    return max((b for b in builds if start is not None and order[b] > start), key=order.__getitem__, default=None)
+    return tasks, runs
 
 
 def _current(stream: str, *, local: bool, retired: dict[tuple[str, str], str]) -> list[Row]:
-    tasks, runs, order = _board(stream)
+    tasks, runs = _board(stream)
     events = ledger.read(stream)
     rows = [*publication_rows([events], complete=True), *landing_rows([events], complete=True)]
     groups = build_records(events)
-    from ..ledger.observations import observations
+    from ..ledger.observations import assessment_assignments, observations
     assessments = observations(events, "assessment")
-    stamps = {t["id"]: assessment_stamps(t["body"]) for t in tasks if t["status"] in ("todo", "ready", "running", "blocked", "triage")
-              and classify_phase_from_card(t) == "assess"}
+    assigned = assessment_assignments(events)
+    active = {t["id"] for t in tasks if t["status"] in ("todo", "ready", "running", "blocked", "triage")}
+    kept = {t["id"] for t in tasks}
     found = []
     for unit, history in recorded_reviews(events).items():
         recorded = history[-1]
@@ -236,8 +220,8 @@ def _current(stream: str, *, local: bool, retired: dict[tuple[str, str], str]) -
         repo = facade().get_repo(slug)
         if not repo or repo["repo"] != repository:
             continue
-        ids = round_lane_ids(ev)
-        builds = [b for b in stamps if stamps[b][::2] == (repository, unit)]
+        # One question at a time (R28). An assessor that was put away gives this one back, and so does a repair that was deleted.
+        assessor = next((cid for cid, d in assigned.items() if cid in active and (d["repository"], d["unit"]) == (repository, unit)), None)
         head, base = ev["head"], ev["base"]
         change = _target(row, rows)
         if not is_full_sha(head) or not base or not change:
@@ -251,15 +235,11 @@ def _current(stream: str, *, local: bool, retired: dict[tuple[str, str], str]) -
         for review in reviews:
             if not review or not _live(review, repo, local=local):
                 continue
-            if review["scope"] == "specialist":
-                successor = _successor(review, ids, order, builds)
-            else:
-                from ..verification.retry_assessment import previous_builds
-                successor = next((t["id"] for t in reversed(tasks) if t["id"] in builds
-                                  and previous_builds(t["body"])[-1:] == [ev["parent"]]), None)
+            successor = assessor
             if unit in groups:
                 successor = next((a.card_id for a in reversed(groups[unit].attempts)
-                                  if a.start.seq > recorded.opened.seq and a.start.data["repo"] == repository), successor)
+                                  if a.start.seq > recorded.opened.seq and a.start.data["repo"] == repository
+                                  and (a.report or not a.card_id or a.card_id in kept)), successor)
             successor = next((e.data["card_id"] for e in reversed(assessments) if e.seq > recorded.opened.seq
                               and (e.data["repository"], e.data["unit"]) == (repository, unit)), successor)
             if successor:
@@ -293,6 +273,10 @@ def _withdraw(q: Question, successor: str | None = None) -> New:
     return New("decision.withdrawn", "system", data, cause=q.asked.id)
 
 
+def about(asked: ledger.Event) -> tuple[str, str]:
+    return asked.data["facts"]["round"], asked.data["facts"]["scope"]
+
+
 def check_local(q: Question) -> None:
     f = q.asked.data["facts"]
     if isinstance(f["change_id"], int):
@@ -323,22 +307,15 @@ def sync(stream: str, finished: Callable[[str], bool]) -> None:
     history = ledger.read(stream)
     retired: dict[tuple[str, str], str] = {}
     current = [] if finished(stream) else _read(stream, local=True, retired=retired)
-    writes = []
-    for q in questions(history).values():
-        if q.asked.data["kind"] != KIND:
-            continue
-        old = q.asked.data["facts"]
-        if q.end and q.end.type == "decision.made":
-            continue
-        same = next((f for f in current if _same(old, f)), None)
-        if same:
-            current.remove(same)
-        successor = retired.get((old["round"], old["scope"]))
-        if not q.end and (not same or successor):
-            writes.append(_withdraw(q, successor))
+    asked = [q for q in questions(history).values() if q.asked.data["kind"] == KIND]
+    kept = [q for q in asked if not q.end and about(q.asked) not in retired and any(_same(q.asked.data["facts"], f) for f in current)]
+    writes = [_withdraw(q, retired.get(about(q.asked))) for q in asked if not q.end and q not in kept]
     for f in current:
+        successor = retired.get((f["round"], f["scope"]))
+        if any(_same(q.asked.data["facts"], f) for q in kept) or successor and any(about(q.asked) == (f["round"], f["scope"]) for q in asked):
+            continue
         writes.append(New("decision.asked", "system", _data(f, starting_session(stream) or "")))
-        if successor := retired.get((f["round"], f["scope"])):
+        if successor:
             # A late handoff can already have a Retry. It must never be actionable, even briefly.
             writes.append(New("decision.withdrawn", "system", {"reason": _MOVED, "successor": successor}, cause=ledger.PREVIOUS))
     if writes:

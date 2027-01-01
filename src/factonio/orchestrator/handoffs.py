@@ -10,8 +10,8 @@ from ..foundation.store_kanban import WORKSTREAM_SELECT, read_task_row, resolve_
 from ..foundation.vocabulary import StateUnknown
 from ..ledger.questions import Conflict, questions
 from ..ledger.store import asked_handoffs
-from ..verification.panel import classify_phase_from_card, parse_unit_slug
-from ..verification.retry_assessment import amendment_stamps
+from ..ledger.plans import amendment_request, governing_plan
+from ..verification.retry_assessment import DIGEST_REASONS
 from ..ledger.observations import observations
 from . import RepairChanged, command_questions, decisions, repair_facts, review_facts, review_stamp
 from . import missed_reviews, sync_reviews
@@ -23,18 +23,25 @@ _Stamps = dict[tuple[str, str], tuple[Any, ...]]
 _checked: _Stamps = {}
 
 
-def _due(stream: str, phase: str | None, card: Any, card_id: str) -> tuple[str, dict[str, Any] | None] | None:
-    """The kind of question this handoff may need, and its facts."""
-    if card["status"] == "done" and phase == "define":
-        from ..ledger.plans import governing_plan
-        record = governing_plan(ledger.read(stream))
-        return "plan", review_facts(stream, "plan", record.origin.data["repository"], None) if record.origin else None
-    if card["status"] == "done" and phase in ("design", "assess"):
-        reports = observations(ledger.read(stream), "design" if phase == "design" else "assessment")
-        if event := next((e for e in reports if e.data["card_id"] == card_id), None):
-            return _reported(event)
-    if phase == "define" and card["status"] in ("blocked", "triage") and amendment_stamps(card["body"])[1]:
-        return "promise_change", repair_facts(stream, "promise_change", card_id, parse_unit_slug(card["body"]), local=True)
+def _due(stream: str, card: Any, card_id: str) -> tuple[str, dict[str, Any] | None] | None:
+    """Only a recorded result identifies a completed assignment."""
+    events = ledger.read(stream)
+    if card["status"] == "done":
+        if any(e.type == "check.reported" and e.data["card_id"] == card_id for e in events):
+            sync_reviews(stream, decisions.finished)
+            return "review", None
+        record = governing_plan(events)
+        if record.submission and record.submission.data["card_id"] == card_id and record.origin:
+            return "plan", review_facts(stream, "plan", record.origin.data["repository"], None)
+        for kind in ("assessment", "design"):
+            if event := next((e for e in observations(events, kind) if e.data["card_id"] == card_id), None):
+                if kind == "assessment":
+                    sync_reviews(stream, decisions.finished)
+                return _reported(event)
+    if card["status"] in ("blocked", "triage"):
+        request = amendment_request(events, card_id)
+        if request and request.data["reason"] in DIGEST_REASONS:
+            return "promise_change", repair_facts(stream, "promise_change", card_id, request.data["unit"], local=True)
     if card["status"] == "blocked":
         from .worker_questions import worker_facts
 
@@ -48,16 +55,11 @@ def handoff_question(**kwargs: Any) -> bool:
     if not card_id:
         return False
     db = resolve_kanban_db_path(kwargs.get("board"))
-    card = read_task_row(db, card_id, f"id, title, body, skills, status, {WORKSTREAM_SELECT}")
+    card = read_task_row(db, card_id, f"id, status, {WORKSTREAM_SELECT}")
     if not card or not (stream := card["workstream"]):
         return False
-    phase = classify_phase_from_card(card)
     try:
-        if card["status"] == "done" and (phase or "").startswith(("verify", "assess")):
-            sync_reviews(stream, decisions.finished)
-            if phase != "assess":
-                return True
-        due = _due(stream, phase, card, card_id)
+        due = _due(stream, card, card_id)
         if due is None:
             return False
         kind, facts = due
@@ -66,7 +68,7 @@ def handoff_question(**kwargs: Any) -> bool:
         return not decisions.ask(stream, kind, facts, starting_session(stream))["ok"]
     except (RepairChanged, Conflict):
         return False
-    except StateUnknown as exc:
+    except (StateUnknown, ledger.LedgerUnavailable) as exc:
         logging.getLogger(__name__).warning("Cannot ask about %s yet: %s", card_id, exc)
         return False
 

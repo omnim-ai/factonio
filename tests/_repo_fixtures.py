@@ -549,10 +549,10 @@ def seed_plan(stream: str, draft: dict[str, Any], *, repository: str = "acme/api
     return contract_version_path(stream, event.data["documents"]["spec.md"])
 
 
-def seed_mode(stream: str, mode: str, card: str) -> None:
+def seed_mode(stream: str, mode: str, card: str, repository: str = "acme/api") -> None:
     from factonio.orchestrator.run_documents import record_request
 
-    record_request(stream, None, repo="acme-api", repository="acme/api", mode=mode,
+    record_request(stream, None, repo=repository.replace("/", "-"), repository=repository, mode=mode,
                    request="Check the latency.", title=stream, skip_define=False, card_id=card)
 
 
@@ -576,10 +576,25 @@ def seed_design(card: str) -> None:
 
 
 def seed_assessment(card: dict[str, Any], metadata: dict[str, Any], *, events: list[Any] | None = None) -> None:
-    from factonio.ledger.observations import handoff
-    from factonio.verification.retry_assessment import assessment_data
-    data = assessment_data(card, metadata, [])
-    _record(card["workstream"], events, lambda rows: handoff(rows, data))
+    from factonio.ledger.observations import assessment_assignments, handoff
+    from factonio.verification.retry_assessment import assessment_data, ledger_open_code_ids, parse_repeated_blockers
+    from factonio.verification.review_correction import assessment_stamps
+
+    def report(rows: list[Any]) -> list[Any]:
+        assignment = assessment_assignments(rows).get(card["id"])
+        if not assignment:  # in-memory fixtures that do not spawn a Card
+            body = card["body"]
+            repo, _, unit = assessment_stamps(body)
+            assignment = dict(repository=repo, unit=unit, open_ids=ledger_open_code_ids(body),
+                              builds=[s.split("`")[1] for s in body.splitlines() if s.startswith("- Previous Build Card: `")],
+                              repeated=parse_repeated_blockers(body))
+        from factonio.verification.retry_assessment import assessment_handoff_failures
+        failures = assessment_handoff_failures(metadata, assignment["open_ids"])
+        if failures:
+            raise ValueError("; ".join(failures))
+        return handoff(rows, {**assignment, **assessment_data(card, metadata, [])})
+
+    _record(card["workstream"], events, report)
 
 
 def seed_build(stream: str, card: str, unit: str | None, *, repository: str, created: int, seq: int,

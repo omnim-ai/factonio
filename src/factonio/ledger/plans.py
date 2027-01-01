@@ -74,6 +74,18 @@ def _direct_request(event: Event, by_id: dict[str, Event]) -> Event | None:
     return by_id[attempt.cause or ""]
 
 
+def amendment_request(events: Sequence[Event], card_id: str) -> Event | None:
+    """The request whose successful delivery created exactly this amendment."""
+    requests = {e.id: e for e in events if e.type == "action.requested"
+                and (e.data["kind"] == "amendment" or e.data.get("requests_plan"))}
+    matches = [requests[e.cause] for e in events if e.type == "action.settled" and e.cause and e.cause in requests
+               and e.data.get("result", {}).get("card_id") == card_id]
+    if len(matches) > 1 or any(not e.data.get("reason") or "unit" not in e.data for e in matches):
+        from . import LedgerUnavailable
+        raise LedgerUnavailable("Cannot identify one amendment request for this Card.")
+    return matches[0] if matches else None
+
+
 def governing_plan(events: Sequence[Event]) -> PlanRecord:
     origin = request = submission = adoption = returned = None
     card_id = None
