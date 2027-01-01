@@ -78,7 +78,7 @@ def index_rosters(rows: Iterable[tuple[str, Any, Any, Mapping[str, Any]]]) -> Ro
     links: set[tuple[str, Any, str]] = set()
     for repo, decision, result, ev in rows:
         pr, branch = ev.get("pr_number"), ev.get("branch")
-        if decision == "spawn_verify" and ev.get("specialists") is not None:
+        if decision == "round.opened" and ev.get("specialists") is not None:
             if isinstance(pr, _SCALAR):
                 rostered.add((repo, ("pr", pr)))
             elif pr is None and isinstance(branch, str):

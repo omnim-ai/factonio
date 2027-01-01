@@ -431,13 +431,13 @@ class TestVerifyReuseFailure(_Rounds):
             self._assert_refused("started before this Change's merge-only Build")
 
     def test_verify_reuse_failure_an_unreadable_store_creates_nothing(self):
-        import sqlite3
+        from factonio import ledger
 
         with self._home():
             _tool()
-            with mock.patch("factonio.orchestrator.verify_identity.specialist_reruns",
-                            side_effect=sqlite3.OperationalError("database disk image is malformed")):
-                self._assert_refused("the Decision Trail trail.db is corrupt")
+            with mock.patch("factonio.verification.review_record.replacements",
+                            side_effect=ledger.LedgerUnavailable("cannot read specialist attempts")):
+                self._assert_refused("cannot read specialist attempts")
 
     def test_verify_reuse_failure_a_reviewer_that_never_started_stays_a_recorded_gap(self):
         from factonio.orchestrator import verify
@@ -516,7 +516,7 @@ class TestVerifyReuseRestart(_Rounds):
                 seen.append(res)
                 self.assertEqual(_created(_cli_json()), _created(res))
                 for card in _cards(res):
-                    _complete(card, "pass", head_sha=HEAD, reason="ok", check=card not in res["specialist_cards"])
+                    _complete(card, "pass", head_sha=HEAD, reason="ok", check=True)
             ids = [card for res in seen for card in _cards(res)]
             self.assertEqual((len(set(ids)), sorted(_board())), (12, sorted(ids)))
             self.assertEqual([row["evidence"]["verify_code_task_id"] for row in _rows()],

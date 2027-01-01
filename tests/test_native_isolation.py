@@ -922,7 +922,7 @@ def _raise(exc: BaseException) -> Callable[..., Any]:
 
 
 class TestCardOperationRerun(unittest.TestCase):
-    """The release of a recorded specialist attempt and the archive of an unrecorded one."""
+    """A specialist Card is staged in a transaction, then confirmed on the locked board."""
 
     @contextlib.contextmanager
     def round(self) -> Iterator[Any]:
@@ -944,124 +944,101 @@ class TestCardOperationRerun(unittest.TestCase):
         self.assertEqual((found, events), (status, unblocked))
         return str(row["card_id"])
 
-    def held(self, fx: Any) -> str:
-        """A recorded attempt whose release never happened."""
-        from factonio.foundation.store_kanban import CardStateUnknown
+    def test_card_operation_confirms_the_committed_card_on_the_locked_board(self) -> None:
+        from factonio import ledger
+        from factonio.orchestrator import review_delivery, specialist_rerun as shell
 
-        with _host_calls("unblock_task", lambda *_: False), self.assertRaisesRegex(CardStateUnknown, "still held"):
-            self.rerun(fx)
-        return self.attempt(status="blocked", unblocked=0)
-
-    def test_card_operation_release_runs_on_the_locked_board_after_the_record(self) -> None:
-        from factonio.orchestrator import specialist_rerun as shell
-
-        opened, real = [], shell._admit
+        opened, real, confirm = [], shell._admit, review_delivery.confirm_round
 
         def admit(conn: Any, *args: Any) -> Any:
             opened.append(conn)
             return real(conn, *args)
 
-        with self.round() as fx, mock.patch.object(shell, "_admit", admit), _host_calls("unblock_task") as calls:
+        def check(request: Any, board: Any) -> bool:
+            self.assertTrue(_spawn_locked())
+            self.assertFalse(opened[0].in_transaction)
+            self.assertEqual(ledger.outstanding(ledger.read(rerun_suite.WS)), [request])
+            [card] = request.data["cards"]
+            self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("ready",)])
+            return confirm(request, board)
+
+        with self.round() as fx, mock.patch.object(shell, "_admit", admit), \
+                mock.patch.object(review_delivery, "confirm_round", side_effect=check) as calls:
             receipt = self.rerun(fx)
-            [call] = calls
-            self.assertIs(call.pop("conn"), opened[0])
-            self.assertEqual(call, {"args": (receipt["card_id"],), "kw": {}, "board": os.path.realpath(_db()), "txn": False,
-                                    "locked": True, "reruns": 1})
-            self.assertEqual(self.attempt(status="ready", unblocked=1), receipt["card_id"])
+            self.assertEqual(self.attempt(status="ready", unblocked=0), receipt["card_id"])
             self.assertEqual(self.rerun(fx), {**receipt, "replayed": True})
-            self.assertEqual(len(calls), 1, "a Card that left its hold is not released again")
+            self.assertEqual((len(opened), calls.call_count), (1, 1))
 
-    def test_card_operation_false_release_keeps_the_hold_and_its_one_charge(self) -> None:
-        with self.round() as fx:
-            card = self.held(fx)
-            self.assertEqual(self.held(fx), card, "repeating it starts and charges nothing")
-            receipt = self.rerun(fx)
-            self.assertEqual((receipt["card_id"], receipt["retries"], receipt["replayed"]), (card, 1, True))
-            self.assertEqual(self.attempt(status="ready", unblocked=1), card)
-
-    def test_card_operation_release_is_looked_up_only_after_the_pause_check(self) -> None:
-        from factonio.foundation.store_kanban import CardCreationRefused
-        from factonio.orchestrator import pause_workstream
-
-        with self.round() as fx:
-            self.held(fx)
-            with _host_without("unblock_task"), self.assertRaises(AttributeError):
-                self.rerun(fx)
-            pause_workstream(rerun_suite.WS, why="hold")
-            with _host_without("unblock_task"), self.assertRaises(CardCreationRefused):
-                self.rerun(fx)
-            self.attempt(status="blocked", unblocked=0)
-        with self.round() as fx:
-            self.rerun(fx)
-            with _host_without("unblock_task"):
-                self.assertTrue(self.rerun(fx)["replayed"], "nothing is left to release")
-
-    def test_card_operation_without_the_host_module_stops_before_any_read(self) -> None:
-        from factonio.orchestrator import specialist_rerun as shell
-
-        conn = mock.Mock()
-        with mock.patch.object(shell, "specialist_reruns") as recorded, _host_without():
-            for act in (lambda: shell._release(conn, "ws", "t_a"), lambda: shell._discard(conn, "t_a")):
-                with self.assertRaises(ImportError):
-                    act()
-        self.assertEqual((conn.mock_calls, recorded.mock_calls), ([], []))
-
-    def test_card_operation_archive_takes_only_a_card_proven_unrecorded(self) -> None:
+    def test_card_operation_uncertain_delivery_replays_the_same_card_and_one_charge(self) -> None:
+        from factonio import ledger
         from factonio.foundation.store_kanban import CardStateUnknown
-        from factonio.orchestrator import specialist_rerun as shell
 
-        with self.round() as fx, _host_calls("archive_task") as archived:
-            before = set(_cards())
-            with _trail_refuses("rerun_specialist"), self.assertRaises(CardStateUnknown):
-                self.rerun(fx)
-            [card] = set(_cards()) - before
-            [call] = archived
-            call.pop("conn")
-            self.assertEqual(call, {"args": (card,), "kw": {}, "board": os.path.realpath(_db()), "txn": False, "locked": True,
-                                    "reruns": 0})
-            self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("archived",)])
-
-            append = shell.log_decision_idempotent
-
-            def lost(*args: Any, **kw: Any) -> Any:
-                append(*args, **kw)
-                raise sqlite3.OperationalError("reply lost")
-
-            with mock.patch.object(shell, "log_decision_idempotent", lost), self.assertRaises(CardStateUnknown):
-                self.rerun(fx)
-            recorded = self.attempt(status="blocked", unblocked=0)
-            self.assertEqual(self.rerun(fx)["card_id"], recorded)
-            self.attempt(status="ready", unblocked=1)
-            self.assertEqual(len(archived), 1, "a recorded attempt is never archived")
-
-    def test_card_operation_archive_that_cannot_be_told_leaves_the_card_held(self) -> None:
-        from factonio.foundation.store_kanban import CardStateUnknown
-        from factonio.orchestrator import specialist_rerun as shell
-
-        storage, host = sqlite3.OperationalError("disk I/O error"), RuntimeError("host")
-        unreadable = [[], sqlite3.OperationalError("unreadable")]  # the admission's own read, then the archive's
-        cases: dict[str, tuple[Any, type[BaseException], int, int]] = {  # (fault, what is raised, archive calls, warnings)
-            "storage": (lambda: _host_calls("archive_task", _raise(storage)), CardStateUnknown, 1, 1),
-            "refused": (lambda: _host_calls("archive_task", lambda *_: False), CardStateUnknown, 1, 0),
-            "host error": (lambda: _host_calls("archive_task", _raise(host)), RuntimeError, 1, 0),
-            "missing": (lambda: _host_without("archive_task"), AttributeError, 0, 0),
-            "unknown record": (lambda: _host_calls("archive_task"), CardStateUnknown, 0, 1)}
-        for name, (fault, raised, asked, warned) in cases.items():
-            with self.subTest(name), self.round() as fx:
+        for fault in (None, sqlite3.OperationalError("unreadable")):
+            with self.subTest(fault=fault), self.round() as fx:
                 before = set(_cards())
-                reads = mock.patch.object(shell, "specialist_reruns", side_effect=unreadable) if name == "unknown record" \
-                    else contextlib.nullcontext()
-                with _trail_refuses("rerun_specialist"), reads, fault() as calls, \
-                        mock.patch("factonio.orchestrator.logger.warning") as warning, self.assertRaises(raised) as caught:
+                with mock.patch("factonio.orchestrator.review_delivery.confirm_round", return_value=False, side_effect=fault), \
+                        self.assertRaises(CardStateUnknown):
                     self.rerun(fx)
-                self.assertEqual((len(calls or ()), warning.call_count), (asked, warned))
-                self.assertIs(caught.exception is host, name == "host error")
-                [card] = set(_cards()) - before
-                self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("blocked",)])
-                self.assertEqual(rerun_suite._rows(), [])
-                receipt = self.rerun(fx)  # the next request removes it and spends the one Retry
-                self.assertEqual(self.attempt(status="ready", unblocked=1), receipt["card_id"])
-                self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("archived",)])
+                [request] = ledger.outstanding(ledger.read(rerun_suite.WS))
+                [card] = request.data["cards"]
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    rerun_suite._rows()
+                receipt = self.rerun(fx)
+                self.assertEqual((receipt["card_id"], receipt["retries"], receipt["replayed"]), (card, 1, True))
+                self.assertEqual(self.attempt(status="ready", unblocked=0), card)
+                self.assertEqual(set(_cards()) - before, {card})
+
+    def test_card_operation_pause_prevents_creation(self) -> None:
+        from factonio.foundation.store_kanban import CardCreationRefused
+        from factonio.orchestrator import pause_workstream, specialist_rerun as shell
+
+        with self.round() as fx:
+            pause_workstream(rerun_suite.WS, why="hold")
+            with mock.patch.object(shell, "create_specialist_card") as create, self.assertRaises(CardCreationRefused):
+                self.rerun(fx)
+            create.assert_not_called()
+            self.assertEqual(rerun_suite._rows(), [])
+
+    def test_card_operation_does_not_need_release_or_archive(self) -> None:
+        with self.round() as fx, _host_without("unblock_task"), _host_without("archive_task"):
+            receipt = self.rerun(fx)
+            self.assertEqual(self.rerun(fx), {**receipt, "replayed": True})
+            self.assertEqual(self.attempt(status="ready", unblocked=0), receipt["card_id"])
+
+    def test_card_operation_lost_append_reply_leaves_no_visible_card(self) -> None:
+        from factonio import ledger
+        from factonio.foundation.store_kanban import CardStateUnknown
+
+        append = ledger.append
+
+        def lost(*args: Any, **kw: Any) -> Any:
+            append(*args, **kw)
+            raise sqlite3.OperationalError("reply lost")
+
+        with self.round() as fx:
+            before = set(_cards())
+            with mock.patch.object(ledger, "append", lost), self.assertRaises(CardStateUnknown):
+                self.rerun(fx)
+            [request] = ledger.outstanding(ledger.read(rerun_suite.WS))
+            self.assertEqual(set(_cards()), before)
+            receipt = self.rerun(fx)
+            self.assertNotIn(receipt["card_id"], request.data["cards"])
+            self.assertEqual(self.attempt(status="ready", unblocked=0), receipt["card_id"])
+            self.assertEqual(set(_cards()) - before, {receipt["card_id"]})
+
+    def test_card_operation_creation_and_record_failures_roll_back_together(self) -> None:
+        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.orchestrator import specialist_rerun as shell
+
+        for obj, name in ((shell, "create_specialist_card"), (shell.ledger, "append")):
+            for fault, raised in ((sqlite3.OperationalError("locked"), CardStateUnknown), (RuntimeError("host"), RuntimeError)):
+                with self.subTest(name=name, fault=fault), self.round() as fx:
+                    before = set(_cards())
+                    with mock.patch.object(obj, name, side_effect=fault), self.assertRaises(raised):
+                        self.rerun(fx)
+                    self.assertEqual((set(_cards()), rerun_suite._rows()), (before, []))
+                    receipt = self.rerun(fx)
+                    self.assertEqual(self.attempt(status="ready", unblocked=0), receipt["card_id"])
 
 
 class TestCardOperationAnswer(answer_suite._Boards):
@@ -1330,7 +1307,7 @@ out["store"] = str(importlib.import_module(NS + ".trail").trail_db_path())
 HOOK_ORDER = ["pre_tool_call", "on_kanban_dispatch_tick", "kanban_task_blocked",
               "kanban_task_completed", "on_kanban_worker_exited", "on_kanban_dispatch_tick", "kanban_task_completed",
               "kanban_task_blocked", "on_kanban_worker_exited", "kanban_task_completed", "on_kanban_worker_exited",
-              "kanban_task_completed", "on_kanban_worker_exited", "pre_llm_call", "post_compaction", "post_api_request",
+              "pre_llm_call", "post_compaction", "post_api_request",
               "kanban_task_blocked", "kanban_task_completed", "on_kanban_dispatch_tick"]
 WORKER_TOOLS = ["factonio_change_gate", "factonio_log_decision", "factonio_request_intervention"]
 

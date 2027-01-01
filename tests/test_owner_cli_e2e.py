@@ -330,6 +330,9 @@ class TestOwnerContextCli(unittest.TestCase):
         from hermes_cli.kanban_db_connect import connect_closing
 
         def complete(card_id: str, verdict: str) -> None:
+            from tests._repo_fixtures import seed_check
+            with mock.patch.dict(os.environ, h.env(), clear=True):
+                seed_check("acme-ws", card_id, verdict, reason="r")
             with connect_closing(db_path=h.home / "kanban.db") as conn:
                 self.assertTrue(kanban_db.complete_task(conn, card_id, summary=verdict, metadata={
                     "verdict": verdict, "reviewer_id": "sdk", "head_sha": head, "reason": "r", "findings": []}))

@@ -130,6 +130,12 @@ def _api_client():
     return TestClient(app)
 
 
+def _gates() -> list[dict[str, Any]]:
+    from factonio import ledger
+    return [dict(e.data, actor=e.actor) for e in ledger.read("repo:acme-sample")
+            if e.type == "observation.recorded" and e.data["kind"] == "gate"]
+
+
 def _rows(decision: str) -> list[dict[str, Any]]:
     from factonio import trail
 
@@ -172,39 +178,33 @@ class _Base(unittest.TestCase):
 
 
 class TestPrGateParity(_Base):
-    def _expected(self, row: dict[str, Any]) -> dict[str, Any]:
-        return {k: row[k] for k in ("decision", "phase", "result", "why", "evidence", "repo_slug")}
-
-    def test_domain_cli_and_tool_record_one_identical_row_each(self):
+    def test_domain_cli_and_tool_share_one_sighting_until_the_gate_changes(self):
         from factonio.repos import inspect_pr_gate
 
         gh = FakeGh(failed=("unit",))
         with mock.patch("factonio.repos._run_gh", gh):
             gate = inspect_pr_gate(REPO, 21, workstream=WORKSTREAM, card_id="t_dom", actor="orchestrator")
-            self.assertEqual(len(_rows("change_gate")), 1)
+            self.assertEqual(len(_gates()), 1)
             code, _ = _cli("--json", "change-gate", REPO, "21")
-            self.assertEqual(len(_rows("change_gate")), 2)
+            self.assertEqual(len(_gates()), 1)
             with mock.patch.dict(os.environ, {"HERMES_TENANT": WORKSTREAM, "HERMES_KANBAN_TASK": "t_tool"}):
                 out = _tool("factonio_change_gate")({"repo": REPO, "change_id": 21})
         self.assertFalse(gate["ready_to_merge"])
         self.assertEqual(code, 1, "a blocked gate still exits 1")
         self.assertEqual(out["blocker_category"], "ci_failed")
 
-        domain, cli, tool = _rows("change_gate")
-        self.assertTrue(TRAIL_KEYS <= set(domain))
-        self.assertEqual(self._expected(domain), self._expected(cli))
-        self.assertEqual(self._expected(domain), self._expected(tool))
-        self.assertEqual(
-            (domain["result"], domain["phase"], domain["repo_slug"], domain["why"]),
-            ("blocked", "gate", "acme-sample", "Failed checks: unit (failure)"),
-        )
-        self.assertEqual(domain["evidence"], {
-            "change_id": 21, "head_sha": SHA_A, "url": f"https://github.com/{REPO}/pull/21", "blocker_category": "ci_failed",
+        [domain] = _gates()
+        self.assertEqual(domain, {
+            "result": "blocked", "kind": "gate", "repo": "acme-sample", "why": "Failed checks: unit (failure)",
+            "change_id": 21, "head": SHA_A, "head_sha": SHA_A, "url": f"https://github.com/{REPO}/pull/21", "blocker_category": "ci_failed",
             "checks_passed": 1, "checks_failed": 1, "checks_pending": 0,
+            "workstream": WORKSTREAM, "card_id": "t_dom", "actor": "system",
         })
-        self.assertEqual((domain["workstream"], domain["card_id"], domain["actor"]), (WORKSTREAM, "t_dom", "orchestrator"))
-        self.assertEqual((cli["workstream"], cli["card_id"], cli["actor"]), ("", "", "orchestrator"))
-        self.assertEqual((tool["workstream"], tool["card_id"], tool["actor"]), (WORKSTREAM, "t_tool", "worker"))
+        with mock.patch("factonio.repos._run_gh", FakeGh()):
+            _cli("--json", "change-gate", REPO, "21")
+        with mock.patch("factonio.repos._run_gh", gh), mock.patch.dict(os.environ, {"HERMES_TENANT": WORKSTREAM, "HERMES_KANBAN_TASK": "t_tool"}):
+            _tool("factonio_change_gate")({"repo": REPO, "change_id": 21})
+        self.assertEqual([(r["result"], r["card_id"]) for r in _gates()], [("blocked", "t_dom"), ("ready", None), ("blocked", "t_tool")])
         self.assert_audit_has_no_gate_loosening()
 
     def test_record_trail_false_writes_nothing(self):
@@ -213,7 +213,7 @@ class TestPrGateParity(_Base):
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             self.assertTrue(inspect_pr_gate(REPO, 21, record_trail=False)["ok"])
             self.assertTrue(inspect_stack_gate(REPO, [22, 21], record_trail=False)["ok"])
-        self.assertEqual(_rows("change_gate"), [])
+        self.assertEqual(_gates(), [])
 
     def test_stack_gate_records_one_row_not_one_per_pr(self):
         from factonio.repos import inspect_stack_gate
@@ -224,14 +224,12 @@ class TestPrGateParity(_Base):
             tool = _tool("factonio_change_gate")({"repo": REPO, "stack_change_ids": [22, 21], "workstream": WORKSTREAM})
         self.assertEqual(stack["order"], [21, 22])
         self.assertEqual((code, tool["order"]), (0, [21, 22]))
-        rows = _rows("change_gate")
-        self.assertEqual(len(rows), 3, "one row per stack call, none for the per-PR inspections")
-        for row in rows:
-            self.assertEqual((row["result"], row["phase"]), ("ready", "gate"))
-            self.assertEqual(row["why"], "All stacked PRs clear every merge gate category")
-            self.assertEqual(row["evidence"]["stack_change_ids"], [22, 21])
-            self.assertEqual(row["evidence"]["order"], [21, 22])
-        self.assertEqual([r["workstream"] for r in rows], [WORKSTREAM, "", WORKSTREAM])
+        [row] = _gates()  # repeated sightings and per-PR inspections write nothing
+        self.assertEqual((row["result"], row["kind"]), ("ready", "gate"))
+        self.assertEqual(row["why"], "All stacked PRs clear every merge gate category")
+        self.assertEqual(row["stack_change_ids"], [22, 21])
+        self.assertEqual(row["order"], [21, 22])
+        self.assertEqual(row["workstream"], WORKSTREAM)
 
     def test_invalid_input_records_nothing(self):
         from factonio.repos import inspect_stack_gate
@@ -239,7 +237,7 @@ class TestPrGateParity(_Base):
         with self.assertRaises(ValueError):
             inspect_stack_gate(REPO, [])
         self.assertFalse(_tool("factonio_change_gate")({"repo": REPO, "stack_change_ids": "21"})["ok"])
-        self.assertEqual(_rows("change_gate"), [])
+        self.assertEqual(_gates(), [])
 
 
 class TestMergeParity(_Base):
@@ -265,7 +263,7 @@ class TestMergeParity(_Base):
             res = merge_pr(REPO, 21, expected_head_sha=SHA_A, workstream=WORKSTREAM, card_id="t_m", actor="orchestrator")
             tool = _tool("factonio_land_change")({"repo": REPO, "change_id": 21, "expected_head_sha": SHA_A, "workstream": WORKSTREAM})
         self.assertTrue(res["merged"] and tool["merged"])
-        self.assertEqual(_rows("change_gate"), [], "merge's internal gate inspection never records a pr_gate row")
+        self.assertEqual(_gates(), [], "merge's internal gate inspection never records a pr_gate row")
         domain, via_tool = _rows("land_change")
         for row, result in ((domain, res), (via_tool, tool)):
             self.assertEqual((row["result"], row["phase"], row["repo_slug"]), ("merged", "merge", "acme-sample"))
@@ -330,13 +328,13 @@ class TestMergeParity(_Base):
 
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             inspect_pr_patch_id(REPO, 21)
-            self.assertEqual(_rows("change_gate"), [])
+            self.assertEqual(_gates(), [])
             restacked = restack_pr(REPO, 21, workstream=WORKSTREAM)
         self.assertEqual(restacked["old_head_sha"], SHA_A, "restack inspected the live PR gate")
         self.assertEqual(restacked["error"], "cannot fetch origin main")  # the fetch-error path
         [row] = _rows("restack_change")
         self.assertEqual((row["result"], row["evidence"]["dry_run"]), ("error", False), "restack records only its own row")
-        self.assertEqual(_rows("change_gate"), [])
+        self.assertEqual(_gates(), [])
 
 
 class TestHarnessAuditParity(_Base):

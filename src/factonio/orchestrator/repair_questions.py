@@ -88,7 +88,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
         raise StoreUnreadable("Cannot read the Workstream mode.")
     facts = finding_facts(stream, None, repo, unit, tasks, runs)
     checked = RetryFacts(repo, stream, unit, repair_cards(facts.tasks, records.merge_only), runs, facts.rounds,
-                         mechanical_receipts(stream), base_records(),
+                         mechanical_receipts(stream), base_records(facts),
                          mode, (entry or {}).get("retries", 0), limit, spec)
     try:
         proof = retry_terms(checked, card, meta["outcome"])

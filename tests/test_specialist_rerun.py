@@ -19,7 +19,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _git, _register_repo
-from tests._repo_fixtures import _complete, _get_task, _set_repo_field, _task_count, _trail_rows, build_records, complete_build, known_workstream
+from tests._repo_fixtures import _complete, _get_task, _set_repo_field, _task_count, build_records, complete_build, known_workstream
 from tests.test_verify_panel import _cli, _tools
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -56,8 +56,44 @@ def _task(cid: str, at: int, unit: Optional[str] = UNIT, *, body: str = "", phas
             "workstream": WS, "skills": json.dumps([f"factonio:{phase}"]), "assignee": "factonio", "parents": ()}
 
 
+def _history(tasks: list[dict[str, Any]], runs: dict[str, Any], records: rc.RetryRecords) -> Any:
+    """Place the fixture's delivered attempts and valid handoffs before the next Build."""
+    from factonio.verification.review_record import specialist_errors
+    from factonio.verification.panel import parse_unit_slug
+
+    cards = {t["id"]: t for t in tasks if t["title"].startswith("[verify-specialist]")}
+    if not cards or not any(t["title"].startswith("[verify-code]") for t in tasks):
+        return build_records(tasks, runs, records=records)
+    build, code = tasks[:2]
+    chain = records.replaced[0] if records.replaced else None
+    ids = chain.card_ids if chain and chain.repo == "acme/svc" else (next(iter(cards)),)
+    head = "a" * 40
+    at = next(t["created_at"] for t in reversed(tasks) if t["title"].startswith("[build]")) or 0
+    reports: list[tuple[str, dict[str, Any] | None]] = []
+    for cid in ids:
+        report = None
+        if cid in cards and cards[cid].get("unit", parse_unit_slug(cards[cid]["body"])) == UNIT:
+            for run in runs.get(cid, []):
+                if run["outcome"] != "completed" or not run["ended_at"] or run["ended_at"] > at:
+                    continue
+                meta = run["metadata"]
+                facts = dict(json.loads(meta) if isinstance(meta, str) else meta)
+                if facts["verdict"] == "reject":
+                    facts["findings"] = ["Issue"]
+                if not specialist_errors("specialist:sdk", head, facts):
+                    report = facts
+                    break
+        reports.append((cid, report))
+    reviewer = dict(id="sdk", name="SDK", model={}, role="required", brief_sha256="1" * 64, card_id=ids[0] or None)
+    start = dict(cards={"code": code["id"]}, build=build["id"], unit=UNIT, head=head, change=7,
+                 specialists=dict(schema_version=1, policy_revision="2" * 64, base_branch="main", reviewers=[reviewer]),
+                 verdicts={"code": runs[code["id"]][0]["metadata"]["verdict"]}, specialist_attempts=reports,
+                 mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
+    return build_records([build, dict(code, review_start=start), *tasks[2:]], runs, records=records, repository="acme/svc")
+
+
 def _budget(tasks: list[dict[str, Any]], runs: dict[str, Any], records: rc.RetryRecords, **kw: Any) -> dict[str, Any]:
-    return rc.unit_retries(tasks, runs, build_records(tasks, runs, records=records), **kw)
+    return rc.unit_retries(tasks, runs, _history(tasks, runs, records), **kw)
 
 
 class TestRerunCore(unittest.TestCase):
@@ -361,8 +397,9 @@ class TestRerunCore(unittest.TestCase):
                 ("mistyped findings", 1, charge([run("pass", 9, findings="none")])),
                 ("a mistyped finding", 1, charge([run("pass", 9, findings=[1])])),
                 ("run again after the Build", 0, charge([*passed, run("inconclusive", 12, started_at=11)])),
-                ("run again before the Build", 1, charge([*passed, run("inconclusive", 12, started_at=9)])),
-                ("an unknown start is not after it", 1, charge([*passed, run("inconclusive", 12, started_at=None)])),
+                # A second run of the same Card cannot revoke a handoff, even with no start time.
+                ("run again before the Build", 0, charge([*passed, run("inconclusive", 12, started_at=9)])),
+                ("an unknown start", 0, charge([*passed, run("inconclusive", 12, started_at=None)])),
                 ("another Repository", 1, charge(passed, repo="acme/other")), ("another Unit", 1, charge(passed, unit="u2")),
                 ("a Build of unknown time", 1, charge(passed, at=None)),
                 ("the replacement came after the Build", 1, charge(passed, order=("t_a", "t_2", "t_b"))),
@@ -385,7 +422,7 @@ class TestRerunCore(unittest.TestCase):
 
     def _explained(self, tasks: Any, runs: Any, records: rc.RetryRecords) -> Any:
         """``{unit: [(state, reason, card or decision, runs, checks)]}``, its charges checked against the totals."""
-        records = build_records(tasks, runs, records=records)
+        records = _history(tasks, runs, records)
         totals = rc.unit_retries(tasks, runs, records, max_retries=3)
         self.assertEqual(totals, rc.unit_retries(tasks, {k: [{} for _ in v] for k, v in runs.items()}, records, max_retries=3))
         told = explain_retries(totals["by_unit"], runs, records)
@@ -440,7 +477,7 @@ class TestRerunCore(unittest.TestCase):
         meta = {"reviewer_id": "sdk", "head_sha": "a" * 40, "reason": "r", "findings": []}
         records = rc.RetryRecords(reruns=[{**_row(card=second), "id": "d_00000000000a"}],
                                   replaced=[rn.ReplacedReviewer("acme/svc", "a" * 40, "sdk", (first, second), (3, 4))])
-        for ended, want in ((9, ("exempt", "round_passed", b2, 0, [code])), (10, ("charged", "rejected", b2, 0, [first]))):
+        for ended, want in ((9, ("exempt", "round_passed", b2, 0, [code])), (10, ("charged", "no_pass", b2, 0, [second]))):
             with self.subTest(ended=ended):
                 runs = {code: [{"metadata": {"verdict": "pass"}}],
                         first: [{"outcome": "completed", "started_at": 3, "ended_at": 3, "metadata": {**meta, "verdict": "reject"}}],
@@ -482,7 +519,7 @@ class TestRerunCore(unittest.TestCase):
                 ("a newer Build came between", 9, [*attempts, _task("t_x", 8)], records, 1)):
             with self.subTest(name):
                 tasks = [_task("t_1", 1), _task("t_v", 2, phase="verify-code"), *checks, _task("t_2", now)]
-                history = build_records(tasks, runs, records=proof)
+                history = _history(tasks, runs, proof)
                 for later in (tasks, tasks[:2] + [dict(tasks[-1], body="All rejections answered.")], [tasks[-1]]):
                     for results in (runs, {}):
                         self.assertEqual(rc.unit_retries(later, results, history)["by_card"]["t_2"], want)
@@ -523,14 +560,15 @@ class Fx:
         out = spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=self.head, unit=unit,
                                       impl_card_id=self.build, gate_verify_on_ci="never")
         assert out["ok"], out
-        self.row = _trail_rows("spawn_verify")[0]
+        from factonio import ledger
+        from factonio.verification.review_record import reviews
+        self.row = reviews(ledger.read(WS))[unit][-1].row
         self.round_id = self.row["id"]
         self.cards = {r["id"]: r["card_id"] for r in self.row["evidence"]["specialists"]["reviewers"]}
 
     def settle(self, reviewer: str = "sdk", verdict: str = "pass", card: Optional[str] = None, **kw: Any) -> None:
-        findings = [] if verdict == "pass" else ["PRIOR-FINDING"]
         _complete(card or self.cards[reviewer], verdict, reviewer_id=reviewer, head_sha=self.head, reason="PRIOR-REASON",
-                  findings=findings, **kw)
+                  findings=[] if verdict == "pass" else ["PRIOR-FINDING"], check=verdict in ("pass", "reject", "inconclusive"), **kw)
 
     def request(self, **over: Any) -> dict[str, Any]:
         return {**REQUEST, "unit": self.unit, "change_id": "feat", "round_id": self.round_id, **over}
@@ -563,8 +601,16 @@ def fixture(**kw: Any) -> Iterator[Fx]:
             yield fx
 
 
+def _opened() -> list[dict[str, Any]]:
+    from factonio import ledger
+    from factonio.verification.review_record import reviews
+    return sorted((r.row for group in reviews(ledger.read(WS)).values() for r in group), key=lambda r: -r["seq"])
+
+
 def _rows() -> list[dict[str, Any]]:
-    return _trail_rows("rerun_specialist")
+    from factonio import ledger
+    from factonio.verification.review_record import replacements
+    return list(reversed(replacements(ledger.read(WS))))
 
 
 def _status(card_id: str) -> str:
@@ -625,7 +671,7 @@ class TestAdmission(_Case):
                     _complete(card, "pass", reviewer_id="other")
                 elif state in ("crashed", "missing"):
                     with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
-                        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?" if state == "crashed" else
+                        conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?" if state == "crashed" else
                                      "DELETE FROM tasks WHERE id = ?", (card,))
                 else:
                     fx.settle("sdk", state, card)
@@ -669,12 +715,12 @@ class TestAdmission(_Case):
 
             for card in {*fx.cards.values(), fx.row["evidence"]["verify_code_task_id"],
                          fx.row["evidence"]["verify_behavior_task_id"]}:
-                _complete(card, "pass")
+                _complete(card, "pass", check=True)
             with mock.patch.object(specialists, "create_specialist_card", fail):
                 self.assertTrue(spawn_verification_pair(
                     "acme/svc", WS, branch="feat", base_branch="main", head_sha=fx.head, unit=UNIT, impl_card_id=fx.build,
                     gate_verify_on_ci="never")["ok"])
-            fx.round_id = _trail_rows("spawn_verify")[0]["id"]
+            fx.round_id = _opened()[0]["id"]
             self.assertEqual(_reviewer()["state"], "not_started")
             self.assertEqual(fx.tool()["attempt"], 2)
             self.assertEqual(_reviewer()["state"], "pending")
@@ -719,34 +765,34 @@ class TestAdmission(_Case):
 
 
     def test_a_full_verify_never_returns_a_round_a_rerun_without_a_round_follows(self):
-        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio import ledger
         from factonio.orchestrator import spawn_verification_pair
 
         def verify() -> dict[str, Any]:
             return spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=fx.head, unit=UNIT,
                                            impl_card_id=fx.build, gate_verify_on_ci="never")
 
-        for name, column, value, refused in (("its own", "workstream", WS, True), ("no", "workstream", "", True),
-                                             ("another", "workstream", "t-elsewhere", False)):
+        for name, stream in (("its own", WS), ("no", ""), ("another", "t-elsewhere")):
             with self.subTest(workstream=name), fixture() as fx:
                 self.assertTrue(verify()["round_reused"])
                 fx.settle()
                 fx.settle(card=fx.tool()["card_id"])
                 self.assertTrue(verify()["round_reused"], "a rerun of the round itself is read")
-                with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
-                    conn.row_factory = sqlite3.Row
-                    row = dict(conn.execute("SELECT * FROM decisions WHERE decision = 'rerun_specialist'").fetchone())
-                    row.update({"id": "d_0123456789ab", "card_id": "t_gone", "evidence_json": "{}", column: value})
-                    conn.execute(f"INSERT INTO decisions ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", [*row.values()])
                 before = _task_count()
-                if not refused:
+                events = ledger.read(WS)
+                attempt = next(e for e in events if e.type == "action.requested" and e.data["kind"] == "specialist_card")
+                if stream != WS:
+                    with self.assertRaises((ledger.LedgerUnavailable, ValueError)) if not stream else contextlib.nullcontext():
+                        ledger.append(stream, lambda _, data=attempt.data: [ledger.New("action.requested", "owner", data)])
                     self.assertTrue(verify()["round_reused"])
                     continue
-                with self.assertRaisesRegex(CardStateUnknown, f"round {fx.round_id} .*{rn.UNREADABLE_RERUN}"):
-                    verify()
-                self.assertEqual((_task_count(), len(_trail_rows("spawn_verify"))), (before, 1))
-                review = json.loads(_cli()("specialists", "status", "acme/svc", "--branch", "feat", "--json")[1])["specialist_review"]
-                self.assertIn(rn.UNREADABLE_RERUN, review["reason"], "the Merge Gate does not read that round either")
+                attempt.data["attempt"] = {}
+                with mock.patch.object(ledger, "histories", return_value={WS: events}):
+                    with self.assertRaisesRegex(ledger.LedgerUnavailable, "specialist attempts"):
+                        verify()
+                    review = json.loads(_cli()("specialists", "status", "acme/svc", "--branch", "feat", "--json")[1])["specialist_review"]
+                    self.assertIn("specialist attempts", review["reason"])
+                self.assertEqual((_task_count(), len(_opened())), (before, 1))
                 for lane in ("verify_code_task_id", "verify_behavior_task_id"):
                     _complete(fx.row["evidence"][lane], check=True, verdict="pass", head_sha=fx.head)
                 fx.settle("maint")
@@ -778,7 +824,7 @@ class TestResume(_Case):
                 self._settled(fx, "maint", *(("sdk",) if rerun else ()))
                 card = fx.tool()["card_id"] if rerun else fx.cards["sdk"]
                 res = self._resumed(fx)
-                self.assertEqual((res["ok"], len(res["started"]), len(_trail_rows("spawn_verify"))), (True, 4, 2), res)
+                self.assertEqual((res["ok"], len(res["started"]), len(_opened())), (True, 4, 2), res)
                 self.assertEqual((_status(card), _status(fx.cards["sdk"])), ("archived", "archived"))
                 self.assertEqual((_reviewer()["state"], _reviewer()["controlling_attempt"]), ("pending", 1))
 
@@ -801,32 +847,27 @@ class TestResume(_Case):
 
     def test_unreadable_reruns_refuse_and_a_contradictory_one_never_completes_its_round(self):
         from factonio.foundation.vocabulary import StateUnknown
-        from factonio.orchestrator import pause_resume
+        from factonio.verification import review_record
 
         with fixture() as fx:
             self._settled(fx, "maint", "sdk")
             fx.settle(card=fx.tool()["card_id"])
             before = _task_count()
-            with mock.patch.object(pause_resume, "specialist_reruns", side_effect=sqlite3.DatabaseError("malformed")), \
+            with mock.patch.object(review_record, "replacements", side_effect=StateUnknown("malformed")), \
                     self.assertRaises(StateUnknown):
                 self._resumed(fx)
             from factonio import ledger
-            self.assertEqual((_task_count(), ledger.commands(["resume"], [WS])), (before + 1, []), "only the pause's hold Card")
+            self.assertEqual((_task_count(), ledger.commands(["resume"], [WS])), (before, []), "refused before even creating a hold Card")
         for torn in (False, True):  # one naming no round, one contradicting this round's attempts
             with self.subTest(torn=torn), fixture() as fx:
                 self._settled(fx, "maint", "sdk")
                 fx.settle(card=fx.tool()["card_id"])
                 evidence = {**_rows()[0]["evidence"], "round": {"round_id": fx.round_id}} if torn else {}
-                with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
-                    conn.row_factory = sqlite3.Row
-                    row = dict(conn.execute("SELECT * FROM decisions WHERE decision = 'rerun_specialist'").fetchone())
-                    row.update(id="d_0123456789ab", evidence_json=json.dumps(evidence))
-                    conn.execute(f"INSERT INTO decisions ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", [*row.values()])
-                self.assertEqual(len(self._resumed(fx)["started"]), 4)
-                fx.row = _trail_rows("spawn_verify")[0]
-                fx.cards = {r["id"]: r["card_id"] for r in fx.row["evidence"]["specialists"]["reviewers"]}
-                self._settled(fx, "maint", "sdk")
-                self.assertEqual(self._resumed(fx)["started"], [], "the fresh round is after the torn record")
+                from tests.test_specialist_attempts import rerun
+                rerun("sdk", "t_gone", of=fx.row, repo="acme/svc", change_id="feat", evidence=evidence)
+                with self.assertRaisesRegex(StateUnknown, "specialist attempts"):
+                    self._resumed(fx)
+                self.assertFalse(ledger.commands(["resume"], [WS]))
 
 
 @contextlib.contextmanager
@@ -916,7 +957,7 @@ class TestLiveProof(_Case):
         from factonio.orchestrator import specialist_rerun as shell
         from factonio.repos.registry import update_repo
 
-        prove, log = shell.prove_target, shell.log_decision_idempotent
+        prove, log = shell.prove_target, shell.ledger.append
         with fixture() as fx:
             fx.settle()
             before, saved = (_task_count(), 0), threading.Event()
@@ -942,11 +983,12 @@ class TestLiveProof(_Case):
             writer = threading.Thread(target=save)
 
             def racing(*args: Any, **kw: Any) -> Any:
-                writer.start()
-                self.assertFalse(saved.wait(0.5), "the edit waits until the attempt it was judged by is recorded")
+                if args[0] == WS and not writer.ident:
+                    writer.start()
+                    self.assertFalse(saved.wait(0.5), "the edit waits until the attempt it was judged by is recorded")
                 return log(*args, **kw)
 
-            with mock.patch.object(shell, "log_decision_idempotent", racing):
+            with mock.patch.object(shell.ledger, "append", racing):
                 self.assertEqual(fx.tool()["max_retries"], 3)
             writer.join(30)
             self.assertTrue(saved.is_set())
@@ -1045,32 +1087,33 @@ class TestStaging(_Case):
             cards = _task_count()
             with mock.patch.object(shell, "create_specialist_card", side_effect=sqlite3.OperationalError("disk I/O error")):
                 self.assert_refused(fx.tool(), "", (cards, 0))
-            seen: list[str] = []
+            before = set(_all_cards())
 
-            def no_row(*_a: Any, card_id: str, **_kw: Any) -> Any:
-                seen.extend((card_id, _status(card_id)))
+            def no_row(stream: str, start: Any) -> Any:
+                [request] = start(shell.ledger.read(stream))
+                self.assertEqual(request.data["kind"], "specialist_card")
+                self.assertNotIn(request.data["cards"][0], _all_cards(), "not visible before admission")
                 raise sqlite3.OperationalError("database is locked")
 
-            with mock.patch.object(shell, "log_decision_idempotent", no_row):
+            with mock.patch.object(shell.ledger, "append", no_row):
                 self.assertIs(fx.tool(idempotency_key="k1")["ok"], False)
-            self.assertEqual((seen[1], _status(seen[0]), _rows()), ("blocked", "archived", []))
+            self.assertEqual((set(_all_cards()), _rows()), (before, []))
             self.assertEqual((_reviewer()["state"], _reviewer()["controlling_attempt"]), ("pass", 1))
             res = fx.tool(idempotency_key="k1")
             self.assertEqual((res["ok"], res["retries"], res.get("replayed")), (True, 1, None))
 
-    def test_a_process_killed_before_the_row_leaves_a_held_card_the_next_request_removes(self):
+    def test_a_process_killed_before_admission_rolls_back_the_invisible_card(self):
         from factonio.orchestrator import specialist_rerun as shell
 
         with fixture() as fx:
             fx.settle()
             before = set(_all_cards())
-            with mock.patch.object(shell, "log_decision_idempotent", side_effect=_Killed), \
-                    mock.patch.object(shell, "_discard"), self.assertRaises(_Killed):
+            with mock.patch.object(shell.ledger, "append", side_effect=_Killed), self.assertRaises(_Killed):
                 shell.rerun_specialist(fx.request(), actor="cli")
-            held = (set(_all_cards()) - before).pop()
-            self.assertEqual((_status(held), _rows()), ("blocked", []))
+            self.assertEqual((set(_all_cards()), _rows()), (before, []))
             res = fx.tool()
-            self.assertEqual((_status(held), _status(res["card_id"]), len(_rows())), ("archived", "ready", 1))
+            self.assertEqual(set(_all_cards()) - before, {res["card_id"]})
+            self.assertEqual((_status(res["card_id"]), len(_rows()), res["retries"]), ("ready", 1, 1))
 
     def test_a_process_killed_after_the_row_blocks_the_review_until_the_request_repeats(self):
         from factonio.orchestrator import specialist_rerun as shell
@@ -1078,20 +1121,18 @@ class TestStaging(_Case):
         for key in ("k1", None):
             with self.subTest(key=key), fixture() as fx:
                 fx.settle()
-                real = shell._release
-
-                def killed(conn: Any, ws: str, card_id: str) -> None:
-                    raise _Killed
-
-                with mock.patch.object(shell, "_release", killed), self.assertRaises(_Killed):
+                before = set(_all_cards())
+                with mock.patch("factonio.orchestrator.review_delivery.confirm_round", side_effect=_Killed), self.assertRaises(_Killed):
                     shell.rerun_specialist({**fx.request(), "idempotency_key": key}, actor="orchestrator")
-                self.assertIs(shell._release, real)
-                [row] = _rows()
-                self.assertEqual((_status(row["card_id"]), _reviewer()["controlling_attempt"]), ("blocked", 2))
-                self.assertNotEqual(_reviewer()["state"], "pass", "the older pass never clears again")
+                [request] = shell.ledger.outstanding(shell.ledger.read(WS))
+                self.assertEqual(set(_all_cards()) - before, set(request.data["cards"]))
+                with self.assertRaises(shell.ledger.LedgerUnavailable):
+                    _rows()  # the older pass cannot clear while confirmation is uncertain
                 res = fx.tool(idempotency_key=key)
-                self.assertEqual(res["ok"], key is not None, res)  # a keyed request gets its receipt back
-                self.assertEqual((_status(row["card_id"]), len(_rows())), ("ready", 1))
+                self.assertEqual(res["ok"], key is not None, res)
+                [row] = _rows()
+                self.assertEqual((row["id"], _status(row["card_id"]), _reviewer()["controlling_attempt"]), (request.id, "ready", 2))
+                self.assertEqual(set(_all_cards()) - before, {row["card_id"]})
 
     def test_a_keyed_replay_returns_the_first_receipt_even_after_completion(self):
         with fixture() as fx:
@@ -1315,14 +1356,22 @@ class TestSharedRetries(_Case):
                 _delete(res["card_id"])
                 self.assertEqual(self._counted(fx, build), want, "the Build keeps its charge, the attempt its own")
                 self.assertEqual((_reviewer()["state"], _reviewer()["controlling_attempt"]), ("missing", len(verdicts) + 1))
-        with self.subTest("deleted before the Build"), fixture(max_retries=5) as fx:
-            self._reviewed(fx, "reject", "pass")
-            gone = fx.tool(expected_attempt=2)["card_id"]
-            _archive(gone)
-            _delete(gone)
-            build = _build()
-            self.assertTrue(build["ok"], build)
-            self.assertEqual(self._counted(fx, build["task_id"]), (1, 3), "a missing attempt never frees a Build")
+        for handed_over in (False, True):
+            with self.subTest("deleted before the Build", handed_over=handed_over), fixture(max_retries=5) as fx:
+                self._reviewed(fx, "reject", "pass")
+                gone = fx.tool(expected_attempt=2)["card_id"]
+                if handed_over:
+                    fx.settle("sdk", "reject", gone)
+                _archive(gone)
+                _delete(gone)
+                build = _build()
+                if not handed_over:
+                    self.assertFalse(build["ok"], build)
+                    self.assertIn(gone, build["error"])
+                    self.assertEqual(_reviewer()["state"], "missing")
+                    continue
+                self.assertTrue(build["ok"], build)
+                self.assertEqual(self._counted(fx, build["task_id"]), (1, 3), "a missing Card never frees a Build")
 
     def test_deleting_the_pass_that_freed_a_build_charges_nothing_and_still_blocks_the_review(self):
         from tests.test_v2_retry_limit import API, _client
@@ -1343,18 +1392,19 @@ class TestSharedRetries(_Case):
                 self.assertEqual(_build(unit, idempotency_key="again")["task_id"], build)
                 self.assertEqual(_get_task(build).body, recorded, "a replay records nothing anew")
                 if unit is not None:
-                    self.assertEqual(_reviewer()["state"], "missing", "the review itself reads only what is there")
+                    self.assertEqual(_reviewer()["state"], "pass", "the worker's report outlives the Card")
                 complete_build(WS, build, repo="acme/svc", branch="feat", head_sha=fx.head)
                 self.assertEqual((self._counted(fx, build, unit), shown()), ((0, 1), {1}))
                 following = _build(unit)
                 self.assertTrue(following["ok"], following)
 
-    def test_a_pass_deleted_before_the_build_or_reported_after_it_leaves_the_build_charged(self):
+    def test_a_pass_counts_even_when_deleted_but_not_when_reported_after_the_build(self):
         with self.subTest("deleted before"), fixture(max_retries=5) as fx:
             self._reviewed(fx, "reject", "pass")
             _archive(_rows()[0]["card_id"])
             _delete(_rows()[0]["card_id"])
-            self.assertEqual(self._counted(fx, _build()["task_id"]), (1, 2))
+            self.assertEqual(_reviewer()["state"], "pass")
+            self.assertEqual(self._counted(fx, _build()["task_id"]), (0, 1))
         with self.subTest("reported after"), fixture(max_retries=5) as fx:
             self._reviewed(fx, "reject")
             build = _build()["task_id"]
@@ -1378,10 +1428,10 @@ class TestSharedRetries(_Case):
             self._reviewed(fx, "pass")
             _archive(_build()["task_id"])
             before = _task_count(), 0
-            with mock.patch.object(shell, "_outlast_second",
-                                   side_effect=lambda _builds: _git(fx.repo, "update-ref", "refs/heads/feat", fx.base)) as wait:
+            with mock.patch.object(shell, "prove_target", wraps=shell.prove_target) as proof:
+                _git(fx.repo, "update-ref", "refs/heads/feat", fx.base)
                 self.assert_refused(fx.tool(), "full Verify", before)
-            wait.assert_called_once()
+            proof.assert_called_once()
 
     def test_a_round_whose_build_card_was_deleted_asks_for_a_full_verify(self):
         with fixture() as fx:
@@ -1392,21 +1442,20 @@ class TestSharedRetries(_Case):
             self.assert_refused(fx.tool(), f"Build Card {fx.build}, which this Verify round reviewed, no longer exists; run a "
                                            "fresh full Verify", (_task_count(), 1))
 
-    def test_an_attempt_is_never_admitted_in_the_second_an_archived_later_build_was_created_in(self):
-        from factonio.orchestrator import specialist_rerun as shell
+    def test_a_replacement_after_an_archived_build_is_ordered_by_admission_not_wall_time(self):
+        from factonio import ledger
 
-        for created, waits in (((), []), ((99,), []), ((99, 100), [0.75]), ((101,), []), ((5000,), [])):
-            with self.subTest(created=created), mock.patch.object(shell, "time") as clock:
-                clock.time.return_value = 100.25
-                shell._outlast_second([{"created_at": at} for at in created])
-                self.assertEqual([c.args[0] for c in clock.sleep.call_args_list], waits)
         with fixture() as fx:
             self._reviewed(fx, "pass")
             build = _build()["task_id"]
             _archive(build)
-            with mock.patch.object(shell, "_outlast_second") as wait:
-                self.assertTrue(fx.tool()["ok"])
-            self.assertEqual([b["id"] for b in wait.call_args.args[0]], [build])
+            before = ledger.read(WS)[-1].seq
+            res = fx.tool()
+            self.assertTrue(res["ok"], res)
+            [row] = _rows()
+            self.assertGreater(row["seq"], before)
+            self.assertEqual(row["evidence"]["round"]["parent"], fx.build)
+            self.assertEqual(self._counted(fx, build), (0, 1))
 
     def test_losing_the_round_after_admission_cannot_change_the_charge(self):
         for name, sql in (("the round is gone", "DELETE FROM decisions WHERE decision = 'spawn_verify'"),
@@ -1417,6 +1466,10 @@ class TestSharedRetries(_Case):
                 self._reviewed(fx, "reject", "pass")
                 build = _build()["task_id"]
                 self.assertEqual(self._counted(fx, build), (0, 1))
+                if "rerun_specialist" in sql:
+                    from factonio import trail
+                    trail.log_decision("rerun_specialist", workstream=WS, repo_slug="acme-svc", phase="verify",
+                                       why="a stray Trail copy", result="spawned", evidence=_rows()[0]["evidence"])
                 with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
                     for (guard,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
                         conn.execute(f"DROP TRIGGER {guard}")
@@ -1489,7 +1542,7 @@ class TestSharedRetries(_Case):
             pair = spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=fx.head, unit=UNIT,
                                            impl_card_id=build, gate_verify_on_ci="never")
             self.assertTrue(pair["ok"], pair)
-            fx.row = next(r for r in _trail_rows("spawn_verify") if r["card_id"] == build)
+            fx.row = next(r for r in _opened() if r["card_id"] == build)
             fx.round_id = fx.row["id"]
             fx.cards = {r["id"]: r["card_id"] for r in fx.row["evidence"]["specialists"]["reviewers"]}
             self._reviewed(fx, "reject")
@@ -1517,7 +1570,8 @@ class TestSharedRetries(_Case):
             with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
                 conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (build,))
             self.assertEqual(alerts(build), [], "one of two Retries is spent")
-            with mock.patch("factonio.metrics.card_scope.specialist_reruns", side_effect=sqlite3.DatabaseError("malformed")):
+            from factonio import ledger
+            with mock.patch("factonio.runtime.watchdog.read_retry_records", side_effect=ledger.LedgerUnavailable("malformed")):
                 self.assertEqual(alerts(build), [("retry_cap_reached",
                                                   "Blocked after 0 consecutive failures (Unit retries unknown): no reason")])
 

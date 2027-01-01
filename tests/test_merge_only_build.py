@@ -565,8 +565,8 @@ class TestMergeOnlyAccounting(_Case):
                     if unavailable:
                         stack.enter_context(mock.patch.object(reserved_rows, "query_trail_ro", side_effect=sqlite3.OperationalError("gone")))
                     got = read_retry_records()
-                    self.assertEqual((set(got.merge_only), got.reruns, got.complete),
-                                     (admitted, None, False) if unavailable else (admitted, [], True))
+                    # Both merge-only and specialist charges now come from the ledger.
+                    self.assertEqual((set(got.merge_only), got.reruns, got.complete), (admitted, [], True))
                     # No ledger means no accounting, even if the Trail still names the Card.
                     with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("gone")):
                         with self.assertRaises(ledger.LedgerUnavailable):

@@ -92,9 +92,9 @@ class _Case(unittest.TestCase):
 
 @contextlib.contextmanager
 def _unchanged(case: unittest.TestCase) -> Iterator[None]:
-    before = _task_count(), len(_trail_rows("rerun_specialist"))
+    before = _task_count(), len(rr._rows())
     yield
-    case.assertEqual((_task_count(), len(_trail_rows("rerun_specialist"))), before, "a refusal starts and charges nothing")
+    case.assertEqual((_task_count(), len(rr._rows())), before, "a refusal starts and charges nothing")
 
 
 def _db(sql: str, *params: Any) -> None:
@@ -164,6 +164,30 @@ def _snapshot(fx: rr.Fx, state: str) -> None:
 
 
 class TestOffer(_Case):
+    def test_only_a_confirmed_worker_loss_opens_the_offer(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with rr.fixture(max_retries=1) as fx:
+            card = fx.cards["sdk"]
+            self.withheld("Attempt 1 is pending")
+            with connect_closing() as conn:
+                self.assertIsNotNone(kb.claim_task(conn, card))
+                self.assertTrue(kb.block_task(conn, card, reason="Needs help", kind="capability"))
+            self.withheld(f"Card {card} is blocked")
+            self.assertIn(f"Card {card} is blocked", fx.tool()["error"])
+            with connect_closing() as conn:
+                self.assertTrue(kb.archive_task(conn, card))
+            with mock.patch("factonio.foundation.store_kanban.continues_from", return_value=False):
+                self.withheld("Attempt 1 is pending")
+                self.assertIn("pending", fx.tool()["error"])
+            self.assertEqual(self.unit()["specialist_review"]["state"], "blocked")
+            self.assertEqual(rr._reviewer()["state"], "crashed")
+            action = self.offer()
+            self.assertEqual(action["pins"]["expected_attempt"], 1)
+            self.assertEqual(fx.tool()["retries"], 1)
+            self.withheld("Attempt 2 is pending")
+
     def test_a_settled_reviewer_is_offered_with_every_pin_and_its_own_consequence(self):
         with rr.fixture() as fx:
             fx.settle("sdk", "reject")
@@ -260,7 +284,7 @@ class TestOffer(_Case):
                         self.assertIn("cannot be determined", told["error"])
                 res = self.post(body)
                 self.assertEqual(res.status_code, 201, res.text)
-                [row] = _trail_rows("rerun_specialist")
+                [row] = rr._rows()
                 self.assertEqual((row["evidence"]["round"]["unit"], row["evidence"]["round"]["round_id"]), (second, fx.row["id"]))
                 self.withheld("Attempt 2 is pending")
                 again = self.post(body)
@@ -474,7 +498,7 @@ class TestEndpoint(_Case):
             self.assertEqual({k: res.json()[k] for k in RECEIPT - {"decision_id", "card_id"}}, {
                 "ok": True, "round_id": fx.round_id, "reviewer_id": "sdk", "attempt": 2, "retries": 1, "retries_remaining": 2,
                 "max_retries": 3})
-            [row] = _trail_rows("rerun_specialist")
+            [row] = rr._rows()
             self.assertEqual((row["id"], row["actor"], row["why"]), (res.json()["decision_id"], "human", "The baseline\nwas wrong."))
             unit = self.unit()
             self.assertEqual((unit["specialist_review"]["state"], unit["retry_summary"]["used"]), ("blocked", 1))

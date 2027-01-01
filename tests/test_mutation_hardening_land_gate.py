@@ -460,6 +460,20 @@ class TestSpecialistReviewerState(unittest.TestCase):
         self.assertEqual(rstate(c=card(identity={}), round_identity={}), "malformed")  # an empty binding never matches
 
 
+class TestSpecialistHandoff(unittest.TestCase):
+    def test_verdicts_and_identity(self):
+        from factonio.verification.review_record import specialist_errors
+
+        meta = dict(verdict="pass", reviewer_id="sdk", head_sha=SHA.upper(), reason="ok", findings=["defect"])
+        for verdict in ("pass", "reject", "inconclusive"):
+            self.assertEqual(specialist_errors("specialist:sdk", SHA, dict(meta, verdict=verdict)), [])
+        for key in meta:
+            self.assertEqual(specialist_errors("specialist:sdk", SHA, {k: v for k, v in meta.items() if k != key}), [key])
+        for key, bad in (("reviewer_id", "other"), ("head_sha", OTHER), ("head_sha", SHA[:12]), ("verdict", "PASS"),
+                         ("verdict", "fail"), ("reason", " \n"), ("reason", 1), ("findings", "x"), ("findings", [1])):
+            self.assertEqual(specialist_errors("specialist:sdk", SHA, {**meta, key: bad}), [key])
+
+
 def gate(**over: Any) -> lg.SpecialistDecision:
     args: dict[str, Any] = {
         "evidence_error": None, "policy_revision": REV, "reviewers": (("sdk", "required"), ("maint", "advisory")),

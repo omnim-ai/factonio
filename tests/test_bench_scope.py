@@ -74,10 +74,10 @@ class TestChild(unittest.TestCase):
         cold, warm = self._child("_run", "--case", "work", "--phase", "fresh")["attempts"]
         self.assertEqual((cold["state"], warm["state"], cold["digest"]), ("cold", "warm", warm["digest"]))
         for attempt in (cold, warm):
-            reads = {k: n for k, n in attempt["work"].items() if "_reads:" in k}
-            self.assertEqual(reads, {f"{family}_reads:{repo}": 1 for family in ("rounds", "landings")
-                                     for repo in ("acme/alpha", "acme/beta")})  # never the policy-free control
-            self.assertEqual((attempt["work"]["round_index_builds"], attempt["work"]["card_read_calls"]), (2, 1))
+            work = attempt["work"]
+            self.assertEqual((work["round_index_builds"], work["decision_batch_calls"]), (1, 1))
+            self.assertEqual(work["review_fold_calls"], SIZE)
+            self.assertEqual(work["round_index_rows"], 4 * SIZE)
         self.assertEqual((cold["work"]["projection_size"], warm["work"].get("projection_size")), (SIZE, None))
 
     def test_each_request_case_serves_the_same_complete_bodies(self) -> None:

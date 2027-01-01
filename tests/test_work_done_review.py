@@ -448,7 +448,12 @@ class TestScale(Route):
                             trail.log_decision("note", workstream="ws-run", why="Another row.")
                     return rows[0]
 
-                return confirm(names[:3]), confirm(names[3:12])
+                # Compare like targets: the pre-existing Workstream has a different history.
+                peers = [name for name in names if name.startswith("fin-")]
+                self.assertEqual(len(peers), 12)
+                # Invalidate the page's cached read before the first measurement too.
+                trail.log_decision("note", workstream="ws-run", why="Another row.")
+                return confirm(peers[:3]), confirm(peers[3:])
 
         small, large = cost(300), cost(6_000)
         self.assertEqual(small, large)

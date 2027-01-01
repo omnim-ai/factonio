@@ -454,7 +454,7 @@ def delivered_target(facts: FindingFacts, build: Mapping[str, Any]) -> ReviewTar
     return target
 
 
-def _contradicts(meta: Mapping[str, Any], repo: Mapping[str, Any], target: ReviewTarget) -> bool:
+def contradicts_change(meta: Mapping[str, Any], repo: Mapping[str, Any], target: ReviewTarget) -> bool:
     """Does a reviewer's completion ``meta`` name another Repository (forge, host and path), Change, branch, base
     or head than ``target`` of the registry entry ``repo``, or state one of them malformed?"""
     repos, numbers = change_refs(meta, repo)
@@ -467,7 +467,7 @@ def _contradicts(meta: Mapping[str, Any], repo: Mapping[str, Any], target: Revie
 
 def contradicts_target(facts: FindingFacts, card: Mapping[str, Any], said: Mapping[str, Any], target: ReviewTarget) -> bool:
     """Does ``card`` claim another target than ``target``, in its trusted header (Repository, Change, or local branch with
-    base and head) or in the structured fields ``said`` of its completion (`_contradicts`)? A claim it leaves out
+    base and head) or in the structured fields ``said`` of its completion (`contradicts_change`)? A claim it leaves out
     states nothing; an unreadable one contradicts. `reports_target` needs the whole header identity instead."""
     header = card_header_block(card.get("body"))
     repos = {_claimed_repo(name, facts.repo) for name in REPO_LINE_RE.findall(header)}
@@ -477,7 +477,7 @@ def contradicts_target(facts: FindingFacts, card: Mapping[str, Any], said: Mappi
     named = {(c["repo"].lower(), c["number"]) if c else None for c in claims} - ({None} if local is not None else set())
     return not repos <= {registered_repo(facts.repo)} or not named <= {(str(facts.repo["repo"]).lower(), target.pr_number)} \
         or local is not None and ReviewTarget(None, local["branch"], local["base_branch"], local["head_sha"]) != target \
-        or _contradicts(said, facts.repo, target)
+        or contradicts_change(said, facts.repo, target)
 
 
 def reports_target(facts: FindingFacts, card: Mapping[str, Any], target: ReviewTarget) -> bool:
@@ -488,12 +488,7 @@ def reports_target(facts: FindingFacts, card: Mapping[str, Any], target: ReviewT
             and card["repo"].lower() == str(facts.repo["repo"]).lower() and card["head_sha"] == target.head_sha \
             and card["pr_number"] == target.pr_number and (target.pr_number is not None or
                 (card["branch"], card["base_branch"]) == (target.branch, target.base_branch))
-    run, meta = completed_run(facts.runs, card)
-    kind = "change" if target.pr_number is not None else "branch"
-    return bool(run) and stamped_for(card.get("body"), facts.unit) \
-        and not _contradicts(meta, facts.repo, target) and facts.identities.get(str(card["id"])) == {
-            "repo": str(facts.repo["repo"]).lower(), "workstream": facts.workstream, "round_id": None,
-            "target": (kind, target.pr_number or target.branch, target.base_branch, target.head_sha)}
+    return False
 
 
 def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any], item: Any) -> dict[str, Any]:
@@ -505,9 +500,7 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
 
 
 # Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
-BASE_DECISIONS = ("spawn_build", "publish_change", "restack_change", "rebase_change",
-                  "land_change", "rerun_specialist",
-                  "merge_only_request")
+BASE_DECISIONS = ("spawn_build", "publish_change", "restack_change", "rebase_change", "land_change", "merge_only_request")
 _BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch", REVIEWED_BASE)
 _UNREAD: Any = object()  # the Change may be on a base the row does not name
 

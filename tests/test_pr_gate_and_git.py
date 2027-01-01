@@ -65,6 +65,20 @@ def _gate_node(node: dict, **kwargs: Any) -> dict:
 
 
 class TestGraphqlPrGate(unittest.TestCase):
+    def test_only_a_change_of_result_or_head_records_an_observation(self):
+        from factonio import ledger
+        from factonio.repos.pr_gate import record_change_gate
+
+        with isolated_hermes_home(stores=True):
+            for change, head, ready in ((1, "a", True), (2, "a", True), (1, "a", True), (1, "a", False),
+                                        (1, "b", False), (1, "b", False), (1, "b", True)):
+                record_change_gate("acme-sample", change, dict(ok=True, head_sha=head * 40, ready_to_merge=ready),
+                                   workstream=None, card_id=None, actor="agent")
+            events = ledger.read("repo:acme-sample")
+            self.assertEqual([(e.type, e.actor, e.data["kind"]) for e in events], [("observation.recorded", "system", "gate")] * 5)
+            self.assertEqual([(e.data["change_id"], e.data["head"], e.data["result"]) for e in events],
+                             [(1, "a" * 40, "ready"), (2, "a" * 40, "ready"), (1, "a" * 40, "blocked"),
+                              (1, "b" * 40, "blocked"), (1, "b" * 40, "ready")])
     def test_ready_pr_preserves_legacy_keys_and_adds_new_keys(self):
         with isolated_hermes_home():
             fake = FakeGh(_pr())
@@ -1498,10 +1512,10 @@ class TestCliAndTools(unittest.TestCase):
             self.assertTrue(single["ready_to_merge"])
             self.assertIn("approval_gates", single)
 
-            from factonio import trail
+            from factonio import ledger
 
-            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "change_gate"]
-            self.assertTrue(any((r.get("evidence") or {}).get("stack_change_ids") == [11, 10, 12] for r in rows), rows)
+            rows = [e.data for e in ledger.read("repo:acme-sample") if e.type == "observation.recorded" and e.data["kind"] == "gate"]
+            self.assertTrue(any(r.get("stack_change_ids") == [11, 10, 12] for r in rows), rows)
 
     def test_merge_tool_refuses_stacked_by_default(self):
         with isolated_hermes_home(stores=True) as home:

@@ -100,6 +100,14 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
                     ws = f"ws-{phase}-{signal}".replace("_", "-")
                     _add(db, ws, "[define] Scope", "pass")
                     cls.ids[ws] = _add(db, ws, title, signal, skills)
+                    if phase == "verify-specialist" and signal in ("reject", "inconclusive"):
+                        pair = {lane: _add(db, ws, ELIGIBLE[f"verify-{lane}"], "pass") for lane in ("code", "behavior")}
+                        reviewer = dict(id="security", name="Security", model={}, role="advisory", card_id=cls.ids[ws], brief_sha256="b" * 64)
+                        # A local round keeps a background forge refresh from raising unrelated CI Attention.
+                        seed_review(ws, pair, repository="acme/svc", branch=f"feat/{signal}", head="a" * 40,
+                                    specialists=dict(schema_version=1, policy_revision=None, base_branch="main", reviewers=[reviewer]),
+                                    verdicts={"code": "pass", "behavior": "pass", "specialist:security": signal},
+                                    findings={"specialist:security": ["Review finding"]})
             for phase, title in ELIGIBLE.items():
                 ws = f"ws-eligible-{phase}"
                 if phase != "define":

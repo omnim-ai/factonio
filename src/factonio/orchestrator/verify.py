@@ -155,8 +155,8 @@ def _create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str
         board=ctx["board"],
         completion_contract="local-only",
         resume_of=ctx.get("resume_of"),
-        idempotency_key=ctx.get("held_key") or _resume_key(ctx, lane),
-        initial_status="blocked" if ctx.get("held_key") else "running",  # held until its rerun is recorded
+        idempotency_key=_resume_key(ctx, lane),
+        initial_status="running",
     )
 
 
@@ -247,9 +247,11 @@ def record_spawn_verify(ctx: dict[str, Any], conn: Any, *, why: str, evidence: d
     from ..verification.review_record import admit
 
     prior = {lane: None if items is None else {e["id"]: [e["kind"], e["severity"]] for e in items}
-             for lane in ("code", "behavior") for items in [ctx["round"][lane]]}
+             for lane, items in ctx["round"].items() if lane in ("code", "behavior") or lane.startswith("specialist:")}
     vendors = {lane: behavior_entry(model)["vendor"] for lane in prior if (model := recorded.get(f"{lane}_model"))}
-    data = dict(recorded, repo=ctx["full_repo"], slug=ctx["slug"], unit=ctx["unit"], head=recorded["head_sha"],
+    repository = ctx["review_target"].repository
+    data = dict(recorded, repo=ctx["full_repo"], slug=ctx["slug"], forge=repository.forge, host=repository.host,
+                unit=ctx["unit"], head=recorded["head_sha"],
                 base=ctx["review_target"].base_branch, parent=ctx["impl_card_id"], version=ctx["version"],
                 prior=prior, lane_vendors=vendors, board_mark=board_mark(conn))
     board = board_id(ctx["board"])

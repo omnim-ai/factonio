@@ -102,6 +102,7 @@ class Seeder:
 
     def start(self, index: int) -> None:
         self.ws, self.session, self.cards, self.rows = f"bench-{index:04d}", session_of(index), 0, 0
+        self.created: list[Card] = []
         self.log("start_workstream", repo_of(index), result="spawned")
 
     def log(self, decision: str, repo: str, *, evidence: Optional[dict[str, Any]] = None, result: Optional[str] = None,
@@ -139,6 +140,7 @@ class Seeder:
         found = {"verdict": None, "target": None, **facts}
         card = Card(id=f"t_{next(self.ids):08x}", phase=phase, status="running" if running else "done",
                     title=f"[{phase}] Synthetic {self.cards}", unit=None, parents=(), repo=repo, **found)
+        self.created.append(card)
         insert_card(self.conn, self.workstream(repo), card, None, EPOCH + next(self.ticks) * 7)
         self.conn.execute("UPDATE tasks SET session_id = ?, body = body || ? WHERE id = ?", (self.session, FILLER, card.id))
         self.conn.execute("UPDATE task_runs SET metadata = json_patch(metadata, ?) WHERE task_id = ?",
@@ -164,15 +166,18 @@ def specialist_card(seed: Seeder, repo: str, target: Target, reviewer: str, verd
 
 def verify_round(seed: Seeder, repo: str, target: Target, results: dict[str, Optional[str]]) -> Reviewed:
     """A Build and its Verify round; ``results`` gives each specialist's verdict (``None``: still running)."""
-    from verify_fixture_seed import Lane, Round
-    from verify_fixture_store import spawn_evidence
+    from verify_fixture_seed import Lane, Plan, Round
+    from verify_fixture_store import record_rounds, spawn_evidence
 
     built = seed.card("build", repo, target=target)
     code, behavior = (seed.card(f"verify-{check}", repo, target=target, lane=Lane(check), verdict="pass").id
                       for check in ("code", "behavior"))
     cards = tuple((rid, specialist_card(seed, repo, target, rid, results[rid])) for rid in seed.repos[repo].round_order())
-    evidence = spawn_evidence(seed.workstream(repo), Round(built.id, None, target, (code,), (behavior,), (), None, cards))
-    round_id = seed.log("spawn_verify", repo, result="spawned", evidence=evidence)
+    rnd = Round(built.id, None, target, (code,), (behavior,), (), None, cards)
+    ws = replace(seed.workstream(repo), cards=tuple(seed.created), rounds=(rnd,))
+    evidence = spawn_evidence(ws, rnd)
+    seed.rows += 1
+    [round_id] = record_rounds(Plan((seed.repos[repo],), (ws,)))
     return Reviewed(built, round_id, evidence.get("specialists", {}).get("reviewers", []))
 
 

@@ -717,10 +717,11 @@ class TestQuickRetryDecisionApi(_Case):
                 self.ready("quick")
                 build = self.started(self.record("different_approach", note="Stream rows."))
                 _complete(build, {"pr_number": 7, "repo": REPO, "head_sha": lg.SHA})
-                _seed([{**card("t_c9", "code", 10), "parents": (build,)}], {"t_c9": [run("pass", [], head_sha=lg.SHA)]})
+                from tests._review import specialist_round
                 lines = lg._pr_lines(7, repo=REPO) + "- Unit: `u1`\n"
-                sdk = lg._specialist_card(attempts.TWO[0], lg._revision(attempts.TWO), lines, repo=REPO, workstream=WS)
-                lg._round(attempts.TWO, pr=7, repo=REPO, slug=SLUG, workstream=WS, unit="u1", ids={"sdk": sdk, "api": None, "maint": None})
+                roster = specialist_round(attempts.TWO, pr=7, repo=REPO, slug=SLUG, workstream=WS, unit="u1", build=build)
+                sdk = roster["sdk"]
+                lg._finish(roster["api"], "pass", "api")
                 lg._finish(sdk, "reject", "sdk", findings=["removed Client.close"])
                 if replaced:
                     attempts.set_card(attempts.rerun("sdk", repo=REPO, target=lines, change_id=7), "archived")

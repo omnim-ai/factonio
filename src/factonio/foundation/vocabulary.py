@@ -29,13 +29,8 @@ DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 # The admission request that obliges the dispatcher to ask the owner.
 MERGE_ONLY_REQUEST = "merge_only_request"
-# One accepted replacement of a specialist reviewer's attempt (`verification.rounds`), and one attempt's
-# result as its Card run ended (`repos.specialist_results`: audit only, never read by a gate).
-RERUN_SPECIALIST_DECISION = "rerun_specialist"
 RERUN_OWNER_ONLY_ERROR = ("a specialist rerun is owner-only: the owner or the Orchestrator requests it, and it is refused in "
                           "the factonio worker profile and Kanban worker runs")
-SPECIALIST_RESULT_DECISION = "specialist_result"
-SPECIALIST_ATTEMPT_DECISIONS = (RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION)
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")

@@ -1,17 +1,16 @@
-"""Immutable Build charges, plus one Retry for each specialist rerun (still a Trail fact)."""
+"""Immutable Build charges, plus one Retry for each delivered specialist replacement."""
 
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.vocabulary import SPECIALIST_PHASE
-from ..ledger.builds import UnitBuilds, review_inputs
-from .review_record import Round, check_inputs
-from .panel import (BuildCharge, specialist_rejection, check_unit_retry_budget, classify_phase_from_card,
-                    parse_json_dict, parse_unit_slug)
-from .panel_parts.stamps import REPO_LINE_RE, card_header_block
-from .rounds import RERUN_CHARGE, ReplacedReviewer, card_age_key
+from ..foundation.vocabulary import VERIFY_PHASES
+from ..ledger import Event
+from ..ledger.builds import UnitBuilds, builds, review_inputs
+from .review_record import Round, check_inputs, replacements, reviews
+from .panel import (BuildCharge, check_unit_retry_budget)
+from .rounds import RERUN_CHARGE, ReplacedReviewer
 
 Row = Mapping[str, Any]
 
@@ -24,6 +23,16 @@ class RetryRecords(NamedTuple):
     histories: Mapping[str, Mapping[str | None, UnitBuilds]] | None = None
 
     rounds: Mapping[str, dict[str | None, tuple[Round, ...]]] | None = None
+
+    @classmethod
+    def from_events(cls, events: Mapping[str, list[Event]], deciding: str | None = None) -> RetryRecords:
+        """An unconfirmed start is left out, except for the Workstream that the caller is ``deciding`` about: it stops that decision."""
+        histories = {name: builds(rows) for name, rows in events.items()}
+        checks = {name: reviews(rows, whole=name == deciding) for name, rows in events.items()}
+        merge_only = frozenset(a.card_id for groups in histories.values() for group in groups.values()
+                               for a in group.attempts if a.start.data["kind"] == "merge_only")
+        reruns = sorted((r for name, rows in events.items() for r in replacements(rows, whole=name == deciding)), key=lambda r: r["seq"])
+        return cls(merge_only, reruns=reruns, histories=histories, rounds=checks)
 
     def inputs(self, stream: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         groups = dict(self.units(stream))
@@ -65,19 +74,6 @@ def epoch_charges(records: RetryRecords, workstream: str, unit: Optional[str], d
     return None if rows is None else RERUN_CHARGE * sum(_epoch_of(r) in (decision_id, _UNKNOWN) for r in rows)
 
 
-def _had_passed(reviewer: ReplacedReviewer, card: Row, runs: Mapping[Any, Any], cutoff: int) -> bool:
-    begun = [r for r in runs.get(card["id"]) or () if not (type(r.get("started_at")) in (int, float) and r["started_at"] > cutoff)]
-    if not begun or begun[-1].get("outcome") != "completed" or type(begun[-1].get("ended_at")) not in (int, float) \
-            or begun[-1]["ended_at"] > cutoff:
-        return False
-    meta = parse_json_dict(begun[-1].get("metadata"))
-    reason, findings = meta.get("reason"), meta.get("findings")
-    return meta.get("verdict") == "pass" and meta.get("reviewer_id") == reviewer.reviewer_id \
-        and str(meta.get("head_sha")).lower() == reviewer.head_sha \
-        and isinstance(reason, str) and bool(reason.strip()) \
-        and isinstance(findings, list) and all(isinstance(f, str) for f in findings)
-
-
 def admission_charge(cards: Sequence[Row], runs: Mapping[Any, Any], records: RetryRecords,
                      unit: Optional[str], previous: Optional[Row], now: int, selected: bool) -> BuildCharge:
     """The only read of reviews for a new charge. Earlier charges are never recalculated."""
@@ -85,35 +81,19 @@ def admission_charge(cards: Sequence[Row], runs: Mapping[Any, Any], records: Ret
         return BuildCharge("first_build")
     if selected:
         return BuildCharge("selected_findings")
-    specialist = _specialist_charge(cards, runs, records, unit, previous, now)
-    if specialist is not None:
-        return specialist
-    builtin = [c for c in cards if "check_report" in c and c["unit"] == unit and c["build_card_id"] == previous["id"]]
-    rejects = tuple(sorted(c["id"] for c in builtin if c["verdict"] == "reject"))
+    reviewed = [c for c in cards if "check_report" in c and c["unit"] == unit and c["build_card_id"] == previous["id"]]
+    builtin = [c for c in reviewed if c["phase"] in VERIFY_PHASES]
+    required = [c for c in reviewed if c.get("role") == "required"]
+    rejects = tuple(sorted(c["id"] for c in (*builtin, *required) if c["verdict"] == "reject"))
     if rejects:
         return BuildCharge("rejected", rejects)
     latest = [c for c in builtin if c["newest"]]
+    unresolved = tuple(sorted(c["id"] for c in required if c["newest"] and c["verdict"] != "pass"))
+    if unresolved:
+        return BuildCharge("no_pass", unresolved)
     if latest and all(c["passed"] for c in latest):
         return BuildCharge("round_passed", tuple(sorted(c["id"] for c in latest)))
     return BuildCharge("no_pass", tuple(sorted(c["id"] for c in latest if c["verdict"] != "pass")))
-
-
-def _specialist_charge(cards: Sequence[Row], runs: Mapping[Any, Any], records: RetryRecords,
-                       unit: Optional[str], previous: Row, now: int) -> BuildCharge | None:
-    checks = [c for c in cards if card_age_key(c) > card_age_key(previous)
-              and classify_phase_from_card(c) == SPECIALIST_PHASE
-              and (c["unit"] if "unit" in c else parse_unit_slug(c.get("body"))) == unit
-              and not (c.get("status") == "cancelled" and not runs.get(c["id"]))]
-    seen = {str(c["id"]): c for c in checks if classify_phase_from_card(c) == SPECIALIST_PHASE}
-    answered: set[str] = set()
-    for reviewer in records.replaced:
-        last = seen.get(reviewer.card_ids[-1])
-        if not last or not _had_passed(reviewer, last, runs, now):
-            continue
-        named = REPO_LINE_RE.findall(card_header_block(last.get("body")))
-        if len(named) == 1 and named[0].lower() == reviewer.repo:
-            answered.update(reviewer.card_ids[:-1])
-    return specialist_rejection([c for c in seen.values() if c["id"] not in answered], runs)
 
 
 def unit_retries(tasks: Sequence[Row], runs: Mapping[Any, Any], records: RetryRecords, *, max_retries: Optional[int] = None,

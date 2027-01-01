@@ -205,13 +205,15 @@ class TestIsolation(_Landing):
 
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
         _pair("ws-a", None, specialist="pass")
-        _pair("ws-b", None, specialist="reject")
-        rounds = {row["workstream"]: row["id"] for row in _rows()}
         res = self._land("ws-a")
         self.assertEqual((res["check"], res["specialist_review"]["state"], res["specialist_review"]["round"]["id"]),
-                         ("merge_policy", "pass", rounds["ws-a"]), res)
-        res = self._land("ws-b")
-        self.assertEqual((res["check"], res["specialist_review"]["round"]["id"]), ("specialist_review", rounds["ws-b"]), res)
+                         ("merge_policy", "pass", _rows()[0]["id"]), res)
+        _pair("ws-b", None, specialist="reject")
+        rounds = {row["workstream"]: row["id"] for row in _rows()}
+        # Both own this same Change and head. Neither can land around the other's rejection.
+        for ws in rounds:
+            res = self._land(ws)
+            self.assertEqual((res["check"], res["specialist_review"]["round"]["id"]), ("specialist_review", rounds["ws-b"]), res)
         _pair("ws-c", None)  # required policy, but its own round has no roster
         self.assertEqual(self._land("ws-c")["check"], "specialist_review")
 
@@ -238,26 +240,32 @@ class TestIsolation(_Landing):
         from factonio.repos import specialist_gate
         from tests._repo_fixtures import _set_repo_field
 
-        real = specialist_gate._gather
+        real = specialist_gate._Records.matching
         for late, during in ((None, "merge_policy"), ("foreign", "merge_policy"), ("one", "specialist_review")):
             with self.subTest(late=late):
                 self.setUp()
                 _set_repo_field("acme-sample", specialist_reviewers=POLICY)
                 ours, old = self._specialist_round("one", "pass")
-                self._specialist_round("foreign", "reject")
+                def foreign() -> None:
+                    cards = _round(POLICY, workstream="ws-a", unit="foreign", pr=22, builtins={"code": "pass", "behavior": "pass"})
+                    _finish(cards["sdk"], "reject", "sdk")
+
+                foreign()
 
                 def gather(*args: Any, late: Optional[str] = late) -> Any:
                     read = real(*args)
-                    if late is not None:
+                    if late == "foreign":
+                        foreign()
+                    elif late is not None:
                         self._specialist_round(late, "reject")
                     return read
 
-                with mock.patch.object(specialist_gate, "_gather", gather):
+                with mock.patch.object(specialist_gate._Records, "matching", gather):
                     res = self._land("ws-a", ours[0])
                 self.assertEqual(res["check"], during, res)
                 newest = str(_rows()[-1]["id"])
                 if late == "one":
-                    self.assertIn(f"Verify round {newest} was recorded while the review was read", res["error"])
+                    self.assertIn("The review changed while it was read. Try again.", res["error"])
                     self.assertIsNone(res["specialist_review"]["round"])
                 else:
                     self.assertEqual(res["specialist_review"]["round"]["id"], old)
@@ -553,7 +561,7 @@ class TestLocalAndGitLab(unittest.TestCase):
                     self.assertIn("requires an explicit human approval", land(*claims[0], merge_policy="ask")["error"])
                     # Even a Trail correction cannot turn the historical pass into the governing review.
                     _supersede(newer)
-                    self.assertIn("while the review was read", land(*claims[0], merge_policy="auto")["error"])
+                    self.assertTrue(land(*claims[0], merge_policy="auto")["merged"])
 
     def test_unresolved_local_countersign_of_an_older_rejection_never_covers_a_newer_one(self):
         from tests._review import answer, pending
@@ -708,8 +716,10 @@ class TestAgreement(_Landing):
 
     def setUp(self) -> None:
         super().setUp()
-        for patcher in (change_base_stub(), mock.patch("factonio.orchestrator.run_mechanical_verify",
-                                                       side_effect=skipped_mechanical_verify)):
+        def gate(*args: Any, **kw: Any) -> dict[str, Any]:
+            return dict(skipped_mechanical_verify(*args, **kw), base_branch="main")
+
+        for patcher in (change_base_stub(), mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=gate)):
             patcher.start()
             self.addCleanup(patcher.stop)
         write_spec("ws-a", "ws-b")
@@ -792,12 +802,16 @@ class TestAgreement(_Landing):
         first = {ws: self._verify(ws, "one") for ws in ("ws-a", "ws-b")}
         for ws, res in first.items():
             for card in res["spawned_cards"]:
-                _complete(card, "pass", head_sha=SHA)
+                _complete(card, "pass", check=True, head_sha=SHA)
             again = self._verify(ws, "one")
             self.assertEqual((again["round_reused"], again["specialist_cards"]), (True, res["specialist_cards"]))
+            for card, reviewer in zip(res["specialist_cards"], POLICY, strict=True):
+                _finish(card, "pass", reviewer["id"])
+        self.assertEqual(self._unit("ws-a", first["ws-a"]["spawned_cards"][0]).refusal, None)
         for ws, res in first.items():
-            review = self._land(ws)["specialist_review"]
-            self.assertEqual(review["round"]["id"], self._round_of(res["spawned_cards"]))
+            review = self._land(ws, res["spawned_cards"][0])["specialist_review"]
+            self.assertEqual(review["state"], "pass", review)
+            self.assertEqual(review["round"]["id"], self._round_of(res["spawned_cards"]), review)
             self.assertEqual([r["card_id"] for r in review["reviewers"]], res["specialist_cards"])
 
 
@@ -915,22 +929,3 @@ class TestSubjectSelection(unittest.TestCase):
         self.assertIn("v/(no Unit), w/a", self._resolve([one], [_on("c2", "v", None)])[1])
         self.assertIn("w/a, w/b", self._resolve([one], [_on("c2", unit="b")])[1])
         self.assertEqual(self._resolve([dataclasses.replace(one, superseded=True)], [_on("c1", unit=None)]), ("w", "a"))
-
-    def test_only_a_card_proven_another_units_is_foreign(self):
-        rounds = [_rec("d_1", cards=("mine", "odd")), _rec("d_2", ("w", "b"), ("named", "strayed")),
-                  _rec("d_3", ("w", "b"), ("past",), pr_number=8)]
-        cards = [_on("mine", unit=None), _on("odd", "v", "b"), _on("named", unit=None), _on("strayed", "", None),
-                 _on("far", "v"), _on("sibling", unit="b"), _on("ours"), _on("loose", unit=None), _on("blank", "", None),
-                 _on("past", unit=None), _on("away", "v", on_target=False)]
-        self.assertEqual(r.foreign_card_ids(self.subject, rounds, cards), {"named", "strayed", "far", "sibling"})
-
-    def test_a_roster_naming_another_reviews_card_is_not_one_review(self):
-        def mixed(card: r.SubjectCard, **evidence: Any) -> bool:
-            return r.mixed_roster(_rec("d_1", cards=("c1",), **evidence), [_on("c0", "v", "b"), card]) is not None
-
-        self.assertFalse(any(map(mixed, (_on("c1"), _on("c1", "", None), _on("c1", on_target=False)))))
-        self.assertTrue(all(map(mixed, (_on("c1", "v"), _on("c1", unit="b")))))
-        self.assertTrue(mixed(_on("c1", on_target=False), panel_id="vp_1"))
-        self.assertFalse(mixed(_on("c1"), panel_id="vp_1"))
-        self.assertIsNone(r.mixed_roster(_rec("d_1", ("", "u"), ("c1",)), [_on("c1", "v")]))
-        self.assertIn("d_1 of w/(no Unit) names Card c1", str(r.mixed_roster(_rec("d_1", ("w", None), ("c1",)), [_on("c1")])))

@@ -1,7 +1,6 @@
 """Reads of the Decision Trail's reserved rows (Config & Storage): the once-only keys of owner decisions,
 the merge-only Build records, i.e. the admitted ``spawn_build`` rows, the owner questions asked past the cap and their
-answers, whose rules are `verification.merge_only`'s; and the specialist attempt records, whose rules are
-`verification.rounds`'. All are system decisions, so no note can forge or supersede one."""
+answers, whose rules are `verification.merge_only`'s. All are system decisions, so no note can forge or supersede one."""
 
 from __future__ import annotations
 
@@ -15,8 +14,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.vocabulary import (
-    MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
-    SPECIALIST_RESULT_DECISION,
+    MERGE_ONLY_REQUEST,
 )
 from .audit import evidence_object
 from .store import enrich, query_trail_ro, resolve_db_path, trail_db_exists, workstream_column
@@ -87,43 +85,6 @@ def decision_seq(decision_id: str, *, db_path: Optional[Path] = None) -> Optiona
     return None if row is None else int(row[0])
 
 
-# --- specialist attempts ------------------------------------------------------------------------------------------------
-
-
-def specialist_reruns_on(conn: sqlite3.Connection, spellings: Optional[tuple[str, ...]] = None) -> list[dict[str, Any]]:
-    """Every ``rerun_specialist`` row recorded under one of the ``repo_slug`` ``spellings`` (default: any) in append
-    order, superseded ones too, each with its place ``seq``; ``evidence`` is ``None`` when it is not a JSON object."""
-    where = "" if spellings is None else f" AND repo_slug IN ({', '.join('?' for _ in spellings)})"
-    stored = conn.execute(f"SELECT rowid AS seq, * FROM decisions WHERE decision = ?{where} ORDER BY rowid",
-                          (RERUN_SPECIALIST_DECISION, *(spellings or ()))).fetchall()
-    return [{**row, "seq": raw["seq"], "evidence": evidence_object(raw["evidence_json"])}
-            for row, raw in zip(enrich(conn, stored), stored, strict=True)]
-
-
-def specialist_reruns(*, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
-    """`specialist_reruns_on` the Trail, read-only: ``[]`` without a store; ``sqlite3.Error`` or ``OSError`` when it
-    cannot be read."""
-    return _read_reserved_rows(specialist_reruns_on, [], db_path)
-
-
-def rerun_rounds(reruns: Sequence[Mapping[str, Any]], *, conn: Optional[sqlite3.Connection] = None,
-                 db_path: Optional[Path] = None) -> list[dict[str, Any]]:
-    """The ``spawn_verify`` rows of the rounds the `specialist_reruns` rows ``reruns`` name, read on ``conn`` when lent;
-    ``evidence`` is ``None`` when it is not a JSON object. ``sqlite3.Error`` or ``OSError`` when they cannot be read."""
-    named = sorted({str(r["evidence"]["round"].get("round_id")) for r in reruns
-                    if r["evidence"] is not None and isinstance(r["evidence"].get("round"), dict)})
-    if not named:
-        return []
-
-    def read(on: sqlite3.Connection) -> list[dict[str, Any]]:
-        stored = on.execute("SELECT * FROM decisions WHERE decision = 'spawn_verify' AND id IN "
-                            "(SELECT value FROM json_each(?))", (json.dumps(named),)).fetchall()
-        return [{**row, "evidence": evidence_object(raw["evidence_json"])}
-                for row, raw in zip(enrich(on, stored), stored, strict=True)]
-
-    return read(conn) if conn is not None else _read_reserved_rows(read, [], db_path)
-
-
 class TrailLinks(NamedTuple):
     """Which evidence belongs together, as the rows that made it say."""
 
@@ -174,11 +135,3 @@ def keyed_decision(idempotency_key: str, *, db_path: Optional[Path] = None) -> O
         return None if found is None else (str(found["request_hash"]), enrich(conn, [found])[0])
 
     return _read_reserved_rows(read, None, db_path)
-
-
-def specialist_result_id(conn: sqlite3.Connection, card_id: str, run_id: Any) -> Optional[str]:
-    """The id of the ``specialist_result`` row of run ``run_id`` of Card ``card_id`` (its once-only key), else
-    ``None``."""
-    rows = conn.execute("SELECT id, evidence_json FROM decisions WHERE decision = ? AND card_id = ? ORDER BY rowid",
-                        (SPECIALIST_RESULT_DECISION, card_id)).fetchall()
-    return next((str(r["id"]) for r in rows if (evidence_object(r["evidence_json"]) or {}).get("run_id") == run_id), None)

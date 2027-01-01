@@ -269,8 +269,8 @@ class TestBuiltInReadersIgnoreSpecialistCards(unittest.TestCase):
                 self.assertEqual(panel.classify_phase(task), "verify-specialist")
                 self.assertNotIn(panel.classify_phase(task), panel.VERIFY_PHASES)
                 # Not a verify-phase verdict fallback: no inferred pass for a done card without a verdict.
-                self.assertIsNone(panel.specialist_verdict([]))
-                self.assertEqual(panel.specialist_verdict(runs), "reject")
+                self.assertIsNone(panel.non_review_verdict("verify-specialist", []))
+                self.assertIsNone(panel.non_review_verdict("verify-specialist", runs))
 
     def test_panel_lanes_never_include_a_specialist_card(self):
         from factonio.orchestrator import evaluate_verification_panel

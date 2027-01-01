@@ -56,8 +56,8 @@ def _plan(card: str, check: str) -> tuple[Path, bytes]:
 
 
 def _settle(result: dict[str, Any]) -> None:
-    for card in _cards(result):
-        _complete(card, "pass", head_sha=HEAD)
+    for card in {*_cards(result), *result.get("specialist_cards", [])}:
+        _complete(card, "pass", head_sha=HEAD, check=True)
 
 
 def _versions() -> dict[str, bytes]:

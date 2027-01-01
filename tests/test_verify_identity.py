@@ -97,6 +97,14 @@ def _settle() -> None:
     """End every active Card, so the next request starts a round of its own instead of getting the active one back."""
     from hermes_cli.kanban_db_connect import connect_closing
 
+    from factonio import ledger
+    from factonio.verification.review_record import reviews
+    from tests._repo_fixtures import seed_check
+
+    for group in reviews(ledger.read(WS)).values():
+        for check in (*group[-1].checks, *group[-1].controlling):
+            if not check.report:
+                seed_check(WS, check.card, "pass")
     with connect_closing() as conn:
         conn.execute("UPDATE tasks SET status = 'done'")
         conn.commit()

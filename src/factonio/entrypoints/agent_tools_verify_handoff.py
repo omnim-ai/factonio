@@ -13,7 +13,7 @@ from ..foundation.vocabulary import VERIFY_HANDOFF_PREFIX, scrub_public
 from ..verification.panel_parts.stamps import classify_phase
 from .agent_tools_common import completion_metadata
 
-_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior", "build": "build"}
+_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior", "verify-specialist": "specialist", "build": "build"}
 
 
 def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
@@ -47,17 +47,23 @@ def record_check(card_id: str, lane: str, metadata: Any) -> None:
 
     def write(events: list[ledger.Event]) -> list[ledger.New]:
         assigned = assigned_check(events, card_id)
-        if not assigned or assigned[1].lane != lane:
+        if not assigned or assigned[1].lane.partition(":")[0] != lane:
             raise ValueError("No recorded review delivered this check.")
         round_, check = assigned
         data = round_.opened.data
-        listed = data["prior"][lane]
-        prior = None if listed is None else {k: (v[0], v[1]) for k, v in listed.items()}
-        failures = verify_handoff_failures(lane, prior, metadata, repro_detail=True)
-        if lane == "code":
-            failures += review_report_failures(metadata)
-        if failures:
-            raise _CorrectionRefused(verify_handoff_message(failures))
+        if lane == "specialist":
+            from ..verification.review_record import specialist_errors
+            wrong = specialist_errors(check.lane, data["head"], metadata if isinstance(metadata, dict) else {})
+            if wrong:
+                raise _CorrectionRefused("Missing or invalid specialist fields: " + ", ".join(wrong))
+            _check_specialist_target(data, metadata)
+        else:
+            listed = data["prior"][lane]
+            prior = None if listed is None else {k: (v[0], v[1]) for k, v in listed.items()}
+            failures = verify_handoff_failures(lane, prior, metadata, repro_detail=True)
+            failures.extend(review_report_failures(metadata) if lane == "code" else [])
+            if failures:
+                raise _CorrectionRefused(verify_handoff_message(failures))
         if str(metadata.get("head_sha")).lower() != data["head"].lower():
             raise ValueError("The check must report the commit it was assigned.")
         if metadata.get("pr_number") not in (None, data["pr_number"]) or (
@@ -66,6 +72,15 @@ def record_check(card_id: str, lane: str, metadata: Any) -> None:
         return handoff(round_, check, _review_facts(lane, metadata, hidden), closed=closed)
 
     ledger.append(stream, write)
+
+
+def _check_specialist_target(data: dict[str, Any], metadata: dict[str, Any]) -> None:
+    """Check optional claims before reducing the report to the five public fields."""
+    from ..verification.review_correction import ReviewTarget, contradicts_change
+
+    target = ReviewTarget(data["pr_number"], data["branch"], data["base"], data["head"].lower())
+    if contradicts_change(metadata, data, target):
+        raise _CorrectionRefused("The check names another change.")
 
 
 def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
@@ -84,6 +99,8 @@ def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None)
             return {k: safe(v) for k, v in value.items() if isinstance(k, str) and safe(k) == k}
         return value
 
+    if lane == "specialist":
+        return {k: safe(meta[k]) for k in ("verdict", "reviewer_id", "head_sha", "reason", "findings")}
     facts: dict[str, Any] = {k: safe(meta[k]) for k in ("coverage", "disclosed_limits", "deferred_criteria", "inconclusive_cause",
              "mechanical_verify_decision_id", "mechanical_verify_receipt") if k in meta}
     facts["verdict"] = meta["verdict"]

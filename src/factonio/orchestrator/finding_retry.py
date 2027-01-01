@@ -14,8 +14,7 @@ from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.validators import validate_default_branch
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base
 from ..repos.git_ops import verify_commit
-from ..repos.specialist_gate import card_identity, round_reviewers
-from ..trail import query_decisions_in_append_order
+from ..trail.decisions import query_decisions_in_append_order
 from ..verification.findings_ledger import build_findings_ledger
 from ..verification.retry_assessment import select_findings
 from ..verification.review_correction import (
@@ -59,9 +58,11 @@ def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any]
     try:
         from ..ledger import read
         from ..verification.review_record import reviews
-        rounds = sorted((review.row for history in reviews(read(workstream)).values() for review in history),
-                        key=lambda r: r["seq"])
-        reviewers = round_reviewers(repo, rounds, linked, runs)
+        from ..repos.specialist_gate import reviewers_of
+        history = sorted((review for group in reviews(read(workstream)).values() for review in group),
+                         key=lambda r: r.opened.seq)
+        rounds = [r.row for r in history]
+        reviewers = {r.row["id"]: reviewers_of(r) for r in history}
     except (sqlite3.Error, OSError, ValueError):
         raise StoreUnreadable(str(selection_refusal("trail.db is unreadable, so no review round can be confirmed"))) from None
     # The round's current Cards: a replaced attempt's findings cannot be selected (`linked_cards` drops its Card).
@@ -69,7 +70,7 @@ def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any]
     ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit, restricted_names=hidden)
     return FindingFacts(repo=repo, workstream=workstream, unit=unit, tasks=linked, runs=runs, rounds=rounds,
                         reviewers=reviewers, ledger=ledger, restricted_names=hidden,
-                        identities={str(t["id"]): card_identity(t.get("body"), None) for t in linked})
+                        identities={})
 
 
 def change_publication(full_repo: str, target: ReviewTarget, base_branch: Optional[str], *, pushes: bool) -> str:
@@ -98,15 +99,21 @@ def _require_reviewed_tip(repo: Mapping[str, Any], target: ReviewTarget) -> None
         raise selection_refusal("the reviewed local branch is missing or moved off its reviewed head; Verify its tip first")
 
 
-def base_records() -> list[dict[str, Any]]:
-    """The same Change can be reviewed or restacked in a different Workstream. A review that is only being started states no base
-    yet, and stops no one here: what depends on it is stopped where its own Workstream is read."""
+def base_records(facts: FindingFacts) -> list[dict[str, Any]]:
+    """The same Change can be reviewed or restacked in a different Workstream. A review that is only being started there stops this
+    read when it is about the same Change, and no other."""
     from ..ledger import checks, histories
+    from ..verification.review_correction import repo_names
     from ..verification.review_record import reviews
     rows = query_decisions_in_append_order(BASE_DECISIONS, workstream=None)
-    streams = histories(("round.opened", "observation.recorded")).values()
-    return [*rows, *(row for events in streams for row in checks.summaries(events)),
-            *(r.row for events in streams for history in reviews(events, whole=False).values() for r in history)]
+    names = repo_names(facts.repo)
+    change = next((r["evidence"]["pr_number"] for r in reversed(facts.rounds) if r["evidence"]["unit"] == facts.unit), None)
+    for stream, events in histories(("round.opened", "observation.recorded")).items():
+        rows.extend(checks.summaries(events))
+        concerned = stream == facts.workstream or (change is not None and any(
+            e.type == "round.opened" and e.data["slug"].lower() in names and e.data["pr_number"] == change for e in events))
+        rows.extend(r.row for history in reviews(events, whole=concerned).values() for r in history)
+    return rows
 
 
 def _reviewed_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget) -> str:
@@ -115,7 +122,7 @@ def _reviewed_base(facts: FindingFacts, build: Mapping[str, Any], target: Review
     if target.base_branch is not None:
         return target.base_branch
     try:  # a landing, publication or restack may be recorded outside the Workstream
-        rows = base_records()
+        rows = base_records(facts)
     except (sqlite3.Error, OSError, ValueError):
         raise selection_refusal("trail.db is unreadable, so the reviewed Change's base cannot be confirmed") from None
     base = recorded_base(facts, build, target, rows)

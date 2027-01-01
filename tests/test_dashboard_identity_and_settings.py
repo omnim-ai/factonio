@@ -668,11 +668,7 @@ class TestReviewDecisionRoute(unittest.TestCase):
         add_repo("acme/sample", local_path=str(root), clone=False, inspect_remote=False)
         if specialist:
             _set_repo_field("acme-sample", specialist_reviewers=POLICY)
-            cards = _round(POLICY, reviewed_base_branch="main")
-            from factonio import trail
-            [row] = trail.query_decisions(workstream="t-sp", phase="verify")
-            seed_review("t-sp", dict(code="c", behavior="b"), repository="acme/sample", change=21,
-                        head=SHA, round_id=row["id"], specialists=row["evidence"]["specialists"], verdicts=dict(code="pass", behavior="pass"))
+            cards = _round(POLICY, reviewed_base_branch="main", builtins=dict(code="pass", behavior="pass"))
             _finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
         else:
             code, behavior = _verify_card("code"), _verify_card("behavior")
@@ -773,12 +769,8 @@ class TestReviewDecisionRoute(unittest.TestCase):
             _git(repo, "checkout", "-q", "main")
             add_repo("local/app", local_path=str(repo))
             _set_repo_field("local-app", specialist_reviewers=POLICY)
-            cards = _round(POLICY, pr=None, branch="123", head=sha, repo="local/app", slug="local-app")
-            from tests._repo_fixtures import seed_review
-            from factonio import trail
-            [row] = trail.query_decisions(workstream="t-sp", phase="verify")
-            seed_review("t-sp", dict(code="c", behavior="b"), repository="local/app", branch="123", head=sha,
-                        round_id=row["id"], specialists=row["evidence"]["specialists"], verdicts=dict(code="pass", behavior="pass"))
+            cards = _round(POLICY, pr=None, branch="123", head=sha, repo="local/app", slug="local-app",
+                           builtins=dict(code="pass", behavior="pass"))
             _finish(cards["sdk"], "reject", "sdk", head=sha)
             good = self.question(True)
             self.assertEqual((self.facts["repository"], self.facts["change_id"]), ("local/app", "123"))
@@ -812,7 +804,7 @@ class TestReviewDecisionRoute(unittest.TestCase):
         broken = {
             "kanban.db": corrupt_board,
             "registry": lambda: mock.patch.object(sg, "get_repo", side_effect=ValueError("corrupt registry")),
-            "trail.db": lambda: mock.patch.object(sg, "_trail_rows", side_effect=sqlite3.DatabaseError("locked")),
+            "record": lambda: mock.patch.object(sg, "_Records", side_effect=sg.ledger.LedgerUnavailable("locked")),
         }
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), corrupt_board():
             self.assertEqual(self.post(good).status_code, 403, "worker origin first")

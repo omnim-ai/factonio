@@ -720,17 +720,13 @@ class TestVerificationParsingHardening(unittest.TestCase):
             self.assertEqual(parse_json_dict(raw), {}, raw)
 
     def test_verdict_resolution(self):
-        from factonio.verification.panel import non_review_verdict, specialist_verdict
+        from factonio.verification.panel import non_review_verdict
 
         meta = lambda **m: {"metadata": json.dumps(m)}  # noqa: E731 - tiny local fixture
-        self.assertIsNone(specialist_verdict([]))
-        self.assertEqual(specialist_verdict([meta(verdict=" PASS ")]), "pass")
-        self.assertEqual(specialist_verdict([meta(verdict="Inconclusive")]), "inconclusive")
-        self.assertEqual(specialist_verdict([{"outcome": "changes_requested"}]), "reject")
-        self.assertEqual(specialist_verdict([{"outcome": " INCONCLUSIVE "}]), "inconclusive")
-        self.assertIsNone(specialist_verdict([{"outcome": "completed"}]))
-        self.assertEqual(specialist_verdict([meta(verdict="reject"), {"outcome": "changes_requested",
-                                                                           "metadata": None}]), "reject")
+        for runs in ([], [meta(verdict=" PASS ")], [meta(verdict="Inconclusive")], [{"outcome": "changes_requested"}],
+                     [{"outcome": " INCONCLUSIVE "}], [{"outcome": "completed"}],
+                     [meta(verdict="reject"), {"outcome": "changes_requested", "metadata": None}]):
+            self.assertIsNone(non_review_verdict("verify-specialist", runs), runs)
         self.assertIsNone(non_review_verdict("verify-code", []))
         self.assertIsNone(non_review_verdict("verify-code", [meta(verdict="pass")]))
         self.assertIsNone(non_review_verdict("verify-behavior", [meta(verdict="reject")]))

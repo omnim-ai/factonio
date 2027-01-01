@@ -217,6 +217,8 @@ def run_metadata(card: Card) -> dict[str, Any]:
         meta["head_sha"] = t.head_sha
     if card.lane is not None and card.lane.reviewer is not None:
         meta["reviewer_id"] = card.lane.reviewer
+        if card.verdict == "reject":
+            meta["findings"] = [SEEDED_BY]
     return meta
 
 
@@ -336,19 +338,23 @@ def _reviewed_build(ws: Workstream, rnd: Round, board: str) -> None:
     ledger.append(ws.name, lambda rows: builds.report(rows, rnd.build_id, result, closed=False))
 
 
-def record_rounds(plan: Plan) -> None:
+def record_rounds(plan: Plan) -> list[str]:
     from factonio.verification.pause import round_lane_ids
     from factonio.verification.review_record import admit, handoff, reviews
 
+    ids = []
     for ws in plan.workstreams:
         if not ws.rounds:
             continue
         assert ws.repo is not None
         board = store_kanban.board_id(None)
+        with store_kanban.open_board_ro() as db:
+            mark = store_kanban.board_mark(db)
         request = dict(repo=ws.repo.slug, repository=ws.repo.full, board=board, mode="quick", title=ws.name,
                        request="Review the seeded change.", skip_define=True, card_id=None)
-        def accept(_: list[Any], request: dict[str, Any] = request) -> list[Any]:
-            return [ledger.New("request.accepted", "orchestrator", request)]
+
+        def accept(rows: list[Any], data: dict[str, Any] = request) -> list[ledger.New]:
+            return [] if any(e.type == "request.accepted" for e in rows) else [ledger.New("request.accepted", "orchestrator", data)]
 
         ledger.append(ws.name, accept)
         by_id = {card.id: card for card in ws.cards}
@@ -356,9 +362,10 @@ def record_rounds(plan: Plan) -> None:
             evidence = spawn_evidence(ws, rnd)
             rid = _log("spawn_verify", ws, phase="verify", card_id=rnd.build_id, why=_round_why(ws, rnd),
                        evidence=evidence, result="spawned")
+            ids.append(rid)
             target = rnd.target
             _reviewed_build(ws, rnd, board)
-            data = dict(evidence, repo=ws.repo.full, slug=ws.repo.slug, parent=rnd.build_id, unit=rnd.unit, version=None,
+            data = dict(evidence, repo=ws.repo.full, slug=ws.repo.slug, parent=rnd.build_id, unit=rnd.unit, version=None, board_mark=mark,
                         round_id=rid, head=target.head_sha, base=target.base_branch, review_key="rk1_" + "0" * 64,
                         lane_vendors={"code": None, "behavior": None}, prior={"code": None, "behavior": None},
                         code_model={}, behavior_model={})
@@ -371,7 +378,7 @@ def record_rounds(plan: Plan) -> None:
 
             ledger.append(ws.name, record)
             review = reviews(ledger.read(ws.name))[rnd.unit][-1]
-            for check in review.checks:
+            for check in (*review.checks, *review.specialists):
                 card = by_id[check.card]
                 if card.verdict:
                     report: dict[str, Any] = dict(run_metadata(card), coverage={"checked": [SEEDED_BY], "unchecked": []}, prior_findings=[])
@@ -380,6 +387,7 @@ def record_rounds(plan: Plan) -> None:
                         return handoff(r, c, facts, closed=False)
 
                     ledger.append(ws.name, complete)
+    return ids
 
 
 def _entry_fields(entry: TrailEntry) -> dict[str, Any]:

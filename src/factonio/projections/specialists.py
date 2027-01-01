@@ -149,7 +149,8 @@ def redacted_review(review: Mapping[str, Any], roots: Sequence[str]) -> dict[str
                 "findings": [_text(f, roots) or HOLDOUT_REDACTED for f in r.get("findings") or ()]}
 
     def row(r: Mapping[str, Any]) -> dict[str, Any]:
-        return {**result(r), "name": _text(r.get("name"), roots, 80) or r.get("id"), "attempts": [
+        public = {k: v for k, v in result(r).items() if k not in ("report_id", "card_status")}
+        return {**public, "name": _text(r.get("name"), roots, 80) or r.get("id"), "attempts": [
             {**result(a), "why": served_reason(a.get("why"), MAX_RERUN_WHY_CHARS, roots)} for a in r.get("attempts") or ()]}
 
     return {**review, "reason": _text(review.get("reason"), roots),

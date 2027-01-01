@@ -115,9 +115,6 @@ if TYPE_CHECKING:
         merge_only_card_ids as merge_only_card_ids,
         merge_only_rows as merge_only_rows,
         merge_only_rows_on as merge_only_rows_on,
-        rerun_rounds as rerun_rounds,
-        specialist_reruns as specialist_reruns,
-        specialist_reruns_on as specialist_reruns_on,
     )
     from .gate_snapshots import (
         MAX_GATE_CHECKS as MAX_GATE_CHECKS,
@@ -233,8 +230,7 @@ else:
         "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail workstream_repos_on_conn "
         "workstream_repos_from_trail",
         ".closure_marks": "workstream_closure_marks_from_trail",
-        ".reserved_rows": "decision_seq keyed_decision merge_only_card_ids merge_only_rows merge_only_rows_on "
-        "rerun_rounds specialist_reruns specialist_reruns_on",
+        ".reserved_rows": "decision_seq keyed_decision merge_only_card_ids merge_only_rows merge_only_rows_on",
         ".gate_snapshots": "MAX_GATE_CHECKS PENDING_TTL_S TERMINAL_TTL_S capture_gate_snapshot gate_snapshot_tokens "
         "gate_snapshots_dir is_gate_snapshot_due public_gate_snapshot read_gate_snapshot "
         "read_gate_snapshots_for_targets write_gate_snapshot",
@@ -339,9 +335,6 @@ __all__ = [
     "workstream_closure_marks_from_trail",
     "decision_seq",
     "keyed_decision",
-    "rerun_rounds",
-    "specialist_reruns",
-    "specialist_reruns_on",
     "merge_only_card_ids",
     "merge_only_rows",
     "merge_only_rows_on",

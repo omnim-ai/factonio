@@ -26,8 +26,7 @@ from .panel_parts.stamps import (
     MODE_LINE_RE as _MODE_LINE_RE, PANEL_MODEL_RE as _PANEL_MODEL_RE, parse_json_list as parse_json_list,
     panel_roster as panel_roster, panel_shortfall as _panel_shortfall, PanelRoster as PanelRoster,
     recorded_lane_ids as recorded_lane_ids,
-    parse_panel_tag as parse_panel_tag, parse_specialist_stamp as _parse_specialist_stamp,
-    REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
+    parse_panel_tag as parse_panel_tag, REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
     UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
 )
 from .panel_parts.consensus import (
@@ -66,32 +65,7 @@ def _metadata_verdict(runs: list[dict[str, Any]]) -> Optional[str]:
 
 def non_review_verdict(phase: str, runs: list[dict[str, Any]]) -> Optional[str]:
     """Only Cards outside the built-in review have display verdicts in run metadata."""
-    return None if canonical_glossary_phase(phase) in VERIFY_PHASES else _metadata_verdict(runs)
-
-
-def specialist_verdict(runs: list[dict[str, Any]]) -> Optional[str]:
-    """Specialist runs alone retain the fail-closed outcome fallback. Never infer pass."""
-    verdict = _metadata_verdict(runs)
-    if verdict:
-        return verdict
-    outcome = str((runs[-1] if runs else {}).get("outcome") or "").strip().lower()
-    if outcome == "changes_requested":
-        return "reject"
-    if outcome in INCONCLUSIVE_VERDICTS:
-        return "inconclusive"
-    return None
-
-
-def specialist_verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], list[dict[str, Any]]]:
-    """Newest specialist report, else newest decisive outcome, together with the run history."""
-    listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
-    for strip_outcome in (True, False):
-        for index in reversed(range(len(listed))):
-            run = listed[index]
-            verdict = specialist_verdict([{**run, "outcome": None} if strip_outcome else run])
-            if verdict:
-                return verdict, run, listed
-    return None, None, listed
+    return None if canonical_glossary_phase(phase) in (*VERIFY_PHASES, "verify-specialist") else _metadata_verdict(runs)
 
 
 def parse_arena_tag(body: Any) -> Optional[dict[str, Optional[str]]]:
@@ -411,17 +385,6 @@ class BuildCharge(NamedTuple):
     @property
     def retries(self) -> int:
         return int(self.reason not in ("first_build", "round_passed"))
-
-
-def specialist_rejection(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any]) -> BuildCharge | None:
-    """Only a required specialist's rejection can charge from a run."""
-    for card in checks:
-        if (_parse_specialist_stamp(card.get("body")) or {}).get("role") != "required":
-            continue
-        _, _, listed = specialist_verdict_run(runs.get(card["id"]))
-        if any(verdict_bucket(specialist_verdict([run])) == "reject" for run in listed):
-            return BuildCharge("rejected", (str(card["id"]),))
-    return None
 
 
 def classify_phase_from_card(card: Mapping[str, Any]) -> str:

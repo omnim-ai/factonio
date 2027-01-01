@@ -14,13 +14,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Optional
 
-from ..config.config.specialists import parse_roster
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro
-from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, SPECIALIST_PHASE, WORKER_PROFILE
-from ..trail import rerun_rounds, specialist_reruns, specialist_reruns_on
-from ..verification.panel import classify_phase, classify_phase_from_card, non_review_verdict
-from ..verification.rounds import ReplacedReviewer, replaced_card_ids, replaced_reviewers
+from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, WORKER_PROFILE
+from ..verification.panel import classify_phase, non_review_verdict
 from ..verification.retry_charges import RetryRecords
+from ..verification.review_record import Round
 
 # A named workstream's `GET /status` shares decided by one read of an exact store state (`thread_cards`
 # ``status_shares``): ``(unresolved_attention, rejected, inconclusive)`` over its live cards.
@@ -228,32 +226,15 @@ def linked_cards(db_path: Path, tasks: list[dict[str, Any]]) -> list[dict[str, A
 
 def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None,
                        events: Mapping[str, list[Any]] | None = None, deciding: str | None = None) -> RetryRecords:
-    """The Decision Trail's `RetryRecords`, read on ``conn`` when lent. Unreadable reruns are ``None``: what a Unit has
-    left is then unknown, never more. Any failed read leaves them not ``complete``."""
-    replaced, complete = list[ReplacedReviewer](), True
-    try:
-        reruns = specialist_reruns(db_path=db_path) if conn is None else specialist_reruns_on(conn)
-        rounds = [(r, parse_roster((r["evidence"] or {}).get("specialists"))) for r in
-                  rerun_rounds(reruns, conn=conn, db_path=db_path)]
-        replaced = replaced_reviewers(rounds, reruns)
-    except (sqlite3.Error, OSError):
-        reruns, complete = None, False
-    return recorded_attempts(events, deciding)._replace(reruns=reruns, replaced=replaced, complete=complete)
+    """Build and reviewer charges come from the same ledger snapshot."""
+    return recorded_attempts(events, deciding)
 
 
 def recorded_attempts(events: Mapping[str, list[Any]] | None = None, deciding: str | None = None) -> RetryRecords:
     """The board totals need Builds and checks but never specialist reruns from the Trail. An unconfirmed start of a review is
     left out, except for the Workstream that the caller is ``deciding`` about: it stops that decision."""
     from .. import ledger
-    from ..ledger.builds import builds
-    from ..verification.review_record import reviews
-    if events is None:
-        events = ledger.histories(("attempt.started", "round.opened"))
-    histories = {name: builds(rows) for name, rows in events.items()}
-    checks = {name: reviews(rows, whole=name == deciding) for name, rows in events.items()}
-    merge_only = frozenset(a.card_id for groups in histories.values() for group in groups.values()
-                           for a in group.attempts if a.start.data["kind"] == "merge_only")
-    return RetryRecords(merge_only, histories=histories, rounds=checks)
+    return RetryRecords.from_events(events if events is not None else ledger.histories(("attempt.started", "round.opened")), deciding)
 
 
 def recorded_cards(records: RetryRecords, stream: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -316,6 +297,21 @@ def include_checks(records: RetryRecords, cards: list[dict[str, Any]], streams: 
     _overlay(records, complete, {}, cards)
 
 
+def _overlay_specialists(review: Round, live: dict[str, dict[str, Any]], page: dict[str, dict[str, Any]]) -> None:
+    """Restore the recorded result without turning a specialist into a built-in or panel vote."""
+    from ..foundation.vocabulary import parse_iso
+
+    for check in review.specialists:
+        fields = dict(phase="verify-specialist", unit=review.opened.data["unit"], workstream=review.opened.stream,
+                      verdict=check.verdict, last_outcome=check.verdict, summary=None)
+        if report := check.report:
+            fields.update(status="done", completed_at=parse_iso(report.at).timestamp(), summary=report.data["reason"])
+        elif live.get(check.card, {}).get("status") == "done":
+            fields.update(status="pending", completed_at=None)
+        live.get(check.card, {}).update(fields)
+        page.get(check.card, {}).update(fields)
+
+
 def _overlay(records: RetryRecords, complete: dict[str, list[dict[str, Any]]], page: dict[str, dict[str, Any]],
              missing: list[dict[str, Any]]) -> None:
     from ..foundation.vocabulary import parse_iso
@@ -326,6 +322,7 @@ def _overlay(records: RetryRecords, complete: dict[str, list[dict[str, Any]]], p
         parents = _review_parents(records, stream, live, page)
         for history in (records.rounds or {}).get(stream, {}).values():
             for review in history:
+                _overlay_specialists(review, live, page)
                 ev = review.opened.data
                 attempts = groups[ev["unit"]].attempts if ev["unit"] in groups else ()
                 latest = review.newest and not (attempts and attempts[-1].start.seq > review.opened.seq)
@@ -370,14 +367,3 @@ def _overlay(records: RetryRecords, complete: dict[str, list[dict[str, Any]]], p
                     card.update(fields)
                     if check.card in page:
                         page[check.card].update(fields)
-
-
-def without_replaced_attempts(cards: list[dict[str, Any]], *, conn: Optional[sqlite3.Connection] = None
-                              ) -> list[dict[str, Any]]:
-    """``cards`` without those of a specialist attempt an accepted rerun replaced: history that no longer reports for its
-    round. The Trail is read (on ``conn`` when lent) only when a specialist Card is among them; its read errors
-    propagate."""
-    if not any(classify_phase_from_card(c) == SPECIALIST_PHASE for c in cards):
-        return cards
-    replaced = replaced_card_ids(specialist_reruns() if conn is None else specialist_reruns_on(conn))
-    return [c for c in cards if str(c["id"]) not in replaced]

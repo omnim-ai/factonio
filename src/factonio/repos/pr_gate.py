@@ -191,26 +191,27 @@ def record_gate_row(
     card_id: Optional[str],
     actor: Optional[str],
 ) -> Optional[dict[str, Any]]:
-    """One best-effort trail row (returned; ``None`` when skipped); prose that merely names an override knob is
-    scrubbed from ``why``.
+    """Record transitions only. A sighting is never evidence for a subsequent landing."""
+    from .. import ledger
+    from ..config.config import resolve_repo_slug
 
-    Recorded under ``trail.best_effort()`` so a held or contended ``trail.db`` lock skips the row
-    within a bounded budget instead of stalling the gate or a confirmed merge.
-    """
-    from ..trail import best_effort, record_transition
+    slug = resolve_repo_slug(repo_spec)
+    if "/" in slug:  # inspection also works before the repository is registered
+        slug = normalize_repo(slug)[1]
+    data = dict(evidence, kind="gate", repo=slug, result=result, head=evidence.get("head_sha"),
+                why=scrub_loosening_hints(why, fallback)[:500], workstream=workstream, card_id=card_id)
 
-    with best_effort():
-        return record_transition(
-            decision,
-            repo_slug=str(repo_spec or ""),
-            phase=phase,
-            why=scrub_loosening_hints(why, fallback)[:500],
-            evidence=evidence,
-            result=result,
-            workstream=workstream or "",
-            card_id=card_id or "",
-            actor=actor or "orchestrator",
-        )
+    def changed(events: list[ledger.Event]) -> list[ledger.New]:
+        for e in reversed(events):
+            if e.type == "observation.recorded" and e.data["kind"] == "gate" and all(
+                    e.data.get(k) == data.get(k) for k in ("change_id", "stack_change_ids")):
+                if (e.data["result"], e.data["head"]) == (result, data["head"]):
+                    return []
+                break
+        return [ledger.New("observation.recorded", "system", data)]
+
+    written = ledger.append(f"repo:{slug}", changed)
+    return written[0].data if written else None
 
 
 def enqueue_gate_hold(repo_spec: str, gate: dict[str, Any], *, decision: str, result: str, reason: str) -> None:
@@ -788,6 +789,7 @@ def _record_stack_gate(
         "change_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"Stack gate {result}",
         evidence={
             "stack_change_ids": pr_numbers,
+            "head_sha": [g.get("head_sha") for g in stack.get("prs", [])],
             "order": stack.get("order"),
             "contiguous_ready_run": stack.get("contiguous_ready_run"),
             "ceiling": stack.get("ceiling"),

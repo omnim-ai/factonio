@@ -112,38 +112,27 @@ class TestRetryEvidenceUnorderableRuns(unittest.TestCase):
     def test_retry_evidence_an_unorderable_competing_run_keeps_known_facts_and_marks_the_observation(self):
         def report(other: Any) -> dict[str, Any]:
             tasks = [card("t_b1", "build", 0), specialist("t_a", 1), specialist("t_b", 6)]
-            runs = {"t_a": [ran(5, "reject", [{**CODE, "issue": "FIRST"}], head_sha=SHA1),
-                            ran(other, "reject", [{**CODE, "issue": "OTHER"}], head_sha=SHA2),
-                            ran(9, "reject", [{**CODE, "issue": "CURRENT"}], 120, head_sha=SHA3)],
-                    "t_b": [ran(7, "pass", [], prior_findings=[{"id": "t_a#1", "status": "fixed", "evidence": "P"}])]}
-            return findings(tasks, runs, [], unit="u1")["entries"][0]["status_reports"][0]
+            runs = {"t_a": [ran(5, "reject", ["FIRST"], head_sha=SHA1), ran(other, "reject", ["OTHER"], head_sha=SHA2),
+                            ran(9, "reject", ["CURRENT"], 120, head_sha=SHA3)], "t_b": [ran(7, "pass", [])]}
+            return findings(tasks, runs, [], unit="u1")["entries"][0]
 
+        control = report(8)
+        self.assertEqual((control["head_sha"], control["evidence"]["finding"], control["status"]), (SHA1, "FIRST", "fixed"))
         for other in (None, "x"):
             with self.subTest(other=other):
-                item = report(other)
-                self.assertEqual((item["relation"], item["run_id"], item["status"], item["evidence"]), ("earlier", "7", "fixed", "P"))
-                self.assertEqual(item["observed"], {"run_id": None, "head_sha": fl.UNSEEN_HEAD, "fields": {},
-                                                    "classification": {"kind": fl.UNSEEN_HEAD, "severity": fl.UNSEEN_HEAD}})
-        control = report(8)["observed"]
-        self.assertEqual((control["run_id"], control["head_sha"], control["fields"]["issue"]), ("5", SHA1, "FIRST"))
+                self.assertEqual(report(other), control)
 
 
 class TestRetryEvidenceEarlierSlot(unittest.TestCase):
     def test_retry_evidence_a_null_earlier_finding_is_not_an_absent_one(self):
-        null = "unavailable: that run recorded finding 1 as null, no finding object"
-        absent = "unavailable: that run recorded no finding 1"
-        for earlier, reason in (([None], null), ([], absent), ([None, CODE], null)):
+        for earlier in ([None], [], [None, "valid"], [CODE]):
             with self.subTest(earlier=earlier):
                 tasks = [card("t_b1", "build", 0), specialist("t_a", 1), specialist("t_b", 6)]
-                runs = {"t_a": [ran(5, "reject", earlier, 105, head_sha=SHA1), ran(9, "reject", [CODE], 110, head_sha=SHA1)],
+                runs = {"t_a": [ran(5, "reject", earlier, 105, head_sha=SHA1), ran(9, "reject", ["later"], 110, head_sha=SHA1)],
                         "t_b": [ran(11, "pass", [], 107, prior_findings=[status("t_a#1", "fixed")])]}
-                led = findings(tasks, runs, [], unit="u1")
-                seen = led["entries"][0]["status_reports"][0]["observed"]
-                self.assertEqual(seen, {"run_id": "5", "head_sha": SHA1, "fields": {"finding": reason},
-                                        "classification": {"kind": reason, "severity": reason}})
-                self.assertEqual(([e["id"] for e in led["entries"]], led["history"]), (["t_a#1"], []))
-                self.assertEqual([len(g) for g in fl.ledger_groups(led).values()], [1, 0, 0, 0])
-                self.assertIn(f"  - observed \"finding\": \"{reason}\"\n", fl.render_finding_evidence(led))
+                # Refuse the handoff itself: a later board run cannot supply a missing ordinal.
+                with self.assertRaisesRegex(ValueError, "specialist fields: findings"):
+                    findings(tasks, runs, [], unit="u1")
 
 
 class TestRetryEvidenceSeverityProjection(unittest.TestCase):
@@ -157,15 +146,15 @@ class TestRetryEvidenceSeverityProjection(unittest.TestCase):
                 runs = {"t_a": [ran(5, "reject", [item] if lane == "specialist" else current, 105, head_sha=SHA1),
                                 ran(9, "reject", current, 110, head_sha=SHA1)],
                         "t_b": [ran(11, "pass", [], 107, prior_findings=[status("t_a#1", "open")])]}
+                if lane == "specialist":
+                    with self.assertRaisesRegex(ValueError, "specialist fields: findings"):
+                        findings(tasks, runs, [], unit="u1")
+                    continue
                 led = findings(tasks, runs, [], unit="u1")
                 now, kept = led["entries"]
-                seen = now["status_reports"][0]["observed"]
                 self.assertEqual((now["evidence"]["severity"], now["details"]["severity"], now["severity"]),
                                  (fl.CLASS_INVALID, fl.CLASS_INVALID, "blocking"))
-                if lane == "specialist":
-                    self.assertEqual((seen["fields"]["severity"], seen["classification"]["severity"]), (fl.CLASS_INVALID, fl.CLASS_INVALID))
-                else:
-                    self.assertIsNone(seen)
+                self.assertIsNone(now["status_reports"][0]["observed"])
                 self.assertEqual(kept["evidence"]["severity"], "non-blocking")
                 self.assertNotIn("INTERNAL-TRIAGE-LABEL", fl.render_findings_ledger(led, retry_number=1, max_retries=3))
                 self.assertEqual([e["id"] for e in fl.ledger_groups(led)[fl.GROUP_OPEN_CODE]],
@@ -181,7 +170,7 @@ def restricted_board(leak: str = "see secret-login.md here", safe: str = "KEPT-S
     runs = {"t_a": [ran(5, "reject", [code], 105, head_sha=SHA1), ran(9, "reject", [CODE], 110, head_sha=SHA1)],
             "t_h": [ran(6, "reject", [{"rule": "r", "kind": "code", "input": "POST /x", "observed": leak,
                                        "expected": "200"}], 106, head_sha=SHA1)],
-            "t_s": [ran(7, "reject", [{"issue": safe, "message": leak}, leak])],
+            "t_s": [ran(7, "reject", [safe, leak])],
             "t_c": [ran(11, "reject", [], 107, prior_findings=[{"id": "t_a#1", "status": "open", "evidence": leak}])],
             "t_h2": [ran(12, "pass", [], 108, prior_findings=[{"id": "t_h#1", "status": "fixed",
                                                                "evidence": "STATUS-SENTINEL"}])]}
@@ -217,8 +206,7 @@ class TestRetryEvidenceRestrictedNames(unittest.TestCase):
                          (B, B, B, "KEPT-IN"))
         self.assertEqual((e["t_h#1"]["evidence"]["observed"], e["t_h#1"]["status_reports"][0]["evidence"]),
                          (B, fl.WITHHELD_BEHAVIOR_STATUS))
-        self.assertEqual((e["t_s#1"]["evidence"]["message"], e["t_s#1"]["evidence"]["issue"], e["t_s#2"]["evidence"]
-                          ["finding"]), (B, safe, B))
+        self.assertEqual([e[f"t_s#{i}"]["evidence"]["finding"] for i in (1, 2)], [safe, B])
         self.assertEqual((e["d_1#1"]["evidence"]["finding"], e["d_1#2"]["evidence"]["message"],
                           e["d_1#2"]["evidence"]["location"]), (B, B, "KEPT-M"))
         text = fl.render_findings_ledger(led, retry_number=1, max_retries=3)

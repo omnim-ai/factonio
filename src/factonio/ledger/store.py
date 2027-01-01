@@ -41,6 +41,9 @@ _SCHEMA = (
 )
 
 
+DAMAGED_RECORD = "An entry in Factonio's record (ledger.db) cannot be read. Nothing was changed."
+
+
 class LedgerUnavailable(StateUnknown):
     """The ledger cannot establish or save the facts."""
 
@@ -263,7 +266,13 @@ def view_anchors(streams: Iterable[str]) -> tuple[str | None, dict[str, str | No
         if path is None:
             return None, {}
         with _snapshot(path) as db:
-            shared = db.execute("SELECT id FROM events WHERE type NOT IN ('plan.submitted','plan.adopted') "
+            # The specialist projection rechecks the exact Change across Workstreams, including
+            # publication links. A review of another Change need not evict every cached view.
+            shared = db.execute("SELECT id FROM events e WHERE type NOT IN ('plan.submitted','plan.adopted',"
+                                "'request.accepted','round.opened','check.reported') "
+                                "AND NOT (type='action.requested' AND json_extract(data,'$.kind') IN ('review_cards','specialist_card')) "
+                                "AND NOT (type='action.settled' AND EXISTS (SELECT 1 FROM events a WHERE a.id=e.cause "
+                                "AND json_extract(a.data,'$.kind') IN ('review_cards','specialist_card'))) "
                                 "AND NOT (cause IS NULL AND type IN "
                                 "('decision.made','observation.recorded') AND json_extract(data,'$.kind') IS 'done') "
                                 "ORDER BY seq DESC LIMIT 1").fetchone()

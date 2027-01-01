@@ -516,7 +516,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
             self.assertIn("merge", "\n".join(logs.output))
             self.assertEqual(metrics["history"], {"snapshot_count": 0, "latest_ts": None})
             self.assertIn("totals", metrics)
-            self.assertIsNone(metrics["rework"]["total_retries"])
+            self.assertEqual(metrics["rework"]["total_retries"], 0)  # The empty ledger is still readable.
             leaked = [w for w in caught if issubclass(w.category, ResourceWarning)]
             self.assertEqual(leaked, [], [str(w.message) for w in leaked])
 
@@ -855,7 +855,7 @@ class TestHistoryApiAndCli(unittest.TestCase):
             code, out, _ = run("metrics", "--json")
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out)["history"]["snapshot_count"], 0)
-            self.assertIsNone(json.loads(out)["rework"]["total_retries"])
+            self.assertEqual(json.loads(out)["rework"]["total_retries"], 1)  # Losing snapshots cannot erase a charge.
 
 
 _FLOCK_HOLDER = """

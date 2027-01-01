@@ -1,6 +1,6 @@
 """A Unit's rounds (Pure Core, zero I/O): each Build Card with the Verify Cards that verified it.
 
-Built-in checks name the attempt they reviewed. Specialist Cards still use board order and `run_seen`.
+The review record ties built-in checks and specialist attempts to the Build they reviewed.
 
 `review_key` names the work a Verify round was asked to do, so two rounds are equivalent exactly when their keys match;
 `decide_round` decides from the recorded rounds and the board whether a request starts a round, returns the active one or
@@ -20,7 +20,7 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.ports import RepoIdentity
 from ..foundation.validators import full_sha_or_none, validate_full_sha
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, normalize_card_phase, parse_iso
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, normalize_card_phase
 
 Card = Mapping[str, Any]
 
@@ -459,37 +459,6 @@ def resolve_subject(target: RoundTarget, claim: SubjectClaim, rounds: Sequence[R
                            f"Verification of this target; {listed} reviewed it")
 
 
-def foreign_card_ids(subject: RoundSubject, rounds: Sequence[RoundRecord],
-                     cards: Sequence[SubjectCard]) -> frozenset[str]:
-    """The Cards on the subject's target proven to be another Unit's: by their Workstream, their Unit stamp or, without
-    a stamp, a round that names them. A Card nothing identifies is not foreign, nor is one the subject's rounds name."""
-    own = {i for r in subject_rounds(rounds, subject) for i in r.card_ids}
-    rostered = {(i, r.workstream) for r in rounds if on_round_target(r, subject.target) for i in r.card_ids}
-
-    def foreign(card: SubjectCard) -> bool:
-        if card.workstream not in ("", subject.workstream):
-            return True
-        if card.unit is not None:
-            return card.unit != subject.unit
-        return any(i == card.id and card.workstream in ("", ws) for i, ws in rostered)
-
-    return frozenset(c.id for c in cards if c.on_target and c.id not in own and foreign(c))
-
-
-def mixed_roster(record: RoundRecord, cards: Sequence[SubjectCard]) -> Optional[str]:
-    """Why the round's roster is not one review: a Card on the board that it names belongs to another Workstream or
-    Unit, or (a Panel) reviews another target. ``None`` when every one it names there is its own."""
-    workstream, unit = round_owner(record)
-    for card in cards:
-        if card.id not in record.card_ids:
-            continue
-        if workstream and card.workstream not in ("", workstream) or card.unit not in (None, unit) \
-                or record.evidence.get("panel_id") and not card.on_target:
-            return (f"Verify round {record.decision_id} of {_owner_label((workstream, unit))} names Card {card.id}, which "
-                    "belongs to another review; run Verify again")
-    return None
-
-
 def _started_cards(evidence: Mapping[str, Any], policy: ReviewPolicy) -> Optional[list[_Started]]:
     """Every Card the recorded round started, in roster order: both lanes of each Panel position (or the one pair), the
     Behavior Check unless it was earned away, and each specialist except one recorded as not started (no Card, a
@@ -580,7 +549,7 @@ def decide_round(target: ReviewTarget, policy: ReviewPolicy, policy_revision: Op
 
 
 # --- Specialist attempts inside one recorded round ---------------------------------------------------------------------
-# The roster is Attempt 1 of every reviewer; each reserved ``rerun_specialist`` row (`build_rerun_evidence` is its strict
+# The roster is Attempt 1 of every reviewer; each delivered specialist_card action (`build_rerun_evidence` is its strict
 # shape) adds one successor, folded in append order per round and reviewer (`effective_roster`), never by Verdict, title,
 # completion time or run count. The newest accepted attempt controls whatever became of its Card. A record that breaks
 # the chain breaks its reviewer (``attempts_error``), or the round when it names no reviewer: it is never skipped.
@@ -591,7 +560,6 @@ RERUN_ACTORS = ("cli", "human", "orchestrator", "system")  # `cli` and `human`: 
 MAX_RERUN_WHY_CHARS = 4000
 RERUN_CHARGE = 1  # Unit Retries one admission spends
 PINS_SCHEMA_VERSION = 1
-RESULT_SCHEMA_VERSION = 1
 # A settled attempt may be replaced; a ``pending`` one is waited for and a ``stale`` round needs a full Verify.
 RERUNNABLE_STATES = frozenset({"pass", "reject", "inconclusive", "crashed", "malformed", "not_started", "missing"})
 UNREADABLE_RERUN = "a recorded specialist rerun cannot be read"
@@ -731,41 +699,12 @@ def rerun_round_id(record: Row) -> Optional[str]:
     return found if isinstance(found, str) and found else None
 
 
-def unplaced_rerun_seq(records: Iterable[Row], workstream: Optional[str]) -> int:
-    """The place in the Trail of the newest record that may be of ``workstream`` and names no round (0: none). It may be of
-    any round recorded before it, so which attempts of those count is unknown; a round after it is not affected."""
-    return max((r["seq"] for r in records if rerun_round_id(r) is None and r.get("workstream") in (workstream, "", None)),
-               default=0)
-
-
-def is_advisory_rerun(record: Row) -> bool:
-    """Whether a record plainly replaces an advisory reviewer, whose attempts never move a required clearance."""
-    return _object(_object(record.get("evidence")).get("reviewer")).get("role") == "advisory"
-
-
 def _accepted(record: Row) -> bool:
     """Whether the row itself stands: admitted by a rerun surface with a reason, and never superseded (nothing may
     withdraw an accepted attempt, so a superseded one is a contradiction)."""
     why = record.get("why")
     return record.get("result") == RERUN_RESULT and record.get("is_superseded") is False \
         and record.get("actor") in RERUN_ACTORS and isinstance(why, str) and bool(why.strip())
-
-
-def replaced_card_ids(records: Iterable[Row]) -> frozenset[str]:
-    """The Cards of every attempt a well-formed record replaced: history that no longer reports for its round."""
-    return frozenset(card for r in records if _accepted(r) and _well_formed(r.get("evidence"))
-                     and (card := r["evidence"]["prior"]["card_id"]) is not None)
-
-
-def build_result_evidence(*, round_id: str, reviewer_id: str, attempt: Row, run_id: Any, outcome: Any, state: str,
-                          reported: Row) -> dict[str, Any]:
-    """The ``specialist_result`` evidence of one ended run of ``attempt``'s Card: audit linked to the request it answers
-    (``request_id``: the round, or the rerun that made this attempt). ``reported`` is the completion of a valid result,
-    else empty: a run without one is explicit, never a Verdict. No gate reads it."""
-    return {"schema_version": RESULT_SCHEMA_VERSION, "round_id": round_id, "reviewer_id": reviewer_id,
-            "attempt": attempt["attempt"], "request_id": attempt["decision_id"], "card_id": attempt["card_id"],
-            "run_id": run_id, "outcome": outcome, "state": state,
-            **{k: reported.get(k) for k in ("verdict", "reason", "head_sha")}, "findings": reported.get("findings") or []}
 
 
 # --- The fold ----------------------------------------------------------------------------------------------------------
@@ -821,44 +760,13 @@ def effective_roster(row: Row, roster: Row, records: Iterable[Row], *, repo: str
 
 class ReplacedReviewer(NamedTuple):
     """One reviewer of one round after its accepted reruns: the Cards of its attempts, oldest first (``""``: the first
-    never started), when the Trail admitted each (`_admitted_at`), and what each reviewed."""
+    never started), when each was admitted, and what each reviewed."""
 
     repo: str
     head_sha: str
     reviewer_id: str
     card_ids: tuple[str, ...]
     admitted_at: tuple[Optional[float], ...]
-
-
-def _admitted_at(attempt: Row) -> Optional[float]:
-    """The whole second the row that made ``attempt`` was recorded in, the precision of a Card's ``created_at``; ``None``
-    when it is unreadable."""
-    try:
-        return parse_iso(attempt["ts"]).replace(microsecond=0).timestamp()
-    except (AttributeError, ValueError):
-        return None
-
-
-def replaced_reviewers(rounds: Iterable[tuple[Row, Optional[Row]]], records: Sequence[Row]) -> list[ReplacedReviewer]:
-    """Every reviewer an unbroken chain of the ``records`` (all of them, in append order) replaced in the ``rounds``:
-    ``spawn_verify`` rows with their parsed rosters (``None``: malformed). A round holding a record that contradicts it or is
-    of another Repository proves none, and neither does one whose Workstream has a record that names no round."""
-    out: list[ReplacedReviewer] = []
-    lost = {str(r.get("workstream") or "") for r in records if rerun_round_id(r) is None}
-    for row, roster in rounds:
-        mine = [r for r in records if rerun_round_id(r) == row["id"]]
-        repos = {str(_object(r["evidence"]["round"]).get("repo")) for r in mine}
-        if roster is None or len(repos) != 1 or lost & {str(row.get("workstream") or ""), ""} \
-                or {r.get("repo_slug") for r in mine} != {row.get("repo_slug")}:
-            continue
-        repo = repos.pop()
-        found = effective_roster(row, roster, mine, repo=repo)
-        if found["attempts_error"] is None:
-            head = str(_object(row.get("evidence")).get("head_sha") or "").lower()
-            out += [ReplacedReviewer(repo, head, r["id"], tuple(str(a["card_id"] or "") for a in r["attempts"]),
-                                     tuple(_admitted_at(a) for a in r["attempts"]))
-                    for r in found["reviewers"] if r["attempts_error"] is None and len(r["attempts"]) > 1]
-    return out
 
 
 def pinned_roster(roster: Row, cards: Mapping[Any, Any]) -> dict[str, Any]:
@@ -933,8 +841,8 @@ def rerun_refusal(reviewer: Optional[Row], *, state: str, expected_attempt: Any,
         return "the reviewer's recorded attempts are contradictory; run a fresh full Verify"
     if type(expected_attempt) is not int or expected_attempt != current:
         return f"Attempt {current} controls this review now; read its status again"
-    if state == "pending" and card_status == "blocked":  # it may still be answered, so only the owner ends it
-        return (f"Attempt {current} is pending: its Card {reviewer.get('card_id')} is blocked and will not end by itself. "
+    if state == "pending" and card_status in ("blocked", "triage"):  # it may still be answered, so only the owner ends it
+        return (f"Attempt {current} is pending: its Card {reviewer.get('card_id')} is {card_status} and will not end by itself. "
                 "Unblock it to let it finish, or archive it and repeat this request")
     if state not in RERUNNABLE_STATES:
         return f"Attempt {current} is {state}; only a settled attempt of a current round can be rerun"

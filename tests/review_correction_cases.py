@@ -508,11 +508,11 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         for meta, ok in (({}, True), (same, True), ({"repo": "acme/other"}, False), ({"pr_number": 8}, False),
                          ({"change_id": 8}, False), ({"head_sha": "b" * 40}, False)):
             with self.subTest(meta=meta):
-                self.assertIs(rc.reports_target(self.facts(meta), self.card(), self.CHANGE), ok)
+                self.assertIs(rc.contradicts_change(meta, self.facts(meta).repo, self.CHANGE), not ok)
         for meta, ok in (({}, True), ({"branch": "feat/x", "base_branch": "dev", "change_id": "feat/x"}, True),
                          ({"branch": "feat/y"}, False), ({"base_branch": "main"}, False), ({"pr_number": 7}, False)):
             with self.subTest(local=meta):
-                self.assertIs(rc.reports_target(self.facts(meta, target=local), self.card(), self.LOCAL), ok)
+                self.assertIs(rc.contradicts_change(meta, self.facts(meta, target=local).repo, self.LOCAL), not ok)
         self.assertFalse(rc.reports_target(self.facts({}, outcome="crashed"), self.card(), self.CHANGE))
         self.assertFalse(rc.reports_target(self.facts({}), self.card("- Unit: `u2`"), self.CHANGE))
         self.assertFalse(rc.reports_target(self.facts({}, target=local), self.card(), self.CHANGE))

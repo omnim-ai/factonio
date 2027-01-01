@@ -234,7 +234,7 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
             others = [f for rid, _name, _role, f in POLICY if rid != entry["id"]]
             self.assertFalse([f for f in others if (EXAMPLES / f).read_text(encoding="utf-8") in body])
             results[entry["id"]] = meta = _stand_in_review(repo, body)
-            _complete(entry["card_id"], meta["verdict"], **{k: v for k, v in meta.items() if k != "verdict"})
+            _complete(entry["card_id"], check=True, **meta)
         return {"slug": slug, "stream": stream, "branch": case["branch"], "head": head, "verify": verify, "results": results}
 
     def _status(self, run: dict[str, Any]) -> dict[str, Any]:

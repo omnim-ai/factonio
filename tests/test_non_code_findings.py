@@ -274,7 +274,22 @@ class FindingRetryCase(unittest.TestCase):
         return {**cards, **{r["id"]: r["card_id"] for r in (out.get("specialists") or {}).get("reviewers", [])}}
 
     def report(self, card_id: str, verdict: str = "pass", findings: Any = (), **meta: Any) -> None:
-        _complete(card_id, {"verdict": verdict, "findings": list(findings), "head_sha": HEAD, **meta})
+        report = {"verdict": verdict, "findings": list(findings), "head_sha": HEAD, **meta}
+        if "reviewer_id" in report:
+            import os
+            from factonio.entrypoints.agent_tools_verify_handoff import record_check
+            from hermes_cli import kanban_db as kb
+            from hermes_cli.kanban_db_connect import connect_closing
+            from tests._repo_fixtures import _complete as finish
+
+            with connect_closing() as conn:
+                self.assertIsNotNone(kb.claim_task(conn, card_id))
+                run_id = kb.get_task(conn, card_id).current_run_id
+            with mock.patch.dict(os.environ, HERMES_KANBAN_RUN_ID=str(run_id)):
+                record_check(card_id, "specialist", report)
+            finish(card_id, **report)
+        else:
+            _complete(card_id, report)
 
     def reviewed(self, cards: dict[str, str], *, skip: tuple[str, ...] = (), **findings: Any) -> None:
         """Finish every Card: a lane passes with its ``findings``, a reviewer named there rejects with them."""
@@ -343,13 +358,61 @@ class TestFindingRetrySpecialist(FindingRetryCase):
             panel = _call_tool(self.tools, "factonio_evaluate_panel", panel_id=_rows("spawn_verify")[0]["evidence"]["panel_id"])
             self.assertEqual((panel["consensus"], panel["lane_count"]), ("pass", 4))
 
+    def test_a_pending_review_stops_repair_of_its_change_only(self):
+        from factonio import ledger
+        from tests._repo_fixtures import seed_review
+
+        with self.factory(reviewers=REVIEWERS):
+            cards = self.verify(self.build())
+            self.reviewed(cards, sdk=["missing get()"])
+            fid = f"{cards['sdk']}#1"
+            histories = ledger.histories
+            events: list[Any] = []
+
+            def pending(*args: Any, **kw: Any) -> Any:
+                return {**histories(*args, **kw), "other": events}
+
+            for change in (7, 8):
+                events.clear()
+                seed_review("other", {"code": "t_oc", "behavior": "t_ob"}, repository=REPO, change=change, head=HEAD, events=events)
+                self.assertEqual(events.pop().type, "action.settled")
+                with mock.patch.object(ledger, "histories", pending):
+                    out = self.retry(fid)
+                if change == 7:
+                    self.assertFalse(out["ok"], out)
+                    self.assertIn("confirm", out["error"])
+                else:
+                    self.assert_built(out, fid)
+
     def test_finding_retry_specialist_required_reject_stays_mandatory(self):
         with self.factory(reviewers=REVIEWERS):
             cards = self.verify(self.build())
             self.reviewed(cards, sdk=["get() was removed"], api=["duplicate helper"])
             sdk, api = f"{cards['sdk']}#1", f"{cards['api']}#1"
-            body = self.assert_built(self.retry(sdk, api), sdk, api)
+            from factonio import ledger
+            from factonio.ledger.builds import builds
+            from factonio.verification.review_record import assigned_check
+
+            out = self.retry(sdk, api)
+            body = self.assert_built(out, sdk, api)
             self.assertEqual(parse_mandatory_findings(body), [sdk])
+            events = ledger.read(WS)
+            assigned = assigned_check(events, cards["sdk"])
+            assert assigned and assigned[1].report
+            attempt = builds(events)["u1"].attempts[-1]
+            self.assertEqual(attempt.start.data["sources"], {sdk: [assigned[1].report.id, HEAD]})
+            repair = self.delivered(out)
+            again = self.verify(repair)
+            prompt = _bodies()[again["sdk"]]
+            self.assertIn(sdk, prompt)
+            self.assertIn("get() was removed", prompt)
+            self.assertNotIn(api, prompt)
+            self.reviewed(again)
+            third = self.verify(repair)
+            self.assertNotIn(sdk, _bodies()[third["sdk"]])
+            self.reviewed(third, sdk=["get() was removed"])
+            fourth = self.verify(repair)
+            self.assertIn(sdk, _bodies()[fourth["sdk"]])
 
     def test_finding_retry_specialist_needs_a_concrete_finding_of_a_bound_reject(self):
         for name, meta in {
@@ -365,7 +428,12 @@ class TestFindingRetrySpecialist(FindingRetryCase):
                 self.reviewed(cards, skip=("api",))
                 before = self.state()
                 self.assert_refused(self.retry(f"{cards['api']}#1"), "retry_finding_ids", before)  # still running
-                _complete(cards["api"], {"reviewer_id": "api", "reason": "r", "head_sha": HEAD, **meta})
+                report = {"reviewer_id": "api", "reason": "r", "head_sha": HEAD, **meta}
+                if name in ("pass", "inconclusive"):
+                    self.report(cards["api"], **report)
+                else:
+                    with self.assertRaisesRegex(ValueError, "specialist fields|another change"):
+                        self.report(cards["api"], **report)
                 self.assert_refused(self.retry(f"{cards['api']}#1"), "retry_finding_ids", before)
 
     def test_finding_retry_specialist_a_completion_naming_another_target_is_refused(self):
@@ -378,8 +446,9 @@ class TestFindingRetrySpecialist(FindingRetryCase):
             with self.subTest(name), self.factory(reviewers=[REVIEWERS[1]]):
                 cards = self.verify(self.build())
                 self.reviewed(cards, skip=("api",), behavior=[GAP])
-                self.report(cards["api"], "reject", ["Client.get lost its timeout"], reviewer_id="api", reason="r", **said)
                 fid, before = f"{cards['api']}#1", self.state()
+                with contextlib.nullcontext() if ok else self.assertRaisesRegex(ValueError, "another change"):
+                    self.report(cards["api"], "reject", ["Client.get lost its timeout"], reviewer_id="api", reason="r", **said)
                 out = self.retry(fid)
                 if ok:
                     self.assert_built(out, fid)
@@ -633,14 +702,11 @@ class TestFindingRetryBinding(FindingRetryCase):
             return _git(repo, "for-each-ref") if repo else ""
 
         for local, who in ((local, who) for local in (False, True) for who in ("build", "code", "behavior", "sdk", "api")):
-            # the fields a completion must state; any other absent one contradicts nothing
-            owed = {"build": {"head_sha", "branch", "base_branch"} if local else {"head_sha"},
-                    "sdk": {"head_sha"}, "api": {"head_sha"}}.get(who, set())
-            cases = [("matching", None, None, True)]
+            cases = [("matching", None, None)]
             for field, (_, contradictory, malformed) in (LOCAL_FIELDS if local else CHANGE_FIELDS).items():
-                cases += [("absent", field, None, field not in owed)]
-                cases += [("contradictory", field, value, False) for value in contradictory]
-                cases += [("malformed", field, value, False) for value in malformed]
+                cases += [("absent", field, None)]
+                cases += [("contradictory", field, value) for value in contradictory]
+                cases += [("malformed", field, value) for value in malformed]
             with self.factory(reviewers=REVIEWERS, forge="github", host="github.com",
                               publish_policy="ask" if local else "auto") as home:
                 cards, repo = self.identity_round(home, local)
@@ -657,18 +723,15 @@ class TestFindingRetryBinding(FindingRetryCase):
                 with contextlib.closing(_db()) as conn:
                     meta = conn.execute("SELECT metadata FROM task_runs WHERE task_id = ?", (cards[who],)).fetchone()[0]
                 before, tips = self.state(), refs(repo)
-                for kind, field, value, ok in cases:
+                for kind, field, value in cases:
                     with self.subTest(local=local, card=who, kind=kind, field=field, value=value):
                         if field is not None:
                             self.edit("UPDATE task_runs SET metadata = json_set(metadata, ?, json(?)) WHERE task_id = ?",
                                       f"$.{field}", json.dumps(value), cards[who])
                         out = self.retry(fid)
-                        if who in ("build", "code", "behavior") or ok:  # specialist runs alone still decide
-                            self.assert_built(out, fid)
-                            self.assertEqual(self.state()[1:], (before[1] + 1, before[2]))
-                        else:
-                            self.assert_refused(out, "No Build Card was created", before)
-                            self.assertEqual(refs(repo), tips)
+                        # No finished Card's metadata can redirect a recorded handoff.
+                        self.assert_built(out, fid)
+                        self.assertEqual(self.state()[1:], (before[1] + 1, before[2]))
                     self.edit("UPDATE task_runs SET metadata = ? WHERE task_id = ?", meta, cards[who])
                     if out["ok"]:
                         self.edit("DELETE FROM tasks WHERE id = ?", out["task_id"])

@@ -499,7 +499,8 @@ class World:
         """Everything inside comes from the worker of ``card_id``, also after it handed off or stopped; its own way to call a tool."""
         from tools.calls import handle_function_call
 
-        run = self._runs[card_id] if self.card(card_id).status in ("done", "blocked") else self.claim(card_id)
+        now = self.card(card_id)
+        run = self._runs[card_id] if now is None or now.status in ("done", "blocked", "archived") else self.claim(card_id)
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id, "HERMES_KANBAN_RUN_ID": str(run),
                                           "HERMES_PROFILE": "factonio"}):
             yield lambda tool, **args: dict(json.loads(handle_function_call(tool, args, session_id=f"worker-{card_id}")))

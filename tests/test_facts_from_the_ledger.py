@@ -22,7 +22,7 @@ CARD_TEXT = frozenset({
     "amendment_stamps", "stamped_delivery_work", "parse_repeated_blockers", "parse_mandatory_findings", "stamped_for", "stamped_parent",
     "stamped_version", "declared_outputs", "define_card_from_row"})
 RUN_RESULTS = frozenset({
-    "load_runs_by_task", "specialist_verdict", "specialist_verdict_run", "non_review_verdict", "metadata_verdict",
+    "load_runs_by_task", "non_review_verdict", "metadata_verdict",
     "local_target_from_metadata", "has_pr_metadata"})
 OLD_RECORD = frozenset({"record_transition"})
 READERS = CARD_TEXT | RUN_RESULTS | OLD_RECORD
@@ -48,30 +48,25 @@ LEFT: dict[str, int] = {
     "orchestrator.plan_design": 4,
     "orchestrator.repair_questions": 2,
     "orchestrator.retry_limit": 2,
-    "orchestrator.review_questions": 1,
     "orchestrator.specialists": 2,
     "orchestrator.start": 1,
-    "orchestrator.verify_identity": 5,
+    "orchestrator.verify_identity": 4,
     "repos.close_archive": 2,
     "repos.issues": 2,
-    "repos.pr_gate": 1,
     "repos.registry": 1,
     "repos.restack": 1,
-    "repos.specialist_gate": 5,
-    "repos.specialist_results": 1,
     "repos.worktree_hooks": 1,
     "runtime.otlp_sinks": 4,
     "runtime.summary_hooks": 1,
     "runtime.watchdog": 3,
     "verification.define_outputs": 8,
-    "verification.findings_ledger": 5,
-    "verification.panel": 17,
+    "verification.findings_ledger": 2,
+    "verification.panel": 12,
     "verification.panel_parts.stamps": 4,
     "verification.pause": 3,
     "verification.promise_wait": 1,
     "verification.retry_assessment": 16,
-    "verification.retry_charges": 2,
-    "verification.review_correction": 16,
+    "verification.review_correction": 15,
 }
 
 

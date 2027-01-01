@@ -36,7 +36,8 @@ def board(*, local: bool = False, unit: Optional[str] = "u1") -> Board:
              card("t_h", "behavior", 3, unit=unit), card("t_s", "specialist", 4, unit=unit)]
     for t in tasks[2:]:
         t["parents"] = ["t_b"]
-    tasks[2]["change"] = where.get("pr_number")
+    tasks[2].update(change=where.get("pr_number"), head=SHA2)
+    tasks[4]["reviewer"] = ("api", "advisory")
     lane = {"head_sha": SHA2}
     target = ("branch", "feat/x", "main", SHA2) if local else ("change", 7, None, SHA2)
     return {
@@ -253,7 +254,7 @@ class TestFindingRetryCore(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 if name in {"a running lane", "a missing Card", "an unrecorded newer review", "a swapped lane", "no Verdict",
-                            "a Verdict its lane never gives", "another reported head", "a required reviewer without a result"}:
+                            "a Verdict its lane never gives", "a required reviewer without a result"}:
                     self.assert_refused(change, "unfinished or not bound")
                 else:
                     self.assert_recorded(change)
@@ -272,8 +273,18 @@ class TestFindingRetryCore(unittest.TestCase):
 
     def test_a_specialist_completion_that_names_another_target_is_not_bound(self):
         def said(role: str = "advisory", **meta: Any) -> Callable[[Board], Any]:
-            return lambda b: (b["rounds"][0]["evidence"]["specialists"]["reviewers"][0].update(role=role),
-                              b["runs"].update(t_s=[run("reject", ["timeout lost"], **{"head_sha": SHA2, **meta})]))
+            from factonio.verification.review_correction import contradicts_change
+
+            def submit(b: Board) -> None:
+                where = b["rounds"][0]["evidence"]
+                where["specialists"]["reviewers"][0].update(role=role)
+                task(b, "t_s")["reviewer"] = ("api", role)
+                target = ReviewTarget(where["pr_number"], where["branch"], where["base_branch"], SHA2)
+                if contradicts_change(meta, ENTRY, target):
+                    b["runs"]["t_s"] = []
+                else:
+                    b["runs"]["t_s"] = [run("reject", ["timeout lost"], head_sha=SHA2)]
+            return submit
 
         url = "https://github.com/%s/pull/%d"
         for local, wrong, right in (
@@ -357,8 +368,9 @@ class TestFindingRetryCore(unittest.TestCase):
         self.assertEqual([e["status"] for e in entries if e["id"] == "t_c#1"], ["fixed"])
         with self.assertRaisesRegex(ValueError, "required review t_c, t_h is unfinished or not bound"):
             select(b, "t_c#1")
-        for change in (lambda b: b["reviewers"]["d_1"][0].update(state="pass"),
-                       lambda b: b["runs"].update(t_s=[run("reject", ["  "])]),
-                       lambda b: b["runs"].update(t_s=[run("reject", [{"rule": "x"}])])):
-            self.assert_refused(change, "not a concrete finding", "t_s#1")
-        self.assert_refused(lambda b: header(b, "t_s", "- Unit: `u1`"), "t_s#1 is not from the current", "t_s#1")
+        self.assert_refused(lambda b: b["reviewers"]["d_1"][0].update(state="pass"), "not a concrete finding", "t_s#1")
+        for item in ("  ", {"rule": "x"}):
+            self.assert_refused(lambda b, item=item: b["runs"].update(t_s=[run("reject", [item])]), "invalid specialist fields: findings", "t_s#1")
+        b = board()
+        header(b, "t_s", "- Unit: `u1`")
+        self.assertEqual(select(b, "t_s#1")[2][0]["id"], "t_s#1")

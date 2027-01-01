@@ -168,10 +168,7 @@ def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict
         linked = card_scope.linked_cards(resolve_kanban_db_path(board), tasks)
     except sqlite3.Error as exc:
         raise StoreUnreadable(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
-    try:
-        return card_scope.without_replaced_attempts(linked)
-    except (sqlite3.Error, OSError):
-        raise StoreUnreadable("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
+    return linked
 
 
 def restricted_scenario_names(workstream: str) -> Optional[list[str]]:

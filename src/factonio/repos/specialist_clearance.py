@@ -21,7 +21,7 @@ Review = dict[str, Any]
 def _evidence(review: Mapping[str, Any]) -> tuple[Any, ...]:
     """What a clearance stands on: the state, the round and its required attempts (`rounds.review_generation`, which
     no advisory replacement changes)."""
-    return review["state"], (review.get("round") or {}).get("id"), review.get("generation")
+    return review["state"], (review.get("round") or {}).get("id"), review.get("generation"), review.get("others")
 
 
 class SpecialistClearance:

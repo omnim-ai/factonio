@@ -152,15 +152,6 @@ def counted() -> Iterator[Counter[str]]:
 
     seen: Counter[str] = Counter()
 
-    def rows_of(family: str, real: Any, slot: int) -> Any:
-        def read(*args: Any) -> Any:
-            rows = real(*args)
-            repo = str(args[slot]["repo"]).lower()
-            seen[f"{family}_reads:{repo}"] += 1
-            seen[f"{family}_rows:{repo}"] += len(rows)
-            return rows
-        return read
-
     def calls(name: str, real: Any, size: Optional[Callable[..., int]] = None) -> Any:
         def call(*args: Any, **kwargs: Any) -> Any:
             seen[f"{name}_calls"] += 1
@@ -169,17 +160,14 @@ def counted() -> Iterator[Counter[str]]:
             return real(*args, **kwargs)
         return call
 
-    class Rounds(gate.RepoRounds):
-        def __init__(self, rows: Any) -> None:
+    class Rounds(gate._Records):
+        def __init__(self) -> None:
+            super().__init__()
             seen["round_index_builds"] += 1
-            seen["round_index_rows"] += len(rows)
-            super().__init__(rows)
+            seen["round_index_rows"] += len(self.rounds)
 
-    with patch.object(gate, "_query_rows", rows_of("rounds", gate._query_rows, 1)), \
-            patch.object(gate, "_landing_rows", rows_of("landings", gate._landing_rows, 0)), \
-            patch.object(gate, "RepoRounds", Rounds), \
-            patch.object(gate, "parse_roster", calls("roster_parse", gate.parse_roster)), \
-            patch.object(gate, "_card_rows", calls("card_read", gate._card_rows, lambda _conn, ids: len(ids))), \
+    with patch.object(gate, "_Records", Rounds), \
+            patch.object(gate, "reviews", calls("review_fold", gate.reviews, lambda events, **kw: len(events))), \
             patch.object(specialists, "roster_index", calls("roster_index", specialists.roster_index)), \
             patch.object(specialists, "specialist_reviews",
                          calls("decision_batch", specialists.specialist_reviews, lambda reqs, *_a, **_k: len(reqs))), \

@@ -24,10 +24,16 @@ def review_rows(rounds: Iterable[Round]) -> Iterable[dict[str, Any]]:
         event = review.opened
         data = event.data
         identity = dict(workstream=event.stream, repo_slug=data["slug"], phase="verify")
+        initial = [r["attempts"][0]["card_id"] for r in review.roster["reviewers"]]
         yield dict(identity, id=data["round_id"], ts=event.at, actor=event.actor, decision=event.type,
                    result="spawned", why="Review opened", card_id=data["parent"],
-                   evidence=dict(unit=data["unit"], cards=[c.card for c in review.checks]))
-        for c in review.checks:
+                   evidence=dict(unit=data["unit"], cards=[*[c.card for c in review.checks], *filter(None, initial)]))
+        for reviewer in review.roster["reviewers"]:
+            for attempt in reviewer["attempts"][1:]:
+                yield dict(identity, id=attempt["decision_id"], ts=attempt["ts"], actor=attempt["actor"], decision="action.requested",
+                           result="spawned", why=f"Another review by {reviewer['name']}: {attempt['why']}", card_id=attempt["card_id"],
+                           evidence=dict(unit=data["unit"], reviewer_id=reviewer["id"], attempt=attempt["attempt"], round_id=data["round_id"]))
+        for c in (*review.checks, *review.specialists):
             if report := c.report:
                 label = f"{c.lane.title()} Check: {c.verdict}" + (" (late)" if c.late else "")
                 yield dict(identity, id=report.id, ts=report.at, actor=report.actor, decision=report.type,

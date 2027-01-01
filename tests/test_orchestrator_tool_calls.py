@@ -68,7 +68,9 @@ class World:
             cards = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
         files = sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*")
                        if not p.name.endswith(("-wal", "-shm", "-journal", ".lock")))
-        return {"cards": cards, "trail": len(trail.query_decisions(limit=500)),
+        gates = sum(e.type == "observation.recorded" and e.data["kind"] == "gate"
+                    for rows in ledger.histories(("observation.recorded",)).values() for e in rows)
+        return {"cards": cards, "trail": len(trail.query_decisions(limit=500)), "gates": gates,
                 "snapshots": len(trail.query_metric_snapshots()), "forge": self.forge(),
                 "approvals": sum(e.type == "decision.asked" for events in ledger.histories("decision.asked").values() for e in events),
                 "files": files}
@@ -222,12 +224,12 @@ TASKS = (
          {"repo": REPO, "workstream": WS, "unit": "page-exports", "title": "Page exports", "body": BRIEF}, _FIRST_BUILD,
          {"card title": "Page exports", "instructions": BRIEF}),
     Task("gate-single", "forge", "Check the change gate", GATE, {"repository": REPO, "change": 10},
-         {"repo": REPO, "change_id": 10}, {"trail": 1}),
+         {"repo": REPO, "change_id": 10}, {"gates": 1, "trail": 0}),
     Task("gate-stack", "forge", "Check the change gate", GATE, {"repository": REPO, "stack of changes": [10, 11, 12]},
-         {"repo": REPO, "stack_change_ids": [10, 11, 12]}, {"trail": 1}),
+         {"repo": REPO, "stack_change_ids": [10, 11, 12]}, {"gates": 1, "trail": 0}),
     Task("gate-only-a-verified-head", "forge", "Check the change gate", GATE,
          {"repository": REPO, "verified head": "1" * 40},
-         {"repo": REPO, "verified_head_sha": "1" * 40, "change_id": 10}, {"trail": 1}, {"change": 10}),
+         {"repo": REPO, "verified_head_sha": "1" * 40, "change_id": 10}, {"gates": 1, "trail": 0}, {"change": 10}),
 )
 
 

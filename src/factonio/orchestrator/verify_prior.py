@@ -9,7 +9,7 @@ import sqlite3
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..trail import query_decisions_in_append_order
+from ..trail.decisions import query_decisions_in_append_order
 from ..verification.findings_ledger import (
     REPRO_CONTRACT_STAMP, VERIFICATION_FIX, build_findings_ledger,
     non_code_recurrences, prior_findings, recorded_findings, render_prior_findings,
@@ -43,7 +43,7 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
     group = groups.get(unit, UnitBuilds())
     history = reviews(events)
     tasks = check_inputs(history, groups, review_inputs(groups, tasks))
-    lanes = {c.lane for r in history.get(unit, ()) for c in r.checks if c.report}
+    lanes = {c.lane for r in history.get(unit, ()) for c in (*r.checks, *r.controlling) if c.report}
     out: dict[str, Any] = {"code": None, "behavior": None, "builds": len(group.attempts), "history": {}}
     if lanes:
         cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
@@ -55,7 +55,7 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
         corrections = ({"card_id": last.card_id, "run_id": last.report.id, "items": last.report.data["corrections"]}
                        if last and last.report and last.report.data["corrections"] else None)
         out["history"] = {lane: render_review_history(lane, ledger["entries"], reports, corrections, hidden)
-                          for lane in lanes}
+                          for lane in lanes if lane in ("code", "behavior")}
     return out
 
 

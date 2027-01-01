@@ -452,20 +452,18 @@ class TestAutomaticTransitions(unittest.TestCase):
 
             rows = trail.query_decisions_in_append_order(("change_gate", "land_change"), workstream="acme-sample-i18")
             self.assertEqual([(r["decision"], r["phase"], r["result"]) for r in rows], [
-                ("change_gate", "gate", "blocked"),
                 ("land_change", "merge", "refused"),
                 ("land_change", "merge", "merged"),
             ])
-            gate_row = rows[0]
-            self.assertEqual(gate_row["repo_slug"], "acme-sample")
-            self.assertEqual(gate_row["card_id"], "t_impl")
-            self.assertIn("CI check failed", gate_row["why"])
-            self.assertEqual(
-                (gate_row["evidence"]["checks_failed"], gate_row["evidence"]["blocker_category"]), (1, "ci_failed")
-            )
-            self.assertIn("HEAD mismatch", rows[1]["why"])
-            self.assertEqual(rows[1]["evidence"]["expected_head_sha"], "b" * 40)
-            self.assertEqual((rows[2]["actor"], rows[2]["card_id"]), ("orchestrator", "t_w"))
+            from factonio import ledger
+            [gate] = [e.data for e in ledger.read("repo:acme-sample") if e.type == "observation.recorded" and e.data["kind"] == "gate"]
+            self.assertEqual((gate["repo"], gate["workstream"], gate["result"]), ("acme-sample", "acme-sample-i18", "blocked"))
+            self.assertEqual(gate["card_id"], "t_impl")
+            self.assertIn("CI check failed", gate["why"])
+            self.assertEqual((gate["checks_failed"], gate["blocker_category"]), (1, "ci_failed"))
+            self.assertIn("HEAD mismatch", rows[0]["why"])
+            self.assertEqual(rows[0]["evidence"]["expected_head_sha"], "b" * 40)
+            self.assertEqual((rows[1]["actor"], rows[1]["card_id"]), ("orchestrator", "t_w"))
 
 
 def _gh_pr_fixture(*, head_sha: str, passed: list[str], failed: list[str]) -> dict[str, Any]:
@@ -562,7 +560,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "skill_eval", "update_specialist_policy", "role_drift", "spawn_assessment",
             "workstream_board",
             "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation",
-            "merge_only_request", "rerun_specialist", "specialist_result"}))
+            "merge_only_request"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
                      "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "decision.asked", " Decision.Withdrawn ",
                      " Decision.Made\n", "DECISION.MADE", " Intervention_Request ", "BLOCKER_RECHECK"):

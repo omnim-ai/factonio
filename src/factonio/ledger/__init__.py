@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Literal, overload
 from .store import (
+    DAMAGED_RECORD as DAMAGED_RECORD,
     PREVIOUS, TYPES, Event, KeyReused, LedgerUnavailable, New, append, histories, latest_id, ledger_path, present,
     backup_age, commands as commands, new_id as new_id, preview_restore, read, restore, save_backup, view_anchors,
 )

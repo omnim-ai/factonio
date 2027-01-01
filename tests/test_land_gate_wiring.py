@@ -18,7 +18,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_land_stores, isolated_hermes_home
-from tests._repo_fixtures import PublishFixture, PublishGh, _commit, _git, _git_env, _trail_rows, seed_local_verification
+from tests._repo_fixtures import PublishFixture, PublishGh, _commit, _git, _git_env, seed_local_verification
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests.test_local_and_ghes_repos import _local_git, _NoGh
 from tests.test_merge_method_and_ask_defaults import REPO, SHA, FakeGh
@@ -499,10 +499,16 @@ def _local_lines(branch: Any, base: Any = "main", head: str = SHA) -> str:
 
 
 def _finish(card_id: str, verdict: str, reviewer_id: str, head: str = SHA, **meta: Any) -> None:
-    from tests._repo_fixtures import _complete
+    from tests._repo_fixtures import _complete, _get_task
+    from factonio import ledger
+    from factonio.verification.review_record import assigned_check, specialist_errors
 
-    _complete(card_id, verdict, **{"reviewer_id": reviewer_id, "head_sha": head, "reason": "checked the diff",
-                                   "findings": [], **meta})
+    facts = {"verdict": verdict, "reviewer_id": reviewer_id, "head_sha": head, "reason": "checked the diff",
+             "findings": ["A defect"] if verdict == "reject" else [], **meta}
+    stream = _get_task(card_id).tenant
+    assignment = assigned_check(ledger.read(stream), card_id)
+    valid = assignment is not None and not specialist_errors(assignment[1].lane, assignment[0].opened.data["head"], facts)
+    _complete(card_id, check=valid, **facts)
 
 
 def _round(policy: list[dict[str, Any]], *, head: str = SHA, base: Any = "main", pr: Any = 21,
@@ -510,7 +516,6 @@ def _round(policy: list[dict[str, Any]], *, head: str = SHA, base: Any = "main",
            slug: str = "acme-sample", workstream: str = "t-sp", builtins: dict[str, str] | None = None,
            **evidence: Any) -> dict[str, str]:
     """A ``spawn_verify`` row carrying a roster of ``policy`` (one specialist Card per reviewer unless ``ids``)."""
-    from factonio import trail
     from factonio.config.config.specialists import brief_sha256
 
     rev = _revision(policy) if revision == "auto" else revision
@@ -519,25 +524,23 @@ def _round(policy: list[dict[str, Any]], *, head: str = SHA, base: Any = "main",
                                          for r in policy}
     roster = {"schema_version": 1, "policy_revision": rev, "base_branch": base, "reviewers": [
         {"id": r["id"], "name": r["name"], "role": r["role"], "brief_sha256": brief_sha256(r["brief"]),
-         "model_selection": "inherit", "model": {}, "card_id": cards.get(r["id"]), "start_error": None}
+         "model_selection": "inherit", "model": {}, "card_id": cards.get(r["id"]),
+         "start_error": None if cards.get(r["id"]) else "The reviewer could not start."}
         for r in policy]}
-    if builtins is not None:
-        from tests._repo_fixtures import seed_review
-        from tests.test_merge_method_and_ask_defaults import _verify_card
+    from tests._repo_fixtures import seed_review
+    from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        lanes = {kind: evidence.pop(f"verify_{kind}_task_id", None) or _verify_card(kind, workstream)
-                 for kind in ("code", "behavior")}
-        seed_review(workstream, lanes, repository=repo, change=pr, branch=branch, head=head, base=base,
-                    specialists=roster, verdicts=builtins, **evidence)
-        return cards
-    trail.log_decision("spawn_verify", workstream=workstream, repo_slug=slug, phase="verify", why="spawned",
-                       evidence={"pr_number": pr, "branch": branch, "base_branch": base if branch else None,
-                                 "head_sha": head, "specialists": roster, **evidence}, result="spawned")
+    lanes = {kind: evidence.pop(f"verify_{kind}_task_id", None) or _verify_card(kind, workstream)
+             for kind in ("code", "behavior")}
+    seed_review(workstream, lanes, repository=repo, change=pr, branch=branch, head=head, base=base,
+                specialists=roster, verdicts=builtins, **evidence)
     return cards
 
 
 def _round_id() -> str:
-    return str(_trail_rows("spawn_verify")[0]["id"])
+    from factonio import ledger
+    return str(max((e for events in ledger.histories("round.opened").values() for e in events if e.type == "round.opened"),
+                   key=lambda e: e.seq).data["round_id"])
 
 
 def _review(target: dict[str, Any], head: str = SHA, base: str = "main", **kw: Any) -> dict[str, Any]:
@@ -624,19 +627,17 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         _finish(cards["sdk"], "pass", "sdk")
         review = _review({"pr_number": 21})
         self.assertEqual((review["state"], review["reviewers"][0]["state"]), ("blocked", "stale"))
-        from factonio import trail
-
-        trail.log_decision("spawn_verify", workstream="t-sp", repo_slug="acme-sample", phase="verify", why="bad",
-                           evidence={"pr_number": 21, "head_sha": SHA, "specialists": {"schema_version": 9}})
-        self.assertIn("roster is malformed", _review({"pr_number": 21})["reason"])
+        with mock.patch("factonio.config.config.specialists.parse_roster", return_value=None):
+            self.assertIn("roster is incomplete", _review({"pr_number": 21})["reason"])
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=[{"id": "BAD"}])
-        self.assertIn("policy is invalid", _review({"pr_number": 21})["reason"])
-        with mock.patch("factonio.repos.specialist_gate.query_trail_ro", side_effect=OSError("disk")):
-            _set_repo_field("acme-sample", specialist_reviewers=POLICY)
-            self.assertEqual(_review({"pr_number": 21})["reason"],
-                             "specialist review evidence is unusable: trail.db could not be read")
+        invalid = _review({"pr_number": 21})
+        self.assertEqual(invalid["state"], "blocked")
+        self.assertIn("policy is invalid", invalid["reason"])
+        _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+        with mock.patch("factonio.ledger.histories", side_effect=OSError("disk")):
+            self.assertEqual(_review({"pr_number": 21})["reason"], "Specialist review evidence is unusable: disk")
 
     def test_a_failed_card_read_blocks_only_the_batched_requests_that_roster_cards(self):
         # PR #516 review: one batch must decide each request exactly as its independent review does.
@@ -651,14 +652,15 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
             "b": {"repo": "other/repository", "target": {"pr_number": 7}, "live_head": SHA, "target_base": "main"}}
         kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         assert kconn is not None
-        with mock.patch.object(sg, "_card_rows", side_effect=sqlite3.DatabaseError("malformed")), \
+        with mock.patch("factonio.foundation.store_kanban.continues_from", side_effect=sqlite3.DatabaseError("malformed")), \
                 closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):
             batch = sg.specialist_reviews(requests, list_repos(), trail_conn=tconn, kanban_conn=kconn)
             alone = {k: sg.specialist_review(r["repo"], r["target"], live_head=SHA, target_base="main")
                      for k, r in requests.items()}
         self.assertEqual(batch, alone)
         self.assertEqual((batch["a"]["state"], batch["b"]["state"]), ("blocked", "not_applicable"))
-        self.assertIn("kanban.db could not be read", batch["a"]["reason"])
+        self.assertIn("sdk is pending: wait for its Card to complete", batch["a"]["reason"])
+        self.assertIsNone(batch["a"]["reviewers"][0]["verdict"])
 
     def test_a_batch_rostering_more_cards_than_the_bind_limit_decides_each_target_as_alone(self):
         # PR #516 review: the cross-target Card read must chunk its ids, never exceed SQLite's bind-variable limit.
@@ -736,8 +738,8 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         self.assertEqual(_review({"pr_number": 21})["state"], "pass")
         _round(POLICY, ids=fresh)  # a later round at the same head reuses the passing Card
         review = _review({"pr_number": 21})
-        self.assertEqual((review["state"], review["reviewers"][0]["state"]), ("blocked", "malformed"))
-        self.assertEqual(review["history"][0]["reviewers"][0]["state"], "malformed")  # no round owns a reused Card
+        self.assertEqual((review["state"], review["reviewers"], review["history"]), ("blocked", [], []))
+        self.assertIn("handoff disagree", review["reason"])  # no round owns a reused Card
 
     def test_removing_reviewers_keeps_recorded_verdicts_in_history(self):
         from factonio.config.config.specialists import brief_sha256
@@ -830,20 +832,29 @@ class TestRepoRoundsIndex(unittest.TestCase):
             rows.append({"id": f"d_{len(rows)}", "decision": "publish_change", "result": result, "evidence": {
                 "change_id": change, "branch": "feat/a", "head_sha": SHA, "base_branch": base}})
         rows.insert(9, {"id": "e_cs", "decision": "review_rejected", "evidence": {"round_id": rows[0]["id"]}})
-        index = sg.RepoRounds(rows)
+        from types import SimpleNamespace
+        from factonio import ledger
+        opened = [SimpleNamespace(type="round.opened")]
+        rounds = [SimpleNamespace(opened=SimpleNamespace(data=dict(row["evidence"], slug="acme-sample", repo=REPO), seq=-i), row=row)
+                  for i, row in enumerate(rows) if row["decision"] == "spawn_verify"]
+        links = [dict(row, repo_slug="acme-sample") for row in rows if row["decision"] == "publish_change"]
+        with mock.patch.object(ledger, "histories", return_value={"t-sp": opened}), mock.patch.object(sg, "reviews", return_value={None: rounds}), \
+                mock.patch.object(sg, "accepted", return_value={1: dict(rows[9], evidence=dict(rows[9]["evidence"], reviewers=[]))}), \
+                mock.patch.object(sg, "publication_rows", return_value=links):
+            index = sg._Records()
         targets: list[dict[str, Any]] = [{"pr_number": 21}, {"pr_number": 1}, {"pr_number": 22}, {"pr_number": 23},
                                          {"branch": "feat/a"}, {"branch": "feat/b"}, {"branch": "feat/a", "pr_number": 21}]
         found, by_id = {}, {r["id"]: r for r in rows}
         for target in targets:
             links = published_branches(rows, target["pr_number"]) if "pr_number" in target else {}
             expected = [r["id"] for r in rows if r["decision"] == "spawn_verify"
-                        and sg._round_matches(r["evidence"], target, links)]
-            self.assertEqual([r["id"] for r, _ in index.rounds_of(target)], expected, target)
+                        and sg.round_matches(r["evidence"], target, links)]
+            self.assertEqual([r.row["id"] for r in index.matching(dict(repo=REPO, slug="acme-sample"), target)], expected, target)
             found[json.dumps(target)] = [by_id[i]["evidence"]["pr_number"] for i in expected]
         self.assertEqual(sorted(set(map(str, found['{"pr_number": 21}']))), ["21", "21.0", "None"])  # linked too
         self.assertEqual(set(map(str, found['{"branch": "feat/a"}'])), {"None"})
-        self.assertEqual([r["id"] for r in index.countersigns_for([(rows[0], None)])], ["e_cs"])
-        self.assertEqual(index.countersigns_for([(rows[1], None)]), [])
+        self.assertEqual([r["id"] for r in index.answers[rows[0]["id"]]], ["e_cs"])
+        self.assertNotIn(rows[1]["id"], index.answers)
 
 
 class TestGatesObeyTheSpecialistReview(unittest.TestCase):

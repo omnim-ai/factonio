@@ -20,7 +20,6 @@ import sqlite3
 from typing import Any, Iterable, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, kanban_spawn_lock
-from ..config.config.specialists import parse_roster
 from ..foundation.store_kanban import (
     CardStateUnknown,
     board_file,
@@ -32,7 +31,6 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, StateUnknown
 from ..ledger import checks, read
-from ..trail import decision_seq, specialist_reruns
 from ..trail.pause import require_writable
 from ..trail.store import iso, store_errors
 from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug
@@ -51,12 +49,9 @@ from ..verification.pause import (
     newest_builds,
     published_build,
     resume_plan,
-    round_card_ids,
     round_ids_of,
-    round_lane_ids,
     unknown_result,
 )
-from ..verification.rounds import controlling_evidence, rerun_round_id, unplaced_rerun_seq
 from .common import facade
 from .pause import (
     block_reason, board_errors, board_lock,
@@ -131,23 +126,16 @@ def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[li
     from ..ledger import read
     from ..verification.review_record import reviews
     history = reviews(read(workstream))
-    checks = {c.card: c.report is not None for group in history.values() for r in group for c in r.checks}
-    done = {str(t["id"]) for t in tasks if t["status"] == "done" and t["id"] not in checks}
-    done.update(card for card, reported in checks.items() if reported)
-    completed, rounds, reruns = [], [], specialist_reruns()
-    lost = unplaced_rerun_seq(reruns, workstream)
+    completed, rounds = [], []
     for review in sorted((r for group in history.values() for r in group), key=lambda r: -r.opened.seq):
-        row = review.row
         ev = review.opened.data
-        fact = {"repo": canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),
+        fact = {"repo": canonical_repo(ev["slug"], repo), "branch": ev.get("branch"),
                 "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")}
-        roster, mine = parse_roster(ev.get("specialists")), [r for r in reruns if rerun_round_id(r) == row["id"]]
-        ids = round_card_ids(controlling_evidence(row, roster, mine, repo=str(fact["repo"])))
-        # A rerun naming no round may be of any earlier one, as the specialist gate reads it.
-        known = not (lost and roster and roster["reviewers"] and (decision_seq(row["id"]) or 0) < lost)
-        if review.current and review.newest and known and ids is not None and all(i in done for i in ids):
+        done = {c.card for c in review.controlling if c.report}
+        if review.current and review.newest and review.complete and all(
+                r["card_id"] in done for r in review.roster["reviewers"] if r["role"] == "required"):
             completed.append(fact)
-        rounds.append({**fact, "card_ids": list(dict.fromkeys((*round_lane_ids(ev), *(str(r["card_id"]) for r in mine))))})
+        rounds.append({**fact, "card_ids": [c.card for c in (*review.checks, *review.specialists)]})
     return completed, rounds
 
 

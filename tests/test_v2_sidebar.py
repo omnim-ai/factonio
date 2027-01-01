@@ -505,6 +505,10 @@ class TestReviewers(unittest.TestCase):
                            unit="u1", body=stamp, verdict="reject"))
         kw["runs"] = _done_runs(cards)
         kw["runs"]["t_sec"][0]["metadata"] = json.dumps({"verdict": "reject"})
+        code = next(c for c in cards if c["phase"] == "verify-code")
+        code.update(specialists=dict(schema_version=1, policy_revision="a" * 64, base_branch="main", reviewers=[
+            dict(id="sec", name="Security", model={}, role="required", brief_sha256="e" * 64, card_id="t_sec")]),
+            specialist_verdicts={"specialist:sec": "reject"}, specialist_findings={"specialist:sec": ["old finding"]})
         decided = _decided("blocked", [{**_reviewer("sec", "required", "reject"), "findings": ["old finding"], "card_id": "t_sec"}])
         decided["review"]["round"]["ts"] = _iso(T0 + 70)
         kw.update(specialist_reviews={KEY: decided}, repo_policies={"acme/api": ("ask", "squash", "acme-api"),
@@ -838,7 +842,13 @@ class _Change(sr.Fx):
         if how != "landed":
             self.snapshot(state=how.upper())
             return
-        review = {"specialist_review": {"state": "pass", "round_id": round_id, "policy_revision": self.row["evidence"]["specialists"]["policy_revision"]}} if round_id else {}
+        from factonio import ledger
+        from factonio.verification.review_record import reviews
+        review = {}
+        if round_id:
+            roster = next(r.roster for r in reviews(ledger.read(sr.WS))[self.unit] if r.row["id"] == round_id)
+            review = {"specialist_review": {"state": "pass", "round_id": round_id, "policy_revision": roster["policy_revision"],
+                                            "reviewers": [{"id": r["id"], "card_id": r["card_id"]} for r in roster["reviewers"]]}}
         seed_landing(workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
             "change_id": 7, "repo": "acme/svc", "head_sha": self.head, "landed_sha": "c" * 40, **review})
 
@@ -846,7 +856,7 @@ class _Change(sr.Fx):
         """A full Verify, whose Cards all wait."""
         out = self.verify("passed")
         assert out["ok"], out
-        self.row = max(sr._trail_rows("spawn_verify"), key=lambda r: str(r["ts"]))
+        self.row = sr._opened()[0]
         self.round_id = self.row["id"]
         self.cards = {r["id"]: r["card_id"] for r in (self.row["evidence"].get("specialists") or {"reviewers": ()})["reviewers"]}
 
@@ -1011,6 +1021,11 @@ class TestRecordedRuns(unittest.TestCase):
                 return
             review = {"state": "pass" if sdk == "pass" else "countersigned", "round_id": "d_gone" if how == "round gone" else change.round_id,
                       "policy_revision": change.row["evidence"]["specialists"]["policy_revision"]} if how != "no review" else None
+            if review:
+                from factonio import ledger
+                from factonio.verification.review_record import reviews
+                roster = reviews(ledger.read(sr.WS))[change.unit][-1].roster
+                review["reviewers"] = [{"id": r["id"], "card_id": r["card_id"]} for r in roster["reviewers"]]
             seed_landing(workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
                 "change_id": 7, "repo": "acme/svc", "head_sha": change.head, "landed_sha": "c" * 40, **({"specialist_review": review} if review else {})})
 
@@ -1139,7 +1154,7 @@ class TestRecordedRuns(unittest.TestCase):
                 for row in change.units.values():
                     self.assertEqual(row["reviewers"], side["reviewers"])
                 before = side
-        self.assertEqual({r["actor"] for r in sr._trail_rows("rerun_specialist")}, {"human"})
+        self.assertEqual({r["actor"] for r in sr._rows()}, {"human"})
 
     def test_a_retry_that_names_no_change_owes_the_reviewers_of_its_pull_request_before_and_after_the_merge(self):
         for stamps in ("- Unit: `u1`\n", "- Unit: `u1`\n- Repository: `acme/svc` (`/r`)\n"):

@@ -7,19 +7,15 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   the 1-based index in that Verdict's ``findings`` (receipt: ``public_errors``).
 - **Lanes:** ``code``, ``behavior``, ``mechanical`` and ``specialist:<reviewer_id>`` (required reviewers only).
 - **Unit:** the card's ``- Unit:`` stamp; unstamped cards and receipts form the Workstream's implicit Unit (``None``).
-- **Order** is Kanban Card creation order (`board_order`: ``created_at``, then the board rowid): a finding's status is
+- **Order** is review admission order, not a worker's clock or a board position. A finding's status is
   decided only by a same-lane Verdict on a Card created after the finding's Card (re-verifying the same Build counts),
   never by a sibling of its own panel. Fail closed: a Card linked to a Build older than the one the finding's Card
   verified (its **round**, `unit_rounds`) may set the finding ``open`` but never ``fixed``.
-- **Head**: the target stamp the Verify Card was created with, else its run's metadata (history: the earlier run's).
-- **Status** is exactly ``fixed`` or ``open`` (`_verify_status`; a receipt's: ``fixed`` once a later receipt passes); a
-  required specialist's finding follows the same Card-order rule per reviewer, ``fixed`` only by that reviewer's
-  ``pass``. A Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence;
-  a stamped Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass``
-  without a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only
-  that evidenced ``fixed`` status fixes: a pass is never itself a fix. Only a Card that saw the finding's own run
-  decides, by the run and head its header recorded when it read the finding (`prior_sources_stamp`; an older Card:
-  inferred, `rounds.run_seen`); a panel member that saw another run votes nothing and keeps its panel from ``fixed``.
+- **Head**: the target of the recorded review.
+- **Status** is exactly ``fixed`` or ``open`` (`_verify_status`; a receipt's: ``fixed`` once a later receipt passes).
+  A required specialist's finding needs a pass by that reviewer in a round opened after the finding was reported.
+  A built-in check fixes an assigned finding only by one ``fixed`` status with evidence. A panel member that did
+  not see it keeps its panel from ``fixed``.
   A report on a run its Card's rerun replaced, or on an id past the selected run's findings (**history**,
   `_history`: never an entry, a count or a repair), decides nothing and stays as history.
 - **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``. It may
@@ -51,15 +47,15 @@ from .deferred_criteria import deferred_kinds
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
-    specialist_verdict, specialist_verdict_run as _verdict_run, parse_json_dict,
-    parse_panel_tag, parse_unit_slug,
+    parse_json_dict,
+    parse_unit_slug,
 )
-from .panel_parts.stamps import card_header_block, parse_specialist_stamp
+from .panel_parts.stamps import card_header_block
 from .pause import card_target_head as card_target_head
 from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
-from .rounds import board_order, round_lanes, run_seen, unit_rounds
+from .rounds import board_order, round_lanes, unit_rounds
 
 LEDGER_HEADING = "## Findings Ledger"
 FINDING_KINDS = ("code", "scenario", "verification")
@@ -105,9 +101,8 @@ def card_lane(card: Mapping[str, Any]) -> Optional[str]:
     phase = classify_phase_from_card(card)
     if phase in _LANE_OF_PHASE:
         return _LANE_OF_PHASE[phase]
-    stamp = parse_specialist_stamp(card.get("body")) if phase == SPECIALIST_PHASE else None
-    if stamp is not None and stamp["role"] == "required":
-        return f"specialist:{stamp['reviewer_id']}"
+    if phase == SPECIALIST_PHASE and card.get("role") == "required" and "check_report" in card:
+        return str(card["lane"])
     return None
 
 
@@ -145,27 +140,12 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
     out = []
     for index, card in enumerate(cards):
         lane = card_lane(card) if card["phase"] != "build" else None
-        if lane in VERIFY_LANES:
-            if report := card.get("check_report"):
-                out.append({"index": index, "card_id": card["id"], "lane": lane, "run_id": report.id,
-                            "verdict": report.data["verdict"], "meta": report.data, "run": {"id": report.id},
-                            "other_runs": [], "created": card["created_at"], "prior": card["prior"] or {},
-                            "round": card["attempt_number"], "panel_id": card["panel_id"],
-                            "target": card["head_sha"], "head_sha": card["head_sha"], "completed": True})
-            continue
-        verdict, run, listed = _verdict_run(runs_by_task.get(card["id"])) if lane else (None, None, [])
-        if run is None:
-            continue
-        panel, meta = parse_panel_tag(card.get("body")), parse_json_dict(run.get("metadata"))
-        others = [r for r in listed if r is not run and specialist_verdict([r])]
-        out.append({"index": index, "card_id": str(card["id"]), "lane": lane,
-                    "run_id": None if run.get("id") is None else str(run["id"]),
-                    "verdict": verdict, "meta": meta, "run": run, "other_runs": others,
-                    "created": card.get("created_at"), "prior": {},
-                    "round": rounds[str(card["id"])], "panel_id": panel["panel_id"] if panel else None,
-                    "target": (target := card_target_head(card.get("body"))),
-                    "head_sha": target or _full_sha(meta.get("head_sha")),
-                    "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES})
+        if lane and (report := card.get("check_report")):
+            out.append({"index": index, "card_id": card["id"], "lane": lane, "run_id": report.id,
+                        "verdict": report.data["verdict"], "meta": report.data, "run": {"id": report.id},
+                        "created": card.get("seq"), "reported": report.seq, "prior": card["prior"] or {},
+                        "round": card["attempt_number"], "panel_id": card["panel_id"],
+                        "target": card["head_sha"], "head_sha": card["head_sha"], "completed": True})
     return out
 
 
@@ -224,11 +204,10 @@ def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]],
 
 def _seen(report: Mapping[str, Any], source: Mapping[str, Any], finding_id: str
           ) -> tuple[str, Optional[Mapping[str, Any]]]:
-    """A check has one report. Only specialist Cards still have multiple runs."""
-    if report["lane"] in VERIFY_LANES:
-        return ("bound" if finding_id in report["prior"] else "unknown"), None
-    return run_seen(source["run"], source["other_runs"], {"created_at": report["created"], "id": report["run"].get("id")},
-                    lambda runs: _verdict_run(runs)[1])
+    """Each assignment has exactly one report. A later reviewer cannot fix a finding not yet reported."""
+    if report["lane"].startswith("specialist:"):
+        return ("bound" if report["created"] is not None and source["reported"] < report["created"] else "unknown"), None
+    return ("bound" if finding_id in report["prior"] else "unknown"), None
 
 
 def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
@@ -462,13 +441,16 @@ def _receipt_entries(receipts: Sequence[Mapping[str, Any]], cards: Sequence[Mapp
 
 def _unit_rounds(tasks: Any, runs_by_task: Any, unit: Optional[str]
                  ) -> tuple[Mapping[Any, Any], list[dict[str, Any]], dict[str, int]]:
-    """The runs, the Unit's Cards in Kanban Card order and each Card's round number."""
+    """The Unit's Builds in board order, then its checks in review admission order."""
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
-    cards = board_order(unit_cards(tasks, unit))
-    others = [c for c in cards if "check_report" not in c]
+    cards = unit_cards(tasks, unit)
+    # board_order replaces seq with a list position. Keep the actual opening
+    # sequence for comparison with check.reported, even if the clock moved back.
+    others = board_order([c for c in cards if "check_report" not in c])
+    checks = sorted((c for c in cards if "check_report" in c), key=lambda c: c.get("seq", 0))
     rounds = {str(c["id"]): n for n, rnd in enumerate(unit_rounds(others), start=1) for c in rnd}
-    rounds.update({c["id"]: c["attempt_number"] for c in cards if "check_report" in c})
-    return runs, cards, rounds
+    rounds.update({c["id"]: c["attempt_number"] for c in checks})
+    return runs, [*others, *checks], rounds
 
 
 def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str],
@@ -658,8 +640,7 @@ def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> lis
     recorded ``coverage``, whole ``metadata`` (read only to find restricted names, never rendered) and the run facts
     `repair_saw` compares."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
-    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "panel_id", "round", "head_sha", "verdict", "run",
-                                  "other_runs", "target")},
+    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "panel_id", "round", "head_sha", "verdict", "run", "target")},
              "coverage": v["meta"].get("coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
 
 

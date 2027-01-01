@@ -626,8 +626,19 @@ def _start_named_review(card: dict[str, Any], histories: dict[str, list[Any]], p
     from factonio import ledger
 
     if review := card.get("review_start"):
+        review = dict(review)
+        attempts = review.pop("specialist_attempts", [])
         record = seed_panel if "code" in review else seed_review
-        record(stream, repository=repository, events=None if persist else histories[stream], **review)
+        events = None if persist else histories[stream]
+        record(stream, repository=repository, events=events, **review)
+        for i, (cid, report) in enumerate(attempts):
+            if i:
+                from factonio.verification.review_record import reviews
+                from tests.test_specialist_attempts import rerun
+                current = reviews(ledger.read(stream) if persist else histories[stream])[review["unit"]][-1]
+                rerun(current.roster["reviewers"][0]["id"], cid, of=current.row, repo=repository, change_id=review["change"], events=events)
+            if report:
+                seed_check(stream, cid, events=events, **report)
         if persist:
             histories[stream] = ledger.read(stream)
 
@@ -661,8 +672,8 @@ def build_records(tasks: list[dict[str, Any]], runs: dict[str, Any], *, charges:
         phase = classify_phase_from_card(row)
         unit = row["unit"] if "unit" in row else parse_unit_slug(row.get("body"))
         previous = prior.get((stream, unit))
-        if phase in ("verify-code", "verify-behavior") and row.get("status") != "cancelled":
-            known = {c.card for rs in reviews(events).values() for r in rs for c in r.checks}
+        if (phase in ("verify-code", "verify-behavior") or row.get("reviewer")) and row.get("status") != "cancelled":
+            known = {c.card for rs in reviews(events).values() for r in rs for c in (*r.checks, *r.specialists)}
             if row["id"] not in known:
                 parent = next(iter(row.get("parents") or []), None) or (previous or {}).get("id")
                 pending[stream].update(review_group(tasks, runs, i - 1, stream, unit, parent, repository, None if persist else events))
@@ -681,8 +692,8 @@ def build_records(tasks: list[dict[str, Any]], runs: dict[str, Any], *, charges:
             last = (runs.get(card["id"]) or [{}])[-1]
             handoff = _build_handoff(last, entry)
             owed = card.get("mandatory", ())
-            sources = {fid: [c.report.id, r.opened.data["head"]] for r in reviews(events).get(unit, ()) for c in r.checks
-                       for fid in owed if c.report and fid.rsplit("#", 1)[0] == c.card}
+            sources = {fid: [c.report.id, r.opened.data["head"]] for r in reviews(events).get(unit, ())
+                       for c in (*r.checks, *r.controlling) for fid in owed if c.report and fid.rsplit("#", 1)[0] == c.card}
             seed_build(stream, card["id"], unit, repository=card.get("repository", repository), created=row["created_at"], seq=row["seq"],
                        review=cost, events=None if persist else events, handoff=handoff,
                        seed_branch=card.get("seed_branch"), mandatory=owed, sources=card.get("sources", sources),
@@ -780,7 +791,7 @@ def _recorded_review(events: list[Any], cards: dict[str, str]) -> Any:
 
 def seed_review(stream: str, cards: dict[str, str], *, repository: str, head: str, base: str = "main", branch: str | None = None,
                 change: int | None = None, unit: str | None = None, build: str | None = None, round_id: str | None = None,
-                verdicts: dict[str, str | None] | None = None, findings: dict[str, list[dict[str, Any]]] | None = None,
+                verdicts: dict[str, str | None] | None = None, findings: dict[str, list[Any]] | None = None,
                 prior: dict[str, dict[str, Any]] | None = None, events: list[Any] | None = None, **facts: Any) -> str:
     """Record a review that started with ``cards`` (``{"code": id, "behavior": id}``), then a handoff for each lane in ``verdicts``.
     A lane left out has not reported. The product's own admission and handoff decide, so nothing is recorded that it would refuse.
@@ -801,10 +812,13 @@ def seed_review(stream: str, cards: dict[str, str], *, repository: str, head: st
         _record(stream, events, lambda _: [ledger.New("request.accepted", "orchestrator", dict(
             repo=repository, repository=repository, board=board_id(None) if events is None else "fixture", mode="quick", request="It behaves.", title=stream,
             skip_define=True, card_id=None))])
+    # The roster assigns the specialist Cards, including a failed start without one.
+    reviewers = (facts.get("specialists") or {}).get("reviewers", [])
+    cards = {**cards, **{f"specialist:{r['id']}": r["card_id"] for r in reviewers if r.get("card_id")}}
     if known := _recorded_review(ledger.read(stream) if events is None else events, cards):
         # `build_records` already took it from the Cards. The same review is recorded once; another one on those Cards is a mistake in the test.
         found = {"head": known.opened.data["head"], "pr_number": known.opened.data["pr_number"], "unit": known.opened.data["unit"],
-                 "verdicts": {c.lane: c.verdict for c in known.checks if c.report and c.card in cards.values()}}
+                 "verdicts": {c.lane: c.verdict for c in (*known.checks, *known.controlling) if c.report and c.card in cards.values()}}
         asked = {"head": head, "pr_number": change, "unit": unit, "verdicts": {k: v for k, v in (verdicts or {}).items() if v is not None}}
         missing = {lane: v for lane, v in asked["verdicts"].items() if lane not in found["verdicts"]}
         found["verdicts"] = {**missing, **found["verdicts"]}
@@ -836,7 +850,7 @@ def seed_review(stream: str, cards: dict[str, str], *, repository: str, head: st
     from factonio import trail
     from factonio.trail.store import resolve_db_path
     if events is None and resolve_db_path(None).is_file() and re.fullmatch(r"d_[0-9a-f]{12}", data["round_id"]):
-        # As in record_spawn_verify: specialist and merge-only readers still join by Trail position.
+        # Merge-only freshness still compares Trail positions.
         known_workstream(stream)
         trail.log_decision("spawn_verify", workstream=stream, repo_slug=data["slug"], phase="verify",
                            card_id=build or "", why="review", evidence=data, result="spawned", row_id=data["round_id"])
@@ -865,13 +879,18 @@ def seed_panel(stream: str, code: dict[str, str], behavior: str, *, verdicts: di
     return round_id
 
 
-def seed_check(stream: str, card: str, verdict: str, *, findings: list[dict[str, Any]] | None = None, events: list[Any] | None = None,
+def seed_check(stream: str, card: str, verdict: str, *, findings: list[Any] | None = None, events: list[Any] | None = None,
                **report: Any) -> None:
     """The handoff of one reviewer of a recorded round."""
-    from factonio.verification.review_record import handoff, reviews
+    from factonio.verification.review_record import assigned_check, handoff
 
     def write(rows: list[Any]) -> list[Any]:
-        [(round_, check)] = [(r, c) for history in reviews(rows).values() for r in history for c in r.checks if c.card == card]
+        assignment = assigned_check(rows, card)
+        assert assignment, card
+        round_, check = assignment
+        if check.lane.startswith("specialist:"):
+            facts = dict(reviewer_id=check.lane.split(":")[1], head_sha=round_.opened.data["head"], reason="Reviewed.")
+            return handoff(round_, check, {**facts, **report, "verdict": verdict, "findings": findings or []}, closed=False)
         return handoff(round_, check, dict({"coverage": {"checked": ["all of it"], "unchecked": []}, "prior_findings": []}, **report,
                                            verdict=verdict, findings=findings or []), closed=False)
 

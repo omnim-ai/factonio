@@ -1,4 +1,4 @@
-"""One Workstream's built-in reviews, in admission order. No board, clock or Trail reads."""
+"""One Workstream's reviews and their specialist attempts, in admission order. No board, clock or Trail reads."""
 
 from __future__ import annotations
 
@@ -48,6 +48,13 @@ class Round:
     current: bool
     newest: bool
     panel: dict[str, Any] | None
+    roster: dict[str, Any]
+    specialists: tuple[Check, ...]
+
+    @property
+    def controlling(self) -> tuple[Check, ...]:
+        ids = {r["card_id"] for r in self.roster["reviewers"]}
+        return tuple(c for c in self.specialists if c.card in ids)
 
     @property
     def row(self) -> dict[str, Any]:
@@ -145,10 +152,52 @@ def _delivered(events: Sequence[Event], whole: bool) -> tuple[dict[str | None, l
     return grouped, reports
 
 
+def replacements(events: Sequence[Event], *, whole: bool = True) -> list[dict[str, Any]]:
+    """Only a delivered replacement takes over its lane and spends its Unit's Retry."""
+    ends = {e.cause: e.data["outcome"] for e in events if e.type == "action.settled"}
+    rows = []
+    for e in events:
+        if e.type != "action.requested" or e.data["kind"] != "specialist_card":
+            continue
+        if ends.get(e.id) == "refused" or e.id not in ends and not whole:
+            continue
+        if ends.get(e.id) != "done":
+            raise LedgerUnavailable("Wait for the dispatcher to confirm the specialist attempt.")
+        rows.append(dict(id=e.id, seq=e.seq, cause=e.cause, workstream=e.stream, ts=e.at, actor=e.data["origin"],
+                         why=e.data["why"], card_id=e.data["cards"][0], evidence=e.data["attempt"],
+                         result="admitted", is_superseded=False))
+    return rows
+
+
+def _specialists(data: dict[str, Any]) -> dict[str, Any]:
+    from ..config.config.specialists import parse_roster
+    roster = parse_roster(data.get("specialists"))
+    if roster is None:
+        raise LedgerUnavailable("The specialist roster is incomplete.")
+    return roster
+
+
+def specialist_errors(lane: str, head: str, meta: dict[str, Any]) -> list[str]:
+    findings = meta.get("findings")
+    verdict = meta.get("verdict")
+    fields = dict(verdict=verdict in ("pass", "reject", "inconclusive"),
+                  reviewer_id=meta.get("reviewer_id") == lane.removeprefix("specialist:"),
+                  head_sha=str(meta.get("head_sha")).lower() == head.lower(),
+                  reason=isinstance(meta.get("reason"), str) and bool(meta["reason"].strip()),
+                  findings=isinstance(findings, list) and all(isinstance(s, str) and s.strip() for s in findings)
+                  and (verdict != "reject" or bool(findings)))
+    return [k for k, valid in fields.items() if not valid]
+
+
 def reviews(events: Sequence[Event], *, whole: bool = True) -> dict[str | None, tuple[Round, ...]]:
     """The last delivered round of each Unit governs, even if unfinished. A delivery in doubt stops all use.
-    Not ``whole``: a round whose start is not confirmed yet is left out, for a read that decides nothing about this Workstream."""
+    Not ``whole``: a round or an attempt whose start is not confirmed yet is left out, for a read that decides nothing about this
+    Workstream."""
+    from .rounds import effective_roster
     grouped, reports = _delivered(events, whole)
+    reruns: dict[Any, list[dict[str, Any]]] = {}
+    for replacement in replacements(events, whole=whole):
+        reruns.setdefault(replacement["cause"], []).append(replacement)
     plan = plan_in_force(events)
     versions = {e.data["version"]: e for e in events if e.type == "plan.submitted"}
     starts = {unit: group.attempts for unit, group in builds(events).items()}
@@ -158,29 +207,49 @@ def reviews(events: Sequence[Event], *, whole: bool = True) -> dict[str | None, 
         history = []
         for opened in rounds:
             data = opened.data
-            checks = []
-            for card, lane, entry, vendor, model in _roster(data):
+            members = _roster(data)
+            row = dict(id=data["round_id"], workstream=opened.stream, card_id=data["parent"], evidence=data,
+                       actor=opened.actor, ts=opened.at)
+            mine = reruns.pop(opened.id, [])
+            roster = effective_roster(row, _specialists(data), mine, repo=data["repo"])
+            if roster["attempts_error"] or any(r["attempts_error"] for r in roster["reviewers"]):
+                raise LedgerUnavailable("Cannot confirm the specialist attempts.")
+            ordered = {r["card_id"]: r["seq"] for r in mine}
+            lanes = [m[1] for m in members]
+            for reviewer in roster["reviewers"]:
+                lane = f"specialist:{reviewer['id']}"
+                lanes.append(lane)
+                model = reviewer["model"]
+                members.extend((a["card_id"], lane, None, model.get("provider"), model.get("model"))
+                               for a in reviewer["attempts"] if a["card_id"])
+            if data["lanes"] != lanes or not is_full_sha(data["head"]) or data["head_sha"] != data["head"]:
+                raise LedgerUnavailable("The review's lanes or commit cannot be confirmed.")
+            checks: list[Check] = []
+            specialists: list[Check] = []
+            for card, lane, entry, vendor, model_id in members:
                 report = reports.pop(card, None)
-                if card in seen or report and (report.cause != opened.id or report.seq <= opened.seq or
-                        any(report.data[k] != v for k, v in dict(lane=lane, entry=entry, vendor=vendor, model=model).items())
-                        or report.data["verdict"] not in ("pass", "reject", "inconclusive")):
+                specialist = lane.startswith("specialist:")
+                if card in seen or report and (report.cause != opened.id or report.seq <= ordered.get(card, opened.seq) or
+                        any(report.data[k] != v for k, v in dict(lane=lane, entry=entry, vendor=vendor, model=model_id).items())
+                        or report.data["verdict"] not in ("pass", "reject", "inconclusive")
+                        or specialist and specialist_errors(lane, data["head"], report.data)):
                     raise LedgerUnavailable("The review and its handoff disagree.")
                 seen.add(card)
                 late = bool(report and any(opened.seq < a.start.seq < report.seq for a in starts.get(unit, ())))
-                checks.append(Check(card, lane, entry, vendor, model, report, late))
-            if data["lanes"] != [c.lane for c in checks] or not is_full_sha(data["head"]) or data["head_sha"] != data["head"]:
-                raise LedgerUnavailable("The review's lanes or commit cannot be confirmed.")
+                (specialists if specialist else checks).append(Check(card, lane, entry, vendor, model_id, report, late))
             panel = summarize_panel(data["panel_id"], [c.vote(opened) for c in checks], roster=panel_roster(data)) if data.get("panel_id") else None
-            history.append(Round(opened, tuple(checks), _same_terms(plan, versions, data), opened is rounds[-1], panel))
+            history.append(Round(opened, tuple(checks), _same_terms(plan, versions, data), opened is rounds[-1], panel,
+                                 roster, tuple(specialists)))
         result[unit] = tuple(history)
-    if reports:
-        raise LedgerUnavailable("A review handoff has no matching round.")
+    if reports or reruns:
+        raise LedgerUnavailable("A review handoff or replacement has no matching round.")
     return result
 
 
 def assigned_check(events: Sequence[Event], card: str) -> tuple[Round, Check] | None:
     """The same assignment for handoff, completion notices and telemetry."""
-    return next(((r, c) for history in reviews(events).values() for r in history for c in r.checks if c.card == card), None)
+    return next(((r, c) for history in reviews(events).values() for r in history
+                 for c in (*r.checks, *r.specialists) if c.card == card), None)
 
 
 def check_inputs(history: dict[str | None, tuple[Round, ...]], groups: dict[str | None, UnitBuilds],
@@ -193,15 +262,22 @@ def check_inputs(history: dict[str | None, tuple[Round, ...]], groups: dict[str 
             opened = review.opened
             data = opened.data
             number, parent = attempts.get(data["attempt"], (0, None))
-            for c in review.checks:
-                checks[c.card] = dict(id=c.card, workstream=opened.stream, unit=unit, repo=data["repo"],
-                    title=f"{c.lane.title()} Check", body="", phase=f"verify-{c.lane}",
+            roles = {r["card_id"]: r["role"] for r in review.roster["reviewers"]}
+            # A failed start has a roster entry but no Card. Only the controlling attempt can answer it.
+            passed_cards = {c.card for c in review.specialists if c.verdict == "pass"}
+            passed = review.passed and all(r["card_id"] in passed_cards for r in review.roster["reviewers"] if r["role"] == "required")
+            for c in (*review.checks, *review.controlling):
+                role = roles.get(c.card)
+                checks[c.card] = dict(id=c.card, workstream=opened.stream, unit=unit, repo=data["repo"], lane=c.lane, role=role,
+                    title=f"{c.lane.title()} Check", body="", phase="verify-specialist" if role else f"verify-{c.lane}",
                     created_at=parse_iso(opened.at).timestamp(), seq=opened.seq, attempt_number=number,
                     build_card_id=parent, check_report=c.report, verdict=c.verdict, late=c.late,
-                    newest=review.newest, passed=review.passed, head_sha=data["head"], base_branch=data["base"],
-                    branch=data.get("branch"), pr_number=data["pr_number"], panel_id=data.get("panel_id"),
-                    prior=data["prior"][c.lane], status="done" if c.report else "running" if review.newest else "cancelled")
-    other = [t for t in tasks if t["id"] not in checks and classify_phase_from_card(t) not in VERIFY_PHASES]
+                    newest=review.newest, passed=passed, head_sha=data["head"], base_branch=data["base"],
+                    branch=data.get("branch"), pr_number=data["pr_number"], panel_id=None if role else data.get("panel_id"),
+                    prior=data["prior"].get(c.lane), status="done" if c.report else "running" if review.newest else "cancelled")
+    assigned = {c.card for rounds in history.values() for r in rounds for c in r.specialists}
+    other = [t for t in tasks if t["id"] not in checks and t["id"] not in assigned
+             and classify_phase_from_card(t) not in (*VERIFY_PHASES, "verify-specialist")]
     return sorted([*other, *checks.values()], key=lambda t: (t.get("created_at") or 0, t.get("seq") or 0))
 
 
@@ -222,15 +298,20 @@ def admit(events: list[Event], data: dict[str, Any], *, board: str, cards: list[
     if not is_full_sha(data["head"]) or not data.get("review_key"):
         raise ValueError("A review requires the exact commit.")
     roster = _roster(data)
-    if len(set(cards)) != len(cards) or not {r[0] for r in roster} <= set(cards):
+    reviewers = _specialists(data)["reviewers"]
+    assigned = [r[0] for r in roster] + [r["card_id"] for r in reviewers if r["card_id"]]
+    if len(set(cards)) != len(cards) or sorted(assigned) != sorted(cards):
         raise ValueError("The review Cards do not match the roster.")
     facts = dict(data, request=plan.origin.id, attempt=attempt.start.id if attempt else None,
-                 lanes=[r[1] for r in roster])
+                 lanes=[r[1] for r in roster] + [f"specialist:{r['id']}" for r in reviewers])
     return [New("round.opened", "system" if automatic else "orchestrator", facts),
             New("action.requested", "system", dict(kind="review_cards", board=board, cards=cards, unit=unit), cause=PREVIOUS)]
 
 
 def handoff(round_: Round, check: Check, facts: dict[str, Any], *, closed: bool) -> list[New]:
+    if check.lane.startswith("specialist:"):
+        if errors := specialist_errors(check.lane, round_.opened.data["head"], facts):
+            raise ValueError("Missing or invalid specialist fields: " + ", ".join(errors))
     data = dict(facts, card_id=check.card, lane=check.lane, entry=check.entry, vendor=check.vendor, model=check.model)
     if check.report and check.report.data == data:
         return []

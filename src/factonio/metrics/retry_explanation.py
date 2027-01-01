@@ -51,8 +51,11 @@ def _valid(validate: Callable[[Any], str], value: Any) -> Optional[str]:
 
 
 def _explained(row: ChargeRow) -> ExplainedCharge:
+    receipt = row.decision_id
+    if not isinstance(receipt, str) or not re.fullmatch(r"e_[0-9a-f]{12}", receipt):
+        receipt = _valid(validate_decision_id, receipt)
     return {"state": "charged" if row.retries else "exempt", "reason": row.reason, "card_id": _public_card(row.card_id),
-            "decision_id": _valid(validate_decision_id, row.decision_id), "run_count": row.run_count,
+            "decision_id": receipt, "run_count": row.run_count,
             "check_ids": [cid for cid in row.check_ids if _public_card(cid)]}
 
 

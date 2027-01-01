@@ -31,12 +31,15 @@ TWELVE_RUNS: list[dict[str, Any]] = [
 
 def _card(cid: str, phase: str = "build", *, status: str = "done", unit: Optional[str] = "u", workstream: str = "ws",
           stamp: str = "") -> dict[str, Any]:
+    reviewer = ("security", "required" if "`required`" in stamp else "advisory")
     return {"id": cid, "title": f"[{phase}] {cid}", "status": status, "workstream": workstream,
+            **({"reviewer": reviewer, "pending_pair": True} if phase == "verify-specialist" else {}),
             "skills": [f"factonio:{phase}"], "body": (f"- Unit: `{unit}`\n" if unit else "") + stamp}
 
 
 def _said(verdict: str) -> list[dict[str, Any]]:
-    return [{"outcome": "completed", "metadata": json.dumps({"verdict": verdict})}]
+    meta = {"verdict": verdict, "findings": ["Review failed."]} if verdict == "reject" else {"verdict": verdict}
+    return [{"outcome": "completed", "metadata": json.dumps(meta)}]
 
 
 def _panel(vendor: str, panel: str = "vp_1") -> str:
@@ -75,6 +78,16 @@ class TestRoundCharge(unittest.TestCase):
             self.assertTrue(spawn_build_card(REPO, WS, "A repair", "Fix A", unit="api-guards")["task_id"])
             with self.assertRaisesRegex(ValueError, "1 of 1 retries used"):
                 spawn_build_card(REPO, WS, "A third", "Fix A", unit="api-guards")
+
+    def test_a_failed_start_leaves_a_required_review_unanswered_even_without_a_card(self):
+        for role, charge in (("required", 1), ("advisory", 0)):
+            with self.subTest(role):
+                reviewer = dict(id="security", role=role, name="Security", brief_sha256="a" * 64, model={},
+                                model_selection="inherit", card_id=None, start_error="not started")
+                roster = dict(schema_version=1, policy_revision="a" * 64, base_branch="main", reviewers=[reviewer])
+                review = dict(cards=dict(code="c", behavior="v"), head="a" * 40, build="b1", unit="u", change=7,
+                              verdicts=dict(code="pass", behavior="pass"), specialists=roster)
+                self.assertEqual(_retries([_card("b1"), dict(_card("b2"), review_start=review)], {}), charge)
 
     def test_round_charge_rejection_charges_the_next_build_once(self):
         code, behavior = _card("c", "verify-code"), _card("v", "verify-behavior")
@@ -340,7 +353,9 @@ class TestRoundReason(unittest.TestCase):
             ("a cancelled Card is no lane", (({**code, "status": "cancelled"}, yes),), ("no_pass", ())),
             ("a required specialist rejected", ((code, yes), (required, no)), ("rejected", ("required",))),
             ("an advisory one does not count", ((code, yes), (behavior, yes), (advisory, no)), ("round_passed", ("c", "v"))),
-            ("a specialist is no regular lane", ((required, yes),), ("no_pass", ())),
+            ("a specialist is no regular lane", ((required, yes),), ("no_pass", ("required_behavior", "required_code"))),
+            ("required check unfinished", ((code, yes), (required, [])), ("no_pass", ("required",))),
+            ("required check inconclusive", ((code, yes), (required, unsure)), ("no_pass", ("required",))),
         ):
             with self.subTest(name):
                 self.assertEqual(self._decided(*checks), want)
@@ -447,12 +462,14 @@ class TestStatusExplanation(unittest.TestCase):
             self.assertEqual(self._status("--workstream", "ws-u")["ws-u"]["retry_explanation"], empty)
             self._seed(home)
             trail.unlink(missing_ok=True)
-            self.assertEqual(self._status("--workstream", "ws-u")["ws-u"]["retry_explanation"]["state"], "known")
+            known = self._status("--workstream", "ws-u")["ws-u"]
+            self.assertEqual(known["retry_explanation"]["state"], "known")
             trail.parent.mkdir(parents=True, exist_ok=True)
             trail.write_bytes(b"not a database" * 100)
             entry = self._status("--workstream", "ws-u")["ws-u"]
-            self.assertEqual(entry["retry_explanation"], unknown)
-            self.assertEqual((entry["units"]["demo"]["retries"], entry["units"]["demo"]["retries_remaining"]), (2, None))
+            self.assertEqual(entry["retry_explanation"], known["retry_explanation"])
+            self.assertEqual(entry["units"]["demo"]["retries"], 2)
+            self.assertEqual(entry["units"]["demo"]["retries_remaining"], known["units"]["demo"]["retries_remaining"])
             trail.unlink()
             for damage in (lambda: db.write_bytes(b"not a database" * 100), db.unlink):
                 damage()

@@ -66,6 +66,24 @@ def _members(tasks: list[dict[str, Any]], start: int, stream: str, unit: str | N
     return cards, vendors, behavior
 
 
+def _roster(tasks: list[dict[str, Any]], members: dict[str, str], stream: str, unit: str | None) -> list[dict[str, Any]]:
+    """A repeat of a reviewer starts a new round, just like another Code Check."""
+    from factonio.verification.panel import parse_unit_slug
+
+    reviewers = {}
+    for t in tasks:
+        if not (reviewer := t.get("reviewer")) or reviewer[0] in reviewers or t.get("status") == "cancelled":
+            break
+        key = t["unit"] if "unit" in t else parse_unit_slug(t.get("body"))
+        if (t.get("workstream") or "", key) != (stream, unit):
+            break
+        rid, role = reviewer
+        reviewers[rid] = dict(id=rid, role=role, card_id=t["id"], name=rid, model={}, model_selection="inherit",
+                              brief_sha256="a" * 64, start_error=None)
+        members[t["id"]] = f"specialist:{rid}"
+    return list(reviewers.values())
+
+
 def review_group(tasks: list[dict[str, Any]], runs: dict[str, Any], start: int, stream: str, unit: str | None,
                  parent: str | None, repository: str, events: list[Any] | None) -> dict[str, tuple[dict, float]]:
     """An omitted lane passes in abbreviated histories. An explicit Card without a report never does."""
@@ -76,22 +94,27 @@ def review_group(tasks: list[dict[str, Any]], runs: dict[str, Any], start: int, 
     cards, vendors, behavior = _members(tasks, start, stream, unit)
     members = {**{cid: lane for lane, cid in cards.items()}, **dict.fromkeys(vendors.values(), "code"),
                **dict.fromkeys(behavior.values(), "behavior")}
+    reviewers = _roster(tasks[start + len(members):], members, stream, unit)
     group = [t for t in tasks[start:] if t["id"] in members]
     prior = {members[t["id"]]: t["prior"] for t in group if "prior" in t}
     reports = {t["id"]: report for t in group if (report := _report(t, runs.get(t["id"], [])))}
     base = (runs.get(parent) or [{}])[-1]
     built = parse_json_dict(base.get("metadata")) if isinstance(base, dict) else {}
-    head = next(iter(reports.values()), ({}, None))[0].get("head_sha", built.get("head_sha") or HEAD_SHA)
+    head = first.get("head") or next(iter(reports.values()), ({}, None))[0].get("head_sha", built.get("head_sha") or HEAD_SHA)
     change = first.get("change", built.get("pr_number"))
     target = dict(repository=first.get("repository", repository), head=head, unit=unit, build=parent, events=events, prior=prior,
                   round_id=first.get("round_id"), change=change, branch=None if change else built.get("branch"),
                   base=built.get("base_branch", "main"))
+    if reviewers:
+        target["specialists"] = dict(schema_version=1, policy_revision="1" * 64, base_branch=target["base"],
+                                     reviewers=reviewers)
     if panel and len(vendors) == 1:
         raise ValueError("A panel fixture needs at least two Code Checks")
     for lane in ("code", "behavior"):
         if lane not in cards:
             cards[lane] = f"{first['id']}_{lane}"
-            reports[cards[lane]] = ({"verdict": "pass"}, None)
+            if not first.get("pending_pair"):
+                reports[cards[lane]] = ({"verdict": "pass"}, None)
     if panel and len(behavior) > 1:
         lanes = [dict(vendor=v, verify_code_task_id=cid, verify_behavior_task_id=behavior[v],
                       code_model={}, behavior_model={}) for v, cid in vendors.items()]

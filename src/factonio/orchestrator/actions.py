@@ -153,7 +153,7 @@ def claimed(request: Event, *, board: str | None = None) -> dict[str, Any]:
     events = ledger.read(request.stream)
     if request not in ledger.outstanding(events):
         return {}
-    if request.data["kind"] == "review_cards":
+    if request.data["kind"] in ("review_cards", "specialist_card"):
         from .review_delivery import confirm_round
         return {"confirmed": confirm_round(request, board)}
     from .build_delivery import BuildCard

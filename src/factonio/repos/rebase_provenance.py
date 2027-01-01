@@ -15,7 +15,7 @@ from ..ledger.builds import Attempt, builds, review_inputs
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import full_sha_or_none, validate_default_branch
 from ..foundation.vocabulary import stored_text
-from ..metrics.card_scope import linked_cards, without_replaced_attempts
+from ..metrics.card_scope import linked_cards
 from ..ledger import checks
 from ..ledger.publications import publications as active_publications
 from ..verification.findings_ledger import GROUP_OPEN_CODE, build_findings_ledger, ledger_groups
@@ -67,7 +67,7 @@ def _recorded_build(req: RebaseRequest, entry: Mapping[str, Any], attempt: Attem
 
 def _open_repairs(tasks: list[dict[str, Any]], runs: Mapping[str, Any], events: list[ledger.Event], unit: Optional[str]
                   ) -> tuple[str, ...]:
-    linked = without_replaced_attempts(linked_cards(resolve_kanban_db_path(None), tasks))
+    linked = linked_cards(resolve_kanban_db_path(None), tasks)
     receipts = checks.summaries(events)
     ledger = build_findings_ledger(linked, runs, receipts, unit=unit, restricted_names=None)
     return tuple(str(e["id"]) for e in ledger_groups(ledger)[GROUP_OPEN_CODE])

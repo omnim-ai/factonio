@@ -482,7 +482,7 @@ def v2_events(request: Request):
     return JSONResponse(body, headers=headers)
 
 
-_DAMAGED_RECORD = "An entry in Factonio's ledger cannot be read. Nothing was changed."
+_DAMAGED_RECORD = _ledger.DAMAGED_RECORD
 
 
 def _v2_store(load: Callable[[], Any]) -> Any:

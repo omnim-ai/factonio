@@ -90,6 +90,9 @@ def _seed(home: Path, workstream: Optional[str], cards: list[dict[str, Any]]) ->
             if card["assignee"] == "factonio" and card["status"] != "todo":
                 tasks.append(dict(id=cid, phase=card["phase"], body=card["body"], created_at=card["at"],
                                   status=card["status"], workstream=workstream or "before-reassignment"))
+                if card["phase"] == "verify-specialist":
+                    tasks[-1]["pending_pair"] = True
+                    tasks[-1]["reviewer"] = ("sdk", "required" if "`required`" in card["body"] else "advisory")
                 runs[cid] = [dict(outcome="completed", started_at=end - 1, ended_at=end,
                                   metadata=json.dumps({"verdict": meta} if isinstance(meta, str) else meta))
                              for end, meta in card["runs"]]
@@ -144,9 +147,11 @@ class TestReportedCharges(unittest.TestCase):
                 "rejected, then passed": (1, [_card("verify-code", t + 1, (t + 5, "reject")), *passed, second]),
                 "only a specialist passed": (1, [_card("verify-specialist", t + 1, (t + 5, "pass"), body=REVIEWER.format("required")), second]),
                 "a required specialist rejected": (
-                    1, [*passed, _card("verify-specialist", t + 3, (t + 5, "reject"), body=REVIEWER.format("required")), second]),
+                    1, [*passed, _card("verify-specialist", t + 3, (t + 5, {"verdict": "reject", "findings": ["Review failed."]}),
+                                       body=REVIEWER.format("required")), second]),
                 "an advisory specialist rejected": (
-                    0, [*passed, _card("verify-specialist", t + 3, (t + 5, "reject"), body=REVIEWER.format("advisory")), second]),
+                    0, [*passed, _card("verify-specialist", t + 3, (t + 5, {"verdict": "reject", "findings": ["Review failed."]}),
+                                       body=REVIEWER.format("advisory")), second]),
                 "a cancelled Build that never ran between": (0, [*passed, _card("build", t + 50, status="cancelled"), second]),
                 "a Build that only says it is merge-only": (
                     1, [*_round(t, t + 9, t + 9), _card("build", t + 90, (t + 95, {"merge_only": True}), body="- Merge-only old head: `x`\n"), second]),
@@ -364,7 +369,8 @@ class TestSpecialistBuildCharges(unittest.TestCase):
             self.assertEqual(self._reported(merge_only.WS), (0, 1))
             self.assertTrue(spawn_build_card(merge_only.REPO, merge_only.WS, "more", "more", unit="u1")["ok"])
             self.assertEqual((self._reported(merge_only.WS), merge_only.retries()), ((0, 1), 0))
-            with mock.patch("factonio.metrics.card_scope.specialist_reruns", side_effect=sqlite3.OperationalError("gone")):
+            from factonio import ledger
+            with mock.patch("factonio.verification.retry_charges.replacements", side_effect=ledger.LedgerUnavailable("gone")):
                 unavailable = _get("metrics?range=all")["rework"]
                 for field in ("units_total", "total_retries", "first_pass_rate", "avg_retries_per_unit"):
                     self.assertIsNone(unavailable[field], field)
@@ -408,7 +414,7 @@ class TestRecoveredEvidence(unittest.TestCase):
         with reruns.fixture(max_retries=5) as fx:
             reruns.TestSharedRetries._reviewed(self, fx, "reject", "pass")  # type: ignore[arg-type]
             self.assertTrue(reruns._build()["ok"])
-            self._recovers(reruns.WS, 1, "factonio.metrics.card_scope.specialist_reruns_on", "factonio.metrics.card_scope.rerun_rounds")
+            self._recovers(reruns.WS, 1, "factonio.verification.retry_charges.replacements", "factonio.verification.retry_charges.reviews")
 
     def test_a_board_without_a_trail_is_read_once(self):
         from factonio.projections import insights, memo

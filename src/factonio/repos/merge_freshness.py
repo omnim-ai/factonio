@@ -9,7 +9,7 @@ from typing import Any, Mapping, Optional
 from ..config.config import get_repo
 from .. import ledger
 from ..ledger.builds import UnitBuilds, builds
-from ..trail import decision_seq, merge_only_rows
+from ..trail.reserved_rows import decision_seq, merge_only_rows
 from ..verification.merge_only import Admission, FreshVerify, admissions, change_key, of_change, rigor_floor
 from ..verification.rounds import ReviewTarget, RoundSubject, RoundTarget, governing_round, subject_rounds
 from .forge import repo_identity

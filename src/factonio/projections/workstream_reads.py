@@ -16,7 +16,6 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
 )
 from ..foundation.validators import FULL_SHA_RE
-from ..metrics.card_scope import without_replaced_attempts
 from ..metrics.cards import load_card_parents
 from ..verification.merge_only import repair_cards
 from .. import ledger
@@ -129,7 +128,7 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(joined, records.merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
-            linked=mine if tconn is None else without_replaced_attempts(mine, conn=tconn),
+            linked=mine,
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=histories.get(name, []), receipts=rows[name],

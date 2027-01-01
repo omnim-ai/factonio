@@ -308,17 +308,21 @@ class TestSpecialist(fresh._SpecialistBoard):
                 gate = lg._review({"pr_number": 21})
                 with closing(sqlite3.connect(self.db)) as conn:
                     again(conn, card)
+                self.assertEqual(self.current(stream), held, "another run is not another attempt")
+                self.assertEqual(lg._review({"pr_number": 21}), gate)
+                from tests.test_specialist_attempts import rerun
+                lg._finish(rerun("sdk"), "reject", "sdk", findings=["removed Client.close"])
                 new = self.current(stream)
                 self.assertEqual((new["lane"], new["needs_you"]), ("needs_you", True))
                 self.assertNotEqual(body(new)["digest"], body(item)["digest"])
-                self.assertEqual(lg._review({"pr_number": 21}), gate)
+                self.assertEqual(lg._review({"pr_number": 21})["state"], gate["state"])
                 self.assertEqual(self.client.post(f"{API}/v2/decide", json=body(held, "accept_review", "Old")).status_code, 409)
 
     def test_unknown_run_keeps_follow_up(self) -> None:
         self.reject()
         self.leave(self.current())
         held = self.current()
-        with mock.patch.object(reviews, "specialist_verdict_run", return_value=("reject", {}, [])):
+        with mock.patch.object(reviews, "recorded_reviews", side_effect=reviews.ledger.LedgerUnavailable("cannot read the review")):
             res = self.client.post(f"{API}/v2/decide", json=body(held, "accept_review", "Review"))
             self.assertEqual(res.status_code, 503)
         self.assertEqual(self.current(), held)

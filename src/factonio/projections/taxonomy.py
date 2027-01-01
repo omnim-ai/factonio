@@ -46,6 +46,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("bootstrap_verify", "Bootstrap verify", "verification", "routine"),
     DecisionType("mechanical_verify", "Mechanical Verification", "verification", "key"),
     DecisionType("round.opened", "Review opened", "verification", "routine"),
+    DecisionType("action.requested", "Specialist review requested", "verification", "key"),
     DecisionType("check.reported", "Check reported", "verification", "key"),
     DecisionType("verify_panel", "Verification panel", "verification", "key"),
     DecisionType("verify_panel_consensus", "Panel consensus", "verification", "key"),

@@ -525,9 +525,31 @@ def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
         limit=args.limit if args.limit is not None else 50,
     )
     payload["decisions"] = with_assignments(payload["decisions"])
+    _include_specialist_requests(payload, args)
     emit_rendered(
         payload, as_json, args.markdown, lambda p: render_trail_markdown(p["decisions"]), render_trail_summary_text
     )
+
+
+def _include_specialist_requests(payload: dict[str, Any], args: Any) -> None:
+    if args.phase in (None, "verify"):
+        from .. import ledger
+        from ..verification.review_record import replacements
+
+        histories = [ledger.read(args.workstream)] if args.workstream else ledger.histories("action.requested").values()
+        for events in histories:
+            slugs = {e.id: e.data["slug"] for e in events if e.type == "round.opened"}
+            for row in replacements(events, whole=False):
+                evidence = row["evidence"]
+                slug = slugs.get(row["cause"])
+                if args.repo and args.repo not in (slug, evidence["round"]["repo"]) or args.card_id and args.card_id != row["card_id"]:
+                    continue
+                payload["decisions"].append(dict(row, decision="Specialist requested again", phase="verify", repo_slug=slug,
+                                                 evidence=dict(reviewer=evidence["reviewer"]["id"], attempt=evidence["next"]["attempt"])))
+                for key in ("total", "active"):
+                    payload["summary"][key] += 1
+        payload["decisions"].sort(key=lambda row: row["ts"], reverse=True)
+        del payload["decisions"][payload["filters"]["limit"]:]
 
 
 def _parser_metrics(sub: Any) -> Any:

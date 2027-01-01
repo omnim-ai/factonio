@@ -453,23 +453,6 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
 
     @staticmethod
-    def _corrupt_row(decision_id: str, evidence_json: Any = "{not json") -> None:
-        import sqlite3
-        from contextlib import closing
-
-        from factonio.trail.store import resolve_db_path
-
-        # Simulates on-disk corruption: the append-only guard is lifted only around the fixture rewrite.
-        with closing(sqlite3.connect(resolve_db_path(None))) as conn, conn:
-            guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'"
-                                  ).fetchall()
-            for name, _ in guards:
-                conn.execute(f'DROP TRIGGER "{name}"')
-            conn.execute("UPDATE decisions SET evidence_json = ? WHERE id = ?", (evidence_json, decision_id))
-            for _, sql in guards:
-                conn.execute(sql)
-
-    @staticmethod
     def _corrupt(decision_id: str, evidence_json: Any = "{not json") -> None:
         import sqlite3
         from contextlib import closing

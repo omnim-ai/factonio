@@ -42,6 +42,10 @@ def review_cards(cards: list[dict[str, Any]], records: Any = None, runs: Any = N
                          branch=target.get("branch"), base=target.get("base_branch", "main"))
             if "behavior" not in pair:
                 start["mechanical_checks_receipt"] = {"ran": True, "ok": True, "hooks_ok": True}
+            if code.get("specialists"):
+                start["specialists"] = code["specialists"]
+                start["verdicts"].update(code["specialist_verdicts"])
+                start["findings"] = code["specialist_findings"]
             code["review_start"] = start
         records = build_records(rows, runs or {}, records=records)
     include_checks(records, rows, list(records.rounds or {}))
@@ -113,16 +117,17 @@ def projected(facts: Any) -> Any:
 
 
 def specialist_round(policy: list[dict[str, Any]], **options: Any) -> dict[str, str]:
-    """The specialist fixture keeps its Trail roster; admit the built-in pair under that very round id."""
+    """Admit the pair or panel together with its specialists, once."""
     from tests import test_land_gate_wiring as lg
-    from tests._repo_fixtures import _trail_rows, seed_review
-
+    from tests._repo_fixtures import _complete
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
-    from tests._repo_fixtures import _complete
 
     stream = options.get("workstream", "t-sp")
     panel = options.get("panel_lanes")
+    if panel:
+        options.update(rigor="high", vendors=[m["vendor"] for m in panel],
+                       panel_lanes=[dict(m, code_model={}, behavior_model={}) for m in panel])
     with connect_closing() as conn:
         for lane in ("code", "behavior"):
             key = f"verify_{lane}_task_id"
@@ -132,19 +137,7 @@ def specialist_round(policy: list[dict[str, Any]], **options: Any) -> dict[str, 
                 options[key] = kb.create_task(conn, title=f"[{lane}]", tenant=stream, assignee="factonio",
                                               skills=[f"factonio:verify-{lane}"])
                 _complete(options[key], "pass", head_sha=options.get("head", lg.SHA))
-    cards = lg._round(policy, **options)
-    row = next(r for r in _trail_rows("spawn_verify", stream)
-               if r["evidence"]["verify_code_task_id"] == options["verify_code_task_id"])
-    data = row["evidence"]
-    pair = {lane: data[f"verify_{lane}_task_id"] for lane in ("code", "behavior")}
-    facts = {}
-    if panel:
-        facts.update(panel_id=data["panel_id"], rigor="high", vendors=[m["vendor"] for m in panel],
-                     panel_lanes=[dict(m, code_model={}, behavior_model={}) for m in panel])
-    seed_review(stream, pair, repository=options.get("repo", lg.REPO), head=data["head_sha"], unit=data.get("unit"),
-                change=data["pr_number"], branch=data["branch"], base=options.get("base", "main"), round_id=row["id"],
-                specialists=data["specialists"], verdicts=None if panel else {"code": "pass", "behavior": "pass"}, **facts)
-    return cards
+    return lg._round(policy, builtins=None if panel else {"code": "pass", "behavior": "pass"}, **options)
 
 
 def choice(view: Any, option: str = "accept_review") -> Any:

@@ -357,9 +357,14 @@ def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict
     contributes nothing (``consecutive_failures`` still applies).
     """
     out: dict[Any, Optional[int]] = {}
-    records = read_retry_records()
+    from ..ledger import LedgerUnavailable
+
+    try:
+        records = read_retry_records()
+    except LedgerUnavailable:
+        records = None
     for workstream, targets in _blocked_unit_targets(rows).items():
-        if records.reruns is None:
+        if records is None or records.reruns is None:
             out.update((task_id, None) for task_id, _ in targets)
             continue
         status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)

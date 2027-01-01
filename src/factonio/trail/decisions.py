@@ -25,8 +25,7 @@ from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     HOLDOUT_REDACTED,
     MECHANICAL_VERIFY_DECISIONS,
-    MERGE_ONLY_REQUEST, SPECIALIST_ATTEMPT_DECISIONS,
-    TRAIL_SIGNALS,
+    MERGE_ONLY_REQUEST, TRAIL_SIGNALS,
     WORKSTREAM_BOARD_DECISION,
 
     contains_holdout_reference,
@@ -80,7 +79,6 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_build", "spawn_design",
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
-    *SPECIALIST_ATTEMPT_DECISIONS,
     "spawn_assessment",
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
     "role_drift",

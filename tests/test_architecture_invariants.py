@@ -454,7 +454,8 @@ class TestSingleSources(unittest.TestCase):
                           and any(n.rsplit(".", 1)[-1] == name for _, n in _resolved_calls(_source(m))))
 
         self.assertEqual(callers("specialist_gate"), ["repos.specialist_gate"])
-        self.assertEqual(callers("specialist_reviewer_state"), ["repos.specialist_gate"])
+        self.assertEqual(callers("specialist_reviewer_state"), [], "no result can be inferred from a Card or run")
+        self.assertEqual(callers("specialist_errors"), ["entrypoints.agent_tools_verify_handoff", "verification.review_record"])
         self.assertEqual(callers("specialist_review"), ["orchestrator.review_questions", "repos.publish_change",
                                                          "repos.publish_merge", "repos.specialist_gate"])
         self.assertEqual(callers("specialist_status"), ["entrypoints.commands_specialists"])
@@ -1425,7 +1426,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "target_consent", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_asked", "publish_once", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
               "rebase_only", "merge_only_build", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
-              "specialist_examples", "specialist_attempts", "specialist_rerun", "specialist_rerun_api"),
+              "specialist_examples", "specialist_record", "specialist_attempts", "specialist_rerun", "specialist_rerun_api"),
     **_domain("setup", "config_settings_save", "profile_and_models", "specialist_reviewers"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code", "skill_outcome_guidance"),
     **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),

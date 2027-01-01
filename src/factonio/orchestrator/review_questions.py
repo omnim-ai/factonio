@@ -19,21 +19,18 @@ from ..ledger.events import Cause, stored_text
 from ..ledger.questions import Conflict, Question, bound_terms, questions
 from ..ledger.reviews import KIND
 from ..ledger.store import review_versions
-from ..projections.watermark import open_trail
-from ..trail.store import workstream_column
 from ..projections.covered_failures import finding_texts
 from ..repos.delivery_target import live_repair_head
 from ..repos.publish_remote import git_read
 from ..repos.publish_verify import VerificationUnavailable, local_verify_outcome, review_evidence, verify_state_outcome
 from ..repos.round_scope import published_branches, round_matches
 from ..repos.specialist_gate import SpecialistStoreUnavailableError, specialist_evidence, specialist_review
-from ..trail import keyed_decision
 from ..ledger.builds import builds as build_records
 from ..ledger.landings import landing_rows
 from ..ledger.publications import publication_rows
 from ..verification.review_record import Round, reviews as recorded_reviews
 from ..verification.decision_host import terms_digest
-from ..verification.panel import classify_phase_from_card, specialist_verdict_run
+from ..verification.panel import classify_phase_from_card
 from ..verification.pause import round_lane_ids
 from ..verification.review_correction import assessment_stamps
 from ..verification.rounds import SubjectClaim
@@ -143,13 +140,6 @@ def _built_in(f: Row, head: str, base: str, claim: SubjectClaim, recorded: Round
                 deciding_reports=failed, findings=lines)
 
 
-def _run_id(run: Row | None) -> int:
-    """An identical verdict on the same Card can still be a new rejection."""
-    if not run or type(run.get("id")) is not int:
-        raise OSError(_UNKNOWN)
-    return int(run["id"])
-
-
 def _specialists(f: Row, head: str, base: str, claim: SubjectClaim, repo: Row, tasks: list[Row], runs: Row) -> Row | None:
     cid = f["change_id"]
     target = {"pr_number": cid} if isinstance(cid, int) else {"branch": cid}
@@ -167,7 +157,7 @@ def _specialists(f: Row, head: str, base: str, claim: SubjectClaim, repo: Row, t
                                   amendment_done=amended, mode=mode, epoch_used=used).refusal
     word = "rejected" if any(r["state"] == "reject" for r in failed) else "inconclusive"
     return dict(f, scope="specialist", review=review, card_id=failed[0]["card_id"],
-                deciding_runs={r["card_id"]: _run_id(specialist_verdict_run(runs.get(r["card_id"]))[1]) for r in failed},
+                deciding_reports={r["card_id"]: r["report_id"] for r in failed},
                 failing="; ".join(f"{r['name']} · {'Rejected' if r['state'] == 'reject' else 'Inconclusive'}" for r in failed),
                 review_reason=f"Specialist review {word}: {', '.join(r['name'] for r in failed)}",
                 findings=[_line(r["name"], r["state"], r) for r in failed],
@@ -361,14 +351,9 @@ def missed(conn: sqlite3.Connection, finished: Callable[[str], bool]) -> None:
     receipts = review_versions()
     if not receipts:
         return
-    with open_trail() as trail:
-        if trail is None:
-            return
-        ws = workstream_column(trail, "decisions")
-        versions = dict(trail.execute(f"SELECT {ws}, max(rowid) FROM decisions WHERE decision='rerun_specialist' GROUP BY {ws}"))
     for stream, receipt in receipts.items():
         cards = streams.get(stream, [])
-        token = versions.get(stream), receipt
+        token = receipt
         if _checked.get(stream) == (cards, token):
             continue
         try:
@@ -396,7 +381,11 @@ class SpecialistAttempt:
                                      reviewer_id=rid, round_id=f["round"], expected_attempt=f["reruns"][rid]["attempt"],
                                      idempotency_key=self.request.id, why=self.decision.data["note"] or "Owner requested a fresh review."))
         try:
-            if not keyed_decision(self.request.id) and not any(_same(f, live) for live in _read(self.asked.stream, local=False)):
+            import hashlib
+            key = hashlib.sha256(self.request.id.encode()).hexdigest()
+            started = any(e.type == "action.requested" and e.data["kind"] == "specialist_card"
+                          and e.data["key"] == key for e in ledger.read(self.asked.stream))
+            if not started and not any(_same(f, live) for live in _read(self.asked.stream, local=False)):
                 raise ValueError(_MOVED)
             self.result = facade().review_rerun(request, "human", None, None, dict(f["review"], unit=f["unit"]))
             return "done"
