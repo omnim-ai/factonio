@@ -178,6 +178,10 @@ def _gate_patch_continuity(
     return verify_patch_continuity(cwd, verified_head_sha, str(head_sha), base_ref=base_ref)
 
 
+# What makes another look at the same Change worth a line. One more check that passed is none.
+_GATE_NEWS = ("result", "head", "blocker_category", "checks_failed")
+
+
 def record_gate_row(
     decision: str,
     *,
@@ -191,7 +195,8 @@ def record_gate_row(
     card_id: Optional[str],
     actor: Optional[str],
 ) -> Optional[dict[str, Any]]:
-    """Record transitions only. A sighting is never evidence for a subsequent landing."""
+    """Record transitions only. A sighting is never evidence for a subsequent landing, so one that cannot be written
+    down never stops the inspection."""
     from .. import ledger
     from ..config.config import resolve_repo_slug
 
@@ -205,12 +210,16 @@ def record_gate_row(
         for e in reversed(events):
             if e.type == "observation.recorded" and e.data["kind"] == "gate" and all(
                     e.data.get(k) == data.get(k) for k in ("change_id", "stack_change_ids")):
-                if (e.data["result"], e.data["head"]) == (result, data["head"]):
+                if all(e.data.get(k) == data.get(k) for k in _GATE_NEWS):
                     return []
                 break
         return [ledger.New("observation.recorded", "system", data)]
 
-    written = ledger.append(f"repo:{slug}", changed)
+    try:
+        written = ledger.append(f"repo:{slug}", changed)
+    except ledger.LedgerUnavailable as exc:
+        logger.warning("The merge gate of %s was read but not recorded: %s", slug, exc)
+        return None
     return written[0].data if written else None
 
 

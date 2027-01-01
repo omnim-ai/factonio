@@ -5,7 +5,9 @@ Patchable seams (``list_arena_summaries``) are looked up on the `metrics` facade
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Mapping
@@ -101,10 +103,12 @@ def _discover_session_scope(conn: sqlite3.Connection, session_id: str, assignee:
 
 
 def accepted_streams(conn: sqlite3.Connection, histories: Mapping[str, list[Any]]) -> set[str]:
-    """An accepted start survives Card loss. An interrupted delivery never entered the board."""
+    """An accepted start survives Card loss, on the board that accepted it. An interrupted delivery never entered the board."""
+    from ..foundation.store_kanban import board_file
     from ..ledger.plans import governing_plan
 
-    names = {name for name, history in histories.items() if (origin := governing_plan(history).origin)
+    here = hashlib.sha256(os.fsencode(board_file(conn) or "")).hexdigest()
+    names = {name for name, history in histories.items() if (origin := governing_plan(history).origin) and origin.data["board"] == here
              and (origin.data.get("card_id") or origin.data.get("skip_define") or any(e.type == "plan.submitted" for e in history))}
     if names:
         from ..ledger import closures
@@ -312,12 +316,12 @@ def _overlay_specialists(review: Round, live: dict[str, dict[str, Any]], page: d
 
 def _visible_rounds(records: RetryRecords, stream: str, cards: Iterable[Mapping[str, Any]]) -> Iterable[Iterable[Round]]:
     """A lost reviewer is still owed. A closed Change retires the round, and so does an archive until a Card is brought back."""
+    from ..ledger.changes import standing_closes
     from ..ledger.closures import archived, closure_rows
     events = list((records.handoffs or {}).get(stream, ()))
     if archived(events) and all(c["status"] == "archived" for c in cards):
         return
-    closed = {(r["repo_slug"].lower(), r["evidence"]["change_id"]) for r in closure_rows([events])
-              if r["evidence"].get("change_closed")}
+    closed = {(r["repo_slug"].lower(), r["evidence"]["change_id"]) for r in standing_closes(events, closure_rows([events]))}
     for history in (records.rounds or {}).get(stream, {}).values():
         yield [r for r in history if (r.opened.data["repo"].lower(), r.opened.data["pr_number"]) not in closed]
 

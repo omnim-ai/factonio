@@ -49,9 +49,32 @@ def checked_streams() -> set[str]:
             if any(e.type == "observation.recorded" and e.data.get("kind") == "checks" for e in events)}
 
 
-def all_runs() -> list[ledger.Event]:
-    return sorted((e for events in ledger.histories("observation.recorded").values() for e in runs(events)),
-                  key=lambda e: e.seq)
+def names_change(events: Iterable[ledger.Event], repo: str, changes: Iterable[int | str], heads: Iterable[str]) -> bool:
+    """Whether this Workstream built, reviewed or checked one of ``changes`` of ``repo``, or any commit of ``heads``."""
+    wanted, commits, repos = list(changes), {h.lower() for h in heads}, dict[str | None, Any]()
+    for event in events:
+        data = event.data
+        said = data["receipt"] if isinstance(data.get("receipt"), dict) else data
+        where = repos[event.id] = said.get("repo") or repos.get(event.cause)
+        if commits & {str(d.get(k)).lower() for d in (data, said) for k in ("head", "head_sha")}:
+            return True
+        if (not where or str(where).lower() == repo.lower()) and any(
+                type(said.get(k)) is type(c) and said[k] == c for k in ("pr_number", "change_id", "branch") for c in wanted):
+            return True
+    return False
+
+
+def all_runs(needed: Callable[[list[ledger.Event]], bool] = lambda _: True) -> list[ledger.Event]:
+    """The runs of every Workstream. One that is damaged is left out when its Workstream is not ``needed``: damage stops only
+    who depends on it."""
+    found = []
+    for events in ledger.histories("observation.recorded").values():
+        try:
+            found += runs(events)
+        except ledger.LedgerUnavailable:
+            if needed(events):
+                raise
+    return sorted(found, key=lambda e: e.seq)
 
 
 def latest(events: Iterable[ledger.Event], repo: str, change: int | str, head: str, *, base: str | None = None,

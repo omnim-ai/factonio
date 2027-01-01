@@ -17,25 +17,21 @@ from ..foundation.store_kanban import WORKSTREAM_SELECT, query_workstream_cards,
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, barrier_text, hidden_names
 from ..ledger.builds import builds
-from ..ledger.observations import handoff, observations
+from ..ledger.observations import design_assignments, handoff, observations
 from ..ledger.questions import questions
 from ..verification.decision_host import terms_digest
-from ..verification.panel_parts.stamps import card_header_block, classify_phase
 from ..verification.plan_review import (
-    AUTO, CANDIDATE, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, define_kind, design_key, due_design,
-    linked_design, newest_completed, stamped_version,
+    AUTO, CANDIDATE, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, due_design,
+    linked_design, newest_completed,
 )
-from ..verification.review_correction import assessment_stamps
 from .guards import restricted_scenario_names
 from .plan_checkpoint import ApprovedPlan, PlanApprovalRequired, admission_refusal, approved_plan
 
 DESIGN_LINE = "- Approved Design directory: `"
 
 
-def _assignment(row: dict[str, Any]) -> DesignFacts:
-    header = card_header_block(row["body"])
-    role, arena = define_kind(header, "")
-    return DesignFacts(row["id"], row["status"], role, arena, (), stamped_version(header), False, design_key(header))
+def _assignment(asked: dict[str, Any], status: str, version: str = "") -> DesignFacts:
+    return DesignFacts(asked["card_id"], status, asked["role"], asked["arena"], (), asked["version"], asked["version"] == version, asked["key"])
 
 
 def _directory(stream: str, key: str | None) -> Path:
@@ -81,15 +77,13 @@ def _files(stream: str, design: DesignFacts) -> dict[str, Any]:
 
 def record_design(card_id: str, run_id: int) -> None:
     row = read_task_row(resolve_kanban_db_path(), card_id,
-                        f"rowid AS seq, created_at, id, status, body, current_run_id, {WORKSTREAM_SELECT}")
-    if not row or not (stream := row["workstream"]) or not run_id or row["current_run_id"] != run_id:
+                        f"rowid AS seq, created_at, id, status, current_run_id, {WORKSTREAM_SELECT}")
+    asked = design_assignments(ledger.read(row["workstream"])).get(card_id) if row and row["workstream"] else None
+    if not row or not asked or not run_id or row["current_run_id"] != run_id:
         raise ValueError("Only the assigned worker can hand over this Design.")
-    design = _assignment(row)
-    repository, _, unit = assessment_stamps(row["body"])
-    if not repository or design.kind != CANDIDATE and design.version and not design.key:
-        raise ValueError("The Design needs a Repository and its assigned output directory.")
+    stream, design = row["workstream"], _assignment(asked, row["status"])
     data = dict(kind="design", card_id=card_id, run_id=run_id, seq=row["seq"], created_at=row["created_at"],
-                repository=repository, unit=unit, version=design.version, key=design.key, role=design.kind, arena=design.arena_id)
+                repository=asked["repository"], unit=None, version=design.version, key=design.key, role=design.kind, arena=design.arena_id)
     if design.kind != CANDIDATE:
         data.update(_files(stream, design))
     ledger.append(stream, lambda events: handoff(events, data, closed=row["status"] in INACTIVE_CARD_STATUSES))
@@ -102,11 +96,10 @@ def _designs(events: list[ledger.Event], version: str = "", pending: list[dict[s
         result = DesignFacts(d["card_id"], "done", d["role"], d["arena"], ((d["run_id"], "completed"),),
                              d["version"], d["version"] == version, d["key"])
         ordered[result.card_id] = (d["created_at"], d["seq"], event.seq, result)
+    assigned = design_assignments(events)
     for row in pending or ():
-        if row["id"] in ordered or row["status"] in INACTIVE_CARD_STATUSES or classify_phase(row) != "design":
-            continue
-        assignment = _assignment(row)
-        ordered[row["id"]] = (row["created_at"], row["seq"], len(events) + 1, replace(assignment, follows_define=assignment.version == version))
+        if row["id"] in assigned and row["id"] not in ordered and row["status"] not in INACTIVE_CARD_STATUSES:
+            ordered[row["id"]] = (row["created_at"], row["seq"], len(events) + 1, _assignment(assigned[row["id"]], row["status"], version))
     return [entry[-1] for entry in sorted(ordered.values(), key=lambda entry: entry[:3])]
 
 
@@ -200,12 +193,8 @@ def design_files(workstream: str, board: Optional[str]) -> Optional[Path]:
 
 
 def replayed_design_dir(workstream: str, board: Optional[str], card_id: str) -> Path:
-    for design in _designs(ledger.read(workstream)):
-        if design.card_id == card_id:
-            return _directory(workstream, design.key)
-    row = read_task_row(resolve_kanban_db_path(board), card_id, "id, body, status")
-    key = _assignment(row).key if row else None
-    return _directory(workstream, key) if key else design_dir_path(workstream)
+    asked = design_assignments(ledger.read(workstream)).get(card_id)
+    return _directory(workstream, asked["key"]) if asked and asked["key"] else design_dir_path(workstream)
 
 
 def design_for_verify(repo: Mapping[str, Any], workstream: str, board: Optional[str],

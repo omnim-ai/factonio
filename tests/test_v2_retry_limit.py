@@ -590,7 +590,7 @@ class TestImplicitUnitAndScrub(_Case):
             self.assertEqual(len(assessment["inventory"]), 12)
             self.assertTrue(assessment["text_truncated"])
             self.assertNotIn("holdout", json.dumps(assessment))
-            self.assertEqual(assessment["inventory"][2]["fix"], "<script>alert(1)<[withheld: secret or unsafe reference]")
+            self.assertEqual(assessment["inventory"][2]["fix"], "<script>alert(1)</script>")
             self.assertIn("13 violations", self.api.unit()["retry_limit"]["sentence"])
 
 
@@ -1119,18 +1119,26 @@ class TestSidebarRetryWrite(_Case):
             "Retry limit": lambda: update_repo(REPO, actor="human", max_retries=2),
         }
 
+    # What happened to finished Cards, or is only written on them. It decides nothing.
+    ONLY_ON_CARDS = {"assessment rerun", "option evidence", "assessment running again", "mode",
+                     "delivered head", "other Change", "target no longer provable", "recorded round"}
+
+    def test_what_happened_to_finished_cards_refuses_no_answer(self):
+        for name in self.ONLY_ON_CARDS:
+            with self.subTest(name), self.home():
+                cid = self.ready()
+                body = _pins(self.api.offers()["different_approach"])
+                self.changes(cid)[name]()
+                self.assertEqual(self.api.post(body).status_code, 201)
+                self.assertEqual(_events("decision.made")[0].cause, body["question"])
+
     def test_conflict_when_any_reviewed_fact_was_replaced_before_the_request(self):
-        for name in self.changes(""):
+        for name in self.changes("").keys() - self.ONLY_ON_CARDS:
             with self.subTest(name), self.home():
                 cid = self.ready()
                 body = _pins(self.api.offers()["different_approach"])
                 self.changes(cid)[name]()
                 before = ledger.read(WS)
-                if name in {"assessment rerun", "option evidence", "assessment running again", "mode",
-                            "delivered head", "other Change", "target no longer provable", "recorded round"}:
-                    self.assertEqual(self.api.post(body).status_code, 201)
-                    self.assertEqual(_events("decision.made")[0].cause, body["question"])
-                    continue
                 self.refused(body)
                 if name == "Specification":
                     self.assertEqual(ledger.read(WS), before)
@@ -1162,9 +1170,7 @@ class TestSidebarRetryWrite(_Case):
             with self.subTest(name), self.home():
                 cid = self.ready()
                 body = _pins(self.api.offers()["different_approach"])
-                if name in {"assessment rerun", "option evidence", "assessment running again", "mode",
-                            "delivered head", "other Change", "target no longer provable", "recorded round",
-                            "newer Build", "check running", "newer Verdict"}:
+                if name in self.ONLY_ON_CARDS | {"newer Build", "check running", "newer Verdict"}:
                     prepare, change = decisions._prepare_answer, self.changes(cid)[name]
 
                     def intervene(*args: Any, original: Any = prepare, edit: Any = change) -> Any:

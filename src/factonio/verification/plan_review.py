@@ -2,7 +2,7 @@
 
 Design stays its own decision (`due_design`): a Build of an approved plan whose Design is due also needs the newest
 Design Card, made for exactly this version, completed and, under Design approval ``ask``, approved on that Card. Its
-content is only what lies in that Card's own directory, named by a key in its header (`design_key`).
+content is only what lies in that Card's own directory. Version and directory are those it was given (`design_assigned`).
 
 A ``request-changes`` choice closes its version to approval for good. Its delivery is one Define Card stamped with the
 decision (`revision_stamp`), due until a newer plan is requested, whatever the approval setting says by then.
@@ -20,7 +20,6 @@ from ..foundation.vocabulary import (
     INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, barrier_text, is_utf8_text,
 )
 from .decision_host import Terms, terms_digest
-from .panel_parts.stamps import ARENA_TAG_RE
 
 NOT_READY = "not_ready"
 AWAITING, HELD, APPROVED, AUTO = "awaiting", "held", "approved", "auto"
@@ -29,13 +28,9 @@ ASK = "ask"
 APPROVE, HOLD, REQUEST_CHANGES = "approve_plan", "hold_plan", "change_plan"
 FEEDBACK_MAX_CHARS = 4000
 SPEC_NAME, ACCEPTANCE_NAME = "spec.md", "acceptance.md"
-DEFINE, SYNTHESIS, CANDIDATE, INVESTIGATION = "define", "synthesis", "candidate", "investigation"
+DEFINE, SYNTHESIS, CANDIDATE = "define", "synthesis", "candidate"
 _SETTLED = ("done", "archived")
 DESIGNS_DIR = "designs"
-_DESIGN_KEY_RE = re.compile(
-    rf"^- (?:Design output|Canonical design output|Approved Design) directory: `[^`\n]*/{DESIGNS_DIR}/([0-9a-f]{{12}})`",
-    re.MULTILINE)
-_PLAN_LINE_RE = re.compile(r"^- Approved plan: version `([0-9a-f]{64})`", re.MULTILINE)
 
 
 class PlanRefused(Exception):
@@ -70,9 +65,9 @@ class DefineFacts:
 class DesignFacts(DefineFacts):
     """One Design-phase Card of the Workstream; its ``kind`` is `CANDIDATE` for an Arena candidate."""
 
-    version: Optional[str]  # the approved plan its header names (`plan_line`)
+    version: Optional[str]  # the approved plan it was made for
     follows_define: bool  # created after the Define Card that produced the current plan
-    key: Optional[str]  # its own directory (`design_key`); None: it was given the shared one
+    key: Optional[str]  # its own directory; None: it was given the shared one
 
     @property
     def withdrawn(self) -> bool:
@@ -168,15 +163,6 @@ class Plan:
         if self.acceptance_for is None or (unit is None and len(self.units) != 1):
             raise ValueError("Name the Unit to review in this plan.")
         return self.acceptance_for(self.units[0] if unit is None else unit)
-
-
-def define_kind(header: str, mode: str) -> tuple[str, Optional[str]]:
-    """``(kind, arena id)`` of a Define Card from its trusted ``header`` and Workstream mode. An Arena Card that is no
-    candidate reads as a synthesis, which must then prove its origin."""
-    arena = ARENA_TAG_RE.search(header)
-    if arena is not None:
-        return CANDIDATE if arena.group(2) == "candidate" else SYNTHESIS, arena.group(1)
-    return INVESTIGATION if mode == "investigate" else DEFINE, None
 
 
 def _unjudged_arena(newer: Sequence[DefineFacts]) -> bool:
@@ -281,17 +267,6 @@ def plan_line(version: str, decision_id: str) -> str:
     if not decision_id:
         return f"- Approved plan: version `{version}`, automatic plan approval\n"
     return f"- Approved plan: version `{version}`, owner decision `{decision_id}`\n"
-
-
-def stamped_version(header: str) -> Optional[str]:
-    match = _PLAN_LINE_RE.search(header)
-    return match.group(1) if match else None
-
-
-def design_key(header: str) -> Optional[str]:
-    """The key of the one Design Card's directory a Design Card's ``header`` writes to, or a Build Card's links."""
-    match = _DESIGN_KEY_RE.search(header)
-    return match.group(1) if match else None
 
 
 def _decision_wait(card_id: str, choice: Optional[str], approval: str) -> Optional[str]:

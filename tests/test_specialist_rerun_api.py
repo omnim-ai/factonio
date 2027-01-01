@@ -297,7 +297,7 @@ class TestOffer(_Case):
             from factonio.ledger import checks
             rid = fx.row["evidence"]["mechanical_verify_decision_id"]
             available = checks.all_runs
-            self.enterContext(mock.patch.object(checks, "all_runs", side_effect=lambda: [e for e in available() if e.id != rid]))
+            self.enterContext(mock.patch.object(checks, "all_runs", side_effect=lambda *_: [e for e in available() if e.id != rid]))
 
         def build(status: str) -> Any:
             def run(_: rr.Fx) -> None:

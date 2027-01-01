@@ -21,9 +21,11 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
     state_unknown_boundary,
 )
+from ..ledger.observations import assign_design
 from ..summaries import enqueue_best_effort
 from ..trail import record_transition
 from ..foundation.validators import validate_workstream_slug
+from ..verification.plan_review import DEFINE
 from .common import facade, phase_model_kwargs, strict_flag
 from .guards import guard_closed_workstream
 from .plan_checkpoint import admit_design, admit_replay, create_admitted_task
@@ -177,6 +179,8 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
             session_id=effective_session_id,
             board=board,
             completion_contract="local-only",
+            fence=assign_design(workstream, full_repo, DEFINE, version=admitted.version if admitted else None,
+                                key=design_dir.name if admitted else None),
         )
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
 

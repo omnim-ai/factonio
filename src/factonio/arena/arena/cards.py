@@ -10,6 +10,8 @@ from ...foundation.worker_execution import definition_command
 from ...foundation.host_bindings import AdmittedDesign
 from ...foundation.store_kanban import auto_subscribe_task, create_workstream_task
 from ...foundation.validators import SLUG_RE, stamp_token
+from ...ledger.observations import assign_design
+from ...verification.plan_review import SYNTHESIS
 
 
 _SLOT_SAFE_RE = SLUG_RE
@@ -231,6 +233,8 @@ def create_judge_card(
         session_id=session_id,
         board=board,
         completion_contract="local-only",
+        fence=assign_design(workstream, str(repo["repo"]), SYNTHESIS, version=admitted.version if admitted else None,
+                            key=admitted.design_dir.name if admitted else None, arena=arena_id) if target == "design" else None,
     )
 
 

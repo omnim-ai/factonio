@@ -564,7 +564,7 @@ def archive_workstream(
 ) -> dict[str, Any]:
     """Archive every non-archived Factonio card of ``workstream`` (fail closed on any ``running`` card).
 
-    ``not_found`` when ``kanban.db`` is absent (never created) or holds no Factonio card for ``workstream``;
+    ``not_found`` when ``kanban.db`` is absent (never created) or nothing was ever accepted as ``workstream`` and it has no card;
     ``db_error`` when it is unreadable or corrupt. Cards on a board the Workstream does not live on are refused
     (``blocked_by: other_board``) before any effect, as are Cards whose board the Trail cannot tell (``db_error``,
     ``blocked_by: state_unknown``). Idempotent ``already_archived`` when nothing is left.
@@ -581,30 +581,28 @@ def archive_workstream(
     res["workstream"] = clean_workstream
     path = _db_path(db_path, board)
     try:
-        cards = _read_worker_cards(path, workstream=clean_workstream)
+        cards, history = _read_worker_cards(path, workstream=clean_workstream), ledger.read(clean_workstream)
     except _DB_ERRORS as exc:
         return {**res, "db_error": True, "error": f"kanban.db is unreadable: {exc}"}
+    except ledger.LedgerUnavailable as exc:
+        return _unconfirmed(res, exc)
     plan = plan_workstream_archive(clean_workstream, cards or [])
-    if cards is None or plan["not_found"]:
+    if cards is None or plan["not_found"] and not governing_plan(history).origin:  # accepted work is listed even without a Card
         return {**res, "not_found": True, "error": f"No Factonio cards found for workstream {clean_workstream!r}"}
     path = Path(os.path.realpath(path))  # the file checked here is the one archived and swept below
     refusal = _board_refusal(clean_workstream, str(path))
     if refusal:
         return {**res, **refusal}
-    try:
-        history = ledger.read(clean_workstream)
-        targets = closures.targets(history)
-        live = {c["id"] for c in cards or () if _is_live_worker_card(c)}
-        res["pr_numbers"] = sorted({t["number"] for t in targets if t["number"] and t["id"] in live})
-        repos = sorted({t["repo"] for t in targets if t["repo"]})
-        res["repo"] = _workstream_repo(clean_workstream, clean_repo, repos)
-    except ledger.LedgerUnavailable as exc:
-        return _unconfirmed(res, exc)
+
     def sweep(done: Mapping[str, Any]) -> WorktreeCleanup:
-        return _archive_cleanup(done, cards or [], path, board)
+        return _archive_cleanup(done, cards, path, board)
 
     try:
-        if plan["already_archived"] and closures.archived(history):
+        targets = closures.targets(history)
+        live = {c["id"] for c in cards if _is_live_worker_card(c)}
+        res["pr_numbers"] = sorted({t["number"] for t in targets if t["number"] and t["id"] in live})
+        res["repo"] = _workstream_repo(clean_workstream, clean_repo, sorted({t["repo"] for t in targets if t["repo"]}))
+        if (plan["already_archived"] or plan["not_found"]) and closures.archived(history):
             return _archive_planned(res, path, sweep)
         action = _begin(res, clean_actor, "archive_workstream")
         if plan["refused"]:

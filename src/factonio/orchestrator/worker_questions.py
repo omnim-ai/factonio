@@ -13,7 +13,6 @@ from ..ledger.questions import questions
 from ..projections import intervention_reads, interventions
 from ..projections.guarded_resume import SavedWait, terms_digest
 from ..trail.store import query_trail_ro, resolve_db_path
-from ..verification.review_correction import assessment_stamps
 from . import guarded_resume as guard
 from .common import facade
 
@@ -28,8 +27,8 @@ def worker_terms(f: dict[str, Any]) -> dict[str, Any]:
 
 
 def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | None = None) -> dict[str, Any] | None:
-    task = conn.execute(f"SELECT status, body, {WORKSTREAM_SELECT} FROM tasks WHERE id=?", (card,)).fetchone()
-    if not task or task[0] != "blocked" or task[2] != stream:
+    task = conn.execute(f"SELECT status, {WORKSTREAM_SELECT} FROM tasks WHERE id=?", (card,)).fetchone()
+    if not task or task[0] != "blocked" or task[1] != stream:
         return None
     event = intervention_reads.current_block(conn, card)
     if not event or event["kind"] != "blocked" or event["payload"].get("kind") != "needs_input":
@@ -40,7 +39,7 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
     if not row or row["decision"] != interventions.REQUEST_DECISION:
         return None
     request, _ = interventions.validate_request(row["evidence"])
-    repository, unit = _worker_scope(stream, card, task[1])
+    repository, unit = _worker_scope(stream, card)
     repo = facade().get_repo(repository) if repository else None
     if not request or not repo:
         raise StateUnknown("Cannot read the worker's request or Repository.", stream)
@@ -55,7 +54,7 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
                 **{k: brief[k] for k in ("headline", "why", "options", "recommendation")})
 
 
-def _worker_scope(stream: str, card: str, instructions: str) -> tuple[str | None, str | None]:
+def _worker_scope(stream: str, card: str) -> tuple[str | None, str | None]:
     from .. import ledger
     from ..ledger.builds import builds
     from ..ledger.observations import assessment_assignments
@@ -74,9 +73,7 @@ def _worker_scope(stream: str, card: str, instructions: str) -> tuple[str | None
     plan = governing_plan(events)
     if plan.card_id == card and plan.origin and plan.request:
         return plan.origin.data["repository"], plan.request.data.get("unit")
-    # A worker may ask before its assignment has a start event (Design, for example).
-    repository, _, assigned_unit = assessment_stamps(instructions)
-    return repository, assigned_unit
+    return (plan.origin.data["repository"], None) if plan.origin else (None, None)
 
 
 def worker_facts(stream: str, card: str, mark: list[Any] | None = None) -> dict[str, Any] | None:

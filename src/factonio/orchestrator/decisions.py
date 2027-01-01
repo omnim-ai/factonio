@@ -133,7 +133,7 @@ def _withdraw(q: Question, reason: str) -> list[New]:
 
 def _repair_duplicate(q: Question, facts: dict[str, Any], previous: list[Question]) -> list[New]:
     old = q.asked.data["facts"]
-    same_handoff = all(old.get(k) == facts.get(k) for k in ("card_id", "run_id", "block"))
+    same_handoff = all(old.get(k) == facts.get(k) for k in ("card_id", "run_id", "block", "lost"))
     if q.asked.data["kind"] == "worker_question":
         same_handoff = same_handoff and old["request_id"] == facts["request_id"]
     if q.asked.data["kind"] == "merge_only":

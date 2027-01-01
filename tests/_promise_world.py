@@ -570,10 +570,10 @@ class Work:
     def reviewers(self) -> list[str]:
         return [role for role in self.roles() if role.startswith("verify")]
 
-    def assess(self, outcome: str = "different_approach", *, listed: bool = True) -> dict[str, Any]:
+    def assess(self, outcome: str = "different_approach", *, listed: bool = True, fix: str = "Set it to 2.") -> dict[str, Any]:
         """The assessor of a Unit at its repair limit hands off, with everything that is still wrong ``listed`` or not."""
         card = self.ready("assess")
-        left = [{"finding_ids": [i], "location": "app.py:1", "violation": "VALUE is wrong", "fix": "Set it to 2."}
+        left = [{"finding_ids": [i], "location": "app.py:1", "violation": "VALUE is wrong", "fix": fix}
                 for i in dict.fromkeys(re.findall(r"\bt_[0-9a-f]+#\d+", card.body))]
         return self.w.work(card.id, metadata={"outcome": outcome, "why": "It is computed.", "recommendation": "Compute it.",
                                               **({"inventory": left} if listed else {})})

@@ -10,10 +10,11 @@ from ..foundation.store_kanban import WORKSTREAM_SELECT, read_task_row, resolve_
 from ..foundation.vocabulary import StateUnknown
 from ..ledger.questions import Conflict, questions
 from ..ledger.store import asked_handoffs
-from ..ledger.plans import amendment_request, governing_plan
+from ..ledger.plans import START_LOST, amendment_request, governing_plan
 from ..verification.retry_assessment import DIGEST_REASONS
 from ..ledger.observations import observations
 from . import RepairChanged, command_questions, decisions, repair_facts, review_facts, review_stamp
+from .lost_starts import lost_starts, unreported_starts
 from . import missed_reviews, sync_reviews
 from .driver import handoff_candidates, starting_session
 
@@ -114,11 +115,28 @@ def _missed_handoffs(current: _Stamps) -> None:
             handoff_question(task_id=card)
     for stream, history in ledger.histories("observation.recorded").items():
         try:
+            history = _with_lost_starts(stream, history)
             reported = observations(history, "design") + observations(history, "assessment")
         except ledger.LedgerUnavailable as exc:  # a damaged record stops its own Workstream only
             logging.getLogger(__name__).warning("Cannot check %s: %s", stream, exc)
         else:
-            _missed_results(stream, reported, asked, current)
+            again = {e.data["card_id"] for e in reported if e.data["kind"] == "assessment" and lost_starts(history, e.data["card_id"])}
+            _missed_results(stream, reported, {a for a in asked if a[1] not in again}, current)
+
+
+def _with_lost_starts(stream: str, history: list[ledger.Event]) -> list[ledger.Event]:
+    """Write down which Cards the owner's answers started are deleted. The board is read after the record that names them."""
+    from ..foundation.store_kanban import open_board_ro
+
+    if not (waiting := unreported_starts(history)):
+        return history
+    with open_board_ro() as conn:
+        gone = [c for c in waiting if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (c,)).fetchone()]
+    if not gone:
+        return history
+    ledger.append(stream, lambda events: [ledger.New("observation.recorded", "system", {"kind": START_LOST, "card_id": card}, cause=action)
+                                          for card, action in unreported_starts(events).items() if card in gone])
+    return ledger.read(stream)
 
 
 def _missed_results(stream: str, reported: list[ledger.Event], asked: set[tuple[str, str, int | None, int | None]],

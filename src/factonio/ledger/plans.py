@@ -86,9 +86,13 @@ def amendment_request(events: Sequence[Event], card_id: str) -> Event | None:
     return matches[0] if matches else None
 
 
+START_LOST = "start_lost"  # the Card an answer of the owner started was deleted before it handed anything over
+
+
 def governing_plan(events: Sequence[Event]) -> PlanRecord:
     origin = request = submission = adoption = returned = None
     card_id = None
+    earlier: tuple[Event | None, Any, Event | None, Event | None, Event | None] = (None, None, None, None, None)
     by_id = {}
     for event in events:
         by_id[event.id] = event
@@ -99,6 +103,7 @@ def governing_plan(events: Sequence[Event]) -> PlanRecord:
             card_id = data["result"]["build_card_id"] if direct else data.get("card_id")
             submission = adoption = returned = None
         elif event.type == "action.requested" and (data["kind"] in ("plan", "amendment") or data.get("requests_plan")):
+            earlier = request, card_id, submission, adoption, returned
             returned = (submission or returned) if data["kind"] == "plan" else None
             request = event
             card_id = submission = adoption = None
@@ -106,6 +111,8 @@ def governing_plan(events: Sequence[Event]) -> PlanRecord:
             if event.type == "action.settled" and data["outcome"] == "done":
                 card_id = data["result"]["card_id"]
                 returned = None
+            elif event.type == "observation.recorded" and data["kind"] == START_LOST and not submission:
+                request, card_id, submission, adoption, returned = earlier  # nobody will write that plan: the one before still holds
             elif event.type == "observation.recorded" and data["kind"] == "arena_judge":
                 card_id = data["card_id"]
             elif event.type == "plan.submitted" and event.actor == "worker" and card_id and data["card_id"] == card_id:

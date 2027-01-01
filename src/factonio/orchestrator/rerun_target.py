@@ -119,7 +119,7 @@ def governing_receipt(repo: Row, binding: Row) -> dict[str, Any]:
     """The round's own Mechanical Verification receipt as the gate its Cards render, still valid for its exact target;
     ``ValueError`` otherwise. A newer receipt is never used in its place."""
     did, target = binding["mechanical_verify_decision_id"], binding["target"]
-    row = next((checks.summary(e) for e in checks.all_runs() if e.id == did), None)
+    row = next((checks.summary(e) for e in checks.all_runs(lambda _: False) if e.id == did), None)
     if (problem := receipt_problem(did, row, binding)) is not None or row is None:
         raise ValueError(problem)
     mode, raw = "local" if "branch" in target else "pr", row["evidence"]

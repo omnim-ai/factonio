@@ -58,6 +58,48 @@ class TestADesign(ChoiceCase):
                     self.assertTrue(when == "after it" or self.approved(w, j), "it is asked again")
                     self.assertTrue(j.spawn_build(unit="value")["ok"])
 
+    def test_what_is_written_on_its_card_neither_frees_a_build_nor_moves_the_design(self) -> None:
+        """Build waits for an unfinished Design, whatever its plan says about screens and whatever somebody writes on the Card."""
+        for ui in (False, True):
+            for body in ("Nothing.", None):
+                with self.subTest(ui=ui, body=body):
+                    w, j = self.planned(plans="auto", has_ui=ui)
+                    card, folder = j.start_design()
+                    refused = j.spawn_build(unit="value")
+                    if body:
+                        _host(lambda kb, conn, c=card, b=body: (conn.execute("UPDATE tasks SET body=?, title='Mine' WHERE id=?", (b, c)),
+                                                                conn.commit()))
+                    self.assertEqual(j.spawn_build(unit="value"), refused)
+                    self.assertIn("has not completed", refused["error"])
+                    self.assertTrue(j.hand_over_design(card, folder)["ok"])
+                    self.assertTrue(self.approved(w, j))
+                    self.assertTrue(j.spawn_build(unit="value")["ok"])
+                    self.assertIn(str(folder), j.cards("build")[-1].body)
+
+    def test_a_card_nobody_ordered_is_no_design(self) -> None:
+        w, j = self.planned(plans="auto")
+        _host(lambda kb, conn: kb.create_task(conn, title="[design] Mine", tenant=j.id, assignee="factonio", skills=["factonio:design"],
+                                              body=f"- Repository: `{w.name}`\n"))
+        self.assertTrue(j.spawn_build(unit="value")["ok"])
+
+    def test_a_damaged_assignment_holds_its_own_build_only(self) -> None:
+        for damage in ("by a worker", "a second time", "not complete"):
+            with self.subTest(damage=damage):
+                w, j, card, folder = self.drawn()
+                self.assertTrue(j.hand_over_design(card, folder)["ok"])
+                self.assertTrue(self.approved(w, j))
+                k = w.start(mode="quick", title="Elsewhere")
+                [asked] = [e.data for e in ledger.read(j.id) if e.data.get("kind") == "design_assigned"]
+                wrong = {"by a worker": {**asked, "card_id": "t_0"}, "a second time": asked, "not complete": {"kind": "design_assigned", "card_id": "t_0"}}
+                actor = "worker" if damage == "by a worker" else "system"
+                ledger.append(j.id, lambda _, a=actor, d=wrong[damage]: [ledger.New("observation.recorded", a, d)])
+                refused = j.spawn_build(unit="value")
+                self.assertFalse(refused.get("ok"))
+                self.assertIn("what the designer was asked", refused["error"])
+                self.assertTrue(k.build()["ok"])
+                w.tick()
+                self.assertEqual(w.api("GET", "/v2/workstreams")[0], 200)
+
     def test_one_for_work_without_a_plan_is_shown_to_the_owner_too(self) -> None:
         """`design_approval` is `ask` unless the owner says otherwise. The question holds nothing up and ends with the work."""
         for answer, starts in ((None, 0), ("approve", 0), ("send back", 1)):

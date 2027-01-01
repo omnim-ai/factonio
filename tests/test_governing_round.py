@@ -200,7 +200,7 @@ class TestIsolation(_Landing):
         self._refused("Unit two of Workstream ws-a", "ws-a", ours[0])
         self._refused(f"missing a done explicit pass for {', '.join(theirs.values())}", "ws-a", theirs["code"])
 
-    def test_isolation_specialists_of_another_unit_neither_clear_nor_block(self):
+    def test_a_rejection_of_the_same_change_by_another_workstream_blocks_both(self):
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)

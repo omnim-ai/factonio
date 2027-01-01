@@ -32,14 +32,14 @@ from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, StateUnknown
 from .. import ledger
 from ..ledger import checks, closures
 from ..ledger.builds import Attempt, builds
+from ..ledger.changes import standing_closes
 from ..trail.pause import require_writable
 from ..trail.store import store_errors
+from ..verification.review_record import assigned_check
 from ..verification.pause import (
     HOLD_RELEASED_RESULT,
     NO_LONGER_DUE,
     RESUMING_RESULT,
-    VERIFY_CARD_PHASES,
-    card_phase,
     counted,
     incomplete_result,
     missing_reviewers,
@@ -48,6 +48,7 @@ from ..verification.pause import (
     round_ids_of,
     unknown_result,
 )
+from .change_looks import look
 from .common import facade
 from .pause import (
     block_reason, board_errors, board_lock,
@@ -58,7 +59,6 @@ from .pause import (
     open_holds,
     pause_holds,
     read_state,
-    recorded_target,
     released_hold_pauses,
     row_board,
     started_cards,
@@ -172,7 +172,7 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
         repo = repo_slug(workstream)
         events = ledger.read(workstream)
         facts["completed"], facts["rounds"] = _rounds(events, repo, facts["here"])
-        facts.update(landed=[*landed_changes(repo), *closed_changes(repo, closures.receipts())],
+        facts.update(landed=[*landed_changes(repo), *closed_changes(repo, standing_closes(events, closures.receipts()))],
                      published=published_changes(workstream, repo),
                      restacks=sent_restacks(repo), mv_results=_mv_results(events, repo))
         facts["builds"] = _builds(events, repo, facts)
@@ -359,6 +359,8 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "owner",
         return refusal
     with board_errors(workstream), resume_lock(board, workstream):
         require_writable(workstream)  # every branch, before any read: a Trail that takes no write is unknown
+        if unread := look(workstream, lambda state: state == "closed"):  # reopened since, it needs its review after all
+            raise CardStateUnknown(unread.strip(), workstream)
         return _resume(workstream, clean_why, actor, board)
 
 
@@ -468,6 +470,7 @@ def _reconcile(conn: sqlite3.Connection, workstream: str, pause_id: str, plan: M
         return ["The pause hold Card is missing; run resume again"], False
     held = {str(c) for h in holds for c in kanban_db.child_ids(conn, h)}
     due, failed = {str(s["card_id"]) for s in plan["start"]}, set(map(str, plan["failed"]))
+    events = ledger.read(workstream)
     missing: list[str] = []
     store = False
     for item in first["start"]:
@@ -480,15 +483,15 @@ def _reconcile(conn: sqlite3.Connection, workstream: str, pause_id: str, plan: M
             store = store or bool(out.get("store"))
             continue
         for card in out["cards"]:
-            task = tasks.get(card)
-            stamped = recorded_target(task, []) if task is not None else {}
-            if task is None or task["status"] in ("done", "archived") or card_phase(task) not in VERIFY_CARD_PHASES:
+            task, asked = tasks.get(card), assigned_check(events, card)
+            head = asked[0].opened.data["head"] if asked else None
+            if task is None or task["status"] in ("done", "archived") or not asked:
                 missing.append(f"The fresh Card {card} for build {build} is "
                                f"{task['status'] if task else 'missing or archived'}")
             elif card not in held:
                 missing.append(f"The fresh Card {card} for build {build} is not under the pause hold Card")
-            elif stamped.get("head_sha") not in (None, str(item["head_sha"]).lower()):
-                missing.append(f"The fresh Card {card} for build {build} targets {stamped['head_sha']}, not the "
+            elif head != str(item["head_sha"]).lower():
+                missing.append(f"The fresh Card {card} for build {build} targets {head}, not the "
                                f"recorded head {item['head_sha']}")
     started = {str(s["card_id"]) for s in first["start"]}
     missing += [f"Verification for build {s['card_id']} became due while this resume ran" for s in plan["start"]

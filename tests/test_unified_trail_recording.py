@@ -18,7 +18,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._repo_fixtures import auto_policy_gate
+from tests._repo_fixtures import FakeGh as ForgeGh, _pr, auto_policy_gate
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -241,6 +241,37 @@ class TestPrGateParity(_Base):
             inspect_stack_gate(REPO, [])
         self.assertFalse(_tool("factonio_change_gate")({"repo": REPO, "stack_change_ids": "21"})["ok"])
         self.assertEqual(_gates(), [])
+
+
+class TestGateSightings(unittest.TestCase):
+    def test_what_ci_says_is_recorded_when_it_changes_and_moves_no_other_view(self):
+        from factonio import ledger
+        from factonio.repos.pr_gate import record_change_gate
+
+        def look(category, **checks):
+            record_change_gate("acme-sample", 1, dict(ok=True, head_sha="a" * 40, ready_to_merge=False, blockers=["CI"],
+                                                      blocker_category=category, checks=checks), workstream=None, card_id=None, actor="agent")
+
+        with isolated_hermes_home(stores=True):
+            ledger.append("ws-other", lambda _: [ledger.New("observation.recorded", "system", {"kind": "sighting"})])
+            before = ledger.view_anchors(["ws-other"])
+            look("ci_pending", passed=[], pending=["unit", "lint"])
+            look("ci_pending", passed=["lint"], pending=["unit"])
+            look("ci_failed", passed=["lint"], failed=["unit"])
+            look("ci_failed", passed=[], failed=["unit", "lint"])
+            look("review", passed=[], failed=["unit", "lint"])
+            self.assertEqual([(e.data["blocker_category"], e.data["checks_failed"]) for e in ledger.read("repo:acme-sample")],
+                             [("ci_pending", 0), ("ci_failed", 1), ("ci_failed", 2), ("review", 2)])
+            self.assertEqual(ledger.view_anchors(["ws-other"]), before)
+
+    def test_a_gate_that_cannot_be_recorded_is_still_read(self):
+        from factonio import ledger
+        from factonio.repos import inspect_pr_gate
+
+        with isolated_hermes_home(stores=True), mock.patch("factonio.repos._run_gh", ForgeGh(_pr())), \
+                mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("busy")), self.assertLogs(level="WARNING"):
+            gate = inspect_pr_gate("acme/sample", 12, record_trail=True)
+        self.assertTrue(gate["ready_to_merge"])
 
 
 class TestMergeParity(_Base):

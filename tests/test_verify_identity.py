@@ -411,12 +411,14 @@ class TestVerifyIdentityCachedUi(unittest.TestCase):
                 with self.subTest(rigor=shape["rigor"], cached=False, design=True):
                     from hermes_cli import kanban_db as kb
                     from hermes_cli.kanban_db_connect import connect_closing
+                    from factonio.ledger.observations import assign_design
                     from tests._repo_fixtures import seed_design
 
                     _write(run_data_dir(WS), "design/DESIGN.md", "# Design\n")
                     with connect_closing() as conn:
                         card = kb.create_task(conn, title="[design] Screen", assignee="factonio", tenant=WS,
                                               body=f"- Repository: `acme/svc`\n- Workstream: `{WS}`\n", skills=["factonio:design"])
+                    assign_design(WS, "acme/svc", "define", version=None, key=None)(None, card)
                     seed_design(card)
                     _complete(card, None)
                     omitted, ui, no_ui = self._rounds(shape, head, "ui-false", (None, True), (True, True), (False, False))

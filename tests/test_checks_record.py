@@ -14,6 +14,7 @@ from typing import Any
 from unittest import mock
 
 from factonio import ledger
+from factonio.orchestrator import command_questions
 from tests._promise_world import REVIEWERS, Work, World, world
 from tests.test_plan_record import WAYS, tamper
 from tests.test_promises import _harness
@@ -31,6 +32,9 @@ class ChecksCase(unittest.TestCase):
         self.assertTrue(j.spawn_build(unit="value")["ok"])
         self.assertTrue(j.build(value, opens_pr=w.forge is not None)["ok"])
         return w, j, count
+
+    def append(self, j: Work, run: dict[str, Any]) -> None:
+        ledger.append(j.id, lambda _: [ledger.New("observation.recorded", "system", run)])
 
     def runs(self, j: Work) -> list[tuple[Any, ...]]:
         return [(e.data["unit"], e.data["head"], e.data["result"]) for e in ledger.read(j.id)
@@ -94,6 +98,31 @@ class TestTheRecord(ChecksCase):
         ledger.append(j.id, lambda _: [ledger.New("observation.recorded", "system", bad)])
         k = w.start(mode="quick", title="Elsewhere")
         self.assertTrue(k.build(files={"k.py": "K = 1\n"})["ok"])
+
+    def test_a_damaged_run_elsewhere_stops_no_landing_and_no_question(self) -> None:
+        """It stops its own Workstream, and whoever lands the same change or the same commit."""
+        for settings in ({}, {"hosted": True, "publish_policy": "auto"}):
+            with self.subTest(hosted=bool(settings)):
+                w, j, _ = self.built(**settings)
+                j.review(unit="value")
+                k = w.start(mode="quick", title="Elsewhere")
+                bad = {"kind": "checks", "unit": None, "head": "b" * 40, "result": "maybe"}
+                self.append(k, bad)
+                with self.assertLogs(level="WARNING") as said:
+                    command_questions.recover()
+                self.assertIn(k.id, str(said.output))
+                self.assertTrue(j.land()["merged"])
+
+    def test_a_damaged_run_elsewhere_about_the_same_change_stops_it(self) -> None:
+        for about in ("change", "commit"):
+            with self.subTest(about=about):
+                w, j, _ = self.built(hosted=True, publish_policy="auto")
+                j.review(unit="value")
+                k = w.start(mode="quick", title="Elsewhere")
+                bad = {"kind": "checks", "unit": None, "head": j.head if about == "commit" else "b" * 40, "result": "maybe",
+                       "receipt": {"repo": w.name, "pr_number": j.change if about == "change" else 999}}
+                self.append(k, bad)
+                self.assertFalse(j.land().get("merged"))
 
     def test_the_old_trail_no_longer_holds_it(self) -> None:
         from factonio.trail.store import resolve_db_path

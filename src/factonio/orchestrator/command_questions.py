@@ -223,11 +223,16 @@ def stopped(row: dict[str, Any]) -> None:
 def recover() -> None:
     from ..ledger import checks
 
-    for events in ledger.histories("observation.recorded").values():
-        seen = {e.key for e in events}
-        for run in checks.runs(events):
-            if run.data["result"] == "fail" and "check:" + run.id not in seen:
-                stopped(checks.summary(run))
+    histories = ledger.histories(("observation.recorded", "decision.asked"))
+    seen = {e.key for events in histories.values() for e in events}  # a question about commands is in its Repository's own history
+    for stream, events in histories.items():
+        try:
+            failed = [run for run in checks.runs(events) if run.data["result"] == "fail" and "check:" + run.id not in seen]
+        except ledger.LedgerUnavailable as exc:  # it stops its own Workstream only
+            logging.getLogger(__name__).warning("Cannot check the stopped verifications of %s: %s", stream, exc)
+            continue
+        for run in failed:
+            stopped(checks.summary(run))
 
 
 def record(events: list[Event], q: Question | None, made: dict[str, Any], facts: dict[str, Any],

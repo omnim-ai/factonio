@@ -188,7 +188,7 @@ _RECEIPT_REF_KEYS = ("mechanical_verify_decision_id", "mechanical_verify_receipt
 
 def _receipt_problem(repo: str, targets: Sequence[Any], heads: Sequence[str], base: str | None,
                      refs: Sequence[str], stream: str, unit: str | None) -> str | None:
-    runs = checks.all_runs()
+    runs = checks.all_runs(lambda events: events[0].stream == stream or checks.names_change(events, repo, targets, heads))
     referenced = {event.id: event for event in runs if event.stream == stream and event.data["unit"] == unit}
 
     def passes(receipt: dict[str, Any], change: Any, head: str) -> bool:
@@ -264,7 +264,7 @@ def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any]
     if not valid_heads:
         return None
     try:
-        runs = checks.all_runs()
+        runs = checks.all_runs(lambda events: checks.names_change(events, full_repo, [change_id], valid_heads))
     except (LedgerUnavailable, ValueError):
         return f"the Mechanical Verification receipts at {valid_heads[0][:12]} could not be read"
     for head in valid_heads:

@@ -379,15 +379,6 @@ class TestPlanCore(DesktopPlanCases):
             self.assertNotIn("waits", auto)
             self.assertEqual(ask, auto + " New Design and Build work waits until the owner approves the revised plan.")
 
-    def test_the_kind_of_a_define_card(self) -> None:
-        def arena(role: str) -> str:
-            return f"- Arena: `ar_012345` (role=`{role}`, target=`define`, vendor=`openai`)"
-        for header, mode, expected in (("", "feature", (core.DEFINE, None)), ("", "investigate", (core.INVESTIGATION, None)),
-                                       (arena("candidate"), "feature", (core.CANDIDATE, "ar_012345")),
-                                       (arena("judge"), "investigate", (core.SYNTHESIS, "ar_012345"))):
-            with self.subTest(header=header, mode=mode):
-                self.assertEqual(core.define_kind(header, mode), expected)
-
     def test_each_state_names_its_own_next_step(self) -> None:
         def step(*choices: str, policy: str = "ask", period: Optional[str] = "p", chosen_in: str = "p") -> str:
             version = "1" * 64
@@ -533,17 +524,9 @@ class TestPlanCore(DesktopPlanCases):
                 self.assertEqual(found and found.card_id, expected)
         self.assertEqual(core.newest_completed([mine, newer, card("t_3", "running"), candidate]), newer)
         self.assertIsNone(core.newest_completed([candidate]))
-        for line in ("- Design output directory: `/r/w/designs/%s`", "- Canonical design output directory: `/r/w/designs/%s`",
-                     "- Approved Design directory: `/r/w/designs/%s` (binding)"):
-            self.assertEqual(core.design_key("# h\n" + line % key), key)
-        for line in ("- Design output directory: `/r/w/design`", "- Spec: `/r/designs/%s`" % key,
-                     "text - Design output directory: `/r/designs/%s`" % key, "- Design output directory: `/r/designs/%s/x`" % key):
-            self.assertIsNone(core.design_key(line), line)
         for invalid in (None, "false", 0):
             with self.assertRaisesRegex(ValueError, "has_ui"):
                 decode_definition(json.dumps(migration(has_ui=invalid)).encode())
-        self.assertEqual(core.stamped_version("# h\n" + core.plan_line("a" * 64, "d_1")), "a" * 64)
-        self.assertIsNone(core.stamped_version("text - Approved plan: version `" + "a" * 64 + "`"))
 
 
 class TestReview(unittest.TestCase):

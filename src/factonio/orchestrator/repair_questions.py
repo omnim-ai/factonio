@@ -32,6 +32,7 @@ from ..verification.decision_host import terms_digest
 from ..verification.merge_only import repair_cards
 from ..verification.promise_wait import RetryFacts, awaits_reply, retry_terms
 from ..verification.review_correction import ReviewTarget, RetryRoute, stack_parent_on
+from .lost_starts import lost_starts
 from .build import spawn_build_locked
 from .common import facade
 from .finding_retry import base_records, finding_facts
@@ -84,7 +85,8 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
     if not mode:
         raise StoreUnreadable("Cannot read the Workstream mode.")
     facts = finding_facts(stream, None, repo, unit, tasks, runs)
-    checked = RetryFacts(repo, stream, unit, repair_cards(facts.tasks, records.merge_only), runs, facts.rounds,
+    lost = lost_starts(events, card_id)
+    checked = RetryFacts(repo, stream, unit, repair_cards([t for t in facts.tasks if t["id"] not in lost], records.merge_only), runs, facts.rounds,
                          mechanical_receipts(stream), base_records(facts),
                          mode, (entry or {}).get("retries", 0), limit, spec)
     try:
@@ -108,7 +110,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
             "build": build["id"], "route": route._asdict(), "target": live._asdict(), "reviewed": review["reviewed_head_sha"],
             "why": stored_text(meta["why"], "worker"), "recommendation": stored_text(meta["recommendation"], "worker"),
             "recommended": meta["outcome"], "listed": not rules.retry_choice_failures(meta, ids, "complete_fix"),
-            "assessment": card["report_id"], "context": _digest([build["report_id"], facts.ledger, facts.rounds])}
+            "assessment": card["report_id"], "lost": lost, "context": _digest([build["report_id"], facts.ledger, facts.rounds])}
 
 
 def _promise(unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any],
@@ -207,6 +209,8 @@ def limit_terms(facts: dict[str, Any]) -> dict[str, Any]:
     limit = facts["max_retries"]
     budget = f"the Retry limit is {limit} Retries" if limit is not None else "there is no Retry limit"
     reason = f"Round {facts['round']} was rejected after {facts['retries_used']} Retries; {budget}."
+    if facts["lost"]:
+        reason += f" You answered this before, but Card {facts['lost'][-1]} was deleted before it handed anything over."
     if not facts["listed"]:
         reason += " One more Build is not offered: the assessment lists no complete fix inventory."
     return {"question": f"Repairs stopped for {facts['unit'] or name}. What should happen next?",

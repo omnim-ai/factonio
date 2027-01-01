@@ -41,10 +41,12 @@ from ...foundation.store_kanban import (
     resolve_kanban_db_path,
     state_unknown_boundary,
 )
+from ...ledger.observations import assign_design
 from ...trail import record_transition
 from ...foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
 from ...foundation.validators import make_workstream, stamp_token, validate_workstream_slug
 from ...foundation.vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
+from ...verification.plan_review import CANDIDATE
 from .cards import (
     MANIFEST_JUDGE_KEYS,
     candidate_body,
@@ -190,6 +192,8 @@ def _commit_arena_spawn(
             session_id=session_id,
             board=board,
             completion_contract="local-only",
+            fence=assign_design(workstream, str(repo["repo"]), CANDIDATE, version=admitted.version if admitted else None, key=None,
+                                arena=arena_id) if canon_target == "design" else None,
         )
     judge_task_id: Optional[str] = None
     if auto_judge:

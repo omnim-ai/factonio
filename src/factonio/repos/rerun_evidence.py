@@ -37,7 +37,7 @@ def rerun_evidence(asked: Mapping[str, GoverningRound], *, trail_conn: Optional[
     try:
         if trail_conn is None or kanban_conn is None:
             raise sqlite3.OperationalError("a store is absent")
-        receipts = {e.id: checks.summary(e) for e in checks.all_runs()}
+        receipts = {e.id: checks.summary(e) for e in checks.all_runs(lambda _: False)}
         parents = {str(b["parent"]) for b in bindings.values() if b["parent"]}
         builds = {str(r[0]) for r in chunked_in_query(
             kanban_conn, "SELECT id FROM tasks WHERE id IN ({placeholders})", sorted(parents))}

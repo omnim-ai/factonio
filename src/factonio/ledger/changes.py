@@ -182,8 +182,29 @@ def landed_units(events: list[Event], landings: list[Row], publications: list[Ro
     return Delivery({unit: landed(unit, group) for unit, group in builds(events).items()}, plan.unit_ids, waiting)
 
 
+def standing_closes(events: list[Event], rows: Iterable[Row]) -> list[Row]:
+    """The closes among ``rows`` that still hold for this Workstream. Somebody can reopen a pull request on the forge: a later look
+    at it, or a later review of it, says so."""
+    return [row for row in rows if row["evidence"].get("change_closed") is True and not reopened(
+        events, {str(name).lower() for name in (row["evidence"].get("repo"), row["repo_slug"])}, row["evidence"].get("change_id"), row["seq"])]
+
+
+def reopened(events: list[Event], repos: set[str], change: Any, since: int) -> bool:
+    open_again = False
+    for e in events:
+        if e.seq <= since:
+            continue
+        if e.type == "round.opened" and e.data["repo"].lower() in repos and e.data["pr_number"] == change:
+            open_again = True
+        elif e.type == "observation.recorded" and e.data["kind"] == SEEN and (e.data["repo"] in repos and e.data["change_id"] == change):
+            open_again = e.data["state"] == "open"
+    return open_again
+
+
 def _handed_over(events: list[Event], landed: list[Row], closed: list[Row], published: list[Row]) -> dict[str, Row]:
-    """Each Change a Build handed over, by key. A receipt says how it ended. Without one, the last look at the forge says it."""
+    """Each Change a Build handed over, by key. A landing is final. A close holds until somebody is seen to have reopened it, and
+    without either the last look at the forge says how it is."""
+    closed = standing_closes(events, closed)
     seen = {(e.data.get("repo"), e.data.get("change_id")): e for e in events if e.type == "observation.recorded" and e.data["kind"] == SEEN}
     changes: dict[str, Row] = {}
     for attempt in reported_changes([events]):
@@ -201,8 +222,9 @@ def _handed_over(events: list[Event], landed: list[Row], closed: list[Row], publ
             names.update({f"pr:{repo}#{number}": number for number in sorted(_numbers(attempt, published))})
         for name, number in names.items():
             look = seen.get((repo, number))
-            looked = look.data.get("state", "open") if look and look.seq > attempt.report.seq else "open"
-            changes[name] = dict(key=name, change_id=number, state=state or looked, receipt=bool(state))
+            looked = look.data.get("state", "open") if look and look.seq > attempt.report.seq and not reopened(
+                events, {repo}, number, look.seq) else "open"
+            changes[name] = dict(key=name, change_id=number, state=state or looked, receipt=state == "merged")
     return changes
 
 

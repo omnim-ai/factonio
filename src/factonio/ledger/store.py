@@ -283,7 +283,7 @@ def view_anchors(streams: Iterable[str]) -> tuple[str | None, dict[str, str | No
                                 "AND NOT (type='action.settled' AND EXISTS (SELECT 1 FROM events a WHERE a.id=e.cause "
                                 "AND json_extract(a.data,'$.kind') IN ('review_cards','specialist_card'))) "
                                 "AND NOT (cause IS NULL AND type IN "
-                                "('decision.made','observation.recorded') AND json_extract(data,'$.kind') IS 'done') "
+                                "('decision.made','observation.recorded') AND ifnull(json_extract(data,'$.kind'),'') IN ('done','gate')) "
                                 "ORDER BY seq DESC LIMIT 1").fetchone()
             local = db.execute("SELECT value, (SELECT id FROM events WHERE stream=value ORDER BY n DESC LIMIT 1) "
                                "FROM json_each(?)", (json.dumps(list(streams)),))

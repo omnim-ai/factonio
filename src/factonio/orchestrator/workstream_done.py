@@ -24,7 +24,7 @@ from ..foundation import host_bindings
 from ..foundation.validators import validate_idempotency_key
 from ..trail.store import board_claim
 from ..verification.decision_host import terms_digest
-from .common import facade
+from .change_looks import look
 from .pause_actions import require_archive_board
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent", "system")
@@ -56,31 +56,6 @@ class _Settled(Exception):
     def __init__(self, result: dict[str, Any]) -> None:
         super().__init__("manual Done settled without a write")
         self.result = result
-
-
-def _look(workstream: str) -> str:
-    """Somebody can merge, close or reopen a Change on the forge. Look once at every one without a receipt, and write down what
-    changed. What could not be read, as a sentence for the refusal."""
-    from ..ledger.changes import CHANGE_EVENTS, SEEN, deliveries
-    from ..repos.forge import FORGE_ERRORS, inspect_forge_change_identity
-
-    unread, looks = [], []
-    for change in deliveries(ledger.histories(CHANGE_EVENTS), [workstream])[workstream].changes:
-        repo = change["key"].removeprefix("pr:").rpartition("#")[0]
-        if change.get("receipt") is not False or type(change["change_id"]) is not int or not (entry := facade().get_repo(repo)):
-            continue
-        try:
-            live = inspect_forge_change_identity(entry, change["change_id"], timeout=20)
-        except FORGE_ERRORS:
-            unread.append(f"#{change['change_id']}")
-            continue
-        state = live.state.lower()
-        if state != change["state"] and state in ("open", "merged", "closed"):
-            looks.append(ledger.New("observation.recorded", "system", dict(
-                kind=SEEN, repo=repo, change_id=change["change_id"], state=state, head=live.head_sha)))
-    if looks:
-        ledger.append(workstream, lambda _: looks)
-    return f" The forge could not be read for {', '.join(unread)}. Try again." if unread else ""
 
 
 Snapshot = tuple[list[dict[str, Any]], Mapping[str, Any], Mapping[str, Any]]
@@ -175,7 +150,7 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     try:
         path = real_board_path(resolve_kanban_db_path(board))
         require_archive_board(clean, str(path), _ACTION)
-        unread = _look(clean)
+        unread = look(clean)
         with board_claim(clean) as conn:
             require_archive_board(clean, str(path), _ACTION, conn)
             key = _done_key(idempotency_key, request, res, reviewed is not None)

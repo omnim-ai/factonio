@@ -414,8 +414,11 @@ def _review_design(conn: Any, ws: Workstream, card: Card, approval: str | None) 
     directory = _design_dir(ws)
     directory.mkdir(parents=True)
     (directory / "DESIGN.md").write_text(f"# {card.title}\n", encoding="utf-8")
+    from factonio.ledger.observations import assign_design
     from factonio.orchestrator.plan_design import record_design
+    from factonio.verification.plan_review import DEFINE
 
+    assign_design(ws.name, ws.repo.full, DEFINE, version=None, key=directory.name)(conn, card.id)
     run = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (card.id,)).fetchone()[0]
     record_design(card.id, run)
     conn.execute("UPDATE tasks SET status='done', current_run_id=NULL WHERE id=?", (card.id,))

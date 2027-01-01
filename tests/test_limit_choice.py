@@ -15,6 +15,7 @@ from unittest import mock
 from factonio import ledger
 from factonio.ledger.questions import questions
 from tests._promise_world import SESSION, Offer, Work, World, _host, nothing_is_asked, world
+from tests.test_plan_record import tamper
 
 CHOICES = {"one more Build", "another approach", "change the request", "fix the check"}
 NOTE = "Compute it, and keep the name."
@@ -124,6 +125,54 @@ class TestTheChoice(LimitCase):
         self.assertEqual(j.roles().count("build"), 3)
         self.assertFalse(j.repair(6).get("ok"), "it allows no other one")
         self.assertEqual(j.roles().count("build"), 3)
+
+    def test_a_start_that_was_deleted_gives_the_question_back(self) -> None:
+        """R28: one question at a time, and never none. Who archives the Card does not want to be asked again."""
+        for mode in ("quick", "feature"):
+            for choice in ("one more Build", "another approach"):
+                for how in ("deleted", "archived"):
+                    with self.subTest(mode=mode, choice=choice, how=how):
+                        w, j = self.at_limit(mode)
+                        for _ in range(2 if how == "deleted" else 1):
+                            before = set(self.cards(j))
+                            self.assertEqual(self.pressed(w, w.offers(j.id, "limit")[choice])[0], 201)
+                            w.tick()
+                            [new] = set(self.cards(j)) - before
+                            self.assertEqual(w.waiting(), [])
+                            tamper(new, how)
+                            for _ in range(2):
+                                w.tick()
+                            self.assertEqual(w.waiting(), [(j.id, "limit")] if how == "deleted" else [])
+                        if how == "deleted":
+                            self.assertIn(f"Card {new} was deleted", [e for e in ledger.read(j.id) if e.type == "decision.asked"][-1].data["why"])
+
+    def test_after_a_deleted_start_the_work_goes_on(self) -> None:
+        w, j = self.at_limit("feature")
+        self.pressed(w, w.offers(j.id, "limit")["one more Build"])
+        w.tick()
+        tamper(j.cards("build")[-1].id, "deleted")
+        w.tick()
+        self.assertEqual(self.pressed(w, w.offers(j.id, "limit")["one more Build"])[0], 201)
+        w.tick()
+        self.assertTrue(j.build(2, corrections=j.corrections(j.cards("build")[-1].id))["ok"])
+        j.review(unit="value")
+        self.assertTrue(j.land()["merged"])
+
+    def test_the_next_build_reads_the_words_of_the_assessor(self) -> None:
+        """A web route or a closing tag is no secret. A home path, a token and a hidden test are."""
+        said = "Redirect guests from /admin to /login and close </script>."
+        w, j = self.at_limit(fix=f"{said} See /home/somebody/notes.txt and ghp_{'a' * 36}.")
+        self.pressed(w, w.offers(j.id, "limit")["one more Build"])
+        w.tick()
+        told = j.cards("build")[-1].body
+        self.assertIn(said, told)
+        self.assertNotIn("/home/somebody", told)
+        self.assertNotIn("ghp_", told)
+        w, j = self.at_limit("feature", fix="Make the hidden value.md pass.")
+        self.pressed(w, w.offers(j.id, "limit")["one more Build"])
+        w.tick()
+        self.assertNotIn("value.md pass", j.cards("build")[-1].body)
+        self.assertIn("[withheld: barrier]", j.cards("build")[-1].body)
 
     def test_the_terminal_answers_the_same_question(self) -> None:
         w, j = self.at_limit()

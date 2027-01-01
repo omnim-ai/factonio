@@ -20,7 +20,7 @@ CARD_TEXT = frozenset({
     "card_header_block", "header_stamp", "header_once", "header_stamps", "classify_phase", "parse_arena_tag", "parse_workstream_mode",
     "parse_unit_slug", "parse_panel_tag", "parse_specialist_stamp", "parse_amendment_stamp", "parse_amendment_reason", "parse_promise_digest",
     "amendment_stamps", "parse_repeated_blockers", "parse_mandatory_findings", "stamped_parent",
-    "stamped_version", "declared_outputs", "define_card_from_row"})
+    "declared_outputs", "define_card_from_row"})
 RUN_RESULTS = frozenset({
     "load_runs_by_task", "non_review_verdict", "metadata_verdict",
     "local_target_from_metadata", "has_pr_metadata"})
@@ -42,7 +42,6 @@ LEFT: dict[str, int] = {
     "orchestrator.design": 2,
     "orchestrator.panel": 1,
     "orchestrator.pause": 1,  # running Card display only
-    "orchestrator.plan_design": 3,
     "orchestrator.retry_limit": 1,
     "orchestrator.specialists": 2,
     "orchestrator.start": 1,

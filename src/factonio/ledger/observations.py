@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
-from . import Event, LedgerUnavailable, New
+from . import Event, LedgerUnavailable, New, append
 from .builds import UnitBuilds, builds
 from .plans import governing_plan
 
@@ -91,6 +91,31 @@ def assessment_assignments(events: Sequence[Event], *, whole: bool = True) -> di
             continue
         found[d["card_id"]] = d
     return found
+
+
+def design_assignments(events: Sequence[Event]) -> dict[str, dict[str, Any]]:
+    """What each designer was asked, whatever became of the text on its Card."""
+    found: dict[str, dict[str, Any]] = {}
+    for event in events:
+        d = event.data
+        if event.type != "observation.recorded" or d.get("kind") != "design_assigned":
+            continue
+        if event.actor != "system" or d.keys() != _DESIGN_FIELDS or d["card_id"] in found:
+            raise LedgerUnavailable("Cannot read what the designer was asked.")
+        found[d["card_id"]] = d
+    return found
+
+
+_DESIGN_FIELDS = {"kind", "card_id", "repository", "version", "key", "role", "arena"}
+
+
+def assign_design(stream: str, repository: str, role: str, *, version: str | None, key: str | None,
+                  arena: str | None = None) -> Callable[[Any, str], None]:
+    """The fence that commits a Design Card together with what it was asked. A replayed Card keeps its assignment."""
+    def commit(conn: Any, card_id: str) -> None:
+        data = dict(kind="design_assigned", card_id=card_id, repository=repository, version=version, key=key, role=role, arena=arena)
+        append(stream, lambda events: [] if card_id in design_assignments(events) else [New("observation.recorded", "system", data)])
+    return commit
 
 
 def assessment_inputs(events: Sequence[Event], tasks: list[dict[str, Any]], *, whole: bool = True) -> list[dict[str, Any]]:

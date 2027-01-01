@@ -105,12 +105,14 @@ def assessment_idempotency_key(workstream: str, unit: Optional[str], newest_buil
 
 def assessment_data(card: Mapping[str, Any], meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
     """Public report fields only. Assignment and coverage are checked under the ledger lock."""
-    from ..foundation.vocabulary import barrier_text, hidden_names
+    from ..foundation.vocabulary import WITHHELD_BARRIER, hidden_names, names_any
+    from ..ledger.events import stored_text
 
     hidden = hidden_names(meta, restricted)
 
     def public(value: str) -> str:
-        return barrier_text(value, hidden)
+        # The next Build works from these words: a web route or a closing tag stays. Secrets, host paths and hidden tests do not.
+        return WITHHELD_BARRIER if hidden is None or names_any(value, hidden) else stored_text(value, "worker")
 
     inventory = [dict(finding_ids=[public(i) for i in item["finding_ids"]], **{k: public(item[k]) for k in INVENTORY_FIELDS})
                  for item in meta.get("inventory") or []]

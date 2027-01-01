@@ -285,6 +285,16 @@ class TestItHoldsWhenThingsGoWrong(CommandsCase):
             w.tick()
         self.assertEqual(set(self.choices(w)), {"approve_commands", "not_now"})
 
+    def test_a_stop_that_was_asked_about_is_not_looked_at_again(self) -> None:
+        from factonio.orchestrator import command_questions
+
+        w, j, ran = self.stopped()
+        w.tick()
+        self.assertEqual(len(self.items(w)), 1)
+        with mock.patch.object(command_questions, "stopped") as again:
+            w.tick()
+        again.assert_not_called()
+
     def test_a_ledger_that_cannot_be_read_runs_nothing(self) -> None:
         w, j, ran = self.stopped()
         self.assertEqual(w.press(self.choices(w)["approve_commands"])[0], 201)

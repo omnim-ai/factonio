@@ -171,6 +171,36 @@ class TestBringingBackFromTheArchive(RecordCase):
                         w.tick()
                     self.assertEqual(w.waiting(), [(j.id, about)])
 
+    def test_work_whose_cards_were_all_deleted_can_be_put_away(self) -> None:
+        """It is listed, so the owner must be able to take it off the list."""
+        for mode in ("quick", "feature"):
+            with self.subTest(mode=mode), world(hosted=True, publish_policy="auto") as w:
+                j = w.start(mode=mode)
+                for card in w.cards(j.id):
+                    tamper(card.id, "deleted")
+                self.assertEqual([i["workstream"] for i in w.api("GET", "/v2/workstreams")[1]["workstreams"]], [j.id])
+                self.assertEqual(w.owner_types("archive", j.id)["exit"], 0)
+                self.assertEqual(w.api("GET", "/v2/workstreams")[1]["workstreams"], [])
+                known = len(ledger.read(j.id))
+                self.assertEqual(w.owner_types("archive", j.id)["exit"], 0)
+                self.assertEqual(len(ledger.read(j.id)), known)
+                self.assertNotEqual(w.owner_types("archive", "nobody-started-this")["exit"], 0)
+
+    def test_work_is_listed_on_the_board_that_accepted_it_only(self) -> None:
+        import os
+        from unittest import mock
+
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_boards import create_board
+
+        for mode in ("quick", "feature"):
+            with self.subTest(mode=mode), world(hosted=True, publish_policy="auto") as w:
+                j = w.start(mode=mode)
+                create_board("other")
+                with mock.patch.dict(os.environ, HERMES_KANBAN_DB=str(kb.kanban_db_path(board="other"))):
+                    self.assertEqual(w.api("GET", "/v2/workstreams")[1]["workstreams"], [])
+                self.assertEqual([i["workstream"] for i in w.api("GET", "/v2/workstreams")[1]["workstreams"]], [j.id])
+
     def test_it_stays_away_when_its_cards_are_deleted(self) -> None:
         with world(hosted=True, publish_policy="auto") as w:
             j = self.at(w, "passed")
@@ -209,6 +239,39 @@ class TestMarkingDone(RecordCase):
             w.forge.pr(j.change, state="OPEN")
             self.assertFalse(self.done(w, j))
             self.assertNotEqual(j.shown()["status"], "done")
+
+    def test_what_factonio_closed_and_somebody_reopened_is_open_again(self) -> None:
+        with world(hosted=True, publish_policy="auto") as w:
+            j = self.at(w, "built")
+            assert w.forge is not None
+            self.assertTrue(w.owner_types("close-change", w.name, str(j.change))["closed"])
+            self.assertTrue(self.done(w, j))
+            w.forge.pr(j.change, state="OPEN")
+            self.assertFalse(self.done(w, j))
+            self.assertNotEqual(j.shown()["status"], "done")
+            w.forge.pr(j.change, state="CLOSED")
+            self.assertTrue(self.done(w, j))
+            w.forge.pr(j.change, state="OPEN")
+            self.assertTrue(j.review(code="reject")["ok"], "a new review shows that it is open, without a look by Done")
+            w.tick()
+            self.assertEqual(j.verdict_shown("verify:code"), "reject")
+            self.assertEqual(w.waiting(), [(j.id, "rejection")])
+
+    def test_resuming_starts_the_review_of_a_reopened_change_and_of_no_closed_one(self) -> None:
+        for reopened in (True, False):
+            with self.subTest(reopened=reopened), world(hosted=True, publish_policy="auto") as w:
+                j = self.at(w, "built")
+                assert w.forge is not None
+                self.assertTrue(w.owner_types("close-change", w.name, str(j.change))["closed"])
+                self.assertEqual(w.owner_types("pause", j.id)["exit"], 0)
+                if reopened:
+                    w.forge.pr(j.change, state="OPEN")
+                w.forge.set(down=True)
+                said = w.owner_types("resume", j.id)
+                self.assertIn(f"The forge could not be read for #{j.change}", said["error"])
+                w.forge.set(down=False)
+                self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
+                self.assertEqual(bool(j.reviewers()), reopened)
 
     def test_done_ends_with_new_work_even_when_its_card_is_gone(self) -> None:
         with world(hosted=True, publish_policy="auto") as w:
