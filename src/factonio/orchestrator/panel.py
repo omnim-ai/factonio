@@ -20,7 +20,6 @@ from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
 from ..trail import query_decisions_by_name, record_transition
-from ..verification.panel import recorded_panel_roster
 from .common import facade
 
 
@@ -95,33 +94,28 @@ def _panel_target(workstream: Optional[str], pr_number: Optional[int], branch_fi
     )
 
 
-def _panel_summary(panel_id: str, lanes: list[dict[str, Any]]) -> dict[str, Any]:
-    """One panel's lanes judged against its recorded roster (without a recorded one, against themselves alone)."""
-    summary: dict[str, Any] = facade().summarize_panel(
-        panel_id, lanes, expected_lane_ids=facade().expected_panel_lane_ids(panel_id, lanes),
-        roster=recorded_panel_roster(panel_id, lanes))
-    return summary
-
-
 def _panel_candidates(
     board: Optional[str], pid: Optional[str], workstream: Optional[str], pr_number: Optional[int],
     branch_filter: Optional[str],
 ) -> list[dict[str, Any]]:
-    """Every matching panel's summary, oldest first (read-only `kanban.db` lane query)."""
-    grouped = facade().load_panel_lanes(
-        resolve_kanban_db_path(board),
-        panel_ids=[pid] if pid else None,
-        workstream=workstream or None,
-        pr_number=int(pr_number) if pr_number is not None else None,
-        branch=branch_filter,
-    )
-    return sorted(
-        (
-            _panel_summary(key, lanes)
-            for key, lanes in grouped.items()
-        ),
-        key=lambda p: (p.get("created_at") or 0, p.get("seq") or 0),
-    )
+    """Every matching panel's recorded consensus, oldest first."""
+    from ..ledger import histories
+    from ..verification.review_record import reviews
+    from ..foundation.store_kanban import board_id
+
+    candidates = []
+    for stream, events in histories("round.opened").items():
+        if workstream and stream != workstream:
+            continue
+        mine = {e.cause for e in events if e.type == "action.requested" and e.data["kind"] == "review_cards"
+                and e.data["board"] == board_id(board)}
+        for history in reviews(events).values():
+            for review in history:
+                ev = review.opened.data
+                if review.panel and review.opened.id in mine and (not pid or ev["panel_id"] == pid) and (
+                        pr_number is None or ev["pr_number"] == pr_number) and (not branch_filter or ev["branch"] == branch_filter):
+                    candidates.append(review.panel)
+    return sorted(candidates, key=lambda p: p["seq"])
 
 
 def _record_panel_consensus(
@@ -305,15 +299,7 @@ def workstream_status(
     panel_ids = sorted({str(c["panel_id"]) for c in data.get("cards", []) if c.get("panel_id")})
     panels: list[dict[str, Any]] = []
     if panel_ids:
-        grouped = facade().load_panel_lanes(db_path, panel_ids=panel_ids)
-        panels = sorted(
-            (
-                _panel_summary(pid, lanes)
-                for pid, lanes in grouped.items()
-            ),
-            key=lambda p: (p.get("created_at") or 0, p.get("seq") or 0),
-            reverse=True,
-        )
+        panels = [p for p in reversed(_panel_candidates(board, None, workstream, None, None)) if p["panel_id"] in panel_ids]
     pause = pause_fields(workstream, board)
     return {
         "ok": True,

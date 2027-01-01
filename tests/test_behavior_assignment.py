@@ -118,10 +118,30 @@ class _History:
         self.case, self.run, self.client = case, _cli(), _client()
         self.want: dict[str, tuple[str, dict[str, Any]]] = {}  # by row: what is special about it, the assignment served
         rows = [_row("d_note", _ts(0), evidence={"behavior_assignment": "kept"}, workstream=WS)]
+        from factonio.verification.use_cases import assignment_history
+        from tests._repo_fixtures import seed_panel, seed_review
         for state, receipts in _receipts().items():
             for name, evidence in receipts.items():
                 known = evidence["behavior_assignment"] if state == "assigned" or name == "lost" else {}
-                self.want[f"d_{len(rows)}"] = name, {**known, "state": state}
+                # Malformed assignments and impossible rosters still fail closed at the pure boundary.
+                case.assertEqual(assignment_history(evidence, lambda sha: sha != LOST), {**known, "state": state}, name)
+                if state == "unavailable" and name not in ("lost", "null", "schema", "role", "version", "marker", "request marker"):
+                    continue
+                n = len(rows)
+                code, behavior = f"t_c{n}", f"t_b{n}"
+                facts = dict(repository="acme/svc", head=HEAD, change=7, round_id=f"d_{n}")
+                if "behavior_assignment" in evidence:
+                    assignment = evidence["behavior_assignment"]
+                    facts["behavior_assignment"] = dict(assignment, card_id=behavior) if assignment else None
+                if "acceptance_contract" in evidence:
+                    facts["acceptance_contract"] = evidence["acceptance_contract"]
+                if name in ("panel", "old panel"):
+                    seed_panel(WS, dict(openai=code, anthropic=f"t_d{n}"), behavior, **facts)
+                elif state == "not_applicable":
+                    seed_review(WS, dict(code=code), mechanical_checks_receipt=dict(ran=True, ok=True, hooks_ok=True), **facts)
+                else:
+                    seed_review(WS, dict(code=code, behavior=behavior), **facts)
+                self.want[f"d_{n}"] = name, {**(dict(known, card_id=behavior) if known else {}), "state": state}
                 rows.append(_row(f"d_{len(rows)}", _ts(len(rows)), "spawn_verify", evidence=evidence, workstream=WS))
         _insert(rows)
 
@@ -264,6 +284,10 @@ class TestBehaviorAssignment(_Rounds):
             (root / "pipe").unlink()
             _insert(_row(f"d_{n}", _ts(n), "spawn_verify", workstream=WS, evidence=_receipt(
                 behavior_assignment=_assignment(sha), acceptance_contract=True)) for n, sha in enumerate((_sha(A), _sha(B), LOST)))
+            from tests._repo_fixtures import seed_review
+            for n, sha in enumerate((_sha(A), _sha(B), LOST)):
+                seed_review(WS, dict(code=f"t_c{n}", behavior=f"t_b{n}"), repository="acme/svc", change=1, head=HEAD,
+                            round_id=f"d_{n}", behavior_assignment=_assignment(sha, card_id=f"t_b{n}"), acceptance_contract=True)
             client, files, counts = _client(), sorted(_run_dir().rglob("*")), []
             for _ in range(7):
                 page = client.get(f"{API}/v2/trail?workstream={WS}")
@@ -307,7 +331,12 @@ class TestBehaviorAssignment(_Rounds):
             _insert(_row(row, _ts(10 + n), "spawn_verify", workstream=name, evidence=_receipt(
                 behavior_assignment=_assignment(_sha(A if row != "d_7" else B)), acceptance_contract=True))
                 for n, (row, name) in enumerate(names.items()))
-            want = {row: "assigned" if row in ("d_1", "d_2", "d_7") else "unavailable" for row in names}
+            from tests._repo_fixtures import seed_review
+            for row in ("d_1", "d_7"):
+                seed_review(WS, dict(code=f"t_c{row}", behavior=f"t_b{row}"), repository="acme/svc", change=7,
+                            round_id=row, head=HEAD, acceptance_contract=True,
+                            behavior_assignment=_assignment(_sha(A if row == "d_1" else B), card_id=f"t_b{row}"))
+            want = {"d_1": "assigned", "d_7": "assigned"}
             client = _client()
             code, out, err = _cli()("trail", "--json")
             self.assertEqual(code, 0, err)
@@ -316,7 +345,9 @@ class TestBehaviorAssignment(_Rounds):
                      "one": [client.get(f"{API}/trail/{row}").json()["decision"] for row in names]}
             for read, rows in reads.items():
                 self.assertEqual({r["id"]: r["evidence"]["behavior_assignment"]["state"] for r in rows
-                                  if r["id"] != "d_bare"}, want, read)
+                                  if "behavior_assignment" in r["evidence"]}, want, read)
+                self.assertEqual({r["id"] for r in rows}, set(want) if read == "v2" else
+                                 set(names) if read == "one" else set(names) | {"d_bare"})
             for query in ("trail?limit=1", "v2/trail?limit=1", "trail/d_7"):
                 with mock.patch.object(assignments, "intact_version", wraps=assignments.intact_version) as observed:
                     self.assertEqual(client.get(f"{API}/{query}").status_code, 200)

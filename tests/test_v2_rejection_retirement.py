@@ -104,8 +104,14 @@ class TestReviewRejectionRetirement(unittest.TestCase):
         self.assertEqual((items["pr:acme/api#8"]["lane"], items["pr:acme/api#8"]["card_id"]),
                          ("needs_you", "t_n_vc"))
         self.assertIn(HEAD8[:8], items["pr:acme/api#8"]["title"])
-        passed = [*new[:2], {**new[1], "id": "t_n_vc2", "created_at": T0 + 120, "verdict": "pass"}, new[2]]
-        view = _view([*_rejected(), *passed], gates)
+        from factonio.metrics.card_scope import include_checks
+        from tests._repo_fixtures import build_records
+
+        passed = [*_rejected(), *map(dict, new), {**new[1], "id": "t_n_vc2", "created_at": T0 + 120, "verdict": "pass"}]
+        runs = {c["id"]: [{"metadata": dict(pr_number=c["pr"]["number"], head_sha=c["pr"]["head_sha"], verdict=c["verdict"])}]
+                for c in passed}
+        include_checks(build_records(passed, runs), passed, ["ws-a"])
+        view = _view(passed, gates)
         self.assertEqual(_rejections(view), {})  # the new review passed: the old rejection stays retired
         self.assertEqual([i["kind"] for i in inbox.workstream_items(view) if i["needs_you"]], ["land_change"])
         running = _view([*_rejected(), *new, _retry(at=T0 + 200)], gates)
@@ -168,14 +174,22 @@ class TestReviewRejectionRetirement(unittest.TestCase):
         self.assertEqual(_rejections(_view([*cards, later]))[KEY7]["lane"], "needs_you")
 
     def test_only_a_build_newer_than_the_governing_round_retires_it(self):
-        fresh = [fx._card("t_f_vc", "verify-code", "done", T0 + 200, pr={"repo": "acme/api", "number": 7, "head_sha": SHA},
-                          verdict="reject", unit="u1")]
+        from tests._repo_fixtures import build_records
+
+        # Record the two reviews before projecting the question and its possible withdrawal.
+        fresh = fx._card("t_f_vc", "verify-code", "done", T0 + 200, pr=fx._pr(), verdict="reject", unit="u1",
+                         review_start=dict(cards={"code": "t_f_vc"}, change=7, head=SHA, unit="u1", verdicts={"code": "reject"},
+                                           mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True}))
+        runs = {"t_b": [{"metadata": {"pr_number": 7, "head_sha": SHA}}],
+                "t_vc": [{"metadata": {"verdict": "reject"}}], "t_vb": [{"metadata": {"verdict": "pass"}}]}
+        cards = [*_rejected(), _retry("done"), fresh]
+        reviewed, _ = _review.review_cards(cards, build_records(cards, runs))
         for status, lane in (("done", "needs_you"), ("running", "needs_you")):
             with self.subTest(status):  # the retry predates the fresh rejection: it never retires it
-                item = _rejections(_view([*_rejected(), _retry(status), *fresh]))[KEY7]
+                item = _rejections(_view([*reviewed[:3], _retry(status), reviewed[-1]]))[KEY7]
                 self.assertEqual((item["lane"], _sign(item)["enabled"], [item["card_id"]]),
                                  (lane, True, ["t_f_vc"]))
-        item = _rejections(_view([*_rejected(), _retry("done"), *fresh, _retry(at=T0 + 300, cid="t_r3")]))[KEY7]
+        item = _rejections(_view([*reviewed, _retry(at=T0 + 300, cid="t_r3")]))[KEY7]
         self.assert_handled(item, "Retry 3 of 4 is running")
         self.assertEqual([item["card_id"]], ["t_f_vc"])
         late = {**_rejected()[2], "id": "t_vb_late", "created_at": T0 + 12, "verdict": "reject"}

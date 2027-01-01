@@ -254,7 +254,12 @@ class TestTargetConsentFlow(unittest.TestCase):
     def test_an_old_answer_never_hides_the_current_question(self) -> None:
         with _landing("github") as fx:
             args = {**fx.args, "allow_stacked_merge": True}
+            from tests._repo_fixtures import seed_review
+
             first = fx.ask(args, base="main")
+            self.assertIn("covered base 'main', not 'release'", fx.ask(args, base="release")["error"])
+            seed_review("t-consent", {"code": "t_cr", "behavior": "t_br"}, repository=fx.repo, change=21,
+                        head=SHA, base="release", verdicts={"code": "pass", "behavior": "pass"})
             fx.offer(args, base="release")
             self.assertEqual(_answer(first, "land"), 409)
             res, merges = fx.land(args, base="release")
@@ -378,6 +383,7 @@ class _Landing:
         self.forge, self.repo, self.gate = forge, repo, agent_tools
         self.source: dict[str, Any] = {"is_cross_repository": False}  # what GitLab attests of the MR's source project
         self.args = {"repo": repo, "change_id": 21, "expected_head_sha": SHA}
+        self.reviewed = False
 
     def update(self, **fields: Any) -> None:
         from factonio.repos import update_repo
@@ -390,6 +396,11 @@ class _Landing:
         counting the merges sent."""
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
 
+        if not self.reviewed:
+            from tests._repo_fixtures import seed_review
+            seed_review("t-consent", {"code": "t_c", "behavior": "t_b"}, repository=self.repo, change=21,
+                        head=SHA, base=base, verdicts={"code": "pass", "behavior": "pass"})
+            self.reviewed = True  # Never renew a review when the forge changes the destination.
         if self.forge == "github":
             gh = _Gh(source, base, default)
             gh.merged_base = merged_base or base

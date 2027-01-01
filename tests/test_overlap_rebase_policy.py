@@ -442,6 +442,9 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
         views = {12: {"state": "MERGED", "mergedAt": "2026-11-30T00:00:00Z", "baseRefName": "main"}}
         with isolated_hermes_home(stores=True) as home, _git_env():
             repo = self._setup(home)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-overlap", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head=repo.head, verdicts={"code": "pass", "behavior": "pass"})
             gh = Gh({12: _pr_node(head_branch="feat/x", head_sha=repo.head)}, views=views)
             with mock.patch("factonio.repos._run_gh", gh):
                 stale = merge_pr("acme/sample", 12, expected_head_sha="f" * 40)

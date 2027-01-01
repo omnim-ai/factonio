@@ -474,6 +474,12 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         before = self._perf()
         future = int(hour + 2400)
         _seed_card(self.db, "f1", "ws-api", "acme/api", "factonio:verify-code", [(9, self.base + 100, future, False)])
+        from tests._repo_fixtures import seed_review
+        from factonio.foundation.vocabulary import iso
+        from datetime import datetime, timezone
+        with mock.patch("factonio.ledger.store.now_iso", return_value=iso(datetime.fromtimestamp(future, timezone.utc))):
+            seed_review("ws-api", {"code": "f1", "behavior": "t_wait"}, repository="acme/api", head="a" * 40,
+                        change=7, verdicts={"code": "pass"})
         _seed_card(self.db, "f2", "ws-api", "acme/api", "factonio:design", [(10, self.base + 200, future, False)])
         with _kanban_conn(self.db) as conn:
             conn.execute("UPDATE tasks SET completed_at = ? WHERE id IN ('f1', 'f2')", (future,))

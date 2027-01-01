@@ -380,7 +380,7 @@ class TestCurrentTerms(RepairCase):
 
                 with just_before(build, "_create_build", move):
                     w.tick()
-                if change == "nothing":
+                if change in ("nothing", "review"):  # Editing a run cannot undo the recorded rejection.
                     self.new_build(j, before)
                 else:
                     self.assertEqual((self.cards(j), branches(w)), (before, tips))

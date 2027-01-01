@@ -7,7 +7,7 @@ from typing import Any, Callable, Iterable, Mapping
 from . import Event, LedgerUnavailable, attempts
 from .builds import Attempt, UnitBuilds, builds
 from .landings import Delivery, landing_rows
-from .plans import governing_plan, unit_promise
+from .plans import governing_plan, plan_in_force, unit_promise
 from .publications import publication_rows
 
 Row = dict[str, Any]
@@ -51,9 +51,8 @@ def _in_scope(attempt: Attempt, scope: set[str]) -> bool:
     return not scope or not scope.isdisjoint({d["repo"].lower(), d["slug"].lower()})
 
 
-def claimants(histories: Mapping[str, list[Event]], scope: set[str], change: int | str) -> set[str]:
-    """Check every owner, including a branch-only report linked through a numbered receipt."""
-    streams = histories.values()
+def _recorded_for(streams: Iterable[list[Event]], scope: set[str], change: int | str) -> tuple[set[str], set[str]]:
+    """Who published or landed ``change``, and the branches it went by."""
     owners: set[str] = set()
     branches = {change} if isinstance(change, str) else set()
     for row in [*publication_rows(streams, complete=True), *landing_rows(streams, complete=True)]:
@@ -71,6 +70,24 @@ def claimants(histories: Mapping[str, list[Event]], scope: set[str], change: int
             owners.add(row["workstream"])
             if branch:
                 branches.add(branch)
+    return owners, branches
+
+
+def builders(histories: Mapping[str, list[Event]], scope: set[str], change: int | str) -> dict[tuple[str, str | None], None]:
+    """The Units whose work is in ``change``, oldest first: their newest finished Build says so and the plan in force still has them.
+    A Build that found its work covered elsewhere put nothing in."""
+    _, branches = _recorded_for(histories.values(), scope, change)
+    newest = {(a.start.stream, a.start.data["unit"]): a.report.data for a in reported_changes(histories.values())
+              if a.report and not a.report.data.get("duplicate_of") and _in_scope(a, scope)}
+    plans = {stream: plan_in_force(histories[stream]).unit_ids for stream, _ in newest}
+    return {(stream, unit): None for (stream, unit), said in newest.items()
+            if (said.get("change_id") == change or said["branch"] in branches) and (unit is None or not plans[stream] or unit in plans[stream])}
+
+
+def claimants(histories: Mapping[str, list[Event]], scope: set[str], change: int | str) -> set[str]:
+    """Check every owner, including a branch-only report linked through a numbered receipt."""
+    streams = histories.values()
+    owners, branches = _recorded_for(streams, scope, change)
     reported = [a for a in reported_changes(streams) if a.report and (a.report.data.get("change_id") == change or a.report.data["branch"] in branches)]
     made = [a for events in streams for group in builds(events).values() for a in group.attempts if any(_made_on(a, b) for b in branches)]
     owners.update(a.start.stream for a in [*reported, *made] if _in_scope(a, scope))

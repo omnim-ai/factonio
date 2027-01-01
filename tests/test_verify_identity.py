@@ -501,13 +501,21 @@ class TestVerifyIdentityPolicy(unittest.TestCase):
                 others.append(self._key())
             self.assertEqual(len({key, *others}), 6)
 
-    def test_verify_identity_target_unpinned_and_older_rounds_have_no_key_and_stay_readable(self):
+    def test_verify_identity_target_without_a_commit_cannot_start_a_round(self):
+        from factonio import ledger
+        from tests._mechanical_verify import skipped_mechanical_verify
+
         with isolated_hermes_home(stores=True) as home:
             self._home(home)
-            res = self._spawn(head_sha=None)
-            row = _rows()[0]
-            self.assertNotIn("review_key", row["evidence"])
-            self.assertEqual(row["evidence"]["verify_code_task_id"], res["verify_code_task_id"])
+            # A caller may omit the head if the live gate supplies it. Here neither can.
+            gate = skipped_mechanical_verify("acme/svc", WS, 7)
+            before = _task_count()
+            with mock.patch("factonio.orchestrator.run_mechanical_verify", return_value={**gate, "head_sha": None}), \
+                    self.assertRaisesRegex(ValueError, "exact commit"):
+                self._spawn(head_sha=None)
+            self.assertEqual(_rows(), [])
+            self.assertEqual(_task_count(), before)
+            self.assertFalse(any(e.type == "round.opened" for e in ledger.read(WS)))
 
 
 if __name__ == "__main__":

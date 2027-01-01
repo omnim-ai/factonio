@@ -71,7 +71,7 @@ def skipped_mechanical_verify(repo_spec: str, workstream: str, pr_number: Option
     return {
         "ok": True, "status": "skipped", "mechanical_verify_status": "skipped", "decision_id": None, "receipt": None,
         "reused": False, "reasons": [], "public_errors": [],
-        "verification_mode": None, "workstream": workstream, "pr_number": pr_number, "head_sha": kwargs.get("head_sha"),
+        "verification_mode": None, "workstream": workstream, "pr_number": pr_number, "head_sha": kwargs.get("head_sha") or SHA,
         "gate_verify_on_ci": kwargs.get("gate_verify_on_ci"),
     }
 

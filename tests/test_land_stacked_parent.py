@@ -89,6 +89,11 @@ class TestLandStackedParent(unittest.TestCase):
                 self.assertTrue(resolve_db_path(None).is_relative_to(home))
                 self.assertTrue(resolve_kanban_db_path().is_relative_to(home))
                 init_land_stores()  # No Cards for either child: only the forge knows about them.
+                from tests.test_merge_method_and_ask_defaults import _register
+                from tests._repo_fixtures import seed_review
+                _register(home, REPO, checkout=False)
+                seed_review("t-parent", {"code": "t_c", "behavior": "t_b"}, repository=REPO, change=725,
+                            head="a" * 40, verdicts={"code": "pass", "behavior": "pass"})
                 with use_runner(gh):
                     result = land_change(REPO, 725, expected_head_sha="a" * 40, delete_branch=True)
         self.assertTrue(result["merged"], result)

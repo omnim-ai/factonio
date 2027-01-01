@@ -18,13 +18,12 @@ from tests import test_architecture_invariants as arch
 SHOWS_ONLY = ("projections", "metrics", "summaries", "trail", "evals")
 CARD_TEXT = frozenset({
     "card_header_block", "header_stamp", "header_once", "header_stamps", "classify_phase", "parse_arena_tag", "parse_workstream_mode",
-    "parse_unit_slug", "parse_panel_tag", "parse_specialist_stamp", "parse_prior_findings_stamp", "parse_prior_sources_stamp",
-    "parse_prior_sources", "parse_amendment_stamp", "parse_amendment_reason", "parse_promise_digest",
+    "parse_unit_slug", "parse_panel_tag", "parse_specialist_stamp", "parse_amendment_stamp", "parse_amendment_reason", "parse_promise_digest",
     "amendment_stamps", "stamped_delivery_work", "parse_repeated_blockers", "parse_mandatory_findings", "stamped_for", "stamped_parent",
     "stamped_version", "declared_outputs", "define_card_from_row"})
 RUN_RESULTS = frozenset({
-    "load_runs_by_task", "explicit_verify_verdict", "newest_verdict_run", "card_verdict", "local_target_from_metadata", "has_pr_metadata",
-    "stamped_run_seen"})
+    "load_runs_by_task", "specialist_verdict", "specialist_verdict_run", "non_review_verdict", "metadata_verdict",
+    "local_target_from_metadata", "has_pr_metadata"})
 OLD_RECORD = frozenset({"record_transition"})
 READERS = CARD_TEXT | RUN_RESULTS | OLD_RECORD
 
@@ -33,11 +32,11 @@ LEFT: dict[str, int] = {
     "arena.arena": 2,
     "dashboard.evidence_drafter": 1,
     "entrypoints.agent_tools_intervention": 1,
-    "entrypoints.agent_tools_verify_handoff": 2,
-    "foundation.store_kanban": 3,
+    "entrypoints.agent_tools_verify_handoff": 1,
+    "foundation.store_kanban": 1,
     "harness.audit": 1,
     "harness.prove_parts.bootstrap_steps": 3,
-    "orchestrator.build": 3,
+    "orchestrator.build": 2,
     "orchestrator.common": 1,
     "orchestrator.define_guardrails": 1,
     "orchestrator.design": 2,
@@ -49,34 +48,28 @@ LEFT: dict[str, int] = {
     "orchestrator.plan_design": 4,
     "orchestrator.repair_questions": 2,
     "orchestrator.retry_limit": 2,
-    "orchestrator.review_questions": 2,
+    "orchestrator.review_questions": 1,
     "orchestrator.specialists": 2,
     "orchestrator.start": 1,
     "orchestrator.verify_identity": 5,
-    "orchestrator.verify_prior": 3,
-    "repos.board_checks": 1,
     "repos.close_archive": 2,
     "repos.issues": 2,
-    "repos.land_evidence": 4,
-    "repos.pause_gate": 1,
     "repos.pr_gate": 1,
-    "repos.publish_verify": 6,
     "repos.registry": 1,
     "repos.restack": 1,
-    "repos.round_scope": 4,
     "repos.specialist_gate": 5,
     "repos.specialist_results": 1,
     "repos.worktree_hooks": 1,
-    "runtime.otlp_sinks": 5,
-    "runtime.summary_hooks": 4,
+    "runtime.otlp_sinks": 4,
+    "runtime.summary_hooks": 1,
     "runtime.watchdog": 3,
     "verification.define_outputs": 8,
-    "verification.findings_ledger": 11,
-    "verification.panel": 27,
+    "verification.findings_ledger": 5,
+    "verification.panel": 17,
     "verification.panel_parts.stamps": 4,
     "verification.pause": 3,
     "verification.promise_wait": 1,
-    "verification.retry_assessment": 17,
+    "verification.retry_assessment": 16,
     "verification.retry_charges": 2,
     "verification.review_correction": 16,
 }
@@ -108,7 +101,7 @@ class TestFactsComeFromTheLedger(unittest.TestCase):
         self.assertEqual(uses("from x import classify_phase\n"), 0)
         self.assertEqual(uses("def classify_phase(task): ...\n"), 0)
         self.assertEqual(uses("phase = classify_phase(task)\n"), 1)
-        self.assertEqual(uses("phase = stamps.classify_phase(task)\nrun(_classify_phase, key=card_verdict)\n"), 3)
+        self.assertEqual(uses("phase = stamps.classify_phase(task)\nrun(_classify_phase, key=non_review_verdict)\n"), 3)
 
 
 if __name__ == "__main__":

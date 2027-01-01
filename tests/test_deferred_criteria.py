@@ -411,10 +411,10 @@ class NamedCheckRecovery(unittest.TestCase):
                 self.assertEqual(superseded_card_ids(self._lanes(earlier, later)), frozenset())
 
     def test_local_branch_status_is_verified_only_after_the_superseding_pass(self):
-        """End to end through `local_branch_verification_status` on a real (isolated) `kanban.db`."""
-        from factonio.verification.panel import local_branch_verification_status
+        """A later Behavior pass cannot borrow a Code pass, even for a properly deferred criterion."""
+        from factonio.repos.publish_verify import local_verification_refusal
         from tests._env import isolated_hermes_home
-        from tests._repo_fixtures import _complete
+        from tests._repo_fixtures import _complete, seed_check, seed_review
 
         sha, branch = "a" * 40, "feat/named"
         cases = {"recovered": (named_check_example(), aggregate_pass_example(), True),
@@ -423,7 +423,7 @@ class NamedCheckRecovery(unittest.TestCase):
                  "later pass defers nothing": (named_check_example(), {k: v for k, v in aggregate_pass_example().items()
                                                                      if k != DEFERRED_CRITERIA_FIELD}, False)}
         for name, (earlier, later, verified) in cases.items():
-            with self.subTest(name), isolated_hermes_home() as home:
+            with self.subTest(name), isolated_hermes_home(stores=True):
                 from hermes_cli import kanban_db as kb
                 from hermes_cli.kanban_db_connect import connect_closing
 
@@ -441,11 +441,19 @@ class NamedCheckRecovery(unittest.TestCase):
                     _complete(task_id, verdict, phase=f"verify-{kind}", head_sha=sha,
                               **{k: v for k, v in _meta(meta).items() if k not in ("phase", "head_sha")})
                     ids.append(task_id)
-                status = local_branch_verification_status(home / "kanban.db", repo="acme/sample", branch=branch,
-                                                          head_sha=sha)
-                self.assertIs(status["verified"], verified, status["reason"])
-                if not verified:
-                    self.assertIn(ids[1], status["reason"])
+                args = ("acme/sample", branch, sha, "main", "t-pub")
+                seed_review("t-pub", dict(code=ids[0], behavior=ids[1]), repository=args[0], branch=branch, head=sha,
+                            verdicts=dict(code="pass"))
+                seed_check("t-pub", ids[1], "inconclusive", **_meta(earlier))
+                refusal, status = local_verification_refusal(*args)
+                self.assertFalse(status["verified"])
+                self.assertIn(ids[1], refusal)
+                if verified:
+                    seed_review("t-pub", dict(code="new-code", behavior=ids[2]), repository=args[0], branch=branch, head=sha)
+                    seed_check("t-pub", ids[2], "pass", **_meta(later))
+                    self.assertFalse(local_verification_refusal(*args)[1]["verified"])
+                    seed_check("t-pub", "new-code", "pass")
+                self.assertIs(local_verification_refusal(*args)[1]["verified"], verified)
 
 
 if __name__ == "__main__":

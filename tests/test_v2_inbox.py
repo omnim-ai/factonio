@@ -43,7 +43,8 @@ from tests import _review
 
 
 def _view(cards: list[dict[str, Any]], **kw: Any) -> ws.WorkstreamView:
-    return _review.projected(fx._facts(cards, **kw))
+    projected, kw["retries"] = _review.review_cards(cards, kw.get("retries"))
+    return _review.projected(fx._facts(projected, **kw))
 
 
 def _items(cards: list[dict[str, Any]], **kw: Any) -> list[dict[str, Any]]:
@@ -621,9 +622,11 @@ def _seed_rejection(home: Any) -> None:
          "meta": {**_PR7, "verdict": "reject"}},
         {"id": "t_vb", "title": "[verify:behavior] Unit", "status": "done", "skill": "factonio:verify-behavior",
          "offset": 3, "meta": {**_PR7, "verdict": "pass"}}], links=[("t_b", "t_vc"), ("t_b", "t_vb")])
-    from factonio import ledger
-    question = _review.question("t_vc", "acme/sample", "acme-sample", 7, GATE_HEAD)
-    ledger.append("ws-r", lambda _: [ledger.New("decision.asked", "system", question)])
+    from tests._repo_fixtures import record_board
+    record_board(home / "kanban.db", "ws-r", "acme/sample", starts={"t_vc": dict(
+        cards={"code": "t_vc", "behavior": "t_vb"}, change=7, head=GATE_HEAD, build="t_b",
+        verdicts={"code": "reject", "behavior": "pass"})})
+    [_asked] = _review.pending("ws-r")
 
 
 def _capture(gate: dict[str, Any], at: Any = None) -> Any:

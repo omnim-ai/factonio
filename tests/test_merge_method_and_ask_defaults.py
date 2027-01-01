@@ -17,7 +17,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._repo_fixtures import _set_repo_field, _store
+from tests._repo_fixtures import _set_repo_field, _store, seed_check, seed_panel, seed_review
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -303,6 +303,13 @@ class TestAskDefaultsAndBackwardCompat(unittest.TestCase):
 
 class TestMergePrMethod(unittest.TestCase):
     def setUp(self) -> None:
+        TestMergePrMethod.setup_repo(self)
+        for number in (21, 22, 23):
+            stream = f"t-m-{number}"
+            seed_review(stream, {"code": f"t_code{number}", "behavior": f"t_behavior{number}"}, repository=REPO,
+                        change=number, head=SHA, verdicts={"code": "pass", "behavior": "pass"})
+
+    def setup_repo(self) -> None:
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.home = stack.enter_context(isolated_hermes_home(stores=True))
@@ -429,7 +436,7 @@ SPELLINGS = ("https://github.com/acme/sample", "acme/sample.git", "git@github.co
 class TestMergePrHardening(unittest.TestCase):
     """Strict inputs, an always-pinned `gh pr merge`, and fail-closed Verify / Panel state for the PR."""
 
-    setUp = TestMergePrMethod.setUp
+    setUp = TestMergePrMethod.setup_repo
     _merge = TestMergePrMethod._merge
 
     def _refused(self, res: dict[str, Any], gh: FakeGh, needle: str) -> None:
@@ -449,6 +456,7 @@ class TestMergePrHardening(unittest.TestCase):
                 self.assertEqual((res["refused"], res["check"], gh.calls), (True, "expected_head_sha", []))
                 self.assertIsNone(_merge_rows()[-1]["evidence"]["expected_head_sha"])
         gh = FakeGh()
+        self._round_for(SHA)
         with mock.patch("factonio.repos._run_gh", gh):
             self.assertTrue(merge_pr(REPO, 21, expected_head_sha=SHA.upper())["merged"])  # case-insensitive full SHA
         tool = _tool("factonio_land_change")
@@ -459,7 +467,9 @@ class TestMergePrHardening(unittest.TestCase):
     def test_gh_merge_is_always_pinned_to_the_live_full_head(self):
         from factonio.repos.publish_merge import _run_gh_merge
 
+        self._round_for(SHA)
         res, gh = self._merge()
+        self.assertTrue(res["merged"], res)
         merge = next(c for c in gh.calls if c[:2] == ["pr", "merge"])
         self.assertEqual(merge[merge.index("--match-head-commit") + 1], SHA)
         for head in (None, "", SHA[:7], "z" * 40):
@@ -469,53 +479,38 @@ class TestMergePrHardening(unittest.TestCase):
             run_gh.assert_not_called()
 
     def test_failing_pending_or_incomplete_verification_refuses_the_merge(self):
-        from tests._repo_fixtures import _complete
+        from tests._repo_fixtures import seed_check
 
         code, behavior = _verify_card("code"), _verify_card("behavior")
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, change=21, head=SHA)
         res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, "Verification is pending")
-        _complete(code, "pass")
-        _complete(behavior, "reject")
+        self._refused(res, gh, f"missing a done explicit pass for {code}, {behavior}")
+        seed_check("t-m", code, "pass")
+        seed_check("t-m", behavior, "reject")
         res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, f"Verify card {behavior} is done with verdict reject")
-        retry_code, retry_behavior = _verify_card("code"), _verify_card("behavior")
-        _complete(retry_code, "pass")
-        _complete(retry_behavior, "pass")
-        _spawn_row(verify_code_task_id=retry_code, verify_behavior_task_id="t_gone", blackbox_mode="full")
-        res, gh = self._merge()  # workstream inferred from the PR's cards
-        self._refused(res, gh, "the behavior check card t_gone was not found")
-        _spawn_row(verify_code_task_id=retry_code, verify_behavior_task_id=retry_behavior)
+        seed_review("t-m", {"code": _verify_card("code"), "behavior": "t_gone"}, repository=REPO, change=21,
+                    head=SHA, verdicts={"code": "pass"})
+        self._refused(*self._merge(), "missing a done explicit pass for t_gone")
+        self._round_for(SHA)
         res, _ = self._merge(workstream="t-m")
         self.assertTrue(res["merged"], res)
-        _spawn_row(verify_code_task_id=retry_code, blackbox_mode="mechanical_only")
+        seed_review("t-m", {"code": _verify_card("code")}, repository=REPO, change=21, head=SHA,
+                    mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True}, verdicts={"code": "pass"})
         self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
         self.assertEqual([r["result"] for r in _merge_rows()], ["refused", "refused", "refused", "merged", "merged"])
 
     def test_panel_consensus_must_pass_over_its_recorded_roster(self):
-        from tests._repo_fixtures import _complete
+        from factonio.ledger import LedgerUnavailable
 
-        lanes = []
-        for vendor in ("openai", "anthropic"):
-            stamp = f"- Verification panel: `vp_abc123` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n"
-            lanes.append({"vendor": vendor, "verify_code_task_id": _verify_card("code", panel=stamp),
-                          "verify_behavior_task_id": _verify_card("behavior", panel=stamp)})
-        _spawn_row(panel_id="vp_abc123", panel_lanes=[*lanes, {"verify_code_task_id": "t_lost"}])
-        for lane in lanes:
-            _complete(lane["verify_code_task_id"], "pass")
-            _complete(lane["verify_behavior_task_id"], "pass")
-        res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, "Verification panel vp_abc123 consensus is inconclusive")
-        _spawn_row(panel_id="vp_abc123", panel_lanes=lanes)
+        seed_panel("t-m", {"openai": "t_openai", "anthropic": "t_lost"}, "t_behavior", repository=REPO,
+                   head=SHA, change=21, verdicts={"t_openai": "pass", "t_behavior": "pass"})
+        self._refused(*self._merge(workstream="t-m"), "missing a done explicit pass for t_lost")
+        seed_check("t-m", "t_lost", "pass")
         self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
-        # The same pairs with one Behavior id lost never read as two Code Checks and one Behavior Check.
-        torn = [lanes[0], {k: v for k, v in lanes[1].items() if k != "verify_behavior_task_id"}]
-        for rows in (torn, [lanes[0], {**lanes[1], "verify_behavior_task_id": None}]):
-            _spawn_row(panel_id="vp_abc123", panel_lanes=rows)
-            res, gh = self._merge(workstream="t-m")
-            self._refused(res, gh, "Verification panel vp_abc123 consensus is inconclusive")
-        _spawn_row(panel_id="vp_def456", panel_lanes=[])
-        res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, "no recorded lane roster")
+        with self.assertRaisesRegex(LedgerUnavailable, "panel"):
+            seed_review("t-m", {"code": "t_code", "behavior": "t_behavior2"}, repository=REPO, head=SHA,
+                        change=21, rigor="high", panel_id="vp_def456", panel_lanes=[])
 
     def _merge_as(self, spec: str) -> tuple[dict[str, Any], FakeGh]:
         from factonio.repos import merge_pr
@@ -524,14 +519,10 @@ class TestMergePrHardening(unittest.TestCase):
         with mock.patch("factonio.repos._run_gh", gh):
             return merge_pr(spec, 21, expected_head_sha=SHA), gh
 
-    def _passing_then_incomplete_round(self, repo_slug: str = "acme-sample") -> None:
-        from tests._repo_fixtures import _complete
-
-        code, behavior = _verify_card("code"), _verify_card("behavior")
-        _complete(code, "pass")
-        _complete(behavior, "pass")
-        _spawn_row(repo_slug=repo_slug, verify_code_task_id=code, verify_behavior_task_id=behavior)
-        _spawn_row(repo_slug=repo_slug, verify_code_task_id=code, verify_behavior_task_id="t_gone")
+    def _passing_then_incomplete_round(self) -> None:
+        self._round_for(SHA)
+        seed_review("t-m", {"code": _verify_card("code"), "behavior": "t_gone"}, repository=REPO, change=21,
+                    head=SHA, verdicts={"code": "pass"})
 
     def test_unrelated_trail_volume_never_evicts_the_authoritative_round(self):
         from factonio import trail
@@ -541,7 +532,7 @@ class TestMergePrHardening(unittest.TestCase):
             trail.log_decision("note", workstream="t-m", repo_slug="acme-sample", phase="verify", why=f"n{i}",
                                evidence={"pr_number": 21 + i % 2})
         res, gh = self._merge()
-        self._refused(res, gh, "the behavior check card t_gone was not found")
+        self._refused(res, gh, "missing a done explicit pass for t_gone")
         self.assertEqual(res["check"], "verify_state")
 
     def test_every_repo_spelling_reaches_the_same_verify_state(self):
@@ -549,19 +540,25 @@ class TestMergePrHardening(unittest.TestCase):
         for spec in SPELLINGS:
             with self.subTest(spec=spec):
                 res, gh = self._merge_as(spec)
-                self._refused(res, gh, "the behavior check card t_gone was not found")
+                self._refused(res, gh, "missing a done explicit pass for t_gone")
                 self.assertEqual((res["check"], res["gate"]["repo"]), ("verify_state", REPO))
-        _spawn_row(panel_id="vp_url001", panel_lanes=[{"verify_code_task_id": "t_lost"}])
+        self._panel("vp_url001", {"openai": "reject", "google": "pass"})
         for spec in SPELLINGS:
             with self.subTest(panel=spec):
                 self._refused(*self._merge_as(spec), "Verification panel vp_url001 consensus is")
 
     def test_unregistered_repo_spellings_match_the_spawned_slug(self):
-        self._passing_then_incomplete_round(repo_slug="org-plain")
+        from factonio.repos.registry import remove_repo
+
+        self._round_for(SHA)
+        _register(self.home, "org/plain", checkout=False)
+        seed_review("t-plain", {"code": "t_missing", "behavior": "t_present"}, repository="org/plain",
+                    change=21, head=SHA, verdicts={"behavior": "pass"})
+        self.assertTrue(remove_repo("org/plain")["ok"])
         for spec in ("org/plain", "https://github.com/org/plain", "org/plain.git"):
             with self.subTest(spec=spec):
                 res, gh = self._merge_as(spec)  # the acme/sample cards never satisfy an org/plain round
-                self._refused(res, gh, "Verification is incomplete: the code check card")
+                self._refused(res, gh, "missing a done explicit pass for t_missing")
                 self.assertEqual(res["gate"]["repo"], "org/plain")
 
     def test_every_repo_spelling_runs_the_pinned_formal_spec_gate(self):
@@ -582,6 +579,7 @@ class TestMergePrHardening(unittest.TestCase):
     def test_an_unreadable_registered_checkout_refuses_a_pinned_merge(self):
         from factonio.repos import pr_gate
 
+        self._round_for(SHA)
         git_dir = self.home / "dev" / "sample" / ".git"
         for make, remove in ((git_dir.mkdir, git_dir.rmdir),
                              (lambda: git_dir.write_text("gitdir: /nonexistent\n"), git_dir.unlink)):
@@ -620,89 +618,28 @@ class TestMergePrHardening(unittest.TestCase):
                 self.assertEqual(res["check"], "verify_state")
             db.rmdir() if db.is_dir() else db.unlink()
 
-    def test_legacy_cards_without_a_roster_need_both_a_code_and_a_behavior_pass(self):
-        from tests._repo_fixtures import _complete
-
-        _complete(_verify_card("behavior"), "pass")
-        res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, "no Code Check card was found")
-        self.assertEqual(res["check"], "verify_state")
-        code = _verify_card("code")
-        _complete(code, "pass")
-        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
-
-    def test_a_sole_legacy_code_check_pass_refuses(self):
-        from tests._repo_fixtures import _complete
-
-        _complete(_verify_card("code"), "pass")
-        res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, "no Behavior Check card was found")
-        self.assertEqual(res["check"], "verify_state")
-
-    def test_a_same_second_legacy_reject_is_never_hidden_by_task_id_order(self):
-        from hermes_cli.kanban_db_connect import connect_closing
-        from tests._repo_fixtures import _complete
-
-        def card(kind: str, verdict: str, task_id: str, created_at: int) -> None:
-            with connect_closing() as conn:
-                conn.execute("INSERT INTO tasks (id,title,assignee,status,tenant,skills,created_at) "
-                             "VALUES (?,?,'factonio','running','t-m',?,?)",
-                             (task_id, f"[verify:{kind}] {REPO}#21", json.dumps([f"factonio:verify-{kind}"]),
-                              created_at))
-                conn.commit()
-            _complete(task_id, verdict)
-            with connect_closing() as conn:
-                conn.execute("UPDATE tasks SET created_at=? WHERE id=?", (created_at, task_id))
-                conn.commit()
-
-        from tests._repo_fixtures import known_workstream
-        known_workstream("t-m")
-        card("code", "pass", "t_ffffffff", 2000000000)
-        card("behavior", "pass", "t_dddddddd", 2000000000)
-        card("code", "reject", "t_00000000", 2000000000)
-        res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, "Verify card t_00000000 is done with verdict reject")
-        self.assertEqual(res["check"], "verify_state")
-        card("code", "pass", "t_11111111", 2000000001)  # a strictly newer passing re-run decides
-        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
-
-    def test_a_newer_archived_or_cancelled_legacy_check_is_never_hidden_by_an_older_pass(self):
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-        from tests._repo_fixtures import _complete
-
-        _complete(_verify_card("code"), "pass")
-        _complete(_verify_card("behavior"), "pass")
-        newer = _verify_card("code")
-        with connect_closing() as conn:
-            conn.execute("UPDATE tasks SET created_at = created_at + 10 WHERE id = ?", (newer,))
-            conn.commit()
-            self.assertTrue(kb.archive_task(conn, newer))
-        res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, f"Verify card {newer} is archived")
-        self.assertEqual(res["check"], "verify_state")
-
-    def test_an_archived_newer_duplicate_round_refuses_and_archiving_the_older_ones_lands(self):
+    def test_archiving_the_newer_round_does_not_undo_its_rejection(self):
         # #557: archiving the newer of two same-head rounds never hands the decision to the older pass
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
         from tests._repo_fixtures import _complete
 
-        def round_() -> list[str]:
+        def round_(verdict: str = "pass") -> list[str]:
             pair = [_verify_card("code"), _verify_card("behavior")]
-            for card in pair:
-                _complete(card, "pass")
-            _spawn_row(verify_code_task_id=pair[0], verify_behavior_task_id=pair[1], head_sha=SHA)
+            _complete(pair[0], verdict)
+            _complete(pair[1], "pass")
+            seed_review("t-m", {"code": pair[0], "behavior": pair[1]}, repository=REPO, head=SHA, change=21,
+                        verdicts={"code": verdict, "behavior": "pass"})
             return pair
 
         def archive(*cards: str) -> None:
             with connect_closing() as conn:
                 self.assertTrue(all([kb.archive_task(conn, c) for c in cards]))
 
-        older, newer = round_(), round_()
+        older, newer = round_(), round_("reject")
         archive(*newer)
         res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, f"Verify card {newer[0]} is archived with verdict pass")
+        self._refused(res, gh, f"Verify card {newer[0]} is done with verdict reject")
         self.assertEqual(res["check"], "verify_state")
         round_()  # the documented remedy: the newest round live, every older duplicate archived
         archive(*older)
@@ -725,7 +662,9 @@ class TestMergePrHardening(unittest.TestCase):
         from hermes_cli.kanban_db_connect import connect_closing
         with connect_closing(db_path=board) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
-        self.assertTrue(self._merge(workstream="t-m")[0]["merged"], "a readable board without tasks is no state")
+        self._refused(*self._merge(workstream="t-m"), "no review was recorded")
+        self._round_for(SHA)
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
 
     def _round_for(self, head: str) -> None:
         from tests._repo_fixtures import _complete
@@ -733,7 +672,8 @@ class TestMergePrHardening(unittest.TestCase):
         code, behavior = _verify_card("code"), _verify_card("behavior")
         _complete(code, "pass")
         _complete(behavior, "pass")
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=head)
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, change=21, head=head,
+                    verdicts={"code": "pass", "behavior": "pass"})
 
     def test_an_active_round_binds_its_verdict_to_the_live_pr_head(self):
         from factonio.repos import pr_gate, publish_verify
@@ -744,7 +684,7 @@ class TestMergePrHardening(unittest.TestCase):
         for allow in (False, True):  # a different patch, or no checkout able to prove continuity
             with self.subTest(allow=allow):
                 res, gh = self._merge(workstream="t-m", allow_patch_continuity=allow)
-                self._refused(res, gh, f"recorded for head {'b' * 40} but the live PR head is {SHA}")
+                self._refused(res, gh, f"recorded for head {'b' * 12} but the live PR head is {SHA[:12]}")
                 self.assertEqual(res["check"], "verify_state")
         (self.home / "dev" / "sample" / ".git").mkdir()  # a checkout to prove continuity in (formal gate stubbed)
         for continuous, merged in ((True, True), (False, False)):
@@ -756,97 +696,6 @@ class TestMergePrHardening(unittest.TestCase):
                 self.assertEqual(res["merged"], merged, res)
                 self.assertEqual(prove.call_args.args[1:], ("b" * 40, SHA))
                 self.assertEqual(prove.call_args.kwargs, {"base_ref": "origin/main"})
-
-    def test_legacy_cards_bind_a_recorded_head_and_unstamped_cards_still_pass(self):
-        from tests._repo_fixtures import _complete
-
-        code = _verify_card("code", panel=f"- Expected HEAD SHA: `{'b' * 40}`\n")
-        _complete(code, "pass")
-        _complete(_verify_card("behavior"), "pass")
-        res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, f"Verify card {code}: the verdict was recorded for head {'b' * 40}")
-        order = {code: 1.0}
-        newest_first = mock.patch("factonio.repos.publish_verify._created_at",
-                                  side_effect=lambda t: order.get(str(t.get("id")), 0.0))
-        rerun = _verify_card("code")
-        _complete(rerun, "pass", head_sha="c" * 40)  # a head recorded only in the run metadata binds too
-        order[rerun] = 2.0
-        with newest_first:
-            self._refused(*self._merge(workstream="t-m"), f"Verify card {rerun}: the verdict was recorded for head")
-        fresh = _verify_card("code")
-        _complete(fresh, "pass")
-        order[fresh] = 3.0
-        with newest_first:
-            self.assertTrue(self._merge(workstream="t-m")[0]["merged"], "an unstamped newest pass still merges")
-
-    def test_legacy_head_stamps_bind_only_from_the_card_header_and_fail_closed(self):
-        from tests._repo_fixtures import _complete
-
-        stale, order = "b" * 40, {}
-        _complete(_verify_card("behavior"), "pass")
-
-        def stamp(code_body: str) -> str:  # each stamped Code Check is the newest one
-            code = _verify_card("code", panel=code_body)
-            _complete(code, "pass")
-            order[code] = float(len(order) + 1)
-            return code
-
-        newest_last = mock.patch("factonio.repos.publish_verify._created_at",
-                                 side_effect=lambda t: order.get(str(t.get("id")), 0.0))
-        newest_last.start()
-        self.addCleanup(newest_last.stop)
-
-        for header, notes, merged in ((SHA, stale, True), (stale, SHA, False)):
-            with self.subTest(header=header[:1], notes=notes[:1]):  # free-text stamps never bind or conflict
-                code = stamp(f"- Expected HEAD SHA: `{header}`\n## Notes\n- Expected HEAD SHA: `{notes}`\n")
-                res, gh = self._merge(workstream="t-m")
-                if merged:
-                    self.assertTrue(res["merged"], res)
-                else:
-                    self._refused(res, gh, f"Verify card {code}: the verdict was recorded for head {stale}")
-        for bad in (f"`{SHA}`\n- Expected HEAD SHA: `{stale}`", "not-a-sha", "", f"`{SHA[:12]}`"):
-            with self.subTest(bad=bad):  # conflicting or malformed header stamps refuse, never pass unbound
-                code = stamp(f"- Expected HEAD SHA: {bad}\n")
-                res, gh = self._merge(workstream="t-m")
-                self._refused(res, gh, f"Verify card {code}: ambiguous or malformed Expected HEAD SHA stamp in card header")
-                self.assertEqual(res["check"], "verify_state")
-        stamp(f"- Expected HEAD SHA: `{SHA.upper()}`\n- Expected HEAD SHA: {SHA}\n")
-        self.assertTrue(self._merge(workstream="t-m")[0]["merged"], "identical header stamps bind their one SHA")
-        stamp("## Unit\n- Expected HEAD SHA: `" + stale + "`\n")  # no header and no run head: unstamped passes
-        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
-
-    def test_the_header_reader_mirrors_the_verification_card_header(self):
-        from factonio.verification import panel as verification
-        from factonio.repos import publish_merge
-
-        for body in ("- A\n## Notes\n- B", "## Unit\n- A", "## Panel\n- A\n  ##\n- B", "- A\r\n##\r\n- B",
-                     "- A\r## Request\r- B", "#- A\n##x\n- B", None, 7, "", "\t## brief\n- A"):
-            with self.subTest(body=body):
-                self.assertEqual(publish_merge._card_header(body), verification._card_header_block(body))
-
-    def test_a_legacy_head_is_read_only_from_the_run_that_supplied_the_verdict(self):
-        from factonio.repos import round_scope
-        from tests._repo_fixtures import _complete
-
-        old_head = "b" * 40
-        code = _verify_card("code")
-        _complete(code, "reject", head_sha=old_head)
-        _complete(_verify_card("behavior"), "pass")
-        real_read = round_scope.read_verify_cards
-
-        def rerun(meta: dict[str, Any]) -> Any:
-            def read() -> Any:
-                cards = real_read()
-                for task, runs in cards or []:
-                    if task["id"] == code:
-                        runs.append({"metadata": json.dumps(meta), "outcome": "completed"})
-                return cards
-            return mock.patch.object(round_scope, "read_verify_cards", side_effect=read)
-
-        with rerun({"verdict": "pass"}):  # run #2 passes without a head: run #1's old head never binds it
-            self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
-        with rerun({"verdict": "pass", "head_sha": old_head}):
-            self._refused(*self._merge(workstream="t-m"), f"Verify card {code}: the verdict was recorded for head {old_head}")
 
     def test_a_pinned_merge_refuses_a_missing_pr_head_without_local_formal_hooks(self):
         from tests._repo_fixtures import _git_env, _make_origin
@@ -862,43 +711,42 @@ class TestMergePrHardening(unittest.TestCase):
         from factonio import trail
         from factonio.repos.publish_merge import verify_state_refusal
 
-        lanes = self._panel("vp_big001", {"openai": "pass", "google": "pass"})
-        _spawn_row(panel_id="vp_big001", panel_lanes=lanes)
+        self._panel("vp_big001", {"openai": "pass", "google": "pass"})
         for i in range(505):
             trail.log_decision("note", workstream="t-m", repo_slug="acme-sample", phase="verify", why=f"n{i}")
-        self.assertIsNone(verify_state_refusal(REPO, 21))
+        self.assertIsNone(verify_state_refusal(REPO, 21, head_sha=SHA))
         self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
-        _spawn_row(panel_id="vp_big001", panel_lanes=[*lanes, {"verify_code_task_id": "t_lost"}])
-        _spawn_row(panel_id="vp_big001", panel_lanes=lanes)
+        self._panel("vp_big002", {"openai": "reject", "google": "pass"})
         newest = next(r for r in trail.query_decisions(limit=1000) if r["decision"] == "spawn_verify")
         trail.log_decision("note", why="internal correction", supersedes_id=newest["id"])
         res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, "Verification panel vp_big001 consensus is")
+        self._refused(res, gh, "Verification panel vp_big002 consensus is reject")
         self.assertEqual(res["check"], "verify_state")
 
-    def _panel(self, panel_id: str, verdicts: dict[str, str]) -> list[dict[str, Any]]:
-        from tests._repo_fixtures import _complete
-
-        lanes = []
-        for vendor, verdict in verdicts.items():
-            stamp = f"- Verification panel: `{panel_id}` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n"
-            lane = {"vendor": vendor, "verify_code_task_id": _verify_card("code", panel=stamp),
-                    "verify_behavior_task_id": _verify_card("behavior", panel=stamp)}
-            _complete(lane["verify_code_task_id"], verdict)
-            _complete(lane["verify_behavior_task_id"], "pass")
-            lanes.append(lane)
-        return lanes
+    def _panel(self, panel_id: str, verdicts: dict[str, str]) -> None:
+        codes = {vendor: _verify_card("code") for vendor in verdicts}
+        behavior = _verify_card("behavior")
+        reports = {codes[v]: verdict for v, verdict in verdicts.items()}
+        seed_panel("t-m", codes, behavior, repository=REPO, head=SHA, change=21, panel_id=panel_id,
+                   verdicts={**reports, behavior: "pass"})
 
     def test_a_mismatched_caller_workstream_never_hides_verify_or_panel_state(self):
         from tests._repo_fixtures import _complete
 
         code, behavior = _verify_card("code"), _verify_card("behavior")
-        self._refused(*self._merge(workstream="t-other"), "Verification is pending")
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, head=SHA, change=21)
+        mismatch = "Workstream t-other has no Verification of this target; t-m/(no Unit) reviewed it"
+        self._refused(*self._merge(workstream="t-other"), mismatch)
+        self._refused(*self._merge(workstream="t-m"), f"missing a done explicit pass for {code}, {behavior}")
         _complete(code, "pass")
         _complete(behavior, "reject")
-        self._refused(*self._merge(workstream="t-other"), f"Verify card {behavior} is done with verdict reject")
-        _spawn_row(panel_id="vp_rej001", panel_lanes=self._panel("vp_rej001", {"openai": "reject", "google": "pass"}))
-        self._refused(*self._merge(workstream="t-other"), "Verification panel vp_rej001 consensus is")
+        seed_check("t-m", code, "pass")
+        seed_check("t-m", behavior, "reject")
+        self._refused(*self._merge(workstream="t-other"), mismatch)
+        self._refused(*self._merge(workstream="t-m"), f"Verify card {behavior} is done with verdict reject")
+        self._panel("vp_rej001", {"openai": "reject", "google": "pass"})
+        self._refused(*self._merge(workstream="t-other"), mismatch)
+        self._refused(*self._merge(workstream="t-m"), "Verification panel vp_rej001 consensus is")
 
     def test_one_behavior_check_panel_gates_the_change_as_a_whole(self):
         from factonio.repos.publish_merge import verify_state_outcome
@@ -912,33 +760,24 @@ class TestMergePrHardening(unittest.TestCase):
                                                 "model=`m`)\n")
 
             codes, behavior = [card("code", v) for v in ("openai", "google")], card("behavior", "unknown")
-            rows = [{"verify_code_task_id": c, "verify_behavior_task_id": None} for c in codes]
-            rows.append({"verify_code_task_id": None, "verify_behavior_task_id": behavior})
-            _spawn_row(panel_id=panel_id, panel_lanes=rows, expected_lane_ids=[*codes, behavior])
+            seed_panel("t-m", {"openai": codes[0], "google": codes[1]}, behavior, repository=REPO, head=SHA,
+                       change=21, panel_id=panel_id, verdicts={c: "pass" for c in codes})
             for code in codes:
                 _complete(code, "pass")
             with self.subTest(verdict=verdict):
-                self._refused(*self._merge(workstream="t-m"), "Verification is pending: card(s)")
+                self._refused(*self._merge(workstream="t-m"), f"missing a done explicit pass for {behavior}")
                 self.assertFalse(verify_state_outcome(REPO, 21, head_sha=SHA).countersignable)
                 _complete(behavior, verdict)
+                seed_check("t-m", behavior, verdict)
                 out = verify_state_outcome(REPO, 21, head_sha=SHA)
                 # A failing Behavior Check is excepted as this panel only, never as a Card of its own.
                 self.assertEqual((out.panel_consensus if want else out.refusal, out.failing_card_ids), (want, []))
                 self.assertEqual(out.countersignable, want is not None)
-                _spawn_row(panel_id=panel_id, panel_lanes=rows, expected_lane_ids=[*codes, behavior, "t_lost"])
+                seed_panel("t-m", {"openai": _verify_card("code"), "google": f"t_lost{n}"}, _verify_card("behavior"),
+                           repository=REPO, head=SHA, change=21)
                 out = verify_state_outcome(REPO, 21, head_sha=SHA)
-                self.assertEqual((out.refusal is None, out.countersignable), (False, False))
-
-    def test_panel_cards_without_an_active_roster_fail_closed(self):
-        from factonio import trail
-
-        lanes = self._panel("vp_miss01", {"openai": "reject", "google": "pass"})
-        self._refused(*self._merge(workstream="t-m"), "vp_miss01 have no active spawn_verify roster")
-        _spawn_row(panel_id="vp_miss01", panel_lanes=lanes)
-        row = next(r for r in trail.query_decisions() if r["decision"] == "spawn_verify")
-        trail.log_decision("note", why="internal correction", supersedes_id=row["id"])
-        self._refused(*self._merge(workstream="t-m"), "vp_miss01 have no active spawn_verify roster")
-        self.assertEqual({r["result"] for r in _merge_rows()}, {"refused"})
+                self.assertIn(f"t_lost{n}", out.refusal)
+                self.assertFalse(out.countersignable)
 
     def test_only_an_active_rounds_rejected_verdicts_carry_a_countersignable_failing_set(self):
         from factonio.repos.publish_merge import verify_state_outcome, verify_state_refusal
@@ -949,25 +788,32 @@ class TestMergePrHardening(unittest.TestCase):
             self.assertEqual(out.refusal, verify_state_refusal(REPO, 21, head_sha=SHA))
             return out
 
-        self.assertEqual((outcome().refusal, outcome().countersignable), (None, False))
+        self.assertIn("no review was recorded", outcome().refusal)
+        self.assertFalse(outcome().countersignable)
         code, behavior = _verify_card("code"), _verify_card("behavior")
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, head=SHA.upper(), change=21)
         self.assertFalse(outcome().countersignable, "pending cards")
         _complete(code, "reject")
         _complete(behavior, "inconclusive")
-        self.assertFalse(outcome().countersignable, "legacy cards without an active round")
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA.upper())
+        self.assertFalse(outcome().countersignable, "Card completion is not a handoff")
+        seed_check("t-m", code, "reject")
+        seed_check("t-m", behavior, "inconclusive")
         out = outcome()
         self.assertEqual(out.refusal, f"Verify card {code} is done with verdict reject")
         self.assertEqual((dict(out.verdicts), out.panel_id, out.round_head_sha, out.workstreams),
                          ({code: "reject", behavior: "inconclusive"}, None, SHA, ("t-m",)))
-        _spawn_row(verify_code_task_id=code, blackbox_mode="mechanical_only")
-        self.assertFalse(outcome().countersignable, "no Mechanical Checks receipt replaces the Behavior Check")
-        _spawn_row(verify_code_task_id=code, blackbox_mode="mechanical_only",
-                   mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
-        self.assertEqual((dict(outcome().verdicts), outcome().round_head_sha), ({code: "reject"}, None))
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id="t_gone")
+        from factonio.ledger import LedgerUnavailable
+
+        code = _verify_card("code")
+        with self.assertRaisesRegex(LedgerUnavailable, "Mechanical Checks"):
+            seed_review("t-m", {"code": code}, repository=REPO, head=SHA, change=21)
+        seed_review("t-m", {"code": code}, repository=REPO, head=SHA, change=21, verdicts={"code": "reject"},
+                    mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
+        self.assertEqual((dict(outcome().verdicts), outcome().round_head_sha), ({code: "reject"}, SHA))
+        seed_review("t-m", {"code": _verify_card("code"), "behavior": "t_gone"}, repository=REPO, head=SHA,
+                    change=21, verdicts={"code": "reject"})
         self.assertFalse(outcome().countersignable, "a missing card")
-        _spawn_row(panel_id="vp_rej001", panel_lanes=self._panel("vp_rej001", {"openai": "reject", "google": "pass"}))
+        self._panel("vp_rej001", {"openai": "reject", "google": "pass"})
         self.assertEqual((outcome().panel_id, outcome().panel_consensus, outcome().failing_card_ids),
                          ("vp_rej001", "reject", []))
 
@@ -1103,6 +949,8 @@ class TestPolicyGate(unittest.TestCase):
         self.home = stack.enter_context(isolated_hermes_home(stores=True))
         stack.enter_context(_no_worker_env())
         _register(self.home, checkout=False)  # formal_spec gate: TestMergePrHardening + test_pr_gate_and_git
+        seed_review("t-m", {"code": "t_code", "behavior": "t_behavior"}, repository=REPO, change=21,
+                    head=SHA, verdicts={"code": "pass", "behavior": "pass"})
         stack.enter_context(mock.patch("factonio.repos._run_gh", FakeGh()))  # a landing prompt reads the live branches
         self.gate = agent_tools
         self.hook = agent_tools.make_pre_tool_call_hook(None)
@@ -1210,7 +1058,7 @@ class TestPolicyGate(unittest.TestCase):
         again, second = self._merge_tool(self.merge_args)
         self.assertEqual(first.merge_flags() + second.merge_flags(), [])
         self.assertEqual(out["question_id"], again["question_id"])
-        q = next(e for e in ledger.read("repo:acme-sample") if e.id == out["question_id"])
+        q = next(e for e in ledger.read("t-m") if e.id == out["question_id"])
         for part in ("acme-sample", "#21", SHA, "squash"):
             self.assertIn(part, json.dumps(q.data))
         for flag, value in (("delete_branch", True), ("allow_patch_continuity", False),

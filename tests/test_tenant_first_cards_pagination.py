@@ -243,11 +243,18 @@ class TestWorkstreamFirstCardsPaginationRepro(unittest.TestCase):
             _register(home, "omnim-ai/factonio")
             seed_plan(two_unit_workstream, definition("planned-units-backend", "sidebar-collapsed-workstream-ui"),
                       repository="omnim-ai/factonio", card="t_two_define")
-            from tests._repo_fixtures import seed_build
+            from tests._repo_fixtures import seed_build, seed_review
             for number, unit, start, count, step in ((176, "planned-units-backend", 60, 18, 3), (177, "sidebar-collapsed-workstream-ui", 500, 6, 2)):
                 for i in range(0, count, step):
-                    seed_build(two_unit_workstream, f"t_{number}_{i:02d}", unit, repository="omnim-ai/factonio",
-                               created=int(base_ts + start + i), seq=start + i, handoff={"pr_number": number})
+                    build = f"t_{number}_{i:02d}"
+                    seed_build(two_unit_workstream, build, unit, repository="omnim-ai/factonio",
+                               created=int(base_ts + start + i), seq=start + i, handoff={"pr_number": number, "head": SHA})
+                    cards = {"code": f"t_{number}_{i+1:02d}"}
+                    if step == 3:
+                        cards["behavior"] = f"t_{number}_{i+2:02d}"
+                    seed_review(two_unit_workstream, cards, repository="omnim-ai/factonio", head=SHA, change=number,
+                                unit=unit, build=build, verdicts=dict.fromkeys(cards, "pass"),
+                                mechanical_checks_receipt={"ran": True, "ok": True})
             _record_merged_pr(vanished_workstream, 101)
             _record_merged_pr(two_unit_workstream, 176)
             _record_merged_pr(two_unit_workstream, 177)
@@ -315,6 +322,8 @@ class TestWorkstreamFirstCardsPaginationRepro(unittest.TestCase):
 
 def _wire(cid: str, phase: str, *, at: float, status: str = "done", **extra: Any) -> dict[str, Any]:
     """One serialized Thread Card as `GET /cards` emits it (the fields the summary core reads)."""
+    if phase in ("verify-code", "verify-behavior"):
+        extra = dict({"review_seq": 1, "review_latest": True, "review_passed": extra.get("verdict") == "pass"}, **extra)
     return {"id": cid, "phase": phase, "status": status, "created_at": at, "started_at": None, "workstream": "ws",
             "title": f"[{phase}] {cid}", "parents": [], "pr": None, "local_target": None, "unit": None,
             "verdict": None, "block_kind": None, "block_reason": None, "last_error": None, "summary": None,
@@ -373,7 +382,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual(self._ws([reject])["attention_subtitle"], {"text": "Two tests fail", "tone": "bad"})
         reject["attention_summary"] = None
         self.assertEqual(self._ws([reject])["attention_subtitle"]["text"], "Tests fail hard")
-        fixed = self._ws([_wire("b1", "build", at=1, pr=_pr(3)), reject,
+        fixed = self._ws([_wire("b1", "build", at=1, pr=_pr(3)), dict(reject, review_latest=False),
                           _wire("b3", "build", at=4, pr=_pr(3), status="running")])
         self.assertEqual((fixed["state"], fixed["units"][0]["badge"], fixed["attention_subtitle"]),
                          ("active", "Building", None))
@@ -519,12 +528,21 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         cards = [_wire("b", "build", at=1, local_target=target), *lanes]
         passed = [{"decision": "verify_panel_consensus", "result": "pass", "ts": "2026-01-02T00:00:00Z",
                    "evidence": {"panel_id": "vp_1", "lanes": ["v0", "v1", "v2"]}}]
+        panel = dict(id="vp_1", consensus="pass", expected_lanes=3, decided_lanes=3, created_at=2,
+                     has_disagreement=False, dissent_lead=None)
+        for lane in lanes:
+            lane["panel_result"] = panel
         ws = self._ws(cards, trail=passed)
         self.assertEqual((ws["human_badge"], ws["human_turn"], ws["units"][0]["state"], ws["units"][0]["badge"],
                           ws["units"][0]["tone"]), ("Ready to publish", True, "human", "Ready to publish", "warn"))
-        pending = self._ws(cards)
+        for lane in lanes:
+            lane["review_passed"] = False
+        panel.update(consensus="pending", decided_lanes=2)
+        lanes[1]["verdict"] = None
+        pending = self._ws(cards, trail=passed)
         self.assertEqual((pending["human_turn"], pending["units"][0]["badge"], pending["state"]),
                          (False, "Pending", "active"))
+        panel.update(consensus="reject", decided_lanes=3, has_disagreement=True, dissent_lead="anthropic reject vs openai pass")
         lanes[1]["verdict"] = "reject"
         lanes[1]["summary"] = "Unsafe"
         split = self._ws(cards, trail=passed)
@@ -533,6 +551,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         spawned = [{"decision": "spawn_verify", "ts": "2026-01-01T00:00:00Z",
                     "evidence": {"panel_id": "vp_1", "expected_lane_count": 4, "panel_lanes": [{"task_id": "v9"}]}}]
         lanes[1]["verdict"] = "pass"
+        panel.update(consensus="inconclusive", expected_lanes=4, has_disagreement=False, dissent_lead=None)
         short = self._ws(cards, trail=passed + spawned)
         self.assertEqual(short["units"][0]["badge"], "Inconclusive")
 
@@ -589,8 +608,9 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         def rnd(branch: str, sha: str, at: int, code: str = "pass") -> list[dict[str, Any]]:
             t = {"repo": "group/sub/app", "branch": branch, "head_sha": sha, "base_branch": "main"}
             return [_wire(f"b{sha[0]}", "build", at=at, local_target=t),
-                    _wire(f"c{sha[0]}", "verify-code", at=at + 1, local_target=t, verdict=code),
-                    _wire(f"h{sha[0]}", "verify-behavior", at=at + 2, local_target=t, verdict="pass")]
+                    _wire(f"c{sha[0]}", "verify-code", at=at + 1, local_target=t, verdict=code, review_seq=at),
+                    _wire(f"h{sha[0]}", "verify-behavior", at=at + 2, local_target=t, verdict="pass",
+                          review_seq=at, review_passed=code == "pass")]
 
         def unit(branch: str, cards: list[dict[str, Any]]) -> tuple[Any, ...]:
             landed = {"repo": "group/sub/app", "number": None, "change_id": branch, "head_sha": SHA,
@@ -671,8 +691,9 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         def rnd(sha: str, at: int, code: str = "pass") -> list[dict[str, Any]]:
             t = {"repo": "group/sub/app", "branch": "feat/kept", "head_sha": sha, "base_branch": "main"}
             return [_wire(f"b{sha[0]}", "build", at=at, local_target=t),
-                    _wire(f"c{sha[0]}", "verify-code", at=at + 1, local_target=t, verdict=code),
-                    _wire(f"h{sha[0]}", "verify-behavior", at=at + 2, local_target=t, verdict="pass")]
+                    _wire(f"c{sha[0]}", "verify-code", at=at + 1, local_target=t, verdict=code, review_seq=at),
+                    _wire(f"h{sha[0]}", "verify-behavior", at=at + 2, local_target=t, verdict="pass",
+                          review_seq=at, review_passed=code == "pass")]
 
         def landed(sha: str) -> dict[str, Any]:
             return {"merged_prs": [{"repo": "group/sub/app", "number": None, "change_id": "feat/kept",
@@ -763,10 +784,17 @@ def _cs_cards(**over: Any) -> list[dict[str, Any]]:
              _wire("v2", "verify-behavior", at=3, pr=_cs_pr(head), verdict="pass")]
     for card in cards:
         card.update(over.pop(card["id"], {}))
-    return cards + over.pop("extra", [])
+    extra = over.pop("extra", [])
+    latest = not any(c["phase"] == "build" for c in extra)
+    passed = latest and all(c["verdict"] == "pass" for c in cards[1:] + extra)
+    for card in cards[1:]:
+        card.update(review_latest=latest, review_passed=passed)
+    return cards + extra
 
 
-_CS_PANEL = [_wire(f"p{i}", "verify-code", at=2.5 + i, pr=_cs_pr(), verdict=v, panel_id="vp_1", panel_vendor=vendor)
+_CS_PANEL = [_wire(f"p{i}", "verify-code", at=2.5 + i, pr=_cs_pr(), verdict=v, panel_id="vp_1", panel_vendor=vendor,
+                   review_passed=False, panel_result=dict(id="vp_1", consensus="reject", expected_lanes=4, decided_lanes=4,
+                   has_disagreement=True, dissent_lead="openai reject vs anthropic pass", created_at=2))
              for i, (v, vendor) in enumerate((("reject", "openai"), ("pass", "anthropic")))]
 _CS_GATE = {"target_mode": "pr", "pr_number": 7, "repo_slug": "acme-api", "ts": "2099-01-01T00:00:00Z"}
 
@@ -964,7 +992,10 @@ class TestCountersignedUnitState(unittest.TestCase):
                                                "head_sha": CS_HEAD,
                                                "published_pr": "https://github.com/acme/api/pull/7"})
                     conn.commit()
-                # The review was accepted when both lanes had finished. A reopened lane still blocks.
+                # Even a matching acceptance cannot cover a lane that has not reported.
+                from tests._repo_fixtures import seed_review
+                seed_review("ws", dict(code="v1", behavior="v2"), repository="acme/api", head=CS_HEAD, change=7,
+                            verdicts=dict(code="reject", behavior=behavior[1]), round_id="d_round")
                 facts = dict(repository="acme/api", slug="acme-api", change_id=7, card_id="v1", round="d_round",
                              after="", before_publication=False, findings=["Code Check rejected"], reruns={}, unit=None, scope="built_in",
                              review=dict(repo="acme/api", round_id="d_round", head_sha=CS_HEAD, base_branch="main",
@@ -1276,6 +1307,11 @@ def _seed_governed(db_path: Path, workstream: str) -> None:
         conn.commit()
 
 
+    from tests._repo_fixtures import seed_panel
+    seed_panel(workstream, {"openai": "t_v0", "anthropic": "t_v1"}, "t_v2", repository=pr["repo"], change=7,
+               head=SHA, unit="u1", panel_id="vp_abc", verdicts=dict.fromkeys(("t_v0", "t_v1", "t_v2"), "pass"))
+
+
 class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
     """`GET /workstreams` reads governing panel / design decisions regardless of later unrelated trail rows."""
 
@@ -1310,6 +1346,11 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]), expected)
             trail.log_decision("note", workstream=self.T, phase="verify", actor="human", why="reopen",
                                supersedes_id=consensus["id"])
+            ws = self._summary(client)
+            self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]), expected)
+            from tests._repo_fixtures import seed_panel
+            seed_panel(self.T, {"openai": "t_new0", "anthropic": "t_new1"}, "t_new2", repository="omnim-ai/factonio",
+                       head=SHA, change=7, unit="u1", panel_id="vp_next")
             ws = self._summary(client)
             self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]),
                              ("active", [("Pending", False)]))
@@ -1349,17 +1390,21 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             init_trail_store(db)  # only Workstream start creates trail.db
             trail.log_decision("verify_panel_consensus", workstream=self.T, phase="design", card_id="t_g", db_path=db)
             trail.log_decision("spawn_verify", workstream="other", phase="verify", db_path=db)
+            from tests._landing import landing
+            landing(workstream=self.T, result="merged", evidence={"change_id": 1})
+            landing(workstream="other", result="merged", evidence={"change_id": 2})
             rows = trail.governing_decisions_from_trail([self.T, "other"], db_path=db)
             self.assertEqual({t: [r["decision"] for r in v or ()] for t, v in rows.items()},
-                             {self.T: ["verify_panel_consensus"], "other": ["spawn_verify"]})
+                             {self.T: ["land_change"], "other": ["land_change"]})
             trail.log_decision("verify_panel_consensus", workstream="other", phase="verify", db_path=db)
+            landing(workstream="other", result="merged", evidence={"change_id": 3})
             # Chunked: more workstreams than SQLite's bound-variable limit, newest first within each workstream.
             with contextlib.closing(sqlite3.connect(":memory:")) as probe:
                 many = [f"t{i:06d}" for i in range(probe.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) + 1)]
             rows = trail.governing_decisions_from_trail([*many, self.T, "other"], db_path=db)
             self.assertEqual(len(rows), len(many) + 2)
-            self.assertEqual([r["decision"] for r in rows["other"] or ()], ["verify_panel_consensus", "spawn_verify"])
-            self.assertEqual([r["decision"] for r in rows[self.T] or ()], ["verify_panel_consensus"])
+            self.assertEqual([r["evidence"]["change_id"] for r in rows["other"] or ()], [3, 2])
+            self.assertEqual([r["evidence"]["change_id"] for r in rows[self.T] or ()], [1])
             db.unlink()
             for shape in ("dir", "corrupt"):
                 db.mkdir() if shape == "dir" else db.write_bytes(b"not a database" * 100)
@@ -1380,20 +1425,25 @@ def _seed_status_board(db_path: Path) -> None:
         pr7 = {"published_pr": "https://github.com/omnim-ai/factonio/pull/7"}
         _insert_card(conn, task_id="t_m_build", title="[build] merged", workstream="ws-att", session_id="s",
                      skill="factonio:build", created_at=now, body="- Unit: `u1`\n", run_meta=pr7)
-        _insert_card(conn, task_id="t_m_block", title="[verify:code] merged", workstream="ws-att", session_id="s",
-                     skill="factonio:verify-code", created_at=now + 1, status="blocked", body="- Unit: `u1`\n",
+        _insert_card(conn, task_id="t_m_block", title="[build] merged", workstream="ws-att", session_id="s",
+                     skill="factonio:build", created_at=now + 1, status="blocked", body="- Unit: `u1`\n",
                      run_meta={**pr7, "verdict": "reject"}, parents=("t_m_build",))
         _insert_card(conn, task_id="t_rej", title="[verify:code] open", workstream="ws-att", session_id="s",
                      skill="factonio:verify-code", created_at=now + 2, body="- Unit: `u2`\n",
                      run_meta={"verdict": "reject"})
-        _insert_card(conn, task_id="t_inc", title="[verify:behavior] loose", workstream="", session_id="s",
-                     skill="factonio:verify-behavior", created_at=now + 3, run_meta={})
+        _insert_card(conn, task_id="t_inc", title="[build] loose", workstream="", session_id="s",
+                     skill="factonio:build", created_at=now + 3, run_meta={"verdict": "inconclusive"})
         conn.execute("UPDATE task_runs SET outcome = 'inconclusive' WHERE task_id = 't_inc'")
         _insert_card(conn, task_id="t_triage", title="[define] loose", workstream="", session_id="s",
                      skill="factonio:define", created_at=now + 4, status="triage")
         _insert_card(conn, task_id="t_arch", title="[verify:code] gone", workstream="ws-att", session_id="s",
                      skill="factonio:verify-code", created_at=now + 5, status="archived", run_meta={"verdict": "reject"})
         conn.commit()
+
+
+    from tests._repo_fixtures import seed_review
+    seed_review("ws-att", dict(code="t_rej"), repository="omnim-ai/factonio", unit="u2", change=8, head=SHA,
+                mechanical_checks_receipt=dict(ran=True, ok=True, hooks_ok=True), verdicts=dict(code="reject"))
 
 
 class TestLightweightStatusCounts(unittest.TestCase):
@@ -1506,9 +1556,11 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             self.assertEqual(body.status_code, 200, body.text)
             rows = body.json()["workstreams"][self.T]["governing_trail"]
             self.assertEqual([(r["decision"], r["result"]) for r in rows][:1], [("land_change", "merged")])
-            self.assertEqual({r["decision"] for r in rows}, {"land_change", "spawn_verify", "verify_panel_consensus"})
-            self.assertIn(consensus["id"], [r["id"] for r in rows])
-            self.assertIn(panel["id"], [r["id"] for r in rows])
+            self.assertEqual({r["decision"] for r in rows}, {"land_change"})
+            self.assertNotIn(consensus["id"], [r["id"] for r in rows])
+            self.assertNotIn(panel["id"], [r["id"] for r in rows])
+            self.assertEqual({c["id"]: c["panel_result"]["consensus"] for c in body.json()["cards"] if c["panel_id"]},
+                             {"t_v0": "pass", "t_v1": "pass", "t_v2": "pass"})
             self.assertNotIn("holdout", body.text.lower())
             with mock.patch.object(metrics, "governing_decisions_from_trail",
                                    wraps=metrics.governing_decisions_from_trail) as gov:
@@ -1547,12 +1599,15 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             self.assertEqual(body.status_code, 200, body.text)
             self.assertNotIn("/srv/private", body.text)
             rows = {r["card_id"] or r["decision"]: r for r in body.json()["workstreams"][self.T]["governing_trail"]}
-            self.assertEqual(rows["spawn_verify"]["evidence"], {
-                "panel_id": "vp_abc", "panel_lanes": [{"verify_code_task_id": "t_v0"}, {"verify_code_task_id": "t_v1"}]})
-            consensus = rows["verify_panel_consensus"]
-            self.assertEqual((consensus["result"], consensus["is_superseded"]), ("pass", False))
-            self.assertEqual(consensus["evidence"], {"panel_id": "vp_abc",
-                                                     "lanes": [{"task_id": "t_v0"}, {"task_id": "t_v1"}]})
+            self.assertNotIn("spawn_verify", rows)
+            self.assertNotIn("verify_panel_consensus", rows)
+            lanes = {c["id"]: c for c in body.json()["cards"] if c["panel_id"] == "vp_abc"}
+            self.assertEqual(set(lanes), {"t_v0", "t_v1", "t_v2"})
+            self.assertEqual({c["panel_vendor"] for c in lanes.values()}, {None, "openai", "anthropic"})
+            for lane in lanes.values():
+                result = lane["panel_result"]
+                self.assertEqual(result, dict(id="vp_abc", consensus="pass", expected_lanes=3, decided_lanes=3,
+                                             has_disagreement=False, dissent_lead=None, created_at=lane["created_at"]))
             for row in rows.values():
                 self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS), row["decision"])
             self.assertEqual((rows["t_g"]["decision"], rows["t_g"]["phase"],
@@ -1614,11 +1669,10 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             for i, summary in enumerate((*unsafe, "code=pass, behavior=reject"))
         ])
         self.assertNotIn("/srv/private", text)
-        by_panel = {r["evidence"]["panel_id"]: r["evidence"] for r in rows["verify_panel_consensus"]}
-        safe = by_panel.pop(f"vp_{len(unsafe):06x}")
-        self.assertEqual(safe, {"panel_id": f"vp_{len(unsafe):06x}", "has_disagreement": True, "lane_count": 2,
-                                "disagreement_summary": "code=pass, behavior=reject", "missing_lane_ids": ["t_ok"]})
-        self.assertEqual([("disagreement_summary" in ev) for ev in by_panel.values()], [False] * len(unsafe))
+        self.assertNotIn("verify_panel_consensus", rows)
+        for summary in (*unsafe[:-1], "code=pass, behavior=reject"):
+            self.assertNotIn(json.dumps(summary), text)
+        self.assertNotIn("missing_lane_ids", text)
 
     def test_land_change_evidence_keeps_only_positive_ids_canonical_repos_and_forge_urls(self):
         bad = {"change_id": -1, "repo": "file:///srv/private/repo", "url": "file:///srv/private/report", "why": "x"}
@@ -1670,9 +1724,11 @@ class TestStatusCountsParseVerdictJson(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
-                _insert_card(conn, task_id="t_esc", title="[verify:code] escaped", workstream="ws-esc", session_id="s",
+                _insert_card(conn, task_id="t_esc", title="[build] escaped", workstream="ws-esc", session_id="s",
+                             skill="factonio:build", created_at=time.time(), run_meta={})
+                _insert_card(conn, task_id="forged", title="[verify:code] escaped", workstream="ws-other", session_id="s",
                              skill="factonio:verify-code", created_at=time.time(), run_meta={})
-                conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_esc'", (r'{"\u0076erdict":"reject"}',))
+                conn.execute("UPDATE task_runs SET metadata = ?", (r'{"\u0076erdict":"reject"}',))
                 conn.commit()
             expected = {"rejected": 1, "attention": 1, "unresolved_attention": 1}
             full = metrics.thread_cards(home / "kanban.db", limit=10_000)["counts"]

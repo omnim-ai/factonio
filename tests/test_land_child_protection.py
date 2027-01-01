@@ -103,6 +103,16 @@ class _Case(unittest.TestCase):
         from factonio.foundation.git_cli import use_runner
         from factonio.repos import land_change
 
+        from factonio import ledger
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _register
+
+        if not ledger.read("t-parent"):
+            if repo == REPO:
+                _register(Path(os.environ["HERMES_HOME"]), repo, checkout=False)
+            base = forge.prs[number]["baseRefName"] if isinstance(forge, Gh) else "main"
+            seed_review("t-parent", {"code": "t_parent_code", "behavior": "t_parent_behavior"}, repository=repo, change=number,
+                        head=HEAD, base=base, verdicts={"code": "pass", "behavior": "pass"})
         with use_runner(forge):
             return land_change(repo, number, **{"expected_head_sha": HEAD, "check_trunk_drift": False, **kw})
 
@@ -286,6 +296,9 @@ class TestOutcomes(_Case):
         gh.denied, gh.unreadable = {730}, {731}
         from tests.test_merge_method_and_ask_defaults import _register
         _register(self.home, REPO, checkout=False)
+        from tests._repo_fixtures import seed_review
+        seed_review("t-parent", {"code": "t_c", "behavior": "t_b"}, repository=REPO, change=725,
+                    head=HEAD, verdicts={"code": "pass", "behavior": "pass"})
         with use_runner(gh), mock.patch("factonio.trail.record_transition", return_value=None):
             code, out, err = _cli(owner=True)("land-change", REPO, "725", "--expected-head-sha", HEAD)
         lines = out.splitlines()

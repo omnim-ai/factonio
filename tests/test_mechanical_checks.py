@@ -1,6 +1,6 @@
 """The deterministic zero-LLM Mechanical Checks (`harness.run_mechanical_checks`,
 `harness run-mechanical-checks`, `factonio_bootstrap_verify(action="run-mechanical-checks")`), the single-card deterministic fast path in
-`spawn_verification_pair`, its downstream consumers (`local_branch_verification_status`, `compute_metrics`), the
+`spawn_verification_pair`, its downstream consumers (`local_verification_refusal`, `compute_metrics`), the
 `fast_path` tool parameter, the pinned Quint scaffold command and hyphenated-checkout `uvx mypy`.
 
 Mechanical Checks run only deterministic Repository checks: nothing under the hidden scenario directory is ever executed,
@@ -849,7 +849,7 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 6, "fast_path": bad})
             self.assertEqual(_task_count(), 1)
-            weak = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 7,
+            weak = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 7, "head_sha": SHA,
                                        "fast_path": _eligible_fast_path(enabled="true")})
             self.assertEqual((weak["blackbox_mode"], weak["verification_mode"]["diff_mode"]), ("full", "full"))
 
@@ -864,45 +864,44 @@ class TestDownstreamConsumers(unittest.TestCase):
 
     def test_local_status_accepts_a_valid_deterministic_receipt(self):
         from factonio.metrics import compute_metrics
-        from factonio.verification.panel import local_branch_verification_status
+        from factonio.repos.publish_verify import local_verification_refusal
 
         with isolated_hermes_home(stores=True) as home:
             res, _ = self._local(home)
             db = Path(os.environ["HERMES_KANBAN_DB"])
-            status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
-            self.assertEqual((status["verified"], status["mode"], status["consensus"], status["blackbox_mode"]),
+            from factonio import ledger
+            from factonio.verification.review_record import reviews
+            reason, status = local_verification_refusal("acme/svc", "feat", res["sha"], "main", "t-loc")
+            [review] = [r for rounds in reviews(ledger.read("t-loc")).values() for r in rounds]
+            self.assertEqual((status["verified"], status["mode"], status["consensus"], review.opened.data["blackbox_mode"]),
                              (True, "standard", "pass", "mechanical_only"))
-            self.assertEqual(status["reason"], f"verify-code and Mechanical Checks passed at {res['sha']}.")
+            self.assertIsNone(reason)
+            self.assertEqual((review.opened.data["head"], review.opened.data["round_id"]), (res["sha"], status["round_id"]))
+            self.assertEqual([(c.lane, c.verdict) for c in review.checks], [("code", "pass")])
             bb = compute_metrics(db)["verification"]["behavior"]
             self.assertEqual((bb["pass"], bb["mechanical_only"], bb["inconclusive"], bb["pass_rate"]),
                              (1, 1, 0, 1.0))
 
     def test_local_status_and_metrics_fail_closed_on_a_bad_receipt(self):
         from factonio.metrics import compute_metrics
-        from factonio.verification.panel import local_branch_verification_status
 
         for label, receipt in (("failing", {**PASSING_RECEIPT, "ok": False}), ("missing", None),
                                ("holdout", {**PASSING_RECEIPT, "note": "holdout/x.md"})):
             with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 res, _ = self._local(home, receipt=receipt)
                 db = Path(os.environ["HERMES_KANBAN_DB"])
-                status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
-                self.assertEqual((status["verified"], status["consensus"], status["blackbox_mode"]),
-                                 (False, "pending", "mechanical_only"))
-                self.assertIn("Mechanical Checks receipt", status["reason"])
+                _assert_bad_receipt(self, res, receipt)
                 bb = compute_metrics(db)["verification"]["behavior"]
                 self.assertEqual((bb["pass"], bb["mechanical_only"], bb["inconclusive"]), (0, 0, 1))
 
     def test_pending_diff_card_keeps_local_status_pending(self):
-        from factonio.verification.panel import local_branch_verification_status
+        from factonio.repos.publish_verify import local_verification_refusal
 
         with isolated_hermes_home(stores=True) as home:
             res, _ = self._local(home, verdict="")
-            db = Path(os.environ["HERMES_KANBAN_DB"])
-            status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
+            reason, status = local_verification_refusal("acme/svc", "feat", res["sha"], "main", "t-loc")
             self.assertEqual((status["verified"], status["consensus"]), (False, "pending"))
-            self.assertEqual(status["reason"], "Local verification incomplete: missing a done explicit pass for "
-                                               "verify-code.")
+            self.assertEqual(reason, f"AI verification incomplete: missing a done explicit pass for {res['verify_code_task_id']}.")
 
     def test_metrics_cli_prints_mechanical_only(self):
         with isolated_hermes_home(stores=True) as home:
@@ -924,15 +923,30 @@ def _spawn_local(home: Path, *, verdict: str) -> dict[str, Any]:
     write_spec("t-loc")
     res = spawn_verification_pair("acme/svc", "t-loc", branch="feat", head_sha=sha,
                                   fast_path=_eligible_fast_path(mechanical_checks_result=dict(PASSING_RECEIPT)))
-    _complete(res["verify_code_task_id"], verdict)
+    if verdict:
+        from tests._repo_fixtures import _complete, seed_check
+        seed_check("t-loc", res["verify_code_task_id"], verdict)
+        _complete(res["verify_code_task_id"], verdict)
     return {**res, "sha": sha}
 
 
-def _complete(task_id: str, verdict: str) -> None:
-    from tests._repo_fixtures import _complete as complete
+def _assert_bad_receipt(case: unittest.TestCase, res: dict[str, Any], receipt: Any) -> None:
+    """The Trail copy feeds metrics; the admitted receipt, not a later edit to that copy, governs the gate."""
+    from dataclasses import replace
+    from factonio import ledger
+    from factonio.repos.publish_verify import local_verification_refusal
+    from factonio.verification.review_record import reviews
 
-    if verdict:
-        complete(task_id, verdict)
+    target = ("acme/svc", "feat", res["sha"], "main", "t-loc")
+    case.assertIsNone(local_verification_refusal(*target)[0])
+    events = [replace(e, data={**e.data, "mechanical_checks_receipt": receipt}) if e.type == "round.opened" else e
+              for e in ledger.read("t-loc")]
+    with case.assertRaisesRegex(ledger.LedgerUnavailable, "Mechanical Checks"):
+        reviews(events)
+    with mock.patch.object(ledger, "histories", return_value={"t-loc": events}):
+        reason, status = local_verification_refusal(*target)
+    case.assertEqual((status["verified"], status["consensus"]), (False, "pending"))
+    case.assertIn("could not be read", str(reason))
 
 
 def _supersede_with_receipt(res: dict[str, Any], receipt: Any) -> None:
@@ -1017,8 +1031,9 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
             _supersede("t-la", head_sha=SHA.upper())
             self._assert_counts(passed=1)
 
-    def test_pr_fast_path_without_a_full_head_sha_keeps_the_blackbox_card(self):
+    def test_pr_fast_path_without_a_full_head_sha_refuses_before_creating_cards(self):
         from factonio.orchestrator import spawn_verification_pair
+        from tests._mechanical_verify import skipped_mechanical_verify
         from tests._repo_fixtures import _register
         from tests.test_verify_panel import _task_count
 
@@ -1026,9 +1041,12 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
             with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 _register(home)
                 write_spec("t-la")
-                res = spawn_verification_pair("acme/svc", "t-la", 5, head_sha=head, fast_path=_eligible_fast_path())
-                self.assertEqual((res["blackbox_mode"], _task_count()), ("full", 2))
-                self.assertIsNotNone(res["verify_behavior_task_id"])
+                # A caller may omit the head if the live gate supplies it. Here neither can.
+                gate = {**skipped_mechanical_verify("acme/svc", "t-la", 5), "head_sha": None}
+                with mock.patch("factonio.orchestrator.run_mechanical_verify", return_value=gate), \
+                        self.assertRaisesRegex(ValueError, "A review requires the exact commit"):
+                    spawn_verification_pair("acme/svc", "t-la", 5, head_sha=head, fast_path=_eligible_fast_path())
+                self.assertEqual(_task_count(), 0)
 
     def test_diff_card_expected_head_stamp_is_parsed_strictly(self):
         from factonio.metrics import _card_expected_head
@@ -1085,10 +1103,12 @@ class TestMechanicalChecksMetricsAssigneeScope(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             res = _spawn_local(home, verdict="pass")
+            self.assertEqual(self._counts(), (1, 1, 1, 0, 1, 1))
             with closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
                 conn.execute("UPDATE tasks SET assignee = 'someone-else' WHERE id = ?", (res["verify_code_task_id"],))
-            self.assertEqual(self._counts(), (0, 0, 0, 0, 0, 0))
-            self.assertEqual(self._counts(assignee="someone-else"), (1, 1, 1, 0, 1, 1))
+            # The Mechanical Checks row follows the Card. The reported Code Check stays with its reviewer.
+            self.assertEqual(self._counts(), (0, 1, 0, 0, 0, 1))
+            self.assertEqual(self._counts(assignee="someone-else"), (1, 0, 1, 0, 1, 1))
 
     def test_missing_diff_card_on_matching_assignee_stays_inconclusive(self):
         with isolated_hermes_home(stores=True) as home:
@@ -1191,7 +1211,6 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
 
     def test_local_status_and_metrics_count_malformed_receipts_inconclusive(self):
         from factonio.metrics import compute_metrics
-        from factonio.verification.panel import local_branch_verification_status
 
         with isolated_hermes_home(stores=True) as home:
             res = _spawn_local(home, verdict="pass")
@@ -1200,8 +1219,7 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
             for i, (flag, value, receipt) in enumerate(_malformed_receipts()):
                 with self.subTest(flag=flag, value=value):
                     _supersede_with_receipt(res, receipt)
-                    status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
-                    self.assertEqual((status["verified"], status["consensus"]), (False, "pending"))
+                    _assert_bad_receipt(self, res, receipt)
                     bb = compute_metrics(db)["verification"]["behavior"]
                     self.assertEqual((bb["pass"], bb.get("mechanical_only", 0), bb["inconclusive"]), (0, 0, 1))
                     if i % len(STRICT_MECHANICAL_CHECKS_FLAGS) == 0:

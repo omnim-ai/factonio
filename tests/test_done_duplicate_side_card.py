@@ -93,6 +93,9 @@ def _reviewed(*findings: dict[str, Any]) -> None:
         meta = dict(repo=REPO, pr_number=5, head_sha=SHA, verdict="reject" if findings else "pass", findings=list(findings))
         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
                      "VALUES ('t_v', 'factonio', 'completed', 101, 102, 'completed', ?)", (json.dumps(meta),))
+    from tests._repo_fixtures import seed_review
+    seed_review(WS, {"code": "t_v", "behavior": "t_behavior"}, repository=REPO, change=5, head=SHA, build="t_delivery",
+                verdicts={"code": "reject" if findings else "pass", "behavior": "pass"}, findings={"code": list(findings)})
     _merged(5)
 
 
@@ -276,8 +279,7 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
                 else:
                     self.assertIn(label, {"Repository", "Workstream", "Specification", "Default branch",
                                           "Publish policy", "Max retries"})
-            self.assertEqual(refused, {"Unit", "Mandatory findings", "Prior finding sources",
-                                       "Target base branch", "Stack parent Change"})
+            self.assertEqual(refused, {"Unit", "Mandatory findings", "Target base branch", "Stack parent Change"})
 
     def test_a_shared_fallback_unit_is_not_excused(self) -> None:
         with _home():

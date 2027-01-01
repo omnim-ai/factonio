@@ -18,7 +18,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._mechanical_verify import _feature_repo, _register_repo, change_base_stub, skipped_mechanical_verify
 from tests.test_verify_identity import HEAD, LANE, MODEL, POLICY, TARGET
-from tests.test_verify_panel import SPECIALISTS, TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _tools
+from tests._repo_fixtures import _complete
+from tests.test_verify_panel import SPECIALISTS, TWO_VENDORS, _cli, _get_task, _register, _set_repo_field, _tools
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -300,7 +301,7 @@ class TestVerifyReuseProgress(_Rounds):
             save_settings({"verify_panel": TWO_VENDORS})
             first = _cli_json("--rigor", "high")
             lanes = first["panel"]["lanes"]
-            _complete(lanes[0]["verify_code_task_id"], "reject", head_sha=HEAD, findings=["f"])
+            _complete(lanes[0]["verify_code_task_id"], "reject", check=True, head_sha=HEAD, findings=["f"])
             _sql("UPDATE tasks SET status = 'running' WHERE id = ?", lanes[1]["verify_code_task_id"])
             before = _board()
             again = _tool(rigor="high", panel_models=TWO_VENDORS)
@@ -317,7 +318,7 @@ class TestVerifyReuseProgress(_Rounds):
         with self._home(specialists=SPECIALISTS):
             first = _tool()
             for card in first["spawned_cards"]:
-                _complete(card, "pass", head_sha=HEAD)
+                _complete(card, "pass", head_sha=HEAD, check=True)
             _complete(first["specialist_cards"][0], "pass", head_sha=HEAD, reason="ok")
             other = _tool(unit="u1")
             self.assertFalse(set(_cards(other)) & set(_cards(first)))
@@ -384,10 +385,10 @@ class TestVerifyReuseFailure(_Rounds):
             code, behavior = _tool()["spawned_cards"]
             _sql("UPDATE tasks SET status = 'archived' WHERE id = ?", code)
             self._assert_refused(f"Card {code} is archived")
-            _complete(behavior, "pass", head_sha=HEAD)
+            _complete(behavior, "pass", head_sha=HEAD, check=True)
             self.assertFalse(set(_tool()["spawned_cards"]) & {code, behavior})
 
-    def test_verify_reuse_failure_a_live_round_without_a_key_or_receipt_is_ambiguous(self):
+    def test_verify_reuse_a_missing_trail_key_or_receipt_cannot_hide_a_recorded_round(self):
         from factonio import trail
 
         unrecorded = {"review_key_evidence": ("factonio.orchestrator.verify.review_key_evidence", {}),
@@ -397,11 +398,17 @@ class TestVerifyReuseFailure(_Rounds):
                 trail.log_decision("note", workstream=WS)
                 with mock.patch(where, return_value=value):
                     old = _tool()
-                self._assert_refused("belongs to no round that records what it reviews")
+                if name == "review_key_evidence":
+                    self.assertFalse(old["ok"])
+                    self.assertIn("requires the exact commit", old["error"])
+                    self.assertEqual((_board(), len(_rows())), ({}, 0))
+                    continue
+                self.assertEqual(_created(_tool()), _created(old))
+                self.assertEqual(_created(_cli_json()), _created(old))
                 self.assertTrue(_tool(unit="u1")["ok"], "another Unit is not blocked")
                 self.assertTrue(_tool(head_sha="c" * 40)["ok"], "another head is not blocked")
                 for card in old["spawned_cards"]:
-                    _complete(card, "pass", head_sha=HEAD)
+                    _complete(card, "pass", head_sha=HEAD, check=True)
                 self.assertFalse(set(_tool()["spawned_cards"]) & set(old["spawned_cards"]))
 
     def test_verify_reuse_failure_a_round_from_before_a_merge_only_build_is_not_reused(self):
@@ -428,7 +435,7 @@ class TestVerifyReuseFailure(_Rounds):
 
         with self._home():
             _tool()
-            with mock.patch("factonio.orchestrator.verify_identity.query_decisions_in_append_order",
+            with mock.patch("factonio.orchestrator.verify_identity.specialist_reruns",
                             side_effect=sqlite3.OperationalError("database disk image is malformed")):
                 self._assert_refused("the Decision Trail trail.db is corrupt")
 
@@ -509,7 +516,7 @@ class TestVerifyReuseRestart(_Rounds):
                 seen.append(res)
                 self.assertEqual(_created(_cli_json()), _created(res))
                 for card in _cards(res):
-                    _complete(card, "pass", head_sha=HEAD, reason="ok")
+                    _complete(card, "pass", head_sha=HEAD, reason="ok", check=card not in res["specialist_cards"])
             ids = [card for res in seen for card in _cards(res)]
             self.assertEqual((len(set(ids)), sorted(_board())), (12, sorted(ids)))
             self.assertEqual([row["evidence"]["verify_code_task_id"] for row in _rows()],
@@ -528,12 +535,16 @@ class TestVerifyReuseRestart(_Rounds):
             self.assertFalse([res for res in rounds if not res["ok"] or "round_reused" in res])
             ids = [card for res in rounds for card in _cards(res)]
             self.assertEqual((len(set(ids)), len(_board()), len(_rows())), (len(ids), len(ids), len(requests)))
-            # Another Unit or Change never hides a round; a newer round of the same one decides its Merge Gate instead.
-            for request, res in zip(requests[2:4], rounds[2:4], strict=True):
-                self.assertEqual(_created(_tool(**request)), _created(res), request)
-            self._assert_refused("decides the Merge Gate for this target")
-            for card in rounds[0]["spawned_cards"]:
-                _complete(card, "pass", head_sha=HEAD)
+            # A Unit keeps its own round. Returning to an older target in the same Unit needs a new one.
+            self.assertEqual(_created(_tool(**requests[2])), _created(rounds[2]))
+            for request in (requests[3], requests[0]):
+                replacement = _tool(**request)
+                self.assertTrue(replacement["ok"], replacement)
+                self.assertFalse(set(_cards(replacement)) & set(ids))
+                self.assertEqual(_created(_tool(**request)), _created(replacement))
+            ids.extend(_cards(replacement))
+            for card in replacement["spawned_cards"]:
+                _complete(card, "pass", head_sha=HEAD, check=True)
             self.assertFalse(set(_tool()["spawned_cards"]) & set(ids))
 
     def test_verify_reuse_restart_a_changed_required_policy_revision_starts_the_round_the_gate_needs(self):
@@ -563,11 +574,12 @@ class TestVerifyReuseRestart(_Rounds):
                 self.assertEqual(gate(), ("pending", rows[1]["id"]))
                 # Back on the first revision its round is older than the one the Merge Gate reads: never returned.
                 _set_repo_field("acme-svc", specialist_reviewers=inherit)
-                before = _board()
-                refused = _tool(**shape)
-                self.assertEqual((refused["ok"], refused["blocked_by"]), (False, "state_unknown"))
-                self.assertIn(f"the newer round {rows[1]['id']} decides the Merge Gate", refused["error"])
-                self.assertEqual((_board(), len(_rows())), (before, 2))
+                third = _tool(**shape)
+                self.assertTrue(third["ok"], third)
+                self.assertFalse(set(_cards(third)) & set(_cards(first) + _cards(second)))
+                self.assertEqual(_created(_tool(**shape)), _created(third))
+                self.assertEqual(len(_rows()), 3)
+                self.assertEqual(gate(), ("pending", _rows()[2]["id"]))
 
     def test_verify_reuse_restart_resume_replaces_the_round_and_is_then_reused(self):
         from factonio.orchestrator import pause_workstream, resume_workstream, spawn_verification_pair
@@ -579,6 +591,9 @@ class TestVerifyReuseRestart(_Rounds):
             head = P._branch(repo, "feat")
             with P._board() as conn:
                 build = P._create(conn, "[build] feature")
+            from tests._repo_fixtures import seed_build
+            seed_build(P.WS, build, None, repository=entry["repo"], created=1, seq=1,
+                       handoff=dict(head_sha=head, branch="feat", base_branch="main"))
             P._finish_build(build, entry, "feat", head)
 
             def verify() -> dict[str, Any]:

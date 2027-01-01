@@ -17,6 +17,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification.panel import BuildCharge, check_unit_retry_budget  # noqa: E402
 from tests._repo_fixtures import build_history  # noqa: E402
 from factonio.verification.panel_parts.stamps import specialist_stamp_line  # noqa: E402
+from factonio.verification.retry_charges import RetryRecords  # noqa: E402
 from factonio.verification.review_correction import selected_findings_stamp  # noqa: E402
 
 CRASH = {"outcome": "crashed", "error": "pid 9 exited with code 1"}
@@ -84,10 +85,10 @@ class TestRoundCharge(unittest.TestCase):
         # Neither a later pass in the round nor a later crash of the rejecting Card hides the rejection.
         self.assertEqual(self._after((code, _said("reject")), (_card("c2", "verify-code"), _said("pass"))), 1)
         self.assertEqual(self._after((code, [*_said("reject"), CRASH]), (behavior, _said("pass"))), 1)
-        # Nor does a later pass of the same Card, and a rejection by outcome alone counts beside an explicit pass.
+        # Later board runs cannot replace a handed-over verdict, in either direction.
         self.assertEqual(self._after((code, [*_said("reject"), *_said("pass")])), 1)
-        self.assertEqual(self._after((code, [*_said("pass"), {"outcome": "changes_requested"}])), 1)
-        self.assertEqual(self._after((code, [*_said("pass"), *_said("inconclusive")])), 1)
+        self.assertEqual(self._after((code, [*_said("pass"), {"outcome": "changes_requested"}])), 0)
+        self.assertEqual(self._after((code, [*_said("pass"), *_said("inconclusive")])), 0)
         # The rejection alone, before any next Build Card, spends nothing.
         self.assertEqual(_retries([_card("b1"), code], {"b1": [{}], "c": _said("reject")}), 0)
 
@@ -99,7 +100,8 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(self._after((code, _said("inconclusive")), (_card("c2", "verify-code"), _said("pass"))), 0)
         self.assertEqual(self._after((_card("x", "verify-code", status="cancelled"), []), (code, _said("pass"))), 0)
         # A Card that runs again keeps its last completed Verdict.
-        self.assertEqual(self._after((_card("c", "verify-code", status="running"), [*_said("pass"), {"outcome": None}])), 0)
+        reopened = dict(_card("c", "verify-code", status="running"), reported=True)
+        self.assertEqual(self._after((reopened, [*_said("pass"), {"outcome": None}])), 0)
 
     def test_round_charge_no_visible_pass_charges_the_next_build(self):
         code, behavior = _card("c", "verify-code"), _card("v", "verify-behavior")
@@ -129,10 +131,11 @@ class TestRoundCharge(unittest.TestCase):
                     entry = out["by_unit"]["u"]
                     self.assertEqual((entry["retries"], entry["budget_exhausted"], out["by_card"]["b2"]), (1, True, 1))
                     self.assertFalse(check_unit_retry_budget(entry, 1)[0])
-        # A pass recorded by the time the next Build Card is created keeps it free, also after an inconclusive run.
+        # A pass handed over by the time the next Build starts keeps it free. A Card hands over once: a second run changes nothing.
         for ended in (3, 4):
-            passed = [{**_said("inconclusive")[0], "ended_at": 3}, {**_said("pass")[0], "ended_at": ended}]
-            self.assertEqual(_retries([build, check, queued], {"c": passed}), 0)
+            passed = {**_said("pass")[0], "ended_at": ended}
+            self.assertEqual(_retries([build, check, queued], {"c": [passed]}), 0)
+            self.assertEqual(_retries([build, check, queued], {"c": [{**_said("inconclusive")[0], "ended_at": 3}, passed]}), 1)
 
     def test_round_charge_survives_a_reopened_verify_card_on_a_real_board(self):
         import importlib.util
@@ -191,11 +194,13 @@ class TestRoundCharge(unittest.TestCase):
                     {"id": "t_b1", "unit": "u", "runs": [{}, {}, {}]},
                     {"id": "t_c1", "unit": "u", "skills": json.dumps(["factonio:verify-code"]),
                      "runs": [{"verdict": verdict}]},
+                    {"id": "t_h1", "unit": "u", "skills": json.dumps(["factonio:verify-behavior"]),
+                     "runs": [{"verdict": "pass"}]},
                     {"id": "t_b2", "unit": "u", "status": "running", "created": 1_700_000_000, "runs": [{}, {}]},
                 ], 1_700_000_000)
                 client = _api()
                 # A clipped page still charges from the complete Workstream.
-                for query, ids in (("", {"t_b1", "t_c1", "t_b2"}), ("&limit=1", {"t_b2"})):
+                for query, ids in (("", {"t_b1", "t_c1", "t_h1", "t_b2"}), ("&limit=1", {"t_b2"})):
                     body = client.get(f"/api/plugins/factonio/cards?workstream=ws-u{query}").json()
                     self.assertEqual({c["id"]: c["retries"] for c in body["cards"]},
                                      {cid: charge if cid == "t_b2" else 0 for cid in ids})
@@ -264,7 +269,10 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(self._after((first, _said("pass")), (second, _said("pass"))), 0)
         self.assertEqual(self._after((first, _said("pass")), (second, _said("reject"))), 1)
         self.assertEqual(self._after((second, _said("inconclusive")), (first, _said("pass"))), 1)
-        self.assertEqual(self._after((second, _said("inconclusive")), (first, _said("pass")), (again, _said("pass"))), 0)
+        peer = _card("a2", "verify-code", stamp=_panel("openai", "vp_2"))
+        earlier = ((second, _said("inconclusive")), (first, _said("pass")))
+        self.assertEqual(self._after(*earlier, (again, _said("pass")), (peer, [])), 1)
+        self.assertEqual(self._after(*earlier, (again, _said("pass")), (peer, _said("pass"))), 0)
 
     def test_round_charge_only_a_required_specialist_rejection_counts(self):
         code = (_card("c", "verify-code"), _said("pass"))
@@ -275,6 +283,8 @@ class TestRoundCharge(unittest.TestCase):
                                  expected)
         required = _card("s", "verify-specialist", stamp=specialist_stamp_line("security", "required", None, "a" * 64))
         self.assertEqual(self._after((required, _said("pass"))), 1)  # a specialist pass alone is no Verify pass
+        self.assertEqual(self._after((code[0], _said("reject")), (required, _said("reject"))), 1,
+                         "Code and a required specialist rejected the same round: one Retry")
 
 
 class TestRoundReason(unittest.TestCase):
@@ -291,6 +301,21 @@ class TestRoundReason(unittest.TestCase):
         self.assertEqual({cid: c.retries for cid, c in charges.items()}, {cid: out["by_card"][cid] for cid in ("b1", "b2")})
         return charges["b2"]
 
+    def test_a_merge_only_build_in_between_does_not_hide_a_rejection_that_was_known(self):
+        """R9: what was handed over before the repair started counts. What comes after it changes nothing."""
+        for newer_pass in (False, True):
+            for ended, want in ((4, "rejected"), (7, "rejected"), (12, "round_passed" if newer_pass else "no_pass")):
+                with self.subTest(newer_pass=newer_pass, ended=ended):
+                    tasks = [{**_card("b1"), "created_at": 1}, {**_card("c", "verify-code"), "created_at": 2}]
+                    runs = {"b1": TWELVE_RUNS, "c": [{**_said("reject")[0], "ended_at": ended}]}
+                    if newer_pass:
+                        tasks.append({**_card("c2", "verify-code"), "created_at": 3})
+                        runs["c2"] = [{**_said("pass")[0], "ended_at": 4}]
+                    tasks += [{**_card("m"), "created_at": 5}, {**_card("b2"), "created_at": 9}]
+                    charges: dict[str, BuildCharge] = {}
+                    build_history(tasks, runs, max_retries=5, charges=charges, records=RetryRecords(merge_only=frozenset({"m"})))
+                    self.assertEqual(charges["b2"].reason, want)
+
     def test_round_charge_names_the_reason_and_the_cards_that_decided_it(self):
         code, behavior, again = _card("c", "verify-code"), _card("v", "verify-behavior"), _card("c2", "verify-code")
         openai, google = (_card(v, "verify-code", stamp=_panel(v)) for v in ("openai", "google"))
@@ -304,26 +329,30 @@ class TestRoundReason(unittest.TestCase):
             ("a rejection a newer Card of its lane passed", ((code, no), (again, yes)), ("rejected", ("c",))),
             ("a rejection its own Card passed", ((code, [*no, *yes]), (behavior, yes)), ("rejected", ("c",))),
             ("every lane passed", ((behavior, yes), (code, yes)), ("round_passed", ("c", "v"))),
-            ("only the newest Card of a lane controls", ((code, unsure), (again, yes)), ("round_passed", ("c2",))),
+            ("only the newest round controls", ((code, unsure), (again, yes), (behavior, yes)),
+             ("round_passed", ("c2", "v"))),
             ("one lane did not pass", ((code, yes), (behavior, unsure)), ("no_pass", ("v",))),
             ("no lane passed", ((code, []), (behavior, unsure)), ("no_pass", ("c", "v"))),
             ("one vendor did not pass", ((google, unsure), (openai, yes)), ("no_pass", ("google",))),
-            ("each vendor's newest Card passed", ((google, unsure), (openai, yes), (google2, yes)),
-             ("round_passed", ("google2", "openai"))),
+            ("each vendor passed in the newest panel", ((google, unsure), (openai, yes), (google2, yes),
+              (_card("openai2", "verify-code", stamp=_panel("openai", "vp_2")), yes)),
+             ("round_passed", ("google2", "google2_behavior", "openai2"))),
             ("a cancelled Card is no lane", (({**code, "status": "cancelled"}, yes),), ("no_pass", ())),
             ("a required specialist rejected", ((code, yes), (required, no)), ("rejected", ("required",))),
-            ("an advisory one does not count", ((code, yes), (advisory, no)), ("round_passed", ("c",))),
+            ("an advisory one does not count", ((code, yes), (behavior, yes), (advisory, no)), ("round_passed", ("c", "v"))),
             ("a specialist is no regular lane", ((required, yes),), ("no_pass", ())),
         ):
             with self.subTest(name):
                 self.assertEqual(self._decided(*checks), want)
 
-    def test_round_charge_reason_keeps_the_asymmetric_cutoff(self):
+    def test_round_charge_reason_goes_by_what_was_handed_over_before_the_build_started(self):
+        """R9: a result that arrives late changes no charge, in either direction."""
         code = _card("c", "verify-code")
         for verdict, ended, want in (("pass", 4, "round_passed"), ("pass", 5, "no_pass"), ("reject", 4, "rejected"),
-                                     ("reject", 5, "rejected")):
+                                     ("reject", 5, "no_pass")):
             with self.subTest(verdict=verdict, ended=ended):
-                self.assertEqual(self._decided((code, [{**_said(verdict)[0], "ended_at": ended}]), at=4), (want, ("c",)))
+                reason, decided = self._decided((code, [{**_said(verdict)[0], "ended_at": ended}]), at=4)
+                self.assertEqual((reason, decided[0]), (want, "c"))
 
     def test_round_charge_selected_findings_win_over_the_round_and_need_no_check(self):
         for verdict in ("pass", "reject"):
@@ -345,8 +374,9 @@ class TestStatusExplanation(unittest.TestCase):
         _seed_unit_cards(home / "kanban.db", [
             {"id": self.B1, "unit": "demo", "status": "archived", "runs": [{"note": "PRIVATE"}, {}, {}]},
             {"id": self.C1, "unit": "demo", "runs": [{"verdict": "reject", "findings": ["PRIVATE"]}], **self.CODE},
-            {"id": self.B2, "unit": "demo", "title": "[build] PRIVATE", "runs": [{}, {}]},
-            {"id": self.B3, "unit": "demo", "status": "ready"},
+            # _seed_unit_cards ends the check runs at now - 3900. Admit the retries after those reports.
+            {"id": self.B2, "unit": "demo", "title": "[build] PRIVATE", "runs": [{}, {}], "created": 1_699_996_100},
+            {"id": self.B3, "unit": "demo", "status": "ready", "created": 1_699_996_100},
             {"id": "t_1000000a", "unit": "demo", "status": "cancelled"},
             {"id": "t_1000000b", "body": "unstamped\n", "runs": [{}]},
             {"id": "t_1000000c", "unit": "demo", "workstream": "ws-other", "runs": [{}]}, *more], 1_700_000_000)
@@ -403,7 +433,7 @@ class TestStatusExplanation(unittest.TestCase):
     def test_round_charge_status_withholds_an_unsafe_id_but_not_its_charge(self):
         with isolated_hermes_home(stores=True) as home:
             self._seed(home, {"id": "../secret", "unit": "demo", "runs": [{"verdict": "reject"}], **self.CODE},
-                       {"id": "t_UNSAFE", "unit": "demo", "runs": [{}]})
+                       {"id": "t_UNSAFE", "unit": "demo", "runs": [{}], "created": 1_699_996_101})
             entry = self._status("--workstream", "ws-u")["ws-u"]
             rows = entry["retry_explanation"]["units"]["demo"]
             self.assertEqual(rows[-1], self._build(None, "rejected", 1))

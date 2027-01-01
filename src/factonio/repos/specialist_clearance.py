@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 from ..config.config import kanban_spawn_lock
 from ..foundation.store_kanban import BoardUnavailable, holds_spawn_lock, resolve_kanban_db_path
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
-from .specialist_gate import review_applies
+from ..verification.rounds import review_applies
 
 Review = dict[str, Any]
 

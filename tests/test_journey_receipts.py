@@ -576,7 +576,13 @@ class TestJourneyReceiptLanding(unittest.TestCase):
             seen.append(head)
             return [{"id": "d_round", "evidence": _journey_receipt()}] if head == other else []
 
-        governing = round_scope.LandingRound(row={"evidence": {"head_sha": other.upper()}})
+        from tests._repo_fixtures import seed_review
+        from factonio.verification.review_record import reviews
+
+        events: list[Any] = []
+        seed_review("t-pr", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=7,
+                    head=other.upper(), verdicts={"code": "reject", "behavior": "pass"}, events=events)
+        governing = round_scope.LandingRound(review=reviews(events)[None][0])
         with mock.patch.object(pv, "read_landing_round", return_value=governing), \
                 mock.patch.object(pv, "latest_mechanical_verify_receipts", side_effect=rows), \
                 mock.patch.object(pv, "verify_state_outcome") as state:
@@ -608,7 +614,7 @@ class TestJourneyReceiptLanding(unittest.TestCase):
 
         with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts", return_value=None):
             self.assertEqual(journey_receipt_refusal("acme/sample", 7, [SHA], "main", None),
-                             f"the Mechanical Verification receipts at {SHA} could not be read")
+                             f"the Mechanical Verification receipts at {SHA[:12]} could not be read")
         with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts", side_effect=ValueError):
             self.assertIsNotNone(journey_receipt_refusal("acme/sample", 7, [SHA], "main", None))
         with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts") as rows:

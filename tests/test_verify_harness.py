@@ -1424,7 +1424,7 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
             workstream = "acme-svc-h1"
             write_spec(workstream)
-            plain = spawn_verification_pair("acme/svc", workstream, pr_number=1, session_id="s")
+            plain = spawn_verification_pair("acme/svc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
             self.assertEqual((plain["harness_present"], plain["harness_path"]), (False, None))
             self.assertEqual(_format_harness_section(repo), "")
             with connect_closing() as conn:
@@ -1435,7 +1435,7 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             bootstrap_verify_harness("acme/svc", hooks=[
                 {"name": "pixels", "kind": "visual_diff", "command": "true", "optional": True},
             ])
-            ver = spawn_verification_pair("acme/svc", workstream, pr_number=2, session_id="s")
+            ver = spawn_verification_pair("acme/svc", workstream, pr_number=2, head_sha="a" * 40, session_id="s")
             self.assertTrue(ver["harness_present"])
             self.assertEqual(ver["harness_path"], str(repo / ".factonio" / "verify.md"))
             with connect_closing() as conn:
@@ -1522,7 +1522,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             self.assertIsNone(direct["acceptance_path"])
             defined = start_workstream("acme/svc", "Add a feature", mode="feature", session_id="s")
             self.assertNotIn("Repo Verification Contract", _get_task(defined["task_id"]).body or "")
-            ver = spawn_verification_pair("acme/svc", "acme-svc-c1", pr_number=4, session_id="s")
+            ver = spawn_verification_pair("acme/svc", "acme-svc-c1", pr_number=4, head_sha="a" * 40, session_id="s")
             diff_body = _get_task(ver["verify_code_task_id"]).body or ""
             self.assertNotIn("Repo Verification Contract", diff_body)
             self.assertNotIn("Repo Verification Harness", diff_body)
@@ -1802,9 +1802,9 @@ class TestBlackboxHarnessHookSanitization(unittest.TestCase):
         local = {"branch": "feat/x", "base_branch": "main", "head_sha": sha}
         high = {"rigor": "high", "panel_models": self.TWO_VENDORS}
         return [
-            ("standard-pr", spawn_verification_pair("acme/svc", "acme-svc-bb1", 1, session_id="s")),
+            ("standard-pr", spawn_verification_pair("acme/svc", "acme-svc-bb1", 1, head_sha=sha, session_id="s")),
             ("standard-local", spawn_verification_pair("acme/svc", "acme-svc-bb2", session_id="s", **local)),
-            ("high-pr", spawn_verification_pair("acme/svc", "acme-svc-bb3", 2, session_id="s", **high)),
+            ("high-pr", spawn_verification_pair("acme/svc", "acme-svc-bb3", 2, head_sha=sha, session_id="s", **high)),
             ("high-local", spawn_verification_pair("acme/svc", "acme-svc-bb4", session_id="s", **local, **high)),
         ]
 

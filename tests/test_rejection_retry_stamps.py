@@ -180,7 +180,7 @@ class TestSpecialistRejectionStampRule(_Rule, fresh._SpecialistBoard):
         return self._client()
 
     def start(self) -> None:
-        v2s.lg._finish(v2s.lg._round(v2s.POLICY, unit=self.UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
+        v2s.lg._finish(v2s._review.specialist_round(v2s.POLICY, unit=self.UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
 
     def build(self, body: str, meta: Optional[dict[str, Any]] = None) -> str:
         from hermes_cli import kanban_db as kb

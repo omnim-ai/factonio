@@ -37,7 +37,14 @@ def _old_id(phase: str) -> str:
 
 
 def _record(code: str, behavior: str) -> None:
+    from hermes_cli.kanban_db_connect import connect_closing
+    from tests._repo_fixtures import seed_review
     from factonio.trail import log_decision
+    cards = {"code": code, "behavior": behavior}
+    with connect_closing() as conn:
+        votes = {lane: json.loads(conn.execute("SELECT metadata FROM task_runs WHERE task_id=?", (cid,)).fetchone()[0])["verdict"]
+                 for lane, cid in cards.items()}
+    seed_review(fresh.WS, cards, repository=fresh.REPO, head=fresh.HEAD, change=634, unit=fresh.UNIT, verdicts=votes)
     log_decision("spawn_verify", workstream=fresh.WS, repo_slug=fresh.SLUG, result="spawned",
                  evidence={**fresh.TARGET, "unit": fresh.UNIT, "reviewed_base_branch": "main",
                            "verify_code_task_id": code, "verify_behavior_task_id": behavior})
@@ -147,7 +154,7 @@ class TestMixedAgeFailingSetOverHttp(fresh._PanelBoard):
     def verdict(self, cid: str, phase: str, at: int, verdict: str) -> None:
         self.card(cid, _verify(phase), phase, at, {**fresh.TARGET, "verdict": verdict})
 
-    def board(self, phase: str) -> tuple[str, str]:
+    def board(self, phase: str, verdict: str = "reject") -> tuple[str, str]:
         self.card("t_654ee448", fresh.BUILD, "build", 1797710271, fresh.TARGET)
         self.verdict("t_old_code", "verify-code", 1797713173, "reject")
         self.verdict("t_old_beh", "verify-behavior", 1797713174, "reject")
@@ -157,13 +164,16 @@ class TestMixedAgeFailingSetOverHttp(fresh._PanelBoard):
         assert item is not None
         self.assertEqual((item["lane"], sorted(item["facts"]["review"]["verify_card_ids"]), count),
                          ("needs_you", ["t_old_beh", "t_old_code"], 1))
+        fresh_id = f"t_new_{phase[7:]}"
+        other = "verify-behavior" if phase == "verify-code" else "verify-code"
+        peer = f"t_peer_{other[7:]}"
+        self.verdict(peer, other, 1797713175, "reject")
         self.card("t_retry", fresh.BUILD, "build", 1797713610, None)
         self.status("t_retry", "done")
         self.assertEqual(self.read(), (None, 0))
-        fresh_id = f"t_new_{phase[7:]}"
-        self.verdict(fresh_id, phase, 1797714000, "reject")
-        _record(fresh_id, "t_old_beh") if phase == "verify-code" else _record("t_old_code", fresh_id)
-        return fresh_id, "t_old_beh" if phase == "verify-code" else "t_old_code"
+        self.verdict(fresh_id, phase, 1797714000, verdict)
+        _record(fresh_id, peer) if phase == "verify-code" else _record(peer, fresh_id)
+        return fresh_id, peer
 
     def walk(self, phase: str) -> None:
         fresh_id, old_other = self.board(phase)
@@ -198,10 +208,7 @@ class TestMixedAgeFailingSetOverHttp(fresh._PanelBoard):
         self.walk("verify-behavior")
 
     def test_a_fresh_pass_alone_never_revives_the_older_failure(self):
-        self.board("verify-code")
-        self.db.execute("UPDATE task_runs SET metadata=? WHERE task_id='t_new_code'",
-                        (json.dumps({**fresh.TARGET, "verdict": "pass"}),))
-        self.db.commit()
+        self.board("verify-code", "pass")
         self.assertEqual(self.read(), (None, 0))
 
 

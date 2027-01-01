@@ -1,9 +1,6 @@
 """A Unit's rounds (Pure Core, zero I/O): each Build Card with the Verify Cards that verified it.
 
-The one implementation of round grouping (desktop `computeUnitRounds`); `metrics` and the findings ledger both read it,
-and the ledger reads which recorded run of a Card a later Card saw: `stamped_run_seen` from the source run and head the
-later Card's header recorded when its prior findings were read (`prior_sources_stamp`), else (a Card created before
-that stamp) `run_seen` from the board's run ids and timestamps.
+Built-in checks name the attempt they reviewed. Specialist Cards still use board order and `run_seen`.
 
 `review_key` names the work a Verify round was asked to do, so two rounds are equivalent exactly when their keys match;
 `decide_round` decides from the recorded rounds and the board whether a request starts a round, returns the active one or
@@ -17,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, NamedTuple, Optional
@@ -27,8 +23,14 @@ from ..foundation.validators import full_sha_or_none, validate_full_sha
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, normalize_card_phase, parse_iso
 
 Card = Mapping[str, Any]
-PRIOR_SOURCES_LABEL = "- Prior finding sources:"
-_SOURCE_RE = re.compile(r"`([td]_[A-Za-z0-9_]+#[1-9][0-9]*)`=(?:`([0-9]+)`|none)@(?:`([0-9a-f]+)`|none)")
+
+
+def review_applies(review: Optional[Mapping[str, Any]]) -> bool:
+    """A specialist policy or roster applies even when every reviewer is advisory."""
+    round_ = review.get("round") if review is not None else None
+    return review is not None and (review["state"] != "not_applicable" or bool(review["reviewers"])
+                                   or round_ is not None and (round_["policy_revision"] is not None
+                                                              or bool(round_["rostered"])))
 
 
 def _num_or_zero(value: Any) -> float:
@@ -113,7 +115,7 @@ def run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, Any]], r
     (the Card's live run selection) picks from the ``others`` that ended before ``reader`` was created (without their
     timestamps: the only one that started before ``reader``'s run; ``None``: unknown, also when any of ``others``
     has a missing or tied end, or without timestamps no usable id); else ``("unknown", None)`` (missing or tied
-    timestamps). A Card stamped at its read never gets here (`stamped_run_seen`)."""
+    timestamps). Used only for specialist histories."""
     if not others:
         return "bound", None
     made, own, sel = _instant(reader.get("created_at")), _instant(reader.get("id")), _instant(selected.get("id"))
@@ -131,44 +133,6 @@ def run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, Any]], r
         return "earlier", None
     seen = [r for r in others if own is not None and r["id"] < own]
     return "earlier", govern(seen) if len(seen) == 1 else None
-
-
-def prior_sources_stamp(sources: Mapping[str, tuple[Any, Any]]) -> str:
-    """The Card header line binding each prior finding id it lists to ``(run id, head)`` of the source run its text
-    was read from, in the same read (``none``: a run id that is not digits, a head that is not lowercase hex; a head
-    binds only when it equals that run's validated full head, `stamped_run_seen`)."""
-    def token(value: Any, pattern: str) -> str:
-        return f"`{value}`" if isinstance(value, str) and re.fullmatch(pattern, value) else "none"
-    tokens = " ".join(f"`{fid}`={token(run, '[0-9]+')}@{token(head, '[0-9a-f]+')}"
-                      for fid, (run, head) in sources.items())
-    return f"{PRIOR_SOURCES_LABEL} {tokens or 'none'}\n"
-
-
-def parse_prior_sources(header: str) -> Optional[dict[str, tuple[Optional[str], Optional[str]]]]:
-    """``{id: (run id, head)}`` from the one `PRIOR_SOURCES_LABEL` line of a Card ``header`` (``{}`` for ``none``);
-    ``None`` without one (a Card created before it). A repeated or malformed line or id raises ``ValueError``."""
-    lines = [line.strip() for line in header.splitlines() if line.strip().startswith(PRIOR_SOURCES_LABEL)]
-    if not lines:
-        return None
-    rest = lines[0][len(PRIOR_SOURCES_LABEL):].strip()
-    found = list(_SOURCE_RE.finditer(rest))
-    if len(lines) > 1 or len({m[1] for m in found}) != len(found) \
-            or (rest != "none" and (not found or " ".join(m[0] for m in found) != rest)):
-        raise ValueError("the Card's Prior finding sources stamp is malformed")
-    return {m[1]: (m[2], m[3]) for m in found}
-
-
-def stamped_run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, Any]],
-                     stamped: Optional[tuple[Optional[str], Optional[str]]],
-                     head_of: Callable[[Mapping[str, Any]], Optional[str]]) -> tuple[str, Optional[Mapping[str, Any]]]:
-    """Which recorded run of a Card a later Card read, by the ``(run id, head)`` its header ``stamped`` for the finding:
-    ``("bound", None)`` when that names ``selected`` at its head (`head_of`), ``("earlier", run)`` one of ``others`` at
-    its head, else ``("unknown", None)`` (no, malformed or mismatched stamp: never the timestamps' guess)."""
-    run_id, head = stamped or (None, None)
-    for relation, run in (("bound", selected), *(("earlier", r) for r in others)):
-        if run_id is not None and str(run.get("id")) == run_id and head_of(run) == head:
-            return relation, None if relation == "bound" else run
-    return "unknown", None
 
 
 REVIEW_KEY_VERSION = 1
@@ -345,14 +309,14 @@ class GoverningRound:
     refusal: Optional[str] = None
 
 
-def _on_round_target(record: RoundRecord, target: RoundTarget) -> bool:
+def on_round_target(record: RoundRecord, target: RoundTarget) -> bool:
     change = record.evidence.get("pr_number") if record.linked_change is None else record.linked_change
     if record.repo_slug != target.repo_slug or change != target.change:
         return False
     return change is not None or record.evidence.get("branch") == target.branch
 
 
-def _round_owner(record: RoundRecord) -> tuple[str, Optional[str]]:
+def round_owner(record: RoundRecord) -> tuple[str, Optional[str]]:
     unit = record.evidence.get("unit")
     return record.workstream, unit if isinstance(unit, str) else None
 
@@ -363,13 +327,13 @@ def _unidentified(record: RoundRecord, target: RoundTarget) -> bool:
     evidence, change = record.evidence, record.evidence.get("pr_number")
     if not evidence or evidence.keys() == {"value"} or type(change) not in (int, float, type(None)):
         return True
-    return not isinstance(evidence.get("unit"), (str, type(None))) and _on_round_target(record, target)
+    return not isinstance(evidence.get("unit"), (str, type(None))) and on_round_target(record, target)
 
 
 def subject_rounds(rounds: Sequence[RoundRecord], subject: RoundSubject) -> list[RoundRecord]:
     """Every recorded round of ``subject`` (superseded too), in the append order of ``rounds``."""
-    return [r for r in rounds if _on_round_target(r, subject.target)
-            and _round_owner(r) == (subject.workstream, subject.unit)]
+    return [r for r in rounds if on_round_target(r, subject.target)
+            and round_owner(r) == (subject.workstream, subject.unit)]
 
 
 def governing_round(rounds: Sequence[RoundRecord], subject: RoundSubject) -> GoverningRound:
@@ -427,10 +391,10 @@ _Owner = tuple[str, Optional[str]]  # (Workstream, Unit)
 def _reviewed_owners(target: RoundTarget, rounds: Sequence[RoundRecord], cards: Sequence[SubjectCard]) -> list[_Owner]:
     """Every Unit with an active round on ``target`` or a Card there no active round names. A Card that names no Unit
     counts only when nothing else in its Workstream could own it."""
-    on = [r for r in rounds if _on_round_target(r, target)]
-    owners = dict.fromkeys(_round_owner(r) for r in on if not r.superseded)
+    on = [r for r in rounds if on_round_target(r, target)]
+    owners = dict.fromkeys(round_owner(r) for r in on if not r.superseded)
     rostered = {i for r in on if not r.superseded for i in r.card_ids}
-    retired = {i: _round_owner(r) for r in on if r.superseded for i in r.card_ids}
+    retired = {i: round_owner(r) for r in on if r.superseded for i in r.card_ids}
     loose = [retired.get(c.id, (c.workstream, c.unit)) for c in cards if c.on_target and c.id not in rostered]
     owners.update(dict.fromkeys(o for o in loose if o[1] is not None))
     for workstream, unit in loose:
@@ -448,7 +412,7 @@ def _claimed_owner(target: RoundTarget, claim: SubjectClaim, rounds: Sequence[Ro
     naming = [r for r in rounds if named in r.card_ids or r.evidence.get("panel_id") == named]
     card = next((c for c in cards if c.id == named), None)
     built = [] if naming or card is not None else [r for r in rounds if r.parent == named]
-    owners = {_round_owner(r) for r in naming or built if _on_round_target(r, target)}
+    owners = {round_owner(r) for r in naming or built if on_round_target(r, target)}
     if not naming and card is not None and card.on_target:
         owners = {(card.workstream, card.unit)}
     if len(owners) == 1:
@@ -500,7 +464,7 @@ def foreign_card_ids(subject: RoundSubject, rounds: Sequence[RoundRecord],
     """The Cards on the subject's target proven to be another Unit's: by their Workstream, their Unit stamp or, without
     a stamp, a round that names them. A Card nothing identifies is not foreign, nor is one the subject's rounds name."""
     own = {i for r in subject_rounds(rounds, subject) for i in r.card_ids}
-    rostered = {(i, r.workstream) for r in rounds if _on_round_target(r, subject.target) for i in r.card_ids}
+    rostered = {(i, r.workstream) for r in rounds if on_round_target(r, subject.target) for i in r.card_ids}
 
     def foreign(card: SubjectCard) -> bool:
         if card.workstream not in ("", subject.workstream):
@@ -515,7 +479,7 @@ def foreign_card_ids(subject: RoundSubject, rounds: Sequence[RoundRecord],
 def mixed_roster(record: RoundRecord, cards: Sequence[SubjectCard]) -> Optional[str]:
     """Why the round's roster is not one review: a Card on the board that it names belongs to another Workstream or
     Unit, or (a Panel) reviews another target. ``None`` when every one it names there is its own."""
-    workstream, unit = _round_owner(record)
+    workstream, unit = round_owner(record)
     for card in cards:
         if card.id not in record.card_ids:
             continue

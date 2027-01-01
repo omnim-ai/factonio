@@ -57,7 +57,7 @@ from .findings_ledger import (
 )
 from .land_gate import SPECIALIST_VERDICTS
 from .panel import (
-    card_targets, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
+    card_targets, classify_phase_from_card, parse_json_dict, parse_unit_slug,
 )
 from .panel_parts.stamps import REPO_LINE_RE, SELECTED_FINDINGS_LABEL, card_header_block
 from .pause import round_card_ids, round_lane_ids
@@ -67,7 +67,7 @@ from .review_correction import (
     round_mismatch, round_reviewed, selection_refusal, specialist_finding,
 )
 from .retry_charges import UNKNOWN_RETRIES, fresh_budget
-from .rounds import PRIOR_SOURCES_LABEL, board_order, prior_sources_stamp, round_lanes
+from .rounds import board_order, round_lanes
 from .definition import Definition
 from .definition.model import UnitScope
 
@@ -81,7 +81,7 @@ INVENTORY_FIELDS: tuple[str, ...] = ("location", "violation", "fix")
 FIX_INVENTORY_HEADING = "## Fix Inventory"
 OWNER_DIRECTION_HEADING = "## Owner Direction"
 _DECISION_ID = r"e_[0-9a-f]{12}"
-_RETRY_LABELS = (MANDATORY_LABEL, PRIOR_SOURCES_LABEL, SELECTED_FINDINGS_LABEL)
+_RETRY_LABELS = (MANDATORY_LABEL, SELECTED_FINDINGS_LABEL)
 _DELIVERY_RE = re.compile(r"^\s*- (?:Unit|Local branch target|Target base branch|Stack parent|Seed branch|Change|"
                           rf"{'|'.join(label[2:-1] for label in _RETRY_LABELS)})\b", re.MULTILINE)
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
@@ -108,8 +108,7 @@ def parse_amendment_stamp(body: Any) -> Optional[str]:
 def stamped_delivery_work(body: Any) -> bool:
     """Does the header hold a delivery stamp, even malformed, besides one exact ``none`` line per findings stamp?"""
     header = "\n" + card_header_block(body)
-    for nothing_owed in (mandatory_findings_stamp(()), prior_sources_stamp({})):
-        header = header.replace("\n" + nothing_owed, "\n", 1)
+    header = header.replace("\n" + mandatory_findings_stamp(()), "\n", 1)
     return _DELIVERY_RE.search(header) is not None
 
 
@@ -380,6 +379,10 @@ def _change(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], roots: 
                 return None
             branch = handoff["branch"]
             found.add((card["repo"].lower(), handoff["change_id"] or roots.get(branch, branch)))
+            continue
+        if "check_report" in card:
+            branch = card["branch"]
+            found.add((card["repo"].lower(), card["pr_number"] or roots.get(branch, branch)))
             continue
         named = {"phase": phase, "body": card_header_block(card.get("body"))}
         pr, local = card_targets(named, [])
@@ -856,6 +859,8 @@ def _reviewed(facts: FindingFacts, card_id: str, build: Mapping[str, Any], targe
     order = [str(t["id"]) for t in board_order(facts.tasks)]
     card = next((t for t in facts.tasks if str(t["id"]) == card_id), None)
     rostering = [r for r in facts.rounds if not r.get("is_superseded") and card_id in round_lane_ids(r["evidence"])]
+    if card and "check_report" in card:
+        return card["build_card_id"] == build["id"] and card["newest"] and reports_target(facts, card, target)
     others = {str(t["id"]) for t in facts.tasks if classify_phase_from_card(t) == "build"} - {str(build["id"])}
     return card is not None and reports_target(facts, card, target) and len(rostering) == 1 \
         and not others & {str(p) for p in card.get("parents") or ()} \
@@ -866,8 +871,7 @@ def _lane_reported(facts: FindingFacts, card_id: str, lane: str, row: Mapping[st
     """Did built-in Card ``card_id`` report a Verdict of its own ``lane`` (and Panel)?"""
     card = next(t for t in facts.tasks if str(t["id"]) == card_id)
     _, meta = completed_run(facts.runs, card)
-    panel = parse_panel_tag(card.get("body")) or {}
-    return card_lane(card) == lane and panel.get("panel_id") == row["evidence"].get("panel_id") \
+    return card_lane(card) == lane and card["panel_id"] == row["evidence"].get("panel_id") \
         and meta.get("verdict") in LANE_VERDICTS[lane]
 
 

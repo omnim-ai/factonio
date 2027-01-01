@@ -17,10 +17,9 @@ from ..foundation.vocabulary import SPECIALIST_PHASE, VERIFY_PHASES
 from ..metrics.kpi import card_expected_head
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base, repo_identity
 from ..repos.git_ops import is_local_only_repo
-from ..repos.round_scope import ROUND_DECISIONS, round_records
-from ..trail import (decision_seq, merge_only_rows, query_decisions_in_append_order, scrub_public,
-                     specialist_reruns)
-from ..verification.merge_only import admissions, change_key, of_change
+from ..repos.round_scope import round_records
+from ..trail import decision_seq, scrub_public, specialist_reruns
+from ..repos.merge_freshness import stale_for_reuse
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
 from ..verification.review_correction import REVIEWED_BASE
@@ -164,17 +163,26 @@ def _specialist_reruns(workstream: str) -> list[dict[str, Any]]:
         raise CardStateUnknown(f"the Decision Trail trail.db is {sqlite_problem(exc)} ({exc})", workstream) from None
 
 
-def _recorded_rounds(workstream: str, target: ReviewTarget, reruns: Sequence[Mapping[str, Any]]) -> list[RoundRecord]:
+def _recorded_rounds(workstream: str, target: ReviewTarget, reruns: Sequence[Mapping[str, Any]],
+                     cards: dict[str, RoundCard]) -> list[RoundRecord]:
     """The Workstream's rounds in ``target``'s Repository, as the Merge Gate reads them (`round_scope.round_records`; a
     publication link may be recorded outside the Workstream), each with its reviewers' controlling Cards."""
-    try:
-        rows = query_decisions_in_append_order(ROUND_DECISIONS, workstream=None)
-    except (sqlite3.Error, OSError) as exc:
-        raise CardStateUnknown(f"the Decision Trail trail.db is {sqlite_problem(exc)} ({exc})", workstream) from None
-    records = round_records(rows, target.repository.path, target.repository.slug, target.change)
-    by_id = {str(row["id"]): row for row in rows}
-    return [_with_attempts(r, by_id[r.decision_id], reruns, target.repository.path) for r in records
-            if r.workstream == workstream]
+    records, index = round_records(target.repository.path, target.repository.slug, target.change)
+    result = []
+    for record in records:
+        if record.workstream != workstream:
+            continue
+        review = index[record.decision_id]
+        if not review.current or not review.newest:
+            record = replace(record, superseded=True)
+        data = review.opened.data
+        for check in review.checks:
+            if check.report:
+                cards[check.card] = RoundCard(check.card, "done", f"verify-{check.lane}", data["repo"], data["unit"],
+                                              data["pr_number"], data["branch"], data["base"], data["head"],
+                                              data.get("panel_id"), None)
+        result.append(_with_attempts(record, review.row, reruns, target.repository.path))
+    return result
 
 
 def _with_attempts(record: RoundRecord, row: Mapping[str, Any], reruns: Sequence[Mapping[str, Any]],
@@ -200,7 +208,7 @@ def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
     check_card_creation(conn, workstream)
     target: ReviewTarget = ctx["review_target"]
     reruns, cards = _specialist_reruns(workstream), _verify_cards(conn, workstream)
-    rounds = _recorded_rounds(workstream, target, reruns)
+    rounds = _recorded_rounds(workstream, target, reruns, cards)
     waiting = live_replacement(rounds, RoundSubject(RoundTarget(target.repository.slug, target.change, target.branch),
                                                     target.workstream, target.unit), target.head_sha,
                                {str(r["card_id"]): rerun_round_id(r) for r in reruns}, cards)
@@ -236,8 +244,7 @@ def _require_fresh(target: ReviewTarget, found: RoundRecord, workstream: str) ->
     if target.change is None:
         return
     try:
-        merged = of_change(admissions(merge_only_rows()), change_key(target.repository, target.change))
-        stale = bool(merged) and (decision_seq(found.decision_id) or 0) < merged[-1].seq
+        stale = stale_for_reuse(target, found.decision_id)
     except (sqlite3.Error, OSError, ValueError) as exc:
         raise CardStateUnknown(f"the merge-only Build records cannot be read ({exc})", workstream) from None
     if stale:

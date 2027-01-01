@@ -227,7 +227,7 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
         self.assertEqual([(r["id"], r["role"], r["status"]) for r in roster],
                          [("sdk-compat", "required", "pending"), ("maintainability", "advisory", "pending")])
         for card in verify["spawned_cards"]:
-            _complete(card, "pass")  # the built-in checks pass in every case
+            _complete(card, "pass", check=True)  # the built-in checks pass in every case
         results = {}
         for entry in roster:
             body = _get_task(entry["card_id"]).body

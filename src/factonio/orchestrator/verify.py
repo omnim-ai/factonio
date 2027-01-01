@@ -200,7 +200,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "board": board,
         "holdout_dir": scoped_holdout_dir(workstream, unit),
         "zero_scope": zero,
-        "acceptance": acceptance.encode(), "direct": plan.direct,
+        "acceptance": acceptance.encode(), "direct": plan.direct, "version": plan.version,
         "contract": None,  # set for a new round with a Behavior Check (`assign_contract`)
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
@@ -241,6 +241,21 @@ def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, An
                 "harness_present": ctx["harness_present"],
                 **assignment_evidence(evidence, contract and contract.source, contract and contract.sha256),
                 **ctx["provenance"], **unit_field(ctx.get("unit"))}
+    from .. import ledger
+    from ..foundation.store_kanban import board_id, review_board_generation
+    from ..verification.pause import round_lane_ids
+    from ..verification.review_record import admit
+
+    prior = {lane: None if items is None else {e["id"]: [e["kind"], e["severity"]] for e in items}
+             for lane in ("code", "behavior") for items in [ctx["round"][lane]]}
+    vendors = {lane: behavior_entry(model)["vendor"] for lane in prior if (model := recorded.get(f"{lane}_model"))}
+    data = dict(recorded, repo=ctx["full_repo"], slug=ctx["slug"], unit=ctx["unit"], head=recorded["head_sha"],
+                base=ctx["review_target"].base_branch, parent=ctx["impl_card_id"], version=ctx["version"],
+                prior=prior, lane_vendors=vendors, board_generation=review_board_generation(ctx["board"]))
+    board = board_id(ctx["board"])
+    ctx["delivery"] = ledger.append(ctx["workstream"], lambda events: admit(
+        events, data, board=board, cards=round_lane_ids(recorded), automatic=ctx.get("resume_of") is not None))[-1]
+    # Specialist reruns, Mechanical Verification and merge-only freshness still use this Trail position.
     trail.log_decision(
         "spawn_verify",
         workstream=ctx["workstream"],
@@ -269,14 +284,17 @@ def specialist_round(ctx: dict[str, Any], conn: Any, plan: Optional[dict[str, An
 
 @contextmanager
 def staged_round(ctx: dict[str, Any], conn: Any) -> Iterator[None]:
-    """An ordinary round's Cards and its ``spawn_verify`` receipt commit together in one board transaction, so a
-    refused or failed Card, reviewer or receipt leaves none of them. The owner's resume (``resume_of``) creates its
-    round under the hold Card instead: a partial round stays held there and the next resume replaces it."""
-    if ctx.get("resume_of") is not None:
-        yield
-        return
-    with board_txn(conn):
-        yield
+    """Assign ids inside one transaction; record the obligation before any Card becomes visible."""
+    from .review_delivery import confirm_round
+
+    try:
+        with board_txn(conn):
+            yield
+    finally:
+        if request := ctx.get("delivery"):
+            confirmed = confirm_round(request, ctx["board"])
+    if not request or not confirmed:
+        raise CardStateUnknown("The review could not be confirmed.", ctx["workstream"])
 
 
 def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],

@@ -38,7 +38,7 @@ from .core import (
     unit_slug,
     verdict_tone,
 )
-from .evidence import UNIT_EVIDENCE, UnitEvidence, attribute, card_target_heads, round_plan
+from .evidence import UNIT_EVIDENCE, UnitEvidence, active_checks, attribute, card_target_heads, round_plan
 from .holds import round_checks, status_row, unit_checks, unit_gate_hold
 
 
@@ -49,6 +49,8 @@ def _is_superseded_in_unit(card: Card, unit_cards: Iterable[Card]) -> bool:
     """A Build of a later round than ``card`` (its linked Build, else the newest Build created no later than it, so a
     same-second Build never supersedes whatever the id order) or a strictly newer same-phase card of ``card``'s
     unit exists (panel peers never count)."""
+    if "review_latest" in card:
+        return not card["review_latest"]
     cards = list(unit_cards)
     panel_id = card.get("panel_id")
     mine = chrono_key(card)
@@ -219,7 +221,7 @@ class Scope:
 def _last_round_verify(cards: Sequence[Card]) -> list[Card]:
     """The verify cards of a unit's newest round."""
     rounds = unit_rounds(cards)
-    return [c for c in rounds[-1] if norm_phase(c) != "build"] if rounds else []
+    return [c for c in rounds[-1] if c.get("review_latest")] if rounds else []
 
 
 def _active_panel_ids(verify_cards: Sequence[Card]) -> list[str]:
@@ -450,7 +452,12 @@ def _settled_status(cards: Sequence[Card], f: Mapping[str, Any]) -> dict[str, An
         return status_row("countersigned", "muted", "Accepted")
     if f["panel_hold"]:
         return status_row("queued", None, "Pending")
-    return status_row("done", "ok", "Passed") if f["all_done"] and f["verified"] else status_row("queued", None, "Queued")
+    if f["all_done"] and f["verified"]:
+        return status_row("done", "ok", "Passed")
+    # Publication may show an older local head separately. Keep its result, never its authority to land.
+    if f["all_done"] and cards and any(c.get("review_historical_pass") for c in active_checks(unit_rounds(cards)[-1])):
+        return status_row("queued", "muted", "Passed")
+    return status_row("queued", None, "Queued")
 
 
 def _unit_status(scope: Scope, cards: Sequence[Card], f: Mapping[str, Any]) -> dict[str, Any]:
@@ -509,7 +516,7 @@ def build_unit(key: str, cards: list[Card], scope: Scope, meta: Mapping[str, Any
         "all_done": all(scope.bucket(c) == "done" for c in cards),
         "panel_hold": None if merged or countersign else _panel_hold(panel_ids, panels),
         "checks": checks["status"] if checks and checks["blocked"] and not merged else None,
-        "verified": bool(verify),
+        "verified": bool(countersign or any(c.get("review_passed") for c in verify)),
         "checks_running": bool(checks and not merged and checks["live"] and checks["status"] == "running"),
         "countersigned": countersign is not None,
     }

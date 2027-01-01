@@ -141,12 +141,14 @@ class TestCountersignLandFlow(unittest.TestCase):
 
     def _round(self, code: str = "pass", behavior: str = "reject", head: str = _HEAD) -> tuple[str, str]:
         from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests.test_merge_method_and_ask_defaults import _verify_card
+        from tests._repo_fixtures import seed_review
 
         ids = _verify_card("code"), _verify_card("behavior")
+        seed_review("t-m", {"code": ids[0], "behavior": ids[1]}, repository=_PR_REPO, change=_PR, head=head,
+                    verdicts={"code": code, "behavior": behavior})
         _complete(ids[0], code)
         _complete(ids[1], behavior)
-        _spawn_row(reviewed_base_branch="main", verify_code_task_id=ids[0], verify_behavior_task_id=ids[1], head_sha=head)
         return ids
 
     def _accept_cards(self, cards: list[str]) -> dict[str, Any]:
@@ -275,8 +277,12 @@ class TestCountersignLandFlow(unittest.TestCase):
             lost = self._land()
             self.assertEqual((lost["refused"], lost["merged"], lost["recorded"]), (True, False, False))
             self.assertIn("offline", lost["error"])
+        from tests._repo_fixtures import seed_review, seed_check
         pending = _verify_card("code")
-        self.assertIn("Verification is pending", self._land()["error"])
+        seed_review("t-m", {"code": pending, "behavior": _verify_card("behavior")}, repository=_PR_REPO,
+                    change=_PR, head=_HEAD, verdicts={"behavior": "pass"})
+        self.assertIn(f"missing a done explicit pass for {pending}", self._land()["error"])
+        seed_check("t-m", pending, "pass")
         _complete(pending, "pass")
         retry = self._round(code="pass", behavior="reject")
         self.assertIn(f"Verify card {retry[1]} is done with verdict reject", self._land()["error"], "a later Retry")
@@ -287,15 +293,16 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.assertNotEqual(row["id"], self._land()["countersign_decision_id"])
 
     def test_missing_cards_unknown_verdicts_and_other_heads_are_never_countersignable(self):
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import _complete, seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        code = _verify_card("code")
-        _complete(code, "reject")
         no_verdict = _verify_card("behavior")
         _complete(no_verdict, None)
         for behavior in ("t_gone", no_verdict):  # a missing card, or a done card without an explicit verdict
-            _spawn_row(reviewed_base_branch="main", verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=_HEAD)
+            code = _verify_card("code")
+            _complete(code, "reject")
+            seed_review("t-m", {"code": code, "behavior": behavior}, repository=_PR_REPO, head=_HEAD, change=_PR,
+                        verdicts={"code": "reject"})
             with self.subTest(behavior=behavior):
                 self.assertEqual(offered("t-m"), [])
         self._round(head="b" * 40)
@@ -420,44 +427,32 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.assertEqual(offered("t-m"), [])
 
     def test_a_numbered_mechanical_only_round_needs_a_passing_replacement_mechanical_checks_receipt(self):
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from factonio import ledger
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         passing = {"ran": True, "ok": True, "hooks_ok": True}
         refusing: dict[str, dict[str, Any]] = {
-            "missing": {},
+            "missing": {}, "null": {"mechanical_checks_receipt": None},
             "failed": {"mechanical_checks_receipt": {**passing, "ok": False, "hooks_ok": False}},
             "malformed": {"mechanical_checks_receipt": "passed"},
-            "null canonical masks a passing legacy": {"mechanical_checks_receipt": None, "layer_a_receipt": passing},
-            "failed legacy": {"layer_a_receipt": {**passing, "hooks_ok": False}},
             "Behavior Check named": {"mechanical_checks_receipt": passing, "blackbox_card_id": "t_vb"},
+            "conflicting Behavior Card": {"mechanical_checks_receipt": passing, "behavior_card_id": "t_vb"},
         }
         for name, receipt in refusing.items():
             with self.subTest(receipt=name):
-                self.setUp()
-                code = _verify_card("code")
-                _complete(code, "reject")
-                self.cards = [code]
-                _spawn_row(reviewed_base_branch="main", blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD, **receipt)
-                self._refused_both_ways("Mechanical Checks receipt")
+                with self.assertRaisesRegex(ledger.LedgerUnavailable, "Mechanical Checks do not replace the Behavior Check"):
+                    seed_review("t-m", {"code": _verify_card("code")}, repository=_PR_REPO, change=_PR, head=_HEAD,
+                                verdicts={"code": "reject"}, **receipt)
+                self._refused_both_ways("no review was recorded")
                 self.assertEqual(review_rows(specialists=False), [])
-        for key in ("mechanical_checks_receipt", "layer_a_receipt"):
-            with self.subTest(control=key):
-                self.setUp()
-                code = _verify_card("code")
-                _complete(code, "reject")
-                evidence: dict[str, Any] = {key: passing}
-                _spawn_row(reviewed_base_branch="main", blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD, **evidence)
-                row = self._accept_cards([code])
-                self.assertEqual(row["evidence"]["verdicts"], {code: "reject"})
-                if key == "layer_a_receipt":  # a newer round of the same card with a failed receipt: prior countersign
-                    _spawn_row(reviewed_base_branch="main", blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD,
-                               mechanical_checks_receipt={**passing, "ok": False})
-                    self.cards = [code]
-                    self._refused_both_ways("Mechanical Checks receipt")
-                    continue
-                landed = self._land()
-                self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
+        code = _verify_card("code")
+        seed_review("t-m", {"code": code}, repository=_PR_REPO, change=_PR, head=_HEAD,
+                    verdicts={"code": "reject"}, mechanical_checks_receipt=passing)
+        row = self._accept_cards([code])
+        self.assertEqual(row["evidence"]["verdicts"], {code: "reject"})
+        landed = self._land()
+        self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
 
     @staticmethod
     def _corrupt(decision_id: str, evidence_json: Any = "{not json") -> None:
@@ -478,23 +473,25 @@ class TestCountersignLandFlow(unittest.TestCase):
 
     def test_an_unreadable_or_unusable_referenced_mechanical_verify_receipt_fails_closed(self):
         from factonio import trail
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import _complete, seed_check, seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         def round_on_round(receipt: str) -> None:
             ids = _verify_card("code"), _verify_card("behavior")
+            seed_review("t-m", {"code": ids[0], "behavior": ids[1]}, repository=_PR_REPO, change=_PR, head=_HEAD,
+                        verdicts={"code": "pass", "behavior": "reject"}, mechanical_verify_decision_id=receipt)
             _complete(ids[0], "pass")
             _complete(ids[1], "reject")
             self.cards = [ids[1]]
-            _spawn_row(reviewed_base_branch="main", verify_code_task_id=ids[0], verify_behavior_task_id=ids[1], head_sha=_HEAD,
-                       mechanical_verify_decision_id=receipt)
 
         def round_on_card(receipt: str) -> None:
             ids = _verify_card("code"), _verify_card("behavior")
+            seed_review("t-m", {"code": ids[0], "behavior": ids[1]}, repository=_PR_REPO, change=_PR, head=_HEAD,
+                        verdicts={"behavior": "reject"})
+            seed_check("t-m", ids[0], "pass", mechanical_verify_receipt=receipt)
             _complete(ids[0], "pass", mechanical_verify_receipt=receipt)
             _complete(ids[1], "reject")
             self.cards = [ids[1]]
-            _spawn_row(reviewed_base_branch="main", verify_code_task_id=ids[0], verify_behavior_task_id=ids[1], head_sha=_HEAD)
 
         def other_head() -> str:
             return str(self._receipt_row(head_sha="b" * 40)["id"])
@@ -536,23 +533,18 @@ class TestCountersignLandFlow(unittest.TestCase):
             self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
 
     def test_a_rejecting_panel_is_countersigned_by_its_panel_id(self):
-        from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_panel
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        lanes = []
-        for vendor, verdict in (("openai", "reject"), ("google", "pass")):
-            stamp = f"- Verification panel: `vp_rej001` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n"
-            lane = {"vendor": vendor, "verify_code_task_id": _verify_card("code", panel=stamp),
-                    "verify_behavior_task_id": _verify_card("behavior", panel=stamp)}
-            _complete(lane["verify_code_task_id"], verdict)
-            _complete(lane["verify_behavior_task_id"], "pass")
-            lanes.append(lane)
-        _spawn_row(reviewed_base_branch="main", panel_id="vp_rej001", panel_lanes=lanes, head_sha=_HEAD)
+        codes = {vendor: _verify_card("code") for vendor in ("openai", "google")}
+        behavior = _verify_card("behavior")
+        seed_panel("t-m", codes, behavior, repository=_PR_REPO, change=_PR, head=_HEAD, panel_id="vp_rej001",
+                   verdicts={codes["openai"]: "reject", codes["google"]: "pass", behavior: "pass"})
         [asked] = offered("t-m")
         row = _accept(asked)
         ev = row["evidence"]
         self.assertEqual((ev["verify_card_ids"], ev["panel_id"]), ([], "vp_rej001"))
-        self.assertEqual((ev["consensus"], row["card_id"]), ("reject", lanes[0]["verify_code_task_id"]))
+        self.assertEqual((ev["consensus"], row["card_id"]), ("reject", codes["openai"]))
         self.assertTrue(self._land()["merged"])
 
 
@@ -590,12 +582,7 @@ class TestLocalBranchCountersign(unittest.TestCase):
 
     def _rejected_pair(self) -> list[str]:
         from tests._repo_fixtures import seed_local_verification
-        from tests.test_merge_method_and_ask_defaults import _spawn_row
-
-        cards = seed_local_verification("local/app", "feat/x", self.sha, "main", verdict="reject")
-        _spawn_row("t-pub", "local-app", pr_number=None, branch="feat/x", head_sha=self.sha, base_branch="main",
-                   verify_code_task_id=cards[0], verify_behavior_task_id=cards[1])
-        return sorted(cards)
+        return sorted(seed_local_verification("local/app", "feat/x", self.sha, "main", verdict="reject"))
 
     def _main(self) -> str:
         from tests._repo_fixtures import _git
@@ -611,7 +598,7 @@ class TestLocalBranchCountersign(unittest.TestCase):
 
     def test_a_rejected_local_branch_lands_once_countersigned_at_its_exact_head(self):
         cards = self._rejected_pair()
-        self.assertIn("Not locally verified", self._land()["error"])
+        self.assertRegex(self._land()["error"], rf"Verify card ({'|'.join(cards)}) is done with verdict reject")
         row = self._accept_cards(cards)
         self.assertIsNone(review_acceptance_id([row], dict(row["evidence"], verify_card_ids=cards[:1])))
         self.assertEqual((row["change_id"], row["workstream"]), ("feat/x", "t-pub"))
@@ -649,30 +636,32 @@ class TestLocalBranchCountersign(unittest.TestCase):
         return card
 
     def _mechanical_only_row(self, code: str, receipt: Any, **target: Any) -> None:
-        from factonio import trail
+        from tests._repo_fixtures import seed_review
 
-        evidence = {"blackbox_mode": "mechanical_only", "verify_code_task_id": code, "branch": "feat/x",
-                    "base_branch": "main", "head_sha": self.sha, "mechanical_checks_receipt": receipt, **target}
-        trail.log_decision("spawn_verify", workstream="t-pub", repo_slug="local-app", phase="verify", why="spawned",
-                           evidence=evidence, result="spawned")
+        seed_review("t-pub", {"code": code}, repository="local/app", branch="feat/x", head=target.pop("head", self.sha),
+                    mechanical_checks_receipt=receipt, verdicts={"code": "reject"}, **target)
 
     def test_a_rejected_mechanical_only_round_is_countersignable_only_with_passing_mechanical_checks(self):
 
-        code = self._code_card()
+        from factonio.ledger import LedgerUnavailable
+
         passing = {"ran": True, "ok": True, "hooks_ok": True}
-        refusing = {
-            "missing": None,
-            "failed": lambda: self._mechanical_only_row(code, {**passing, "ok": False, "hooks_ok": False}),
-            "mismatched base": lambda: self._mechanical_only_row(code, passing, base_branch="release"),
-            "mismatched head": lambda: self._mechanical_only_row(code, passing, head_sha="b" * 40),
-            "Behavior Check named": lambda: self._mechanical_only_row(code, passing, behavior_card_id="t_vb"),
-        }
-        for name, seed in refusing.items():
-            with self.subTest(receipt=name):
-                if seed is not None:
-                    seed()
+        for receipt, fields in ((None, {}), ({**passing, "ok": False, "hooks_ok": False}, {}),
+                                (passing, {"behavior_card_id": "t_vb"}), (passing, {"blackbox_card_id": "t_vb"})):
+            with self.subTest(receipt=receipt, fields=fields):
+                with self.assertRaisesRegex(LedgerUnavailable, "Mechanical Checks"):
+                    self._mechanical_only_row(self._code_card(), receipt, **fields)
                 self.assertEqual(offered("t-pub"), [])
-                self.assertIn("Not locally verified", self._land()["error"])
+                self.assertIn("No local verification", self._land()["error"])
+        for target in ({"base": "release"}, {"head": "b" * 40}):
+            with self.subTest(target=target):
+                self._mechanical_only_row(self._code_card(), passing, **target)
+                refused = self._land()
+                self.assertFalse(refused["merged"], refused)
+                self.assertIn(next(iter(target)), refused["error"].lower())
+        # The positive control has no earlier rejection for the same commit on a conflicting base.
+        self.setUp()
+        code = self._code_card()
         self._mechanical_only_row(code, passing)
         row = self._accept_cards([code])
         self.assertEqual((row["evidence"]["verify_card_ids"], row["evidence"]["verdicts"]), ([code], {code: "reject"}))
@@ -689,7 +678,7 @@ class _SpecialistFixture(unittest.TestCase):
         from tests._repo_fixtures import _set_repo_field
         from tests.test_land_gate_wiring import POLICY
 
-        ask_suite.TestMergePrMethod.setUp(self)  # type: ignore[arg-type]  # shared fixture setUp
+        ask_suite.TestMergePrMethod.setup_repo(self)  # type: ignore[arg-type]  # shared fixture setUp
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
 
     @staticmethod
@@ -697,7 +686,7 @@ class _SpecialistFixture(unittest.TestCase):
         from factonio import trail
         from tests.test_land_gate_wiring import POLICY, _finish, _round
 
-        cards = _round(POLICY, reviewed_base_branch="main", **kw)
+        cards = _round(POLICY, builtins={"code": "pass", "behavior": "pass"}, reviewed_base_branch="main", **kw)
         _finish(cards["sdk"], "reject", "sdk", kw.get("head", _HEAD), findings=["removed Client.close"])
         return cards, str(trail.query_decisions(limit=1)[0]["id"])
 
@@ -752,7 +741,7 @@ class TestSpecialistCountersignFlow(_SpecialistFixture):
     def test_only_the_exact_completed_failing_set_is_countersigned(self):
         from tests.test_land_gate_wiring import POLICY, _finish, _review, _revision, _round
 
-        cards = _round(POLICY, reviewed_base_branch="main")
+        cards = _round(POLICY, builtins={"code": "pass", "behavior": "pass"}, reviewed_base_branch="main")
         self.assertEqual(offered("t-sp", "specialist"), [])
         _finish(cards["sdk"], "reject", "sdk")
         [asked] = offered("t-sp", "specialist")
@@ -787,7 +776,7 @@ class TestSpecialistCountersignFlow(_SpecialistFixture):
                                    ({"pr_number": 22}, _HEAD, "main")):
             self.assertEqual(_review(target, head=head, base=base)["state"], "blocked", (target, head, base))
         self.assertIsNone(_review({"pr_number": _PR}, head="b" * 40)["countersign_id"])
-        fresh = _round(POLICY, reviewed_base_branch="main")  # a fresh Verify round: same failing reviewer, a new round and Card
+        fresh = _round(POLICY, builtins={"code": "pass", "behavior": "pass"}, reviewed_base_branch="main")  # a fresh Verify round: same failing reviewer, a new round and Card
         _finish(fresh["sdk"], "reject", "sdk")
         self.assertEqual(_review({"pr_number": _PR})["state"], "blocked")
         trail.log_decision("review_rejected", workstream="t-sp", repo_slug="acme-sample", phase="verify",

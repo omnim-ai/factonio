@@ -748,7 +748,7 @@ class TestAdmission(_Case):
                 review = json.loads(_cli()("specialists", "status", "acme/svc", "--branch", "feat", "--json")[1])["specialist_review"]
                 self.assertIn(rn.UNREADABLE_RERUN, review["reason"], "the Merge Gate does not read that round either")
                 for lane in ("verify_code_task_id", "verify_behavior_task_id"):
-                    _complete(fx.row["evidence"][lane], "pass", head_sha=fx.head)
+                    _complete(fx.row["evidence"][lane], check=True, verdict="pass", head_sha=fx.head)
                 fx.settle("maint")
                 fresh = verify()
                 self.assertNotIn("round_reused", fresh)
@@ -768,7 +768,7 @@ class TestResume(_Case):
 
     def _settled(self, fx: Fx, *reviewers: str) -> None:
         for lane in ("verify_code_task_id", "verify_behavior_task_id"):
-            _complete(fx.row["evidence"][lane], "pass", head_sha=fx.head)
+            _complete(fx.row["evidence"][lane], check=True, verdict="pass", head_sha=fx.head)
         for reviewer in reviewers:
             fx.settle(reviewer)
 
@@ -1214,7 +1214,7 @@ class TestSharedRetries(_Case):
             fx.settle()
             fx.settle("maint", "reject")
             for role in ("verify_code_task_id", "verify_behavior_task_id"):
-                _complete(fx.row["evidence"][role], "pass", head_sha=fx.head)
+                _complete(fx.row["evidence"][role], "pass", check=True, head_sha=fx.head)
             card = fx.tool()["card_id"]
             fx.settle("sdk", "reject", card)
             before = set(_all_cards())
@@ -1231,7 +1231,7 @@ class TestSharedRetries(_Case):
     def _reviewed(self, fx: Fx, *verdicts: str, code: str = "pass") -> None:
         """The round's Verify Cards done, and ``sdk`` settled with each of ``verdicts`` in turn, each after a real rerun."""
         for lane, verdict in (("verify_code_task_id", code), ("verify_behavior_task_id", "pass")):
-            _complete(fx.row["evidence"][lane], verdict, head_sha=fx.head, findings=[] if verdict == "pass" else ["A defect"])
+            _complete(fx.row["evidence"][lane], check=True, verdict=verdict, head_sha=fx.head, findings=[] if verdict == "pass" else ["A defect"])
         fx.settle("maint")
         fx.settle("sdk", verdicts[0])
         for attempt, verdict in enumerate(verdicts[1:], start=1):

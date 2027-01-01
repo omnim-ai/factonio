@@ -13,7 +13,7 @@ from . import bootstrap, validation
 
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _decisions = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.decisions")
-_metrics = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics")
+_verify = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.publish_verify")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.forge")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
@@ -105,14 +105,14 @@ def publish_change(caller: Any, payload: Any) -> Any:
     if not isinstance(entry, dict) or not entry.get("repo"):
         raise HTTPException(status_code=404, detail=validation.scrub_public(f"Repository {repo!r} is not registered."))
     full_repo, repo_slug = str(entry["repo"]), str(entry.get("slug") or "")
-    status = _metrics.local_branch_verification_status(
-        validation.kanban_db(), repo=full_repo, branch=str(branch), head_sha=sha, workstream=workstream
-    )
+    _, status = _verify.local_verification_refusal(full_repo, str(branch), sha, None, workstream)
     refusal: Optional[str] = None
-    if status.get("verified") is not True:
-        refusal = f"Not locally verified at {sha}: {status.get('reason')}"
-    elif base_branch is not None and base_branch != status.get("base_branch"):
+    if base_branch is not None and status.get("base_branch") and base_branch != status["base_branch"]:
         refusal = f"base_branch {base_branch!r} differs from the verified base {status.get('base_branch')!r}"
+    elif status.get("verified") is not True:
+        refusal = _verify.local_gate_refusal(full_repo, str(branch), sha, status.get("base_branch"), workstream, card_id)
+        if refusal:
+            refusal = f"Not locally verified at {sha[:12]}: {refusal}"
     verification = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
     if refusal is not None:
         publish = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.decisions").deliver

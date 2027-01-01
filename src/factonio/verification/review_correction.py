@@ -368,6 +368,9 @@ def completed_run(runs: Mapping[Any, Any], card: Mapping[str, Any]) -> tuple[Map
             return {}, {}
         return {"id": card["report_id"]}, {"head_sha": h["head"], "branch": h["branch"], "repo": card["repo"],
                                            "base_branch": h["base"], "pr_number": h["change_id"], "corrections": h["corrections"]}
+    if "check_report" in card:
+        report = card["check_report"]
+        return ({"id": report.id}, report.data) if report else ({}, {})
     rows = runs.get(card["id"]) or []
     run = rows[-1] if rows else {}
     done = str(card.get("status") or "").strip().lower() == "done" and run.get("outcome") == "completed"
@@ -480,6 +483,11 @@ def contradicts_target(facts: FindingFacts, card: Mapping[str, Any], said: Mappi
 def reports_target(facts: FindingFacts, card: Mapping[str, Any], target: ReviewTarget) -> bool:
     """Is ``card`` completed on exactly ``target``: its trusted header carries this Repository, Workstream, Unit and
     target, and its completion names no other one?"""
+    if "check_report" in card:
+        return bool(card["check_report"]) and card["unit"] == facts.unit and card["workstream"] == facts.workstream \
+            and card["repo"].lower() == str(facts.repo["repo"]).lower() and card["head_sha"] == target.head_sha \
+            and card["pr_number"] == target.pr_number and (target.pr_number is not None or
+                (card["branch"], card["base_branch"]) == (target.branch, target.base_branch))
     run, meta = completed_run(facts.runs, card)
     kind = "change" if target.pr_number is not None else "branch"
     return bool(run) and stamped_for(card.get("body"), facts.unit) \
@@ -497,7 +505,7 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
 
 
 # Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
-BASE_DECISIONS = ("spawn_build", "spawn_verify", "mechanical_verify", "publish_change", "restack_change", "rebase_change",
+BASE_DECISIONS = ("spawn_build", "mechanical_verify", "publish_change", "restack_change", "rebase_change",
                   "land_change", "rerun_specialist",
                   "merge_only_request")
 _BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch", REVIEWED_BASE)
@@ -512,6 +520,8 @@ def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, 
     if str(row.get("repo_slug") or "").lower() not in repo_names(facts.repo) \
             or ev.get("repo") is not None and _claimed_repo(ev["repo"], facts.repo) != registered_repo(facts.repo):
         return []
+    if decision == "round.opened":
+        return [ev.get("base")] if ev.get("pr_number") == target.pr_number else []
     if decision == "spawn_build":
         created = (row.get("card_id"), row.get("workstream"), ev.get("unit")) == (build["id"], facts.workstream, facts.unit)
         return [ev.get("base_branch")] if created and ev.get("replayed") is not True else []
@@ -531,7 +541,8 @@ def base_record_ids(facts: FindingFacts, build: Mapping[str, Any], target: Revie
                     rows: Sequence[Mapping[str, Any]]) -> list[str]:
     """The ids of the Trail ``rows`` (`BASE_DECISIONS`) that state or move the base of ``build``'s numbered Change
     ``target`` (none for a local branch). They tell a further move apart when `recorded_base` settles none before or after."""
-    return [] if target.pr_number is None else [str(row["id"]) for row in rows if _row_bases(facts, row, build, target)]
+    return [] if target.pr_number is None else [str(row["id"]) for row in rows
+                                             if _row_bases(facts, row, build, target)]
 
 
 def recorded_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget,

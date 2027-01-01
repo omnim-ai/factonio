@@ -48,8 +48,9 @@ from .plan_checkpoint import (
 )
 from .plan_design import DESIGN_LINE, admit_build, design_files
 
+from .merge_admissions import Rows, checked_admissions as _admissions, recorded_rows as _rows
+
 _READ_ERRORS = (sqlite3.Error, OSError, ValueError)
-Rows = list[dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -63,13 +64,6 @@ class _Eligible:
     approved: Optional[ApprovedPlan]
 
 
-def _rows(workstream: str) -> Rows:
-    try:
-        return merge_only_rows()
-    except _READ_ERRORS as exc:
-        raise CardStateUnknown(f"the merge-only Build records cannot be read ({type(exc).__name__})", workstream) from None
-
-
 def _repo(spec: str) -> dict[str, Any]:
     repo: Optional[dict[str, Any]] = facade().get_repo(spec)
     if repo is None:
@@ -77,21 +71,6 @@ def _repo(spec: str) -> dict[str, Any]:
     if contains_holdout_reference(repo["repo"]):  # stored redacted, so its admissions could never be counted
         raise MergeOnlyRefused("the Decision Trail cannot store this Repository's name, so its cap cannot be kept")
     return repo
-
-
-def refuse_merge_only_key(idempotency_key: Optional[str], workstream: str) -> None:
-    """``ValueError`` when an ordinary Build request reuses the delivery key of a merge-only one."""
-    if isinstance(idempotency_key, str) and idempotency_key and any(
-            a.key_digest == key_digest(idempotency_key) for a in _admissions(_rows(workstream), workstream)):
-        raise ValueError("idempotency_key belongs to a merge-only Build; an ordinary Build needs its own key. "
-                         "No Build Card was created.")
-
-
-def _admissions(rows: Rows, workstream: str) -> list[Admission]:
-    try:
-        return admissions(rows)
-    except ValueError as exc:
-        raise CardStateUnknown(str(exc), workstream) from None
 
 
 def _card_status(card_id: str, board: Optional[str]) -> Optional[str]:

@@ -216,11 +216,17 @@ class TestActions(unittest.TestCase):
                    "/v2/decide": tuple(_schemas().DecideRequest.model_fields),
                    "/changes/acme-api/7/refresh-gate": api._REFRESH_GATE_FIELDS,
                    "/panels/evaluate": api._PANEL_EVALUATE_FIELDS}
+        from tests._review import review_cards
         rejected = fx._verified_pr_unit()
         rejected[1].update(verdict="reject")
-        built = [ws.project_workstream(fx._facts(fx._verified_pr_unit(panel_id=fx.PANEL), meta={"change_gates": [fx._gate()]},
+        panel = fx._verified_pr_unit(panel_id=fx.PANEL)
+        panel.insert(2, {**panel[1], "id": "t_other"})
+        panel[1]["review_start"] = dict(build="t_b1", change=7, head=fx.SHA, panel_id=fx.PANEL,
+                                        code={"openai": "t_vc", "google": "t_other"}, behavior="t_vb",
+                                        verdicts={c["id"]: "pass" for c in panel[1:]})
+        built = [ws.project_workstream(fx._facts(review_cards(panel)[0], meta={"change_gates": [fx._gate()]},
                                               gate_targets=[fx._target()])),
-                 ws.project_workstream(fx._facts(rejected))]
+                 ws.project_workstream(fx._facts(review_cards(rejected)[0]))]
         found = [a for d in built for a in [*d["actions"], *(a for u in d["units"] for a in u["actions"])]]
         [design] = inbox.workstream_items(fx._design_view([fx._card("t_ds", "design", "done", fx.T0)]))
         found.extend(design["actions"])

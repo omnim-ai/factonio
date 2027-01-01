@@ -184,9 +184,14 @@ def _verify_card(conn: Any, repo: dict[str, Any], branch: str, sha: Optional[str
 def _finish_build(build: str, entry: dict[str, Any], branch: str, head: str) -> None:
     from hermes_cli import kanban_db as kb
 
+    from tests._repo_fixtures import seed_build
+    from factonio.verification.panel import parse_unit_slug
+
     with _board() as conn:
-        kb.complete_task(conn, build, result="ok", summary="kept its local commit", force=True, metadata={
-            "branch": branch, "head_sha": head, "base_branch": "main", "repo": entry["repo"]})
+        seq, created, body = conn.execute("SELECT rowid, created_at, body FROM tasks WHERE id=?", (build,)).fetchone()
+        meta = {"branch": branch, "head_sha": head, "base_branch": "main", "repo": entry["repo"]}
+        seed_build(WS, build, parse_unit_slug(body), repository=entry["repo"], created=created, seq=seq, handoff=meta)
+        kb.complete_task(conn, build, result="ok", summary="kept its local commit", force=True, metadata=meta)
 
 
 def _fake_round(entry: dict[str, Any], kw: dict[str, Any], *, done: bool = False) -> dict[str, Any]:
@@ -194,7 +199,7 @@ def _fake_round(entry: dict[str, Any], kw: dict[str, Any], *, done: bool = False
     keyed to the run, when the owner's resume creates them), then the ``spawn_verify`` row naming both."""
     from hermes_cli import kanban_db as kb
 
-    from factonio import trail
+    from tests._repo_fixtures import seed_review
 
     with _board() as conn:
         held: dict[str, Any] = {}
@@ -207,10 +212,9 @@ def _fake_round(entry: dict[str, Any], kw: dict[str, Any], *, done: bool = False
         behavior = _create(conn, f"[verify:behavior] {kw['branch']}", skill="factonio:verify-behavior", **held)
         for card in (code, behavior) if done else ():
             kb.complete_task(conn, card, result="pass", summary="pass", force=True)
-    trail.record_transition("spawn_verify", workstream=WS, repo_slug=entry["slug"], phase="verify",
-                            card_id=kw.get("impl_card_id") or "", why="round", result="spawned", evidence={
-                                "branch": kw["branch"], "head_sha": kw["head_sha"], "unit": kw.get("unit"),
-                                "verify_code_task_id": code, "verify_behavior_task_id": behavior})
+    seed_review(WS, {"code": code, "behavior": behavior}, repository=entry["repo"], branch=kw["branch"],
+                head=kw["head_sha"], unit=kw.get("unit"), build=kw.get("impl_card_id"),
+                verdicts={"code": "pass", "behavior": "pass"} if done else None)
     return {"ok": True, "verify_code_task_id": code, "verify_behavior_task_id": behavior}
 
 
@@ -1254,6 +1258,9 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                 build = _create(conn, "[build] n")
                 kb.claim_task(conn, build)
                 held = _verify_card(conn, entry, "feat/n", None)
+                seq, created = conn.execute("SELECT rowid, created_at FROM tasks WHERE id=?", (build,)).fetchone()
+            from tests._repo_fixtures import seed_build
+            seed_build(WS, build, None, repository=entry["repo"], created=created, seq=seq)
             A.pause_workstream(WS)
             with _board() as conn:
                 kb.complete_task(conn, build, result="ok", summary="no head", force=True,
@@ -1287,24 +1294,24 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
             self.assertEqual([c["phase"] for c in res["started"]], ["verify-code", "verify-behavior"])
 
     def test_an_unfinished_or_partial_round_at_the_same_identity_leaves_the_unit_due(self):
-        """A round counts only when every required Card is ``done``: one missing a Card, or one still running, does
-        not, so its Unit gets a fresh round."""
+        """An incomplete round is due. Reopening a Card after both handoffs does not undo a completed round."""
         from hermes_cli import kanban_db as kb
 
         from factonio.orchestrator import pause_resume as R
 
-        for variant in ("partial", "unfinished"):
+        for variant in ("partial", "unfinished", "reopened"):
             with self.subTest(variant=variant), _paused_with_finished_build() as ctx:
                 first = _fake_round(ctx["entry"], {"branch": "feat/c", "head_sha": ctx["head"], "unit": "unit-a"},
-                                    done=variant == "unfinished")
+                                    done=variant == "reopened")
                 with _board() as conn:
-                    if variant == "partial":  # its Behavior Check is gone: that round is not complete
+                    if variant == "partial":
                         kb.archive_task(conn, first["verify_behavior_task_id"])
-                    else:  # its Code Check was reopened: not every required Card is done
+                    elif variant == "reopened":
                         conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (first["verify_code_task_id"],))
                         conn.commit()
-                R.resume_workstream(WS)
-                self.assertEqual([c["head_sha"] for c in ctx["calls"]], [ctx["head"]])
+                resumed = R.resume_workstream(WS)
+                self.assertTrue(resumed["ok"], resumed)
+                self.assertEqual([c["head_sha"] for c in ctx["calls"]], [] if variant == "reopened" else [ctx["head"]])
 
     def test_a_verify_card_blocked_during_the_pause_is_archived_never_unblocked(self):
         """UC22: Code Check V for h1 was running at the pause and blocked with ``workstream_paused:``; Build B2 on

@@ -88,17 +88,15 @@ class TestPanel(fresh._PanelBoard):
         self.db.execute("UPDATE task_runs SET metadata=? WHERE task_id=?",
                         (json.dumps({**fresh.TARGET, "verdict": "inconclusive"}), FIRST["anthropic"][1]))
         self.db.commit()
-        self.assertCountEqual(self.current()["context"].split("; "), [*rejected, "Behavior Check (anthropic) · Inconclusive"])
-        self.assertEqual(self.post(body(item)).status_code, 409)
+        self.assertEqual(self.current(), item)
+        self.assertEqual(self.post(body(item)).status_code, 201)
 
     def test_findings_follow_the_deciding_lane(self) -> None:
-        self.panel_item()
         code, behavior = FIRST["openai"]
-        for card, findings in ((code, [{"rule": "r", "issue": "Links expire early."}]),
-                               (behavior, [{"observed": "Invalid link", "expected": "A resend action"}])):
-            self.db.execute("UPDATE task_runs SET metadata=? WHERE task_id=?",
-                            (json.dumps({**fresh.TARGET, "verdict": "reject", "findings": findings}), card))
-        self.db.commit()
+        self.panel("vp_cef2ca580a", AT, FIRST, findings={
+            code: [{"rule": "r", "issue": "Links expire early."}],
+            behavior: [{"observed": "Invalid link", "expected": "A resend action"}]})
+        self.gate()
         why = self.current()["intervention"]["why"]
         self.assertIn("Code Check (openai) · Rejected: “Links expire early.”", why)
         self.assertIn("Behavior Check (openai) · Rejected: “Observed: Invalid link. Expected: A resend action.”", why)
@@ -150,13 +148,14 @@ class TestPanel(fresh._PanelBoard):
     def test_rerun_or_new_panel_asks_again(self) -> None:
         item = self.panel_item()
         self.leave(item)
+        held = self.current()
         again(self.db, FIRST["openai"][0])
+        self.assertEqual(self.current(), held)
+        self.panel("vp_fresh123", AT + 900, SECOND)
         new = self.current()
         self.assertEqual(new["lane"], "needs_you")
         self.assertNotEqual(body(new)["digest"], body(item)["digest"])
         self.leave(new)
-        self.panel("vp_fresh123", AT + 900, SECOND)
-        self.assertEqual(self.current()["lane"], "needs_you")
 
     def test_retry_retires_both_the_question_and_its_follow_up(self) -> None:
         for n in range(2):
@@ -246,9 +245,13 @@ class TestPanel(fresh._PanelBoard):
                 self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                 self.assertIn("try again", res.text.lower())
                 self.assertNotIn("/home", res.text)
-        with mock.patch.object(reviews, "newest_verdict_run", return_value=("reject", {"metadata": "{}"}, [])):
-            self.assertEqual(self.post(body(item)).status_code, 503)
         self.assertEqual((self.current(), decisions()), (item, []))
+        with self.db:
+            for card in FIRST["openai"]:
+                self.assertEqual(self.db.execute("DELETE FROM task_runs WHERE task_id=?", (card,)).rowcount, 1)
+        self.assertEqual(self.current(), item)
+        self.assertEqual(self.post(body(item)).status_code, 201)
+        self.assertEqual(len(decisions()), 1)
 
 
 class TestSpecialist(fresh._SpecialistBoard):
@@ -258,7 +261,7 @@ class TestSpecialist(fresh._SpecialistBoard):
         self.client = self._client()
 
     def reject(self, stream: str = fresh.v2s.WS, **extra: Any) -> str:
-        cards = lg._round(lg.POLICY, unit=fresh.SPECIALIST_UNIT, reviewed_base_branch="main", workstream=stream, **extra)
+        cards = _review.specialist_round(lg.POLICY, unit=fresh.SPECIALIST_UNIT, reviewed_base_branch="main", workstream=stream, **extra)
         lg._finish(cards["sdk"], "reject", "sdk", findings=["removed Client.close"])
         lg._finish(cards["maint"], "pass", "maint")
         return cards["sdk"]
@@ -315,7 +318,7 @@ class TestSpecialist(fresh._SpecialistBoard):
         self.reject()
         self.leave(self.current())
         held = self.current()
-        with mock.patch.object(reviews, "newest_verdict_run", return_value=("reject", {}, [])):
+        with mock.patch.object(reviews, "specialist_verdict_run", return_value=("reject", {}, [])):
             res = self.client.post(f"{API}/v2/decide", json=body(held, "accept_review", "Review"))
             self.assertEqual(res.status_code, 503)
         self.assertEqual(self.current(), held)
@@ -324,7 +327,7 @@ class TestSpecialist(fresh._SpecialistBoard):
         from tests import test_specialist_attempts as attempts
         from tests._repo_fixtures import _set_repo_field
         _set_repo_field("acme-sample", specialist_reviewers=attempts.TWO)
-        cards = lg._round(attempts.TWO, reviewed_base_branch="main", unit=fresh.SPECIALIST_UNIT)
+        cards = _review.specialist_round(attempts.TWO, reviewed_base_branch="main", unit=fresh.SPECIALIST_UNIT)
         for rid, verdict in (("sdk", "reject"), ("api", "pass"), ("maint", "pass")):
             lg._finish(cards[rid], verdict, rid)
 
@@ -371,6 +374,10 @@ class TestSpecialist(fresh._SpecialistBoard):
             _complete(behavior, "pass")
             lanes.append({"vendor": vendor, "verify_code_task_id": code, "verify_behavior_task_id": behavior})
         self.reject(panel_id="vp_both", panel_lanes=lanes)
+        from tests._repo_fixtures import seed_check
+        for lane in lanes:
+            seed_check(fresh.v2s.WS, lane["verify_code_task_id"], "reject" if lane["vendor"] == "openai" else "pass")
+            seed_check(fresh.v2s.WS, lane["verify_behavior_task_id"], "pass")
         specialist = self.current()
         [built_in] = [i for i in items(self.client) if i != specialist]
         self.assertEqual([i["lane"] for i in (built_in, specialist)], ["needs_you", "needs_you"])

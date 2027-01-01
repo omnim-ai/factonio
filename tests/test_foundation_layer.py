@@ -983,9 +983,8 @@ class TestVerificationExtract(unittest.TestCase):
         from factonio.verification import panel as verification
 
         for name in ("classify_phase", "parse_panel_tag", "parse_arena_tag", "parse_workstream_mode",
-                     "aggregate_panel_verdicts", "summarize_panel", "load_panel_lanes", "expected_panel_lane_ids",
-                     "local_branch_verification_status", "card_targets", "extract_local_target",
-                     "local_target_from_metadata", "card_verdict"):
+                     "aggregate_panel_verdicts", "summarize_panel", "card_targets", "extract_local_target",
+                     "local_target_from_metadata"):
             self.assertIs(getattr(metrics, name), getattr(verification, name), name)
         self.assertIs(orchestrator.aggregate_panel_verdicts, verification.aggregate_panel_verdicts)
         self.assertIs(metrics._card_targets, verification.card_targets)
@@ -1005,7 +1004,7 @@ class TestVerificationExtract(unittest.TestCase):
     def test_tags_targets_and_verdicts(self):
         from factonio.verification.panel import (
             card_targets,
-            card_verdict,
+            non_review_verdict,
             classify_phase,
             local_target_from_metadata,
             parse_arena_tag,
@@ -1025,8 +1024,8 @@ class TestVerificationExtract(unittest.TestCase):
         self.assertEqual((local["branch"], local["head_sha"], local["repo"], local["source"]), ("feat/x", SHA40, "o/r", "card"))
         upper = body.replace(SHA40, SHA40.upper())
         self.assertIsNone(card_targets({**task, "body": upper}, [])[1], "stamps are written lowercase")
-        self.assertEqual(card_verdict("verify-diff", "done", []), "pass")
-        self.assertEqual(card_verdict("verify-diff", "done", [{"outcome": "changes_requested"}]), "reject")
+        self.assertIsNone(non_review_verdict("verify-diff", []))
+        self.assertIsNone(non_review_verdict("verify-diff", [{"outcome": "changes_requested", "metadata": {"verdict": "reject"}}]))
         meta = {"branch": "b", "head_sha": SHA64.upper()}
         self.assertEqual(local_target_from_metadata(meta)["head_sha"], SHA64)
         arena = "- Arena: `ar_abcdef` (role=`judge`, target=`holdout`, vendor=`x`, model=`m`)"

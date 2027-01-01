@@ -21,7 +21,7 @@ from tests import test_rebase_only
 from tests._repo_fixtures import _cli, _git, _proc, _set_repo_field, _tools, _trail_rows
 from tests.test_findings_ledger import WS, _board, _seed, card, run
 from tests.test_rebase_only import (
-    BRANCH, LINES, PR, REPO, _Case, edit, fixture, handoff, record_round, round_cards, used_builds, verified,
+    BRANCH, LINES, PR, REPO, _Case, edit, fixture, handoff, round_cards, used_builds, verified,
 )
 
 from factonio.repos.rebase_core import RebaseRefused  # noqa: E402
@@ -108,15 +108,22 @@ def review(name: str, head: str, *, verdict: str = "pass", rigor: str = "standar
     from factonio import trail
 
     later = int(time.time()) - 100 + len(cards())
-    panel = "vp_20261224T000000Z_abcdef"
+    panel = "vp_abcdef"
     stamp = f"- Verification panel: `{panel}` (rigor=`high`, vendor=`openai`, model=`m`)\n" if rigor == "high" else ""
     lanes = [card(f"{name}_c", "code", later, unit=unit, header=CHANGE + stamp),
              card(f"{name}_b", "behavior", later, unit=unit, header=CHANGE + stamp)]
-    _seed(lanes, {f"{name}_c": [run(verdict, findings or [], head_sha=head)], f"{name}_b": [run("pass", [], head_sha=head)]})
+    if rigor == "high":
+        lanes.insert(1, card(f"{name}_peer", "code", later, unit=unit, header=CHANGE + stamp.replace("openai", "anthropic")))
     evidence = {"pr_number": PR, "head_sha": head, "unit": unit, "verify_code_task_id": f"{name}_c",
                 "verify_behavior_task_id": f"{name}_b", "rigor": rigor}
-    return str(trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id=parent,
-                                  result="spawned", evidence=evidence)["id"])
+    rid = str(trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id=parent,
+                                 result="spawned", evidence=evidence)["id"])
+    for lane in lanes:
+        lane.update(repository=REPO, change=PR, round_id=rid, parents=(parent,) if parent else ())
+    reports = {lane["id"]: [run("pass", [], head_sha=head)] for lane in lanes}
+    reports[f"{name}_c"] = [run(verdict, findings or [], head_sha=head)]
+    _seed(lanes, reports)
+    return rid
 
 
 def retries() -> int:
@@ -863,10 +870,9 @@ class TestMergeOnlyFreshness(_Case):
     @contextlib.contextmanager
     def merged(self, *, rounds: bool = True) -> Iterator[tuple[Any, str, str]]:
         """A merge-only Build that completed on a Change whose earlier head passed (``rounds``)."""
-        kw: dict[str, Any] = {"tasks": round_cards(), "runs": verified} if rounds else {}
-        with fixture({"b.txt": "b\n"}, **kw) as fx:
+        with fixture({"b.txt": "b\n"}) as fx:
             if rounds:
-                record_round(fx.head)
+                review("t_initial", fx.head, parent="t_b1")
             card_id, head = admit(fx, "mo-1")
             yield fx, card_id, head
 
@@ -910,8 +916,8 @@ class TestMergeOnlyFreshness(_Case):
             self.assertRegex(outcome.refusal, "no Verify round of its merged head")
 
     def test_freshness_starts_at_admission_and_rejects_the_old_head_and_foreign_rounds(self):
-        with fixture({"b.txt": "b\n"}, tasks=round_cards(), runs=verified) as fx:
-            record_round(fx.head)
+        with fixture({"b.txt": "b\n"}) as fx:
+            review("t_initial", fx.head, parent="t_b1")
             self.assertIsNone(self.outcome(fx).refusal)
             fx.move_base({"t.txt": "t\n"})
             card_id = ask(fx)["task_id"]
@@ -923,15 +929,11 @@ class TestMergeOnlyFreshness(_Case):
             self.assertRegex(self.outcome(fx, head=fx.head).refusal, "did not review its merged head")
         with self.merged(rounds=False) as (fx, _, head):
             review("t_f", head, unit="u2")
-            self.assertRegex(self.outcome(fx).refusal, "for another Unit")
+            self.assertRegex(self.outcome(fx).refusal, "for another Unit.*run a fresh Verify of the merged head")
 
     def test_freshness_keeps_the_units_high_rigor(self):
-        from factonio import trail
-
         with fixture({"b.txt": "b\n"}) as fx:
-            trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b1", result="spawned",
-                               evidence={"pr_number": PR, "head_sha": fx.head, "unit": "u1", "rigor": "high",
-                                         "panel_id": "vp_20261224T000000Z_abcdef"})
+            review("t_high", fx.head, rigor="high", parent="t_b1")
             first, head = admit(fx, "mo-1")
             review("t_v", head)
             self.assertRegex(self.outcome(fx).refusal, "does not prove high rigor")

@@ -26,7 +26,7 @@ def _cards(parent: str, child: str) -> None:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio import trail
+    from tests._repo_fixtures import seed_review
 
     known_workstream(WS)
     header = f"- Repository: `{REPO}`\n"
@@ -50,9 +50,9 @@ def _cards(parent: str, child: str) -> None:
     for kind in ("code", "behavior"):
         check = card(f"[verify:{kind}] {REPO}#5", f"- Unit: `parent`\n- Expected HEAD SHA: `{parent}`\n", f"verify-{kind}")
         _complete(check, "pass", head_sha=parent)
-        checks[f"verify_{kind}_task_id"] = check
-    trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="spawned",
-                       evidence={"pr_number": 5, "unit": "parent", "head_sha": parent, **checks}, result="spawned")
+        checks[kind] = check
+    seed_review(WS, checks, repository=REPO, unit="parent", change=5, head=parent,
+                verdicts={"code": "pass", "behavior": "pass"})
 
 
 class TestAbsorbedStack(unittest.TestCase):
@@ -162,14 +162,11 @@ def _plan(card: str, *children: str) -> None:
 def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any = True, unstarted: tuple[str, ...] = (),
           child_repo: str = REPO, child_url: Optional[str] = None, handoff: Optional[dict[str, Any]] = None,
           url: Callable[[str, int], str] = lambda repo, n: f"https://github.com/{repo}/pull/{n}") -> dict[str, str]:
-    """`_cards` generalized: one Build Card per child ``(unit, number, head, base)`` (its ``published_pr`` is
-    ``child_url`` when given; ``handoff`` overrides any recorded handoff field) and the parent's Verify: a pinned round (``True``), ``False`` (none), or legacy Code and
-    Behavior Checks with no round that pin the head (``"legacy pinned"``) or record none (``"legacy"``), or a round
-    that records no head (``"unpinned round"``)."""
+    """Record each Build and, unless omitted, the parent's review of the exact head."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    from factonio import trail
+    from tests._repo_fixtures import seed_review
 
     known_workstream(WS)
     ids: dict[str, str] = {}
@@ -194,17 +191,12 @@ def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any
                    handoff=meta if meta["branch"] or meta["pr_number"] else None)
         _complete(ids[unit], None, **meta)
     if verify:
-        pin = verify in (True, "legacy pinned")
-        checks = {}
-        for kind in ("code", "behavior"):
-            stamp = f"- Expected HEAD SHA: `{parent}`\n" if pin else ""
-            check = card(f"[verify:{kind}] {REPO}#5", f"- Unit: `parent`\n{stamp}", f"verify-{kind}")
-            _complete(check, "pass", **({"head_sha": parent} if pin else {}))
-            checks[f"verify_{kind}_task_id"] = check
-        if verify in (True, "unpinned round"):
-            trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="spawned",
-                               evidence={"pr_number": 5, "unit": "parent", **({"head_sha": parent} if pin else {}), **checks},
-                               result="spawned")
+        checks = {kind: card(f"[verify:{kind}] {REPO}#5", f"- Unit: `parent`\n- Expected HEAD SHA: `{parent}`\n",
+                             f"verify-{kind}") for kind in ("code", "behavior")}
+        seed_review(WS, checks, repository=REPO, unit="parent", build=ids["parent"], change=5, head=parent,
+                    verdicts={"code": "pass", "behavior": "pass"})
+        for check in checks.values():
+            _complete(check, "pass", head_sha=parent)
     return ids
 
 
@@ -483,23 +475,12 @@ class TestCoverage(_Case):
                 self.assert_unsettled(stack, res)
 
     def test_a_parent_without_its_own_verify_pass_delivers_no_child(self) -> None:
-        """The untracked parent (no Verify round) lands alone: exit 0, merged, one parent row."""
+        """A parent without a review cannot land, let alone deliver its child."""
         with _world() as home:
-            stack, rc, res = self.run_stack(home, verify=False)
-            self.assertEqual((rc, res.get("verified_head_sha")), (0, None), res)
-            self.assert_unsettled(stack, res)
-
-    def test_only_verify_pinned_to_the_landed_head_proves_it(self) -> None:
-        """Legacy Verdicts or a round that record no head land the parent as before, alone; legacy Verdicts that
-        pin the landed head prove it."""
-        for verify, settled in (("legacy", False), ("unpinned round", False), ("legacy pinned", True)):
-            with self.subTest(verify), _world() as home:
-                stack, rc, res = self.run_stack(home, verify=verify)
-                self.assertEqual((rc, res.get("verified_head_sha")), (0, stack.head if settled else None), res)
-                if settled:
-                    self.assertEqual((len(_merged_rows(5)), len(_merged_rows(7))), (1, 1))
-                else:
-                    self.assert_unsettled(stack, res)
+            _, rc, res = self.run_stack(home, verify=False)
+            self.assertEqual((rc, res["merged"], res["refused"], res.get("verified_head_sha")), (1, False, True, None), res)
+            self.assertIn("no review was recorded", res["error"])
+            self.assertEqual((_merged_rows(5), _merged_rows(7)), ([], []))
 
     def test_queued_or_refused_parents_settle_nothing(self) -> None:
         """Queued: the pinned merge is submitted and its live readback still reads OPEN (exit 0, ``queued``). A stale
@@ -924,9 +905,6 @@ class TestMixedStack(_Case):
                     stack, res = self.land_gitlab(
                         home, {}, seeded=lambda ids, raw=raw, older=older: _add_run(ids["child"], raw, older=older))
                     self.assertEqual((res["merged"], len(_merged_rows(5)), _merged_rows(7)), (True, 1, []))
-        with _world() as home:  # a legacy Verify that records no head lands the merge request alone
-            stack, res = self.land_gitlab(home, {}, verify="legacy")
-            self.assertEqual((res["merged"], res["verified_head_sha"], _merged_rows(7)), (True, None, []), res)
 
     def test_another_workstreams_claim_on_a_gitlab_child_refuses_it(self) -> None:
         url = f"https://gitlab.com/{REPO}/-/merge_requests/7"

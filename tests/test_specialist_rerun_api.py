@@ -119,7 +119,7 @@ def _policy(**over: Any) -> None:
 def _reviewed(fx: rr.Fx) -> None:
     """The whole round is done and only ``sdk`` rejects."""
     for lane in ("verify_code_task_id", "verify_behavior_task_id"):
-        _complete(fx.row["evidence"][lane], "pass", head_sha=fx.head)
+        _complete(fx.row["evidence"][lane], "pass", check=True, head_sha=fx.head)
     fx.settle("maint")
     fx.settle("sdk", "reject")
 

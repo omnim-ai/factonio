@@ -107,6 +107,31 @@ def _two_rounds(second: str = "running") -> list[dict[str, Any]]:
 
 
 class TestRetrySummary(unittest.TestCase):
+    def test_build_and_review_share_one_clock_within_a_board_second(self):
+        from dataclasses import replace
+        from factonio.metrics.card_scope import recorded_attempts, show_checks
+        from tests._repo_fixtures import seed_build, seed_review
+
+        for fraction, expected in ((.25, ("attention", "Rejected")), (.75, ("running", "Building"))):
+            with self.subTest(fraction=fraction):
+                events: list[Any] = []
+                for at in sorted((fraction, .5)):
+                    if at == fraction:
+                        seed_build("ws-a", "t_r", "u1", repository="acme/api", created=int(T0), seq=1, events=events)
+                    else:
+                        seed_review("ws-a", dict(code="t_c", behavior="t_b"), repository="acme/api", change=7, head=SHA,
+                                    unit="u1", verdicts=dict(code="reject", behavior="pass"), events=events)
+                records = recorded_attempts({"ws-a": [replace(e, at=_iso(T0 + (fraction if e.type == "attempt.started" else .5)))
+                                                       for e in events]})
+                retry = _card("t_r", "build", "running", T0, pr=_pr(), unit="u1")
+                page = {"cards": [retry.copy()], "counts": {}}
+                cards = [retry]
+                show_checks(records, page, {"ws-a": cards}, whole=True)
+                self.assertEqual(page["cards"], cards)
+                self.assertEqual(retry["created_at"], T0 + fraction)
+                unit = _unit(cards, retries=records)
+                self.assertEqual((unit["state"], unit["badge"]), expected)
+
     def test_a_clean_first_pass_serves_null_and_empty_history(self):
         unit = _unit(_verified_pr_unit())
         self.assertIsNone(unit["retry_summary"])
@@ -154,7 +179,8 @@ class TestRetrySummary(unittest.TestCase):
 
     def test_superseded_standard_checks_count_once_and_parallel_panel_lanes_never_do(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
-                 _card("t_c1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_c1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject",
+                       review_seq=0, review_latest=False),
                  _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(), parents=["t_b1"], verdict="pass"),
                  _card("t_k1", "verify-behavior", "done", T0 + 21, pr=_pr(), parents=["t_b1"], verdict="reject"),
                  _card("t_b2", "build", "done", T0 + 1000, pr=_pr()),
@@ -171,7 +197,8 @@ class TestRetrySummary(unittest.TestCase):
 
     def test_a_blocked_check_replaced_by_a_pass_never_governs_and_a_new_build_keeps_the_round_mark(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
-                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject",
+                       review_seq=0, review_latest=False),
                  _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(), parents=["t_b1"], verdict="pass")]
         receipt = _receipt(T0 + 50, decision="d1")
         unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt]})
@@ -223,7 +250,7 @@ class TestEvidenceAwareMarks(unittest.TestCase):
 
     def test_completed_checks_without_verdicts_never_read_pass_and_keep_their_mark_after_a_new_build(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
-                 _card("t_c1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"]),
+                 _card("t_c1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], review_seq=0, review_latest=False),
                  _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(), parents=["t_b1"])]
         receipt = _receipt(T0 + 50, decision="d1")
         kw: dict[str, Any] = {"receipts": [receipt], "meta": {"mechanical_verifications": [receipt]}}
@@ -232,9 +259,17 @@ class TestEvidenceAwareMarks(unittest.TestCase):
         self.assertEqual(_unit(retried, **kw)["retry_summary"]["rounds"], ["pending", "running"])
 
     def test_an_inconclusive_panel_round_stays_warn_once_a_new_build_starts(self):
-        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
-                 _card("t_p1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="pass",
-                       panel_id="vp_0123abcdef", panel_vendor="openai", vendor="openai")]
+        from dataclasses import replace
+        from factonio.metrics.card_scope import recorded_attempts, show_checks
+        from tests._repo_fixtures import seed_build, seed_panel
+
+        events: list[Any] = []
+        seed_build("ws-a", "t_b1", None, repository="acme/api", created=int(T0), seq=1, events=events)
+        seed_panel("ws-a", {"openai": "t_p1", "anthropic": "t_p2"}, "t_behavior", build="t_b1", repository="acme/api",
+                   change=7, head=SHA, verdicts={"t_p1": "pass", "t_p2": "inconclusive", "t_behavior": "pass"}, events=events)
+        records = recorded_attempts({"ws-a": [replace(e, at=_iso(T0 + 10)) for e in events]})
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
+        show_checks(records, {"cards": cards.copy(), "counts": {}}, {"ws-a": cards}, whole=True)
         failed, passed = _receipt(T0 + 30, "fail", decision="d1", passed=1), _receipt(T0 + 50, decision="d2")
         kw: dict[str, Any] = {"receipts": [failed, passed], "meta": {"mechanical_verifications": [passed]}}
         unit = _unit(cards, **kw)
@@ -244,7 +279,8 @@ class TestEvidenceAwareMarks(unittest.TestCase):
 
     def test_a_superseded_checks_revision_never_lends_its_receipt_to_the_governing_head(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr(head=OTHER_SHA)),
-                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject",
+                       review_seq=0, review_latest=False),
                  _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(head=OTHER_SHA), parents=["t_b1"], verdict="pass")]
         receipt = _receipt(T0 + 50, decision="d1")  # at the superseded check's revision only
         unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt]})
@@ -313,7 +349,8 @@ class TestRoundMechanical(unittest.TestCase):
 
     def test_a_receipt_recorded_after_the_governing_one_is_never_an_earlier_run_or_a_rerun(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr(head=OTHER_SHA)),
-                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject",
+                       review_seq=0, review_latest=False),
                  _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(head=OTHER_SHA), parents=["t_b1"], verdict="pass")]
         governing = _receipt(T0 + 50, decision="d_b", head=OTHER_SHA)
         late = _receipt(T0 + 60, "fail", decision="d_a", passed=0)  # the superseded revision, after the governing one
@@ -407,7 +444,8 @@ class TestSpecialistHold(unittest.TestCase):
 
     def test_a_same_head_build_never_takes_the_earlier_rounds_required_rejection(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
-                 _card("t_c0", "verify-code", "done", T0 + 5, pr=_pr(), parents=["t_b1"], verdict="pass"),
+                 _card("t_c0", "verify-code", "done", T0 + 5, pr=_pr(), parents=["t_b1"], verdict="pass",
+                       review_seq=0, review_latest=False, review_passed=False),
                  _card("t_c1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="pass")]
         decided = _decided("blocked", [_reviewer("sec", "required", "reject")])
         decided["review"]["round"]["ts"] = _iso(T0 + 30)  # reviewed in Round 1's Build window
@@ -592,9 +630,9 @@ class TestQuietRunHistory(unittest.TestCase):
                                  _card("t_vb", "verify-behavior", "done", T0 + 101, pr=_pr(), parents=["t_b1"], verdict="pass"))
         three = [_run(T0 + 110 + i, T0 + 111 + i) for i in range(3)]
         restarted = _unit([build, code, behavior], {**_done_runs([build, behavior]), "t_vc": three})
-        old = [_card(f"t_o{i}", "verify-code", "done", T0 + 50 + i, pr=_pr(), parents=["t_b1"], verdict="inconclusive")
-               for i in range(2)]
-        replaced = _unit([build, *old, code, behavior])
+        old = [_card(f"t_o{i}", "verify-code", "done", T0 + 50 + i, pr=_pr(), parents=["t_b1"], verdict="inconclusive",
+                     review_seq=i + 1, review_latest=False) for i in range(2)]
+        replaced = _unit([build, *old, dict(code, review_seq=3), dict(behavior, review_seq=3)])
         for unit in (restarted, replaced):
             self.assertEqual([self._card(unit, c)["run_counts"] for c in ("t_b1", "t_vc", "t_vb")],
                              [_counts(0), _counts(2), _counts(0)])
@@ -616,7 +654,7 @@ class TestQuietRunHistory(unittest.TestCase):
         def check(cid: str, phase: str, at: float, build: str, verdict: str, number: int = 7, head: str = SHA) -> dict[str, Any]:
             return _card(cid, phase, "done", at, pr=_pr(number, head), parents=[build], verdict=verdict)
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
-                 check("t_old", "verify-code", T0 + 100, "t_b1", "inconclusive"),
+                 dict(check("t_old", "verify-code", T0 + 100, "t_b1", "inconclusive"), review_seq=0, review_latest=False),
                  check("t_vc", "verify-code", T0 + 200, "t_b1", "reject"),
                  check("t_vb", "verify-behavior", T0 + 201, "t_b1", "pass"),
                  _card("t_b2", "build", "done", T0 + 1000, pr=_pr(head=OTHER_SHA)),

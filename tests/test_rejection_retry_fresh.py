@@ -80,8 +80,8 @@ class _PanelBoard(unittest.TestCase):
                         at + 5 if meta else None, "completed" if meta else None, json.dumps(meta) if meta else None))
         self.db.commit()
 
-    def panel(self, panel_id: str, at: int, ids: dict[str, tuple[str, str]], unit: str = UNIT, number: int = 634
-              ) -> None:
+    def panel(self, panel_id: str, at: int, ids: dict[str, tuple[str, str]], unit: str = UNIT, number: int = 634,
+              findings: dict[str, list[dict[str, Any]]] | None = None) -> None:
         from factonio.trail import log_decision
 
         target = {**TARGET, "pr_number": number}
@@ -95,6 +95,16 @@ class _PanelBoard(unittest.TestCase):
                         f"- Unit: `{unit}`\n- Verification panel: `{panel_id}` (rigor=`high`, "
                         f"vendor=`{vendor}`, model=`demo/model`)\n")
                 self.card(cid, body, f"verify-{lane}", at, {**target, "verdict": verdict})
+        from tests._repo_fixtures import seed_review
+        for lane in lanes:
+            seed_models = {"model": "demo/model"}
+            lane.update(code_model=seed_models, behavior_model=seed_models)
+        seed_review(WS, {"code": ids["openai"][0], "behavior": ids["openai"][1]}, repository=REPO, head=HEAD,
+                    change=number, unit=unit, rigor="high", panel_id=panel_id, panel_lanes=lanes, vendors=list(ids))
+        from tests._repo_fixtures import seed_check
+        for vendor, pair in ids.items():
+            for cid in pair:
+                seed_check(WS, cid, "reject" if vendor == "openai" else "pass", findings=(findings or {}).get(cid))
         log_decision("spawn_verify", workstream=WS, repo_slug=SLUG, result="spawned",
                      evidence={**target, "reviewed_base_branch": "main", "unit": unit, "target_mode": "pr", "rigor": "high",
                                "panel_id": panel_id, "panel_lanes": lanes, "vendors": ["openai", "anthropic"]})
@@ -319,7 +329,7 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
     def test_a_newer_roster_after_a_finished_retry_is_the_sole_current_rejection(self):
         from tests import test_land_gate_wiring as lg
 
-        lg._finish(lg._round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
+        lg._finish(v2s._review.specialist_round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         item, count, first = self.read()
         assert item is not None
         self.assertEqual((item["lane"], item["sign"]["enabled"], count), ("needs_you", True, 1))
@@ -332,7 +342,7 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
         self.assertEqual((item, count, previous["round"]["id"]), (None, 0, first["round"]["id"]))
         self.assertNotIn("countersign_specialists", [a["kind"] for a in previous["actions"]])
 
-        lg._finish(lg._round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")  # a newer roster at the same Change and head
+        lg._finish(v2s._review.specialist_round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")  # a newer roster at the same Change and head
         item, count, review = self.read()
         assert item is not None
         self.assertNotEqual(review["round"]["id"], previous["round"]["id"])
@@ -344,7 +354,7 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
     def test_a_finished_retry_stays_retired_after_its_completion_names_the_original_change(self):
         from tests import test_land_gate_wiring as lg
 
-        lg._finish(lg._round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
+        lg._finish(v2s._review.specialist_round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")["sdk"], "reject", "sdk")
         item, count, first = self.read()
         assert item is not None
         self.assertEqual((item["lane"], item["sign"]["enabled"], count), ("needs_you", True, 1))
@@ -380,7 +390,7 @@ class TestSameSecondSpecialistRejection(_SpecialistBoard):
         second = float(int(time.time()))
         with mock.patch("hermes_cli.kanban_db.time.time", return_value=second + 0.5):
             retry = self.retry() if retry_first else ""
-            cards = lg._round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")
+            cards = v2s._review.specialist_round(v2s.POLICY, unit=SPECIALIST_UNIT, reviewed_base_branch="main")
             retry = retry or self.retry()
         lg._finish(cards["sdk"], "reject", "sdk")
         with closing(sqlite3.connect(self.db)) as conn:

@@ -430,11 +430,16 @@ class TestClassifyAndUnitParsing(unittest.TestCase):
             self.assertIsNone(parse(body), repr(body))
 
     def test_panel_lane_and_summary_carry_unit(self):
-        tag = {"panel_id": "vp_1", "vendor": "openai", "model": "m"}
-        task = {"id": "c1", "title": "[verify:code] x", "status": "done", "body": "- Unit: `u1`\n"}
-        lane = verification.panel_lane(task, [], tag)
-        self.assertEqual(lane["unit"], "u1")
-        self.assertIsNone(verification.panel_lane({**task, "body": ""}, [], tag)["unit"])
+        from factonio.verification.review_record import reviews
+        from tests._repo_fixtures import seed_panel
+
+        for unit in (None, "u1"):
+            events = []
+            seed_panel("ws", dict(openai="c1", anthropic="c2"), "b1", repository="acme/api", change=1,
+                       unit=unit, head="a" * 40, events=events)
+            review = reviews(events)[unit][-1]
+            lane = review.checks[0].vote(review.opened)
+            self.assertEqual(lane["unit"], unit)
         summary = verification.summarize_panel("vp_1", [{**lane, "unit": None}, lane])
         self.assertEqual(summary["unit"], "u1")
         self.assertIsNone(verification.summarize_panel("vp_1", [])["unit"])
@@ -447,31 +452,9 @@ class TestCanonicalEvidenceKeys(unittest.TestCase):
             {"verify_diff_task_id": "c2", "verify_blackbox_task_id": "b2"},
             {"verify_code_task_id": "c3", "verify_diff_task_id": "c3"},
         ]}}]
-        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=rows):
-            self.assertEqual(verification.expected_panel_lane_ids("vp_1", []), ["c1", "b1", "c2", "b2", "c3"])
-            self.assertIsNone(verification.expected_panel_lane_ids("vp_2", []))
-
-    def test_mechanical_checks_row_matches_and_status_with_canonical_keys(self):
-        target = {"branch": "f", "base_branch": "main", "head_sha": "a" * 40}
-        match = verification._mechanical_checks_row_matches
-        self.assertTrue(match(target, branch="f", base_branch="main", sha="a" * 40))
-        for key in ("verify_blackbox_task_id", "verify_behavior_task_id", "blackbox_card_id", "behavior_card_id"):
-            self.assertFalse(match({**target, key: "x"}, branch="f", base_branch="main", sha="a" * 40), key)
-        receipt = {"ran": True, "ok": True, "hooks_ok": True}
-        row = {"decision": "spawn_verify", "evidence": {"blackbox_mode": "mechanical_only",
-                                                        "verify_code_task_id": "d1", "mechanical_checks_receipt": receipt,
-                                                        **target}}
-        standard = [{"task_id": "d1", "phase": "verify-code"}]
-        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[row]):
-            self.assertEqual(verification._mechanical_only_status(
-                standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), "pass")
-            self.assertEqual(verification._mechanical_only_status(
-                [{"task_id": "zz", "phase": "verify-code"}], branch="f", base_branch="main", sha="a" * 40,
-                workstream="t", trail_db=None), "none")
-        bad = {**row, "evidence": {**row["evidence"], "behavior_card_id": "b9"}}
-        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[bad]):
-            self.assertEqual(verification._mechanical_only_status(
-                standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), "failed")
+        from factonio.verification.panel_parts.stamps import panel_roster
+        self.assertEqual(panel_roster(rows[0]["evidence"]).lane_ids, ("c1", "b1", "c2", "b2", "c3"))
+        self.assertFalse(panel_roster({}).lane_ids)
 
 
 # Hermes-written runs that spend no Unit Retry, as persisted (`task_runs` JSON text) and as decoded records.
@@ -1472,21 +1455,6 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         self.assertEqual(normalize_live_snapshot(legacy), normalize_live_snapshot(snap))
         self.assertIsNotNone(normalize_live_snapshot(legacy))
         self.assertIsNone(normalize_live_snapshot({**legacy, "check_groups": None}))
-
-    def test_local_status_accepts_legacy_spawn_rows(self):
-        target = {"branch": "f", "base_branch": "main", "head_sha": "a" * 40}
-        receipt = {"ran": True, "ok": True, "hooks_ok": True}
-        standard = [{"task_id": "d1", "phase": "verify-code"}]
-        cases = (({"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": receipt}, "pass"),
-                 ({"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": {**receipt, "hooks_ok": False}}, "failed"),
-                 ({"blackbox_mode": "mechanical_only", "mechanical_checks_receipt": None, "layer_a_receipt": receipt},
-                  "failed"),
-                 ({"blackbox_mode": "layer_a_and_b", "layer_a_receipt": receipt}, "none"))
-        for extra, want in cases:
-            row = {"decision": "spawn_verify", "evidence": {"verify_code_task_id": "d1", **target, **extra}}
-            with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[row]):
-                self.assertEqual(verification._mechanical_only_status(
-                    standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), want, extra)
 
 
 def _freeze_v2_store(db: Path) -> None:

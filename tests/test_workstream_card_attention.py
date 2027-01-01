@@ -89,6 +89,9 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
         home = cls._home.__enter__()
         from dashboard.plugin_api import router
 
+        from tests._repo_fixtures import _register, seed_build, seed_review
+
+        _register(home)
         cls.ids = {}
         with connect_closing(home / "kanban.db") as db:
             _add(db, "ws-control", "[define] Scope", "pass")
@@ -102,10 +105,21 @@ class TestWorkstreamCardAttentionMatrix(unittest.TestCase):
                 if phase != "define":
                     _add(db, ws, "[define] Scope", "pass")
                 cls.ids[ws] = _add(db, ws, title, "reject", ["factonio:" + phase] if phase != "define" else None)
+                if phase.startswith("verify-"):
+                    lane = phase.removeprefix("verify-")
+                    other = "behavior" if lane == "code" else "code"
+                    sibling = _add(db, ws, ELIGIBLE["verify-" + other], "pass")
+                    seed_review(ws, {lane: cls.ids[ws], other: sibling}, repository="acme/svc", change=7,
+                                head="a" * 40, verdicts={lane: "reject", other: "pass"})
             _add(db, "ws-mixed", "[define] Scope", "pass")
             build = _add(db, "ws-mixed", "[build] Unit", "pass")
-            cls.ids["ws-mixed"] = _add(db, "ws-mixed", "[verify:code] Check", "reject", summary="Unit failure",
+            seed_build("ws-mixed", build, None, repository="acme/svc", created=1, seq=1, handoff={"pr_number": 7})
+            cls.ids["ws-mixed"] = _add(db, "ws-mixed", "[verify:code] Check", "reject", summary="Edited summary",
                                        parents=[build])
+            behavior = _add(db, "ws-mixed", ELIGIBLE["verify-behavior"], "pass", parents=[build])
+            seed_review("ws-mixed", {"code": cls.ids["ws-mixed"], "behavior": behavior}, repository="acme/svc",
+                        change=7, head="a" * 40, build=build, verdicts={"code": "reject", "behavior": "pass"},
+                        findings={"code": [{"severity": "blocking", "issue": "Unit failure"}]})
             _add(db, "ws-mixed", "[review] Audit", "reject", summary="Audit finding")
             _add(db, "ws-mixed", "[specialist:security] Review", "hard_block", ["factonio:verify-specialist"],
                  summary="Specialist blocked")

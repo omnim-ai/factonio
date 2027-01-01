@@ -38,9 +38,9 @@ class TestQuickRetryDecision(unittest.TestCase):
             finish(build, dict(branch="feat", base_branch="main", head_sha=sha, repo="acme/svc"))
             pair = cli("verify", *target, "--branch", "feat", "--base-branch", "main", "--head-sha", sha,
                        "--impl-card-id", build, "--rigor", "standard")
-            _complete(pair["verify_code_task_id"], "reject", head_sha=sha,
+            _complete(pair["verify_code_task_id"], "reject", check=True, head_sha=sha,
                       findings=[{"rule": "keep rows", "kind": "code", "issue": "last row missing"}])
-            _complete(pair["verify_behavior_task_id"], "pass", head_sha=sha, findings=[])
+            _complete(pair["verify_behavior_task_id"], "pass", check=True, head_sha=sha, findings=[])
 
         reject(start["task_id"], head)
         retry = json.loads(spawn(request))
@@ -105,8 +105,8 @@ class TestQuickFinalCheck(unittest.TestCase):
             pair = cli("verify", "acme/svc", "--workstream", ws, "--unit", "rows", "--branch", "feat",
                        "--base-branch", "main", "--head-sha", sha, "--impl-card-id", build_id, "--rigor", "standard")
             findings = [{"rule": "keep rows", "kind": "code", "issue": "last row missing"}] if verdict == "reject" else []
-            _complete(pair["verify_code_task_id"], verdict, head_sha=sha, findings=findings)
-            _complete(pair["verify_behavior_task_id"], "pass", head_sha=sha, findings=[])
+            _complete(pair["verify_code_task_id"], verdict, check=True, head_sha=sha, findings=findings)
+            _complete(pair["verify_behavior_task_id"], "pass", check=True, head_sha=sha, findings=[])
 
         def build() -> str:
             result = json.loads(spawn(request))
@@ -166,9 +166,9 @@ class TestQuickFinalCheck(unittest.TestCase):
         def rejected(build_id: str, n: int) -> None:
             sha = built(build_id, n)
             lanes = pair(build_id, sha)
-            _complete(lanes["verify_code_task_id"], "reject", head_sha=sha,
+            _complete(lanes["verify_code_task_id"], "reject", check=True, head_sha=sha,
                       findings=[{"rule": "keep rows", "kind": "code", "issue": "last row missing"}])
-            _complete(lanes["verify_behavior_task_id"], "pass", head_sha=sha, findings=[])
+            _complete(lanes["verify_behavior_task_id"], "pass", check=True, head_sha=sha, findings=[])
 
         def build() -> str:
             result = json.loads(spawn(request))
@@ -192,9 +192,9 @@ class TestQuickFinalCheck(unittest.TestCase):
         sha = built(final, 4)
         self.assertIsNone(refused("verify"))  # done, no evidence of its round
         lanes = pair(final, sha)
-        _complete(lanes["verify_code_task_id"], "inconclusive", head_sha=sha, findings=[])
+        _complete(lanes["verify_code_task_id"], "inconclusive", check=True, head_sha=sha, findings=[])
         self.assertIsNone(refused("verify"))  # one lane unfinished
-        _complete(lanes["verify_behavior_task_id"], "pass", head_sha=sha, findings=[])
+        _complete(lanes["verify_behavior_task_id"], "pass", check=True, head_sha=sha, findings=[])
         current = refused("assessment", created=1)
         self.assertNotIn(current, (None, previous))
         self.assertEqual(refused("assessment"), current)

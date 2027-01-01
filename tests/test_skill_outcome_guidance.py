@@ -27,7 +27,7 @@ from tests.review_correction_cases import card, ran
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.entrypoints.agent_tools_verify_handoff import _verify_failures  # noqa: E402
+from tests._finding_builds import projected  # noqa: E402
 from factonio.evals.eval_skills import score_rubric_compliance  # noqa: E402
 from factonio.orchestrator import guards as retry_guards  # noqa: E402
 from factonio.orchestrator import verify_prior as vp  # noqa: E402
@@ -959,7 +959,7 @@ def recheck_view(body: str, previous: tuple[int, str]) -> RecheckView:
     A projection (clipped, fields left out), an id carried open, a hollow line or another review's run may hide a route: it settles nothing."""
     section, _, after = body.split(f"\n{fl.PRIOR_FINDINGS_HEADING}\n", 1)[1].partition("\n## ")
     shown = {fid: ((int(n), head), text) for fid, n, head, text in re.findall(r"^`([^`]+)` \(round (\d+), head `(\w+)`, kind `code`\): (.*)$", section, re.M)}
-    stamp, (number, sha) = fl.parse_prior_findings_stamp(body) or {}, previous
+    stamp, (number, sha) = body.prior or {}, previous
     own = {fid: primary_case(shown[fid][1], shown[fid][0][1]) if fid in shown else None for fid in stamp}
     by_previous = {fid: text for fid, ((n, head), text) in shown.items() if n == number and sha.startswith(head)}
     statuses = re.findall(rf"^  - fixed per Card `[^`]+` \(round {number}, head `{sha[:12]}`\): evidence (.*)$", after, re.M)
@@ -999,24 +999,45 @@ _BOARD_READS = {"linked_cards": lambda _board, cards: cards, "restricted_scenari
 def code_card(tasks: list[dict[str, Any]], runs: dict[str, Any], sha: str) -> str:
     """A Code Check Card body as `verify_round_inputs` + `lane_body` assemble it, its board reads served ``tasks`` and
     ``runs`` (no kanban.db, Card links or scenario listing)."""
-    from tests._repo_fixtures import seed_build
+    from tests._repo_fixtures import seed_build, seed_review
     events: list[Any] = []
+    parent = None
     for i, task in enumerate(tasks):
+        cid = task["id"]
+        last = (runs.get(cid) or [{}])[-1]
         if "factonio:build" in task["skills"]:
-            last = (runs.get(task["id"]) or [{}])[-1]
-            seed_build("w", task["id"], "u1", repository="acme/kiln", created=task["created_at"], seq=i + 1,
+            parent = cid
+            seed_build("w", cid, "u1", repository="acme/kiln", created=task["created_at"], seq=i + 1,
                        handoff=json.loads(last["metadata"]) if last else None, events=events)
+        else:
+            from tests._repo_fixtures import seed_check
+            report = json.loads(last["metadata"])
+            seed_review("w", {"code": cid, "behavior": f"{cid}_behavior"}, repository="acme/kiln", unit="u1", build=parent,
+                        head=report["head_sha"], events=events, prior={"code": task["prior"]})
+            seed_check("w", cid, events=events, **report)
     with mock.patch("factonio.ledger.read", return_value=events), mock.patch.multiple(
             vp, resolve_kanban_db_path=lambda _board: None, **_BOARD_READS, query_workstream_cards=lambda _db, workstream: ("ok", tasks, runs)):
         inputs = vp.verify_round_inputs("w", None, "u1")
-    return vp.lane_body(inputs, "code", lambda stamp: f"## Factonio Code Check Card\n- Unit: `u1`\n- Expected HEAD "
-                        f"SHA: `{sha}`\n{stamp}", "\n## Information Barrier\nAudit the diff against `spec.md`.\n")
+    body = CodeAssignment(vp.lane_body(inputs, "code", lambda stamp: f"## Factonio Code Check Card\n- Unit: `u1`\n- Expected HEAD "
+                          f"SHA: `{sha}`\n{stamp}", "\n## Information Barrier\nAudit the diff against `spec.md`.\n"))
+    body.prior = {e["id"]: (e["kind"], e["severity"]) for e in inputs["code"] or []}
+    return body
+
+
+class CodeAssignment(str):
+    """The worker's text alongside the obligations supplied to its handoff check."""
+    prior: dict[str, tuple[str, str]]
+
+
+def _verify_failures(lane: str, assignment: CodeAssignment, report: dict[str, Any]) -> list[str]:
+    return fl.verify_handoff_failures(lane, assignment.prior, report, repro_detail=True) + rc.review_report_failures(report)
+
 
 def build_card(tasks: list[dict[str, Any]], runs: dict[str, Any]) -> tuple[str, list[str]]:
     """A Retry Build Card body (`retry_findings_ledger`, Correction Report) and the mandatory ids it renders."""
     with mock.patch.multiple(retry_guards, **_BOARD_READS, mechanical_receipts=lambda _ws: [], ledger_snapshot=lambda *_: {
             "board": "b", "repository": "acme/kiln", "workstream": "w", "unit": "u1"}):
-        ledger, _ = retry_guards.retry_findings_ledger("w", None, "u1", tasks, runs, retry_number=1, max_retries=5, repository="acme/kiln")
+        ledger, _ = retry_guards.retry_findings_ledger("w", None, "u1", projected(tasks, runs), runs, retry_number=1, max_retries=5, repository="acme/kiln")
     owed = ledger_open_code_ids(ledger)
     body = (f"## Factonio Build Card\n- Unit: `u1`\n{rc.mandatory_findings_stamp(owed)}\n## Unit\nRepair the latch.\n" + ledger + rc.correction_section(owed))
     return body, rc.parse_mandatory_findings(body) or []
@@ -1073,7 +1094,7 @@ def recipient_problems(body: str, report: dict[str, Any], listed: dict[str, str]
     return problems
 
 def verdict_card(cid: str, created: float, body: str) -> dict[str, Any]:
-    return {**card(cid, "code", created), "body": body}
+    return {**card(cid, "code", created), "body": body, "prior": body.prior}
 
 ROUND1_IDS = {"t_c1#1": "bare", "t_c1#2": "stale", "t_c1#3": "off-duty"}  # each round-1 id's own case
 FIXED = {i: ("fixed", w) for i, w in ROUND1_IDS.items()}
@@ -1333,7 +1354,7 @@ class TestContrastRepairRecheck(unittest.TestCase):
     def test_the_recheck_card_lists_exactly_the_owed_ids_and_keeps_claims_inert(self):
         """The view keeps every stamped id: a run moved to another safe field, or beside a masked probe, is still
         reported; a hollow line states nothing, so it settles nothing (timer then stays unknown, never missed)."""
-        self.assertEqual(fl.parse_prior_findings_stamp(self.body), {i: ("code", "blocking") for i in self.LISTED})
+        self.assertEqual(self.body.prior, {i: ("code", "blocking") for i in self.LISTED})
         prior = self.body.split(f"\n{fl.PRIOR_FINDINGS_HEADING}\n", 1)[1].split("\n## ", 1)[0]
         for f in ROUND1_FINDINGS:
             for key in ("rule", "issue", "location", "regression"):
@@ -1829,7 +1850,7 @@ class TestContrastRepairRecheck(unittest.TestCase):
         round2 = recheck_meta(filed(("re-trip", "missed")), self.LISTED, part, R2, (R1, ROUND1))
         _, owed, _, body = after_round2((self.tasks, self.runs, self.body), round2, R2, proof=f"ran {observe('re-trip', final, R3)}")
         self.assertEqual(owed, ["t_c2#1"])
-        self.assertEqual(fl.parse_prior_findings_stamp(body), {"t_c2#1": ("code", "blocking")})
+        self.assertEqual(body.prior, {"t_c2#1": ("code", "blocking")})
         self.assertEqual(false_observations(body, {R1[:8]: ROUND1, R2[:8]: part, R3[:8]: final}), [])
         history = body.split("### Fixed in earlier rounds", 1)[1].split("\n### ", 1)[0]
         self.assertEqual(re.findall(r"^- `(t_c1#\d)`", history, re.M), list(self.LISTED))
@@ -1878,8 +1899,9 @@ class TestContrastRepairNarrowAndGuidance(unittest.TestCase):
             for block in (b for b in re.findall(r"```json\n(.*?)```", text, re.S) if '"findings"' in b):
                 example = json.loads(block)
                 ids = [p["id"] for p in example.get("prior_findings") or []]
-                body = header + fl.prior_findings_stamp([{"id": i, "kind": "code", "severity": "blocking"} for i in ids])
-                docs[rel] = (example, body + "\n## Unit\nx\n")
+                body = CodeAssignment(header + "\n## Unit\nx\n")
+                body.prior = dict.fromkeys(ids, ("code", "blocking"))
+                docs[rel] = (example, body)
                 with self.subTest(rel):
                     self.assertEqual(_verify_failures("code", docs[rel][1], example), [])
                     self.assertTrue(all(f["severity"] == "blocking" for f in example["findings"]))

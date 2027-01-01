@@ -57,7 +57,10 @@ def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any]
     """One read of the board and Trail facts that bind the Unit's newest Build to the round that reviewed it."""
     linked, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
     try:
-        rounds = query_decisions_in_append_order(("spawn_verify",), workstream=workstream)
+        from ..ledger import read
+        from ..verification.review_record import reviews
+        rounds = sorted((review.row for history in reviews(read(workstream)).values() for review in history),
+                        key=lambda r: r["seq"])
         reviewers = round_reviewers(repo, rounds, linked, runs)
     except (sqlite3.Error, OSError, ValueError):
         raise StoreUnreadable(str(selection_refusal("trail.db is unreadable, so no review round can be confirmed"))) from None
@@ -95,13 +98,22 @@ def _require_reviewed_tip(repo: Mapping[str, Any], target: ReviewTarget) -> None
         raise selection_refusal("the reviewed local branch is missing or moved off its reviewed head; Verify its tip first")
 
 
+def base_records() -> list[dict[str, Any]]:
+    """The same Change can be reviewed or restacked in a different Workstream."""
+    from ..ledger import histories
+    from ..verification.review_record import reviews
+    rows = query_decisions_in_append_order(BASE_DECISIONS, workstream=None)
+    return [*rows, *(r.row for events in histories("round.opened").values()
+                     for history in reviews(events).values() for r in history)]
+
+
 def _reviewed_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget) -> str:
     """The branch ``target`` is reviewed against: a local branch's own base, else the one all of the numbered Change's
     records state (`recorded_base`), else the forge's live answer while the Change is still at the reviewed head."""
     if target.base_branch is not None:
         return target.base_branch
     try:  # a landing, publication or restack may be recorded outside the Workstream
-        rows = query_decisions_in_append_order(BASE_DECISIONS, workstream=None)
+        rows = base_records()
     except (sqlite3.Error, OSError, ValueError):
         raise selection_refusal("trail.db is unreadable, so the reviewed Change's base cannot be confirmed") from None
     base = recorded_base(facts, build, target, rows)

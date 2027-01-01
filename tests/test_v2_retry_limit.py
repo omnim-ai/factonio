@@ -755,6 +755,9 @@ class TestQuickRetryDecisionApi(_Case):
         _reject(first, "t_c3", 3, "inconclusive")
         self.assertIsNone(refused("verify"))
         sql("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c3'", json.dumps({"verdict": "reject", "findings": [], "head_sha": "3" * 40}))
+        self.assertIsNone(refused("verify"))  # editing a run cannot turn inconclusive into rejection
+        _seed([dict(card("t_again", "code", 13), parents=(first,))],
+              {"t_again": [run("reject", [], head_sha="3" * 40)]})
         final = self.build()
         self.assertIs(final["ok"], True, final)
         self.assertIsNone(refused("verify"))
@@ -981,12 +984,10 @@ class TestSidebarRetryWrite(_Case):
         for name, claims, header in broken:
             with self.subTest(card=name, claims=claims, header=header):
                 self.rewrite(name, {**said[name], **claims}, header)
-                if name == "t_b2":
-                    self.assertEqual(question(WS, cid).asked.data["facts"]["target"]["pr_number"], 7)
-                    self.assertEqual(len(self.api.inbox()), 1)
-                else:
-                    self.assertIsNone(question(WS, cid))
-                    self.assertEqual(self.api.inbox(), [])
+                target = question(WS, cid).asked.data["facts"]["target"]
+                self.assertEqual((target["pr_number"], target["branch"], target["head_sha"], target["base_branch"]),
+                                 (delivered.get("pr_number"), delivered.get("branch"), SHA2, "main"))
+                self.assertEqual(len(self.api.inbox()), 1)
                 self.rewrite(name, said[name])
         for claims, header in coherent:
             with self.subTest(coherent=claims, header=header):
@@ -996,7 +997,7 @@ class TestSidebarRetryWrite(_Case):
         self.record("different_approach")
         self.assertEqual(len(_events("decision.made")), 1)
 
-    def test_refusal_of_a_review_whose_claims_disagree_about_the_change(self):
+    def test_board_edits_cannot_redirect_a_review_of_the_change(self):
         url, pin = f"https://github.com/{REPO}/pull/", f"- Repository: `{REPO}` (`/x`)\n- Pull Request: `{REPO}#%s`\n"
         head = f"- Expected HEAD SHA: `{SHA2}`\n"
         with self.home():
@@ -1012,10 +1013,11 @@ class TestSidebarRetryWrite(_Case):
                  ("t_c2", {}, f"- Local branch target: `feat/x` (base=`main`, head=`{SHA2}`)\n- Change: none\n"),
                  ("t_b2", {"change_id": 8}, ""), ("t_b2", {}, f"- Change: `{REPO}#8`\n")])
 
-    def test_refusal_of_a_review_whose_claims_disagree_about_the_local_branch(self):
+    def test_board_edits_cannot_redirect_a_review_of_the_local_branch(self):
         pin = f"- Local branch target: `%s` (base=`%s`, head=`{SHA2}`)\n- Change: none (unpublished local branch)\n"
         good = pin % ("feat/x", "main")
-        with self.home(), mock.patch.object(repair_questions, "git_read", return_value=SHA2):
+        with self.home(), mock.patch.object(repair_questions, "git_read", return_value=SHA2), \
+                mock.patch("factonio.orchestrator.review_questions.git_read", return_value=SHA2):
             self.assert_coherence({"branch": "feat/x", "base_branch": "main", "head_sha": SHA2, "repo": REPO},
                 [({}, ""), ({}, good), ({"branch": "feat/x", "base_branch": "main", "change_id": "feat/x", "repo": REPO}, good)],
                 [("t_c2", {}, pin % ("feat/y", "main")), ("t_c2", {}, pin % ("feat/x", "dev")), ("t_c2", {"branch": "feat/y"}, good),
@@ -1031,7 +1033,7 @@ class TestSidebarRetryWrite(_Case):
                 _complete(cid, _full_fix(cid))
                 self.assertEqual(question(WS, cid) is not None, base == "main")
 
-    def test_refusal_when_the_recorded_round_or_its_only_receipt_names_another_change(self):
+    def test_a_trail_row_cannot_redirect_the_review_even_after_the_card_is_deleted(self):
         for kind in ("spawn_verify", "mechanical_verify"):
             for number in (7, 8):
                 with self.subTest(kind=kind, number=number), self.home():
@@ -1042,10 +1044,11 @@ class TestSidebarRetryWrite(_Case):
                     trail.log_decision(kind, workstream=WS, repo_slug=SLUG, phase="verify", card_id="t_b2", why="x", result="fail",
                                        evidence={"status": "fail", "unit": "u1", "pr_number": number, "head_sha": SHA2})
                     _complete(cid, _full_fix(cid))
-                    self.assertEqual(question(WS, cid) is not None, number == 7)
+                    self.assertEqual(question(WS, cid).asked.data["facts"]["target"]["pr_number"], 7)
 
-    def test_storage_binds_a_local_branch_and_a_round_known_only_by_its_receipt(self):
-        with self.home(), mock.patch.object(repair_questions, "git_read", return_value=SHA2):
+    def test_storage_binds_a_local_branch_after_the_review_card_is_deleted(self):
+        with self.home(), mock.patch.object(repair_questions, "git_read", return_value=SHA2), \
+                mock.patch("factonio.orchestrator.review_questions.git_read", return_value=SHA2):
             cid = self.assess(delivery={"branch": "feat/x", "base_branch": "main", "head_sha": SHA2, "repo": REPO})
             sql("DELETE FROM task_runs WHERE task_id = 't_c2'")
             sql("DELETE FROM tasks WHERE id = 't_c2'")
@@ -1055,7 +1058,11 @@ class TestSidebarRetryWrite(_Case):
             facts = question(WS, cid).asked.data["facts"]
             self.assertEqual(facts["reviewed"], SHA2)
             self.assertEqual(facts["target"], {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": SHA2})
-            self.record("different_approach")
+            [offer] = [a for row in self.api.inbox() for a in row["actions"]
+                       if a["pins"].get("question") == question(WS, cid).asked.id and a["pins"].get("option") == "different_approach"]
+            decision = self.api.post(_pins(offer))
+            self.assertEqual(decision.status_code, 201, decision.text)
+            self.assertEqual(_events("decision.made")[-1].cause, offer["pins"]["question"])
 
     def changes(self, cid: str) -> dict[str, Any]:
         from factonio.repos import update_repo
@@ -1090,7 +1097,7 @@ class TestSidebarRetryWrite(_Case):
                 body = _pins(self.api.offers()["different_approach"])
                 self.changes(cid)[name]()
                 before = ledger.read(WS)
-                if name in {"delivered head", "other Change", "target no longer provable"}:
+                if name in {"delivered head", "other Change", "target no longer provable", "recorded round"}:
                     self.assertEqual(self.api.post(body).status_code, 201)
                     self.assertEqual(_events("decision.made")[0].cause, body["question"])
                     continue
@@ -1125,7 +1132,8 @@ class TestSidebarRetryWrite(_Case):
             with self.subTest(name), self.home():
                 cid = self.ready()
                 body = _pins(self.api.offers()["different_approach"])
-                if name in {"delivered head", "other Change", "target no longer provable", "newer Build"}:
+                if name in {"delivered head", "other Change", "target no longer provable", "recorded round",
+                            "newer Build", "check running", "newer Verdict"}:
                     prepare, change = decisions._prepare_answer, self.changes(cid)[name]
 
                     def intervene(*args: Any, original: Any = prepare, edit: Any = change) -> Any:
@@ -1135,7 +1143,7 @@ class TestSidebarRetryWrite(_Case):
 
                     with mock.patch.object(decisions, "_prepare_answer", intervene):
                         result = self.api.post(body)
-                    if name == "newer Build":
+                    if name in {"newer Build", "check running", "newer Verdict"}:
                         self.assertEqual(result.status_code, 409)
                         self.assertEqual(_events("decision.made"), [])
                     else:
@@ -1215,10 +1223,9 @@ class TestSidebarRetryWrite(_Case):
                 body = _pins(self.api.offers()["different_approach"])
                 self.refused(dict(body, option="complete_fix"))
                 self.rewrite(cid, meta)
-                if cid == "t_b2":
-                    self.assertEqual(self.api.post(body).status_code, 201)
-                else:
-                    self.refused(body)
+                # Neither Build nor check run metadata can invalidate or redirect the recorded target.
+                self.assertEqual(self.api.post(body).status_code, 201)
+                self.assertEqual(_events("decision.made")[-1].cause, body["question"])
 
     def test_refusal_of_a_worker_comes_before_the_body(self):
         with self.home():

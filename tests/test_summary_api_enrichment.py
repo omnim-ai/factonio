@@ -123,6 +123,10 @@ class TestCardsEnrichment(unittest.TestCase):
         with isolated_hermes_home() as home:
             now = time.time()
             _seed_cards(home, now)
+            from tests._repo_fixtures import seed_panel
+            seed_panel(WORKSTREAM, {"openai": "t_vd", "google": "t_google"}, "t_behavior", panel_id=PANEL,
+                       repository="acme/api", change=9, head="a" * 40,
+                       verdicts={"t_vd": "reject", "t_google": "pass", "t_behavior": "pass"})
             _seed_summaries(now)
             body = self._cards("factonio_test_sum_cards_full")
             ws = body["workstreams"][WORKSTREAM]

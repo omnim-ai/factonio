@@ -653,21 +653,37 @@ PANEL_LANE = st.fixed_dictionaries({
 class TestPanelLaneCountProperties(unittest.TestCase):
     @BOUNDED
     @given(lanes=st.lists(PANEL_LANE, min_size=1, max_size=6), spawned=st.integers(min_value=0, max_value=8),
-           recorded=st.sampled_from([None, "pass", "reject", "inconclusive"]))
+           recorded=st.sampled_from([None, "pass", "reject", "inconclusive"]),
+           votes=st.lists(st.sampled_from(["pass", "reject", "inconclusive", None]), min_size=3, max_size=8))
     def test_counts_are_bounded_and_a_pass_has_every_expected_lane_decided(
-            self, lanes: list[dict[str, Any]], spawned: int, recorded: Optional[str]) -> None:
-        cards = [{"id": f"t_l{i}", "panel_id": PANEL_ID, "panel_vendor": lane["vendor"],
+            self, lanes: list[dict[str, Any]], spawned: int, recorded: Optional[str], votes: list[str | None]) -> None:
+        from tests._repo_fixtures import seed_panel
+        from factonio.metrics.card_scope import include_checks
+        from factonio.verification.retry_charges import RetryRecords
+        from factonio.verification.review_record import reviews
+
+        # Cards and copied Trail rows can be missing, extra or contradictory. Only handoffs count.
+        cards = [{"id": f"t_l{i}", "workstream": "sample", "panel_id": PANEL_ID, "panel_vendor": lane["vendor"],
                   "created_at": 1_790_000_000 + i, **lane} for i, lane in enumerate(lanes)]
         rows = [{"decision": "spawn_verify", "evidence": {"panel_id": PANEL_ID, "expected_lane_count": spawned}}]
         if recorded is not None:
             rows.append({"decision": "verify_panel_consensus", "result": recorded, "ts": "2027-01-01T00:00:00+00:00",
                          "evidence": {"panel_id": PANEL_ID}})
+        self.assertNotIn(PANEL_ID, workstream_core.compute_panels(cards, rows))
+        events: list[Any] = []
+        code = {f"vendor{i}": f"t_l{i}" for i in range(len(votes) - 1)}
+        delivered = {f"t_l{i}": v for i, v in enumerate(votes) if v is not None}
+        seed_panel("sample", code, f"t_l{len(code)}", verdicts=delivered, panel_id=PANEL_ID,
+                   repository="a/b", head="a" * 40, branch="feature", events=events)
+        include_checks(RetryRecords(rounds={"sample": reviews(events)}), cards, ["sample"])
         panel = workstream_core.compute_panels(cards, rows)[PANEL_ID]
-        self.assertEqual(panel["expected_lanes"], max(spawned, len(lanes)))
+        self.assertEqual(panel["expected_lanes"], len(votes))
+        self.assertEqual(panel["decided_lanes"], len(delivered))
         self.assertTrue(0 <= panel["decided_lanes"] <= panel["expected_lanes"])
+        self.assertEqual(panel["consensus"] == "pass", all(v == "pass" for v in votes))
         if panel["consensus"] == "pass":
             self.assertEqual(panel["decided_lanes"], panel["expected_lanes"])
-            live = verification.aggregate_panel_verdicts(lanes)
+            live = verification.aggregate_panel_verdicts([c for c in cards if c["id"] in delivered])
             self.assertEqual(live["consensus"], "pass", "the summary and the gate share one eligibility rule")
 
 
@@ -1576,10 +1592,12 @@ class TestFindingsLedgerBarrierProperties(unittest.TestCase):
     def test_no_field_outside_the_symptoms_reaches_a_behavior_entry(self, symptoms: dict[str, Any],
                                                                      extra: dict[str, Any], as_string: bool) -> None:
         item: Any = json.dumps({**extra, **symptoms}) if as_string else {**extra, **symptoms}
-        task = {"id": "t_b", "status": "done", "created_at": 1, "skills": '["factonio:verify-behavior"]',
-                "body": "## Card\n- Unit: `u1`\n\n## Unit\nx\n"}
-        meta = json.dumps({"verdict": "reject", "findings": [item]})
-        ledger = findings_ledger.build_findings_ledger([task], {"t_b": [{"metadata": meta}]}, [], unit="u1")
+        report = _load("ledger.events").Event(2, "e_000000000002", "ws", 2, "check.reported", 1,
+            "2026-01-01T00:00:00Z", "worker", "e_000000000001", None,
+            {"card_id": "t_b", "lane": "behavior", "verdict": "reject", "findings": [item]})
+        task = {"id": "t_b", "status": "done", "created_at": 1, "phase": "verify-behavior", "unit": "u1",
+                "check_report": report, "prior": {}, "attempt_number": 1, "panel_id": None, "head_sha": "a" * 40}
+        ledger = findings_ledger.build_findings_ledger([task], {}, [], unit="u1")
         (entry,) = ledger["entries"]
         self.assertLessEqual(set(entry["details"]), {"input", "observed", "expected", "finding"})
         self.assertNotIn("XYZ", json.dumps(entry))

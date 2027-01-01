@@ -282,7 +282,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             ver = spawn_verification_pair(
                 "acme/uiapp",
                 workstream,
-                pr_number=3,
+                pr_number=3, head_sha="a" * 40,
                 impl_card_id=impl["task_id"],
                 session_id="sess_ui",
             )
@@ -361,7 +361,12 @@ class TestOrchestratorAndRepos(unittest.TestCase):
         def _proc(stdout: str, rc: int = 0):
             return subprocess.CompletedProcess(args=["gh"], returncode=rc, stdout=stdout, stderr="")
 
-        with isolated_hermes_home(stores=True):
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _register
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, checkout=False)
+            seed_review("t-checks", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head="a" * 40, verdicts={"code": "pass", "behavior": "pass"})
             with mock.patch("factonio.repos._run_gh", return_value=_proc(red_payload)):
                 gate = inspect_pr_gate("acme/sample", 12)
                 self.assertTrue(gate["ok"])
@@ -455,9 +460,9 @@ class TestAcceptanceIsolation(unittest.TestCase):
             acceptance.write_text("## Goals and acceptance criteria\n- works\n", encoding="utf-8")
             panel = ["openai/gpt-5", "anthropic/claude-sonnet-4"]
             targets = {
-                "pr": {"pr_number": 5},
+                "pr": {"pr_number": 5, "head_sha": sha},
                 "local": {"branch": "feat/x", "head_sha": sha},
-                "panel": {"pr_number": 6, "rigor": "high", "panel_models": panel},
+                "panel": {"pr_number": 6, "head_sha": sha, "rigor": "high", "panel_models": panel},
                 "panel-local": {"branch": "feat/x", "head_sha": sha, "rigor": "high", "panel_models": panel},
             }
             for label, kwargs in targets.items():
@@ -486,7 +491,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             path = acceptance_file_path(workstream)
             real = home / "real-acceptance.md"
             real.write_text("## Goals\n- real\n", encoding="utf-8")
-            baseline = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+            baseline = spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
             self.assertNotIn("acceptance_path", baseline)
             ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
             self.assertNotIn("acceptance_contract", ev)
@@ -504,9 +509,11 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 with self.subTest(case=label):
                     make()
                     try:
-                        ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+                        ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
                         self.assertNotIn("acceptance_path", ver)
-                        self.assertEqual(set(ver), set(baseline))
+                        self.assertEqual(set(ver), {*baseline, "round_reused"})
+                        self.assertTrue(ver["round_reused"])
+                        self.assertEqual(ver["spawned_cards"], baseline["spawned_cards"])
                         bb = self._bodies(ver)[1][0]
                         target = assigned_contract(self, ver, request, "request")
                         self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_REQUEST_NOTE}\n", bb)
@@ -521,7 +528,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 path.write_text("## Goals\n", encoding="utf-8")
                 path.chmod(0)
                 try:
-                    ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+                    ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
                     self.assertNotIn("acceptance_path", ver)
                 finally:
                     path.chmod(0o600)
@@ -540,7 +547,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             run_dir.symlink_to(real, target_is_directory=True)
             before = _task_count()
             with self.assertRaises(ValueError):
-                spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+                spawn_verification_pair("acme/acc", workstream, pr_number=1, head_sha="a" * 40, session_id="s")
             self.assertEqual(_task_count(), before)
 
     def test_implementation_cards_keep_spec_md_when_acceptance_exists(self):

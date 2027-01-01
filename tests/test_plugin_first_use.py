@@ -462,7 +462,7 @@ m(trail).record_transition("start_workstream", workstream="acme-ws", phase="buil
 import importlib, subprocess
 from pathlib import Path
 PACKAGE, REVISION_B = Path.home() / "checkout/src/factonio", {REVISION_B!r}
-REPORT = dict(verdict="pass", findings=[], coverage=dict(checked=[], unchecked=[]), deferred_criteria=None)
+REPORT = dict(verdict="pass", head_sha="a" * 40, findings=[], coverage=dict(checked=["all"], unchecked=[]), deferred_criteria=None)
 OWNER = """
 from hermes_cli import plugins
 plugins.discover_plugins()
@@ -501,7 +501,12 @@ def has_b_module():
         (home / ".hermes" / "plugins").mkdir(parents=True)
         (home / ".hermes" / "plugins" / "factonio").symlink_to(home / "checkout")
         (home / ".hermes" / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
-        return home, run_fresh(self.CLAIM, home=home, cold=True)
+        env = run_fresh(self.CLAIM, home=home, cold=True)
+        from unittest.mock import patch
+        from tests._repo_fixtures import seed_review
+        with patch.dict(os.environ, HERMES_HOME=str(home / ".hermes"), HERMES_KANBAN_DB=str(home / ".hermes/kanban.db")):
+            seed_review("acme-ws", dict(code="t_c", behavior=env["HERMES_KANBAN_TASK"]), repository="acme/x", change=1, head="a" * 40)
+        return home, env
 
     def test_cold_worker_gates(self) -> None:
         with self.subTest("updated right after registration, before any call"):

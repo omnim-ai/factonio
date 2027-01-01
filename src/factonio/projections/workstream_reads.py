@@ -26,7 +26,7 @@ from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
 _RUN_FIELDS = ("started_at", "ended_at", "outcome", "head_sha", "block_kind", "id",
-               "unreadable", "verdict", "findings", "limits")
+               "unreadable")
 # What `unit_history` reads to tell what blocks a card now: crashes, the breaker's give-up, whatever replaces or clears
 # it, and each new run (`claimed`: a card can leave ``blocked`` without an ``unblocked`` event).
 STOP_EVENTS = ("crashed", "timed_out", "protocol_violation", "gave_up", "blocked", "block_loop_detected", "unblocked",
@@ -36,19 +36,15 @@ STOP_EVENTS = ("crashed", "timed_out", "protocol_violation", "gave_up", "blocked
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded, the kind of
     the block that ended it, its id, whether its metadata is ``unreadable`` (present but no JSON object; absent is not),
-    its recorded Verdict with the JSON text of a non-pass one's ``findings`` and disclosed ``limits`` (scrubbed by
-    `covered_failures` before any is served), and its board insertion order (``tasks`` rowid: the same-second
+    and its board insertion order (``tasks`` rowid: the same-second
     tie-break of `rounds.card_age_key`); never served as is."""
     block = "CASE WHEN r.outcome = 'blocked' THEN (SELECT CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, " \
             "'$.kind') END FROM task_events e WHERE e.run_id = r.id AND e.task_id = t.id AND e.kind IN ('blocked', " \
             "'block_loop_detected') ORDER BY e.id DESC LIMIT 1) END" if has_table(conn, "task_events") else "NULL"
     unreadable = "CASE WHEN r.metadata IS NULL THEN 0 WHEN json_valid(r.metadata) THEN json_type(r.metadata) <> 'object' " \
                  "ELSE 1 END"
-    said = "CASE WHEN json_valid(r.metadata) THEN json_extract(r.metadata, '$.verdict') END"
-    failed = f"CASE WHEN LOWER(TRIM({said})) NOT IN ('pass', 'passed') THEN json_extract(r.metadata, '$.{{}}') END"
     rows = chunked_in_query(conn, "SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, CASE WHEN json_valid(r.metadata) THEN "
-                            f"json_extract(r.metadata, '$.head_sha') END, {block}, {unreadable}, {said}, "
-                            f"{failed.format('findings')}, {failed.format('disclosed_limits')} FROM tasks t LEFT JOIN "
+                            f"json_extract(r.metadata, '$.head_sha') END, {block}, {unreadable} FROM tasks t LEFT JOIN "
                             f"task_runs r ON r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
                             "ORDER BY t.rowid, r.id", list(names))
     runs: dict[str, list[dict[str, Any]]] = {}
@@ -57,7 +53,7 @@ def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str,
         seq[str(row[0])] = int(row[1])
         if row[2] is not None:
             head = row[6].lower() if isinstance(row[6], str) and FULL_SHA_RE.fullmatch(row[6].lower()) else None
-            values = (*row[3:6], head, row[7], row[2], bool(row[8]), *row[9:12])
+            values = (*row[3:6], head, row[7], row[2], bool(row[8]))
             runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, values, strict=True)))
     return runs, seq
 
@@ -146,9 +142,8 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
-    from ..ledger.builds import review_inputs
     for name in wanted:
-        joined = review_inputs(dict(records.units(name)), tasks.get(name, []))
+        joined = records.inputs(name, tasks.get(name, []))
         mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(joined, records.merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,

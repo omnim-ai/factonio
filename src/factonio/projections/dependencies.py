@@ -118,7 +118,7 @@ def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, in
     """The first proven wait of the Queued Unit ``index`` (`queue_reasons`)."""
     newest = rounds[-1] if rounds else ()
     current = _latest(newest)
-    raw = current.get("parents") if current is not None and current.get("status") == "todo" else None
+    raw = current.get("wait_parents", current.get("parents")) if current is not None and current.get("status") == "todo" else None
     waits = sorted({owner[p] for p in map(str, raw if isinstance(raw, list) else ())
                     if owner.get(p, index) != index and by_id[p].get("status") != "done"})
     if waits:

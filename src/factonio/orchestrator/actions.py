@@ -153,6 +153,9 @@ def claimed(request: Event, *, board: str | None = None) -> dict[str, Any]:
     events = ledger.read(request.stream)
     if request not in ledger.outstanding(events):
         return {}
+    if request.data["kind"] == "review_cards":
+        from .review_delivery import confirm_round
+        return {"confirmed": confirm_round(request, board)}
     from .build_delivery import BuildCard
     action: Action = (BuildCard(request, events, board=board) if request.data["kind"] == "build_card"
                       else _HANDLERS[request.data["kind"]](request, events))

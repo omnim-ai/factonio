@@ -24,12 +24,16 @@ from ..trail.store import workstream_column
 from ..projections.covered_failures import finding_texts
 from ..repos.delivery_target import live_repair_head
 from ..repos.publish_remote import git_read
-from ..repos.publish_verify import local_verify_outcome, review_evidence, verify_state_outcome
+from ..repos.publish_verify import VerificationUnavailable, local_verify_outcome, review_evidence, verify_state_outcome
 from ..repos.round_scope import published_branches, round_matches
 from ..repos.specialist_gate import SpecialistStoreUnavailableError, specialist_evidence, specialist_review
-from ..trail import keyed_decision, query_decisions_in_append_order
+from ..trail import keyed_decision
+from ..ledger.builds import builds as build_records
+from ..ledger.landings import landing_rows
+from ..ledger.publications import publication_rows
+from ..verification.review_record import Round, reviews as recorded_reviews
 from ..verification.decision_host import terms_digest
-from ..verification.panel import classify_phase_from_card, newest_verdict_run, parse_json_dict, verdict_bucket
+from ..verification.panel import classify_phase_from_card, specialist_verdict_run
 from ..verification.pause import round_lane_ids
 from ..verification.review_correction import assessment_stamps
 from ..verification.rounds import SubjectClaim
@@ -111,37 +115,32 @@ def _line(name: str, verdict: str, meta: Row) -> str:
     return re.sub(r"[a-fA-F0-9]{40,64}", lambda m: m[0][:8], "\n".join(" ".join(line.split()) for line in text.splitlines()))
 
 
-def _built_in(f: Row, head: str, base: str, claim: SubjectClaim, ids: list[str], runs: Row, ev: Row) -> Row | None:
+def _built_in(f: Row, head: str, base: str, claim: SubjectClaim, recorded: Round) -> Row | None:
     repo, cid = f["repository"], f["change_id"]
     result = (verify_state_outcome(repo, cid, head_sha=head, base_branch=base, claim=claim) if isinstance(cid, int)
               else local_verify_outcome(repo, cid, head, base, claim.workstream, claim))
+    if isinstance(result, VerificationUnavailable):
+        raise OSError(_UNKNOWN)
     review = review_evidence(result, repo, head, base)
     if not review or review["round_id"] != f["round"]:
         return None
-    lanes = {lane.get(f"verify_{phase}_task_id"): (phase, lane.get("vendor"))
-             for lane in ev.get("panel_lanes") or [ev] if isinstance(lane, dict) for phase in ("code", "behavior")}
-    failed: dict[str, int] = {}
+    failed = {}
     lines, words = [], []
-    for card in ids:
-        verdict, run, _ = newest_verdict_run(runs.get(card))
-        bucket = verdict_bucket(verdict)
-        if not run or bucket not in ("reject", "inconclusive") or not (review["panel_id"] or card in result.verdicts):
+    for check in recorded.checks:
+        verdict = review["verdicts"].get(check.card)
+        if not check.report or verdict not in ("reject", "inconclusive"):
             continue
-        meta = parse_json_dict(run.get("metadata"))
-        if meta.get("phase") == "verify-specialist":
-            continue
-        phase, vendor = lanes.get(card, (None, None))
-        if phase:
-            meta["phase"] = f"verify-{phase}"
-        name = "Behavior Check" if meta.get("phase") == "verify-behavior" else "Code Check"
-        if vendor:
-            name += f" ({vendor})"
-        lines.append(_line(name, bucket, meta))
-        words.append(f"{name} · {'Rejected' if bucket == 'reject' else 'Inconclusive'}")
-        failed[card] = _run_id(run)
-    return dict(f, scope="built_in", review=review, card_id=next(iter(failed), ids[0]), failing="; ".join(words),
-                deciding_runs=failed,
-                findings=lines or ["The Verification Panel was inconclusive."])
+        name = "Behavior Check" if check.lane == "behavior" else "Code Check"
+        if recorded.panel and check.vendor:
+            name += f" ({check.vendor})"
+        meta = dict(check.report.data, phase=f"verify-{check.lane}", limits=check.report.data.get("disclosed_limits"))
+        lines.append(_line(name, verdict, meta))
+        words.append(f"{name} · {'Rejected' if verdict == 'reject' else 'Inconclusive'}")
+        failed[check.card] = check.report.id
+    if not failed or failed.keys() != review["verdicts"].keys():
+        return None
+    return dict(f, scope="built_in", review=review, card_id=next(iter(failed)), failing="; ".join(words),
+                deciding_reports=failed, findings=lines)
 
 
 def _run_id(run: Row | None) -> int:
@@ -168,7 +167,7 @@ def _specialists(f: Row, head: str, base: str, claim: SubjectClaim, repo: Row, t
                                   amendment_done=amended, mode=mode, epoch_used=used).refusal
     word = "rejected" if any(r["state"] == "reject" for r in failed) else "inconclusive"
     return dict(f, scope="specialist", review=review, card_id=failed[0]["card_id"],
-                deciding_runs={r["card_id"]: _run_id(newest_verdict_run(runs.get(r["card_id"]))[1]) for r in failed},
+                deciding_runs={r["card_id"]: _run_id(specialist_verdict_run(runs.get(r["card_id"]))[1]) for r in failed},
                 failing="; ".join(f"{r['name']} · {'Rejected' if r['state'] == 'reject' else 'Inconclusive'}" for r in failed),
                 review_reason=f"Specialist review {word}: {', '.join(r['name'] for r in failed)}",
                 findings=[_line(r["name"], r["state"], r) for r in failed],
@@ -231,40 +230,39 @@ def _successor(review: Row, ids: list[str], order: dict[str, int], builds: list[
 
 def _current(stream: str, *, local: bool, retired: dict[tuple[str, str], str]) -> list[Row]:
     tasks, runs, order = _board(stream)
-    rows = query_decisions_in_append_order(("spawn_verify", "publish_change", "land_change"), workstream=stream)
-    stamps = {t["id"]: assessment_stamps(t["body"]) for t in tasks}
-    successors = [t["id"] for t in tasks if classify_phase_from_card(t) in ("build", "assess")]
+    events = ledger.read(stream)
+    rows = [*publication_rows([events], complete=True), *landing_rows([events], complete=True)]
+    groups = build_records(events)
+    stamps = {t["id"]: assessment_stamps(t["body"]) for t in tasks if classify_phase_from_card(t) in ("build", "assess")}
     found = []
-    seen: set[tuple[Any, ...]] = set()
-    for row in reversed(rows):
-        if row["decision"] != "spawn_verify" or row["is_superseded"]:
-            continue
-        ev, slug = row["evidence"], row["repo_slug"]
-        ids = [c for c in round_lane_ids(ev) if c in order]
-        if not ids:
-            continue
-        repository, _, unit = stamps[ids[0]]
-        unit = ev.get("unit") or unit
+    for unit, history in recorded_reviews(events).items():
+        recorded = history[-1]
+        row = recorded.row
+        ev = recorded.opened.data
+        slug, repository = ev["slug"], ev["repo"]
         repo = facade().get_repo(slug)
-        if not repo or repo["repo"] != repository or (slug, unit) in seen:
+        if not repo or repo["repo"] != repository:
             continue
-        seen.add((slug, unit))
-        builds = [b for b in successors if stamps[b][::2] == (repository, unit)]
-        head, base = ev.get("head_sha"), ev.get("reviewed_base_branch") or ev.get("base_branch")
+        ids = round_lane_ids(ev)
+        builds = [b for b in stamps if stamps[b][::2] == (repository, unit)]
+        head, base = ev["head"], ev["base"]
         change = _target(row, rows)
         if not is_full_sha(head) or not base or not change:
             continue
         f = dict(repository=repository, slug=slug, unit=unit, round=row["id"], change_id=change, after="", reruns={},
                  before_publication=isinstance(change, str) and repo.get("forge") != "local")
         claim = SubjectClaim(workstream=stream, unit=unit, unit_named=True)
-        built_in = round_lane_ids(dict(ev, specialists=None))
-        reviews = [_built_in(f, head, base, claim, built_in, runs, ev)] if built_in else []
+        reviews = [_built_in(f, head, base, claim, recorded)]
         if ev.get("specialists"):
             reviews.append(_specialists(f, head, base, claim, repo, tasks, runs))
         for review in reviews:
             if not review or not _live(review, repo, local=local):
                 continue
-            if successor := _successor(review, ids, order, builds):
+            successor = _successor(review, ids, order, builds)
+            if review["scope"] == "built_in" and unit in groups:
+                successor = next((a.card_id for a in reversed(groups[unit].attempts)
+                                  if a.start.seq > recorded.opened.seq), successor)
+            if successor:
                 retired[row["id"], review["scope"]] = successor
             found.append(review)
     pending = {t["id"] for t in tasks if t["status"] in ("todo", "ready", "running")}
@@ -360,18 +358,18 @@ def missed(conn: sqlite3.Connection, finished: Callable[[str], bool]) -> None:
             "OR skills LIKE '%factonio:verify-specialist%' OR skills LIKE '%factonio:build%' OR skills LIKE '%factonio:assess%' ORDER BY rowid"):
         if stream:
             streams.setdefault(stream, []).append((card, status, run))
-    if not streams:
-        return
     receipts = review_versions()
+    if not receipts:
+        return
     with open_trail() as trail:
         if trail is None:
             return
         ws = workstream_column(trail, "decisions")
-        versions = dict(trail.execute(f"SELECT {ws}, max(rowid) FROM decisions WHERE decision IN "
-                                      f"('spawn_verify','verify_panel_consensus','rerun_specialist') GROUP BY {ws}"))
-    for stream, cards in streams.items():
-        token = versions.get(stream), receipts.get(stream)
-        if stream not in versions or _checked.get(stream) == (cards, token):
+        versions = dict(trail.execute(f"SELECT {ws}, max(rowid) FROM decisions WHERE decision='rerun_specialist' GROUP BY {ws}"))
+    for stream, receipt in receipts.items():
+        cards = streams.get(stream, [])
+        token = versions.get(stream), receipt
+        if _checked.get(stream) == (cards, token):
             continue
         try:
             sync(stream, finished)

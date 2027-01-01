@@ -329,7 +329,14 @@ def _laid_out(unit: UnitInput, plan: Sequence[RoundPlan], scope: _Scope) -> _Str
         else:
             rounds[-1].append(assessed)
     assessing = bool(rounds[-1]) and (_lead(unit, scope).detail["change"] or {}).get("state") not in _SETTLED
-    return _Strip(before, rounds, reruns is not None, assessing and max(map(chrono_key, plan[-1].cards)) < events[-1][0])
+    if assessing:
+        # The ledger dates reviews to the microsecond, the board dates assessments to the second.
+        # Within that second use the board's insertion order, not the extra digits of the review time.
+        # A missing Card cannot prove that anything started later in that second.
+        assessed_at, position, _ = events[-1][0]
+        assessing = not any(int(at) > assessed_at or (int(at) == assessed_at and position < seq < math.inf)
+                            for at, seq, _ in map(chrono_key, plan[-1].cards))
+    return _Strip(before, rounds, reruns is not None, assessing)
 
 
 def _current_result(unit: UnitInput, stages: Sequence[Row], items: Sequence[Row], now: _Current) -> str:

@@ -16,9 +16,9 @@ from contextlib import closing
 from typing import Any, Mapping, Optional
 
 from ..config.config import WORKER_PROFILE, list_repos
-from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
+from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..summaries import enqueue_best_effort, kick_drainer_if_pending, resolve_explicit_summary_model
-from ..foundation.vocabulary import VERIFY_PHASES, scrub_public
+from ..foundation.vocabulary import scrub_public
 
 logger = logging.getLogger("factonio.summary_hooks")
 
@@ -38,7 +38,7 @@ def _summary_enabled_anywhere() -> bool:
 
 
 def _load_task(task_id: str, board: Optional[str]) -> Optional[dict[str, Any]]:
-    """The card row plus its runs (oldest first), read-only; ``None`` when missing or unreadable."""
+    """The card row, read-only; ``None`` when missing or unreadable."""
     conn = open_kanban_ro(resolve_kanban_db_path(board))
     if conn is None:
         return None
@@ -47,7 +47,7 @@ def _load_task(task_id: str, board: Optional[str]) -> Optional[dict[str, Any]]:
         row = conn.execute(f"SELECT {cols} FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             return None
-        return {**dict(row), "runs": load_runs_by_task(conn, [task_id]).get(task_id, [])}
+        return dict(row)
 
 
 def _factonio_task(kwargs: Mapping[str, Any]) -> Optional[dict[str, Any]]:
@@ -92,15 +92,20 @@ def _completed(kwargs: Mapping[str, Any]) -> Optional[str]:
     task = _factonio_task(kwargs)
     if task is None:
         return None
-    from ..verification.panel import classify_phase, explicit_verify_verdict
+    from ..ledger import read
+    from ..verification.review_record import assigned_check
 
-    if classify_phase(task) not in VERIFY_PHASES:
+    if not task.get("workstream") or not (assigned := assigned_check(read(task["workstream"]), task["id"])):
         return None
-    verdict = explicit_verify_verdict(list(task.get("runs") or []))
+    check = assigned[1]
+    verdict = check.verdict
     if verdict not in ATTENTION_VERDICTS:
         return None
-    return _enqueue_card_attention(task, "verdict", verdict=verdict,
-                                   summary=scrub_public(str(kwargs.get("summary") or "")))
+    title = f"{check.lane.title()} Check"
+    label = "rejected" if verdict == "reject" else "inconclusive"
+    summary = f"{title}: {label}." + (" Reported after the next Build started." if check.late else "")
+    return _enqueue_card_attention(task, "verdict", title=title, phase=f"verify-{check.lane}", verdict=verdict,
+                                   summary=summary)
 
 
 def _worker_exited(kwargs: Mapping[str, Any]) -> Optional[str]:

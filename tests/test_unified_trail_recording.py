@@ -243,6 +243,18 @@ class TestPrGateParity(_Base):
 
 
 class TestMergeParity(_Base):
+    def setUp(self):
+        super().setUp()
+        from tests._repo_fixtures import seed_review
+        for number, head, base in ((21, SHA_A, "main"), (22, SHA_B, "feat/a")):
+            from factonio import trail
+            row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream=WORKSTREAM, phase="verify",
+                                     why="review", result="spawned", evidence=dict(pr_number=number, head_sha=head))
+            if number == 21:
+                self.round_id = row["id"]
+            seed_review(WORKSTREAM, dict(code=f"c{number}", behavior=f"b{number}"), repository=REPO, change=number,
+                        round_id=row["id"], unit=f"u{number}", head=head, base=base, verdicts=dict(code="pass", behavior="pass"))
+
     STORES = True
 
     def test_merge_records_exactly_one_merge_row_and_no_gate_row(self):
@@ -261,14 +273,14 @@ class TestMergeParity(_Base):
             self.assertEqual(row["evidence"], {
                 "authorization": {"approval": "none", "checks": ["lint"], "ci_status": "green", "conflict": False,
                                   "head_status": "exact", "merge_policy": "auto", "panel_consensus": "none",
-                                  "review": "APPROVED", "rigor": "standard", "round": None,
-                                  "specialist_state": "not_applicable", "verify_state": "untracked"},
+                                  "review": "APPROVED", "rigor": "standard", "round": self.round_id,
+                                  "specialist_state": "not_applicable", "verify_state": "pass"},
                 "forge": "github", "head_branch": "feat/a", "head_repository": None, "base_branch": "main",
                 "default_branch": "main", "is_cross_repository": None, "is_stacked": False, "local_synced": False,
                 "local_sync_note": result["local_sync_note"], "metrics_snapshot_id": result["metrics_snapshot_id"],
                 "merged_at": "2026-11-28T12:00:00Z", "merged_base_branch": "main", "merge_commit_sha": None,
                 "ok": True, "queued": False, "refused": False, "state": "MERGED", "workstream": WORKSTREAM,
-                "pr_number": 21, "verified_head_sha": None,
+                "pr_number": 21, "verified_head_sha": SHA_A,
                 "child_protection": result["child_protection"],
                 "change_id": 21, "repo": REPO, "head_sha": SHA_A, "expected_head_sha": SHA_A, "landed_sha": None,
                 "method": "squash", "delete_branch": True, "merged": True, "url": f"https://github.com/{REPO}/pull/21",
@@ -480,6 +492,12 @@ class TestMergeWorkstreamInference(_Base):
             ("t_vb69", "[verify:blackbox] acme/sample#21", self.WS, 250, {"verdict": "pass"}),
             ("t_other", "[implement] other PR", "acme-sample-other", 300, {"repo": REPO, "pr_number": 99}),
         ])
+        from tests._repo_fixtures import seed_build, seed_review
+        seed_build(self.WS, "t_imp69", None, repository=REPO, created=100, seq=1, handoff=dict(pr_number=21, head_sha=SHA_A))
+        row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream=self.WS, phase="verify",
+                                 why="review", result="spawned", evidence=dict(pr_number=21, head_sha=SHA_A))
+        seed_review(self.WS, dict(code="t_vd69", behavior="t_vb69"), repository=REPO, build="t_imp69", change=21,
+                    round_id=row["id"], head=SHA_A, verdicts=dict(code="pass", behavior="pass"))
         for blank in (None, "", "   "):
             res, row, snap = self._merge(workstream=blank)
             self.assertTrue(res["merged"], res)
@@ -490,11 +508,20 @@ class TestMergeWorkstreamInference(_Base):
 
     def test_explicit_card_id_is_kept_when_workstream_is_inferred(self):
         _seed_board(self._board(), [("t_imp69", "[implement] sample", self.WS, 100, self.PR21)])
+        from tests._repo_fixtures import seed_review
+        seed_review(self.WS, dict(code="t_mine", behavior="t_b"), repository=REPO, change=21,
+                    head=SHA_A, verdicts=dict(code="pass", behavior="pass"))
         _res, row, _snap = self._merge(workstream=None, card_id="t_mine")
         self.assertEqual((row["workstream"], row["card_id"]), (self.WS, "t_mine"))
 
     def test_explicit_workstream_is_never_overridden(self):
         _seed_board(self._board(), [("t_imp69", "[implement] sample", self.WS, 100, self.PR21)])
+        from tests._repo_fixtures import seed_review
+        from factonio import trail
+        row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream="explicit-ws", phase="verify",
+                                 why="review", result="spawned", evidence=dict(pr_number=21, head_sha=SHA_A))
+        seed_review("explicit-ws", dict(code="t_c", behavior="t_b"), repository=REPO, change=21,
+                    round_id=row["id"], head=SHA_A, verdicts=dict(code="pass", behavior="pass"))
         _res, row, snap = self._merge(workstream="explicit-ws", card_id=None)
         self.assertEqual((row["workstream"], row["card_id"]), ("explicit-ws", ""))
         self.assertEqual(snap.call_args.kwargs["workstream"], "explicit-ws")
@@ -525,42 +552,29 @@ class TestMergeWorkstreamInference(_Base):
         self.assertEqual((row["workstream"], row["card_id"]), ("", ""))
 
 
-class TestInferMergeTrailContext(unittest.TestCase):
-    """Pure core: deterministic workstream/card selection over (task, runs) pairs."""
+class TestInferMergeTrailContext(_Base):
+    STORES = True
 
-    @staticmethod
-    def _card(card_id: str, workstream: Any, created: Any, *, phase: str = "implement", number: int = 21,
-              repo: str = REPO) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        title = "[implement] x" if phase == "implement" else "[verify:diff] x"
-        task = {"id": card_id, "title": title, "workstream": workstream, "skills": json.dumps([f"factonio:{phase}"]),
-                "body": "", "result": "", "created_at": created}
-        return task, [{"metadata": json.dumps({"repo": repo, "pr_number": number})}]
+    def test_selects_the_governing_round_not_the_newest_board_card(self):
+        from factonio.repos.publish_merge import _resolve_merge_trail_context as infer
+        from tests._repo_fixtures import seed_review
 
-    def test_selects_newest_implement_else_newest_card(self):
-        from factonio.repos.publish_merge import infer_merge_trail_context as infer
+        _seed_board(Path(os.environ["HERMES_KANBAN_DB"]), [("t_new", "[implement] other", "other", 500,
+                                                          dict(repo=REPO, pr_number=21))])
+        for code, behavior in (("z1", "z2"), ("a1", "a2")):
+            seed_review("ws", dict(code=code, behavior=behavior), repository=REPO, change=21, head=SHA_A)
+            for repo in (REPO, "ACME/Sample"):
+                self.assertEqual(infer(repo, 21, workstream=None, card_id=None), ("ws", code))
 
-        cards = [self._card("t_i1", "ws", 10), self._card("t_i2", "ws", 20), self._card("t_v", "ws", 30, phase="verify-diff")]
-        self.assertEqual(infer(REPO, 21, cards), ("ws", "t_i2"))
-        self.assertEqual(infer("ACME/Sample", 21, cards), ("ws", "t_i2"), "repo match is case-insensitive")
-        tie = [self._card("t_a", "ws", 10), self._card("t_b", "ws", 10)]
-        self.assertEqual(infer(REPO, 21, tie), ("ws", "t_b"), "ties break by id")
-        only_verify = [self._card("t_v1", "ws", 5, phase="verify-diff"), self._card("t_v2", "ws", 9, phase="verify-diff")]
-        self.assertEqual(infer(REPO, 21, only_verify), ("ws", "t_v2"))
-        self.assertEqual(infer(REPO, 21, [self._card("t_n", "ws", float("nan"))]), ("ws", "t_n"))
+    def test_fails_closed_on_missing_and_ambiguous_rounds(self):
+        from factonio.repos.publish_merge import _resolve_merge_trail_context as infer
+        from tests._repo_fixtures import seed_review
 
-    def test_fails_closed_on_bad_inputs_blank_workstreams_and_ambiguity(self):
-        from factonio.repos.publish_merge import infer_merge_trail_context as infer
-
-        cards = [self._card("t_i", "ws", 1)]
-        for repo, number in ((None, 21), ("", 21), ("  ", 21), (REPO, True), (REPO, 0), (REPO, -3), (REPO, "21"), (REPO, 21.0)):
-            self.assertEqual(infer(repo, number, cards), (None, None), (repo, number))
-        self.assertEqual(infer(REPO, 21, []), (None, None))
-        self.assertEqual(infer(REPO, 22, cards), (None, None), "other PR number")
-        self.assertEqual(infer("acme/other", 21, cards), (None, None), "other repo")
-        for blank in (None, "", "  ", 7):
-            self.assertEqual(infer(REPO, 21, [self._card("t_b", blank, 1)]), (None, None), repr(blank))
-        self.assertEqual(infer(REPO, 21, [self._card("t_a", "ws", 1), self._card("t_b", "ws2", 2)]), (None, None))
-        self.assertEqual(infer(REPO, 21, [self._card("t_a", "ws", 1), self._card("t_b", " ws ", 2)]), ("ws", "t_b"))
+        self.assertEqual(infer(REPO, 21, workstream=None, card_id=None), (None, None))
+        for ws in ("ws", "other"):
+            seed_review(ws, dict(code=f"c-{ws}", behavior=f"b-{ws}"), repository=REPO, change=21, head=SHA_A)
+        for repo, number in ((REPO, 22), ("acme/other", 21), (REPO, 21)):
+            self.assertEqual(infer(repo, number, workstream=None, card_id=None), (None, None))
 
 
 if __name__ == "__main__":

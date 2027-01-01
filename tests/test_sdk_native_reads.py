@@ -69,9 +69,9 @@ ARENA_SCHEMA = {
             "description": "spawn_judge: fail closed unless the judge is from a vendor family no candidate uses."}}}}
 
 # In every expected value `<name>` stands for an id or path the fixture created (`_Case.bound`).
-CHANGE_11 = {"repo": "acme/svc", "number": 11, "change_id": 11, "url": None}
-CHANGE_12 = {"repo": "acme/svc", "number": 12, "change_id": 12, "url": None}
-BRANCH = {"repo": "acme/svc", "branch": "feat", "base_branch": "main", "head_sha": HEAD, "source": "card"}
+CHANGE_11 = {"repo": "acme/svc", "number": 11, "head_sha": HEAD}
+CHANGE_12 = {"repo": "acme/svc", "number": 12, "head_sha": HEAD}
+BRANCH = {"repo": "acme/svc", "branch": "feat", "base_branch": "main", "head_sha": HEAD}
 FINDING = {"severity": "blocking", "issue": "No auth check"}
 DISAGREEMENT = (
     "Panel lanes disagree -- pass: verify-code/anthropic (<split-a>), verify-behavior/unknown (<split-b>); reject: "
@@ -82,18 +82,18 @@ UNRECORDED = {"recorded": False, "decision_id": None, "metrics_snapshot_id": Non
 
 def _lanes(panel: str, seq: int, verdicts: tuple[Any, Any, Any], **shared: Any) -> list[dict[str, Any]]:
     """The three lanes of one spawned panel; a rejecting one reports `FINDING` and one limit."""
-    target = "acme/svc@feat" if shared["local_target"] else f"acme/svc#{shared['pr']['number']}"
     lanes = []
+    shared["created_at"] = float(shared["created_at"])
     for offset, (key, phase, vendor, model) in enumerate((
-            ("a", "code", "anthropic", "anthropic/claude-opus-4-6"), ("o", "code", "openai", "openai/gpt-5"),
-            ("b", "behavior", "unknown", "unknown"))):
+            ("a", "code", "anthropic", "claude-opus-4-6"), ("o", "code", "openai", "gpt-5"),
+            ("b", "behavior", None, None))):
         verdict = verdicts[offset]
         lanes.append({
-            "task_id": f"<{panel}-{key}>", "title": f"[verify:{phase}] {target} [panel:{vendor}]",
-            "phase": f"verify-{phase}", "status": "done" if verdict else "ready", "verdict": verdict, "vendor": vendor,
+            "task_id": f"<{panel}-{key}>", "title": f"{phase.title()} Check",
+            "phase": f"verify-{phase}", "status": "done" if verdict else "pending", "verdict": verdict, "vendor": vendor,
             "model": model, "findings": [FINDING] if verdict == "reject" else [],
-            "disclosed_limits": ["load not run"] if verdict == "reject" else [], "seq": seq + offset, "unit": None,
-            "bucket": verdict, "complete": bool(verdict), "label": f"verify-{phase}/{vendor} (<{panel}-{key}>)",
+            "disclosed_limits": ["load not run"] if verdict == "reject" else [], "seq": seq + 2, "unit": None,
+            "bucket": verdict, "complete": bool(verdict), "label": f"verify-{phase}/{vendor or 'unknown'} (<{panel}-{key}>)",
             **shared})
     return lanes
 
@@ -102,7 +102,7 @@ COMMON = {"ok": True, "workstream": "ws-p", "local_target": None, "unit": None, 
           "vendors": ["anthropic", "openai"], "distinct_vendor_count": 2, "expected_lane_count": 3,
           "missing_lane_ids": [], "other_panel_ids": [], **UNRECORDED}
 PASSED = {
-    **COMMON, "panel_id": "<passed>", "pr": CHANGE_11, "created_at": 100, "seq": 3, "consensus": "pass",
+    **COMMON, "panel_id": "<passed>", "pr": CHANGE_11, "created_at": 100.0, "seq": 3, "consensus": "pass",
     "merge_allowed": True, "reason": "all 3 lanes passed across 2 vendor families",
     "verdicts": {"pass": ["verify-code/anthropic (<passed-a>)", "verify-code/openai (<passed-o>)",
                           "verify-behavior/unknown (<passed-b>)"], "reject": [], "inconclusive": [], "pending": []},
@@ -110,7 +110,7 @@ PASSED = {
     "lanes": _lanes("passed", 1, ("pass", "pass", "pass"), workstream="ws-p", pr=CHANGE_11, local_target=None,
                     created_at=100)}
 SPLIT = {
-    **COMMON, "panel_id": "<split>", "pr": CHANGE_12, "created_at": 200, "seq": 6, "consensus": "reject",
+    **COMMON, "panel_id": "<split>", "pr": CHANGE_12, "created_at": 200.0, "seq": 6, "consensus": "reject",
     "merge_allowed": False, "reason": "1 lane(s) rejected",
     "verdicts": {"pass": ["verify-code/anthropic (<split-a>)", "verify-behavior/unknown (<split-b>)"],
                  "reject": ["verify-code/openai (<split-o>)"], "inconclusive": [], "pending": []},
@@ -122,7 +122,7 @@ SPLIT = {
     "lanes": _lanes("split", 4, ("pass", "reject", "pass"), workstream="ws-p", pr=CHANGE_12, local_target=None,
                     created_at=200)}
 PENDING = {
-    **COMMON, "panel_id": "<pending>", "workstream": "ws-l", "pr": None, "local_target": BRANCH, "created_at": 300,
+    **COMMON, "panel_id": "<pending>", "workstream": "ws-l", "pr": None, "local_target": BRANCH, "created_at": 300.0,
     "seq": 9, "consensus": "pending", "merge_allowed": False, "reason": "3 lane(s) still pending", "completed_count": 0,
     "verdicts": {"pass": [], "reject": [], "inconclusive": [], "pending": [
         "verify-code/anthropic (<pending-a>)", "verify-code/openai (<pending-o>)",
@@ -255,14 +255,21 @@ class TestPanel(_Case):
         self._panel("passed", 100, "ws-p", 11)
         self._panel("split", 200, "ws-p", 12)
         self._panel("pending", 300, "ws-l", None, branch="feat", base_branch="main", head_sha=HEAD)
+        from tests._repo_fixtures import seed_check
         for lane in ("passed-a", "passed-o", "passed-b", "split-a", "split-b"):
+            seed_check("ws-p", self.names[lane], "pass")
             _complete(self.names[lane], "pass")
+        seed_check("ws-p", self.names["split-o"], "reject", findings=[FINDING], disclosed_limits=["load not run"])
         _complete(self.names["split-o"], "reject", findings=[FINDING], disclosed_limits=["load not run"])
 
     def _panel(self, name: str, created_at: int, workstream: str, change: Any, **target: Any) -> None:
         from factonio.orchestrator import spawn_verification_pair
 
-        spawned = spawn_verification_pair("acme/svc", workstream, change, rigor="high", panel_models=TWO_VENDORS, **target)
+        from datetime import datetime, timezone
+        from factonio.foundation.vocabulary import iso
+        at = iso(datetime.fromtimestamp(created_at, timezone.utc))
+        with mock.patch("factonio.ledger.store.now_iso", return_value=at):
+            spawned = spawn_verification_pair("acme/svc", workstream, change, rigor="high", panel_models=TWO_VENDORS, **target)
         self.names[name] = spawned["panel"]["panel_id"]
         for key, card in zip("aob", spawned["spawned_cards"], strict=True):
             self.names[f"{name}-{key}"] = card

@@ -166,7 +166,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
     def test_panel_lanes_carry_dual_keys(self):
         from factonio.config.config import save_settings
         from factonio.orchestrator import spawn_verification_pair
-        from factonio.verification.panel import expected_panel_lane_ids, parse_panel_tag
+        from factonio.verification.panel import panel_roster, parse_panel_tag
 
         with isolated_hermes_home(stores=True) as home:
             _register(home, specs=("t-hi",))
@@ -193,7 +193,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
                 self.assertEqual(parse_panel_tag(task["body"])["panel_id"], res["panel"]["panel_id"])
             ids = [lane["verify_code_task_id"] or lane["verify_behavior_task_id"] for lane in lanes]
             self.assertEqual((row["evidence"]["expected_lane_ids"], res["spawned_cards"]), (ids, ids))
-            self.assertEqual(sorted(expected_panel_lane_ids(res["panel"]["panel_id"], [{"workstream": "t-hi"}]) or []),
+            self.assertEqual(sorted(panel_roster(row["evidence"]).lane_ids),
                              sorted(ids))
 
 
@@ -229,8 +229,11 @@ class TestMixedEraParity(unittest.TestCase):
         _register(home, specs=("t-mix",))
         quick = start_workstream("acme/svc", "Quick fix", mode="quick")
         impl = spawn_build_card("acme/svc", "t-mix", "Unit A", "Do A", unit="unit-a")
-        _complete(impl["task_id"], pr_number=5, repo="acme/svc", head_sha=SHA)
-        pair = spawn_verification_pair("acme/svc", "t-mix", 5, head_sha=SHA, impl_card_id=impl["task_id"])
+        from tests._repo_fixtures import complete_build, seed_check
+        complete_build("t-mix", impl["task_id"], pr_number=5, repo="acme/svc", head_sha=SHA)
+        pair = spawn_verification_pair("acme/svc", "t-mix", 5, head_sha=SHA, unit="unit-a", impl_card_id=impl["task_id"])
+        seed_check("t-mix", pair["verify_code_task_id"], "pass")
+        seed_check("t-mix", pair["verify_behavior_task_id"], "reject")
         _complete(pair["verify_code_task_id"], verdict="pass")
         _complete(pair["verify_behavior_task_id"], verdict="reject")
         return [quick["task_id"], impl["task_id"], pair["verify_code_task_id"], pair["verify_behavior_task_id"]]

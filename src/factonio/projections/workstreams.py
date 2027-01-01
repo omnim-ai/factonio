@@ -653,8 +653,8 @@ def _facts(ws: str, record: PlanRecord, result: Mapping[str, Any], registry: Map
            receipts: Sequence[Mapping[str, Any]] = (), seq: Optional[Mapping[str, int]] = None,
            retry: Optional[retry_limit.RetryInputs] = None, builds: Sequence[Card] = ()) -> Optional[WorkstreamFacts]:
     """One workstream's `WorkstreamFacts`: cards carry their board order (``seq``: same-second ties); ``builds``."""
-    seq = seq or {}
-    cards = [{**c, "seq": seq[str(c.get("id"))]} if str(c.get("id")) in seq else c
+    # A restored Check has a review sequence, not a position on the board.
+    cards = [{**c, "seq": seq.get(str(c.get("id")))} if seq is not None else c
              for c in (result.get("cards") if mine is None else mine) or ()
              if isinstance(c, dict) and c.get("workstream") == ws]
     meta = (result.get("workstreams") or {}).get(ws) or {}

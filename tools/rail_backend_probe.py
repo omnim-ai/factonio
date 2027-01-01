@@ -5,8 +5,8 @@ It builds a throwaway Hermes home in a temporary directory (nothing outside it i
 through the public Hermes Kanban, Factonio repo registry, Decision Trail and Merge Gate snapshot APIs, and reads it
 through the real dashboard router in a fresh interpreter (no canned payloads, no live data):
 
-* `panel`: a registered Change with a green Merge Gate snapshot and a 4-lane Verification Panel (two vendors, Code
-  Check + Behavior Check each). Two lanes pass, two stay queued: consensus `pending`, `2 of 4` lanes decided, Merge
+* `panel`: a registered Change with a green Merge Gate snapshot and a 4-lane Verification Panel (three vendors' Code
+  Checks and one Behavior Check). Two lanes pass, two stay queued: consensus `pending`, `2 of 4` lanes decided, Merge
   Gate evidence green but not ready to land. `POST /panels/evaluate` recognizes the served `panel_id`. Once the queued
   lanes pass and the panel is re-evaluated: consensus `pass`, `4 of 4`, the Unit verified and ready to land. Every
   read is repeated in a second fresh interpreter and must serve identical stage / state / badge / featured stage /
@@ -45,7 +45,7 @@ REPO = "acme/sample"
 HEAD = "c" * 40
 PANEL = "vp_0a1b2c3d4e"
 LANES = (("openai", "gpt-5", "verify-code"), ("openai", "gpt-5", "verify-behavior"),
-         ("xai", "grok-4", "verify-code"), ("xai", "grok-4", "verify-behavior"))
+         ("xai", "grok-4", "verify-code"), ("google", "gemini", "verify-code"))
 T0 = 1_790_000_000  # seeded Kanban clock (epoch seconds) for the restart scenario
 FIRST, GAP, RETRY = 3600, 5000, 90  # first attempt, gap, retry (seconds)
 STABLE_KEYS = ("state", "spine", "badge", "tone", "featured_stage", "status_line")
@@ -110,11 +110,11 @@ def seed_panel(home: Path) -> dict[str, Any]:
             ids[f"{vendor}:{kind}"] = kb.create_task(
                 conn, title=f"[verify:{kind}] {REPO}#7 [panel:{vendor}]", tenant="ws-panel", assignee="factonio",
                 skills=[f"factonio:{phase}"], parents=[build], body=header + "\n## Check\nprobe")
-    log_decision("spawn_verify", workstream="ws-panel", repo_slug="acme-sample", phase="verify", card_id=build,
-                 actor="factonio", why=f"high-rigor panel {PANEL}", result="spawned",
-                 evidence={"pr_number": 7, "rigor": "high", "panel_id": PANEL, "expected_lane_count": 4,
-                           "panel_lanes": [{"vendor": v, "verify_code_task_id": ids[f"{v}:code"],
-                                            "verify_behavior_task_id": ids[f"{v}:behavior"]} for v in ("openai", "xai")]})
+    from tests._repo_fixtures import seed_build, seed_panel as record_panel
+
+    seed_build("ws-panel", build, "rail-unit", repository=REPO, created=T0, seq=1, handoff=pr)
+    record_panel("ws-panel", {v: ids[f"{v}:code"] for v in ("openai", "xai", "google")}, ids["openai:behavior"],
+                 panel_id=PANEL, build=build, repository=REPO, unit="rail-unit", head=HEAD, change=7)
     log_decision("mechanical_verify", workstream="ws-panel", repo_slug="acme-sample", phase="verify", card_id=build,
                  actor="factonio", why="Mechanical Verification pass for PR #7", result="pass",
                  evidence=mechanical_receipt())
@@ -149,8 +149,11 @@ def mechanical_receipt() -> dict[str, Any]:
 def decide(lanes: list[str], at: int) -> None:
     from hermes_cli.kanban_db_connect import connect_closing
 
+    from tests._repo_fixtures import seed_check
+
     with connect_closing() as conn:
         for card in lanes:
+            seed_check("ws-panel", card, "pass")
             _run(conn, card, at, at + 120, {"repo": REPO, "pr_number": 7, "head_sha": HEAD, "verdict": "pass"})
 
 
@@ -268,7 +271,8 @@ def _unit_facts(unit: dict[str, Any]) -> dict[str, Any]:
     stages = {s["stage"]: s for s in unit["stage_flow"]}
     return {**{k: unit[k] for k in STABLE_KEYS}, "panel_id": panel.get("id"), "consensus": panel.get("consensus"),
             "decided_lanes": panel.get("decided_lanes"), "expected_lanes": panel.get("expected_lanes"),
-            "lanes": sorted((lane["vendor"], lane["phase"], lane["status"], lane["verdict"]) for lane in panel.get("lanes", [])),
+            "lanes": sorted(((lane["vendor"], lane["phase"], lane["status"], lane["verdict"]) for lane in panel.get("lanes", [])),
+                            key=lambda lane: (lane[0] or "", lane[1])),
             "merge_gate_state": gate.get("state"), "ready_to_land": gate.get("ready_to_land"),
             "merge_state": unit.get("merge_state"), "actions": sorted((a["kind"], a["label"], a["enabled"], a["disabled_reason"]) for a in unit["actions"]),
             "ai_verification": stages["ai_verification"]["status"]}
@@ -310,7 +314,7 @@ def run_probe(home: Path) -> dict[str, Any]:
     check("pending: POST /panels/evaluate recognizes the served panel_id",
           {"status": 200, "panel_id": PANEL, "consensus": "pending"}, evaluated["evaluate"])
     check("pending: re-evaluation moves no served fact", before, _unit_facts(evaluated["ws-panel"][0]))
-    _child(home, "--_decide", json.dumps([lanes["xai:code"], lanes["xai:behavior"]]), str(T0 + 900))
+    _child(home, "--_decide", json.dumps([lanes["xai:code"], lanes["google:code"]]), str(T0 + 900))
     passed = _fresh_read(home, ["ws-panel"], evaluate=True)
     after = _unit_facts(passed["ws-panel"][0])
     check("pass: POST /panels/evaluate records consensus pass", {"status": 200, "panel_id": PANEL, "consensus": "pass"},
@@ -405,6 +409,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--_read", help=argparse.SUPPRESS)
     parser.add_argument("--_evaluate", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args._seed or args._decide:
+        # Importing tests creates a new suite home. All probe children must share the probe's own isolated home.
+        home = Path(os.environ["HOME"])
+        import tests  # noqa: F401
+        os.environ.update(home_env(home))
     if args._seed:
         kind, *rest = args._seed
         result: Any = seed_panel(Path(os.environ["HOME"])) if kind == "panel" else \

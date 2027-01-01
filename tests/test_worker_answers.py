@@ -287,8 +287,14 @@ class TestInventoryHandoff(_Boards):
         self._finish(first, {"phase": "build", "head_sha": "1" * 40})
         review = self._kb("create_task", title="[verify:code] rounding", body="## Factonio Code Check Card\n- Unit: `rounding`\n", assignee="factonio",
                           tenant=workstream, skills=["factonio:verify-code"], parents=[first])
-        self._finish(review, {"verdict": "reject", "head_sha": "1" * 40, "findings": [
-            {"rule": "one rounding rule", "kind": "code", "severity": "blocking", "location": self.LISTED, "issue": "refunds round differently"}]})
+        from tests._repo_fixtures import seed_review
+
+        findings = [{"rule": "one rounding rule", "kind": "code", "severity": "blocking", "location": self.LISTED,
+                     "issue": "refunds round differently"}]
+        seed_review(workstream, {"code": review, "behavior": f"{review}_behavior"}, repository="acme/sample",
+                    unit="rounding", build=first, head="1" * 40, verdicts={"code": "reject", "behavior": "pass"},
+                    findings={"code": findings})
+        self._finish(review, {"verdict": "reject", "head_sha": "1" * 40, "findings": findings})
         card, body, _ = self._build(brief, workstream)
         return card, body, f"{review}#1"
 

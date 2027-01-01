@@ -55,12 +55,13 @@ from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block, c
 from ..verification.pause import round_lane_ids
 from ..verification.rounds import (
     UNREADABLE_RERUN, SubjectClaim, build_result_evidence, compared_pins, effective_roster, pinned_roster,
+    review_applies as review_applies,
     recorded_pins, required_attempts, rerun_round_id, review_generation, round_binding, unplaced_rerun_seq,
 )
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import verify_commit
 from .roster_index import GoverningRound, RosterIndex, index_rosters, repo_spellings
-from .round_scope import read_landing_round, round_matches as _round_matches
+from .round_scope import LandingRound, read_landing_round, round_matches as _round_matches
 
 Target = Mapping[str, Any]  # {"pr_number": int} or {"branch": str}
 _UNBOUND: Any = object()  # `specialists status`: no built-in round to bind to
@@ -513,11 +514,9 @@ def _round_drift(target: Target, newest: Optional[tuple[dict[str, Any], Any]], v
            f"({verify_round_id or 'none'}); retry once the rounds settle"
 
 
-def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: SubjectClaim) -> Gathered:
-    """``gathered`` narrowed to the rounds of the Unit a landing's ``claim`` names, its governing round first: another
-    Unit's round neither clears nor blocks it, and an unknown Unit or round is an evidence error. So is a round of the
-    Unit recorded after ``gathered`` was read: no older round is judged in its place."""
-    found = read_landing_round(repo, target, claim)
+def _unit_gathered(gathered: Gathered, found: LandingRound) -> Gathered:
+    """Narrow the roster to the selected Unit, its governing round first. A round recorded after
+    ``gathered`` was read is an evidence error: no older round is judged in its place."""
     if not found.readable:
         return "trail.db or kanban.db could not be read", True, [], {}, []
     by_id = {str(row["id"]): (row, roster) for row, roster in gathered[2]}
@@ -535,7 +534,9 @@ def recorded_subject(entry: Mapping[str, Any], target: Target, claim: SubjectCla
     under the round's own policy; ``ValueError`` when it has none or it cannot be judged."""
     repo = str(entry["repo"])
     gathered = _gather(entry, target)
-    error, lost, rounds, cards, _ = gathered if gathered[1] else _unit_gathered(gathered, repo, target, claim)
+    if not gathered[1]:
+        gathered = _unit_gathered(gathered, read_landing_round(repo, target, claim, require_unique_unit=True))
+    error, lost, rounds, cards, _ = gathered
     if lost:
         raise SpecialistStoreUnavailableError(str(error))
     if error is not None or not rounds:
@@ -561,7 +562,8 @@ def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_
     if error is None and entry is not None:
         gathered = _gather(entry, target)
         if claim is not None and not gathered[1]:
-            gathered = _unit_gathered(gathered, str(entry.get("repo") or repo_spec), target, claim)
+            found = read_landing_round(str(entry.get("repo") or repo_spec), target, claim)
+            gathered = _unit_gathered(gathered, found)
     if gathered[1] and raise_unavailable:
         raise SpecialistStoreUnavailableError(f"specialist review evidence is unavailable: {gathered[0]}")
     return _assemble(entry or {"repo": repo_spec}, target, reviewers, revision, gathered, live_head=live_head,
@@ -945,15 +947,6 @@ def specialist_status(repo_spec: str, *, change: Optional[int] = None, branch: O
             "base_branch": base, "workstream": workstream, "unit": unit, "specialist_review": review,
             "comparison": compared_pins(review["round"], head_sha=head, base_branch=base,
                                         policy_revision=review["policy_revision"])}
-
-
-def review_applies(review: Optional[Mapping[str, Any]]) -> bool:
-    """Whether a gate result and its trail row carry ``review``: not with no policy and no roster (an advisory-only
-    roster still counts), so both gates stay exactly as before for a Repository without specialist reviewers."""
-    round_ = review.get("round") if review is not None else None
-    return review is not None and (review["state"] != "not_applicable" or bool(review["reviewers"])
-                                   or round_ is not None and (round_["policy_revision"] is not None
-                                                              or bool(round_["rostered"])))
 
 
 def specialist_row_evidence(review: Any) -> dict[str, Any]:

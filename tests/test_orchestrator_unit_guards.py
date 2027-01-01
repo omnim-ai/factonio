@@ -422,7 +422,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_checkout(home, REPO, git_repo=True, specs=(WS,))
-            pr = spawn_verification_pair(REPO, WS, 5, unit="API-Guards")
+            pr = spawn_verification_pair(REPO, WS, 5, head_sha=SHA, unit="API-Guards")
             local = spawn_verification_pair(REPO, WS, branch="feat/x", head_sha=SHA, unit="api-guards")
             for res in (pr, local):
                 self.assertEqual(res["unit"], "api-guards")
@@ -431,7 +431,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
                 self.assertEqual({parse_unit_slug(_tasks()[t]["body"]) for t in ids}, {"api-guards"})
             self.assertEqual([r["evidence"]["unit"] for r in _rows("spawn_verify")], ["api-guards", "api-guards"])
             write_spec("acme-svc-plain")
-            plain = spawn_verification_pair(REPO, "acme-svc-plain", 6)
+            plain = spawn_verification_pair(REPO, "acme-svc-plain", 6, head_sha=SHA)
             self.assertNotIn("unit", plain)
             self.assertNotIn("- Unit:", _tasks()[plain["verify_code_task_id"]]["body"])
             self.assertNotIn("unit", _rows("spawn_verify", "acme-svc-plain")[0]["evidence"])
@@ -441,7 +441,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_checkout(home, REPO, git_repo=True, specs=(WS,))
-            for target in ({"pr_number": 5}, {"branch": "feat/x", "head_sha": SHA}):
+            for target in ({"pr_number": 5, "head_sha": SHA}, {"branch": "feat/x", "head_sha": SHA}):
                 res = spawn_verification_pair(REPO, WS, rigor="high", panel_models=TWO_VENDORS, unit="api-guards",
                                               **target)
                 self.assertEqual(len(res["spawned_cards"]), 3)
@@ -530,7 +530,7 @@ class TestToolsAndCli(unittest.TestCase):
             self.assertEqual(len(_tasks()), n)
             out = call("factonio_start", repo=REPO, request="Plan", mode="feature", unit="api-guards")
             self.assertFalse(out.get("ok", True), out)
-            out = call("factonio_spawn_verify", repo=REPO, workstream=WS, change_id=5, unit="api-guards")
+            out = call("factonio_spawn_verify", repo=REPO, workstream=WS, change_id=5, head_sha=SHA, unit="api-guards")
             self.assertEqual(out["unit"], "api-guards")
 
     def test_cli_start_unit_and_resolved_limit_output(self):
@@ -889,7 +889,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
         ids = {"define": start_workstream(REPO, "Plan it")["task_id"],
                "build": spawn_build_card(REPO, WS, "Unit A", "Do A")["task_id"]}
         write_spec(WS)
-        pair = spawn_verification_pair(REPO, WS, 5)
+        pair = spawn_verification_pair(REPO, WS, 5, head_sha=SHA)
         ids.update(code=pair["verify_code_task_id"], behavior=pair["verify_behavior_task_id"])
         return {phase: _tasks()[tid]["body"] for phase, tid in ids.items()}
 

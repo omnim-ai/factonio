@@ -50,7 +50,6 @@ from .common import (
     unit_field,
     unit_line,
 )
-from ..verification.findings_ledger import parse_prior_sources_stamp, prior_sources_stamp
 from ..verification.retry_assessment import ledger_open_code_ids
 from ..verification.review_correction import (
     RetryRoute, correction_section, mandatory_findings_stamp, parse_finding_selection, parse_mandatory_findings,
@@ -59,7 +58,7 @@ from .contracts import corrections_example, format_impl_repro_section, validate_
 from .finding_retry import NO_ROUTE, OMITTED, ReviewedStart, SelectedRetry, change_publication, replay_selection, resolve_selection
 from .gate_retry import gate_repair
 from .guards import AutomaticStart, card_session, guard_closed_workstream, guard_non_code_only, retry_findings_ledger
-from .merge_only import refuse_merge_only_key
+from .merge_admissions import refuse_merge_only_key
 from .plan_checkpoint import (
     ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task,
 )
@@ -260,8 +259,8 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
                                             retry_number=(limit["entry"] or {}).get("executions") or 0,
                                             max_retries=resolve_repo_max_retries(repo), repository=str(repo["repo"]))
     owed = ledger_open_code_ids(ledger)
-    mandatory = mandatory_findings_stamp(owed) + prior_sources_stamp(sources) if ledger else ""
-    if mandatory and not parse_mandatory_findings(mandatory) == owed == list(parse_prior_sources_stamp(mandatory) or {}):
+    mandatory = mandatory_findings_stamp(owed) if ledger else ""
+    if mandatory and not parse_mandatory_findings(mandatory) == owed == list(sources):
         raise ValueError("Generated Build card body: the Mandatory findings stamps do not parse back.")
     return {
         "decision_id": decision_id, "charge": limit["charge"].retries, "reason": limit["charge"].reason,

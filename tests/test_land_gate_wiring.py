@@ -68,7 +68,7 @@ class TestMergePrObeysLandAuthorization(unittest.TestCase):
         self.assertTrue(res["merged"], res)
         self.assertEqual(len(_merges(gh)), 1)
         self.assertEqual(spy.call_args.kwargs, {
-            "head_status": "exact", "ci_status": "green", "conflict": False, "verify_state": "untracked",
+            "head_status": "exact", "ci_status": "green", "conflict": False, "verify_state": "pass",
             "rigor": "standard", "panel_consensus": "none", "specialist_state": "not_applicable",
             "merge_policy": "auto", "approval": "none"})
 
@@ -155,56 +155,57 @@ class TestMergePrObeysLandAuthorization(unittest.TestCase):
 
 
 class TestUntrackedChangesAreNeverPass(unittest.TestCase):
-    """No Verify cards and no active ``spawn_verify`` round is ``untracked`` (never ``pass``): it lands only at
-    ``standard`` rigor with a green gate and, under ``ask``, the exact-head approval."""
+    """R22: approval grants permission to land; it cannot substitute for a review."""
 
-    setUp = ask_suite.TestMergePrMethod.setUp
+    setUp = ask_suite.TestMergePrMethod.setup_repo
 
-    def test_no_cards_and_no_round_is_untracked_and_lands_only_at_standard_rigor(self):
+    def test_no_cards_and_no_round_never_satisfy_verification(self):
         from factonio.repos.publish_verify import verify_state_outcome
 
         outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
-        self.assertEqual((outcome.refusal, outcome.untracked), (None, True))
+        self.assertTrue(outcome.untracked)
+        self.assertIn("no review was recorded", outcome.refusal)
         facts = land_gate.verify_facts(outcome, countersigned=False)
-        self.assertEqual(facts, {"verify_state": "untracked", "rigor": "standard", "panel_consensus": "none"})
+        self.assertEqual(facts, {"verify_state": "missing", "rigor": "standard", "panel_consensus": "none"})
         gate = {"ci_status": "green", "conflict": False, "head_status": "exact", "specialist_state": "not_applicable"}
 
         def check(**kw: Any) -> str:
             return land_gate.land_authorization(**{**gate, **facts, "merge_policy": "auto", "approval": "none", **kw}).check
 
-        self.assertEqual(check(), "ok")
-        self.assertEqual(check(merge_policy="ask"), "merge_policy")
-        self.assertEqual(check(merge_policy="ask", approval="stale_head"), "merge_policy")
-        self.assertEqual(check(merge_policy="ask", approval="exact_head"), "ok")
+        self.assertEqual(check(), "verify_state")
+        for approval in land_gate.APPROVALS:
+            self.assertEqual(check(merge_policy="ask", approval=approval), "verify_state")
         for consensus in ("pass", "none"):
-            self.assertEqual(check(rigor="high", panel_consensus=consensus), "panel_consensus")
+            self.assertEqual(check(rigor="high", panel_consensus=consensus), "verify_state")
         self.assertEqual(check(ci_status="failing"), "merge_gate")
 
-    def test_merge_pr_lands_an_untracked_change_only_with_the_ask_approval(self):
+    def test_merge_pr_refuses_an_untracked_change_even_with_approval(self):
         from factonio.repos import merge_pr
 
-        for kw, merged in (({}, True), ({"merge_policy": "ask"}, False),
-                           ({"merge_policy": "ask", "approved_head_sha": SHA}, True)):
+        for kw in ({}, {"merge_policy": "ask"}, {"merge_policy": "ask", "approved_head_sha": SHA}):
             gh = FakeGh()
             with self.subTest(**kw), mock.patch("factonio.repos._run_gh", gh), \
                     _spy(PM, "land_authorization") as spy:
                 res = merge_pr(REPO, 21 + len(kw), expected_head_sha=SHA, **kw)
-                self.assertEqual((res["merged"], len(_merges(gh))), (merged, int(merged)), res)
-                self.assertEqual(spy.call_args.kwargs["verify_state"], "untracked")
+                self.assertEqual((res["refused"], res["merged"], _merges(gh)), (True, False, []), res)
+                self.assertIn("no review was recorded", res["error"])
+                self.assertEqual(spy.call_args.kwargs["verify_state"], "missing")
 
     def test_passing_verify_cards_are_pass_and_a_round_without_cards_is_not_untracked(self):
         from factonio.repos.publish_verify import verify_state_outcome
         from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        _spawn_row(verify_code_task_id="t_gone", verify_behavior_task_id="t_lost", head_sha=SHA)
+        seed_review("t-m", {"code": "t_gone", "behavior": "t_lost"}, repository=REPO, head=SHA, change=21)
         outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
         self.assertEqual((outcome.untracked, land_gate.verify_facts(outcome, countersigned=False)["verify_state"]),
                          (False, "missing"))
         code, behavior = _verify_card("code"), _verify_card("behavior")
         _complete(code, "pass")
         _complete(behavior, "pass")
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA)
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, head=SHA, change=21,
+                    verdicts={"code": "pass", "behavior": "pass"})
         outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
         self.assertEqual((outcome.refusal, outcome.untracked), (None, False))
         self.assertEqual(land_gate.verify_facts(outcome, countersigned=False)["verify_state"], "pass")
@@ -462,9 +463,7 @@ class TestPublishMergeFacadeCompat(unittest.TestCase):
     def test_main_public_type_aliases_stay_importable_from_publish_merge(self):
         from factonio.repos import publish_merge, publish_verify
 
-        for name in ("TaskRuns", "HeadBinding", "CardRuns", "VerifyOutcome"):
-            with self.subTest(name=name):
-                self.assertIs(getattr(publish_merge, name), getattr(publish_verify, name))
+        self.assertIs(publish_merge.VerifyOutcome, publish_verify.VerifyOutcome)
 
 
 POLICY = [{"id": "sdk", "name": "SDK compatibility", "role": "required", "brief": "Flag removed methods.", "model": None},
@@ -508,7 +507,8 @@ def _finish(card_id: str, verdict: str, reviewer_id: str, head: str = SHA, **met
 
 def _round(policy: list[dict[str, Any]], *, head: str = SHA, base: Any = "main", pr: Any = 21,
            branch: Any = None, ids: dict[str, Any] | None = None, revision: Any = "auto", repo: str = REPO,
-           slug: str = "acme-sample", workstream: str = "t-sp", **evidence: Any) -> dict[str, str]:
+           slug: str = "acme-sample", workstream: str = "t-sp", builtins: dict[str, str] | None = None,
+           **evidence: Any) -> dict[str, str]:
     """A ``spawn_verify`` row carrying a roster of ``policy`` (one specialist Card per reviewer unless ``ids``)."""
     from factonio import trail
     from factonio.config.config.specialists import brief_sha256
@@ -521,6 +521,15 @@ def _round(policy: list[dict[str, Any]], *, head: str = SHA, base: Any = "main",
         {"id": r["id"], "name": r["name"], "role": r["role"], "brief_sha256": brief_sha256(r["brief"]),
          "model_selection": "inherit", "model": {}, "card_id": cards.get(r["id"]), "start_error": None}
         for r in policy]}
+    if builtins is not None:
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
+
+        lanes = {kind: evidence.pop(f"verify_{kind}_task_id", None) or _verify_card(kind, workstream)
+                 for kind in ("code", "behavior")}
+        seed_review(workstream, lanes, repository=repo, change=pr, branch=branch, head=head, base=base,
+                    specialists=roster, verdicts=builtins, **evidence)
+        return cards
     trail.log_decision("spawn_verify", workstream=workstream, repo_slug=slug, phase="verify", why="spawned",
                        evidence={"pr_number": pr, "branch": branch, "base_branch": base if branch else None,
                                  "head_sha": head, "specialists": roster, **evidence}, result="spawned")
@@ -542,7 +551,7 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
     exact target decides, bound to the current required revision, the live head and the target base."""
 
     def setUp(self) -> None:
-        ask_suite.TestMergePrMethod.setUp(self)  # type: ignore[arg-type]  # shared fixture setUp
+        ask_suite.TestMergePrMethod.setup_repo(self)  # type: ignore[arg-type]  # shared fixture setUp
         from tests._repo_fixtures import _set_repo_field
 
         _set_repo_field("acme-sample", specialist_reviewers=POLICY)
@@ -849,22 +858,23 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", gh):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
-        self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "specialist_review", []), res)
-        self.assertIn("PR #21: specialist review blocks landing: no tracked Verify round", res["error"])
-        self.assertIn("sdk is missing", res["error"])
-        row = _merge_rows()[-1]
-        self.assertEqual(row["evidence"]["specialist_review"]["state"], "blocked")
+        self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "verify_state", []), res)
+        self.assertIn("no review was recorded", res["error"])
         from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         code, behavior = _verify_card("code"), _verify_card("behavior")
         _complete(code, "pass")
         _complete(behavior, "pass")
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA)
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, head=SHA, change=21,
+                    verdicts={"code": "pass", "behavior": "pass"})
         with mock.patch("factonio.repos._run_gh", gh):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
-        self.assertEqual((res["merged"], res["check"]), (False, "specialist_review"), res)  # a round without roster
-        cards = _round(POLICY, workstream="t-m", verify_code_task_id=code, verify_behavior_task_id=behavior)
+        self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "specialist_review", []), res)
+        self.assertIn("sdk is stale: run a fresh full Verify of this exact head and base", res["error"])
+        self.assertEqual(_merge_rows()[-1]["evidence"]["specialist_review"]["state"], "blocked")
+        cards = _round(POLICY, workstream="t-m", builtins={"code": "pass", "behavior": "pass"})
         _finish(cards["sdk"], "pass", "sdk")
         with mock.patch("factonio.repos._run_gh", gh):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
@@ -907,16 +917,18 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         from factonio.repos import merge_pr
         from factonio.repos import publish_verify
         from tests._repo_fixtures import _complete
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         code, behavior = _verify_card("code"), _verify_card("behavior")
         _complete(code, "pass")
         _complete(behavior, "pass")
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA)
+        seed_review("t-m", {"code": code, "behavior": behavior}, repository=REPO, head=SHA, change=21,
+                    verdicts={"code": "pass", "behavior": "pass"})
         older = publish_verify.read_landing_round(REPO, {"pr_number": 21})  # round A: built-in checks pass, no roster
         code_b = _verify_card("code")
         _complete(code_b, "reject")
-        cards = _round(POLICY, workstream="t-m", verify_code_task_id=code_b)  # round B at the same head: specialist pass
+        cards = _round(POLICY, workstream="t-m", verify_code_task_id=code_b, builtins={"code": "reject", "behavior": "pass"})
         _finish(cards["sdk"], "pass", "sdk")
         gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", gh), \
@@ -938,9 +950,9 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
 
             _set_repo_field("local-app", specialist_reviewers=POLICY)
             code, behavior = seed_local_verification("local/app", "feat/y", sha, "main")
-            older = publish_verify.read_landing_round("local/app", {"branch": "feat/y"})  # no round recorded yet
+            older = publish_verify.read_landing_round("local/app", {"branch": "feat/y"})
             cards = _round(POLICY, pr=None, branch="feat/y", head=sha, repo="local/app", slug="local-app",
-                           workstream="t-pub")
+                           workstream="t-pub", builtins={"code": "pass", "behavior": "pass"})
             _finish(cards["sdk"], "pass", "sdk", head=sha)
             with mock.patch("factonio.repos._run_gh", _NoGh()), \
                     mock.patch.object(publish_verify, "read_landing_round", return_value=older):  # it lands in between
@@ -949,7 +961,7 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
             self.assertEqual((refused["merged"], refused["check"]), (False, "specialist_review"), refused)
             self.assertIn("not the Verify round the built-in checks judged", refused["error"])
             cards = _round(POLICY, pr=None, branch="feat/y", head=sha, repo="local/app", slug="local-app",
-                           workstream="t-pub", verify_code_task_id=code, verify_behavior_task_id=behavior)
+                           workstream="t-pub", builtins={"code": "pass", "behavior": "pass"})
             _finish(cards["sdk"], "pass", "sdk", head=sha)
             with mock.patch("factonio.repos._run_gh", _NoGh()):
                 landed = land_change("local-app", "feat/y", expected_head_sha=sha, delete_branch=False,
@@ -1000,17 +1012,22 @@ FORGE_CHECKS = [{"kind": "forge_checks", "criterion": "CI concludes success at t
 FORGE_REVIEW = [{"kind": "forge_review", "criterion": "No unresolved review threads."}]
 
 
-def _deferring_card(body: str, verdict: str = "pass", *, kind: str = "behavior", **meta: Any) -> str:
-    """A done Verification card of ``kind`` with ``body`` (its trusted target header) and run ``meta``."""
+def _deferring_card(body: str, verdict: str = "pass", *, repo: str = REPO, change: int = 21,
+                    branch: str | None = None, head: str = SHA, **meta: Any) -> str:
+    """The Behavior handoff binds to the admitted target even when its Card or run says otherwise."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
-    from tests._repo_fixtures import _complete
+    from tests._repo_fixtures import _complete, seed_check, seed_review
 
     with connect_closing() as conn:
-        card = kb.create_task(conn, title=f"[verify:{kind}] deferral", body=body, assignee="factonio",
-                              tenant="t-def", skills=[f"factonio:verify-{kind}"])
-    _complete(card, verdict, **meta)
-    return card
+        cards = {kind: kb.create_task(conn, title=f"[verify:{kind}] deferral", body=body, assignee="factonio",
+                                      tenant="t-def", skills=[f"factonio:verify-{kind}"]) for kind in ("code", "behavior")}
+    seed_review("t-def", cards, repository=repo, head=head, change=None if branch else change, branch=branch,
+                verdicts={"code": "pass"})
+    seed_check("t-def", cards["behavior"], verdict, **meta)
+    _complete(cards["code"], "pass")
+    _complete(cards["behavior"], verdict, **meta)
+    return cards["behavior"]
 
 
 def _publish_link(change_id: int = 21, branch: str = "feat/a", head: str = SHA) -> None:
@@ -1054,10 +1071,9 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
     PR_CARD = f"- Repository: `{REPO}`\n- Pull Request: `{REPO}#21`\n- Expected HEAD SHA: `{SHA}`\n"
 
     def setUp(self) -> None:
-        ask_suite.TestMergePrMethod.setUp(self)
+        ask_suite.TestMergePrMethod.setup_repo(self)
         trail.record_transition("start_workstream", workstream="t-def", phase="verify", why="seed", result="spawned")
-        for kind in ("code", "behavior"):  # a passing PR-target round without any deferral
-            _deferring_card(self.PR_CARD, kind=kind)
+        _deferring_card(self.PR_CARD)
 
     def _merge(self, contexts: Any = None, **gate_over: Any) -> tuple[dict[str, Any], FakeGh, Any]:
         from factonio.repos import inspect_pr_gate, merge_pr
@@ -1135,7 +1151,10 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
                     for store in (board, db):
                         store.unlink(missing_ok=True)
                     init_land_stores()
-        res, gh, _ = self._merge()  # control: both stores healthy again
+        # Reinitializing the files cannot restore an earlier review's stores.
+        self._refused(*self._merge()[:2], "lost or recreated board")
+        self.setUp()  # control: a fresh review with intact stores
+        res, gh, _ = self._merge()
         self.assertTrue(res["merged"], res)
 
     def test_a_tracked_change_refuses_once_its_cards_leave_a_readable_board(self):
@@ -1148,14 +1167,14 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         board.unlink()
         init_land_stores()
         res, gh, _ = self._merge()
-        self._refused(res, gh, "none of its Verification cards is on kanban.db")
+        self._refused(res, gh, "lost or recreated board", "kanban.db")
         self.assertEqual(res.get("check"), "verify_state", res)
 
     def test_a_board_recreated_empty_refuses_a_published_local_first_round(self):
         from factonio import trail
 
         board = Path(os.environ["HERMES_KANBAN_DB"])
-        card = _deferring_card(LOCAL_A, deferred_criteria=FORGE_CHECKS)
+        card = _deferring_card(LOCAL_A, branch="feat/a", deferred_criteria=FORGE_CHECKS)
         trail.log_decision("spawn_verify", repo_slug="acme-sample", phase="verify", why="local round", result="spawned",
                            evidence={"pr_number": None, "branch": "feat/a", "base_branch": "main", "head_sha": SHA,
                                      "verify_behavior_task_id": card})
@@ -1164,7 +1183,8 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         board.unlink()
         init_land_stores()
         res, gh, _ = self._merge([])
-        self._refused(res, gh, f"card(s) {card} are", "a lost or recreated board")
+        self._refused(res, gh, "a lost or recreated board", "kanban.db")
+        self._refused(*self._merge()[:2], "a lost or recreated board", "kanban.db")
 
     def test_github_forge_review_refuses_until_the_review_rules_clear(self):
         _deferring_card(self.PR_CARD, deferred_criteria=FORGE_REVIEW)
@@ -1178,9 +1198,10 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertTrue(res["merged"], res)  # forge_review alone never asks for a check
 
     def test_only_bound_well_formed_cards_count(self):
-        _deferring_card(self.PR_CARD.replace("#21", "#22"), deferred_criteria=FORGE_CHECKS)  # another Change
-        _deferring_card(LOCAL_A, deferred_criteria=FORGE_CHECKS)  # no published publish_change row links it to #21
+        _deferring_card(self.PR_CARD.replace("#21", "#22"), change=22, deferred_criteria=FORGE_CHECKS)  # another Change
+        _deferring_card(LOCAL_A, branch="feat/a", deferred_criteria=FORGE_CHECKS)  # no published publish_change row links it to #21
         _publish_link(change_id=22)  # the only link names another Change
+        _deferring_card(self.PR_CARD)
         res, gh, _ = self._merge([])
         self.assertTrue(res["merged"], res)
         _publish_link()  # once linked to #21 the local-first card binds it
@@ -1191,8 +1212,8 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
 
     def test_a_pr_card_binds_only_at_the_landed_head(self):
         old = self.PR_CARD.replace(SHA, OTHER)
-        self._age(_deferring_card(old, deferred_criteria=["CI concludes success."]),  # malformed, superseded head
-                  _deferring_card(old, deferred_criteria=FORGE_CHECKS))
+        self._age(_deferring_card(old, head=OTHER, deferred_criteria=["CI concludes success."]),  # malformed, superseded head
+                  _deferring_card(old, head=OTHER, deferred_criteria=FORGE_CHECKS))
         _deferring_card(self.PR_CARD)  # the exact-head re-verification defers nothing
         res, gh, _ = self._merge([])
         self.assertTrue(res["merged"], res)
@@ -1206,7 +1227,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         from factonio.repos.land_evidence import bound_deferral
 
         unstamped = self.PR_CARD.split("- Expected")[0]
-        _deferring_card(unstamped, head_sha=OTHER, deferred_criteria=["x"])  # the run's head is proven superseded
+        _deferring_card(unstamped, head=OTHER, head_sha=OTHER, deferred_criteria=["x"])  # the run's head is proven superseded
         self.assertEqual(bound_deferral(REPO, {"pr_number": 21}, SHA), frozenset())
         for body, meta in ((self.PR_CARD, {"head_sha": OTHER}),  # the orchestrator stamp wins over the run
                            (unstamped, {}), (unstamped, {"head_sha": SHA.upper()}),
@@ -1221,10 +1242,10 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
     def test_a_local_branch_card_binds_only_at_the_landed_head_as_before(self):
         from factonio.repos.land_evidence import bound_deferral
 
-        _deferring_card(LOCAL_A.replace(SHA, OTHER), deferred_criteria=["malformed"])
-        _deferring_card(LOCAL_A.replace("feat/a", "feat/b"), deferred_criteria=FORGE_REVIEW)
+        _deferring_card(LOCAL_A.replace(SHA, OTHER), branch="feat/a", head=OTHER, deferred_criteria=["malformed"])
+        _deferring_card(LOCAL_A.replace("feat/a", "feat/b"), branch="feat/b", deferred_criteria=FORGE_REVIEW)
         self.assertEqual(bound_deferral(REPO, {"branch": "feat/a"}, SHA), frozenset())
-        _deferring_card(LOCAL_A, deferred_criteria=FORGE_CHECKS)
+        _deferring_card(LOCAL_A, branch="feat/a", deferred_criteria=FORGE_CHECKS)
         self.assertEqual(bound_deferral(REPO, {"branch": "feat/a"}, SHA.upper()), frozenset({"forge_checks"}))
         self.assertIsNone(bound_deferral(REPO, {"branch": "feat/a"}, OTHER))
 
@@ -1233,8 +1254,9 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         from factonio.repos.land_evidence import bound_deferral, land_store_refusal
 
         old_local = LOCAL_A.replace(SHA, OTHER)
-        _deferring_card(old_local, deferred_criteria=["forge_review"])  # malformed, at the older published head
+        _deferring_card(old_local, branch="feat/a", head=OTHER, deferred_criteria=["forge_review"])
         _publish_link(head=OTHER)
+        _deferring_card(self.PR_CARD)
         self.assertEqual(bound_deferral(REPO, {"pr_number": 21}, SHA), frozenset())
         self.assertIsNone(bound_deferral(REPO, {"pr_number": 21}, OTHER))  # at its own head it still binds
         res, gh, _ = self._merge([])
@@ -1244,7 +1266,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertIsNone(land_store_refusal(REPO, {"pr_number": 21}))  # store loss stays broad: the card counts
 
     def test_an_older_published_local_card_never_relaxes_a_current_requirement(self):
-        _deferring_card(LOCAL_A.replace(SHA, OTHER), deferred_criteria=[{"kind": "forge_checks", "criterion": "\x00"}])
+        _deferring_card(LOCAL_A.replace(SHA, OTHER), branch="feat/a", head=OTHER, deferred_criteria=[{"kind": "forge_checks", "criterion": "\x00"}])
         _publish_link(head=OTHER)
         _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)
         res, gh, _ = self._merge([])
@@ -1254,7 +1276,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertTrue(res["merged"], res)
 
     def test_a_malformed_published_local_card_at_the_landed_head_refuses_beside_a_pass(self):
-        _deferring_card(LOCAL_A, deferred_criteria=None)  # explicit null at the landed head
+        _deferring_card(LOCAL_A, branch="feat/a", deferred_criteria=None)  # explicit null at the landed head
         _publish_link()
         _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)  # a clean pass at the same head
         self._refused(*self._merge()[:2], "deferred_criteria is malformed")
@@ -1285,8 +1307,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         add_repo("https://gitlab.com/grp/svc", local_path=str(_local_git(self.home, "gl")), clone=False,
                  inspect_remote=False)
         mr = "- Repository: `grp/svc`\n- Pull Request: `grp/svc#3`\n"
-        _deferring_card(mr, kind="code")
-        _deferring_card(mr, deferred_criteria=FORGE_CHECKS)
+        _deferring_card(mr, repo="grp/svc", change=3, deferred_criteria=FORGE_CHECKS)
 
         def land(*jobs: tuple[str, str, bool]) -> tuple[dict[str, Any], Any]:
             checks = tuple(check_from_job({"name": n, "status": st, "allow_failure": opt}, SHA) for n, st, opt in jobs)
@@ -1331,7 +1352,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         seed_local_verification("local/dapp", "feat/d", sha, "main", workstream="t-def")
         base = _git(repo, "rev-parse", "refs/heads/main").strip()
         card = _deferring_card(f"- Repository: `local/dapp`\n- Local branch target: `feat/d` (base=`main`, head=`{sha}`)\n",
-                               deferred_criteria=FORGE_REVIEW)
+                               repo="local/dapp", branch="feat/d", head=sha, deferred_criteria=FORGE_REVIEW)
         with mock.patch("factonio.repos._run_gh", _NoGh()), _git_env():
             res = land_change("local-dapp", "feat/d", expected_head_sha=sha, delete_branch=False, workstream="t-def")
         self.assertEqual((res["merged"], res["refused"]), (False, True), res)
@@ -1344,7 +1365,9 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
             self.assertTrue(kb.archive_task(conn, card))
         with mock.patch("factonio.repos._run_gh", _NoGh()), _git_env():
             res = land_change("local-dapp", "feat/d", expected_head_sha=sha, delete_branch=False, workstream="t-def")
-        self.assertTrue(res["merged"], res)
+        self.assertEqual((res["merged"], res["refused"]), (False, True), res)
+        self.assertIn("forge_review", res["error"], "archiving a Card cannot remove its recorded deferral")
+        self.assertEqual(_git(repo, "rev-parse", "refs/heads/main").strip(), base)
 
 
 if __name__ == "__main__":

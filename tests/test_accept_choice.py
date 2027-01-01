@@ -12,7 +12,7 @@ from typing import Any
 from unittest import mock
 
 from factonio import ledger
-from tests._promise_world import Offer, Work, World, world
+from tests._promise_world import Offer, Work, World, nothing_is_asked, world
 
 WHY = "Known and harmless."
 PLACES: tuple[tuple[str, bool, bool], ...] = (("local", False, False), ("hosted, not published", True, False), ("hosted, published", True, True))
@@ -160,7 +160,7 @@ class TestItHoldsWhenThingsGoWrong(RejectedCase):
         w: World = self.enterContext(world())
         j = w.start()
         self.assertTrue(j.build()["ok"])
-        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("The process is gone.")):
+        with nothing_is_asked():
             j.review(code="reject")
         for _ in range(2):
             w.tick()

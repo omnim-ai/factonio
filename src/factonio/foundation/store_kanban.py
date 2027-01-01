@@ -6,6 +6,7 @@ paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment par
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -65,7 +66,6 @@ def current_board() -> str:
 
 def board_id(board: Optional[str] = None) -> str:
     """What a record says instead of the path of its board."""
-    import hashlib
     return hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
 
 
@@ -705,74 +705,6 @@ def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str
     return out
 
 
-def _card_rows(conn: sqlite3.Connection, where: list[str], params: list[Any]) -> list[dict[str, Any]]:
-    sql = f"SELECT {_CARD_COLUMNS} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at ASC, rowid ASC"
-    return [dict(r) for r in conn.execute(sql, params).fetchall()]
-
-
-def query_panel_tasks(
-    db_path: Path,
-    *,
-    assignee: str = WORKER_PROFILE,
-    workstream: Optional[str] = None,
-    panel_ids: Optional[list[str]] = None,
-    open_ro: Optional[RoOpener] = None,
-) -> tuple[list[dict[str, Any]], RunsByTask]:
-    """Read-only panel card rows plus their runs; ``([], {})`` when the DB is missing or unreadable."""
-    conn = (open_ro or open_kanban_ro)(db_path)
-    if conn is None:
-        return [], {}
-    # instr(), never LIKE: a panel id is matched literally, so `%` / `_` cannot widen the lookup.
-    where = ["assignee = ?", "instr(body, ?) > 0"]
-    params: list[Any] = [assignee, "Verification panel: `vp_"]
-    if workstream:
-        where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
-        params.append(workstream)
-    if panel_ids:
-        where.append("(" + " OR ".join("instr(body, ?) > 0" for _ in panel_ids) + ")")
-        params.extend(f"`{pid}`" for pid in panel_ids)
-    try:
-        with closing(conn):
-            tasks = _card_rows(conn, where, params)
-            if not tasks:
-                return [], {}
-            return tasks, load_runs_by_task(conn, [t["id"] for t in tasks])
-    except sqlite3.Error:
-        return [], {}
-
-
-def query_local_verify_cards(
-    db_path: Path,
-    *,
-    branch: str,
-    workstream: Optional[str] = None,
-    assignee: str = WORKER_PROFILE,
-    open_ro: Optional[RoOpener] = None,
-) -> tuple[str, list[dict[str, Any]], RunsByTask]:
-    """Non-archived cards stamped ``- Local branch target: `<branch>```, plus their runs (read-only).
-
-    Returns ``("ok", tasks, runs_by_task)``, ``("missing", [], {})`` when `kanban.db` is absent, or
-    ``("unreadable", [], {})`` when it cannot be opened or queried (``sqlite3.Error`` / ``OSError``, e.g. mode 000).
-    """
-    try:
-        conn = (open_ro or open_kanban_ro)(Path(db_path))
-    except (sqlite3.Error, OSError):
-        return "unreadable", [], {}
-    if conn is None:
-        return "missing", [], {}
-    where = ["assignee = ?", "status != 'archived'", "instr(body, ?) > 0"]
-    params: list[Any] = [assignee, f"- Local branch target: `{branch}` (base=`"]
-    if workstream:
-        where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
-        params.append(workstream)
-    try:
-        with closing(conn):
-            tasks = _card_rows(conn, where, params)
-            return "ok", tasks, (load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {})
-    except sqlite3.Error:
-        return "unreadable", [], {}
-
-
 BUILD_TITLE_MAX_LEN = 200
 _TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
@@ -972,18 +904,18 @@ RunAttribution = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optio
 
 
 def board_generation(db_path: PathLike) -> str:
-    """Identity of one board file generation: its resolved path and inode. A board moved, or replaced at the same
-    path by a new file (e.g. an atomic restore), is a new generation. Raises `OSError`."""
+    """Resolved path and inode: moving or replacing the board changes its generation. Raises `OSError`."""
     path = Path(db_path).resolve(strict=True)
     return json.dumps([str(path), os.stat(path).st_ino])
 
 
+def review_board_generation(board: Optional[str] = None) -> str:
+    path = resolve_kanban_db_path(board)
+    return hashlib.sha256(f"{path.stat().st_dev}:{board_generation(path)}".encode()).hexdigest()
+
+
 def query_run_attribution(db_path: PathLike, task_id: str, run_id: int, *, timeout: float = 0.1) -> RunAttribution:
-    """``(task, run, admission, generation)`` of one Card run in one read transaction, strictly read-only: the task's
-    ``id`` / ``assignee`` / ``workstream`` / ``skills`` / ``created_at``, the run's ``id`` / ``task_id`` / ``profile``
-    / ``started_at`` / ``ended_at``, the newest ``owner_admitted`` event (``id`` / ``created_at`` / ``payload``) for
-    exactly that Card and run (each ``None`` when absent) and the `board_generation` read. Raises `sqlite3.Error` /
-    `OSError` when the board is missing or unreadable, or was replaced while it was read."""
+    """Read task, run, newest matching owner admission and board generation in one read-only snapshot."""
     generation = board_generation(db_path)
     conn = open_kanban_ro(Path(db_path), timeout=timeout, strict=True)
     if conn is None:

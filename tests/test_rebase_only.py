@@ -149,12 +149,13 @@ def round_cards() -> list[dict[str, Any]]:
     return [card("t_b1", "build", 0), card("t_code", "code", 1, header=change), card("t_beh", "behavior", 2, header=change)]
 
 
-def record_round(head: str) -> None:
-    from factonio import trail
+def record_round(head: str, outcome: str = "pass", findings: list[dict[str, Any]] | None = None) -> None:
+    from tests._repo_fixtures import seed_review
 
-    trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b1", result="spawned",
-                       evidence={"pr_number": PR, "head_sha": head, "unit": "u1", "verify_code_task_id": "t_code",
-                                 "verify_behavior_task_id": "t_beh", "rigor": "standard"})
+    seed_review(WS, {"code": "t_code", "behavior": "t_beh"}, repository=REPO, change=PR, head=head,
+                unit="u1", build="t_b1", findings={"code": findings or []},
+                verdicts={"code": "reject" if outcome == "reject" else "pass",
+                          "behavior": "inconclusive" if outcome == "inconclusive" else "pass"})
 
 
 def retries() -> int:
@@ -746,7 +747,7 @@ class TestRebaseOnlyVerify(_Case):
         for name, (runs, recorded) in cases.items():
             with self.subTest(name), fixture(tasks=round_cards(), runs=runs) as fx:
                 if recorded:
-                    record_round(fx.head)
+                    record_round(fx.head, name, rejected if name == "reject" else [])
                 fx.move_base({"t.txt": "t\n"})
                 res = fx.call()
                 self.assertEqual((res["ok"], res["verdict_continuous"], res["reverify_required"]), (True, False, True), res)
@@ -756,6 +757,7 @@ class TestRebaseOnlyVerify(_Case):
         rejected = [{"rule": "r", "kind": "code", "severity": "blocking"}]
         with fixture({"a.txt": edit(LINES, l10="change 10")}, tasks=round_cards(),
                      runs=lambda h: {**verified(h), "t_code": [run("reject", rejected, head_sha=h)]}) as fx:
+            record_round(fx.head, "reject", rejected)
             fx.move_base({"a.txt": edit(LINES, l10="trunk 10")})
             with self.unpublished(fx):
                 for extra in ({}, {"resolutions": [{"id": "a" * 64, "choice": "base"}]}):

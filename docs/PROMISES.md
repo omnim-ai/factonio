@@ -69,7 +69,7 @@ stated exception that the ledger removes.
 | R6 | A pass counts only for the exact revision that was reviewed. The one opt-in exception is a rebase proven to be the same change |
 | R7 | Only the latest review of that piece of work counts. An older pass, or another Unit's pass, never stands in |
 | R8 | A missing, unfinished, unreadable or contradictory result is never a pass |
-| R9 | **Planned.** A result that arrives late never changes what was already decided or charged. *Until then: a late rejection can still use up a Retry.* |
+| R9 | A result that arrives late never changes what was already decided or charged. |
 | R10 | The original result stays visible after a rerun, or after you accept it |
 | R11 | Weakening a project's checks is detected and does not pass unnoticed |
 | R12 | A project's commands run only after you approve that exact set, and never alter your own checkout |
@@ -92,7 +92,7 @@ stated exception that the ledger removes.
 | | |
 |---|---|
 | R21 | Publishing sends exactly the verified commit, not whatever the branch has become |
-| R22 | A change lands only when its reviews, required reviewers, forge checks and forge reviews all allow it at that revision. *Until the ledger: a pull request that no review was ever asked for can still land.* |
+| R22 | A change lands only when its reviews, required reviewers, forge checks and forge reviews all allow it at that revision. A pull request that no review was ever asked for does not land. |
 | R23 | Accepting a rejected review never waives the project's checks, CI or the forge's own protections |
 | R24 | **Planned.** Creating a Card, publishing or landing takes effect at most once, even after a crash. If it is unclear, Factonio stops and asks. *Until then: creating a Card can still be repeated after an interruption.* |
 | R25 | "Published" or "merged" is reported only after reading it back from the forge |

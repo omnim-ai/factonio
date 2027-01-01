@@ -104,7 +104,7 @@ def _land(test: unittest.TestCase, home: Path, forge: str, *, seeded: Optional[H
         seeded(stack)
     if forge == "github":
         rc, res = stack.land()
-        test.assertEqual(rc, 0, res)
+        test.assertEqual(rc, 0 if verify else 1, res)
         return stack, res
     mrs = {5: _mr(5, "feat/parent", "main", stack.head, "opened"),
            7: _mr(7, "feat/child", "feat/parent", stack.fx.child_sha,
@@ -128,7 +128,7 @@ def _land(test: unittest.TestCase, home: Path, forge: str, *, seeded: Optional[H
             mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid, **_: mrs[iid]):
         rc, out, err = _cli(owner=True)("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                               "--workstream", WS, "--json")
-    test.assertEqual(rc, 0, (out, err))
+    test.assertEqual(rc, 0 if verify else 1, (out, err))
     return stack, json.loads(out)
 
 
@@ -367,12 +367,13 @@ class TestPublicationProof(_Case):
                 _stack, res = _land(self, home, "gitlab", child=child, seeded=lambda s: _child(s, "gitlab"))
                 self.assert_parent_only(res)
 
-    def test_proof_a_parent_not_verified_at_the_landed_head_lands_alone(self) -> None:
-        for forge, verify in (("github", False), ("github", "unpinned round"), ("gitlab", "legacy")):
-            with self.subTest(forge=forge, verify=verify), _world() as home:
-                _stack, res = _land(self, home, forge, verify=verify, seeded=lambda s, forge=forge: _child(s, forge))
+    def test_proof_a_parent_without_review_delivers_neither_change(self) -> None:
+        for forge in ("github", "gitlab"):
+            with self.subTest(forge=forge), _world() as home:
+                _, res = _land(self, home, forge, verify=False, seeded=lambda s, forge=forge: _child(s, forge))
                 self.assertIsNone(res.get("verified_head_sha"), res)
-                self.assert_parent_only(res)
+                self.assertIn("no review was recorded", res["error"])
+                self.assertEqual((res["merged"], res["refused"], _merged_rows(5), _merged_rows(7)), (False, True, [], []))
 
 
 if __name__ == "__main__":

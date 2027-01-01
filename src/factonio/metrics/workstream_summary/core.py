@@ -20,7 +20,7 @@ from ...foundation.vocabulary import (
     contains_holdout_reference,
     normalize_card_phase,
 )
-from ...verification.panel_parts.stamps import BEHAVIOR_ROLE, CODE_ROLE, panel_shortfall
+from ...verification.panel_parts.stamps import BEHAVIOR_ROLE, CODE_ROLE
 
 
 Card = Mapping[str, Any]
@@ -463,80 +463,6 @@ def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: Se
 
 
 PANEL_SEVERITY = {"reject": 3, "inconclusive": 2, "pending": 1, "pass": 0}
-SPAWN_LANE_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id",
-                    "verify_blackbox_task_id", "task_id")
-
-
-def _lane_bucket(verdict: Any) -> Optional[str]:
-    v = str(verdict if verdict is not None else "").strip().lower()
-    if not v:
-        return None
-    return "reject" if v in REJECT_VERDICTS else "pass" if v == "pass" else "inconclusive"
-
-
-def _bucket_lanes(lanes: Sequence[Card]) -> tuple[dict[str, list[Card]], bool]:
-    buckets: dict[str, list[Card]] = {"pass": [], "reject": [], "inconclusive": [], "pending": []}
-    incomplete = False
-    for lane in lanes:
-        bucket = _lane_bucket(lane.get("verdict"))
-        complete = lane.get("status") == "done" and bucket is not None
-        incomplete = incomplete or not complete
-        buckets[bucket if bucket is not None and (complete or bucket != "pass") else "pending"].append(lane)
-    return buckets, incomplete
-
-
-def _live_consensus(buckets: Mapping[str, list[Card]], incomplete: bool, lanes: Sequence[Card]) -> str:
-    if buckets["reject"]:
-        return "reject"
-    if buckets["inconclusive"]:
-        return "inconclusive"
-    if incomplete:
-        return "pending"
-    shortfall = panel_shortfall((norm_phase(lane), lane.get("panel_vendor")) for lane in lanes)
-    return "pass" if shortfall is None else "inconclusive"
-
-
-def _lane_id(lane: Any) -> Optional[str]:
-    if isinstance(lane, list):
-        lane = lane[0] if lane else None
-    elif isinstance(lane, Mapping):
-        lane = lane.get("task_id") if lane.get("task_id") is not None else lane.get("id")
-    return None if lane is None or lane == "" else str(lane)
-
-
-def _lane_ids(value: Any) -> list[str]:
-    return [i for i in (_lane_id(x) for x in value) if i] if isinstance(value, list) else []
-
-
-def _lane_count(value: Any) -> int:
-    return positive_int(value) or 0
-
-
-def _spawn_lanes(ev: Mapping[str, Any], ids: set[str]) -> int:
-    for lane in list_or_empty(ev.get("panel_lanes")):
-        if isinstance(lane, Mapping):
-            ids.update(str(lane[k]) for k in SPAWN_LANE_KEYS if lane.get(k))
-    ids.update(_lane_ids(ev.get("expected_lane_ids")) + _lane_ids(ev.get("lanes")))
-    return _lane_count(ev.get("expected_lane_count"))
-
-
-def _expected_lanes(spawn_rows: Sequence[Mapping[str, Any]], row: Optional[Mapping[str, Any]]
-                    ) -> tuple[set[str], int, Optional[set[str]]]:
-    ids: set[str] = set()
-    count = max((_spawn_lanes(d["evidence"], ids) for d in spawn_rows), default=0)
-    recorded: Optional[set[str]] = None
-    if row is not None:
-        ev = row["evidence"]
-        own = _lane_ids(ev.get("lanes")) + _lane_ids(ev.get("lane_fingerprint"))
-        recorded = set(own) or None
-        ids.update(own + _lane_ids(ev.get("expected_lane_ids")) + _lane_ids(ev.get("missing_lane_ids")))
-        count = max(count, _lane_count(ev.get("expected_lane_count")), _lane_count(ev.get("lane_count")))
-    return ids, max(count, len(ids)), recorded
-
-
-def _combined_consensus(live: str, recorded: Optional[str], stale: bool) -> str:
-    consensus = "pending" if live == "pass" and (not recorded or stale) else live
-    return recorded if recorded and PANEL_SEVERITY[recorded] > PANEL_SEVERITY[consensus] else consensus
 
 
 _ROLE_LABELS = {CODE_ROLE: "Code Check", BEHAVIOR_ROLE: "Behavior Check"}
@@ -561,52 +487,13 @@ def dissent_lead(buckets: Mapping[str, list[Card]]) -> Optional[str]:
     return f"{names(buckets[worst])} {worst} vs " + ", ".join(f"{names(buckets[b])} {b}" for b in others)
 
 
-def _panel_row(rows: Sequence[Mapping[str, Any]], panel_id: str) -> Optional[Mapping[str, Any]]:
-    return newest_row(d for d in rows if d["evidence"].get("panel_id") == panel_id)
-
-
-def _build_panel(panel_id: str, lanes: list[Card], consensus_rows: Sequence[Mapping[str, Any]],
-                 spawn_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    lanes = sorted(lanes, key=chrono_key)
-    buckets, incomplete = _bucket_lanes(lanes)
-    live = _live_consensus(buckets, incomplete, lanes)
-    row = _panel_row(consensus_rows, panel_id)
-    result = row.get("result") if row is not None else None
-    recorded = result if is_str_in(result, PANEL_SEVERITY) and result != "pending" else None
-    expected, count, recorded_ids = _expected_lanes(
-        [d for d in spawn_rows if str(d["evidence"].get("panel_id") or "") == panel_id], row)
-    live_ids = {str(lane.get("id")) for lane in lanes}
-    stale = recorded == "pass" and recorded_ids is not None and recorded_ids != live_ids
-    consensus = _combined_consensus(live, recorded, stale)
-    short = bool(expected - live_ids) or count > len(lanes)
-    decided = [b for b in ("pass", "reject", "inconclusive") if buckets[b]]
-    disagree = len(decided) > 1 or bool(row is not None and row["evidence"].get("has_disagreement"))
-    summary = row["evidence"].get("disagreement_summary") if row is not None else None
-    lead = (str(summary) if summary else dissent_lead(buckets)) if disagree else None
-    return {"id": panel_id, "consensus": "inconclusive" if short and consensus != "reject" else consensus,
-            "has_disagreement": disagree, "dissent_lead": lead, "expected_lanes": max(count, len(lanes)),
-            "decided_lanes": len(lanes) - len(buckets["pending"]),
-            "created_at": max((num_or_zero(lane.get("created_at")) for lane in lanes), default=0.0)}
-
-
 Panels = dict[str, dict[str, Any]]
 
 
 def compute_panels(cards: Sequence[Card], trail_rows: Optional[Sequence[Mapping[str, Any]]]) -> Panels:
-    """``{panel_id: {id, consensus, has_disagreement, dissent_lead, expected_lanes, decided_lanes, created_at}}``
-    newest panel first, from the panel lanes and the `trail.db` ``verify_panel_consensus`` / ``spawn_verify`` rows
-    (``expected_lanes``: the larger of the spawned and the present lanes; ``decided_lanes``: the lanes outside the
-    pending bucket, the ones consensus counts)."""
-    groups: dict[str, list[Card]] = {}
-    for card in cards:
-        if card.get("panel_id"):
-            groups.setdefault(str(card["panel_id"]), []).append(card)
-    rows = [d for d in trail_rows or () if isinstance(d, Mapping) and isinstance(d.get("evidence"), Mapping)]
-    consensus = [d for d in rows if d.get("decision") == "verify_panel_consensus" and not d.get("is_superseded")]
-    spawn = [d for d in rows if d.get("decision") == "spawn_verify"]
-    built = [_build_panel(pid, lanes, consensus, spawn) for pid, lanes in groups.items()]
-    built.sort(key=lambda p: (p["created_at"], p["id"]), reverse=True)
-    return {p["id"]: p for p in built}
+    """Newest first. The delivered roster and all votes were folded together in review_record."""
+    panels = {p["id"]: p for card in cards if (p := card.get("panel_result"))}
+    return dict(sorted(panels.items(), key=lambda item: (item[1]["created_at"], item[0]), reverse=True))
 
 
 # --- Local publish eligibility (desktop `publishEligibility`) -------------------------------------------------
@@ -644,21 +531,12 @@ def _is_local_lane(card: Card, repo: str, branch: str, sha: str) -> bool:
 
 
 def verified_base(card: Card, cards: Sequence[Card]) -> Optional[str]:
-    """The one base branch every local lane at ``card``'s exact publish target was verified against, else ``None``
-    (conflicting or unnamed: never guessed), as `verification.local_branch_verification_status` decides it."""
+    """The base of the current review at this exact target, including a rejection the owner accepted."""
     target = publish_target(card)
-    bases = {c["local_target"].get("base_branch") for c in cards if target is not None and _is_local_lane(c, *target)}
+    bases = {c["local_target"].get("base_branch") for c in cards
+             if target is not None and c.get("review_latest") and _is_local_lane(c, *target)}
     base = bases.pop() if len(bases) == 1 else None
     return base if isinstance(base, str) and base.strip() else None
-
-
-def _standard_verified(standard: Sequence[Card]) -> bool:
-    def passed(phase: str) -> bool:
-        return any(norm_phase(c) == phase and c.get("status") == "done" and verdict_tone(c.get("verdict")) == "pass"
-                   for c in standard)
-
-    clean = all(c.get("status") == "done" and verdict_tone(c.get("verdict")) == "pass" for c in standard)
-    return passed("verify-code") and passed("verify-behavior") and clean
 
 
 def _newer_build_on_branch(card: Card, repo: str, branch: str, cards: Sequence[Card]) -> bool:
@@ -679,14 +557,4 @@ def can_publish(card: Card, cards: Sequence[Card], panels: Panels) -> bool:
     target = publish_target(card)
     if target is not None and _newer_build_on_branch(card, target[0], target[1], cards):
         return False
-    lanes = [c for c in cards if target is not None and _is_local_lane(c, *target)]
-    if not lanes:
-        return False
-    standard = [c for c in lanes if not c.get("panel_id")]
-    if any(verdict_tone(c.get("verdict")) in ("reject", "warn") for c in standard):
-        return False
-    panel_ids = {str(c["panel_id"]) for c in lanes if c.get("panel_id")}
-    if panel_ids:
-        newest = next((p for pid, p in panels.items() if pid in panel_ids), None)
-        return newest is not None and newest["consensus"] == "pass"
-    return _standard_verified(standard)
+    return target is not None and any(c.get("review_passed") and _is_local_lane(c, *target) for c in cards)

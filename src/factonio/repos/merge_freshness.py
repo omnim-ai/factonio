@@ -8,23 +8,20 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
 from .. import ledger
-from ..foundation.validators import full_sha_or_none
 from ..ledger.builds import UnitBuilds, builds
-from ..trail import decision_seq, merge_only_rows, query_decisions_in_append_order
+from ..trail import decision_seq, merge_only_rows
 from ..verification.merge_only import Admission, FreshVerify, admissions, change_key, of_change, rigor_floor
-from ..verification.rounds import RoundSubject, RoundTarget, governing_round, subject_rounds
+from ..verification.rounds import ReviewTarget, RoundSubject, RoundTarget, governing_round, subject_rounds
 from .forge import repo_identity
-from .rebase_core import RebaseRequest, follow_updates
-from .rebase_provenance import recorded_updates
-from .round_scope import ROUND_DECISIONS, LandingRound, round_records
+from .rebase_updates import merged_heads
+from .round_scope import LandingRound, round_records
 
 
 def required_rigor(entry: Mapping[str, Any], change_id: int, workstream: str, unit: Optional[str], configured: str,
                    earlier: list[Admission]) -> str:
     """The `rigor_floor` of the Unit's next Verify of this Change; a round that cannot be read counts as high."""
     slug = str(entry["slug"])
-    rows = query_decisions_in_append_order(ROUND_DECISIONS, workstream=None)
-    records = round_records(rows, str(entry["repo"]), slug, change_id)
+    records, _ = round_records(str(entry["repo"]), slug, change_id)
     subject = RoundSubject(RoundTarget(slug, change_id, None), workstream, unit)
     governing = governing_round(records, subject)
     recorded = [governing.record] if governing.record is not None else subject_rounds(records, subject)[-1:]
@@ -32,26 +29,12 @@ def required_rigor(entry: Mapping[str, Any], change_id: int, workstream: str, un
     return rigor_floor(configured, last, [a for a in earlier if (a.workstream, a.unit) == (workstream, unit)])
 
 
-def _merged_heads(owed: Admission, entry: Mapping[str, Any]) -> set[str]:
-    """Every head recorded for the Change since ``owed``: what its merge-only Build or a later Build of the Unit
-    completed with, and the recorded base updates that continue one of them."""
-    history = builds(ledger.read(owed.workstream)).get(owed.unit, UnitBuilds()).attempts
-    ids = [a.card_id for a in history]
-    change_id = int(owed.change["change_id"])
-    start = ids.index(owed.source_card_id)
-    heads: set[str] = set()
-    for attempt in history[start:]:
-        card_id = attempt.card_id
-        report = attempt.report.data if attempt.report else {}
-        if report.get("change_id") not in (None, change_id) or attempt.start.data["repo"].lower() != owed.change["repo"]:
-            continue
-        head = owed.old_head_sha if card_id == owed.source_card_id else full_sha_or_none(report.get("head"))
-        if head is None:
-            continue
-        req = RebaseRequest(str(entry["repo"]), change_id, owed.workstream, card_id, head)
-        chain = follow_updates(head, recorded_updates(req, entry))[1]  # newest first
-        heads.update(chain[:chain.index(owed.old_head_sha)] if owed.old_head_sha in chain else chain)
-    return heads
+def stale_for_reuse(target: ReviewTarget, round_id: str) -> bool:
+    """An active review cannot be reused across a later merge-only admission."""
+    if target.change is None:
+        return False
+    merged = of_change(admissions(merge_only_rows()), change_key(target.repository, target.change))
+    return bool(merged) and (decision_seq(round_id) or 0) < merged[-1].seq
 
 
 def _owed(full_repo: str, change_id: int) -> tuple[Optional[Admission], Mapping[str, Any]]:
@@ -85,6 +68,7 @@ def fresh_verify_facts(full_repo: str, change_id: int, found: LandingRound) -> O
         return FreshVerify(
             owed, subject=None if found.subject is None else (found.subject.workstream, found.subject.unit),
             round_seq=None if row is None else decision_seq(str(row["id"])),
-            round_evidence={} if row is None else row["evidence"], merged_heads=frozenset(_merged_heads(owed, entry)))
+            round_evidence={} if row is None else row["evidence"], foreign_only=found.foreign_only,
+            merged_heads=frozenset(merged_heads(owed, entry, builds(ledger.read(owed.workstream)).get(owed.unit, UnitBuilds()).attempts)))
     except (ledger.LedgerUnavailable, sqlite3.Error, OSError) as exc:
         raise ValueError(f"the merge-only Build records cannot be read ({type(exc).__name__})") from None

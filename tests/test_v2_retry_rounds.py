@@ -30,6 +30,48 @@ def _states(mech: Optional[dict[str, Any]]) -> tuple[Any, list[Any]]:
     return (mech["state"], [r["state"] for r in mech["earlier_runs"]]) if mech else (None, [])
 
 
+class TestRetryQuestion(unittest.TestCase):
+    def test_rejection_countersign_and_retry_reason(self):
+        from factonio import ledger
+        from factonio.ledger.questions import Question
+        from factonio.projections import ledger as projection, workstreams as ws
+        from tests import _review
+        from tests.test_v2_workstreams import OPEN, _facts
+
+        cards = _verified_pr_unit()
+        cards[1].update(verdict="reject")
+        for lane in cards[1:]:
+            lane["review_passed"] = False
+        unconfirmed = _review.projected(_facts(cards))[0]
+        self.assertEqual((unconfirmed["status"], unconfirmed["needs_you_count"]), ("attention", 0))
+        view = _review.projected(_facts(cards, meta=OPEN))
+        detail = view[0]
+        unit = detail["units"][0]
+        self.assertEqual((unit["state"], unit["badge"], detail["status"], detail["needs_you_count"]),
+                         ("attention", "Rejected", "needs_you", 1))
+        sign = _review.choice(view)
+        self.assertTrue(sign["enabled"])
+        [q] = view[1]["questions"]
+        self.assertEqual((q["slug"], q["change_id"], q["card_id"], sign["pins"]["stream"]), ("acme-api", 7, "t_vc", "ws-a"))
+        data = _review.question("t_vc", "acme/api", "acme-api", 7, SHA)
+        self.assertEqual(sign["pins"]["digest"], data["digest"])
+        retry = [*(dict(c, review_latest=False, review_passed=False) for c in cards),
+                 _card("t_b2", "build", "running", T0 + 30, pr=_pr(), completed_at=None)]
+        # The earlier question is withdrawn, not synthesized from the current (unreviewed) Build.
+        asked = ledger.Event(1, q["id"], "ws-a", 1, "decision.asked", 1, q["at"], "system", None, None, data)
+        end = ledger.Event(2, "e_000000000002", "ws-a", 2, "decision.withdrawn", 1, q["at"], "system", asked.id,
+                           None, {"successor": "t_b2", "reason": "A repair started."})
+        cached = {"ws-a": ws.project_view(_facts(retry))}
+        with mock.patch.object(projection, "read_questions", return_value=[Question(asked, end)]), \
+                mock.patch.object(ledger, "delayed", return_value=[]):
+            projection.overlay_questions(cached, {"ws-a": None}, {})
+        view = cached["ws-a"]
+        detail, sign = view[0], _review.choice(view)
+        self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
+        self.assertEqual((detail["status"], detail["needs_you_count"]), ("in_progress", 0))
+        self.assertEqual(ws.retry_reason(3, None), "Retry 3 is running")
+
+
 class TestReceiptIdentity(unittest.TestCase):
     """Distinct executions are told apart by decision id and trail order, never by timestamp."""
 
@@ -99,23 +141,24 @@ class TestAttribution(unittest.TestCase):
 
 
 class TestGoverningChecks(unittest.TestCase):
-    """A replaced Card or an earlier Panel's lane never governs a verdict, a mark or a head; board order breaks a
-    same-second tie."""
+    """A replaced Card or an earlier Panel's lane never governs a verdict, a mark or a head; admission order breaks a
+    same-second tie even when the board disagrees."""
 
     def test_a_replaced_verdict_is_never_displayed_or_folded(self):
         base = _verified_pr_unit()[:2]
         for status, verdicts in (("running", {}), ("done", {})):
-            replacement = _card("t_vc2", "verify-code", status, T0 + 20, pr=_pr(), parents=["t_b1"])
+            base[1]["review_latest"] = False
+            replacement = _card("t_vc2", "verify-code", status, T0 + 20, pr=_pr(), parents=["t_b1"], review_seq=2)
             unit = _unit([*base, replacement], receipts=[_receipt(T0 + 50, decision="d1")])
             self.assertEqual(unit["rounds"][0]["verdicts"], verdicts)
             self.assertNotEqual(unit["retry_summary"]["rounds"], ["pass"])
 
-    def test_a_same_second_tie_is_broken_by_board_order(self):
+    def test_a_same_second_tie_is_broken_by_review_admission(self):
         b = _card("t_b1", "build", "done", T0, pr=_pr())
         for first, second in (("t_z", "t_a"), ("t_a", "t_z")):
             checks = [_card(first, "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject",
-                            seq=1),
-                      _card(second, "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="pass", seq=2)]
+                            seq=2, review_latest=False, review_seq=10),
+                      _card(second, "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="pass", seq=1, review_seq=11)]
             unit = _unit([b, *checks], receipts=[_receipt(T0 + 50, decision="d1")])
             superseded = {c["id"] for c in unit["rounds"][0]["cards"] if c["superseded"]}
             self.assertEqual((superseded, unit["rounds"][0]["verdicts"], unit["spine"][2]),
@@ -124,9 +167,12 @@ class TestGoverningChecks(unittest.TestCase):
     def test_an_earlier_rejected_panel_never_contaminates_the_active_one(self):
         b = _card("t_b1", "build", "done", T0, pr=_pr())
         old = _card("t_old", "verify-code", "done", T0 + 5, pr=_pr(head=OTHER_SHA), parents=["t_b1"],
-                    verdict="reject", panel_id="vp_old", vendor="openai", panel_vendor="openai")
+                    verdict="reject", panel_id="vp_old", vendor="openai", panel_vendor="openai",
+                    review_seq=0, review_latest=False)
         lanes = [_card(f"t_l{i}", phase, "done", T0 + 10 + i, pr=_pr(), parents=["t_b1"], verdict="pass",
-                       panel_id=PANEL, vendor=v, panel_vendor=v) for i, (phase, v) in enumerate((
+                       panel_id=PANEL, vendor=v, panel_vendor=v,
+                       panel_result=dict(id=PANEL, consensus="pass", expected_lanes=3, decided_lanes=3,
+                                         created_at=T0 + 10, has_disagreement=False, dissent_lead=None)) for i, (phase, v) in enumerate((
                            ("verify-code", "openai"), ("verify-code", "anthropic"), ("verify-behavior", "openai")))]
         consensus = {"id": "d_con", "decision": "verify_panel_consensus", "result": "pass", "is_superseded": False,
                      "ts": "2026-01-01T00:00:00+00:00", "evidence": {"panel_id": PANEL, "lanes": ["t_l0", "t_l1", "t_l2"]}}
@@ -390,8 +436,9 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 cards = [_card("t_b", "build", "done", T0, pr=_pr())]
                 for i in range(n):
                     cards.append(_card(f"t_c{i}", phase, "done", T0 + 10 + i, pr=_pr(), parents=["t_b"],
-                                       verdict=verdict))
-                cards.extend([_card("t_pass", phase, "done", T0 + n + 20, pr=_pr(), parents=["t_b"], verdict="pass"),
+                                       verdict=verdict, review_seq=i + 1, review_latest=False))
+                cards.extend([_card("t_pass", phase, "done", T0 + n + 20, pr=_pr(), parents=["t_b"], verdict="pass",
+                                    review_seq=n + 1, review_latest=False),
                               _card("t_next", "build", "ready", T0 + n + 30, pr=_pr())])
                 rows = [{"id": "d_cs0", "decision": "review_rejected", "actor": "owner",
                          "result": "accepted", "is_superseded": False,

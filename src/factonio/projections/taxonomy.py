@@ -45,6 +45,8 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("close_change", "Change closed", "gate", "key", ("close_pr",)),
     DecisionType("bootstrap_verify", "Bootstrap verify", "verification", "routine"),
     DecisionType("mechanical_verify", "Mechanical Verification", "verification", "key", ("deterministic_verify",)),
+    DecisionType("round.opened", "Review opened", "verification", "routine"),
+    DecisionType("check.reported", "Check reported", "verification", "key"),
     DecisionType("verify_panel", "Verification panel", "verification", "key"),
     DecisionType("verify_panel_consensus", "Panel consensus", "verification", "key"),
     DecisionType("evaluate_arena", "Arena evaluated", "verification", "key"),

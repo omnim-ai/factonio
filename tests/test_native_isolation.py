@@ -190,13 +190,12 @@ def _no_write_primitive() -> Iterator[None]:
 @dataclass(frozen=True)
 class _Admission:
     """One public request that creates Cards. ``decision`` is its Trail entry, written before the Cards commit when
-    ``joined``, else after the subscriptions. ``after_lost_commit`` is what the same request then says. ``by_steps``: an
+    ``joined``, else after the subscriptions. ``by_steps``: an
     action of the ledger creates the Card and subscribes in two steps, so that a crash between them can be made good."""
 
     act: Callable[[], dict[str, Any]]
     decision: str
     joined: bool = False
-    after_lost_commit: str = ""
     by_steps: bool = False
 
     def error(self) -> str:
@@ -263,8 +262,7 @@ def _verify_home(*, named: bool = False, **args: Any) -> Iterator[_Admission]:
         _register(home, specs=() if named else (WS,))
         _set_repo_field("acme-svc", specialist_reviewers=SPECIALISTS)
         yield _Admission(lambda: _call("factonio_spawn_verify", repo="acme/svc", workstream=WS, change_id=7,
-                                       head_sha="a" * 40, **args), "spawn_verify", joined=True,
-                         after_lost_commit="none of its Cards is on the board")
+                                       head_sha="a" * 40, **args), "spawn_verify", joined=True)
 
 
 ADMISSIONS: dict[str, tuple[Callable[[], Any], int]] = {  # each with the number of Cards it creates
@@ -353,11 +351,14 @@ class TestAdmission(unittest.TestCase):
                 arenas = {k: v for k, v in _run_tree().items() if "/arena/" in k}
                 self.assertEqual(arenas, {k: v for k, v in files.items() if "/arena/" in k},
                                  "the new directory is gone and the former manifest is back")
-            if admission.after_lost_commit:
-                self.assertIn(admission.after_lost_commit, admission.error())
-                self.assert_nothing_new(board, before)
-            else:
-                self.assert_admitted(admission, count)
+            self.assert_admitted(admission, count)
+            if admission.decision == "spawn_verify":
+                from factonio import ledger, trail
+                from factonio.verification.review_record import reviews
+
+                [review] = [r for rounds in reviews(ledger.read(WS)).values() for r in rounds]
+                rows = trail.query_decisions_in_append_order(("spawn_verify",), workstream=WS)
+                self.assertEqual(review.opened.data["round_id"], rows[-1]["id"])
 
     def test_admission_refused_trail_entry_undoes_only_the_write_it_joins(self) -> None:
         for admission, count in self.each():
@@ -507,18 +508,18 @@ class TestAdmissionHeldRound(unittest.TestCase):
             with board.watch(), self.no_behavior_card():
                 first = resume_suite._cli("resume", pause_suite.WS)
             self.assertEqual((first["ok"], first["paused"], first["resume_incomplete"]), (False, True, True), first)
-            [partial] = pause_suite._verify_cards()
+            self.assertEqual(pause_suite._verify_cards(), [], "neither half of the failed pair escaped")
             [hold] = pause_suite._open_holds()
-            self.assertEqual((partial["title"].split()[0], partial["status"]), ("[verify:code]", "todo"))
-            self.assertIn((hold,), _query("SELECT parent_id FROM task_links WHERE child_id = ?", partial["id"]))
+            self.assertEqual(pause_suite._status(hold), "blocked")
             self.assertEqual((board.at("write"), pause_suite._dispatch(2)), ([], []), "no outer write and nothing starts")
             self.assertEqual(pause_suite._status(ctx["queued"]), "todo")
             with board.watch():
                 second = resume_suite._cli("resume", pause_suite.WS)
             self.assertEqual((second["ok"], second["paused"]), (True, False), second)
-            self.assertEqual(pause_suite._status(partial["id"]), "archived", "replaced, never released as a round")
+            self.assertEqual(len(pause_suite._verify_cards()), 2, "only the new pair is present")
             self.assertEqual(resume_suite._lanes(), [("[verify:behavior]", "ready"), ("[verify:code]", "ready")])
-            self.assertEqual((board.at("write"), pause_suite._open_holds()), ([], []))
+            [write] = board.at("write")
+            self.assertEqual((write["board"], write["free"], pause_suite._open_holds()), (os.path.realpath(_db()), False, []))
 
 
 class TestAdmissionIntervention(unittest.TestCase):
@@ -846,6 +847,10 @@ class TestRoutingWake(unittest.TestCase):
                 self.host.inject_message.reset_mock()
                 limit._register(home, max_retries=1)
                 limit.at_limit()
+                from tests._repo_fixtures import seed_review
+                seed_review(limit.WS, {"code": "t_c2"}, repository=limit.REPO, change=7, head=limit.SHA2,
+                            unit="u1", build="t_b2", verdicts={"code": "reject"}, findings={"code": [{"rule": "r2", "kind": "code", "issue": "still"}]},
+                            mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
                 limit._seed([limit._define_card()], {})
                 with contextlib.closing(limit._db()) as conn, conn:
                     conn.execute("UPDATE tasks SET session_id=? WHERE id='t_def'", (self.DRIVER,))
@@ -1455,6 +1460,9 @@ class TestAuthorityConsent(unittest.TestCase):
         replies = {" ".join(call): forge(call).stdout for call in (["api", "graphql"], ["pr", "merge"], ["pr", "view"])}
         with isolated_hermes_home(stores=True) as home:
             ask_suite._register(home, checkout=False)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-consent", {"code": "t_c", "behavior": "t_v"}, repository=ask_suite.REPO, change=21,
+                        head=ask_suite.SHA, verdicts={"code": "pass", "behavior": "pass"})
             _install(home, config=config)
             return run_fresh(_DISCOVER + _CONSENT + body, home=home.parent, PIN_REPLIES=json.dumps(replies),
                              **{"HERMES_INTERACTIVE": "1", **env})

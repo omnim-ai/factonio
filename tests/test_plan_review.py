@@ -920,8 +920,8 @@ class TestCheckpoint(_Refusals):
                 "impl_card_id": build}))
             defect = {"rule": "r", "kind": "code", "severity": "non-blocking", "location": "a.py:1", "issue": "no bound",
                       "repro": "x", "attribution": "here", "fix": "y"}
-            _complete(lanes["verify_code_task_id"], "pass", head_sha=head, findings=[defect, defect])
-            _complete(lanes["verify_behavior_task_id"], "pass", head_sha=head, findings=[])
+            _complete(lanes["verify_code_task_id"], "pass", head_sha=head, findings=[defect, defect], check=True)
+            _complete(lanes["verify_behavior_task_id"], "pass", head_sha=head, findings=[], check=True)
             first, second = (f"{lanes['verify_code_task_id']}#{n}" for n in (1, 2))
             asked = {"unit": "ledger-copy", "retry_finding_ids": [first], "idempotency_key": "retry"}
             fx.policy("ask")

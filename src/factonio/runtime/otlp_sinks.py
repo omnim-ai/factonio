@@ -37,7 +37,7 @@ from ..config.config import get_repo, get_root_hermes_home_path, list_repos, rea
 from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, \
     table_columns, task_workstream
 from ..foundation.validators import is_local_only_entry
-from ..foundation.vocabulary import PLUGIN_ID, VERIFY_PHASES, WORKER_PROFILE
+from ..foundation.vocabulary import PLUGIN_ID, WORKER_PROFILE
 from .summary_hooks import CLEAN_EXIT_KINDS
 
 if TYPE_CHECKING:
@@ -438,24 +438,34 @@ def _block_event_run(event: Any) -> dict[str, Any]:
             "status": "blocked", "outcome": "blocked"}
 
 
-def card_facts(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> CardFacts:
+def card_facts(task: Mapping[str, Any], runs: list[dict[str, Any]], *,
+               checks: Mapping[tuple[str, str], tuple[Any, Any]] | None = None) -> CardFacts:
     """The metadata-only facts of one Factonio Card (never its title or body text)."""
     from ..metrics.otlp import CardFacts
-    from ..verification.panel import (
-        card_targets, classify_phase, explicit_verify_verdict, parse_json_dict, parse_unit_slug,
-    )
+    from ..ledger import read
+    from ..verification.panel import card_targets, classify_phase, parse_json_dict, parse_unit_slug
+    from ..verification.review_record import assigned_check
 
     card = dict(task)
-    phase = classify_phase(card)
-    pr, local = card_targets(card, runs)
-    target = pr or local or {}
+    stream, card_id = task_workstream(card), _text(card.get("id"))
     last = runs[-1] if runs else {}
-    head_sha = target.get("head_sha") or parse_json_dict(last.get("metadata")).get("head_sha")
+    assigned = checks.get((stream, card_id)) if checks is not None else assigned_check(read(stream), card_id) if stream else None
+    if assigned:
+        review, check = assigned
+        data = review.opened.data
+        phase, verdict = f"verify-{check.lane}", check.verdict
+        unit, head_sha, change = data["unit"], data["head"], data["pr_number"]
+        model = check.model
+    else:
+        phase, verdict = classify_phase(card), None
+        pr, local = card_targets(card, runs)
+        head_sha = (pr or local or {}).get("head_sha") or parse_json_dict(last.get("metadata")).get("head_sha")
+        change = pr.get("change_id") if pr else None
+        unit, model = parse_unit_slug(card.get("body")), card.get("model_override")
     return CardFacts(
-        card_id=_text(card.get("id")), workstream=task_workstream(card), phase=phase, status=_text(card.get("status")),
-        verdict=(explicit_verify_verdict(runs) or "") if phase in VERIFY_PHASES else "",
-        unit=parse_unit_slug(card.get("body")) or "", provider=_text(card.get("provider_override")),
-        model=_text(card.get("model_override")), change_id=target.get("change_id") if pr else None,
+        card_id=card_id, workstream=stream, phase=phase, status=_text(card.get("status")),
+        verdict=verdict or "", unit=unit or "", provider=_text(card.get("provider_override")),
+        model=_text(model), change_id=change,
         head_sha=head_sha, created_at=card.get("created_at"), started_at=card.get("started_at"),
         completed_at=card.get("completed_at"), last_run_ended_at=last.get("ended_at"),
         last_run_outcome=_text(last.get("outcome")),
@@ -575,8 +585,14 @@ def _read_kanban(workstream: Optional[str]) -> tuple[dict[str, list[CardFacts]],
         runs = load_runs_by_task(conn, [t["id"] for t in tasks])
     cards: dict[str, list[CardFacts]] = {}
     rows: dict[str, list[dict[str, Any]]] = {}
+    from .. import ledger
+    from ..verification.review_record import reviews
+    histories = {workstream: ledger.read(workstream)} if workstream else ledger.histories(("round.opened",))
+    checks = {(ws, c.card): (r, c) for ws, events in histories.items() for history in reviews(events).values()
+              for r in history for c in r.checks}
     for task in tasks:
-        cards.setdefault(task_workstream(task), []).append(card_facts(task, runs.get(task["id"], [])))
+        ws = task_workstream(task)
+        cards.setdefault(ws, []).append(card_facts(task, runs.get(task["id"], []), checks=checks))
     for task in sorted(tasks, key=lambda t: (t.get("created_at") or 0, t["id"]), reverse=True):
         rows.setdefault(task_workstream(task), []).append(task)
     return cards, rows

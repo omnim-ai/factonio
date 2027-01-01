@@ -65,11 +65,10 @@ def _opened(cards: list[dict[str, Any]], runs: Optional[dict[str, Any]] = None, 
     runs = _done_runs([c for c in cards if c["status"] in ("running", "done")]) if runs is None else runs
     spans = {k: [(r["started_at"], r["ended_at"]) for r in v] for k, v in runs.items()}
     builds = [c for c in cards if c["phase"] == "build"]
-    live = [c for c in cards if c["status"] != "archived"]
+    from tests._review import review_cards
+    projected, kw["retries"] = review_cards(cards, kw.get("retries"), runs)
+    live = [c for c in projected if c["status"] != "archived"]
     kw = {"repo_policies": {"acme/api": ("ask", "squash", "acme-api")}, "builds": builds, **kw}
-    if "retries" not in kw:
-        from tests._repo_fixtures import build_records
-        kw["retries"] = build_records(cards, runs)
     detail = ws.project_workstream(fx._facts(live, attempts=ws.card_attempts(live, spans), runs=runs, **kw))
     _schemas().WorkstreamDetailResponse.model_validate(detail)
     summary = ws.summary_of(detail, [])
@@ -497,8 +496,16 @@ class TestReviewers(unittest.TestCase):
         self.assertEqual((never["state"], never["label"], never["blocks"]), ("not_started", "Not started", True))
 
     def test_a_retry_apart_borrows_reviewers_from_its_own_unit_only_and_follows_a_later_linked_retry(self):
+        from factonio.verification.panel_parts.stamps import specialist_stamp_line
+
         cards, kw = _verified()
-        decided = _decided("blocked", [{**_reviewer("sec", "required", "reject"), "findings": ["old finding"]}])
+        # The built-ins passed. The required specialist's report is what charged the retry.
+        stamp = specialist_stamp_line("sec", "required", "e" * 64, "a" * 64)
+        cards.append(_card("t_sec", "verify-specialist", "done", T0 + 70, pr=_pr(), parents=["t_b1"],
+                           unit="u1", body=stamp, verdict="reject"))
+        kw["runs"] = _done_runs(cards)
+        kw["runs"]["t_sec"][0]["metadata"] = json.dumps({"verdict": "reject"})
+        decided = _decided("blocked", [{**_reviewer("sec", "required", "reject"), "findings": ["old finding"], "card_id": "t_sec"}])
         decided["review"]["round"]["ts"] = _iso(T0 + 70)
         kw.update(specialist_reviews={KEY: decided}, repo_policies={"acme/api": ("ask", "squash", "acme-api"),
                                                                     "acme/web": ("ask", "squash", "acme-web")})
@@ -636,11 +643,13 @@ class TestServedReads(sp._Home):
         from factonio.orchestrator import spawn_verification_pair
         from hermes_cli.kanban_db_connect import connect_closing
         from tests._env import write_spec
-        from tests._repo_fixtures import _complete
+        from tests._repo_fixtures import _complete, seed_build, seed_check
         from tests.test_verify_identity import _answer, _pull
 
         write_spec(sp.WS)
         lg._round(lg.POLICY)
+        seed_build(sp.WS, "t_b21", "u1", repository=lg.REPO, created=int(time.time()), seq=1,
+                   handoff={"pr_number": 21, "head_sha": lg.SHA})
         body = "- Unit: `u1`\n- Repository: `acme/sample` (`/r`)\n"
         with connect_closing(db_path=self.home / "kanban.db") as conn:
             conn.execute("UPDATE tasks SET body = ? WHERE id = 't_b21'", (body,))
@@ -668,6 +677,7 @@ class TestServedReads(sp._Home):
         time.sleep(1.1)
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", sp.WS, [
             {"id": "t_b2", "title": "[build] replacement", "status": "ready", "skill": "factonio:build", "offset": 1000, "body": body}])
+        seed_build(sp.WS, "t_b2", "u1", repository=lg.REPO, created=int(time.time()), seq=2)
         time.sleep(1.1)
         before = sides()
         self.assertEqual(len(before), 2)
@@ -676,6 +686,7 @@ class TestServedReads(sp._Home):
             with self.subTest(step):
                 if step == "completed":
                     for card in cards:
+                        seed_check(sp.WS, card, "reject", findings=[{"rule": "late finding"}])
                         _complete(card, "reject", repo=lg.REPO, pr_number=21, head_sha=lg.SHA, findings=["late finding"])
                 now = sides()
                 self.assertEqual({k: (_statuses(v), set(_states(v).values()) or {"not_started"}, _boxes(v)) for k, v in now.items()},
@@ -711,7 +722,7 @@ class TestServedReads(sp._Home):
                                            ("accepted and withdrawn after", (), (sign, withdraw), False), ("never", (), (), False)):
             with self.subTest(name):
                 self.setUp()
-                cards = lg._round(lg.POLICY, reviewed_base_branch="main")
+                cards = lg._round(lg.POLICY, reviewed_base_branch="main", builtins={"code": "pass", "behavior": "pass"})
                 lg._finish(cards["sdk"], "reject", "sdk", findings=["removed Client.close"])
                 lg._finish(cards["maint"], "pass", "maint")
                 accepted = False
@@ -840,7 +851,9 @@ class _Change(sr.Fx):
         self.cards = {r["id"]: r["card_id"] for r in (self.row["evidence"].get("specialists") or {"reviewers": ()})["reviewers"]}
 
     def finish_checks(self, code: str = "pass") -> None:
+        from tests._repo_fixtures import seed_check
         for lane, verdict in zip(LANES, (code, "pass"), strict=True):
+            seed_check(sr.WS, self.row["evidence"][lane], verdict, findings=[{"rule": "f"}] if verdict == "reject" else [])
             sr._complete(self.row["evidence"][lane], verdict, repo="acme/svc", pr_number=7, head_sha=self.head, findings=["f"] if verdict == "reject" else [])
 
     def review(self, sdk: str = "reject", wait: float = 1.1) -> dict[str, Any]:
@@ -1243,8 +1256,11 @@ class _Walk:
     def new_round(self, parent: str, receipt: str) -> None:
         round_id = f"d_r{next(self.ids)}"
         self.links.rounds[round_id] = parent  # type: ignore[index]
-        for phase in ("verify-code", "verify-behavior"):
-            self.links.started_on[self.add(phase, parent)["id"]] = receipt  # type: ignore[index]
+        lanes = {lane: self.add(f"verify-{lane}", parent) for lane in ("code", "behavior")}
+        for card in lanes.values():
+            self.links.started_on[card["id"]] = receipt  # type: ignore[index]
+        lanes["code"]["review_start"] = dict(cards={lane: c["id"] for lane, c in lanes.items()}, unit="u1", build=parent,
+                                            head=self.head, change=7, round_id=round_id)
         self.signed = False
         self.rounds.append({"id": round_id, "index": len(self.rounds) + 1, "ts": _iso(self.now), "build": parent,
                             "head_sha": self.head, "policy_revision": "e" * 64, "pr_number": 7, "rostered": True, "reviewers": [
@@ -1472,6 +1488,10 @@ class _Walk:
             history.append(replace(event, at=at))
         from tests._repo_fixtures import build_records
         charges: dict[str, Any] = {}
+        verdicts = {card["id"]: card["verdict"] for card in self.cards}
+        for card in self.cards:
+            if review := card.get("review_start"):
+                review["verdicts"] = {lane: verdicts[cid] for lane, cid in review["cards"].items()}
         records = build_records(self.cards, {}, charges=charges, records=RetryRecords(merge_only=frozenset(self.merge_only), reruns=self.reruns))
         for card in self.cards:
             if card["id"] in charges:
@@ -1601,6 +1621,21 @@ class TestEveryOrder(unittest.TestCase):
 
 
 class TestAssessments(rl._Case):
+    def assess(self, mode="feature", unit="u1", *, delivery=None):
+        rl._mode(mode)
+        if mode == "feature":
+            rl._seed([rl._define_card()], {})
+        # Two revisions of one PR fold into one row. Give this Unit two distinct Changes so
+        # the next, targetless Build must be shown separately, and check all three rows.
+        for n, change, head, findings in ((1, 6, rl.SHA1, rl.REVIEW),
+                                          (2, 7, rl.SHA2, [{"rule": "r2", "kind": "code", "issue": "still"}])):
+            build, check = f"t_b{n}", f"t_c{n}"
+            rl._seed([rl.card(build, "build", 2 * n - 2, unit=unit),
+                      dict(rl.card(check, "code", 2 * n - 1, unit=unit), parents=(build,))],
+                     {build: [rl.run(pr_number=change, repo=rl.REPO, head_sha=head, base_branch="main")],
+                      check: [rl.run("reject", findings, head_sha=head)]})
+        return str(self.build(unit)["retry_limit"]["assessment_task_id"])
+
     def test_a_reviewer_rerun_after_an_assessment_is_the_next_round_and_the_assessment_stays_where_it_was(self):
         from factonio.projections import memo
         from factonio.repos.registry import update_repo
@@ -1642,6 +1677,10 @@ class TestAssessments(rl._Case):
         api = self.api
         with self.home():
             card_id = self.assess()
+            # Even in the same board second, the assessment follows the review it assesses.
+            from factonio.foundation.vocabulary import parse_iso
+            opened = rl._events("round.opened")[-1]
+            rl.sql("UPDATE tasks SET created_at=? WHERE id=?", int(parse_iso(opened.at).timestamp()), card_id)
             rounds = api.unit()["sidebar"]["rounds"]
             self.assertEqual([(b["kind"], b["index"]) for b in rounds["boxes"]],
                              [("round", 1), ("round", 2), ("assessment", 2)])
@@ -1686,7 +1725,9 @@ class TestAssessments(rl._Case):
                     build = self.build()
                     rl._set(build["task_id"], "running", started=T0)
                     sides = shown()
-                    self.assertEqual(len(sides), 2)
+                    self.assertEqual(len(sides), 3)
+                    self.assertCountEqual([row["key"] for row in api.detail()["units"]],
+                                          [f"pr:{rl.REPO}#6", f"pr:{rl.REPO}#7", f"card:{build['task_id']}"])
                     for side in sides:
                         self.assertEqual((_statuses(side), side["stages"][0]["started_ms"]), (["running", "pending", "pending", "pending"], _ms(T0)))
 

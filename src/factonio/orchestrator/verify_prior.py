@@ -11,16 +11,15 @@ from typing import Any, Callable, Optional
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import (
-    REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_findings_ledger,
-    completed_verdict_lanes, non_code_recurrences, parse_prior_findings_stamp, parse_prior_sources_stamp,
-    prior_findings, prior_findings_stamp, prior_sources_stamp, recorded_findings, render_prior_findings,
+    REPRO_CONTRACT_STAMP, VERIFICATION_FIX, build_findings_ledger,
+    non_code_recurrences, prior_findings, recorded_findings, render_prior_findings,
     requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section,
     verdict_report_section,
 )
 from ..verification.review_correction import (
     REVIEW_CONTRACT_STAMP, render_review_history, requires_review_contract,
 )
-from .guards import finding_sources, linked_cards, restricted_scenario_names, unit_label
+from .guards import linked_cards, restricted_scenario_names, unit_label
 
 
 def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str]) -> dict[str, Any]:
@@ -38,10 +37,13 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
                          "assembled.")
     from ..ledger import read
     from ..ledger.builds import UnitBuilds, builds, review_inputs
-    groups = builds(read(workstream))
+    from ..verification.review_record import check_inputs, reviews
+    events = read(workstream)
+    groups = builds(events)
     group = groups.get(unit, UnitBuilds())
-    tasks = review_inputs(groups, tasks)
-    lanes = completed_verdict_lanes(tasks, runs, unit=unit) & set(VERIFY_LANES)
+    history = reviews(events)
+    tasks = check_inputs(history, groups, review_inputs(groups, tasks))
+    lanes = {c.lane for r in history.get(unit, ()) for c in r.checks if c.report}
     out: dict[str, Any] = {"code": None, "behavior": None, "builds": len(group.attempts), "history": {}}
     if lanes:
         cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
@@ -58,39 +60,22 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
 
 
 def lane_additions(inputs: dict[str, Any], lane: str) -> tuple[str, str]:
-    """``(header stamp lines, trailing sections)`` a ``lane`` Card adds: the Prior findings stamp, the source run and
-    head each listed id was read from and the section when the lane has earlier Verdicts, then its review history,
-    plus (Code Check) the ``repro_detail`` and review contract stamps and, on a repeat Build, the public-surface rule."""
+    """Render prior findings for the worker. The round records what the worker must address."""
     entries = inputs.get(lane)
-    stamp, sections = ("", "") if entries is None else (
-        prior_findings_stamp(entries) + prior_sources_stamp(finding_sources(entries)), render_prior_findings(entries))
+    sections = "" if entries is None else render_prior_findings(entries)
     sections += (inputs.get("history") or {}).get(lane, "")
-    stamp = (f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else "") + stamp
+    stamp = f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else ""
     if lane == "code" and inputs.get("builds", 0) > 1:
         sections += surface_rule_section(inputs["builds"])
     return stamp, sections
 
 
 def lane_body(inputs: dict[str, Any], lane: str, header_body: Callable[[str], str], tail: str) -> str:
-    """A ``lane`` Verify Card body: ``header_body(prior stamp line)`` + ``tail``, then the `## Verdict Report` and the
-    lane's additions (`lane_additions`); the stamp must parse back (`require_prior_stamp`)."""
     stamp, sections = lane_additions(inputs, lane)
     body = header_body(stamp) + tail + verdict_report_section(lane) + sections
-    require_prior_stamp(body, inputs, lane)
+    if requires_repro_detail(body) != (lane == "code") or requires_review_contract(body) != (lane == "code"):
+        raise ValueError("Generated Verification card body: incorrect report contract.")
     return body
-
-
-def require_prior_stamp(body: str, inputs: dict[str, Any], lane: str) -> None:
-    """A generated Card body must parse back to exactly the ids, kinds and severities it lists, each bound to its
-    source run and head, and a Code Check Card (only) to the ``repro_detail`` and review contracts, before any Card
-    exists."""
-    entries = inputs.get(lane)
-    expected = None if entries is None else {e["id"]: (e["kind"], e["severity"]) for e in entries}
-    sources = None if entries is None else parse_prior_sources_stamp(prior_sources_stamp(finding_sources(entries)))
-    if parse_prior_findings_stamp(body) != expected or requires_repro_detail(body) != (lane == "code") \
-            or requires_review_contract(body) != (lane == "code") \
-            or parse_prior_sources_stamp(body) != sources or set(sources or {}) != set(expected or {}):
-        raise ValueError("Generated Verification card body: the Prior findings stamp does not parse back.")
 
 
 def guard_recurrences(workstream: str, board: Optional[str], unit: Optional[str]) -> None:
@@ -100,6 +85,12 @@ def guard_recurrences(workstream: str, board: Optional[str], unit: Optional[str]
     status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
     if status == "unreadable":
         raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; recurring findings cannot be checked.")
+    from ..ledger import read
+    from ..ledger.builds import builds, review_inputs
+    from ..verification.review_record import check_inputs, reviews
+    events = read(workstream)
+    groups = builds(events)
+    tasks = check_inputs(reviews(events), groups, review_inputs(groups, tasks))
     tokens = non_code_recurrences(tasks, runs, unit=unit)
     if not tokens:
         return

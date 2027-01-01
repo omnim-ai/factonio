@@ -582,6 +582,13 @@ class TestMilestoneHooks(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _no_worker_env(), auto_policy_gate():
             (_register(home, "acme/sample") / ".git").rmdir()  # no readable checkout: the pinned formal_spec gate is skipped
             _seed_kanban_db(home / "kanban.db", time.time())
+            from tests._repo_fixtures import seed_review
+            for change in (12, 13):
+                round_id = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream="acme-sample-i3",
+                                              phase="verify", why="review", result="spawned",
+                                              evidence=dict(pr_number=change, head_sha=HEAD_SHA))["id"]
+                seed_review("acme-sample-i3", dict(code=f"c{change}", behavior=f"b{change}"), repository="acme/sample",
+                            round_id=round_id, change=change, unit=f"u{change}", head=HEAD_SHA, verdicts=dict(code="pass", behavior="pass"))
             tools = _tools()
             queued = FakeGh(_pr(), readback={"state": "OPEN", "mergedAt": None, "baseRefName": "main"})
             with mock.patch("factonio.repos._run_gh", queued):
@@ -1227,7 +1234,7 @@ LEGACY_REEXPORTS = {
     "arena.arena": ("list_arena_summaries",),
     "config.config": ("PLUGIN_ID", "WORKER_PROFILE", "get_root_hermes_home_path", "list_repos",
                "resolve_default_max_retries"),
-    "foundation.store_kanban": ("chunked_in_query", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
+    "foundation.store_kanban": ("chunked_in_query", "load_runs_by_task", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
     "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "mechanical_verify_from_trail",
               "merged_prs_from_trail", "governing_decisions_from_trail", "published_changes_from_trail",
               "query_decisions", "query_decisions_by_name", "read_gate_snapshots_for_targets", "read_live_check_progress",
@@ -1235,15 +1242,13 @@ LEGACY_REEXPORTS = {
               "summarize_trail", "workstream_modes_from_trail", "workstream_repos_from_trail"),
     "foundation.validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_workstream_dirname"),
     "verification.panel": ("BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts", "card_targets",
-                     "card_verdict", "classify_phase", "expected_panel_lane_ids", "extract_local_target",
-                     "load_panel_lanes", "load_runs_by_task", "local_branch_verification_status",
-                     "local_target_from_metadata", "panel_lane", "parse_arena_tag", "parse_panel_tag",
+                     "classify_phase", "extract_local_target", "local_target_from_metadata", "parse_arena_tag", "parse_panel_tag",
                      "parse_workstream_mode", "summarize_panel", "text_or_none", "valid_mechanical_checks_receipt"),
     "foundation.vocabulary": ("INCONCLUSIVE_VERDICTS", "REJECT_VERDICTS", "VERIFY_PHASES"),
 }
 LEGACY_PRIVATE = {
-    "_card_targets": "card_targets", "_card_verdict": "card_verdict", "_extract_local_target": "extract_local_target",
-    "_local_target_from_metadata": "local_target_from_metadata", "_panel_lane": "panel_lane",
+    "_card_targets": "card_targets", "_extract_local_target": "extract_local_target",
+    "_local_target_from_metadata": "local_target_from_metadata",
     "_text_or_none": "text_or_none", "_open_ro": "open_kanban_ro", "_table_columns": "table_columns",
     "_card_expected_head": "card_expected_head", "_REJECT_VERDICTS": "REJECT_VERDICTS",
     "_INCONCLUSIVE_VERDICTS": "INCONCLUSIVE_VERDICTS", "_VERIFY_PHASES": "VERIFY_PHASES",
@@ -1495,43 +1500,35 @@ class TestConfinedReportExists(unittest.TestCase):
 class TestVerificationSeams(unittest.TestCase):
     _SHA = "a" * 40
 
-    def test_open_kanban_ro_patch_reaches_both_loaders(self):
-        from factonio.verification import panel as verification
+    def test_panel_and_local_review_need_no_board(self):
+        from factonio.orchestrator import evaluate_verification_panel
+        from factonio.repos.round_scope import round_records
+        from tests._repo_fixtures import _register, seed_panel
 
         with isolated_hermes_home() as home:
-            db = _minimal_kanban(home / "kanban.db")
-            with mock.patch("factonio.verification.panel.open_kanban_ro", return_value=None) as opener:
-                self.assertEqual(verification.load_panel_lanes(db), {})
-                status = verification.local_branch_verification_status(
-                    db, repo="o/r", branch="b", head_sha=self._SHA)
-            self.assertEqual(opener.call_count, 2)
-            self.assertIn("kanban.db not found", status["reason"])
-            with mock.patch("factonio.verification.panel.open_kanban_ro", side_effect=lambda p: _broken()):
-                status = verification.local_branch_verification_status(
-                    db, repo="o/r", branch="b", head_sha=self._SHA)
-                self.assertEqual(verification.load_panel_lanes(db), {})
-            self.assertIn("kanban.db unreadable", status["reason"])
+            _register(home)
+            rid = seed_panel("t", {"anthropic": "c", "openai": "d"}, "b", panel_id="vp_x", repository="acme/svc",
+                             branch="feature", head=self._SHA, verdicts=dict.fromkeys("cdb", "pass"))
+            with mock.patch("factonio.foundation.store_kanban.open_kanban_ro", side_effect=OSError) as opener:
+                self.assertTrue(round_records("acme/svc", "acme-svc", None)[1][rid].passed)
+                self.assertTrue(evaluate_verification_panel(panel_id="vp_x", record_trail=False)["merge_allowed"])
+            opener.assert_not_called()
 
-    def test_query_decisions_patch_reaches_roster_lookup(self):
-        from factonio.verification import panel as verification
+    def test_unavailable_records_stop_roster_lookup(self):
+        from factonio import ledger
+        from factonio.orchestrator import evaluate_verification_panel
 
-        rows = [{"decision": "spawn_verify", "evidence": {"panel_id": "vp_x", "panel_lanes": [
-            {"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"}]}}]
-        with mock.patch("factonio.verification.panel.query_decisions", return_value=rows) as q:
-            self.assertEqual(verification.expected_panel_lane_ids("vp_x", [{"workstream": "t"}]), ["d1", "b1"])
-        self.assertEqual(q.call_args.kwargs["workstream"], "t")
-        for exc in (sqlite3.OperationalError("x"), OSError("x"), ValueError("x")):
-            with mock.patch("factonio.verification.panel.query_decisions", side_effect=exc):
-                self.assertIsNone(verification.expected_panel_lane_ids("vp_x", []))
+        with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("unreadable")) as read:
+            with self.assertRaisesRegex(ledger.LedgerUnavailable, "unreadable"):
+                evaluate_verification_panel(panel_id="vp_x", workstream="t")
+        read.assert_called_once_with("round.opened")
 
     def test_loader_reexports_are_the_store_objects(self):
         from factonio.foundation import store_kanban
-        from factonio import trail
-        from factonio.verification import panel as verification
+        from factonio import metrics, trail
 
-        self.assertIs(verification.load_runs_by_task, store_kanban.load_runs_by_task)
-        self.assertIs(verification.open_kanban_ro, store_kanban.open_kanban_ro)
-        self.assertIs(verification.query_decisions, trail.query_decisions)
+        self.assertIs(metrics._open_ro, store_kanban.open_kanban_ro)
+        self.assertIs(metrics.query_decisions, trail.query_decisions)
         self.assertIs(trail.query_decisions_safe, trail.decisions.query_decisions_safe)
         self.assertNotIn("query_decisions_safe", trail.__all__)
 
@@ -1822,21 +1819,18 @@ class TestCardVendorField(unittest.TestCase):
         ("", "", None),
     )
 
-    def test_card_vendor_prefers_panel_stamp_else_infers_and_fails_closed(self):
+    def test_unassigned_cards_infer_vendor_and_fail_closed(self):
         from factonio.metrics import cards
 
         for provider, model, want in self.INFERRED:
             with self.subTest(provider=provider, model=model):
-                row = {"provider_override": provider, "model_override": model}
-                self.assertEqual(cards._card_vendor(row, None), want)
-                self.assertEqual(cards._card_vendor(row, "  "), want)
-        claude = {"provider_override": "anthropic", "model_override": "claude-opus-4-5"}
-        self.assertEqual(cards._card_vendor(claude, " openai "), "openai")
-        for tainted in ("holdout", "my-holdout-vendor"):
-            with self.subTest(tainted=tainted):
-                self.assertIsNone(cards._card_vendor(claude, tainted))
-        with mock.patch.object(cards, "infer_model_vendor", return_value="holdout"):
-            self.assertIsNone(cards._card_vendor(claude, None))
+                self.assertEqual(cards._barrier_str(cards.infer_model_vendor(provider, model)), want)
+        with isolated_hermes_home(stores=True) as home:
+            self._seed(home / "kanban.db", time.time())
+            for tainted in ("holdout", "my-holdout-vendor"):
+                with mock.patch.object(cards, "infer_model_vendor", return_value=tainted):
+                    rows = cards.thread_cards(home / "kanban.db", workstream="ws-v")["cards"]
+                    self.assertEqual([row["vendor"] for row in rows], [None] * 6)
 
     def _seed(self, db: Path, now: float) -> None:
         from tests.test_watchdog_metrics_api import _kanban_conn
@@ -1864,8 +1858,9 @@ class TestCardVendorField(unittest.TestCase):
         want = {
             "t_std": ("google", None, "vertex", "gemini-2.5-pro"),
             "t_router": ("openai", None, "openrouter", "openai/gpt-5"),
-            "t_lane": ("openai", "openai", "anthropic", "claude-opus-4-5"),
-            "t_taint": (None, "holdout", "anthropic", "claude-opus-4-5"),
+            # Neither a plausible nor a tainted stamp creates a panel assignment.
+            "t_lane": ("anthropic", None, "anthropic", "claude-opus-4-5"),
+            "t_taint": ("anthropic", None, "anthropic", "claude-opus-4-5"),
             "t_unknown": (None, None, None, None),
             "t_build": ("anthropic", None, "bedrock", "us.anthropic.claude-3-7-sonnet"),
         }

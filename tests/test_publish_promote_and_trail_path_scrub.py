@@ -59,12 +59,9 @@ def _register(home: Path) -> None:
 
 
 def _stamp(skill: str) -> str:
-    return (
-        f"## Factonio {skill} Card\n"
-        f"- Repository: `{REPO}`\n"
-        f"- Local branch target: `{BRANCH}` (base=`main`, head=`{SHA}`)\n"
-        "- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n"
-    )
+    return (f"## Factonio {skill} Card\n- Repository: `{REPO}`\n"
+            f"- Local branch target: `{BRANCH}` (base=`main`, head=`{SHA}`)\n"
+            "- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n")
 
 
 def _insert_verified_local_unit(db_path: Path) -> None:
@@ -97,6 +94,10 @@ def _insert_verified_local_unit(db_path: Path) -> None:
         for child in ("t_pub_code", "t_pub_beh"):
             conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_pub_build', ?)", (child,))
         conn.commit()
+    from tests._repo_fixtures import record_board, seed_review
+    record_board(db_path, WS, REPO)
+    seed_review(WS, {"code": "t_pub_code", "behavior": "t_pub_beh"}, repository=REPO, head=SHA,
+                branch=BRANCH, build="t_pub_build", verdicts={"code": "pass", "behavior": "pass"})
 
 
 def _publish_row(head_sha: str) -> None:

@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT
-from tests._repo_fixtures import _register, definition, seed_plan
+from tests._repo_fixtures import _register, build_records, definition, record_board, seed_plan
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -188,16 +188,27 @@ class TestQueueReasons(unittest.TestCase):
                                                                             "on": []}))
 
     def test_a_retry_whose_build_passed_without_a_verify_in_its_round(self):
+        from factonio.metrics.card_scope import include_checks
+
+        # Open both reviews on Build 1. Only the first Code Check reports after Build 2 starts.
         cards = [_card("t_b1", "build", "done", T0, unit="core", pr=_pr(1)),
-                 _card("t_v1", "verify-code", "done", T0 + 5, pr=_pr(1), parents=["t_b1"], verdict="reject"),
-                 _card("t_v2", "verify-behavior", "done", T0 + 6, pr=_pr(1), parents=["t_b1"], verdict="pass"),
+                 _card("t_late", "verify-code", "done", T0 + 1, unit="core", parents=["t_b1"]),
+                 _card("t_v1", "verify-code", "done", T0 + 5, unit="core", parents=["t_b1"]),
+                 _card("t_v2", "verify-behavior", "done", T0 + 6, unit="core", parents=["t_b1"]),
                  _card("t_b2", "build", "done", T0 + 10, unit="core", pr=_pr(1), parents=["t_v1"]),
-                 _card("t_late", "verify-code", "done", T0 + 11, pr=_pr(1), parents=["t_b1"], verdict="reject"),
                  _card("t_o", "build", "running", T0 + 12, unit="cli", pr=_pr(2))]
-        unit = _units(_detail(cards))["t_b1"]
+        runs = {cid: [{"metadata": {"pr_number": 1, "head_sha": HEAD}}] for cid in ("t_b1", "t_b2")}
+        runs.update({"t_late": [{"metadata": {"verdict": "reject"}, "ended_at": T0 + 11}],
+                     "t_v1": [{"metadata": {"verdict": "reject"}}], "t_v2": [{"metadata": {"verdict": "pass"}}]})
+        before = [dict(c) for c in cards]
+        include_checks(build_records(before, runs), before, ["ws-a"])
+        late = next(c for c in before if c["id"] == "t_late")
+        self.assertEqual((late["late"], late["verdict"], late["review_latest"]), (True, "reject", False))
+        unit = _units(_detail(before))["t_b1"]
         self.assertEqual((unit["badge"], unit["queue_reason"]),
                          ("Queued", {"kind": "verify_not_started", "sentence": VERIFY, "on": []}))
-        cards.append(_card("t_v3", "verify-code", "todo", T0 + 13, pr=_pr(1), parents=["t_b2"]))
+        cards.append(_card("t_v3", "verify-code", "todo", T0 + 13, unit="core", parents=["t_b2"]))
+        include_checks(build_records(cards, runs), cards, ["ws-a"])
         self.assertEqual(_units(_detail(cards))["t_b1"]["queue_reason"],  # any Verify Card counts, not yet running
                          {"kind": "unknown", "sentence": UNKNOWN, "on": []})
 
@@ -420,13 +431,19 @@ class TestRoutes(unittest.TestCase):
                 self.assertEqual(on, [k for k in served if k in on])
 
     def test_a_same_second_current_card_follows_insertion_order_not_ids(self):
+        from tests.test_watchdog_metrics_api import _review_time
+
         for build, verify in (("t_zzzz", "t_aaaa"), ("t_aaaa", "t_zzzz")):
-            with self.subTest(build=build, verify=verify), _home() as home:
+            with self.subTest(build=build, verify=verify), _home() as home, mock.patch("time.time", return_value=T0 + 1000):
                 _fixtures()[1]._insert_cards(home / "kanban.db", "ws-q", [
                     _build("t_up", "up", "running", 0, repo="acme/api", pr_number=2),
                     _build(build, "child", "done", 5, repo="acme/api", pr_number=1),  # inserted first, same second
                     {"id": verify, "title": "[verify:code] acme/api#1", "status": "todo",
                      "skill": "factonio:verify-code", "offset": 5}], links=[(build, verify), ("t_up", verify)])
+                with _review_time(T0 + 5):
+                    record_board(home / "kanban.db", "ws-q", starts={verify: dict(
+                        cards={"code": verify}, unit="child", build=build, change=1, head=HEAD,
+                        mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})})
                 summary, detail = _both(_client()[1], "ws-q")
                 _agree(self, summary, detail)
                 self.assertEqual({u["key"]: u["queue_reason"] for u in detail["units"]},
@@ -593,6 +610,9 @@ class TestStackParent(unittest.TestCase):
             self._pair(home)
             self._seed(home, [{"id": "t_fix", "title": "[verify:code] acme/api#700", "status": "todo",
                                "skill": "factonio:verify-code", "offset": 2}], links=[("t_kid", "t_fix"), ("t_par", "t_fix")])
+            record_board(home / "kanban.db", "ws-s", starts={"t_fix": dict(
+                cards={"code": "t_fix"}, unit="kid", build="t_kid", change=700, head=HEAD,
+                mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})})
             self._observe(568)
             self.assertEqual(self._reason(_client()[1]), {"kind": "upstream_unit", "sentence": ONE,
                                                           "on": ["pr:acme/api#568"], "parent": None})

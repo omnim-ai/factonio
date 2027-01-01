@@ -27,16 +27,15 @@ from ..metrics.card_scope import read_retry_records
 from ..projections.intervention_reads import current_block
 from ..repos.delivery_target import live_repair_head
 from ..repos.publish_remote import git_read
-from ..trail import query_decisions_in_append_order
 from ..verification import retry_assessment as rules
 from ..verification.decision_host import terms_digest
 from ..verification.merge_only import repair_cards
 from ..verification.promise_wait import RetryFacts, awaits_reply, retry_terms
 from ..verification.panel import parse_unit_slug
-from ..verification.review_correction import BASE_DECISIONS, ReviewTarget, RetryRoute, assessment_stamps
+from ..verification.review_correction import ReviewTarget, RetryRoute, assessment_stamps
 from .build import spawn_build_locked
 from .common import facade
-from .finding_retry import finding_facts
+from .finding_retry import base_records, finding_facts
 from .guards import AutomaticStart, PRIVATE_PROMISE, public_promise, StoreUnreadable, mechanical_receipts, resolved_mode
 from .plan_checkpoint import PlanApprovalRequired
 from .retry_limit import spawn_amendment_locked, unit_retry_entry
@@ -89,7 +88,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
         raise StoreUnreadable("Cannot read the Workstream mode.")
     facts = finding_facts(stream, None, repo, unit, tasks, runs)
     checked = RetryFacts(repo, stream, unit, repair_cards(facts.tasks, records.merge_only), runs, facts.rounds,
-                         mechanical_receipts(stream), query_decisions_in_append_order(BASE_DECISIONS, workstream=None),
+                         mechanical_receipts(stream), base_records(),
                          mode, (entry or {}).get("retries", 0), limit, spec)
     try:
         proof = retry_terms(checked, card, meta["outcome"])
@@ -181,7 +180,10 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
                 token = record.submission.data["documents"]["spec.md"]
                 recorded_document(stream, "spec.md", token)
             from ..ledger.builds import builds, review_inputs
-            data = _assessment(repo, stream, unit, review_inputs(builds(events), tasks), runs, token, local, known_head)
+            from ..verification.review_record import check_inputs, reviews
+            attempts = builds(events)
+            joined = check_inputs(reviews(events), attempts, review_inputs(attempts, tasks))
+            data = _assessment(repo, stream, unit, joined, runs, token, local, known_head)
             # Even an identical Specification can answer a different plan request.
             data["submission"] = record.submission.id if record.submission else None
         return dict(data, slug=repo["slug"], repository=stamped, settings=settings, request=token, board=board)

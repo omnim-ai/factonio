@@ -101,6 +101,20 @@ def governing_plan(events: Sequence[Event]) -> PlanRecord:
     return PlanRecord(origin, request, card_id, submission, adoption, returned, decisions)
 
 
+def plan_in_force(events: Sequence[Event]) -> PlanRecord:
+    """The plan that holds now. One that was asked for, or waits for the owner, does not replace it before it is adopted."""
+    plan = governing_plan(events)
+    if plan.adoption or plan.direct:
+        return plan
+    by_id = {e.id: e for e in events}
+    for i in reversed(range(len(events))):
+        if events[i].type == "plan.adopted" or _direct_request(events[i], by_id):
+            older = governing_plan(events[:i + 1])
+            if older.adoption or older.direct:
+                return older
+    return plan
+
+
 def adopt_waiting(submission_id: str) -> Callable[[list[Event]], list[New]]:
     """Under today's automatic policy, release only the submission we saw, once."""
     def build(events: list[Event]) -> list[New]:

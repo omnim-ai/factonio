@@ -91,14 +91,6 @@ def _git(repo: Any, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
 
-def _spawn_row(ctx: dict[str, Any], **evidence: Any) -> None:
-    from factonio import trail
-
-    trail.record_transition("spawn_verify", workstream=WS, repo_slug=ctx["entry"]["slug"], phase="verify",
-                            why="round", result="spawned", evidence={"branch": "feat", "head_sha": ctx["head"],
-                                                                     **evidence})
-
-
 def _done(*cards: str) -> None:
     from hermes_cli import kanban_db as kb
 
@@ -420,9 +412,7 @@ class TestTargetsFromStructuredFacts(unittest.TestCase):
                                                                      "`acme/svc#42`\n")
                 kb.claim_task(conn, build)
             _cli("pause", WS)
-            with _board() as conn:
-                kb.complete_task(conn, build, result="ok", summary="ok", force=True,
-                                 metadata={"repo": entry["repo"], "branch": "feat", "base_branch": "main"})
+            _finish_build(build, entry, "feat", head)
             res = _cli("resume", WS)
             self.assertEqual((res["rc"], res["ok"]), (0, True), res)
             [row] = _rows("spawn_verify")
@@ -478,16 +468,17 @@ class TestEveryVerifyCardIsInvalidated(unittest.TestCase):
 
 
 class TestRoundAccounting(unittest.TestCase):
-    """Finding 22: completed rounds are read from canonical and legacy evidence, a malformed roster never counts,
-    and a partial round's finished lane is retired so no lane keeps two unarchived Cards."""
+    """Only a complete recorded round counts. Retire both lanes when replacing a partial round."""
 
-    def test_a_completed_legacy_round_is_not_rerun(self):
+    def test_a_completed_recorded_round_is_not_rerun(self):
         with _paused() as ctx:
             with _board() as conn:
                 code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
                 behavior = _create(conn, "[verify:behavior] feat", skill="factonio:verify-behavior")
+            from tests._repo_fixtures import seed_review
+            seed_review(WS, {"code": code, "behavior": behavior}, repository=ctx["entry"]["repo"],
+                        head=ctx["head"], branch="feat", build=ctx["build"], verdicts={"code": "pass", "behavior": "pass"})
             _done(code, behavior)
-            _spawn_row(ctx, verify_diff_task_id=code, verify_blackbox_task_id=behavior)
             res = _cli("resume", WS)
             self.assertEqual((res["ok"], res["started"]), (True, []), res)
             self.assertEqual(_lanes(), [("[verify:behavior]", "done"), ("[verify:code]", "done")])
@@ -497,8 +488,10 @@ class TestRoundAccounting(unittest.TestCase):
             with _board() as conn:
                 code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
                 behavior = _create(conn, "[verify:behavior] feat", skill="factonio:verify-behavior")
+            from tests._repo_fixtures import seed_review
+            seed_review(WS, {"code": code, "behavior": behavior}, repository=ctx["entry"]["repo"],
+                        head=ctx["head"], branch="feat", build=ctx["build"], verdicts={"code": "pass"})
             _done(code)
-            _spawn_row(ctx, verify_code_task_id=code, verify_behavior_task_id=behavior)
             res = _cli("resume", WS)
             self.assertTrue(res["ok"], res)
             self.assertEqual((_status(code), _status(behavior)), ("archived", "archived"))
@@ -506,10 +499,12 @@ class TestRoundAccounting(unittest.TestCase):
 
     def test_a_malformed_high_rigor_roster_never_counts_as_completed(self):
         with _paused() as ctx:
-            with _board() as conn:
-                code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
-            _done(code)
-            _spawn_row(ctx, rigor="high", panel_lanes=[], verify_code_task_id=code, verify_behavior_task_id=code)
+            from factonio.ledger import LedgerUnavailable
+            from tests._repo_fixtures import seed_review
+
+            with self.assertRaisesRegex(LedgerUnavailable, "panel"):
+                seed_review(WS, {"code": "t_duplicate", "behavior": "t_duplicate"}, repository=ctx["entry"]["repo"],
+                            head=ctx["head"], branch="feat", build=ctx["build"], rigor="high", panel_lanes=[])
             res = _cli("resume", WS)
             self.assertTrue(res["ok"], res)
             self.assertEqual(_lanes(), [("[verify:behavior]", "ready"), ("[verify:code]", "ready")])
@@ -576,6 +571,9 @@ class TestFinalPlanUnknown(unittest.TestCase):
                 for card in (build, late):
                     assert kb.claim_task(conn, card)
                 queued = _create(conn, "[define] queued", skill="factonio:define")
+                seq, created = conn.execute("SELECT rowid, created_at FROM tasks WHERE id=?", (late,)).fetchone()
+            from tests._repo_fixtures import seed_build
+            seed_build(WS, late, "second", repository=entry["repo"], created=created, seq=seq)
             A.pause_workstream(WS)
             _finish_build(build, entry, "feat", head)
             real = R._start
@@ -630,7 +628,7 @@ class TestOneIncompleteResult(unittest.TestCase):
                              (1, True, True, "state_unknown"))
             self.assertIn("The behavior Card for build", res["error"])
             self.assertIn("kanban.db locked", res["error"])
-            self.assertEqual([c["phase"] for c in res["started"]], ["verify-code"])
+            self.assertEqual((res["started"], _verify_cards()), ([], []), "a failed pair rolls back together")
 
     def test_an_archive_failure_after_the_row_is_an_incomplete_result(self):
         from hermes_cli import kanban_db as kb

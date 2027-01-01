@@ -486,6 +486,9 @@ def _complete(card_id: str, meta: dict[str, Any], status: str = "done") -> None:
             if owed and "corrections" not in meta:
                 meta = dict(meta, corrections=_corrects(*owed))
             record_build(card_id, meta)
+        if status == "done" and row and any(f"factonio:verify-{lane}" in (row["skills"] or "") for lane in ("code", "behavior")):
+            from tests._repo_fixtures import seed_check
+            seed_check(row["tenant"], card_id, **meta)
         conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
                      "VALUES (?, 'factonio', 'done', 1, 2, 'completed', ?)", (card_id, json.dumps(meta)))
@@ -563,12 +566,14 @@ class TestLimitSpawnsOneAssessment(unittest.TestCase):
         for blocker in (True, False):
             with self.subTest(blocker=blocker), isolated_hermes_home() as home:
                 _register(home, max_retries=1)
-                at_limit()
-                with contextlib.closing(_db()) as conn, conn:
-                    conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c2'", (json.dumps(
-                        {"verdict": "reject", "findings": [advisory, {"rule": "r2", "kind": "code", "issue": "x"}]}
-                        if blocker else {"verdict": "pass", "findings": [advisory], "prior_findings": [
-                            {"id": i, "status": "fixed", "evidence": "re-ran"} for i in ("t_c1#1", "t_c1#2")]}),))
+                _mode("feature")
+                ids = ("t_c1#1", "t_c1#2")
+                second = run("reject", [advisory, {"rule": "r2", "kind": "code", "issue": "x"}],
+                             prior_findings=_open(*ids)) if blocker else run("pass", [advisory], prior_findings=_open(*ids, status="fixed"))
+                _seed([card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2),
+                       dict(card("t_c2", "code", 3), prior=dict.fromkeys(ids, ("code", "blocking")))],
+                      {"t_b1": [run(pr_number=7, head_sha=SHA1)], "t_c1": [run("reject", REVIEW, head_sha=SHA1)],
+                       "t_b2": [run(pr_number=7, head_sha=SHA2)], "t_c2": [second]})
                 if blocker:
                     out = _spawn(tools)
                     body = _cards()[out["retry_limit"]["assessment_task_id"]]["body"]
@@ -898,6 +903,9 @@ class TestQuickOwnerDirection(unittest.TestCase):
                 with contextlib.closing(_db()) as conn, conn:
                     conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c3'",
                                  (json.dumps({"verdict": "reject", "findings": [], "head_sha": "3" * 40}),))
+                self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "verify")
+                _seed([dict(card("t_again", "code", 14), parents=(first["task_id"],))],
+                      {"t_again": [run("reject", ["still broken"], head_sha="3" * 40)]})
                 retry = _spawn(tools)
                 self.assertIs(retry["ok"], True, retry)
                 self.assert_directed(retry["task_id"], decision_id)
@@ -1754,8 +1762,10 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
             self.assertEqual(recorded(first["task_id"]).decision, decision_id)
             _complete(first["task_id"], {"pr_number": 7, "repo": REPO, "head_sha": "3" * 40})
             verify = {**card("t_c3", "code", 0), "created_at": 4_000_000_000, "parents": (first["task_id"],)}
-            _seed([verify], {"t_c3": [run("pass", [], head_sha="3" * 40)]})
-            self.assert_refused(tools, "t_c2#1")
+            ids = ("t_c1#1", "t_c1#2", "t_c2#1")
+            verify["prior"] = dict.fromkeys(ids, ("code", "blocking"))
+            _seed([verify], {"t_c3": [run("pass", [ADVICE], head_sha="3" * 40, prior_findings=_open(*ids, status="fixed"))]})
+            self.assert_refused(tools, "t_c3#1")
 
 
 class TestAdvisoryOnlyRetry(unittest.TestCase):
@@ -1936,7 +1946,7 @@ class TestEarlyAssessment(unittest.TestCase):
             _complete(self.started["task_id"], {})
             build_id = self.assert_builds(decision_id)
             _complete(build_id, {"pr_number": 7, "repo": REPO, "head_sha": "3" * 40, "corrections": _corrects("t_v1#1")})
-            _seed([{**card("t_v3", "code", 30), "parents": (build_id,)}], {"t_v3": [run(
+            _seed([dict(card("t_v3", "code", 30), parents=(build_id,), change=7, prior={"t_v1#1": ("code", "blocking")})], {"t_v3": [run(
                 "reject", [], prior_findings=_open("t_v1#1"), head_sha="3" * 40)]})
             again = self.assert_waits(used=2, decision_id=decision_id)  # the older decision still has Builds left
             self.assertNotEqual(again, assess_id)

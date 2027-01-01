@@ -639,6 +639,8 @@ ELSEWHERE = {
     "R40": ["test_ledger_backups.test_the_owner_sees_what_is_lost_and_confirms_it", "test_ledger_backups.test_a_tick_makes_one_backup_a_day"],
     "R4": ["test_verify_panel.test_high_rigor_fails_closed",
            "test_land_gate_wiring.test_high_rigor_panel_consensus_is_decided_by_land_gate"],
+    "R9": ["test_review_history.test_old_reviewer_can_finish_after_the_next_build_without_charging_it_or_replacing_the_pass",
+           "test_round_charge.test_a_merge_only_build_in_between_does_not_hide_a_rejection_that_was_known"],
     "R27": ["test_land_child_protection.test_inventory_moves_every_open_direct_child_and_nothing_else"],
     "S8": ["test_limit_choice.test_every_choice_takes_a_note_and_starts_exactly_what_it_said"],
     "R30": ["test_amendment_history.test_an_invalid_pair_or_a_changed_promise_hands_nothing_over"],

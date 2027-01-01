@@ -567,6 +567,12 @@ class TestLandChangeRoute(unittest.TestCase):
                 self.assertEqual(gh.calls, [])
                 drift = post(url, json={**good, "expected_head_sha": "b" * 40})
                 self.assertEqual((drift.status_code, drift.json()["detail"]["refused"]), (409, True))
+            from tests._repo_fixtures import seed_review
+            for change in (12, 13):
+                row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream=f"ws-{change}",
+                                         phase="verify", why="review", result="spawned", evidence=dict(pr_number=change, head_sha=HEAD_SHA))
+                seed_review(f"ws-{change}", dict(code=f"c{change}", behavior=f"b{change}"), repository="acme/sample",
+                            round_id=row["id"], head=HEAD_SHA, change=change, verdicts=dict(code="pass", behavior="pass"))
             # A failed send is still outstanding; the successful rebase below must be a different PR.
             failed = FakeGh(_pr(number=13, url="https://github.com/acme/sample/pull/13"), merge_rc=1)
             with mock.patch("factonio.repos._run_gh", failed):
@@ -654,7 +660,8 @@ class TestReviewDecisionRoute(unittest.TestCase):
         from factonio.repos import add_repo
         from tests._repo_fixtures import _complete, _set_repo_field
         from tests.test_land_gate_wiring import POLICY, SHA, _finish, _round
-        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _verify_card
 
         root = self.home / "dev" / "sample"
         root.mkdir(parents=True)
@@ -662,12 +669,17 @@ class TestReviewDecisionRoute(unittest.TestCase):
         if specialist:
             _set_repo_field("acme-sample", specialist_reviewers=POLICY)
             cards = _round(POLICY, reviewed_base_branch="main")
+            from factonio import trail
+            [row] = trail.query_decisions(workstream="t-sp", phase="verify")
+            seed_review("t-sp", dict(code="c", behavior="b"), repository="acme/sample", change=21,
+                        head=SHA, round_id=row["id"], specialists=row["evidence"]["specialists"], verdicts=dict(code="pass", behavior="pass"))
             _finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
         else:
             code, behavior = _verify_card("code"), _verify_card("behavior")
             _complete(code, "pass")
             _complete(behavior, "inconclusive")
-            _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA, reviewed_base_branch="main")
+            seed_review("t-m", dict(code=code, behavior=behavior), repository="acme/sample", change=21,
+                        head=SHA, verdicts=dict(code="pass", behavior="inconclusive"))
         return self.question(specialist)
 
     def rows(self):
@@ -762,6 +774,11 @@ class TestReviewDecisionRoute(unittest.TestCase):
             add_repo("local/app", local_path=str(repo))
             _set_repo_field("local-app", specialist_reviewers=POLICY)
             cards = _round(POLICY, pr=None, branch="123", head=sha, repo="local/app", slug="local-app")
+            from tests._repo_fixtures import seed_review
+            from factonio import trail
+            [row] = trail.query_decisions(workstream="t-sp", phase="verify")
+            seed_review("t-sp", dict(code="c", behavior="b"), repository="local/app", branch="123", head=sha,
+                        round_id=row["id"], specialists=row["evidence"]["specialists"], verdicts=dict(code="pass", behavior="pass"))
             _finish(cards["sdk"], "reject", "sdk", head=sha)
             good = self.question(True)
             self.assertEqual((self.facts["repository"], self.facts["change_id"]), ("local/app", "123"))
@@ -815,6 +832,11 @@ class TestReviewDecisionRoute(unittest.TestCase):
         from factonio import trail
 
         good = self.seed()
+        for reader in ("mechanical_verify_rows", "latest_mechanical_verify_receipts"):
+            with self.subTest(reader=reader), mock.patch("factonio.repos.publish_verify." + reader, return_value=None):
+                unavailable = self.post(good)
+                self.assertEqual(unavailable.status_code, 503, unavailable.text)
+                self.forge.assert_not_called()
         db = trail.trail_db_path()
         for broken in ("directory", "corrupt"):
             for path in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):

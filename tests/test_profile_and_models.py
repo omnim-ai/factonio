@@ -172,8 +172,12 @@ class TestProfileAndModels(unittest.TestCase):
         self.assertEqual(soul, WORKER_SOUL_MD)
         contract = soul[soul.index("## Execution Contract"):]
         self.assertEqual(outcome_first_problems(contract, SOUL_INVARIANT), [])
-        from tests.test_skill_outcome_guidance import RETIRED_MANDATES  # the swept method mandates stay out
-        self.assertEqual([m for m in RETIRED_MANDATES if m in soul], [])
+        # Share the exact list without loading the handoff and evaluation suites in this profile test.
+        import ast
+        source = Path(__file__).with_name("test_skill_outcome_guidance.py").read_text()
+        [retired] = [ast.literal_eval(node.value) for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == "RETIRED_MANDATES" for t in node.targets)]
+        self.assertEqual([m for m in retired if m in soul], [])
 
         product = (PLUGIN_ROOT / "docs" / "PRODUCT.md").read_text(encoding="utf-8")
         self.assertEqual(outcome_first_problems(product, PRODUCT_INVARIANT), [])

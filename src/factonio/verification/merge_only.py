@@ -273,7 +273,15 @@ def repair_cards(tasks: Iterable[Mapping[str, Any]], admitted: Collection[str]) 
     """``tasks`` as Retry accounting reads them: without the ``admitted`` merge-only Builds (Card ids from the Decision
     Trail only). Such a Build is no repair attempt, so it is never charged, never the Build an assessment or owner decision
     is about, and never evidence of a correction; Verify Cards that follow it count for the last real Build."""
-    return [dict(t) for t in tasks if str(t.get("id")) not in admitted]
+    cards = list(tasks)
+    # The ledger counts every admission. In the repair view the merged head still belongs
+    # to the preceding ordinary Build, and later reviews must use the same numbering.
+    merges = [(t["unit"], t["admission"]["number"]) for t in cards if t.get("admission") and t["id"] in admitted]
+    result = [dict(t) for t in cards if str(t.get("id")) not in admitted]
+    for check in result:
+        if "check_report" in check:
+            check["attempt_number"] -= sum(unit == check["unit"] and n <= check["attempt_number"] for unit, n in merges)
+    return result
 
 
 def rigor_of(evidence: Mapping[str, Any]) -> str:
@@ -309,6 +317,7 @@ class FreshVerify:
     round_seq: Optional[int]
     round_evidence: Mapping[str, Any]
     merged_heads: frozenset[str]
+    foreign_only: bool = False
 
 
 def freshness_problem(facts: FreshVerify, live_head: Optional[str]) -> Optional[str]:
@@ -317,10 +326,11 @@ def freshness_problem(facts: FreshVerify, live_head: Optional[str]) -> Optional[
     owed, subject, round_seq, round_evidence = facts.owed, facts.subject, facts.round_seq, facts.round_evidence
     reviewed = str(round_evidence.get("head_sha") or "").lower()
     why = f"the Change was given a merge-only Build ({owed.decision_id})"
+    if facts.foreign_only or subject is not None and subject != (owed.workstream, owed.unit):
+        return (f"{why} but the review was for another Unit; "
+                f"{_AGAIN} for Unit {owed.unit or 'implicit'} of {owed.workstream}")
     if subject is None or round_seq is None:
         return f"{why} and no Verify round of its merged head is recorded; {_AGAIN}"
-    if subject != (owed.workstream, owed.unit):
-        return f"{why} for another Unit ({owed.unit or 'implicit'} of {owed.workstream}), whose fresh Verify it needs"
     if round_seq < owed.seq:
         return f"{why} after its last Verify round; an earlier pass or an identical patch does not count, {_AGAIN}"
     if not facts.merged_heads:

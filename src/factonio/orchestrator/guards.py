@@ -92,7 +92,10 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
                 "error": f"kanban.db at {db_path} is unreadable; workstream closure cannot be determined"}, [], {}
     from ..ledger.builds import builds, review_inputs
     histories = ledger.histories(CHANGE_EVENTS)
-    tasks = review_inputs(builds(histories.get(workstream, [])), tasks)
+    from ..verification.review_record import check_inputs, reviews
+    events = histories.get(workstream, [])
+    groups = builds(events)
+    tasks = check_inputs(reviews(events), groups, review_inputs(groups, tasks))
     delivery = deliveries(histories, [workstream])[workstream]
     mode, report_path = workstream_mode(workstream, tasks, runs, trail_db)
     keys = {(r["evidence"].get("repo") or r["repo_slug"], r["evidence"]["change_id"]) for r in delivery.units.values()
@@ -192,7 +195,7 @@ def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit
 
 
 def finding_sources(entries: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:
-    """Each ledger entry's source run and head by id, for `rounds.prior_sources_stamp`."""
+    """Each finding's report id and reviewed commit, pinned when the repair starts."""
     return {e["id"]: (e["source"].get("run_id"), e["head_sha"]) for e in entries}
 
 

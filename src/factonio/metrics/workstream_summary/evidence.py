@@ -99,30 +99,16 @@ def attributable(by_ws: Mapping[Any, Sequence[Card]], runs: Mapping[str, Sequenc
 
 
 def superseded_ids(rnd: Sequence[Card]) -> frozenset[str]:
-    """Ids of the round's non-Panel built-in check Cards replaced by a later non-Panel Card of the same check in the
-    same round (``rnd`` in `unit_rounds` order); Panel lanes never replace or are replaced."""
-    later: set[str] = set()
-    out: set[str] = set()
-    for card in reversed(rnd):
-        phase = norm_phase(card)
-        if phase in BUILTIN_CHECKS and not card.get("panel_id"):
-            if phase in later:
-                out.add(str(card.get("id")))
-            later.add(str(phase))
-    return frozenset(out)
+    """Use admission order within this Build, independent of Card order, reruns or panel shape."""
+    newest = max((c["review_seq"] for c in rnd if "review_seq" in c), default=None)
+    return frozenset(str(c["id"]) for c in rnd if norm_phase(c) in BUILTIN_CHECKS
+                     and (newest is None or c.get("review_seq") != newest))
 
 
 def active_checks(rnd: Sequence[Card]) -> tuple[Card, ...]:
-    """The round's governing check Cards: of each built-in check its newest Card, with every lane of its Panel when
-    it is a Panel lane, and every other non-Build Card. A replaced Card or an earlier Panel's lane never governs."""
-    newest = {norm_phase(c): c for c in rnd if norm_phase(c) in BUILTIN_CHECKS}
-    out = []
-    for card in rnd:
-        top = newest.get(norm_phase(card))
-        if norm_phase(card) != "build" and (top is None or card is top or (
-                bool(top.get("panel_id")) and card.get("panel_id") == top.get("panel_id"))):
-            out.append(card)
-    return tuple(out)
+    """All lanes of the newest recorded review and the separate specialist Cards."""
+    replaced = superseded_ids(rnd)
+    return tuple(c for c in rnd if norm_phase(c) != "build" and str(c.get("id")) not in replaced)
 
 
 def card_target_heads(card: Card) -> set[str]:

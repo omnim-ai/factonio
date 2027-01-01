@@ -255,8 +255,7 @@ def _unreadable_reads() -> list[Read]:
     arena = {**pins.JUDGING, "status": "degraded", "ready_for_synthesis": False, "judge": None, "candidates": gone, "advisories": [
         "kanban.db unreadable: file is not a database", "Candidate c1-anthropic card <judged-c1-anthropic> is missing from kanban.db.",
         "Candidate c2-openai card <judged-c2-openai> is missing from kanban.db.", "Judge card <judge> is missing from kanban.db."]}
-    absent = {"ok": False, "error": "No verification panel found for <split>.", "panel_id": "<split>"}
-    return [Read("an unreadable board", STATUS, VALID[STATUS], []), Read("an unreadable board", PANEL, VALID[PANEL], absent),
+    return [Read("an unreadable board", STATUS, VALID[STATUS], []), Read("an unreadable board", PANEL, VALID[PANEL], pins.SPLIT),
             Read("an unreadable board", ARENA, {"arena_id": "<judged>"}, arena, native=NOTIFIED[:1])]
 
 

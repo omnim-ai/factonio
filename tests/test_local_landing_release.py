@@ -1252,7 +1252,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
         class Gh(ask.FakeGh):
             def __call__(self, args: list[str], **kwargs: Any) -> Any:
                 if args[:2] == ["api", "graphql"]:
-                    node = {**ask._pr_node(), "headRefName": branch, "headRefOid": sha}
+                    node = {**ask._pr_node(number), "headRefName": branch, "headRefOid": sha}
                     node["commits"]["nodes"][0]["commit"]["oid"] = sha
                     out = {"data": {"repository": {"pullRequest": node, "defaultBranchRef": {"name": "main"}}}}
                     return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(out), "")
@@ -1264,7 +1264,13 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
         with _git_env(), mock.patch("factonio.repos._run_gh", Gh()), \
                 mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):
             from factonio.trail import landings
-            return land_change("acme/sample", 21 + len(landings()), expected_head_sha=expected or sha, check_trunk_drift=False, **kw)
+            from tests._repo_fixtures import seed_review
+            number = 21 + len(landings())
+            from factonio import ledger
+            serial = len(ledger.read("t-release"))
+            seed_review("t-release", {"code": f"t_c{serial}", "behavior": f"t_b{serial}"}, repository="acme/sample",
+                        change=number, head=sha, verdicts={"code": "pass", "behavior": "pass"})
+            return land_change("acme/sample", number, expected_head_sha=expected or sha, check_trunk_drift=False, **kw)
 
     def test_github_merge_releases_owned_worktrees_and_deletes_the_worker_branch(self):
         for ignored in (False, True):

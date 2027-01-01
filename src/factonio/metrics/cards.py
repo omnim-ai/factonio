@@ -43,11 +43,10 @@ from .card_scope import read_retry_records
 from .retry_explanation import explain_retries, unknown_explanation
 from .workstream_closure import workstream_closure
 from ..verification.panel import (
-    card_verdict,
+    non_review_verdict,
     classify_phase,
     parse_arena_tag,
     parse_json_dict,
-    parse_panel_tag,
     text_or_none,
 )
 from ..verification.retry_charges import RetryRecords, unit_retries
@@ -493,7 +492,14 @@ def _load_thread_cards(
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee, strict=strict, memo=memo)
         complete = _complete_live_cards(conn, result["cards"], snapshots, assignee, strict=strict, memo=memo)
     records = records or read_retry_records(conn=trail_conn, db_path=trail_db)
-    from .card_scope import recorded_cards
+    from .card_scope import recorded_cards, show_checks
+    if assignee == WORKER_PROFILE:
+        if workstreams is not None:
+            # Keep live waits for the Workstream view. A review names only the Build it checked.
+            for card in result["cards"]:
+                if card["status"] == "todo":
+                    card["wait_parents"] = card["parents"]
+        show_checks(records, result, complete, whole=limit is None and session_id is None and (bool(workstream) or workstreams is not None))
     for name, snap in snapshots.items():
         if snap is not None:
             snap[0][:] = recorded_cards(records, name, snap[0])
@@ -590,10 +596,13 @@ def session_workstreams(
     sid = session_id.strip() if isinstance(session_id, str) else ""
     if not sid:
         return empty_session()
-    result, workstreams, workstream_ids, run_starts, _complete = _load_thread_cards(
+    result, workstreams, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=sid, workstream=None, assignee=assignee, limit=None, ungrouped=False, trail_db=trail_db
     )
     cards = result["cards"]
+    # The summary needs even a review whose Cards are gone, not just the session's live Card list.
+    live = {c["id"] for c in cards}
+    cards.extend(c for group in complete.values() for c in group if "review_seq" in c and c["id"] not in live)
     enrich_with_summaries(cards, workstreams, run_starts)
     repos = sorted({str(c["pr"]["repo"]) for c in cards if isinstance(c.get("pr"), dict) and c["pr"].get("repo")})
     by_workstream: dict[str, list[dict[str, Any]]] = {}
@@ -648,7 +657,7 @@ def _strict_trail(trail_db: Optional[Path], strict: bool) -> Iterator[Optional[s
 def _status_unresolved(
     conn: sqlite3.Connection, db_path: Path, keys: list[str], *, assignee: str,
     repos: Optional[Mapping[str, Any]], trail_db: Optional[Path], strict: bool,
-    known: Optional[Mapping[str, StatusShare]] = None, memo: Optional[CardMemo] = None,
+    records: RetryRecords, known: Optional[Mapping[str, StatusShare]] = None, memo: Optional[CardMemo] = None,
 ) -> int:
     """`_unresolved_attention_count` over every live card of the attention ``keys`` groups, merged PR units settled
     from `trail.db` (read only when a named workstream needs attention). ``strict`` raises where a nested store read
@@ -661,6 +670,9 @@ def _status_unresolved(
     fresh_named = [k for k in fresh if k]
     memo = {} if memo is None else memo
     cards = _workstream_key_cards(conn, fresh, assignee, memo) if fresh else []
+    if assignee == WORKER_PROFILE:
+        from .card_scope import include_checks
+        include_checks(records, cards, fresh_named)
     merged: Mapping[str, Sequence[Any]] = {}
     if named:  # the same store reads fail closed whether or not a share is reused
         snapshots = _load_snapshots(conn, db_path, fresh_named, assignee, strict=strict, memo=memo)
@@ -687,14 +699,16 @@ def _status_counts_on_conn(
     if not counts["total"]:
         return counts
     memo: CardMemo = {}  # one read transaction: run metadata the verdicts decode is decoded once
-    rejected, inconclusive, keys = verdict_tally(conn, assignee, known, partial(decoded_metadata, memo=memo))
+    from .card_scope import recorded_attempts
+    records = recorded_attempts()
+    rejected, inconclusive, keys = verdict_tally(conn, assignee, records, known, partial(decoded_metadata, memo=memo))
     counts["rejected"], counts["inconclusive"] = rejected, inconclusive
     counts["attention"] = counts["blocked"] + counts["triage"] + rejected + inconclusive
     keys |= held_workstream_keys(conn, assignee)
     if keys:
         counts["unresolved_attention"] = _status_unresolved(
             conn, db_path, sorted(keys), assignee=assignee, repos=repos, trail_db=trail_db, strict=strict, known=known,
-            memo=memo,
+            memo=memo, records=records,
         )
     return counts
 
@@ -784,16 +798,6 @@ def _stamp_card_modes(
     return card_modes
 
 
-def _card_vendor(r: Mapping[str, Any], panel_vendor: Any) -> Optional[str]:
-    """The Card's model vendor: the panel lane stamp, else inferred from ``(provider, model)``.
-
-    A tainted panel stamp fails closed to ``None`` instead of falling back to the model fields.
-    """
-    if isinstance(panel_vendor, str) and panel_vendor.strip():
-        return _barrier_str(panel_vendor.strip())
-    return _barrier_str(infer_model_vendor(r.get("provider_override"), r.get("model_override")))
-
-
 def _newest_run_head_sha(runs: list[dict[str, Any]]) -> Optional[str]:
     """The lowercase full ``head_sha`` of the newest run's metadata, else ``None`` (abbreviated / missing / malformed)."""
     head = parse_json_dict(runs[-1].get("metadata")).get("head_sha") if runs else None
@@ -811,15 +815,13 @@ def _thread_card(
         end = float(completed) if completed else now_ts
         elapsed = max(0, int(end - float(created)))
     phase = classify_phase(r)
-    verdict = card_verdict(phase, st, runs)
+    verdict = non_review_verdict(phase, runs)
     header = header_once(r, memo)
     header = card_header_block(r.get("body")) if header is None else header
-    panel_tag = parse_panel_tag(header) if phase in VERIFY_PHASES else None
     arena_tag = parse_arena_tag(header)
-    pr_ref, local_target = targets_once(r, runs, memo)
+    pr_ref, local_target = (None, None) if phase in VERIFY_PHASES else targets_once(r, runs, memo)
     if pr_ref is not None:
         pr_ref = {**pr_ref, "head_sha": _newest_run_head_sha(runs)}
-    panel_vendor = (panel_tag or {}).get("vendor")
     return {
         "id": r["id"],
         "title": r["title"],
@@ -845,9 +847,9 @@ def _thread_card(
         "summary": _card_summary(r, st, runs),
         "last_outcome": runs[-1].get("outcome") if runs else None,
         "last_error": _card_last_error(r, st, runs),
-        "panel_id": (panel_tag or {}).get("panel_id"),
-        "panel_vendor": panel_vendor,
-        "vendor": _card_vendor(r, panel_vendor),
+        "panel_id": None,
+        "panel_vendor": None,
+        "vendor": _barrier_str(infer_model_vendor(r.get("provider_override"), r.get("model_override"))),
         "arena_id": (arena_tag or {}).get("arena_id"),
         "arena_role": (arena_tag or {}).get("role"),
         "arena_slot": (arena_tag or {}).get("slot"),

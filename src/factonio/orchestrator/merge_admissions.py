@@ -1,0 +1,34 @@
+"""Merge-only admissions shared by ordinary and merge-only Build requests."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from ..foundation.store_kanban import CardStateUnknown
+from ..trail import merge_only_rows
+from ..verification.merge_only import Admission, admissions, key_digest
+
+Rows = list[dict[str, Any]]
+
+
+def recorded_rows(workstream: str) -> Rows:
+    try:
+        return merge_only_rows()
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise CardStateUnknown(f"the merge-only Build records cannot be read ({type(exc).__name__})", workstream) from None
+
+
+def checked_admissions(rows: Rows, workstream: str) -> list[Admission]:
+    try:
+        return admissions(rows)
+    except ValueError as exc:
+        raise CardStateUnknown(str(exc), workstream) from None
+
+
+def refuse_merge_only_key(idempotency_key: str | None, workstream: str) -> None:
+    """An ordinary Build cannot reuse a merge-only delivery key."""
+    if isinstance(idempotency_key, str) and idempotency_key and any(
+            a.key_digest == key_digest(idempotency_key) for a in checked_admissions(recorded_rows(workstream), workstream)):
+        raise ValueError("idempotency_key belongs to a merge-only Build; an ordinary Build needs its own key. "
+                         "No Build Card was created.")

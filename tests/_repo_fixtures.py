@@ -16,6 +16,7 @@ import re
 import stat
 import subprocess
 import unittest
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -447,10 +448,13 @@ def _no_plugin_scan() -> contextlib.AbstractContextManager:
     return contextlib.nullcontext() if enabled else mock.patch.dict(os.environ, {"HERMES_SAFE_MODE": "1"})
 
 
-def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
+def _complete(task_id: str, verdict: Optional[str], *, check: bool = False, **meta: Any) -> None:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
+    if check:
+        assert verdict is not None
+        seed_check(_get_task(task_id).tenant, task_id, verdict, **meta)
     metadata = dict(meta) if verdict is None else {"verdict": verdict, **meta}
     with _no_plugin_scan(), connect_closing() as conn:
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
@@ -544,16 +548,6 @@ def seed_build(stream: str, card: str, unit: str | None, *, repository: str, cre
     from factonio.ledger.builds import UnitBuilds, admit, builds, report
     from factonio.verification.panel import BuildCharge
 
-    def append(change: Any) -> None:
-        if events is None:
-            ledger.append(stream, change)
-            return
-        for new in change(events):
-            i = len(events) + 1
-            cause = events[-1].id if new.cause is ledger.PREVIOUS else new.cause
-            events.append(ledger.Event(i, f"e_{i:012x}", stream, i, new.type, 1, "2026-01-01T00:00:00Z",
-                                       new.actor, cause, None, new.data))
-
     def start(rows: list[Any]) -> list[Any]:
         groups = builds(rows)
         if any(a.card_id == card for group in groups.values() for a in group.attempts):
@@ -567,14 +561,14 @@ def seed_build(stream: str, card: str, unit: str | None, *, repository: str, cre
         receipt = dict(build_card_id=card, created_at=created, seq=seq)
         return [*writes, ledger.New("action.settled", "system", dict(result=receipt, outcome="done"), cause=ledger.PREVIOUS)]
 
-    append(start)
+    _record(stream, events, start)
     if handoff is not None:
         branch = None if handoff.get("pr_number") else "fixture-" + card
         data = dict(head=handoff.get("head_sha", HEAD_SHA), branch=handoff.get("branch", branch),
                     base=handoff.get("base_branch", "main"), change_id=handoff.get("pr_number"),
                     corrections=handoff.get("corrections") or [])
         data.update({k: handoff[k] for k in ("published_pr", "pr_url") if k in handoff})
-        append(lambda rows: report(rows, card, data, closed=False))
+        _record(stream, events, lambda rows: report(rows, card, data, closed=False))
 
 
 def complete_build(stream: str, card: str, **meta: Any) -> None:
@@ -591,51 +585,110 @@ def complete_build(stream: str, card: str, **meta: Any) -> None:
     _complete(card, None, **meta)
 
 
+def _previous(events: list[Any]) -> dict[str | None, Any]:
+    from factonio.ledger.builds import builds
+
+    return {unit: dict(group.ordinary[-1].delivery.data["result"], id=group.ordinary[-1].card_id)
+            for unit, group in builds(events).items() if group.ordinary}
+
+
+def _build_handoff(last: Any, entry: Any) -> Any:
+    from factonio.verification.panel import parse_json_dict
+
+    meta = parse_json_dict(last.get("metadata")) if isinstance(last, dict) else {}
+    if entry and meta:
+        from factonio.entrypoints.agent_tools_verify_handoff import _delivered
+        h = _delivered(meta, dict(entry, base="main"))
+        meta = dict(meta, pr_number=h["change_id"], head_sha=h["head"], branch=h["branch"], base_branch=h["base"])
+    return meta if meta.get("head_sha") or meta.get("pr_number") else None
+
+
+def _report_until(histories: dict, pending: dict, persist: bool, stream: str, at: float | None = None) -> None:
+    """Place timed check handoffs before the next Card or, if still outstanding, at the end."""
+    from factonio import ledger
+
+    due = sorted((end, cid) for cid, (_, end) in pending[stream].items() if at is None or end <= at)
+    for _, cid in due:
+        report, _ = pending[stream].pop(cid)
+        seed_check(stream, cid, events=None if persist else histories[stream], **report)
+    if due and persist:
+        histories[stream] = ledger.read(stream)
+
+
+def _start_named_review(card: dict[str, Any], histories: dict[str, list[Any]], persist: bool, stream: str, repository: str) -> None:
+    """The review a fixture describes outright on its first Card, instead of leaving it to the Cards around it."""
+    from factonio import ledger
+
+    if review := card.get("review_start"):
+        record = seed_panel if "code" in review else seed_review
+        record(stream, repository=repository, events=None if persist else histories[stream], **review)
+        if persist:
+            histories[stream] = ledger.read(stream)
+
+
 def build_records(tasks: list[dict[str, Any]], runs: dict[str, Any], *, charges: dict[str, Any] | None = None,
-                  persist: bool = False, repository: str = "acme/api", records: Any = None) -> Any:
+                  persist: bool = False, repository: str = "acme/api", records: Any = None, entry: Any = None) -> Any:
     """Admit fixtures in order. Only checks visible before each admission may determine its charge."""
     from factonio import ledger
     from factonio.ledger.builds import builds
-    from factonio.verification.panel import classify_phase_from_card, parse_json_dict, parse_unit_slug
+    from factonio.verification.panel import classify_phase_from_card, parse_unit_slug
     from factonio.verification.panel_parts.stamps import selected_finding_ids
     from factonio.verification.panel import BuildCharge
     from factonio.verification.retry_charges import RetryRecords, admission_charge
 
+    from factonio.verification.review_record import reviews, check_inputs
+    from tests._finding_builds import review_group
+
     records = records or RetryRecords()
-    histories: dict[str, list[Any]] = {}
-    prior: dict[tuple[str, str | None], dict[str, Any]] = {}
+    histories = {name: ledger.read(name) if persist else [] for name in {t.get("workstream") or "" for t in tasks}}
+    prior = {(name, key): last for name, rows in histories.items() for key, last in _previous(rows).items()}
     seen: dict[str, list[dict[str, Any]]] = {}
+    pending: dict[str, dict[str, tuple[dict, float]]] = {name: {} for name in histories}
+
     for i, card in enumerate(tasks, 1):
         stream = card.get("workstream") or ""
-        if stream not in histories:
-            histories[stream] = ledger.read(stream) if persist else []
-            for key, group in builds(histories[stream]).items():
-                if group.ordinary:
-                    prior[stream, key] = group.ordinary[-1].delivery.data["result"]
         row = dict(card, seq=card.get("seq", i), created_at=card.get("created_at", 0))
         before = seen.setdefault(stream, [])
-        if classify_phase_from_card(row) == "build" and (str(row.get("status")).lower() != "cancelled" or runs.get(row["id"])):
-            unit = row["unit"] if "unit" in row else parse_unit_slug(row.get("body"))
+        _report_until(histories, pending, persist, stream, row["created_at"])
+        _start_named_review(card, histories, persist, stream, repository)
+        events = histories[stream]
+        phase = classify_phase_from_card(row)
+        unit = row["unit"] if "unit" in row else parse_unit_slug(row.get("body"))
+        previous = prior.get((stream, unit))
+        if phase in ("verify-code", "verify-behavior") and row.get("status") != "cancelled":
+            known = {c.card for rs in reviews(events).values() for r in rs for c in r.checks}
+            if row["id"] not in known:
+                parent = next(iter(row.get("parents") or []), None) or (previous or {}).get("id")
+                pending[stream].update(review_group(tasks, runs, i - 1, stream, unit, parent, repository, None if persist else events))
+                if persist:
+                    histories[stream] = ledger.read(stream)
+        if phase == "build" and (str(row.get("status")).lower() != "cancelled" or runs.get(row["id"])):
             if persist and unit is None and "- Unit:" in row.get("body", ""):
                 # Malformed Unit headers exercise display only: no such Build could pass admission.
                 continue
             merge = card["id"] in records.merge_only
             cost = BuildCharge("merge_only") if merge else admission_charge(
-                before, runs, records, unit, prior.get((stream, unit)), card.get("created_at", 2**31) or 0,
+                check_inputs(reviews(events), builds(events), before), runs, records, unit, previous, card.get("created_at", 2**31) or 0,
                 bool(selected_finding_ids(card.get("body"))))
             if charges is not None:
                 charges[card["id"]] = cost
             last = (runs.get(card["id"]) or [{}])[-1]
-            meta = parse_json_dict(last.get("metadata")) if isinstance(last, dict) else {}
-            handoff = meta if meta.get("head_sha") or meta.get("pr_number") else None
+            handoff = _build_handoff(last, entry)
+            owed = card.get("mandatory", ())
+            sources = {fid: [c.report.id, r.opened.data["head"]] for r in reviews(events).get(unit, ()) for c in r.checks
+                       for fid in owed if c.report and fid.rsplit("#", 1)[0] == c.card}
             seed_build(stream, card["id"], unit, repository=card.get("repository", repository), created=row["created_at"], seq=row["seq"],
-                       review=cost, events=None if persist else histories[stream], handoff=handoff,
-                       seed_branch=card.get("seed_branch"), mandatory=card.get("mandatory", ()), sources=card.get("sources"),
+                       review=cost, events=None if persist else events, handoff=handoff,
+                       seed_branch=card.get("seed_branch"), mandatory=owed, sources=card.get("sources", sources),
                        kind="merge_only" if merge else "build", decision=card.get("decision_id"))
+            histories[stream] = ledger.read(stream) if persist else events
             if not merge:
                 prior[stream, unit] = row
         before.append(row)
-    return records._replace(histories={name: builds(ledger.read(name) if persist else events) for name, events in histories.items()})
+    for stream in pending:
+        _report_until(histories, pending, persist, stream)
+    return records._replace(histories={name: builds(events) for name, events in histories.items()},
+                            rounds={name: reviews(events) for name, events in histories.items()})
 
 
 def build_history(tasks: list[dict[str, Any]], runs: dict[str, Any], *, charges: dict[str, Any] | None = None,
@@ -648,12 +701,17 @@ def build_history(tasks: list[dict[str, Any]], runs: dict[str, Any], *, charges:
     return unit_retries(tasks, runs, history, **options)
 
 
-def record_board(db: Path, stream: str, repository: str = "acme/api") -> None:
-    """Record the history just inserted by a board fixture, in board order."""
+def record_board(db: Path, stream: str, repository: str = "acme/api", *, starts: dict[str, dict[str, Any]] | None = None) -> None:
+    """Record Builds and explicit review starts (keyed by the first check Card) in board order."""
     from factonio.foundation.store_kanban import query_workstream_cards
 
     status, tasks, runs = query_workstream_cards(db, workstream=stream)
     assert status == "ok"
+    if starts:
+        assert starts.keys() <= {t["id"] for t in tasks}
+        for task in tasks:
+            if task["id"] in starts:
+                task["review_start"] = starts[task["id"]]
     build_history(tasks, runs, repository=repository, persist=True)
 
 
@@ -701,9 +759,128 @@ def seed_local_verification(repo: str, branch: str, sha: str, base: str = "main"
     with connect_closing() as conn:
         ids = [kb.create_task(conn, title=f"[verify:{kind}] {repo}@{branch}", body=body, assignee="factonio",
                               tenant=workstream, skills=[f"factonio:verify-{kind}"]) for kind in ("code", "behavior")]
+    seed_review(workstream, dict(zip(("code", "behavior"), ids, strict=True)), repository=repo, head=sha, base=base, branch=branch,
+                verdicts={"code": verdict, "behavior": verdict})
     for task_id in ids:
         _complete(task_id, verdict)
     return ids
+
+
+def _recorded_review(events: list[Any], cards: dict[str, str]) -> Any:
+    from factonio.verification.review_record import reviews
+
+    return next((r for history in reviews(events).values() for r in history if {c.card for c in r.checks} & set(cards.values())), None)
+
+
+def seed_review(stream: str, cards: dict[str, str], *, repository: str, head: str, base: str = "main", branch: str | None = None,
+                change: int | None = None, unit: str | None = None, build: str | None = None, round_id: str | None = None,
+                verdicts: dict[str, str | None] | None = None, findings: dict[str, list[dict[str, Any]]] | None = None,
+                prior: dict[str, dict[str, Any]] | None = None, events: list[Any] | None = None, **facts: Any) -> str:
+    """Record a review that started with ``cards`` (``{"code": id, "behavior": id}``), then a handoff for each lane in ``verdicts``.
+    A lane left out has not reported. The product's own admission and handoff decide, so nothing is recorded that it would refuse.
+    A panel or other round facts go in ``facts``. ``events``: a list for pure tests. Returns the round's id."""
+    from factonio import ledger
+    from factonio.config.config import get_repo
+    from factonio.foundation.store_kanban import board_id, resolve_kanban_db_path, review_board_generation
+    from factonio.ledger.plans import governing_plan
+    from factonio.verification.pause import round_lane_ids
+    from factonio.verification.review_record import admit
+    from tests._env import record_start
+
+    entry = get_repo(repository) or {} if events is None else {}
+    if events is None and entry:
+        record_start(stream, repository)
+    elif not governing_plan(ledger.read(stream) if events is None else events).origin:
+        # Metrics fixtures may retain reviews after the repository has left the registry.
+        _record(stream, events, lambda _: [ledger.New("request.accepted", "orchestrator", dict(
+            repo=repository, repository=repository, board=board_id(None) if events is None else "fixture", mode="quick", request="It behaves.", title=stream,
+            skip_define=True, card_id=None))])
+    if known := _recorded_review(ledger.read(stream) if events is None else events, cards):
+        # `build_records` already took it from the Cards. The same review is recorded once; another one on those Cards is a mistake in the test.
+        found = {"head": known.opened.data["head"], "pr_number": known.opened.data["pr_number"], "unit": known.opened.data["unit"],
+                 "verdicts": {c.lane: c.verdict for c in known.checks if c.report and c.card in cards.values()}}
+        asked = {"head": head, "pr_number": change, "unit": unit, "verdicts": {k: v for k, v in (verdicts or {}).items() if v is not None}}
+        missing = {lane: v for lane, v in asked["verdicts"].items() if lane not in found["verdicts"]}
+        found["verdicts"] = {**missing, **found["verdicts"]}
+        assert found == asked, f"These Cards were recorded with another review: {found} != {asked}"
+        for lane, verdict in missing.items():
+            seed_check(stream, cards[lane], verdict, findings=(findings or {}).get(lane, []), events=events)
+        return str(known.opened.data["round_id"])
+    model = {"model": None, "provider": None}
+    data = dict(dict(rigor="standard", blackbox_mode="full" if "behavior" in cards else "mechanical_only",
+                     verify_code_task_id=cards.get("code"), verify_behavior_task_id=cards.get("behavior"),
+                     blackbox_card_id=cards.get("behavior"), code_model=model, behavior_model=model,
+                     lane_vendors={"code": None, "behavior": None}, review_key="rk1_" + "0" * 64), **facts)
+    data.update(repo=entry.get("repo", repository), slug=entry.get("slug", repository), unit=unit, head=head, head_sha=head, base=base,
+                base_branch=base, branch=branch, pr_number=change, target_mode="pr" if change else "local", parent=build,
+                round_id=round_id or f"d_{uuid.uuid4().hex[:12]}",
+                prior={lane: json.loads(json.dumps((prior or {}).get(lane))) for lane in ("code", "behavior")})
+
+    def start(rows: list[Any]) -> list[Any]:
+        plan = governing_plan(rows)
+        version = plan.submission.data["version"] if plan.submission and plan.adoption else None
+        generation = review_board_generation() if events is None and resolve_kanban_db_path(None).is_file() else "fixture"
+        writes = admit(rows, dict(data, version=version, board_generation=generation), board=board_id(None) if events is None else "fixture",
+                       cards=round_lane_ids(data), automatic=False)
+        return [*writes, ledger.New("action.settled", "system", {"outcome": "done"}, cause=ledger.PREVIOUS)]
+
+    _record(stream, events, start)
+    from factonio import trail
+    from factonio.trail.store import resolve_db_path
+    if events is None and resolve_db_path(None).is_file() and re.fullmatch(r"d_[0-9a-f]{12}", data["round_id"]):
+        # As in record_spawn_verify: specialist and merge-only readers still join by Trail position.
+        known_workstream(stream)
+        trail.log_decision("spawn_verify", workstream=stream, repo_slug=data["slug"], phase="verify",
+                           card_id=build or "", why="review", evidence=data, result="spawned", row_id=data["round_id"])
+    for lane, verdict in (verdicts or {}).items():
+        if verdict is not None:
+            seed_check(stream, cards[lane], verdict, findings=(findings or {}).get(lane, []), events=events)
+    return str(data["round_id"])
+
+
+def seed_panel(stream: str, code: dict[str, str], behavior: str, *, verdicts: dict[str, str] | None = None,
+               findings: dict[str, list[dict[str, Any]]] | None = None, panel_id: str | None = None, **target: Any) -> str:
+    """`seed_review` for a panel: ``code`` names each vendor's Card, ``verdicts`` and ``findings`` go by Card."""
+    def lane(vendor: str | None, role: str, card: str) -> dict[str, Any]:
+        row: dict[str, Any] = {"vendor": vendor}
+        for name in ("code", "behavior"):
+            row[f"verify_{name}_task_id"] = card if name == role else None
+            row[f"{name}_model"] = {"model": None, "provider": vendor} if name == role else None
+        return row
+
+    lanes = [*(lane(vendor, "code", card) for vendor, card in code.items()), lane(None, "behavior", behavior)]
+    round_id = seed_review(stream, {"code": next(iter(code.values())), "behavior": behavior}, rigor="high",
+                           panel_id=panel_id or f"vp_{uuid.uuid4().hex[:10]}", vendors=list(code), panel_source="fixture", panel_lanes=lanes,
+                           expected_lane_ids=[*code.values(), behavior], **target)
+    for card, verdict in (verdicts or {}).items():
+        seed_check(stream, card, verdict, findings=(findings or {}).get(card), events=target.get("events"))
+    return round_id
+
+
+def seed_check(stream: str, card: str, verdict: str, *, findings: list[dict[str, Any]] | None = None, events: list[Any] | None = None,
+               **report: Any) -> None:
+    """The handoff of one reviewer of a recorded round."""
+    from factonio.verification.review_record import handoff, reviews
+
+    def write(rows: list[Any]) -> list[Any]:
+        [(round_, check)] = [(r, c) for history in reviews(rows).values() for r in history for c in r.checks if c.card == card]
+        return handoff(round_, check, dict({"coverage": {"checked": ["all of it"], "unchecked": []}, "prior_findings": []}, **report,
+                                           verdict=verdict, findings=findings or []), closed=False)
+
+    _record(stream, events, write)
+
+
+def _record(stream: str, events: list[Any] | None, change: Any) -> None:
+    """Append to the ledger, or to a plain list for a pure test."""
+    from factonio import ledger
+
+    if events is None:
+        ledger.append(stream, change)
+        return
+    for new in change(events):
+        i = len(events) + 1
+        cause = events[-1].id if new.cause is ledger.PREVIOUS else new.cause
+        events.append(ledger.Event(i, f"e_{i:012x}", stream, i, new.type, 1, "2026-01-01T00:00:00Z", new.actor, cause, None, new.data))
 
 
 def published_bases(state: str = "present", *, repo: str = "acme/api", base: str = "main") -> Any:

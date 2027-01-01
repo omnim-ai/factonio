@@ -56,6 +56,9 @@ def _card(cid: str, phase: str, status: str, at: float, **kw: Any) -> dict[str, 
             "parents": [], "pr": None, "local_target": None, "verdict": None, "panel_id": None, "panel_vendor": None,
             "vendor": None, "model": None, "block_kind": None, "unit": None, "created_at": at, "started_at": at,
             "completed_at": at + 5 if status == "done" else None}
+    # Pure projection inputs: the admission sequence is shared by all lanes of a review.
+    if phase in ("verify-code", "verify-behavior"):
+        card.update(review_seq=1, review_latest=True, review_passed=kw.get("verdict") == "pass")
     card.update(kw)
     return card
 
@@ -189,28 +192,6 @@ class TestStatusAndActions(unittest.TestCase):
         no_method = ws.project_workstream(_facts(_verified_pr_unit(), merge_method=None))
         self.assertNotIn("land_change", _kinds(no_method["units"][0]))
 
-    def test_rejection_countersign_and_retry_reason(self):
-        cards = _verified_pr_unit()
-        cards[1].update(verdict="reject")
-        unconfirmed = _review.projected(_facts(cards))[0]
-        self.assertEqual((unconfirmed["status"], unconfirmed["needs_you_count"]), ("attention", 0))
-        view = _review.projected(_facts(cards, meta=OPEN))
-        detail = view[0]
-        unit = detail["units"][0]
-        self.assertEqual((unit["state"], unit["badge"], detail["status"], detail["needs_you_count"]),
-                         ("attention", "Rejected", "needs_you", 1))
-        sign = _review.choice(view)
-        self.assertTrue(sign["enabled"])
-        [q] = view[1]["questions"]
-        self.assertEqual((q["slug"], q["change_id"], q["card_id"], sign["pins"]["stream"]), ("acme-api", 7, "t_vc", "ws-a"))
-        self.assertEqual(sign["pins"]["digest"], _review.question("t_vc", "acme/api", "acme-api", 7, SHA)["digest"])
-        retry = [*cards, _card("t_b2", "build", "running", T0 + 30, pr=_pr(), completed_at=None)]
-        view = _review.projected(_facts(retry))
-        detail, sign = view[0], _review.choice(view)
-        self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
-        self.assertEqual((detail["status"], detail["needs_you_count"]), ("in_progress", 0))
-        self.assertEqual(ws.retry_reason(3, None), "Retry 3 is running")
-
     def test_countersigned_unit_offers_revoke(self):
         cards = _verified_pr_unit()
         cards[1].update(verdict="reject")
@@ -331,6 +312,9 @@ class TestStatusAndActions(unittest.TestCase):
 
     def test_refresh_gate_and_recheck_panel_follow_the_open_change_and_the_served_panel(self):
         cards = _verified_pr_unit(panel_id=PANEL)
+        for lane in cards[1:]:
+            lane["panel_result"] = dict(id=PANEL, consensus="pass", has_disagreement=False, dissent_lead=None,
+                                        expected_lanes=2, decided_lanes=2, created_at=T0 + 1)
         detail, _ = _review.projected(_facts(cards, meta=OPEN, gate_targets=[_target()]))
         unit = detail["units"][0]
         refresh, recheck = _kinds(unit)["refresh_gate"], _kinds(unit)["recheck_panel"]
@@ -557,7 +541,7 @@ class TestRepoScopedUnits(unittest.TestCase):
         cards = [_card("t_b1", "build", "done", T0, local_target=local),
                  _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="reject"),
                  _card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
-                       verdict="pass")]
+                       verdict="pass", review_passed=False)]
         view = _review.projected(_facts(cards))
         self.assertEqual((_review.choice(view)["enabled"], view[1]["questions"][0]["change_id"]), (True, "feat-x"))
         row = _review.acceptance("feat-x", SHA, ["t_vc"])
@@ -595,7 +579,7 @@ class TestFailClosedVerdictsAndCountersign(unittest.TestCase):
                                panel_id="vp_1")]
                 self.assertEqual(ws.rounds_view(cards, {})[0]["verdicts"], {"verify-code": want})
         rerun = [_card("t_b1", "build", "done", T0), _card("t_v1", "verify-code", "done", T0 + 1, verdict="reject"),
-                 _card("t_v2", "verify-code", "done", T0 + 2, verdict="pass")]  # a re-run supersedes, a lane never
+                 _card("t_v2", "verify-code", "done", T0 + 2, verdict="pass", review_seq=2)]  # a re-run supersedes, a lane never
         self.assertEqual(ws.round_verdicts(rerun), {"verify-code": "pass"})
 
     def test_each_round_keeps_its_own_verdicts_after_a_retry(self):
@@ -1365,6 +1349,9 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                 {"id": "t_c", "title": "[verify:code] #7", "status": "done", "skill": "factonio:verify-code",
                  "offset": 10, "meta": {"verdict": "pass"}, "body": panel_tag},
             ], links=[("t_i", "t_c")])
+            from tests._repo_fixtures import seed_panel
+            seed_panel("ws-gate", {"anthropic": "t_c", "openai": "t_o"}, "t_b", panel_id=PANEL, head=SHA,
+                       change=7, repository="acme/sample", verdicts={"t_c": "pass"})
             api, client = _client()
             unit = self._get(client, "/v2/workstreams/ws-gate").json()["units"][0]
             refresh, recheck = _kinds(unit)["refresh_gate"], _kinds(unit)["recheck_panel"]
@@ -1395,7 +1382,9 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             ], links=[("t_i", "t_c")])
             from tests._landing import landing
             from tests._repo_fixtures import record_board
-            record_board(home / "kanban.db", "ws-pr152", "omnim-ai/factonio")
+            record_board(home / "kanban.db", "ws-pr152", "omnim-ai/factonio", starts={
+                "t_c": dict(cards={"code": "t_c"}, build="t_i", unit="retry", change=152, head=SHA,
+                            mechanical_checks_receipt=dict(ran=True, ok=True, hooks_ok=True), verdicts={"code": "pass"})})
             landing(workstream="ws-pr152", repo_slug="omnim-ai/factonio", why="Gate green",
                                evidence={"repo": "omnim-ai/factonio", "change_id": 152}, result="merged")
             _, client = _client()
@@ -1781,7 +1770,11 @@ def _seed_scale(home: Any, n: int) -> tuple[dict[str, str], list[str]]:
     metas: list[str] = []
     phases = (("define", "", ""), ("build", "- Unit: `u-1`\n", ""), ("verify-code", "", "reject"))
     cards = [(f"scale-{w}", w, k, phase) for w in range(n) for k, phase in enumerate(phases)]
-    cards += [(None, n, 0, ("verify-code", "", "reject")), (None, n + 1, 0, ("build", "", ""))]
+    cards += [(None, n, 0, ("review", "", "reject")), (None, n + 1, 0, ("build", "", ""))]
+    from tests._repo_fixtures import seed_review
+    for w in range(n):
+        seed_review(f"scale-{w}", {"code": f"t_{w}_2"}, repository="acme/api", unit="u-1", change=w + 1,
+                    mechanical_checks_receipt=dict(ran=True, ok=True, hooks_ok=True), head=SHA, verdicts={"code": "reject"})
     with connect_closing(db_path=home / "kanban.db") as conn:
         for workstream, w, k, (phase, stamp, verdict) in cards:
             tid = f"t_{w}_{k}"
@@ -1892,7 +1885,7 @@ class TestColdReadWorkCounts(unittest.TestCase):
             alone = client.get(f"{API}/status").json()["counts"]
             memo.clear()
             self.assertEqual(client.get(f"{API}/v2/workstreams").status_code, 200)
-            with mock.patch.object(card_scope, "card_verdict", side_effect=card_scope.card_verdict) as verdicts:
+            with mock.patch.object(card_scope, "non_review_verdict", side_effect=card_scope.non_review_verdict) as verdicts:
                 after = client.get(f"{API}/status").json()["counts"]
         self.assertEqual(after, alone)
         self.assertEqual((alone["rejected"], alone["blocked"], alone["unresolved_attention"] >= 1), (4, 1, True))

@@ -387,31 +387,26 @@ class TestAutomaticTransitions(unittest.TestCase):
             (Path(design["design_dir"]) / "DESIGN.md").write_text("# Design\n")
             _complete(design["task_id"], None)
             impl = spawn_build_card("acme/sample", workstream, "Idempotency keys", "Dedupe by delivery id")
-            ver = spawn_verification_pair("acme/sample", workstream, 21, impl_card_id=impl["task_id"], head_sha="abc1234def",
-                                          pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
+            from tests._mechanical_verify import change_base_stub
+            with change_base_stub():
+                ver = spawn_verification_pair("acme/sample", workstream, 21, impl_card_id=impl["task_id"], head_sha="abc1234def" * 4,
+                                              pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
             spawn_design_card("acme/sample", workstream, provider="off")
 
             rows = list(reversed(trail.query_decisions(workstream=workstream)))
-            self.assertEqual(
-                [(r["decision"], r["phase"]) for r in rows],
-                [
-                    ("start_workstream", "define"),
-                    ("escaped_regression", "escape"),
-                    ("spawn_design", "design"),
-                    ("spawn_build", "build"),
-                    ("spawn_verify", "verify"),
-                    ("skip_design", "design"),
-                ],
-            )
+            self.assertEqual([(r["decision"], r["phase"]) for r in rows], [
+                ("start_workstream", "define"), ("escaped_regression", "escape"), ("spawn_design", "design"),
+                ("spawn_build", "build"), ("mechanical_verify", "verify"), ("spawn_verify", "verify"), ("skip_design", "design")])
             self.assertTrue(all(r["repo_slug"] == "acme-sample" for r in rows))
             self.assertEqual(rows[0]["card_id"], started["task_id"])
             self.assertEqual(rows[1]["evidence"]["escaped_from"], "t_verify9")
             self.assertEqual(rows[2]["card_id"], design["task_id"])
             self.assertEqual(rows[3]["card_id"], impl["task_id"])
-            self.assertEqual(rows[4]["card_id"], impl["task_id"])
-            self.assertEqual(rows[4]["evidence"]["pr_number"], 21)
-            self.assertEqual(rows[4]["evidence"]["verify_code_task_id"], ver["verify_code_task_id"])
-            self.assertEqual(rows[5]["result"], "skipped")
+            self.assertEqual(rows[4]["id"], ver["mechanical_verify_decision_id"])
+            self.assertEqual(rows[5]["card_id"], impl["task_id"])
+            self.assertEqual(rows[5]["evidence"]["pr_number"], 21)
+            self.assertEqual(rows[5]["evidence"]["verify_code_task_id"], ver["verify_code_task_id"])
+            self.assertEqual(rows[6]["result"], "skipped")
             self.assertEqual(len(trail.query_decisions(workstream=plain["workstream"])), 1)
 
     def test_a_start_whose_trail_entry_fails_creates_no_card(self):  # #476: the entry precedes the first Card
@@ -445,6 +440,11 @@ class TestAutomaticTransitions(unittest.TestCase):
             with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)), auto_policy_gate():
                 tools["factonio_land_change"]["handler"](
                     {"repo": "acme/sample", "change_id": 21, "expected_head_sha": "b" * 40, "workstream": "acme-sample-i18"})
+            from tests._repo_fixtures import seed_review
+            row = trail.log_decision("spawn_verify", repo_slug="acme-sample", workstream="acme-sample-i18", phase="verify",
+                                     why="review", result="spawned", evidence=dict(pr_number=21, head_sha=head))
+            seed_review("acme-sample-i18", dict(code="t_c", behavior="t_b"), repository="acme/sample", change=21,
+                        round_id=row["id"], head=head, verdicts=dict(code="pass", behavior="pass"))
             with mock.patch("factonio.repos._run_gh", _FakeGh(green)), auto_policy_gate():
                 with mock.patch.dict(os.environ, {"HERMES_TENANT": "acme-sample-i18"}):
                     tools["factonio_land_change"]["handler"]({"repo": "acme/sample", "change_id": 21,

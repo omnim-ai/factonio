@@ -17,8 +17,9 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._repo_fixtures import build_records
+from tests._repo_fixtures import build_records, seed_review
 from tests.test_watchdog_metrics_api import (
+    _review_time,
     _api,
     _kanban_conn,
     _seed_kanban_db,
@@ -111,7 +112,19 @@ class TestCardFacts(unittest.TestCase):
                  self._task("c2", "[verify:code] y", "factonio:verify-code", created=20.0, completed=950.0)]
         runs = {"c1": [{"metadata": json.dumps({"verdict": "pass"}), "outcome": "completed"}],
                 "c2": [{"metadata": json.dumps({"verdict": "reject"}), "outcome": "completed"}]}
-        verdicts = sorted(f for f in insights.card_facts(tasks, runs) if f.kind in ("code", "behavior"))
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from factonio.verification.review_record import reviews
+        from factonio.verification.retry_charges import RetryRecords
+
+        events = []
+        for card, verdict, at in (("c1", "pass", 900), ("c2", "reject", 950)):
+            seed_review("ws-a", {"code": card, "behavior": "b" + card[-1]}, repository="acme/api", change=7,
+                        head="a" * 40, verdicts={"code": verdict}, events=events)
+            events[-1] = replace(events[-1], at=datetime.fromtimestamp(at, timezone.utc).isoformat())
+        records = RetryRecords(rounds={"ws-a": reviews(events)})
+        tasks[0]["completed_at"] = 1  # edited after handoff
+        verdicts = sorted(f for f in insights.card_facts(tasks, runs, records) if f.kind in ("code", "behavior"))
         self.assertEqual(verdicts, [Fact("code", 900_000, "ws-a", 1.0), Fact("code", 950_000, "ws-a", 0.0)])
 
     def test_units_escapes_starts_and_durations(self):
@@ -145,9 +158,8 @@ class TestCardFacts(unittest.TestCase):
         self.assertEqual(sorted(f.value for f in by_kind["phase:build"]), [30.0, 60.0, 90.0])
         self.assertNotIn("phase:define", by_kind)  # only done cards have a duration (the archived one does not)
 
-    def test_not_done_verify_cards_keep_their_verdict(self):
-        """``blocked`` + inconclusive and ``ready`` + changes requested count like `metrics.kpi`, dated by the
-        last run's end, else the card's creation."""
+    def test_unreported_check_outcomes_are_not_votes(self):
+        """Neither a run's end nor a Card's creation takes the place of handoff."""
         tasks = [self._task("blk", "[verify:diff] x", "factonio:verify-diff", status="blocked", created=10.0,
                             completed=None),
                  self._task("rdy", "[verify:code] y", "factonio:verify-code", status="ready", created=20.0,
@@ -158,8 +170,7 @@ class TestCardFacts(unittest.TestCase):
                 "rdy": [{"outcome": "changes_requested", "metadata": "{}", "ended_at": None}],
                 "bare": [{"outcome": "changes_requested", "metadata": "{}", "ended_at": 80.0}]}
         verdicts = sorted(f for f in insights.card_facts(tasks, runs) if f.kind in ("code", "behavior"))
-        self.assertEqual(verdicts, [Fact("behavior", 80_000, "ws-a", 0.0), Fact("code", 20_000, "ws-a", 0.0),
-                                    Fact("code", 70_000, "ws-a", 0.0)])
+        self.assertEqual(verdicts, [])
 
     def test_a_cancelled_card_that_never_ran_does_not_date_its_unit(self):
         stamped = _unit_body("u1")
@@ -183,7 +194,18 @@ class TestCardFacts(unittest.TestCase):
             done = {"started_at": 90.0, "ended_at": ended, "outcome": "completed", "metadata": json.dumps({"verdict": "pass"})}
             runs = {"b1": [{**done, "ended_at": 15.0, "started_at": 11.0, "metadata": "{}"}], "c1": [done], "v1": [done]}
             with self.subTest(name):
-                records = build_records(tasks, runs)
+                from factonio.ledger.builds import builds
+                from factonio.verification.review_record import reviews
+                from factonio.verification.retry_charges import RetryRecords
+                from tests._repo_fixtures import seed_build, seed_review
+
+                events = []
+                seed_build("ws-a", "b1", "u1", repository="acme/api", created=10, seq=1, events=events,
+                           handoff=dict(pr_number=1, head_sha="a" * 40))
+                seed_review("ws-a", dict(code="c1", behavior="v1"), repository="acme/api", change=1, head="a" * 40,
+                            unit="u1", build="b1", events=events, verdicts=dict(code="pass", behavior="pass") if ended <= 100 else {})
+                at_admission = RetryRecords(histories={"ws-a": builds(events)}, rounds={"ws-a": reviews(events)})
+                records = build_records([*at_admission.inputs("ws-a", tasks[:3]), tasks[-1]], runs)
                 self.assertFalse(any(f.kind == "unit" for f in insights.card_facts(tasks, runs)))
                 units = [f for f in insights.card_facts(iter(tasks), {}, records) if f.kind == "unit"]
                 self.assertEqual(units, [Fact("unit", 10_000, "ws-a", executions)])
@@ -442,6 +464,13 @@ class TestInsightsRoute(unittest.TestCase):
                 ("c-old", "code", "ws", "done", now - 10 * 86400, {"verdict": "reject"}),
                 ("b-in", "behavior", "ws", "done", now - 3600, {"verdict": "inconclusive"}),
             ])
+            from tests._repo_fixtures import seed_review
+            with _review_time(now - 10 * 86400):
+                seed_review("ws", dict(code="c-old", behavior="b-old"), repository="acme/api", change=1,
+                            head="a" * 40, verdicts=dict(code="reject", behavior="pass"))
+            with _review_time(now - 3600):
+                seed_review("ws", dict(code="c-in", behavior="b-in"), repository="acme/api", change=1,
+                            head="b" * 40, verdicts=dict(code="pass", behavior="inconclusive"))
             week = self._get("?range=7d").json()
             self.assertEqual(week["buckets"][-1]["code_check"], {"pass": 1, "total": 1})
             self.assertEqual(week["buckets"][-1]["behavior_check"], {"pass": 0, "total": 1})

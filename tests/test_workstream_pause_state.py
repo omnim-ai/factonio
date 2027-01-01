@@ -513,20 +513,18 @@ class TestResumeIncomplete(unittest.TestCase):
         self.assertEqual((len(_rows("resume_workstream")), _open_holds()), (1, []))
 
     def test_an_interrupted_resume_stays_paused_and_the_next_starts_a_fresh_full_round(self):
-        """UC5 and UC26 (b), injected creation error: the created Code Check C1 stays under the hold across ticks;
-        the next resume archives it and creates one fresh Code Check and Behavior Check."""
+        """The interrupted pair rolls back together. The hold stays until a full pair can be created."""
         from factonio.orchestrator import pause_resume as R
 
         with _paused_finished_feature() as ctx:
             with _failing("factonio:verify-behavior", OSError("disk full on the Behavior Check")):
                 first = R.resume_workstream(WS)
             self._assert_incomplete(first, ctx["decision"], "disk full on the Behavior Check")
-            [c1] = _verify_cards()
-            self.assertEqual((c1["title"].split()[0], c1["status"]), ("[verify:code]", "todo"))
+            self.assertEqual((_verify_cards(), first["started"]), ([], []))
             before = _board_state()
             self.assertEqual((_dispatch(3), _board_state()), ([], before))
             second = R.resume_workstream(WS)
-            self._assert_one_fresh_round(second, [c1["id"]], ["[verify:code]", "[verify:behavior]"])
+            self._assert_one_fresh_round(second, [], ["[verify:code]", "[verify:behavior]"])
             self.assertEqual(_status(ctx["queued"]), "ready")
 
     def test_a_pending_gate_keeps_the_resume_incomplete_until_a_later_resume(self):
@@ -654,8 +652,7 @@ class TestResumeIncomplete(unittest.TestCase):
             self.assertEqual((R.resume_workstream(WS)["started"], len(_verify_cards())), ([], 2))
 
     def test_a_missing_required_specialist_keeps_resume_incomplete_and_the_next_starts_a_full_round(self):
-        """UC16: the built-in pair alone is not a complete round; the next resume archives it and creates the pair
-        and the reviewer afresh."""
+        """UC16: a failed delivery leaves no partial round; the next resume creates all three Cards."""
         from factonio.config.config import list_repos, save_repos_store
         from factonio.orchestrator import pause_resume as R
 
@@ -669,7 +666,7 @@ class TestResumeIncomplete(unittest.TestCase):
                 first = R.resume_workstream(WS)
             self._assert_incomplete(first, ctx["decision"], "maint")
             earlier = [c["id"] for c in _verify_cards()]
-            self.assertEqual(len(earlier), 2)
+            self.assertEqual(earlier, [], "a failed delivery must not leave the built-in pair behind")
             second = R.resume_workstream(WS)
             self._assert_one_fresh_round(second, earlier, ["[verify:code]", "[verify:behavior]", "[specialist:maint]"])
             self.assertEqual(_status(ctx["queued"]), "ready")
@@ -818,7 +815,7 @@ class TestResumeDueFromRecords(unittest.TestCase):
         with _board() as conn:
             build = self._unit(conn, unit)
         _finish_build(build, ctx["entry"], branch, head)
-        _fake_round(ctx["entry"], {"branch": branch, "head_sha": head, "unit": unit}, done=True)
+        _fake_round(ctx["entry"], {"branch": branch, "head_sha": head, "unit": unit, "impl_card_id": build}, done=True)
         subprocess.run(["git", "-C", str(ctx["repo"]), "branch", "-D", branch], check=True, capture_output=True)
         return head
 
@@ -876,32 +873,22 @@ class TestResumeDueFromRecords(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual([c.kwargs.get("unit") for c in spawn.call_args_list], [None])  # only the feature Build
 
-    def test_a_done_mechanical_only_round_in_any_recorded_spelling_settles_its_unit(self):
-        """Evidence-integrity review t_99add702: a done Code Check-only round settles its Unit whether its row uses
-        the canonical spelling or the pre-rename one the panel reader accepts (``layer_a_deterministic``,
-        ``layer_a_receipt``, ``verify_diff_task_id``): resume starts no round and archives nothing of it."""
+    def test_a_done_mechanical_only_round_with_a_receipt_settles_its_unit(self):
         from hermes_cli import kanban_db as kb
+        from tests._repo_fixtures import seed_review
 
-        from factonio import trail
-
-        receipt = {"ran": True, "ok": True, "hooks_ok": True}
-        spellings = {"canonical": {"blackbox_mode": "mechanical_only", "mechanical_checks_receipt": receipt},
-                     "historical": {"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": receipt}}
-        for name, mode in spellings.items():
-            with self.subTest(spelling=name), _paused_finished_feature() as ctx:
-                with _board() as conn:
-                    code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
-                    kb.complete_task(conn, code, result="pass", summary="pass", force=True)
-                lane = "verify_code_task_id" if name == "canonical" else "verify_diff_task_id"
-                trail.record_transition("spawn_verify", workstream=WS, repo_slug=ctx["entry"]["slug"], phase="verify",
-                                        card_id=ctx["build"], why="round", result="spawned", evidence={
-                                            "branch": "feat", "head_sha": ctx["head"], lane: code,
-                                            "blackbox_card_id": None, **mode})
-                with mock.patch("factonio.orchestrator.spawn_verification_pair",
-                                side_effect=AssertionError("a Verification round was started")):
-                    res = self._resume_without_branch_reads()
-                self.assertTrue(res["ok"], res)
-                self.assertEqual((res["started"], res["invalidated"], _status(code)), ([], [], "done"))
+        with _paused_finished_feature() as ctx:
+            with _board() as conn:
+                code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
+                kb.complete_task(conn, code, result="pass", summary="pass", force=True)
+            seed_review(WS, {"code": code}, repository=ctx["entry"]["repo"], branch="feat", head=ctx["head"],
+                        build=ctx["build"], mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True},
+                        verdicts={"code": "pass"})
+            with mock.patch("factonio.orchestrator.spawn_verification_pair",
+                            side_effect=AssertionError("a Verification round was started")):
+                res = self._resume_without_branch_reads()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["started"], res["invalidated"], _status(code)), ([], [], "done"))
 
 
 class TestNoAutomaticRecovery(unittest.TestCase):

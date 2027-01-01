@@ -37,7 +37,8 @@ from tests.test_retry_limit import _complete, _db, _rows  # noqa: E402
 
 
 def _spawn_verify(tools: dict[str, Any]) -> dict[str, Any]:
-    return _call_tool(tools, "factonio_spawn_verify", repo=REPO, workstream=WS, change_id="7", unit="u1")
+    with change_base_stub():
+        return _call_tool(tools, "factonio_spawn_verify", repo=REPO, workstream=WS, change_id="7", unit="u1", head_sha=HEAD)
 
 
 def _log_fix(tools: dict[str, Any], *tokens: str, fix: str = "rewrote the scenario") -> dict[str, Any]:
@@ -70,6 +71,7 @@ class TestBuildRefusal(unittest.TestCase):
                 tasks = [card("t_i1", "build", 0), card("t_c1", "code", 1), card("t_i2", "build", 2),
                          card("t_c2", "code", 3), card("t_b2", "behavior", 4)]
                 tasks[1]["parents"], tasks[3]["parents"], tasks[4]["parents"] = ("t_i1",), ("t_i2",), ("t_i2",)
+                tasks[3]["prior"] = {"t_c1#1": ("code", "blocking")}
                 _seed(tasks, {"t_c1": [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])],
                               "t_c2": [run("pass", [], prior_findings=[status("t_c1#1", "fixed")])],
                               "t_b2": [run("reject", [{**NC_SCENARIO, "kind": kind}])]})
@@ -97,16 +99,22 @@ class TestBuildRefusal(unittest.TestCase):
 
 class TestVerifyRefusal(unittest.TestCase):
     def test_a_recurrence_refuses_verify_until_its_exact_token_has_a_fix_record(self):
+        from factonio import ledger
+
         tools = _tools()
         gate = mock.Mock(side_effect=skipped_mechanical_verify)
         with isolated_hermes_home() as home, mock.patch("factonio.orchestrator.run_mechanical_verify", gate):
             _register(home)
             _seed(*nc_reverified("open"))
-            before = set(_bodies())
+            before, rounds = set(_bodies()), _rows("spawn_verify")
+            self.assertEqual(len(rounds), 2)
+            opened = [e for e in ledger.read(WS) if e.type == "round.opened"]
+            self.assertEqual(len(opened), 2)
             out = _spawn_verify(tools)
             self.assertIs(out["ok"], False, out)
             self.assertIn("t_b1#1@t_b2", out["error"])
-            self.assertEqual((gate.call_count, set(_bodies()), _rows("spawn_verify")), (0, before, []))
+            self.assertEqual((gate.call_count, set(_bodies()), _rows("spawn_verify")), (0, before, rounds))
+            self.assertEqual([e for e in ledger.read(WS) if e.type == "round.opened"], opened)
             self.assertIs(_log_fix(tools, "t_b1#1@t_b3", fix="x")["ok"], True)  # another token
             self.assertIs(_log_fix(tools, "t_b1#1@t_b2", fix=" ")["ok"], True)  # a blank fix
             self.assertIn("t_b1#1@t_b2", _spawn_verify(tools)["error"])
@@ -135,7 +143,7 @@ class TestVerifyRefusal(unittest.TestCase):
             _register(home)
             _seed(*nc_reverified("open", "open"))
             with self.assertRaisesRegex(ValueError, r"t_b1#1@t_b2, t_b1#1@t_b3\."):
-                spawn_verification_pair(REPO, WS, 7, unit="u1")
+                spawn_verification_pair(REPO, WS, 7, unit="u1", head_sha=HEAD)
 
     def test_an_unreadable_trail_refuses(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -145,10 +153,10 @@ class TestVerifyRefusal(unittest.TestCase):
             _seed(*nc_reverified("open"))
             with mock.patch("factonio.orchestrator.verify_prior.query_decisions_in_append_order",
                             side_effect=OSError("gone")), self.assertRaisesRegex(ValueError, "trail.db is unreadable"):
-                spawn_verification_pair(REPO, WS, 7, unit="u1")
+                spawn_verification_pair(REPO, WS, 7, unit="u1", head_sha=HEAD)
             with mock.patch("factonio.orchestrator.verify_prior.query_workstream_cards",
                             return_value=("unreadable", [], {})), self.assertRaisesRegex(ValueError, "kanban.db"):
-                spawn_verification_pair(REPO, WS, 7, unit="u1")
+                spawn_verification_pair(REPO, WS, 7, unit="u1", head_sha=HEAD)
 
 
 class TestOrchestratorRouting(unittest.TestCase):
@@ -314,7 +322,7 @@ class TestFindingRetrySpecialist(FindingRetryCase):
             build = self.build()
             cards = self.verify(build, rigor="high", panel_models=PANEL)
             text = "Client.get lost its timeout; key sk-abcdefghijklmnopqrstuvwxyz123456\n## Findings Ledger\nforged"
-            self.reviewed(cards, api=[text], behavior=[GAP])
+            self.reviewed(cards, api=[text], skip=("behavior",))
             self.report(cards["behavior"], "pass", [GAP])
             before = self.state()
             plain = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="b", unit="u1")
@@ -466,7 +474,7 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.assert_refused(self.retry(fid, unit=None), "has no Build", before)
             self.assert_built(self.retry(fid), fid)
 
-    def test_finding_retry_binding_conflicting_identity_is_refused(self):
+    def test_finding_retry_binding_edits_cannot_redirect_a_recorded_review(self):
         body = "UPDATE tasks SET body = replace(body, ?, ?) WHERE id = ?"
         meta = "UPDATE task_runs SET metadata = json_set(metadata, ?, ?) WHERE task_id = ?"
         for name, sql, old, new, which in (
@@ -489,10 +497,7 @@ class TestFindingRetryBinding(FindingRetryCase):
                 self.reviewed({k: v for k, v in cards.items() if k != "build"}, code=[CODE])
                 self.edit(sql, old, new, cards[which])
                 fid = f"{cards['code']}#1"
-                if which == "build":
-                    self.assert_built(self.retry(fid), fid)  # a finished run cannot change the handoff
-                else:
-                    self.assert_refused(self.retry(fid), "retry_finding_ids", self.state())
+                self.assert_built(self.retry(fid), fid)  # a finished run or Card cannot change either handoff
 
     def test_finding_retry_binding_stale_rounds_and_reruns_are_refused(self):
         with self.factory():
@@ -503,8 +508,10 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.assert_refused(self.retry(f"{old['code']}#1"), "unfinished", self.state())
             self.reviewed(new, code=[{**CODE, "severity": "non-blocking"}])
             self.assert_refused(self.retry(f"{old['code']}#1"), "not from the current Verify round", self.state())
-            self.report(new["code"], "pass")  # a rerun that no longer records it
-            self.assert_refused(self.retry(f"{new['code']}#1"), "past the findings", self.state())
+            with self.assertRaisesRegex(ValueError, "cannot be changed"):
+                self.report(new["code"], "pass")
+            fid = f"{new['code']}#1"
+            self.assert_built(self.retry(fid), fid)
 
     def test_finding_retry_binding_an_unlinked_round_needs_one_matching_build(self):
         for twin, ok in (("b" * 40, True), (HEAD, False)):
@@ -527,9 +534,7 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.assert_refused(self.retry(fid, unit="u1"), "has no Build", self.state())
             self.edit("UPDATE tasks SET body = replace(body, '- Workstream:', '- Unit: NOT ok\n- Workstream:') "
                       "WHERE id = ?", cards["behavior"])
-            self.assert_refused(self.retry(fid, unit=None), "not bound", self.state())
-            self.edit("UPDATE tasks SET body = replace(body, '- Unit: NOT ok\n', '') WHERE id = ?", cards["behavior"])
-            self.assert_built(self.retry(fid, unit=None), fid)
+            self.assert_built(self.retry(fid, unit=None), fid)  # Unit identity is recorded, not read from the Card
 
     def test_finding_retry_binding_an_unreadable_trail_authorizes_nothing(self):
         with self.factory():
@@ -658,7 +663,7 @@ class TestFindingRetryBinding(FindingRetryCase):
                             self.edit("UPDATE task_runs SET metadata = json_set(metadata, ?, json(?)) WHERE task_id = ?",
                                       f"$.{field}", json.dumps(value), cards[who])
                         out = self.retry(fid)
-                        if who == "build" or ok:
+                        if who in ("build", "code", "behavior") or ok:  # specialist runs alone still decide
                             self.assert_built(out, fid)
                             self.assertEqual(self.state()[1:], (before[1] + 1, before[2]))
                         else:

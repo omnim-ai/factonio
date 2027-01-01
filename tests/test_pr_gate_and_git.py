@@ -347,15 +347,22 @@ class TestMergeReadbackAndLocalSync(unittest.TestCase):
     def _merge(self, readback: Any, *, local: Optional[Path] = None, merge_rc: int = 0) -> tuple[dict, FakeGh]:
         from factonio.repos import add_repo, merge_pr
 
+        from tests._repo_fixtures import seed_review
+        from factonio.trail import landings
+        from tests.test_merge_method_and_ask_defaults import _register
+        number = 12 + len(landings())
         if local is not None:
             add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
+        elif number == 12:
+            _register(Path(os.environ["HERMES_HOME"]), checkout=False)
+        seed_review(f"t-sync-{number}", {"code": f"t_c{number}", "behavior": f"t_b{number}"}, repository="acme/sample",
+                    change=number, head=HEAD_SHA, verdicts={"code": "pass", "behavior": "pass"})
         fake = FakeGh(_pr(), merge_rc=merge_rc, readback=readback)
         # The fake PR head is absent from a real fixture checkout, which a pinned merge now refuses; these tests
         # cover readback and local sync, so the formal_spec gate (pinned in TestMergePinnedFormalGate) is stubbed.
         with mock.patch("factonio.repos._run_gh", fake), \
                 mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):
-            from factonio.trail import landings
-            return merge_pr("acme/sample", 12 + len(landings()), expected_head_sha=HEAD_SHA), fake
+            return merge_pr("acme/sample", number, expected_head_sha=HEAD_SHA), fake
 
     def test_queued_closed_and_readback_failures(self):
         with isolated_hermes_home(stores=True):
@@ -963,6 +970,9 @@ class TestTieredTrunkDrift(unittest.TestCase):
             repo = Repo(home)
             repo.register()
             verified = repo.head
+            from tests._repo_fixtures import seed_review
+            seed_review("t-rebase", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head=verified, verdicts={"code": "pass", "behavior": "pass"})
             repo.trunk({"c.txt": "unrelated\n"})
             _git(repo.seed, "checkout", "-q", "feat/x")
             _git(repo.seed, "rebase", "-q", "main")
@@ -1174,6 +1184,9 @@ class TestTieredTrunkDrift(unittest.TestCase):
             rebased = _git(repo.seed, "rev-parse", "HEAD")
             _git(repo.seed, "push", "-q", "--force", "origin", "feat/x")
             _git(repo.seed, "checkout", "-q", "main")
+            from tests._repo_fixtures import seed_review
+            seed_review("t-rebase", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head=verified, verdicts={"code": "pass", "behavior": "pass"})
             gh = Gh({12: _pr_node(head_branch="feat/x", head_sha=rebased)}, views=views)
             with mock.patch("factonio.repos._run_gh", gh):
                 merged = merge_pr(
@@ -1493,6 +1506,9 @@ class TestCliAndTools(unittest.TestCase):
     def test_merge_tool_refuses_stacked_by_default(self):
         with isolated_hermes_home(stores=True) as home:
             _register_ask(home, checkout=False)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-stack", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=11,
+                        base="s/1", head="2" * 40, verdicts={"code": "pass", "behavior": "pass"})
             handler = self._tools()["factonio_land_change"]["handler"]
             views = {11: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "s/1"}}
             gh = Gh(_stack_prs(), views=views)
@@ -1551,6 +1567,11 @@ class TestMergeTrailAudit(unittest.TestCase):
             self.assertFalse(refused["ok"])
             self.assertIn("allow_stacked_merge=True", refused["error"])
 
+            from tests._repo_fixtures import seed_review
+            for number in (10, 11):
+                seed_review(self.CTX["workstream"], {"code": f"t_c{number}", "behavior": f"t_b{number}"},
+                            repository="acme/sample", change=number, head=prs[number]["headRefOid"],
+                            unit=f"u{number}", verdicts={"code": "pass", "behavior": "pass"})
             restacked = dict(prs)
             restacked[11] = _pr_node(11, head_branch="s/2", head_sha="2" * 40, base_branch="main")
             with mock.patch("factonio.repos._run_gh", Gh(restacked, views=views)):
@@ -1579,6 +1600,9 @@ class TestMergeTrailAudit(unittest.TestCase):
             repo = Repo(home)
             repo.register()
             verified = repo.head
+            from tests._repo_fixtures import seed_review
+            seed_review(self.CTX["workstream"], {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=12,
+                        head=verified, verdicts={"code": "pass", "behavior": "pass"})
             repo.trunk({"c.txt": "unrelated\n"})
             _git(repo.seed, "checkout", "-q", "feat/x")
             _git(repo.seed, "rebase", "-q", "main")
@@ -1607,6 +1631,9 @@ class TestMergeTrailAudit(unittest.TestCase):
     def test_explicit_stacked_override_is_flagged(self):
         with isolated_hermes_home(stores=True) as home:
             _register_ask(home, checkout=False)
+            from tests._repo_fixtures import seed_review
+            seed_review(self.CTX["workstream"], {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=11,
+                        base="s/1", head="2" * 40, verdicts={"code": "pass", "behavior": "pass"})
             handler = self._handler()
             views = {11: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "s/1"}}
             with mock.patch("factonio.repos._run_gh", Gh(_stack_prs(), views=views)):

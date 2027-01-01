@@ -287,7 +287,9 @@ def review_versions() -> dict[str, int]:
         if path is None:
             return {}
         with _snapshot(path) as db:
-            return dict(db.execute("SELECT stream, max(seq) FROM events WHERE type IN ('decision.asked','action.settled') GROUP BY stream"))
+            return dict(db.execute("SELECT stream, max(seq) FROM events WHERE type IN "
+                                   "('decision.asked','action.settled','round.opened','check.reported','plan.submitted',"
+                                   "'plan.adopted','decision.made') GROUP BY stream HAVING max(type='round.opened')"))
 
 
 def latest_id(*, attention: bool = False) -> str | None:

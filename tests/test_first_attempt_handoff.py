@@ -164,8 +164,14 @@ def _rerun_source() -> Iterator[tuple[str, str]]:
             {"finding_ids": ["t_c1#1"], "scope": "empty items", "proof": OLD_PROOF}]))
         again("t_c1", 115, board.run("reject", [_finding(1, "duplicate item")], head_sha=board.SHA2))
         card_id, body = _build()
-        sources = [re.findall(r"^- Prior finding sources: (.*)$", text, re.MULTILINE) for text in (first, body)]
-        assert sources[0] != sources[1], "the second Card is bound to the rerun"
+        from factonio import ledger
+        from factonio.ledger.builds import builds
+
+        repairs = builds(ledger.read(board.WS))["u1"].ordinary[-2:]
+        assert [attempt.card_id for attempt in repairs] == [repair, card_id]
+        sources = [attempt.start.data["sources"]["t_c1#1"] for attempt in repairs]
+        assert sources[0] == sources[1], "a board run cannot change the recorded source"
+        assert "empty item" in body and "duplicate item" not in body
         yield card_id, body
 
 
@@ -214,8 +220,14 @@ def _behavior(scenarios: dict[str, str]) -> Callable[[], contextlib.AbstractCont
             scope.mkdir(parents=True)
             for name, text in scenarios.items():
                 (scope / name).write_text(text, encoding="utf-8")
-            card_id = spawn_verification_pair(board.REPO, board.WS, 7, unit="u1")["verify_behavior_task_id"]
-            yield card_id, board._bodies()[card_id]
+            card_id = spawn_verification_pair(board.REPO, board.WS, 7, unit="u1", head_sha=HEAD)["verify_behavior_task_id"]
+            from hermes_cli import kanban_db as kb
+            from hermes_cli.kanban_db_connect import connect_closing
+            with connect_closing() as conn:
+                assert kb.claim_task(conn, card_id)
+                active = kb.get_task(conn, card_id).current_run_id
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_RUN_ID": str(active)}):
+                yield card_id, board._bodies()[card_id]
     return delivered
 
 
@@ -715,7 +727,9 @@ class TestContextControls(unittest.TestCase):
             self.assertIn("- Unit: `u1`\n", card)
             for text in texts:
                 self.assertRegex(text, r"\A# .+\n\nUnit: u1\nSetup: .+\nAction: .+\nExpected: .+\n\Z")
-            self._grade(case, card_id, rows)
+        for row in rows:
+            with case.delivered() as (fresh_id, _):
+                self._grade(case, fresh_id, [row])
 
     def test_a_context_that_contradicts_the_report_fails_whatever_is_answered(self) -> None:
         case = _case("behavior check")

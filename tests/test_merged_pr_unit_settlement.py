@@ -32,12 +32,8 @@ def _client(mod):
     return TestClient(app)
 
 
-def _insert_cards(
-    db_path: Path,
-    workstream: str,
-    rows: list[dict[str, Any]],
-    links: list[tuple[str, str]] = (),  # type: ignore[assignment]
-) -> None:
+def _insert_cards(db_path: Path, workstream: str, rows: list[dict[str, Any]],
+                  links: list[tuple[str, str]] | tuple[()] = ()) -> None:
     from hermes_cli.kanban_db_connect import connect_closing
 
     now_ts = time.time()
@@ -48,18 +44,8 @@ def _insert_cards(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills,"
                 " block_kind, result, created_at, started_at, body)"
                 " VALUES (?, ?, 'factonio', ?, ?, 'sess_repro', ?, ?, ?, ?, ?, ?)",
-                (
-                    row["id"],
-                    row["title"],
-                    row["status"],
-                    workstream,
-                    json.dumps([row["skill"]]),
-                    row.get("block_kind"),
-                    row.get("result"),
-                    created,
-                    created,
-                    row.get("body", ""),
-                ),
+                (row["id"], row["title"], row["status"], workstream, json.dumps([row["skill"]]),
+                 row.get("block_kind"), row.get("result"), created, created, row.get("body", "")),
             )
             meta = row.get("meta")
             if meta is not None:
@@ -68,11 +54,7 @@ def _insert_cards(
                     " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
                     (row["id"], created, created + 5, json.dumps(meta)),
                 )
-        for parent_id, child_id in links:
-            conn.execute(
-                "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
-                (parent_id, child_id),
-            )
+        conn.executemany("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", links)
         conn.commit()
 
 
@@ -132,7 +114,7 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
         from factonio import metrics
 
         with isolated_hermes_home() as home:
-            pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 155}
+            pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 155, "head_sha": "a" * 40}
             _insert_cards(
                 home / "kanban.db",
                 "ws-feat-155",
@@ -146,10 +128,28 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
                 ],
                 links=[("t_155_i", "t_155_c"), ("t_155_i", "t_155_b")],
             )
-            # Fail-closed before trail.db exists: zero PRs treated as merged.
+            from tests._repo_fixtures import record_board
+            from tests.test_merge_method_and_ask_defaults import _register
+
+            repo = "omnim-ai/factonio"
+            _register(home, repo, checkout=False)
+            record_board(home / "kanban.db", "ws-feat-155", repo, starts={"t_155_c": dict(
+                cards={"code": "t_155_c", "behavior": "t_155_b"}, change=155, build="t_155_i", head="a" * 40,
+                verdicts={"code": "pass", "behavior": "inconclusive"})})
+            # Without a landing receipt, zero PRs are treated as merged.
             before = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155")
             self.assertEqual(before["counts"]["unresolved_attention"], 1)
 
+            # Keep the verification history but no landing in the comparison ledger.
+            import sqlite3
+            from contextlib import closing
+            from factonio.ledger.store import ledger_path
+
+            unmerged = home / "unmerged.db"
+            unmerged.with_suffix(".lock").touch(mode=0o600)
+            unmerged.touch(mode=0o600)
+            with closing(sqlite3.connect(ledger_path())) as source, closing(sqlite3.connect(unmerged)) as dest:
+                source.backup(dest)
             # Merged under a dedicated re-verification workstream for the same (repo, pr_number).
             from tests._landing import landing
             landing(workstream="ws-reverify-155", repo_slug="omnim-ai/factonio",
@@ -176,7 +176,7 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             corrupt.write_bytes(b"not sqlite" * 32)
             independent = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155", trail_db=corrupt)
             self.assertEqual(independent["counts"]["unresolved_attention"], 0)
-            with mock.patch("factonio.ledger.store.ledger_path", return_value=home / "empty.db"):
+            with mock.patch("factonio.ledger.store.ledger_path", return_value=unmerged):
                 degraded = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155")
                 self.assertEqual(degraded["counts"]["unresolved_attention"], 1)
             with mock.patch("factonio.ledger.store.ledger_path", return_value=corrupt), self.assertRaises(ledger.LedgerUnavailable):

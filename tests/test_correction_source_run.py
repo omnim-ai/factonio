@@ -59,8 +59,13 @@ class TestCorrectionSourceRun(unittest.TestCase):
                 repair = first["task_id"]
                 brief = _cards()[repair]["body"]
                 self.assertIn(f"- Mandatory findings: `{fid}`", brief)
-                self.assertIn(f'Card `t_original`, run "{issued}"', brief)
-                self.assertIn("- Prior finding sources:", brief)
+                from factonio import ledger
+                from factonio.ledger.builds import builds
+                report = next(e for e in ledger.read(WS) if e.type == "check.reported" and e.data["card_id"] == "t_original")
+                self.assertIn(f'Card `t_original`, run "{report.id}"', brief)
+                self.assertIn("empty item", brief)
+                self.assertNotIn("duplicate item", brief)
+                self.assertEqual(builds(ledger.read(WS))["u1"].ordinary[-1].start.data["sources"][fid], [report.id, SHA1])
                 if rerun == "after issue":
                     finish("t_original", 111, reject("duplicate item"))
                 fixed = run(**change, head_sha=SHA2, corrections=[
@@ -72,33 +77,26 @@ class TestCorrectionSourceRun(unittest.TestCase):
                     conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?",
                                  (json.dumps(dict(change, pr_number=8)), repair))
                     conn.execute("UPDATE tasks SET body = ? WHERE id = ?",
-                                 (brief.replace(f"=`{issued}`@", "=`9999`@"), repair))
+                                 (brief.replace(report.id, "e_000000000099"), repair))
                 if rerun == "after completion":
                     finish("t_original", 115, reject("duplicate item"))
                 selected = source_id()
                 self.assertEqual(selected != issued, rerun in ("after issue", "after completion"))
-                header = (f"- Prior findings: `{fid}`=code/blocking\n"
-                          f"- Prior finding sources: `{fid}`=`{selected}`@`{SHA1}`\n")
-                recheck = {**card("t_check", "code", 20, header=header), "parents": (repair,)}
+                recheck = dict(card("t_check", "code", 20), parents=(repair,), change=7, prior={fid: ("code", "blocking")})
                 _seed([recheck], {"t_check": [run("reject", [], head_sha=SHA2, prior_findings=[
                     {"id": fid, "status": "open", "evidence": "failing parser case"}])]})
                 before = set(_cards())
                 out = request()
                 added = set(_cards()) - before
-                if selected != issued:
-                    self.assertIs(out["ok"], True, (out.get("error"), [_cards()[cid]["title"] for cid in added]))
-                    self.assertEqual((added, _rows("spawn_assessment")), ({out["task_id"]}, []))
-                    body = _cards()[out["task_id"]]["body"]
-                    self.assertIn(f"- Mandatory findings: `{fid}`", body)
-                    self.assertIn(f'Card `t_original`, run "{selected}"', body)
-                    self.assertIn("duplicate item", body)
-                else:
-                    self.assertIs(out["ok"], False, out)
-                    limit = out["retry_limit"]
-                    self.assertEqual((limit["awaiting"], limit["retries_used"], limit["max_retries"]),
-                                     ("assessment", 1, 3))
-                    self.assertEqual(added, {limit["assessment_task_id"]})
-                    self.assertIn(f"same blocking findings open ({fid})", out["error"])
+                self.assertIs(out["ok"], False, out)
+                limit = out["retry_limit"]
+                self.assertEqual((limit["awaiting"], limit["retries_used"], limit["max_retries"]), ("assessment", 1, 3))
+                self.assertEqual(added, {limit["assessment_task_id"]})
+                self.assertEqual(len(_rows("spawn_assessment")), 1)
+                self.assertIn(f"same blocking findings open ({fid})", out["error"])
+                body = _cards()[limit["assessment_task_id"]]["body"]
+                self.assertIn("empty item", body)
+                self.assertNotIn("duplicate item", body)
 
     def test_only_the_lane_whose_finding_run_is_unchanged_stops_the_retry(self) -> None:
         tools = _tools()
@@ -110,7 +108,7 @@ class TestCorrectionSourceRun(unittest.TestCase):
             return _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, unit="u1", title="Repair",
                               body="Fix both blockers")
 
-        for rerun, kept in (("behavior", "code"), ("code", "behavior")):
+        for rerun in lanes:
             with self.subTest(rerun=rerun), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
                 checks = [{**card(cid, lane, n), "parents": ("t_first",)} for n, (lane, cid) in enumerate(lanes.items(), 2)]
@@ -129,12 +127,13 @@ class TestCorrectionSourceRun(unittest.TestCase):
                         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, "
                                      "metadata) VALUES (?, 'factonio', 'done', ?, ?, 'completed', ?)",
                                      (cid, at, at + 1, record["metadata"]))
-                _seed([{**card(f"{cid}2", lane, 20), "parents": (repair,)} for lane, cid in lanes.items()],
+                _seed([dict(card(f"{cid}2", lane, 20), parents=(repair,), change=7, prior={f"{cid}#1": ("code", "blocking")})
+                       for lane, cid in lanes.items()],
                       {f"{cid}2": [run("reject", [], head_sha=SHA2, prior_findings=[
                           {"id": f"{cid}#1", "status": "open", "evidence": "still fails"}])] for cid in lanes.values()})
                 out = request()
                 self.assertIs(out["ok"], False, out)
-                self.assertIn(f"same blocking findings open ({lanes[kept]}#1)", out["error"])
+                self.assertIn(f"same blocking findings open ({', '.join(ids)})", out["error"])
                 body = _cards()[out["retry_limit"]["assessment_task_id"]]["body"]
-                self.assertIn(f"- Repeated blockers: `{lanes[kept]}#1`\n", body)
+                self.assertIn(f"- Repeated blockers: `{ids[0]}` `{ids[1]}`\n", body)
                 self.assertEqual(ledger_open_code_ids(body), ids)

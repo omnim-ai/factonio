@@ -64,10 +64,8 @@ def unit_retry_entry(repo: Mapping[str, Any], unit: Optional[str], tasks: list[d
 def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]],
                             runs: Mapping[str, Any]) -> RetryContext:
     """The `RetryContext` a Build and a specialist rerun of ``unit`` share. Must run under `kanban_spawn_lock`."""
-    from ..ledger.builds import review_inputs
-
     records = read_retry_records()
-    tasks = review_inputs(dict(records.units(workstream)), tasks)
+    tasks = records.inputs(workstream, tasks)
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     tasks = repair_cards(tasks, records.merge_only)
     builds = unit_builds(tasks, unit)
@@ -111,7 +109,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     if allowed:
         from ..ledger.builds import UnitBuilds
         earlier = records.units(workstream).get(unit, UnitBuilds()).ordinary
-        previous = earlier[-1].delivery.data["result"] if earlier else None
+        previous = builds[-1] if earlier else None
         charge = admission_charge(tasks, runs, records, unit, previous, int(time.time()), selected)
         return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason, "charge": charge,
                 "decision_section": decision_section(decision, runs, mode) if decision else ""}

@@ -16,16 +16,16 @@ from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_
 from ..foundation.validators import full_sha_or_none, validate_default_branch
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, stored_text
 from ..metrics.card_scope import linked_cards, without_replaced_attempts
-from ..trail import query_decisions_by_name, query_decisions_in_append_order
+from ..trail import query_decisions_in_append_order
 from ..ledger.publications import publications as active_publications
 from ..verification.findings_ledger import GROUP_OPEN_CODE, build_findings_ledger, ledger_groups
-from ..verification.pause import FORGE_DECISIONS
+from .rebase_updates import is_repo as _is_repo, recorded_updates
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import fetch_branch, remote_branch_commit, verify_commit
 from .pause_gate import live_source_refusal
 from .pr_gate import inspect_pr_gate
 from .rebase_core import (
-    HeadUpdate, RebaseRefused, RebaseRequest, RebaseUnreadable, follow_updates, newest_completed_build, require_target,
+    RebaseRefused, RebaseRequest, RebaseUnreadable, follow_updates, newest_completed_build, require_target,
 )
 
 
@@ -39,14 +39,6 @@ class Provenance:
     head_sha: str
     verified_heads: tuple[str, ...]
     open_repairs: tuple[str, ...]
-
-
-def _names(entry: Mapping[str, Any]) -> set[str]:
-    return {str(entry[k]).lower() for k in ("repo", "slug") if entry.get(k)}
-
-
-def _is_repo(value: Any, entry: Mapping[str, Any]) -> bool:
-    return isinstance(value, str) and value.lower() in _names(entry)
 
 
 def _published_link(req: RebaseRequest, entry: Mapping[str, Any], branch: Any, head: Optional[str]) -> bool:
@@ -73,26 +65,6 @@ def _recorded_build(req: RebaseRequest, entry: Mapping[str, Any], attempt: Attem
     return branch, head
 
 
-def _update_of(row: Mapping[str, Any], req: RebaseRequest, entry: Mapping[str, Any]) -> Optional[HeadUpdate]:
-    """``row`` as a sent update of this Change; a base-only one counts only for the Build it was recorded for."""
-    raw = row.get("evidence")
-    ev: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-    if row["result"] not in FORGE_DECISIONS[row["decision"]] or ev.get("pushed") is not True \
-            or ev.get("change_id") != req.change_id or not _is_repo(ev.get("repo") or row.get("repo_slug"), entry):
-        return None
-    if row["decision"] == "rebase_change" and (row["card_id"], row["workstream"]) != (req.card_id, req.workstream):
-        return None
-    return HeadUpdate(full_sha_or_none(ev.get("old_head_sha")), full_sha_or_none(ev.get("new_head_sha")),
-                      row["result"] == "continuous")
-
-
-def recorded_updates(req: RebaseRequest, entry: Mapping[str, Any]) -> list[HeadUpdate]:
-    """Every sent update of the Change recorded for ``req``'s Build, oldest first."""
-    rows = [r for name in ("restack_change", "rebase_change") for r in reversed(query_decisions_by_name(name))]
-    found = (_update_of(r, req, entry) for r in sorted(rows, key=lambda r: str(r["ts"])))
-    return [u for u in found if u is not None]
-
-
 def _open_repairs(tasks: list[dict[str, Any]], runs: Mapping[str, Any], workstream: str, unit: Optional[str]
                   ) -> tuple[str, ...]:
     linked = without_replaced_attempts(linked_cards(resolve_kanban_db_path(None), tasks))
@@ -116,7 +88,8 @@ def load_provenance(req: RebaseRequest, entry: Mapping[str, Any]) -> Provenance:
         unit = attempt.start.data["unit"]
         if any(not end and job.data["unit"] == unit for job, end in ledger.attempts(events, "build_card")):
             raise RebaseRefused("A Build of this Unit is unfinished")
-        tasks = review_inputs(groups, tasks)
+        from ..verification.review_record import check_inputs, reviews
+        tasks = check_inputs(reviews(events), groups, review_inputs(groups, tasks))
         by_id = {t["id"]: t for t in tasks}
         newest_completed_build([by_id[a.card_id] for a in groups[unit].attempts], req.card_id)
         branch, built = _recorded_build(req, entry, attempt)

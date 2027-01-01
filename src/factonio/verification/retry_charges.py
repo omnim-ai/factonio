@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.vocabulary import SPECIALIST_PHASE, VERIFY_PHASES
-from ..ledger.builds import UnitBuilds
-from .panel import (BuildCharge, round_charge, check_unit_retry_budget, classify_phase_from_card,
+from ..foundation.vocabulary import SPECIALIST_PHASE
+from ..ledger.builds import UnitBuilds, review_inputs
+from .review_record import Round, check_inputs
+from .panel import (BuildCharge, specialist_rejection, check_unit_retry_budget, classify_phase_from_card,
                     parse_json_dict, parse_unit_slug)
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .rounds import RERUN_CHARGE, ReplacedReviewer, card_age_key
@@ -21,6 +22,12 @@ class RetryRecords(NamedTuple):
     replaced: Sequence[ReplacedReviewer] = ()
     complete: bool = True
     histories: Mapping[str, Mapping[str | None, UnitBuilds]] | None = None
+
+    rounds: Mapping[str, dict[str | None, tuple[Round, ...]]] | None = None
+
+    def inputs(self, stream: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        groups = dict(self.units(stream))
+        return check_inputs((self.rounds or {}).get(stream, {}), groups, review_inputs(groups, tasks))
 
     def units(self, stream: str) -> Mapping[str | None, UnitBuilds]:
         return (self.histories or {}).get(stream, {})
@@ -78,8 +85,23 @@ def admission_charge(cards: Sequence[Row], runs: Mapping[Any, Any], records: Ret
         return BuildCharge("first_build")
     if selected:
         return BuildCharge("selected_findings")
+    specialist = _specialist_charge(cards, runs, records, unit, previous, now)
+    if specialist is not None:
+        return specialist
+    builtin = [c for c in cards if "check_report" in c and c["unit"] == unit and c["build_card_id"] == previous["id"]]
+    rejects = tuple(sorted(c["id"] for c in builtin if c["verdict"] == "reject"))
+    if rejects:
+        return BuildCharge("rejected", rejects)
+    latest = [c for c in builtin if c["newest"]]
+    if latest and all(c["passed"] for c in latest):
+        return BuildCharge("round_passed", tuple(sorted(c["id"] for c in latest)))
+    return BuildCharge("no_pass", tuple(sorted(c["id"] for c in latest if c["verdict"] != "pass")))
+
+
+def _specialist_charge(cards: Sequence[Row], runs: Mapping[Any, Any], records: RetryRecords,
+                       unit: Optional[str], previous: Row, now: int) -> BuildCharge | None:
     checks = [c for c in cards if card_age_key(c) > card_age_key(previous)
-              and classify_phase_from_card(c) in (*VERIFY_PHASES, SPECIALIST_PHASE)
+              and classify_phase_from_card(c) == SPECIALIST_PHASE
               and (c["unit"] if "unit" in c else parse_unit_slug(c.get("body"))) == unit
               and not (c.get("status") == "cancelled" and not runs.get(c["id"]))]
     seen = {str(c["id"]): c for c in checks if classify_phase_from_card(c) == SPECIALIST_PHASE}
@@ -91,7 +113,7 @@ def admission_charge(cards: Sequence[Row], runs: Mapping[Any, Any], records: Ret
         named = REPO_LINE_RE.findall(card_header_block(last.get("body")))
         if len(named) == 1 and named[0].lower() == reviewer.repo:
             answered.update(reviewer.card_ids[:-1])
-    return round_charge([c for c in checks if c["id"] not in answered], runs, now)
+    return specialist_rejection([c for c in seen.values() if c["id"] not in answered], runs)
 
 
 def unit_retries(tasks: Sequence[Row], runs: Mapping[Any, Any], records: RetryRecords, *, max_retries: Optional[int] = None,

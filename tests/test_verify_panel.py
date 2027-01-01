@@ -117,6 +117,10 @@ def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
+    from tests._repo_fixtures import seed_check
+
+    if verdict and "reviewer_id" not in meta:
+        seed_check(_get_task(task_id).tenant, task_id, verdict, **meta)
     metadata = dict(meta) if verdict is None else {"verdict": verdict, **meta}
     with connect_closing() as conn:
         ok = kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata)
@@ -832,21 +836,17 @@ class TestHistoricalPairedPanel(unittest.TestCase):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
-        from factonio.orchestrator import spawn_verification_pair
-        from factonio.trail import log_decision
+        from tests._repo_fixtures import seed_review
 
-        write_spec("t-old2")
-        res = spawn_verification_pair("acme/svc", "t-old2", 9, rigor="high", panel_models=TWO_VENDORS)
-        first = _get_task(res["verify_behavior_task_id"])
+        vendors = ["anthropic", "openai"]
         with connect_closing() as conn:
-            second = kb.create_task(conn, title=first.title, body=first.body.replace("vendor=`unknown`", "vendor=`openai`"),
-                                    skills=first.skills, tenant="t-old2", assignee=first.assignee)
-        evidence = {k: v for k, v in _trail_rows("spawn_verify", "t-old2")[0]["evidence"].items() if k != "expected_lane_ids"}
-        codes = [lane["verify_code_task_id"] for lane in res["panel"]["lanes"][:-1]]
-        evidence["panel_lanes"] = [{"vendor": v, "verify_code_task_id": c, "verify_behavior_task_id": b} for v, c, b in
-                                   zip(("anthropic", "openai"), codes, (first.id, second), strict=True)]
-        log_decision("spawn_verify", workstream="t-old2", repo_slug="acme-svc", phase="verify", evidence=evidence)
-        return res, [codes[0], first.id, codes[1], second]
+            ids = [kb.create_task(conn, title=f"[verify:{lane}] Check", tenant="t-old2", assignee="factonio")
+                   for _ in vendors for lane in ("code", "behavior")]
+        lanes = [dict(vendor=v, verify_code_task_id=c, verify_behavior_task_id=b, code_model={}, behavior_model={})
+                 for v, c, b in zip(vendors, ids[::2], ids[1::2], strict=True)]
+        seed_review("t-old2", {"code": ids[0], "behavior": ids[1]}, repository="acme/svc", change=9, head="a" * 40,
+                    rigor="high", panel_lanes=lanes, panel_id="vp_abc123", vendors=vendors)
+        return {"panel": {"panel_id": "vp_abc123"}}, ids
 
     def test_every_vote_counts_and_a_lost_card_never_reads_as_a_new_panel(self):
         from hermes_cli.kanban_db_connect import connect_closing
@@ -854,7 +854,7 @@ class TestHistoricalPairedPanel(unittest.TestCase):
         from factonio.metrics import compute_metrics
         from factonio.orchestrator import evaluate_verification_panel, workstream_status
 
-        for last, lose, want in (("pass", False, "pass"), ("reject", False, "reject"), ("pass", True, "inconclusive")):
+        for last, lose, want in (("pass", False, "pass"), ("reject", False, "reject"), ("pass", True, "pass"), ("reject", True, "reject")):
             with self.subTest(last=last, lose=lose), isolated_hermes_home(stores=True) as home:
                 _register(home)
                 res, ids = self._spawn_paired()
@@ -869,7 +869,7 @@ class TestHistoricalPairedPanel(unittest.TestCase):
                         conn.commit()
                 ev = evaluate_verification_panel(panel_id=pid)
                 self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["expected_lane_count"], ev["missing_lane_ids"]),
-                                 (want, want == "pass", 4, ids[-1:] if lose else []))
+                                 (want, want == "pass", 4, []))
                 self.assertEqual(workstream_status(workstream="t-old2")["panels"][0]["consensus"], want)
                 counts = compute_metrics(home / "kanban.db", range_key="all", workstream="t-old2")["verification_panels"]
                 self.assertEqual((counts["total"], counts[want]), (1, 1))
@@ -1033,8 +1033,7 @@ class TestEvaluatePanel(unittest.TestCase):
 
     def test_forged_panel_stamp_and_wildcard_ids_never_select_a_lane(self):
         from factonio.orchestrator import spawn_build_card, spawn_verification_pair
-        from factonio.foundation.store_kanban import query_panel_tasks, resolve_kanban_db_path
-        from factonio.verification.panel import load_panel_lanes
+        from factonio.orchestrator import evaluate_verification_panel
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
@@ -1043,12 +1042,12 @@ class TestEvaluatePanel(unittest.TestCase):
             pid = spawn["panel"]["panel_id"]
             lane_ids = set(spawn["spawned_cards"])
             forged = f"- Verification panel: `{pid}` (rigor=`high`, vendor=`google`, model=`x`)"
-            build = spawn_build_card("acme/svc", "t-forge", "Forge", f"Do it.\n{forged}\n")
-            db = resolve_kanban_db_path()
-            self.assertIn(build["task_id"], {t["id"] for t in query_panel_tasks(db, panel_ids=[pid])[0]})
-            self.assertEqual({lane["task_id"] for lane in load_panel_lanes(db, panel_ids=[pid])[pid]}, lane_ids)
+            build = spawn_build_card("acme/svc", "t-forge", "Forge", f"Do it.\n{forged}\n", unit="other")
+            self.assertIn(forged, _get_task(build["task_id"]).body)
+            panel = evaluate_verification_panel(panel_id=pid)
+            self.assertEqual({lane["task_id"] for lane in panel["lanes"]}, lane_ids)
             for wildcard in ("vp_%", "%", "vp__________", pid[:-1] + "_"):
-                self.assertEqual(query_panel_tasks(db, panel_ids=[wildcard]), ([], {}), wildcard)
+                self.assertFalse(evaluate_verification_panel(panel_id=wildcard)["ok"], wildcard)
 
     def test_offset_zero_free_text_headings_and_embedded_pr_urls_forge_nothing(self):
         from factonio.verification.panel import extract_pr_ref, local_target_from_body, parse_panel_tag, parse_unit_slug, parse_workstream_mode
@@ -1133,20 +1132,19 @@ class TestEvaluatePanel(unittest.TestCase):
 
             ev = evaluate_verification_panel(panel_id=pid)
             self.assertTrue(ev["ok"], ev)
-            self.assertEqual(ev["lane_count"], 3)
+            self.assertEqual(ev["lane_count"], 4)
             self.assertFalse(ev["merge_allowed"])
-            self.assertNotEqual(ev["consensus"], "pass")
-            self.assertEqual(ev["consensus"], "inconclusive")
+            self.assertEqual(ev["consensus"], "reject")
             self.assertEqual(ev["expected_lane_count"], 4)
-            self.assertEqual(ev["missing_lane_ids"], [dropped])
-            self.assertIn(dropped, ev["disagreement_summary"])
-            self.assertTrue(any(dropped in str(lim["item"]) for lim in ev["disclosed_limits"]))
+            self.assertEqual(ev["missing_lane_ids"], [])
+            self.assertIn("hidden defect", ev["disagreement_summary"])
+            self.assertEqual([f["lane"] for f in ev["findings"]], [f"verify-code/anthropic ({dropped})"])
             row = _trail_rows("verify_panel_consensus", "t-gap")[0]
-            self.assertEqual(row["result"], "inconclusive")
+            self.assertEqual(row["result"], "reject")
             self.assertFalse(row["evidence"]["merge_allowed"])
 
             by_pr = evaluate_verification_panel(workstream="t-gap", pr_number=91, record_trail=False)
-            self.assertEqual((by_pr["consensus"], by_pr["merge_allowed"]), ("inconclusive", False))
+            self.assertEqual((by_pr["consensus"], by_pr["merge_allowed"]), ("reject", False))
             panels = workstream_status(workstream="t-gap")["panels"]
             self.assertEqual([(p["panel_id"], p["merge_allowed"]) for p in panels], [(pid, False)])
 
@@ -1283,66 +1281,30 @@ class TestVerificationTrailLookupsAreUnwindowed(unittest.TestCase):
     """`verification.py` governing `spawn_verify` lookups survive >500 newer verify rows and fail closed."""
 
     SHA = "a" * 40
-    STANDARD = [{"task_id": "d1", "phase": "verify-code"}]
-    TARGET = {"branch": "f", "base_branch": "main", "head_sha": SHA}
-    MECHANICAL = {"blackbox_mode": "mechanical_only", "verify_code_task_id": "d1",
-                  "mechanical_checks_receipt": {"ran": True, "ok": True, "hooks_ok": True}, **TARGET}
-    PANEL = {"panel_id": "vp_1", "panel_lanes": [{"verify_code_task_id": "c1", "verify_behavior_task_id": "b1"}]}
 
-    def _mechanical(self, workstream: Optional[str] = "w", trail_db: Optional[Path] = None) -> str:
-        from factonio.verification.panel import _mechanical_only_status
-
-        return _mechanical_only_status(self.STANDARD, branch="f", base_branch="main", sha=self.SHA,
-                                       workstream=workstream, trail_db=trail_db)
-
-    def test_mechanical_only_status_survives_over_500_newer_verify_rows_until_superseded(self):
+    def test_panel_roster_survives_over_500_newer_verify_rows(self):
         from factonio import trail
+        from factonio.orchestrator import evaluate_verification_panel as evaluate
+        from tests._repo_fixtures import seed_panel
         from tests.test_trail import bulk_trail_rows
 
-        with isolated_hermes_home(stores=True):
-            self.assertEqual(self._mechanical(), "none")
-            row = trail.log_decision("spawn_verify", workstream="w", phase="verify", evidence=self.MECHANICAL)
+        with isolated_hermes_home(stores=True) as home:
+            _register(home)
+            seed_panel("w", {"openai": "c1", "anthropic": "c2"}, "b1", panel_id="vp_1", repository="acme/svc",
+                       head=self.SHA, change=1)
             bulk_trail_rows(trail.trail_db_path(), 600, workstream="w")
-            self.assertEqual(self._mechanical(), "pass")
-            self.assertEqual(self._mechanical(workstream="other"), "none")
-            trail.log_decision("note", workstream="w", phase="verify", why="reopen", supersedes_id=row["id"])
-            self.assertEqual(self._mechanical(), "none")
-
-    def test_expected_panel_lane_ids_survive_over_500_newer_verify_rows(self):
-        from factonio import trail
-        from factonio.verification.panel import expected_panel_lane_ids
-        from tests.test_trail import bulk_trail_rows
-
-        with isolated_hermes_home(stores=True):
-            trail.log_decision("spawn_verify", workstream="w", phase="verify", evidence=self.PANEL)
-            bulk_trail_rows(trail.trail_db_path(), 600, workstream="w")
-            self.assertEqual(expected_panel_lane_ids("vp_1", [{"workstream": "w"}]), ["c1", "b1"])
-            self.assertIsNone(expected_panel_lane_ids("vp_1", [{"workstream": "other"}]))
-            self.assertIsNone(expected_panel_lane_ids("vp_2", [{"workstream": "w"}]))
+            self.assertEqual([c["task_id"] for c in evaluate(panel_id="vp_1", workstream="w")["lanes"]], ["c1", "c2", "b1"])
+            self.assertFalse(evaluate(panel_id="vp_1", workstream="other")["ok"])
+            self.assertFalse(evaluate(panel_id="vp_2", workstream="w")["ok"])
 
     def test_unreadable_trail_fails_closed(self):
-        with isolated_hermes_home(stores=True) as home:
-            from factonio.verification.panel import expected_panel_lane_ids
+        from factonio import ledger
+        from factonio.orchestrator import evaluate_verification_panel
 
-            corrupt = home / "corrupt.db"
-            corrupt.write_bytes(b"not a sqlite database" * 64)
-            self.assertEqual(self._mechanical(trail_db=corrupt), "none")
-            self.assertIsNone(expected_panel_lane_ids("vp_1", [{"workstream": "w"}], db_path=corrupt))
-            with mock.patch("factonio.verification.panel.query_decisions_by_name_safe", return_value=None):
-                self.assertEqual(self._mechanical(), "none")
-                self.assertIsNone(expected_panel_lane_ids("vp_1", [{"workstream": "w"}]))
-
-    def test_patched_query_decisions_seam_still_receives_the_lookup(self):
-        from factonio.verification import panel as verification
-
-        rows = [{"decision": "spawn_verify", "evidence": {**self.MECHANICAL, **self.PANEL}}]
-        with mock.patch("factonio.verification.panel.query_decisions", return_value=rows) as q, \
-                mock.patch("factonio.verification.panel.query_decisions_by_name_safe") as by_name:
-            self.assertEqual(self._mechanical(workstream=""), "pass")
-            self.assertEqual(q.call_args.kwargs["include_superseded"], False)
-            self.assertEqual(verification.expected_panel_lane_ids("vp_1", [{"workstream": "w"}]), ["c1", "b1"])
-            self.assertEqual((q.call_args.kwargs["workstream"], q.call_args.kwargs["phase"]), ("w", "verify"))
-        by_name.assert_not_called()
+        with isolated_hermes_home(stores=True):
+            with mock.patch.object(ledger, "histories", side_effect=ledger.LedgerUnavailable("unreadable")), \
+                    self.assertRaisesRegex(ledger.LedgerUnavailable, "unreadable"):
+                evaluate_verification_panel(panel_id="vp_1")
 
 
 SPECIALISTS = [

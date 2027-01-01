@@ -62,19 +62,14 @@ if TYPE_CHECKING:
         workstream_repos_from_trail,
     )
     from ..foundation.validators import OWNER_REPO_RE, SLUG_RE, is_full_sha, safe_workstream_dirname
-    from ..verification.panel import (  # public re-exports: verification projections moved out of metrics
+    from ..foundation.store_kanban import load_runs_by_task
+    from ..verification.panel import (
         BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
         aggregate_panel_verdicts,
         card_targets,
-        card_verdict,
         classify_phase,
-        expected_panel_lane_ids,
         extract_local_target,
-        load_panel_lanes,
-        load_runs_by_task,
-        local_branch_verification_status,
         local_target_from_metadata,
-        panel_lane,
         parse_arena_tag,
         parse_panel_tag,
         parse_workstream_mode,
@@ -104,10 +99,8 @@ if TYPE_CHECKING:
 
     # Legacy private names (imported by older callers and tests); `_open_ro` / `_table_columns` are seams.
     _card_targets = card_targets
-    _card_verdict = card_verdict
     _extract_local_target = extract_local_target
     _local_target_from_metadata = local_target_from_metadata
-    _panel_lane = panel_lane
     _text_or_none = text_or_none
     _open_ro = open_kanban_ro
     read_summary_details = read_ready_details
@@ -120,7 +113,7 @@ else:
     __getattr__ = lazy_exports(globals(), {
         "..arena.arena": "list_arena_summaries",
         "..config.config": "PLUGIN_ID WORKER_PROFILE get_root_hermes_home_path list_repos resolve_default_max_retries",
-        "..foundation.store_kanban": "chunked_in_query open_kanban_ro resolve_kanban_db_path table_columns "
+        "..foundation.store_kanban": "chunked_in_query load_runs_by_task open_kanban_ro resolve_kanban_db_path table_columns "
         "_open_ro=open_kanban_ro _table_columns=table_columns",
         "..summaries": "read_ready_details read_summary_details=read_ready_details",
         "..trail": "BEST_EFFORT_BUDGET_S best_effort contains_holdout_reference governing_decisions_from_trail "
@@ -129,11 +122,9 @@ else:
         "summarize_metric_snapshots summarize_trail workstream_modes_from_trail workstream_repos_from_trail",
         "..foundation.validators": "OWNER_REPO_RE SLUG_RE is_full_sha safe_workstream_dirname",
         "..verification.panel": "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY aggregate_panel_verdicts card_targets "
-        "card_verdict classify_phase expected_panel_lane_ids extract_local_target load_panel_lanes load_runs_by_task "
-        "local_branch_verification_status local_target_from_metadata panel_lane parse_arena_tag parse_panel_tag "
+        "classify_phase extract_local_target local_target_from_metadata parse_arena_tag parse_panel_tag "
         "parse_workstream_mode summarize_panel text_or_none valid_mechanical_checks_receipt _card_targets=card_targets "
-        "_card_verdict=card_verdict _extract_local_target=extract_local_target "
-        "_local_target_from_metadata=local_target_from_metadata _panel_lane=panel_lane _text_or_none=text_or_none",
+        "_extract_local_target=extract_local_target _local_target_from_metadata=local_target_from_metadata _text_or_none=text_or_none",
         "..foundation.vocabulary": "INCONCLUSIVE_VERDICTS REJECT_VERDICTS VERIFY_PHASES "
         "_REJECT_VERDICTS=REJECT_VERDICTS _INCONCLUSIVE_VERDICTS=INCONCLUSIVE_VERDICTS _VERIFY_PHASES=VERIFY_PHASES",
         ".card_memo": "build_stamps",
@@ -166,7 +157,6 @@ __all__ = [
     "capture_metrics_snapshot",
     "card_expected_head",
     "card_targets",
-    "card_verdict",
     "change_gate_targets",
     "chunked_in_query",
     "classify_phase",
@@ -174,22 +164,18 @@ __all__ = [
     "contains_holdout_reference",
     "default_kanban_db_path",
     "mechanical_verify_from_trail",
-    "expected_panel_lane_ids",
     "extract_local_target",
     "get_root_hermes_home_path",
     "governing_decisions_from_trail",
     "is_full_sha",
     "list_arena_summaries",
     "list_repos",
-    "load_panel_lanes",
     "load_runs_by_task",
-    "local_branch_verification_status",
     "local_target_from_metadata",
     "logger",
     "merged_prs_from_trail",
     "published_changes_from_trail",
     "open_kanban_ro",
-    "panel_lane",
     "parse_arena_tag",
     "parse_panel_tag",
     "parse_workstream_mode",

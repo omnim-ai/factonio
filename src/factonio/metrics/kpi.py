@@ -16,7 +16,7 @@ from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, read_snapshot, resolve_kanban_db_path, table_columns,
@@ -24,14 +24,8 @@ from ..foundation.store_kanban import (
 from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
 from ..foundation.validators import is_full_sha
 from ..verification.panel import (
-    PanelRoster,
     card_targets,
-    card_verdict,
     classify_phase,
-    panel_lane,
-    panel_roster,
-    parse_panel_tag,
-    summarize_panel,
     valid_mechanical_checks_receipt,
 )
 from ..verification.retry_charges import UNKNOWN_RETRIES, RetryRecords, unit_reruns
@@ -39,11 +33,9 @@ from ..verification.rounds import RERUN_CHARGE
 from ..foundation.vocabulary import StateUnknown
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
-    INCONCLUSIVE_VERDICTS,
     RANGE_SECONDS as RANGE_SECONDS,
-    REJECT_VERDICTS,
     SPECIALIST_PHASE,
-    VERIFY_PHASES,
+    parse_iso,
     WORKER_PROFILE,
     canonical_or_legacy,
 )
@@ -123,15 +115,6 @@ def _spawn_verify_rows(*, workstream: Optional[str], since: Optional[str], trail
     except (sqlite3.Error, OSError, ValueError):
         return []
     return [r for r in rows if r.get("decision") == "spawn_verify"]
-
-
-def _panel_rosters(rows: list[dict[str, Any]]) -> dict[str, PanelRoster]:
-    """The recorded roster of each panel, from its newest `spawn_verify` row."""
-    out: dict[str, PanelRoster] = {}
-    for ev in (r.get("evidence") for r in rows):
-        if isinstance(ev, Mapping) and isinstance(ev.get("panel_id"), str):
-            out.setdefault(ev["panel_id"], panel_roster(ev))
-    return out
 
 
 def _mechanical_checks_rows(*, workstream: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
@@ -425,30 +408,14 @@ def _record_phase(
         phase_durations[phase].append(active_s)
 
 
-def verdict_key(verdict: Optional[str]) -> Optional[str]:
-    if verdict == "pass":
-        return "pass"
-    if verdict in REJECT_VERDICTS:
-        return "reject"
-    if verdict in INCONCLUSIVE_VERDICTS:
-        return "inconclusive"
-    return None
-
-
-def _tally_verify_card(
-    t: dict[str, Any],
-    phase: str,
-    status: str,
-    runs: list[dict[str, Any]],
-    panel_lanes: dict[str, list[dict[str, Any]]],
-    verdicts: dict[str, dict[str, int]],
-) -> None:
-    tag = parse_panel_tag(t.get("body"))
-    if tag is not None:
-        panel_lanes.setdefault(tag["panel_id"], []).append(panel_lane(t, runs, tag))
-    key = verdict_key(card_verdict(phase, status, runs))
-    if key is not None:
-        verdicts["code" if phase == "verify-code" else "behavior"][key] += 1
+def reported_checks(records: RetryRecords) -> Iterator[tuple[str, str, float, str]]:
+    """Historical votes, dated by worker handoff even if the corresponding Card disappeared."""
+    for stream, units in (records.rounds or {}).items():
+        for history in units.values():
+            for review in history:
+                for check in review.checks:
+                    if check.report:
+                        yield stream, check.lane, parse_iso(check.report.at).timestamp(), check.report.data["verdict"]
 
 
 def _fill_phases(
@@ -524,11 +491,14 @@ def executed_units(records: RetryRecords, *, workstream: str | None = None,
     return out
 
 
-def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]], rosters: Mapping[str, PanelRoster]) -> dict[str, int]:
-    """Panels by consensus, each judged against its recorded roster, so a panel that lost a lane never counts as passed."""
+def _panel_block(records: RetryRecords, workstream: str | None, cutoff: float | None) -> dict[str, int]:
+    """Count rounds by opening date; consensus always includes the entire admitted roster."""
     panel_counts = _empty_panel_counts()
-    for panel_id, lanes in panel_lanes.items():
-        agg = summarize_panel(panel_id, lanes, roster=rosters.get(panel_id))
+    for review in (r for name, units in (records.rounds or {}).items() if not workstream or name == workstream
+                   for history in units.values() for r in history):
+        agg = review.panel
+        if not agg or (cutoff is not None and parse_iso(review.opened.at).timestamp() < cutoff):
+            continue
         panel_counts["total"] += 1
         panel_counts[agg["consensus"]] += 1
         if agg["has_disagreement"]:
@@ -546,7 +516,6 @@ def _tally_metric_tasks(
     impl_run_counts: list[int] = []
     impl_tasks: list[dict[str, Any]] = []
     escape_count = 0
-    panel_lanes: dict[str, list[dict[str, Any]]] = {}
 
     for t in tasks:
         status = str(t.get("status") or "")
@@ -568,8 +537,6 @@ def _tally_metric_tasks(
             if runs:
                 impl_run_counts.append(len(runs))
 
-        if phase in VERIFY_PHASES:
-            _tally_verify_card(t, phase, status, runs, panel_lanes, verdicts)
     return {
         "phase_durations": phase_durations,
         "phase_counts": phase_counts,
@@ -577,7 +544,6 @@ def _tally_metric_tasks(
         "impl_run_counts": impl_run_counts,
         "builds": impl_tasks,
         "escape_count": escape_count,
-        "panel_lanes": panel_lanes,
     }
 
 
@@ -615,10 +581,15 @@ def _compute_kanban_metrics(
 
             empty["totals"]["workstreams"] = len({str(t["workstream"]) for t in tasks if t.get("workstream")})
             _fill_phases(empty["phases"], phase_durations, phase_counts)
-            empty["verification"] = _verification_block(verdicts)
-
             try:
-                delivered = executed_units(read_retry_records(db_path=trail_db), workstream=workstream, cutoff=cutoff)
+                records = read_retry_records(db_path=trail_db)
+                if assignee == WORKER_PROFILE:
+                    for stream, lane, at, vote in reported_checks(records):
+                        if (not workstream or stream == workstream) and (cutoff is None or at >= cutoff):
+                            verdicts[lane][vote] += 1
+                    empty["verification_panels"] = _panel_block(records, workstream, cutoff)
+                empty["verification"] = _verification_block(verdicts)
+                delivered = executed_units(records, workstream=workstream, cutoff=cutoff)
             except StateUnknown:
                 empty["rework"] = dict.fromkeys(empty["rework"])
                 empty["rework"]["avg_runs_per_build_card"] = _ratio(sum(impl_run_counts), len(impl_run_counts), 2)
@@ -631,9 +602,6 @@ def _compute_kanban_metrics(
                 "verified_total": verified_total,
                 "escape_rate": round(escape_count / verified_total, 3) if verified_total else None,
             }
-            empty["verification_panels"] = _panel_block(acc["panel_lanes"], _panel_rosters(_spawn_verify_rows(
-                workstream=workstream, since=_since_iso(cutoff), trail_db=trail_db, include_superseded=None))
-                if acc["panel_lanes"] else {})
             return empty
     except (sqlite3.Error, OSError):
         empty["rework"] = dict.fromkeys(empty["rework"])

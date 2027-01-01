@@ -21,6 +21,35 @@ def acceptance(change: int | str, head: str, cards: list[str]) -> dict[str, Any]
             "evidence": {"repo": "acme/api", "change_id": change, "head_sha": head, "verify_card_ids": cards}}
 
 
+def review_cards(cards: list[dict[str, Any]], records: Any = None, runs: Any = None) -> tuple[list[dict[str, Any]], Any]:
+    """Overlay recorded reviews on pure projection inputs, keeping the test clock and target variations.
+
+    Simple fixtures give each Build one pair (or Code alone). Panels and repeat reviews supply their own starts.
+    """
+    from factonio.metrics.card_scope import include_checks
+    from tests._repo_fixtures import build_records
+
+    rows = [dict(c) for c in cards]
+    if not records or not records.rounds:
+        for code in rows:
+            if code["phase"] != "verify-code" or code.get("panel_id"):
+                continue
+            pair = {c["phase"].removeprefix("verify-"): c for c in rows
+                    if c["phase"] in ("verify-code", "verify-behavior") and c["parents"] == code["parents"]}
+            target = code["pr"] or code["local_target"]
+            start = dict(cards={k: c["id"] for k, c in pair.items()}, verdicts={k: c["verdict"] for k, c in pair.items()},
+                         build=code["parents"][0], unit=code["unit"], head=target["head_sha"], change=target.get("number"),
+                         branch=target.get("branch"), base=target.get("base_branch", "main"))
+            if "behavior" not in pair:
+                start["mechanical_checks_receipt"] = {"ran": True, "ok": True, "hooks_ok": True}
+            code["review_start"] = start
+        records = build_records(rows, runs or {}, records=records)
+    include_checks(records, rows, list(records.rounds or {}))
+    fields = ("review_seq", "review_latest", "review_passed", "review_historical_pass", "panel_result")
+    projected = [{**c, **{k: row[k] for k in fields if k in row}} for c, row in zip(cards, rows, strict=True)]
+    return projected, records
+
+
 def projected(facts: Any) -> Any:
     """Pair a pure board fixture with the matching ledger snapshot, then use the real overlay and item builders."""
     from factonio import ledger
@@ -45,7 +74,12 @@ def projected(facts: Any) -> Any:
         if not slug:
             continue
         current = [c for c in cards if c["phase"] != "build" or c["status"] == "done"]
-        failed = _failing_set(current, panels)
+        # Reconstruct the question as it stood before the repair withdrew it.
+        if len(current) != len(cards) and any("review_seq" in c for c in current):
+            from factonio.verification.rounds import unit_rounds
+            failed = _failing_set(unit_rounds(current)[-1], panels, single_round=True)
+        else:
+            failed = _failing_set(current, panels)
         specialist = facts.specialist_reviews.get(key, {}).get("review", {})
         if failed:
             ids = [c["id"] for c in failed[2]]
@@ -76,6 +110,41 @@ def projected(facts: Any) -> Any:
         projection.overlay_questions(cached, {stream: None}, {"status": "needs_you", "status_label": ws.STATUS_LABELS["needs_you"],
                                                             "tone": "warn", "status_reason": None})
     return cached[stream]
+
+
+def specialist_round(policy: list[dict[str, Any]], **options: Any) -> dict[str, str]:
+    """The specialist fixture keeps its Trail roster; admit the built-in pair under that very round id."""
+    from tests import test_land_gate_wiring as lg
+    from tests._repo_fixtures import _trail_rows, seed_review
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    from tests._repo_fixtures import _complete
+
+    stream = options.get("workstream", "t-sp")
+    panel = options.get("panel_lanes")
+    with connect_closing() as conn:
+        for lane in ("code", "behavior"):
+            key = f"verify_{lane}_task_id"
+            if panel:
+                options[key] = panel[0][key]
+            elif key not in options:
+                options[key] = kb.create_task(conn, title=f"[{lane}]", tenant=stream, assignee="factonio",
+                                              skills=[f"factonio:verify-{lane}"])
+                _complete(options[key], "pass", head_sha=options.get("head", lg.SHA))
+    cards = lg._round(policy, **options)
+    row = next(r for r in _trail_rows("spawn_verify", stream)
+               if r["evidence"]["verify_code_task_id"] == options["verify_code_task_id"])
+    data = row["evidence"]
+    pair = {lane: data[f"verify_{lane}_task_id"] for lane in ("code", "behavior")}
+    facts = {}
+    if panel:
+        facts.update(panel_id=data["panel_id"], rigor="high", vendors=[m["vendor"] for m in panel],
+                     panel_lanes=[dict(m, code_model={}, behavior_model={}) for m in panel])
+    seed_review(stream, pair, repository=options.get("repo", lg.REPO), head=data["head_sha"], unit=data.get("unit"),
+                change=data["pr_number"], branch=data["branch"], base=options.get("base", "main"), round_id=row["id"],
+                specialists=data["specialists"], verdicts=None if panel else {"code": "pass", "behavior": "pass"}, **facts)
+    return cards
 
 
 def choice(view: Any, option: str = "accept_review") -> Any:

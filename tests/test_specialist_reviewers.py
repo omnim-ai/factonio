@@ -269,17 +269,21 @@ class TestBuiltInReadersIgnoreSpecialistCards(unittest.TestCase):
                 self.assertEqual(panel.classify_phase(task), "verify-specialist")
                 self.assertNotIn(panel.classify_phase(task), panel.VERIFY_PHASES)
                 # Not a verify-phase verdict fallback: no inferred pass for a done card without a verdict.
-                self.assertIsNone(panel.card_verdict("verify-specialist", "done", []))
-                matched = panel._match_local_verify_cards([task], {"t_spec": runs}, branch="feat/x", sha=SHA,
-                                                          repo_key="acme/svc")
-                self.assertEqual(matched, [], "a specialist Card is never a local Code/Behavior Check lane")
+                self.assertIsNone(panel.specialist_verdict([]))
+                self.assertEqual(panel.specialist_verdict(runs), "reject")
 
     def test_panel_lanes_never_include_a_specialist_card(self):
-        from factonio.verification import panel
+        from factonio.orchestrator import evaluate_verification_panel
+        from tests._repo_fixtures import seed_panel
 
-        task, runs = _specialist_task(self.TITLES[0])
-        with unittest.mock.patch.object(panel, "query_panel_tasks", return_value=([task], {"t_spec": runs})):
-            self.assertEqual(panel.load_panel_lanes(PLUGIN_ROOT / "missing.db"), {})
+        task, _ = _specialist_task(self.TITLES[0])
+        with isolated_hermes_home(stores=True) as home:
+            self._metrics_db(home / "kanban.db", (("t_spec", self.TITLES[0], "done", "ws", '["factonio:verify-specialist"]',
+                                                  5.0, 6.0, task["body"]),))
+            seed_panel("ws", dict(openai="c1", anthropic="c2"), "b", repository="acme/svc", branch="feat/x", head=SHA,
+                       verdicts=dict(c1="pass", c2="pass", b="pass"))
+            result = evaluate_verification_panel(workstream="ws", record_trail=False)
+            self.assertEqual((result["consensus"], {lane["task_id"] for lane in result["lanes"]}), ("pass", {"c1", "c2", "b"}))
 
     def test_metrics_and_insights_do_not_count_specialist_verdicts(self):
         from factonio.metrics import kpi
@@ -288,7 +292,7 @@ class TestBuiltInReadersIgnoreSpecialistCards(unittest.TestCase):
         task, runs = _specialist_task(self.TITLES[0])
         acc = kpi._tally_metric_tasks([task], {"t_spec": runs}, kpi._empty_kanban_metrics("all", None)["totals"])
         self.assertEqual(acc["verdicts"], {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("code", "behavior")})
-        self.assertEqual(acc["panel_lanes"], {})
+        self.assertNotIn("panel_lanes", acc)  # no panel is assembled from task rows
         self.assertTrue(all(v["count"] == 0 for v in acc["phase_counts"].values()))
         kinds = {f.kind for f in insights.card_facts([task], {"t_spec": runs})}
         self.assertFalse(kinds & {"code", "behavior"} or any(k.startswith("phase:") for k in kinds), kinds)
@@ -327,6 +331,11 @@ class TestBuiltInReadersIgnoreSpecialistCards(unittest.TestCase):
         }
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
+            from tests._repo_fixtures import seed_review
+            from tests.test_watchdog_metrics_api import _review_time
+            with _review_time(4):
+                seed_review("ws", dict(code="t_code"), repository="acme/svc", change=1, head=SHA,
+                            verdicts=dict(code="pass"), mechanical_checks_receipt=dict(ran=True, ok=True, hooks_ok=True))
             for ws in (None, "ws", "specialist-only-ws"):
                 base = kpi._compute_kanban_metrics(self._metrics_db(db), range_key="all", workstream=ws,
                                                    assignee="factonio", now=100.0)

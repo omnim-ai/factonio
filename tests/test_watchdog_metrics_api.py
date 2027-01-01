@@ -142,76 +142,42 @@ class _FakeCtx:
         self.events.append((name, payload))
 
 
+def _review_time(seconds: float):
+    from datetime import datetime, timezone
+    from unittest import mock
+    from factonio.foundation.vocabulary import iso
+
+    return mock.patch("factonio.ledger.store.now_iso", return_value=iso(datetime.fromtimestamp(seconds, timezone.utc)))
+
+
 def _seed_kanban_db(db_path: Path, now_ts: float) -> None:
+    from tests._repo_fixtures import seed_review
     with _kanban_conn(db_path) as conn:
         # 1. Done Definition card (120s)
-        conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)"
-                     " VALUES (?, ?, 'factonio', 'done', 'acme-api-i1', 'sess_1', ?, ?, ?, ?)",
-                     ("t_def1", "[define] Add webhooks", json.dumps(["factonio:define"]), now_ts - 600, now_ts - 600, now_ts - 480))
-        conn.execute(
-            """
-            INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)
-            VALUES ('t_def1', 'factonio', 'completed', ?, ?, 'completed', '{}')
-            """,
-            (now_ts - 600, now_ts - 480),
-        )
-
+        cards = [("t_def1", "[define] Add webhooks", "define", 600, 480),
+                 ("t_imp1", "[implement] Webhook delivery", "implement", 470, 200),
+                 ("t_vdiff1", "[verify:diff] acme/api#9", "verify-diff", 190, 130),
+                 ("t_vbb1", "[verify:blackbox] acme/api#9", "verify-blackbox", 190, 110)]
+        conn.executemany("INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)"
+                         " VALUES (?, ?, 'factonio', 'done', 'acme-api-i1', 'sess_1', ?, ?, ?, ?)",
+                         [(tid, title, json.dumps([f"factonio:{skill}"]), now_ts - start, now_ts - start, now_ts - end)
+                          for tid, title, skill, start, end in cards])
         # 2. A repair with two runs. The first Build's Card is already gone.
         from tests._repo_fixtures import seed_build
         seed_build("acme-api-i1", "t_gone", None, repository="acme/api", created=int(now_ts - 475), seq=1)
         seed_build("acme-api-i1", "t_imp1", None, repository="acme/api", created=int(now_ts - 470), seq=2, handoff={"pr_number": 9})
         seed_build("acme-api-i2", "t_stale1", None, repository="acme/api", created=int(now_ts - 2500), seq=5)
-        conn.execute(
-            """
-            INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)
-            VALUES (?, ?, 'factonio', 'done', 'acme-api-i1', 'sess_1', ?, ?, ?, ?)
-            """,
-            ("t_imp1", "[implement] Webhook delivery", json.dumps(["factonio:implement"]), now_ts - 470, now_ts - 470, now_ts - 200),
-        )
-        conn.execute(
-            """
-            INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)
-            VALUES ('t_imp1', 'factonio', 'completed', ?, ?, 'completed', ?)
-            """,
-            (now_ts - 470, now_ts - 350, json.dumps({"repo": "acme/api", "pr_number": 9})),
-        )
-        conn.execute(
-            """
-            INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)
-            VALUES ('t_imp1', 'factonio', 'completed', ?, ?, 'completed', ?)
-            """,
-            (now_ts - 300, now_ts - 200, json.dumps({"repo": "acme/api", "pr_number": 9, "published_pr": "https://github.com/acme/api/pull/9"})),
-        )
-
-        # 3. Done Diff Check (pass) + Black-Box Check (pass)
-        conn.execute(
-            """
-            INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)
-            VALUES ('t_vdiff1', '[verify:diff] acme/api#9', 'factonio', 'done', 'acme-api-i1', 'sess_1', ?, ?, ?, ?)
-            """,
-            (json.dumps(["factonio:verify-diff"]), now_ts - 190, now_ts - 190, now_ts - 130),
-        )
-        conn.execute(
-            """
-            INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)
-            VALUES ('t_vdiff1', 'factonio', 'completed', ?, ?, 'completed', ?)
-            """,
-            (now_ts - 190, now_ts - 130, json.dumps({"verdict": "pass"})),
-        )
-        conn.execute(
-            """
-            INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)
-            VALUES ('t_vbb1', '[verify:blackbox] acme/api#9', 'factonio', 'done', 'acme-api-i1', 'sess_1', ?, ?, ?, ?)
-            """,
-            (json.dumps(["factonio:verify-blackbox"]), now_ts - 190, now_ts - 190, now_ts - 110),
-        )
-        conn.execute(
-            """
-            INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)
-            VALUES ('t_vbb1', 'factonio', 'completed', ?, ?, 'completed', ?)
-            """,
-            (now_ts - 190, now_ts - 110, json.dumps({"verdict": "pass"})),
-        )
+        pr = dict(repo="acme/api", pr_number=9)
+        runs = [("t_def1", 600, 480, {}), ("t_imp1", 470, 350, pr),
+                ("t_imp1", 300, 200, dict(pr, published_pr="https://github.com/acme/api/pull/9")),
+                ("t_vdiff1", 190, 130, {"verdict": "pass"}), ("t_vbb1", 190, 110, {"verdict": "pass"})]
+        conn.executemany("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                         " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                         [(tid, now_ts - start, now_ts - end, json.dumps(meta)) for tid, start, end, meta in runs])
+        # 3. The Code and Behavior Checks both reported a pass.
+        with _review_time(now_ts - 100):
+            seed_review("acme-api-i1", {"code": "t_vdiff1", "behavior": "t_vbb1"}, repository="acme/api",
+                        change=9, head="a" * 40, build="t_imp1", verdicts={"code": "pass", "behavior": "pass"})
 
         # 4. Stale running card (silent 35m) + triage card + escape card
         conn.execute(
@@ -526,6 +492,16 @@ def _seed_enrichment_db(db_path: Path, now_ts: float) -> None:
         task(conn, "t_rev", "[implement] In review", "review", "ws-c", "sess_c", "factonio:implement", now_ts - 130)
 
 
+    from tests._repo_fixtures import seed_review
+
+    with _review_time(now_ts - 400):
+        seed_review("ws-a", dict(code="t_vd_rej", behavior="t_vb_cr"), repository="acme/api", change=7,
+                    head="a" * 40, verdicts=dict(code="reject", behavior="reject"), findings=dict(code=[dict(issue="Missing tests")]))
+    with _review_time(now_ts - 250):
+        seed_review("ws-b", dict(code="t_deleted", behavior="t_vb_ok"), repository="acme/api", change=8,
+                    head="b" * 40, verdicts=dict(code="pass", behavior="pass"))
+
+
 class TestCardsEnrichment(_SeededHome):
     NEW_FIELDS = ("started_at", "session_id", "active_duration_seconds", "verdict", "summary",
                   "last_outcome", "last_error")
@@ -559,12 +535,12 @@ class TestCardsEnrichment(_SeededHome):
 
         vb_cr = cards["t_vb_cr"]
         self.assertEqual(vb_cr["verdict"], "reject")
-        self.assertEqual(vb_cr["last_outcome"], "changes_requested")
+        self.assertEqual(vb_cr["last_outcome"], "reject")
         self.assertIsNone(vb_cr["last_error"])
 
         vb_ok = cards["t_vb_ok"]
         self.assertEqual(vb_ok["verdict"], "pass")
-        self.assertEqual(vb_ok["summary"], "All scenarios passed")  # falls back to tasks.result
+        self.assertIsNone(vb_ok["summary"])  # no fallback to editable tasks.result
 
         live = cards["t_live"]
         self.assertIsNone(live["last_outcome"])
@@ -583,7 +559,7 @@ class TestCardsEnrichment(_SeededHome):
 
     def _assert_all_counts(self, counts: dict) -> None:
         self.assertEqual(counts, {
-            "running": 1, "blocked": 1, "triage": 1, "ready": 1, "done": 3,
+            "running": 1, "blocked": 1, "triage": 1, "ready": 0, "done": 4,  # reported Behavior Check, even if reset to ready
             "todo": 1, "review": 1, "rejected": 2, "inconclusive": 0, "attention": 4,
             "unresolved_attention": 4, "total": 9,
         })
@@ -692,20 +668,21 @@ def _seed_tri_state_db(db_path: Path, now_ts: float) -> None:
     with _kanban_conn(db_path) as conn:
         for i, (tid, title, status, skill, outcome, meta) in enumerate(rows):
             created = now_ts - 500 + i
-            conn.execute(
-                """
-                INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)
-                VALUES (?, ?, 'factonio', ?, 'ws-tri', 'sess_tri', ?, ?, ?, ?)
-                """,
-                (tid, title, status, json.dumps([skill]), created, created, created + 60 if status == "done" else None),
-            )
-            conn.execute(
-                """
-                INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)
-                VALUES (?, 'factonio', ?, ?, ?, ?, ?)
-                """,
-                (tid, outcome, created, created + 60, outcome, json.dumps(meta)),
-            )
+            conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, completed_at)"
+                         " VALUES (?, ?, 'factonio', ?, 'ws-tri', 'sess_tri', ?, ?, ?, ?)",
+                         (tid, title, status, json.dumps([skill]), created, created, created + 60 if status == "done" else None))
+            conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                         " VALUES (?, 'factonio', ?, ?, ?, ?, ?)", (tid, outcome, created, created + 60, outcome, json.dumps(meta)))
+
+
+    from tests._repo_fixtures import seed_review
+
+    with _review_time(now_ts - 400):
+        for change, (code, behavior, cv, bv) in enumerate((
+                ("t_d_pass", "t_b_pass", "pass", "pass"), ("t_d_inc", "t_b_rej", "inconclusive", "reject"),
+                ("t_d_inc2", "t_b_inc", "inconclusive", "inconclusive")), 1):
+            seed_review("ws-tri", dict(code=code, behavior=behavior), repository="acme/api", change=change,
+                        head="a" * 40, unit=f"u{change}", verdicts=dict(code=cv, behavior=bv))
 
 
 class TestTriStateVerdicts(_SeededHome):
@@ -726,19 +703,18 @@ class TestTriStateVerdicts(_SeededHome):
         counts = data["counts"]
         self.assertEqual(counts["inconclusive"], 3)
         self.assertEqual(counts["rejected"], 1)
-        self.assertEqual(counts["blocked"], 1)
-        self.assertEqual(counts["attention"], 1 + 1 + 3)  # blocked + rejected + inconclusive
+        # The handoff finished the review. A later board edit cannot count the same Check as blocked as well.
+        self.assertEqual((counts["blocked"], counts["done"]), (0, 6))
+        self.assertEqual(counts["attention"], 1 + 3)  # rejected + inconclusive
         self.assertEqual(counts["total"], 6)
 
     def test_card_verdict_never_defaults_inconclusive_to_pass(self):
-        from factonio.metrics import _card_verdict
+        from factonio.verification.panel import non_review_verdict
 
         done = [{"outcome": "completed", "metadata": json.dumps({"verdict": "INCONCLUSIVE"})}]
-        self.assertEqual(_card_verdict("verify-blackbox", "done", done), "inconclusive")
-        self.assertEqual(_card_verdict("verify-diff", "done", [{"outcome": "inconclusive", "metadata": "{}"}]), "inconclusive")
-        self.assertEqual(_card_verdict("verify-diff", "done", [{"outcome": "completed", "metadata": "{}"}]), "pass")
-        self.assertEqual(_card_verdict("verify-diff", "ready", [{"outcome": "changes_requested"}]), "reject")
-        self.assertIsNone(_card_verdict("verify-diff", "running", []))
+        for runs in (done, [{"outcome": "inconclusive"}], [{"outcome": "completed"}], [{"outcome": "changes_requested"}], []):
+            for phase in ("verify-behavior", "verify-code"):
+                self.assertIsNone(non_review_verdict(phase, runs))
 
     def test_metrics_and_thread_cards_count_inconclusive(self):
         from factonio import metrics
@@ -1740,8 +1716,11 @@ def _cp_register(home: Path, *, git_repo: bool = False, specs: tuple[str, ...] =
 
 
 def _cp_complete(task_id: str, verdict, **meta) -> None:
-    from tests._repo_fixtures import _complete
+    from tests._repo_fixtures import _complete, _get_task, seed_check
 
+    if verdict:
+        seed_check(_get_task(task_id).tenant, task_id, verdict,
+                   findings=[f for f in meta.get("findings", []) if isinstance(f, dict)])
     _complete(task_id, verdict, **meta)
 
 
@@ -1768,53 +1747,56 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
                 self.assertNotIn("pr_body", got)
 
     def test_standard_pair_states(self):
-        from factonio.metrics import local_branch_verification_status as status
+        from factonio import ledger
         from factonio.orchestrator import spawn_verification_pair
+        from factonio.repos.publish_verify import local_verification_refusal as status
+        from factonio.verification.review_record import reviews
 
+        args = dict(full_repo="acme/svc", branch="feat/x", sha=_SHA, target_base="main", workstream="ws-loc")
         with isolated_hermes_home(stores=True) as home:
-            db = home / "kanban.db"
-            missing = status(home / "nope.db", repo="acme/svc", branch="feat/x", head_sha=_SHA)
-            self.assertEqual((missing["verified"], missing["mode"]), (False, "none"))
-            self.assertFalse((home / "nope.db").exists())
             _cp_register(home, git_repo=True, specs=("ws-loc",))
-            self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
+            self.assertFalse(status(**args)[1]["verified"])
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
-            pending = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
+            _, pending = status(**args)
             self.assertEqual((pending["verified"], pending["mode"], pending["consensus"]), (False, "standard", "pending"))
-            self.assertEqual(len(pending["lanes"]), 2)
+            self.assertEqual(len(reviews(ledger.read("ws-loc"))[None][-1].checks), 2)
             _cp_complete(pair["verify_code_task_id"], "pass")
             _cp_complete(pair["verify_behavior_task_id"], None)
-            self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"],
-                             "a done card without an explicit verdict never counts as a pass")
+            self.assertFalse(status(**args)[1]["verified"], "a done Card without a handoff never counts as a pass")
             again = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             _cp_complete(again["verify_code_task_id"], "pass")
+            self.assertFalse(status(**args)[1]["verified"])
             _cp_complete(again["verify_behavior_task_id"], "pass")
-            self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
+            self.assertTrue(status(**args)[1]["verified"])
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "kanban.db"
             _cp_register(home, git_repo=True, specs=("ws-loc",))
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             _cp_complete(pair["verify_code_task_id"], "pass")
             _cp_complete(pair["verify_behavior_task_id"], "pass")
-            ok = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA.upper())
+            _, ok = status(**dict(args, sha=_SHA.upper()))
             self.assertEqual((ok["verified"], ok["mode"], ok["consensus"], ok["base_branch"]),
                              (True, "standard", "pass", "main"))
-            self.assertTrue(status(db, repo="ACME/svc", branch="feat/x", head_sha=_SHA, workstream="ws-loc")["verified"])
-            for kwargs in ({"head_sha": "cd" * 20}, {"branch": "feat/x2"}, {"repo": "acme/other"},
-                           {"workstream": "ws-other"}, {"head_sha": _SHA[:12]}):
+            self.assertTrue(status(**dict(args, full_repo="ACME/svc"))[1]["verified"])
+            for kwargs in ({"sha": "cd" * 20}, {"branch": "feat/x2"}, {"full_repo": "acme/other"},
+                           {"workstream": "ws-other"}, {"sha": _SHA[:12]}, {"target_base": "other"}):
                 with self.subTest(kwargs=kwargs):
-                    args = {"repo": "acme/svc", "branch": "feat/x", "head_sha": _SHA, **kwargs}
-                    self.assertFalse(status(db, **args)["verified"])
+                    self.assertFalse(status(**{**args, **kwargs})[1]["verified"])
             reject = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
-            _cp_complete(reject["verify_behavior_task_id"], "reject", findings=["boom"])
-            rej = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
+            _cp_complete(reject["verify_behavior_task_id"], "reject", findings=[dict(observed="boom")])
+            self.assertFalse(status(**args)[1]["verified"])
+            _cp_complete(reject["verify_code_task_id"], "pass")
+            _, rej = status(**args)
             self.assertEqual((rej["verified"], rej["consensus"]), (False, "reject"))
 
     def test_panel_round(self):
-        from factonio.metrics import local_branch_verification_status as status
+        from factonio import ledger
         from factonio.orchestrator import spawn_verification_pair
+        from factonio.repos.publish_verify import local_verification_refusal
+        from factonio.verification.review_record import reviews
         from tests._repo_fixtures import TWO_VENDORS
+
+        args = ("acme/svc", "feat/p", _SHA, "main", "ws-p")
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
@@ -1824,20 +1806,22 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             lanes = loc["panel"]["lanes"]
             _cp_complete(lanes[0]["verify_code_task_id"], "pass")
             _cp_complete(loc["verify_behavior_task_id"], "pass")
-            partial = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
+            partial = local_verification_refusal(*args)[1]
             self.assertEqual((partial["verified"], partial["mode"], partial["consensus"]), (False, "panel", "pending"))
             self.assertEqual(partial["panel_id"], loc["panel"]["panel_id"])
             _cp_complete(lanes[1]["verify_code_task_id"], "pass")
-            ok = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
-            self.assertEqual((ok["verified"], ok["consensus"], len(ok["lanes"])), (True, "pass", 3))
-            # Archiving a spawned lane shrinks the panel: the recorded roster makes it fail closed.
+            ok = local_verification_refusal(*args)[1]
+            self.assertEqual((ok["verified"], ok["consensus"], len(reviews(ledger.read("ws-p"))[None][-1].checks)),
+                             (True, "pass", 3))
+            # Archiving a Card cannot remove its vote.
             from hermes_cli.kanban_db_connect import connect_closing
 
             with connect_closing(db_path=db) as conn:
                 conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (lanes[1]["verify_code_task_id"],))
                 conn.commit()
-            shrunk = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
-            self.assertEqual((shrunk["verified"], shrunk["consensus"]), (False, "inconclusive"))
+            shrunk = local_verification_refusal(*args)[1]
+            self.assertEqual(shrunk, ok)
+            self.assertEqual(len(reviews(ledger.read("ws-p"))[None][-1].checks), 3)
 
 
 class TestPublishPrApi(unittest.TestCase):
@@ -2748,7 +2732,7 @@ def _seed_unresolved_attention_db(db_path: Path, now_ts: float) -> None:
         ("t_i2", "[implement] Unit A fix", "running", "factonio:implement", 20, {"repo": "acme/api", "pr_number": 7}),
         ("t_d2", "[verify:diff] acme/api#8", "done", "factonio:verify-diff", 30, {"verdict": "reject"}),
         ("t_blk", "[implement] Unit C", "blocked", "factonio:implement", 40, None),
-        ("t_both", "[verify:diff] acme/api#9", "blocked", "factonio:verify-diff", 50, {"verdict": "reject"}),
+        ("t_both", "[implement] Unit D", "blocked", "factonio:implement", 50, {"verdict": "reject"}),
         ("t_arch", "[verify:diff] acme/api#10", "archived", "factonio:verify-diff", 60, {"verdict": "reject"}),
         ("t_arch_blk", "[implement] Archived", "archived", "factonio:implement", 61, None),
     ]
@@ -2766,6 +2750,16 @@ def _seed_unresolved_attention_db(db_path: Path, now_ts: float) -> None:
                     " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
                     (tid, created, created + 5, json.dumps(meta)),
                 )
+
+
+    from tests._repo_fixtures import seed_build, seed_review
+
+    seed_build("ws-ua", "t_i1", "a", repository="acme/api", created=int(now_ts - 1000), seq=1, handoff=dict(pr_number=7))
+    seed_review("ws-ua", dict(code="t_d1", behavior="t_b1"), repository="acme/api", change=7, head="a" * 40,
+                unit="a", build="t_i1", verdicts=dict(code="reject", behavior="inconclusive"))
+    seed_build("ws-ua", "t_i2", "a", repository="acme/api", created=int(now_ts - 980), seq=4)
+    seed_review("ws-ua", dict(code="t_d2"), repository="acme/api", change=8, head="a" * 40, unit="b",
+                mechanical_checks_receipt=dict(ran=True, ok=True, hooks_ok=True), verdicts=dict(code="reject"))
 
 
 class TestUnresolvedAttentionApi(_SeededHome):

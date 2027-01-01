@@ -30,9 +30,9 @@ from ..harness.public_evidence import public_receipt
 from ..trail.audit import audit_trail_on_conn, findings_stored_under, is_non_enacting_kind
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
 from .. import ledger as events, trail
-from ..ledger.questions import Question, all_questions
+from ..ledger.questions import Question, all_questions, questions
 from . import memo, taxonomy
-from .assignments import with_assignments
+from .assignments import recorded_rounds, review_rows, with_assignments
 from .evidence import finding_resolution
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
 
@@ -784,7 +784,7 @@ def overlay_questions(cached: dict[Any, Any], versions: dict[str, Any], waiting:
     return _delays(cached, versions, waiting)
 
 
-def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]:
+def _answers(slugs: frozenset[str], public: Callable[[Any], Any], histories: Mapping[str, list[events.Event]]) -> list[Keyed]:
     rows: list[Keyed] = []
 
     event: events.Event | None
@@ -807,7 +807,7 @@ def _answers(slugs: frozenset[str], public: Callable[[Any], Any]) -> list[Keyed]
         if receipt["result"] not in ("published", "merged"):
             item["label"] = "Landing not confirmed" if receipt["decision"] == "land_change" else "Publication not confirmed"
         rows.append(((receipt["ts"], receipt["id"]), public(item)))
-    for question in read_questions():
+    for question in (q for history in histories.values() for q in questions(history).values()):
         event = question.end
         if event is None or event.type != "decision.made":
             continue
@@ -864,24 +864,25 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
     query = _resolve_repo(query, registered)
     slugs, public = frozenset(registered), redactor(path_prefixes(registered))
     try:
-        rows = _answers(slugs, public)
+        histories = events.histories(("decision.asked", "round.opened"))
+        rows = _answers(slugs, public, histories)
+        rounds = recorded_rounds(histories.values())
+        for row in review_rows(rounds.values()):
+            item = build_item(row, superseded_by=[], registered=slugs, flags={})
+            rows.append(((row["ts"], row["id"]), public(scrub_public({**item, "label": row["why"]}))))
         with open_trail() as conn:
-            if conn is None or not has_table(conn, "decisions"):
-                items, next_cursor, has_more = page(sorted(rows, reverse=True), query)
-                rounds = []
-            else:
+            if conn is not None and has_table(conn, "decisions"):
                 with read_trail_snapshot(conn):
                     where, params = _prefilter(query, trail.workstream_column(conn, "decisions"))
-                    rows.extend(_items(conn, "SELECT * FROM decisions" + where + _ORDER, params,
-                                       sup=_superseded_map(conn), registered=slugs, flags=_audit_flags(conn),
-                                       public=public, preset=query.preset))
-                    items, next_cursor, has_more = page(sorted(rows, reverse=True), query)
-                    rounds = chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})",
-                                              [i["id"] for i in items if i["code"] == "spawn_verify"])
-    except (sqlite3.Error, OSError) as exc:
+                    stored = _items(conn, "SELECT * FROM decisions" + where + _ORDER, params,
+                                    sup=_superseded_map(conn), registered=slugs, flags=_audit_flags(conn),
+                                    public=public, preset=query.preset)
+                    rows.extend(pair for pair in stored if pair[1]["code"] != "spawn_verify")
+        items, next_cursor, has_more = page(sorted(rows, reverse=True), query)
+    except (sqlite3.Error, OSError, events.LedgerUnavailable) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     filtered = [i for _, i in rows if matches(i, query)]
-    items = with_assignments(items, stored={str(r["id"]): row_to_dict(r) for r in rounds})
+    items = with_assignments(items, rounds=rounds)
     return {"items": items, "next_cursor": next_cursor, "has_more": has_more,
             "total_count": len(filtered), "facets": facets(filtered)}
 

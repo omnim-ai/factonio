@@ -35,7 +35,9 @@ def _ms(seconds: float) -> int:
 
 def _detail(cards: list[dict[str, Any]], runs: dict[str, list[tuple[Any, Any]]], **kw: Any) -> dict[str, Any]:
     """The schema-validated `project_workstream` detail of ``cards`` with the kanban ``runs`` of each card."""
-    detail = ws.project_workstream(_facts(cards, attempts=ws.card_attempts(cards, runs), **kw))
+    from tests._review import review_cards
+    projected, kw["retries"] = review_cards(cards, kw.get("retries"))
+    detail = ws.project_workstream(_facts(projected, attempts=ws.card_attempts(cards, runs), **kw))
     _schemas().WorkstreamDetailResponse.model_validate(detail)
     return detail
 
@@ -254,36 +256,44 @@ class TestCurrentAttempt(unittest.TestCase):
 
 
 class TestRailServedFields(unittest.TestCase):
-    def _lanes(self, *verdicts: Any, status: str = "done") -> list[dict[str, Any]]:
-        vendors = ("openai", "xai", "openai", "xai")
-        phases = ("verify-code", "verify-code", "verify-behavior", "verify-behavior")
+    def _lanes(self, *verdicts: Any) -> list[dict[str, Any]]:
+        from tests._review import review_cards
+
+        vendors = ("openai", "xai", "google")[:len(verdicts) - 1]
         out = [_card("t_b1", "build", "done", T0, pr=_pr())]
         for i, verdict in enumerate(verdicts):
-            done = verdict is not None and status == "done"
-            out.append(_card(f"t_l{i}", phases[i], "done" if done else "ready", T0 + 10 + i, pr=_pr(), parents=["t_b1"],
-                             verdict=verdict, panel_id=PANEL, panel_vendor=vendors[i],
-                             completed_at=T0 + 20 + i if done else None))
-        return out
+            done = verdict is not None
+            behavior = i == len(vendors)
+            out.append(_card(f"t_l{i}", "verify-behavior" if behavior else "verify-code", "done" if done else "ready",
+                             T0 + 10 + i, pr=_pr(), parents=["t_b1"], verdict=verdict, panel_id=PANEL,
+                             panel_vendor=None if behavior else vendors[i], completed_at=T0 + 20 + i if done else None))
+        out[1]["review_start"] = dict(build="t_b1", change=7, head=SHA, panel_id=PANEL,
+                                      code={v: f"t_l{i}" for i, v in enumerate(vendors)}, behavior=out[-1]["id"],
+                                      verdicts={c["id"]: c["verdict"] for c in out if c["verdict"]})
+        return review_cards(out)[0]
 
     def test_panel_serves_expected_and_decided_lanes(self):
         spawn = {"decision": "spawn_verify", "evidence": {"panel_id": PANEL, "expected_lane_count": 4}}
         cases = (((None, None, None, None), (), 4, 0), (("pass", None, "pass", None), (), 4, 2),
-                 (("pass", "pass", "pass", "pass"), (), 4, 4), (("pass", "reject", "pass"), (spawn,), 4, 3),
-                 (("pass", "inconclusive"), (), 2, 2))
+                 (("pass", "pass", "pass", "pass"), (), 4, 4), (("pass", "reject", "pass", None), (spawn,), 4, 3),
+                 (("pass", "inconclusive", "pass"), (), 3, 3))
         for verdicts, rows, expected, decided in cases:
             with self.subTest(verdicts=verdicts):
-                panel = compute_panels(self._lanes(*verdicts), list(rows))[PANEL]
+                lanes = self._lanes(*verdicts)
+                if rows:
+                    lanes.pop()  # The roster still counts the missing Behavior Card.
+                panel = compute_panels(lanes, list(rows))[PANEL]
                 self.assertEqual((panel["expected_lanes"], panel["decided_lanes"]), (expected, decided))
-                unit = ws.project_workstream(_facts(self._lanes(*verdicts), meta={"governing_trail": list(rows)}))
+                unit = ws.project_workstream(_facts(lanes, meta={"governing_trail": list(rows)}))
                 served = unit["units"][0]["panel"]
                 self.assertEqual((served["expected_lanes"], served["decided_lanes"]), (expected, decided))
                 _schemas().WorkstreamDetailResponse.model_validate(unit)
 
     def test_schema_bounds_the_lane_counts(self):
-        unit = ws.project_workstream(_facts(self._lanes("pass", None)))["units"][0]
+        unit = ws.project_workstream(_facts(self._lanes("pass", None, None)))["units"][0]
         model = _schemas().PanelV2
         model.model_validate(unit["panel"])
-        for bad in ({"decided_lanes": 3}, {"expected_lanes": 1}, {"decided_lanes": -1}, {"expected_lanes": True}):
+        for bad in ({"decided_lanes": 4}, {"expected_lanes": 1}, {"decided_lanes": -1}, {"expected_lanes": True}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 model.model_validate({**unit["panel"], **bad})
 
@@ -545,7 +555,11 @@ class TestHumanGateStatus(unittest.TestCase):
         with _home() as home:
             _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**r, "offset": 10 * i} for i, r in enumerate(rows)])
             from tests._repo_fixtures import record_board
-            record_board(home / "kanban.db", WS_GATE)
+            from tests.test_merge_method_and_ask_defaults import _register
+
+            _register(home, "acme/api", checkout=False)
+            starts = {r["id"]: dict(r["review_start"], change=1, head=SHA) for r in rows if r.get("review_start")}
+            record_board(home / "kanban.db", WS_GATE, starts=starts)
             for row in rows:
                 if row["skill"] == "factonio:design" and row["status"] in ("done", "review"):
                     _design_question(WS_GATE, row["id"], approve=("approve_design", row["id"]) in decisions)
@@ -631,7 +645,8 @@ class TestHumanGateStatus(unittest.TestCase):
                  (("done", None, "reject"), (*asks, None), "fail", None, (None, "needs_input")),
                  ((*hard, None), (*asks, None), "fail", "blocked", ("blocked", "needs_input")),
                  (("done", None, "inconclusive"), (*asks, None), "needs_input", None, (None, "needs_input")),
-                 (("done", None, "pass"), (*asks, "inconclusive"), "needs_input", None, (None, "needs_input")),
+                 # A handed-over result ends the check, even if its Card is later marked blocked.
+                 (("done", None, "pass"), (*asks, "inconclusive"), "warn", None, (None, None)),
                  (("done", None, "pass"), (*asks, "reject"), "fail", None, (None, None)),
                  (("running", None, None), (*asks, None), "running", None, (None, "needs_input")),
                  (("done", None, "pass"), ("ready", None, None), "pending", "waiting", (None, "queued")))
@@ -643,18 +658,29 @@ class TestHumanGateStatus(unittest.TestCase):
                         body = f"- Verification panel: `{PANEL}` (rigor=`high`, vendor=`openai`, model=`gpt-6`)\n" if panel else ""
                         rows.append(self._row(cid, phase, status, kind, body=body, **({"verdict": verdict} if verdict else {})))
                         rows[-1]["body"] += "https://github.com/acme/api/pull/1\n"
+                    votes = {r["id"]: r["meta"]["verdict"] for r in rows if (r["meta"] or {}).get("verdict")}
+                    if panel:
+                        other = f"- Verification panel: `{PANEL}` (rigor=`high`, vendor=`google`, model=`gemini`)\n"
+                        rows.append(self._row("t_g", "verify-code", body=other + "https://github.com/acme/api/pull/1\n", verdict="pass"))
+                        rows[1]["review_start"] = dict(build="t_b", code={"openai": "t_c", "google": "t_g"}, behavior="t_v",
+                                                       panel_id=PANEL, verdicts={**votes, "t_g": "pass"})
+                    else:
+                        lanes = {"code": "t_c", "behavior": "t_v"}
+                        rows[1]["review_start"] = dict(build="t_b", cards=lanes, verdicts={k: votes.get(v) for k, v in lanes.items()})
                     unit = self._unit(*rows)
                     self.assertEqual((unit["spine"][2], unit["stage_hints"].get("ai_verification")), (stage, hint))
                     self.assertEqual(tuple(_card_of(unit, c)["display_status"] for c in ("t_c", "t_v")), shown)
                     self.assertEqual(unit["panel"] is not None, panel)
                     if panel:
                         self.assertEqual({lane["card_id"]: lane["display_status"] for lane in unit["panel"]["lanes"]},
-                                         dict(zip(("t_c", "t_v"), shown, strict=True)))
+                                         {"t_c": shown[0], "t_v": shown[1], "t_g": None})
 
     def test_evidence_survives_a_build_retry_and_round_marks_keep_the_question(self):
         body = "https://github.com/acme/api/pull/1\n"
-        unit = self._unit(self._row("t_b1", "build"), self._row("t_c1", "verify-code", body=body, verdict="reject"),
-                          self._row("t_b2", "build", "blocked", "needs_input"))
+        check = self._row("t_c1", "verify-code", body=body, verdict="reject")
+        check["review_start"] = dict(build="t_b1", cards={"code": "t_c1"}, verdicts={"code": "reject"},
+                                     mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
+        unit = self._unit(self._row("t_b1", "build"), check, self._row("t_b2", "build", "blocked", "needs_input"))
         self.assertEqual((unit["spine"], unit["stage_hints"]),
                          (["needs_input", "pending", "pending", "pending"], {"ai_verification": "waiting"}))
         self.assertEqual((unit["retry_summary"]["rounds"], unit["featured_stage"]), (["fail", "needs_input"], "build"))
@@ -681,6 +707,16 @@ class TestHumanGateStatus(unittest.TestCase):
                     body = f"- Verification panel: `{panel}` (rigor=`high`, vendor=`openai`, model=`gpt-6`)\n" if panel else ""
                     rows.append(self._row(f"t_c{i}", "verify-code", status, kind, body=f"{body}https://github.com/acme/api/pull/1\n",
                                           **({"verdict": said} if said else {})))
+                for i, (panel, _, _, said) in enumerate(lanes):
+                    if panel and i and panel == lanes[i - 1][0]:
+                        continue
+                    if panel:
+                        code = {"openai": f"t_c{i}", "google": f"t_c{i+1}" if len(lanes) > i+1 and lanes[i+1][0] == panel else f"t_g{i}"}
+                        votes = {f"t_c{n}": v for n, (p, _, _, v) in enumerate(lanes) if p == panel and v}
+                        rows[i+1]["review_start"] = dict(build="t_b1", panel_id=panel, code=code, behavior=f"t_v{i}", verdicts=votes)
+                    else:
+                        rows[i+1]["review_start"] = dict(build="t_b1", cards={"code": f"t_c{i}"}, verdicts={"code": said},
+                                                         mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
                 first = self._unit(*rows, self._row("t_b2", "build", "running"))["rounds"][0]
                 self.assertEqual((first["verdicts"].get("verify-code"), first["check_display"].get("verify-code")), (verdict, display))
 
@@ -732,9 +768,16 @@ class TestHumanGateStatus(unittest.TestCase):
         framing word, display status, Inbox item kinds)`` and, for a Unit card, ``(badge, crash stop, earlier runs)``."""
         with _home() as home, self.connect(db_path=home / "kanban.db") as conn:
             if phase == "verify-code":
+                from tests.test_merge_method_and_ask_defaults import _register
+                _register(home, "acme/api", checkout=False)
                 _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**self._row("t_b", "build"), "offset": 0}])
             tid = self.kb.create_task(conn, title=f"[{phase}] acme/api#1", assignee="factonio", tenant=WS_GATE,
                                  skills=[f"factonio:{phase}"], body="https://github.com/acme/api/pull/1\n")
+            if phase == "verify-code":
+                from tests._repo_fixtures import record_board
+                record_board(home / "kanban.db", WS_GATE, starts={tid: dict(
+                    cards={"code": tid}, build="t_b", change=1, head=SHA,
+                    mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})})
             with _no_plugin_scan():  # a fresh home would load every bundled plugin at its first transition
                 for step, *args in steps:
                     step(conn, tid, *args)

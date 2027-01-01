@@ -860,33 +860,22 @@ def _newest_repo_slugs(rows: Optional[Iterable[Any]], fail_closed: bool) -> dict
     return repos
 
 
-_GOVERNING_SQL = (
-    "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
-    "AND decision IN ('spawn_verify', 'verify_panel_consensus') ORDER BY ts DESC, rowid DESC"
-)
-_GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
-
-
 def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[dict[str, Any]]:
-    """Join governing Trail rows from one snapshot with completed publication receipts."""
+    """Publication and acceptance receipts. Panels come from the already loaded review records."""
     with read_trail_snapshot(conn):
-        col = workstream_column(conn, "decisions")
-        rows: list[sqlite3.Row] = []
-        for start in range(0, len(workstreams), _GOVERNING_CHUNK):
-            chunk = workstreams[start:start + _GOVERNING_CHUNK]
-            sql = _GOVERNING_SQL.format(ws=col, workstreams=",".join("?" for _ in chunk))
-            rows += conn.execute(sql, chunk).fetchall()
+        # BEGIN alone does not detect a corrupt Trail. The page uses this read as its availability signal.
+        conn.execute("SELECT 1 FROM decisions LIMIT 0")
         receipts = [r for r in facade()._publications(complete=True) if r["workstream"] in workstreams]
         from ..ledger.reviews import review_rows
         accepted = review_rows(specialists=False, streams=workstreams, receipts=receipts)
         receipts.extend(r for r in facade().landings(complete=True) if r["workstream"] in workstreams)
-        return sorted([*enrich(conn, rows), *receipts, *accepted], key=lambda r: r["ts"], reverse=True)
+        return sorted([*receipts, *accepted], key=lambda r: r["ts"], reverse=True)
 
 
 def governing_decisions_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
 ) -> dict[str, Optional[list[dict[str, Any]]]]:
-    """Panel, design, review and landing evidence per Workstream, newest first, never windowed.
+    """Acceptance, publication and landing evidence per Workstream, newest first, never windowed.
 
     Unknown Trail state yields None per Workstream. Borrowed connections propagate sqlite3.Error.
     """

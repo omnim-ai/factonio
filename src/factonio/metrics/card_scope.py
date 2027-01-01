@@ -18,7 +18,7 @@ from ..config.config.specialists import parse_roster
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, SPECIALIST_PHASE, WORKER_PROFILE
 from ..trail import rerun_rounds, specialist_reruns, specialist_reruns_on
-from ..verification.panel import card_verdict, classify_phase, classify_phase_from_card
+from ..verification.panel import classify_phase, classify_phase_from_card, non_review_verdict
 from ..verification.rounds import ReplacedReviewer, replaced_card_ids, replaced_reviewers
 from ..verification.retry_charges import RetryRecords
 
@@ -139,39 +139,41 @@ def session_scope(
     return workstream_ids
 
 
-# Latest run of every live card whose verdict could be reject / inconclusive: any non-empty run metadata (parsed
-# by `card_verdict`'s exact JSON parser, so an escaped ``verdict`` key still counts) or a fail-closed run outcome
-# (`explicit_verify_verdict`). `card_verdict` re-decides each candidate exactly.
-_VERDICT_OUTCOMES = tuple(sorted({"changes_requested", *INCONCLUSIVE_VERDICTS}))
+# Non-review Cards only: explicit metadata on their last run, including escaped JSON keys.
 _VERDICT_CANDIDATES_SQL = (
-    f"SELECT t.id, t.title, t.status, t.{WORKSTREAM_SELECT}, t.skills, r.id AS run_id, r.outcome, r.metadata "
+    f"SELECT t.id, t.title, t.{WORKSTREAM_SELECT}, t.skills, r.id AS run_id, r.metadata "
     "FROM tasks t JOIN task_runs r ON r.id = (SELECT MAX(r2.id) FROM task_runs r2 WHERE r2.task_id = t.id) "
-    "WHERE t.assignee = ? AND t.status != 'archived' AND (coalesce(r.metadata, '') != ''"
-    + "".join(" OR instr(lower(coalesce(r.outcome, '')), ?) > 0" for _ in _VERDICT_OUTCOMES) + ")"
+    "WHERE t.assignee = ? AND t.status != 'archived' AND coalesce(r.metadata, '') != ''"
 )
 
 
-def verdict_tally(conn: sqlite3.Connection, assignee: str, known: Optional[Mapping[str, StatusShare]] = None,
+def verdict_tally(conn: sqlite3.Connection, assignee: str, records: RetryRecords,
+                  known: Optional[Mapping[str, StatusShare]] = None,
                   decode: Optional[Callable[[Any, str], Any]] = None) -> tuple[int, int, set[str]]:
-    """``(rejected, inconclusive, their workstream keys)`` over every live card's latest-run verdict. A named
-    workstream in ``known`` (shares decided on this exact store state) adds its share's tallies; its cards are not
-    re-decided. ``decode(run id, metadata)``: the read's shared decoder of a run metadata that can spell a verdict."""
+    """Count each recorded check once, plus non-review outcomes. Never re-count a cached Workstream."""
     known = {k: share for k, share in (known or {}).items() if k}
     rejected, inconclusive = sum(s[1] for s in known.values()), sum(s[2] for s in known.values())
     keys = {k for k, share in known.items() if share[1] or share[2]}
-    sql, params = _VERDICT_CANDIDATES_SQL, [assignee, *_VERDICT_OUTCOMES]
+    recorded = {c.card: (name, c.verdict) for name, units in (records.rounds or {}).items()
+                for history in units.values() for review in history for c in review.checks}
+    for key, vote in recorded.values():
+        if assignee == WORKER_PROFILE and key not in known and vote in ("reject", "inconclusive"):
+            rejected += vote == "reject"
+            inconclusive += vote == "inconclusive"
+            keys.add(key)
+    sql, params = _VERDICT_CANDIDATES_SQL, [assignee]
     if known:  # their latest runs (and run metadata) are never read
         sql += f" AND coalesce(t.{KANBAN_WORKSTREAM_COLUMN}, '') NOT IN (SELECT value FROM json_each(?))"
         params.append(json.dumps(sorted(known)))
     for r in conn.execute(sql, params):
         key = str(r["workstream"] or "")
-        if key in known:
+        if key in known or str(r["id"]) in recorded:
             continue
         row = dict(r)
         raw = row["metadata"]
         if decode is not None and isinstance(raw, str) and ('"verdict"' in raw or "\\u" in raw):
             row["metadata"] = decode(row["run_id"], raw)
-        verdict = card_verdict(classify_phase(row), str(row["status"] or ""), [row])
+        verdict = non_review_verdict(classify_phase(row), [row])
         if verdict in REJECT_VERDICTS:
             rejected += 1
         elif verdict in INCONCLUSIVE_VERDICTS:
@@ -236,23 +238,34 @@ def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Op
         replaced = replaced_reviewers(rounds, reruns)
     except (sqlite3.Error, OSError):
         reruns, complete = None, False
+    return recorded_attempts(events)._replace(reruns=reruns, replaced=replaced, complete=complete)
+
+
+def recorded_attempts(events: Mapping[str, list[Any]] | None = None) -> RetryRecords:
+    """The board totals need Builds and checks but never specialist reruns from the Trail."""
     from .. import ledger
     from ..ledger.builds import builds
+    from ..verification.review_record import reviews
     if events is None:
-        events = ledger.histories("attempt.started")
+        events = ledger.histories(("attempt.started", "round.opened"))
     histories = {name: builds(rows) for name, rows in events.items()}
+    checks = {name: reviews(rows) for name, rows in events.items()}
     merge_only = frozenset(a.card_id for groups in histories.values() for group in groups.values()
                            for a in group.attempts if a.start.data["kind"] == "merge_only")
-    return RetryRecords(merge_only, reruns, replaced, complete, histories)
+    return RetryRecords(merge_only, histories=histories, rounds=checks)
 
 
 def recorded_cards(records: RetryRecords, stream: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Use the recorded target, including the Publish dialog's suggested copy, even after a Card edit."""
-    from ..ledger.builds import review_inputs
     from ..verification.panel import card_targets
 
-    rows = review_inputs(dict(records.units(stream)), cards)
+    rows = records.inputs(stream, cards)
     for row in rows:
+        if "check_report" in row:
+            target = dict(repo=row["repo"], head_sha=row["head_sha"])
+            number = row["pr_number"]
+            row["pr"] = dict(target, number=number) if number else None
+            row["local_target"] = None if number else dict(target, branch=row["branch"], base_branch=row["base_branch"])
         if "handoff" in row:
             row["pr"], row["local_target"] = card_targets(row, [])
             if row["pr"]:
@@ -261,6 +274,101 @@ def recorded_cards(records: RetryRecords, stream: str, cards: list[dict[str, Any
                 copy = {k: row["handoff"][k] for k in ("pr_title", "pr_body") if k in row["handoff"]}
                 row["local_target"].update(source="metadata", **copy)
     return rows
+
+
+def _review_parents(records: RetryRecords, stream: str, *views: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Use the admission clock for Builds and Checks in the same second. The board
+    rounds down, which can sort a Retry before the review it follows."""
+    from ..foundation.vocabulary import parse_iso
+
+    parents = {}
+    for group in records.units(stream).values():
+        for attempt in group.attempts:
+            parents[attempt.start.id] = attempt.card_id
+            started = parse_iso(attempt.start.at).timestamp()
+            for view in views:
+                card = view.get(attempt.card_id)
+                if card and card.get("created_at") == int(started):
+                    card.update(created_at=started, seq=attempt.start.seq)
+    return parents
+
+
+def show_checks(records: RetryRecords, result: dict[str, Any], complete: dict[str, list[dict[str, Any]]],
+                *, whole: bool) -> None:
+    """Use recorded identity and verdict on the page and in the full Workstream, including lost checks."""
+    page = {c["id"]: c for c in result["cards"]}
+    _overlay(records, complete, page, result["cards"] if whole else [])
+    counts = result["counts"]
+    counts["total"] = len(result["cards"])
+    for key in _COUNT_KEYS:
+        counts[key] = sum(c["status"] == key for c in result["cards"])
+    counts["rejected"] = sum(c["verdict"] in REJECT_VERDICTS for c in result["cards"])
+    counts["inconclusive"] = sum(c["verdict"] in INCONCLUSIVE_VERDICTS for c in result["cards"])
+    counts["attention"] = sum(counts[k] for k in ("blocked", "triage", "rejected", "inconclusive"))
+
+
+def include_checks(records: RetryRecords, cards: list[dict[str, Any]], streams: list[str]) -> None:
+    complete: dict[str, list[dict[str, Any]]] = {name: [] for name in streams}
+    for card in cards:
+        if card.get("workstream") in complete:
+            complete[card["workstream"]].append(card)
+    _overlay(records, complete, {}, cards)
+
+
+def _overlay(records: RetryRecords, complete: dict[str, list[dict[str, Any]]], page: dict[str, dict[str, Any]],
+             missing: list[dict[str, Any]]) -> None:
+    from ..foundation.vocabulary import parse_iso
+
+    for stream, cards in complete.items():
+        live = {c["id"]: c for c in cards}
+        groups = records.units(stream)
+        parents = _review_parents(records, stream, live, page)
+        for history in (records.rounds or {}).get(stream, {}).values():
+            for review in history:
+                ev = review.opened.data
+                attempts = groups[ev["unit"]].attempts if ev["unit"] in groups else ()
+                latest = review.newest and not (attempts and attempts[-1].start.seq > review.opened.seq)
+                parent = parents.get(ev["attempt"])
+                historical_pass = bool(ev["branch"] and not review.newest and review.current and review.checks_passed
+                                       and not any(c.late for c in review.checks))
+                panel_fields = {}
+                if panel := review.panel:
+                    from .workstream_summary.core import dissent_lead
+
+                    lead = dissent_lead({kind: [dict(panel_vendor=lane["vendor"], phase=lane["phase"])
+                                                for lane in panel["lanes"] if lane["bucket"] == kind]
+                                         for kind in ("reject", "inconclusive", "pass")})
+                    panel_fields["panel_result"] = dict(id=ev["panel_id"], consensus=panel["consensus"],
+                        has_disagreement=panel["has_disagreement"], dissent_lead=lead, expected_lanes=len(review.checks),
+                        decided_lanes=panel["completed_count"], created_at=parse_iso(review.opened.at).timestamp())
+                for check in review.checks:
+                    vote = check.vote(review.opened)
+                    card = live.get(check.card, {})
+                    fields = {k: vote[k] for k in ("phase", "workstream", "unit", "pr", "local_target", "created_at",
+                                                  "vendor", "model", "verdict", "seq", "title")}
+                    fields["title"] += " (late)" if check.late else ""
+                    if check.report:
+                        # A worker's editable completion text is not the reason for the verdict.
+                        key = "observed" if check.lane == "behavior" else "issue"
+                        statements = [item[key] for item in vote["findings"]
+                                      if isinstance(item, dict) and isinstance(item.get(key), str)]
+                        fields.update(status="done", completed_at=parse_iso(check.report.at).timestamp(),
+                                      summary="\n".join(statements) or None)
+                    elif not card or card.get("status") == "done":
+                        fields.update(status="pending", completed_at=None, summary=None)
+                    fields.update(id=check.card, review_seq=review.opened.seq,
+                                  panel_id=ev.get("panel_id"), panel_vendor=check.vendor if review.panel else None,
+                                  last_outcome=check.verdict, last_error=None,
+                                  parents=[parent] if parent else [], build_card_id=parent, late=check.late, retries=0,
+                                  review_latest=latest, review_passed=review.passed and latest,
+                                  review_historical_pass=historical_pass)
+                    fields.update(panel_fields)
+                    if not card:
+                        cards.append(card)
+                        missing.append(card)
+                    card.update(fields)
+                    if check.card in page:
+                        page[check.card].update(fields)
 
 
 def without_replaced_attempts(cards: list[dict[str, Any]], *, conn: Optional[sqlite3.Connection] = None

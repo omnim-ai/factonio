@@ -98,6 +98,14 @@ imports and the one constructor. Define checks the definition and its lineage at
 and publishes the generated views. [The ledger](../src/factonio/ledger/plans.py) selects the newest request, its latest submission
 and its adoption. Readers check the retained documents against their recorded fingerprints.
 
+A built-in review is a record too. [review_record.py](../src/factonio/verification/review_record.py) (Pure Core) is the one
+rule that reads it. A round starts with its Cards, commit, base and plan version in one append. Each reviewer's handoff adds
+the verdict before its Card completes, and nothing changes it afterwards. Cards, runs and Trail rows never supply a verdict.
+The newest round of a Unit governs, as long as the plan in force promises that Unit the same.
+[round_scope.py](../src/factonio/repos/round_scope.py) finds the rounds that a publication or landing depends on. Every Unit
+that was built into a Change needs its own pass or the owner's acceptance, and a review by another Workstream never stands in
+for it. Specialist reviewers still report through their Cards and the Trail.
+
 Evidence can change between a check and the write that relies on it. Ask the same rule again at the write, with the facts as
 they are then. An earlier answer can explain or offer an action, but it cannot authorize a write on changed facts.
 
@@ -244,6 +252,7 @@ before the admission. It judges the round that `round_scope` selected and never 
 | `runs/` | `<HERMES_HOME>/plugin-data/factonio/runs/<workstream>/` | Orchestrator and Define/Design workers (`spec.md`, `acceptance.md`, `holdout/`, `design/`, `designs/<key>/`) | Workers within their Information Barrier |
 | `runs/<workstream>/acceptance-versions/` (assigned Acceptance Contracts) | `<root HERMES_HOME>/plugin-data/factonio/runs/<workstream>/acceptance-versions/<sha256>.md` (`0700`, files `0400`, one link, never through a symlink) | [orchestrator/run_documents.py](../src/factonio/orchestrator/run_documents.py) under the board's spawn lock, before any Card of a new round with a Behavior Check: the whole eligible `acceptance.md`, else only the Goals of `spec.md`, as the pure [verification/use_cases.py](../src/factonio/verification/use_cases.py) selects. Never overwritten or repaired, and kept as long as the run's documents | The round's Behavior Check, through its Card's one contract link. Trail reads only check that the bytes are intact ([projections/assignments.py](../src/factonio/projections/assignments.py)) |
 | Plan submissions and adoptions | Workstream ledger events name both public documents in `acceptance-versions/` by fingerprint | [Define handoff](../src/factonio/orchestrator/plan_submission.py) records a submission before completion; adoption follows in the same append or with the owner's approval | [Governing plan](../src/factonio/ledger/plans.py) selects the newest request and its latest submission. An amendment starts from the previous adopted version. |
+| Built-in reviews | Workstream ledger events: a round with its Cards, and one verdict per reviewer | [verify.py](../src/factonio/orchestrator/verify.py) starts a round; [the handoff gate](../src/factonio/entrypoints/agent_tools_verify_handoff.py) records each verdict | [review_record.py](../src/factonio/verification/review_record.py), for the gates, repairs, figures and screens |
 | `pr-gates/` | `<HERMES_HOME>/plugin-data/factonio/pr-gates/` | [trail/gate_snapshots.py](../src/factonio/trail/gate_snapshots.py) atomic per-Change files, captured by every remote Merge Gate inspection and [`repos/gate_refresh.py`](../src/factonio/repos/gate_refresh.py) | `GET /cards` (`change_gates`), read-only; `GET /v2/events` `os.stat` fingerprints only |
 | `publish-bases/` | `<HERMES_HOME>/plugin-data/factonio/publish-bases/` | [trail/remote_bases.py](../src/factonio/trail/remote_bases.py) atomic per-target observations of a remote base branch, written by the live Publish check and [`repos/base_refresh.py`](../src/factonio/repos/base_refresh.py) | `/v2` Workstream reads (Publish availability), read-only; `GET /v2/events` `os.stat` fingerprints only |
 | `traces/factory-traces.jsonl` (live OTLP file sink, opt-in) | `<root HERMES_HOME>/plugin-data/factonio/traces/` (`0700`, file `0600`) or the owner's `otlp_file_path` | [runtime/otlp_sinks.py](../src/factonio/runtime/otlp_sinks.py): one `flock`ed `O_APPEND` JSON line per written decision / Card run event, only when `otlp_export` is `file` or `both`; never written through a symlink | The owner's OTLP tooling |

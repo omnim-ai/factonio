@@ -4,7 +4,7 @@ Public facade for the ``orchestrator/`` subpackage. Every public name, legacy re
 seam of the former monolithic ``orchestrator.py`` is importable from here. Submodules resolve the
 patchable seams (``run_mechanical_verify``, ``acceptance_file_path``, ``get_repo``,
 ``_format_impl_verification_contract``, ``_format_harness_section``, ``_closure_snapshot``, ``_mv_log``,
-``render_recall_markdown``, ``load_panel_lanes``, ``summarize_panel``, ``expected_panel_lane_ids``,
+``render_recall_markdown``, ``summarize_panel``,
 ``discover_harness``, ``auto_subscribe_task``, ``logger``) on this module at call time through
 ``common.facade()``, so ``mock.patch("factonio.orchestrator.get_repo", ...)`` reaches every submodule caller.
 """
@@ -120,8 +120,6 @@ if TYPE_CHECKING:
         card_targets,
         check_unit_retry_budget,
         evaluate_workstream_closure,
-        expected_panel_lane_ids,
-        load_panel_lanes,
         parse_unit_slug,
         parse_workstream_mode,
         summarize_panel,
@@ -230,7 +228,7 @@ else:
         "validate_branch_field validate_default_branch validate_full_sha validate_git_ref_name validate_pr_number "
         "validate_unit_slug",
         "..verification.panel": "BEHAVIOR_CHECK_MODE_FULL BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY aggregate_panel_verdicts "
-        "card_targets check_unit_retry_budget evaluate_workstream_closure expected_panel_lane_ids load_panel_lanes "
+        "card_targets check_unit_retry_budget evaluate_workstream_closure "
         "parse_unit_slug parse_workstream_mode summarize_panel valid_mechanical_checks_receipt",
         ".review_questions": "SpecialistAttempt review_terms=terms review_answer=authorize review_follow_up=follow_up review_lock=lock "
                              "missed_reviews=missed sync_reviews=sync check_review=check_local",
@@ -326,7 +324,6 @@ __all__ = [
     "evaluate_ci_pre_gate",
     "evaluate_verification_fast_path",
     "evaluate_workstream_closure",
-    "expected_panel_lane_ids",
     "find_mechanical_verify_receipt",
     "find_idempotent_task",
     "get_repo",
@@ -336,7 +333,6 @@ __all__ = [
     "is_full_sha",
     "kanban_spawn_lock",
     "list_repos",
-    "load_panel_lanes",
     "load_settings",
     "log_decision",
     "make_workstream",

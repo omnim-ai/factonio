@@ -51,7 +51,7 @@ from .deferred_criteria import deferred_kinds
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
-    explicit_verify_verdict, newest_verdict_run as _verdict_run, parse_json_dict,
+    specialist_verdict, specialist_verdict_run as _verdict_run, parse_json_dict,
     parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
@@ -59,10 +59,7 @@ from .pause import card_target_head as card_target_head
 from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
-from .rounds import (
-    board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, round_lanes, run_seen, stamped_run_seen,
-    unit_rounds,
-)
+from .rounds import board_order, round_lanes, run_seen, unit_rounds
 
 LEDGER_HEADING = "## Findings Ledger"
 FINDING_KINDS = ("code", "scenario", "verification")
@@ -148,16 +145,23 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
     out = []
     for index, card in enumerate(cards):
         lane = card_lane(card) if card["phase"] != "build" else None
+        if lane in VERIFY_LANES:
+            if report := card.get("check_report"):
+                out.append({"index": index, "card_id": card["id"], "lane": lane, "run_id": report.id,
+                            "verdict": report.data["verdict"], "meta": report.data, "run": {"id": report.id},
+                            "other_runs": [], "created": card["created_at"], "prior": card["prior"] or {},
+                            "round": card["attempt_number"], "panel_id": card["panel_id"],
+                            "target": card["head_sha"], "head_sha": card["head_sha"], "completed": True})
+            continue
         verdict, run, listed = _verdict_run(runs_by_task.get(card["id"])) if lane else (None, None, [])
         if run is None:
             continue
         panel, meta = parse_panel_tag(card.get("body")), parse_json_dict(run.get("metadata"))
-        others = [r for r in listed if r is not run and explicit_verify_verdict([r])]  # any Verdict form
+        others = [r for r in listed if r is not run and specialist_verdict([r])]
         out.append({"index": index, "card_id": str(card["id"]), "lane": lane,
                     "run_id": None if run.get("id") is None else str(run["id"]),
                     "verdict": verdict, "meta": meta, "run": run, "other_runs": others,
-                    "created": card.get("created_at"), "prior": _card_stamp(parse_prior_findings_stamp, card),
-                    "sources": _card_stamp(parse_prior_sources_stamp, card),
+                    "created": card.get("created_at"), "prior": {},
                     "round": rounds[str(card["id"])], "panel_id": panel["panel_id"] if panel else None,
                     "target": (target := card_target_head(card.get("body"))),
                     "head_sha": target or _full_sha(meta.get("head_sha")),
@@ -187,32 +191,17 @@ def _decides_after(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> boo
         and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
 
 
-def _card_stamp(parse: Callable[[Any], Any], card: Mapping[str, Any]) -> Any:
-    """The Card's stamp as ``parse`` reads it from its body, ``None`` without one, `_MALFORMED` when bad."""
-    try:
-        return parse(card.get("body"))
-    except ValueError:
-        return _MALFORMED
-
-
 def _evidenced_fix(meta: Mapping[str, Any], finding_id: str) -> bool:
     """Exactly one ``prior_findings`` item lists ``finding_id``, ``fixed`` with non-blank evidence."""
     mine = [i for i in _prior_items(meta) if i.get("id") == finding_id]
     return len(mine) == 1 and mine[0].get("status") == "fixed" and _nonblank(mine[0].get("evidence"))
 
 
-def _member_decision(finding_id: str, verdict: Mapping[str, Any], advisory: bool) -> Optional[str]:
-    """One Verdict's word on a finding: ``open``, ``fixed`` or ``None`` (it decides nothing)."""
-    mark = _prior_mark(verdict["meta"], finding_id)
-    prior = verdict["prior"]
-    if mark == "open":
+def _member_decision(finding_id: str, verdict: Mapping[str, Any], _advisory: bool) -> Optional[str]:
+    """Only a finding the round assigned to this reviewer can be fixed."""
+    if _prior_mark(verdict["meta"], finding_id) == "open":
         return "open"
-    if prior is None:  # an unstamped legacy Card: a pass closes all but an advisory; a fixed mark closes all
-        if mark is None:  # but an advisory, which needs the evidenced fix a stamped Card needs
-            return "open" if verdict["verdict"] != "pass" else None if advisory else "fixed"
-        if not advisory:
-            return "fixed"
-    elif prior == _MALFORMED or finding_id not in prior:
+    if finding_id not in verdict["prior"]:
         return None
     return "fixed" if _evidenced_fix(verdict["meta"], finding_id) else "open"
 
@@ -235,16 +224,11 @@ def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]],
 
 def _seen(report: Mapping[str, Any], source: Mapping[str, Any], finding_id: str
           ) -> tuple[str, Optional[Mapping[str, Any]]]:
-    """Which run of ``source``'s Card ``report``'s Card saw for ``finding_id``: the run and head its header stamped at
-    its read (`stamped_run_seen`), else (no stamp: an older Card) inferred (`run_seen`, `_verdict_run`). Only ``bound``
-    decides."""
-    stamp = report["sources"]
-    if stamp is None:
-        return run_seen(source["run"], source["other_runs"], {"created_at": report["created"],
-                                                              "id": report["run"].get("id")},
-                        lambda runs: _verdict_run(runs)[1])
-    return stamped_run_seen(source["run"], source["other_runs"], None if stamp == _MALFORMED else stamp.get(finding_id),
-                            lambda run: source["target"] or _full_sha(parse_json_dict(run.get("metadata")).get("head_sha")))
+    """A check has one report. Only specialist Cards still have multiple runs."""
+    if report["lane"] in VERIFY_LANES:
+        return ("bound" if finding_id in report["prior"] else "unknown"), None
+    return run_seen(source["run"], source["other_runs"], {"created_at": report["created"], "id": report["run"].get("id")},
+                    lambda runs: _verdict_run(runs)[1])
 
 
 def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
@@ -481,7 +465,10 @@ def _unit_rounds(tasks: Any, runs_by_task: Any, unit: Optional[str]
     """The runs, the Unit's Cards in Kanban Card order and each Card's round number."""
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     cards = board_order(unit_cards(tasks, unit))
-    return runs, cards, {str(c.get("id")): n for n, rnd in enumerate(unit_rounds(cards), start=1) for c in rnd}
+    others = [c for c in cards if "check_report" not in c]
+    rounds = {str(c["id"]): n for n, rnd in enumerate(unit_rounds(others), start=1) for c in rnd}
+    rounds.update({c["id"]: c["attempt_number"] for c in cards if "check_report" in c})
+    return runs, cards, rounds
 
 
 def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str],
@@ -521,13 +508,17 @@ def newest_round_verdicts(tasks: Any, runs_by_task: Any, *, unit: Optional[str])
     """The Verdicts governing the newest Build's round: each lane's newest completed one there, with its panel."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
     newest = max((rounds[str(c["id"])] for c in cards if c["phase"] == "build"), default=None)
-    done = [v for v in _verdicts(cards, runs, rounds) if v["completed"]]
+    done = [v for v in _verdicts(cards, runs, rounds) if v["completed"] and cards[v["index"]].get("newest", True)]
     return [v["verdict"] for v, lanes in round_lanes(done, newest) if lanes]
 
 
 def newest_round_passed(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> bool:
     """Are there `newest_round_verdicts`, all passing? A reject or inconclusive one asks for a Build of its own."""
-    return bool(vs := newest_round_verdicts(tasks, runs_by_task, unit=unit)) and all(v == "pass" for v in vs)
+    builds = unit_builds(tasks, unit)
+    if not builds:
+        return False
+    current = [t for t in tasks if t.get("newest") and t.get("build_card_id") == builds[-1]["id"]]
+    return bool(current and current[0]["passed"]) and all(v == "pass" for v in newest_round_verdicts(tasks, runs_by_task, unit=unit))
 
 
 def _advisory_entry(entry: Mapping[str, Any]) -> bool:
@@ -662,12 +653,6 @@ _FINDING_ID_RE = re.compile(_FINDING_ID)
 _PRIOR_STAMP_RE = re.compile(rf"`({_FINDING_ID})`=({'|'.join(FINDING_KINDS)})/({'|'.join(SEVERITIES)})")
 
 
-def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> frozenset[str]:
-    """The ledger lanes in which ``unit`` already has a completed (``done`` / ``archived``) Verdict."""
-    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
-    return frozenset(v["lane"] for v in _verdicts(cards, runs, rounds) if v["completed"])
-
-
 def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[dict[str, Any]]:
     """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, panel, round, head, resolved ``verdict``,
     recorded ``coverage``, whole ``metadata`` (read only to find restricted names, never rendered) and the run facts
@@ -728,33 +713,6 @@ def render_prior_line(entry: Mapping[str, Any]) -> str:
     head = entry["head_sha"][:12] if entry.get("head_sha") else "unknown"
     round_no = entry["round"] if entry.get("round") is not None else "unknown"
     return f"`{entry['id']}` (round {round_no}, head `{head}`, kind `{entry['kind']}`): {_prior_text(entry)}"
-
-
-def prior_findings_stamp(entries: Sequence[Mapping[str, Any]]) -> str:
-    """The Card header stamp the Verify handoff gate reads: every listed id with its kind and severity, or
-    ``none``."""
-    tokens = " ".join(f"`{e['id']}`={e['kind']}/{e['severity']}" for e in entries)
-    return f"{PRIOR_FINDINGS_LABEL} {tokens or 'none'}\n"
-
-
-def parse_prior_findings_stamp(body: Any) -> Optional[dict[str, tuple[str, str]]]:
-    """``{finding id: (kind, severity)}`` from the Card header's one ``- Prior findings:`` stamp (``{}`` for
-    ``none``); ``None`` without a stamp. A repeated or malformed stamp raises ``ValueError`` (the gate fails closed)."""
-    stamps = [line.strip() for line in card_header_block(body).splitlines()
-              if line.strip().startswith(PRIOR_FINDINGS_LABEL)]
-    if not stamps:
-        return None
-    rest = stamps[0][len(PRIOR_FINDINGS_LABEL):].strip()
-    found = _PRIOR_STAMP_RE.findall(rest)
-    if len(stamps) > 1 or (rest != "none" and (not found or " ".join(f"`{i}`={k}/{s}" for i, k, s in found) != rest)) \
-            or len({i for i, _, _ in found}) != len(found):
-        raise ValueError("the Card's Prior findings stamp is malformed")
-    return {i: (k, s) for i, k, s in found}
-
-
-def parse_prior_sources_stamp(body: Any) -> Optional[dict[str, tuple[Optional[str], Optional[str]]]]:
-    """The Card header's `prior_sources_stamp` (`rounds.parse_prior_sources`): ``None`` without one."""
-    return parse_prior_sources(card_header_block(body))
 
 
 def render_prior_findings(entries: Sequence[Mapping[str, Any]]) -> str:

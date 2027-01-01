@@ -335,7 +335,8 @@ class _Home(cst._SpecialistFixture):
         _set_repo_field("acme-sample", specialist_reviewers=TWO)
 
     def round(self, sdk: str = "pass", api: str = "pass", **kw: Any) -> dict[str, str]:
-        cards = lg._round(TWO, reviewed_base_branch="main", **kw)
+        from tests._review import specialist_round
+        cards = specialist_round(TWO, reviewed_base_branch="main", **kw)
         for rid, verdict in (("sdk", sdk), ("api", api)):
             lg._finish(cards[rid], verdict, rid, findings=[] if verdict == "pass" else [f"{rid} finding"])
         return cards
@@ -493,7 +494,8 @@ class TestControllingAttemptGates(_Home):
 
     def test_publication_and_local_landing_refuse_a_pending_replacement(self):
         from factonio import repos
-        from tests._repo_fixtures import _set_repo_field, seed_local_verification
+        from tests._repo_fixtures import _set_repo_field
+        from tests._review import specialist_round
 
         with isolated_hermes_home() as home, lg._git_env():
             fx = lg.PublishFixture(home)
@@ -510,10 +512,7 @@ class TestControllingAttemptGates(_Home):
             for (repo, slug, head), act in calls.items():
                 with self.subTest(repo=repo), mock.patch("factonio.repos._run_gh", gh):
                     _set_repo_field(slug, specialist_reviewers=TWO)
-                    code, behavior = seed_local_verification(repo, "feat/x", head, "main")
-                    where = {"repo": repo, "workstream": "t-pub"}
-                    cards = lg._round(TWO, pr=None, branch="feat/x", head=head, slug=slug, verify_code_task_id=code,
-                                      verify_behavior_task_id=behavior, **where)
+                    cards = specialist_round(TWO, pr=None, branch="feat/x", head=head, slug=slug, repo=repo, workstream="t-pub")
                     for rid in ("sdk", "api"):
                         lg._finish(cards[rid], "pass", rid, head=head)
                     card = rerun("sdk", repo=repo, target=lg._local_lines("feat/x", head=head), change_id="feat/x")
@@ -529,19 +528,19 @@ class TestControllingAttemptGates(_Home):
         whose review passed, each running ``admit(**rerun arguments)`` after its last other check."""
         from factonio import repos
         from factonio.repos import publish_change as pc, publish_merge as pm
-        from tests._repo_fixtures import _set_repo_field, seed_local_verification
+        from tests._repo_fixtures import _set_repo_field
+        from tests._review import specialist_round
         from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        def after(module: Any, name: str, **kw: Any) -> Any:
+        def after(module: Any, name: str, *, call: int = 1, **kw: Any) -> Any:
             real = getattr(module, name)
-
-            admitted = False
+            calls = 0
 
             def checked(*a: Any, **k: Any) -> Any:
-                nonlocal admitted
+                nonlocal calls
                 out = real(*a, **k)
-                if not admitted:  # exactly one replacement, however many times the gate rechecks
-                    admitted = True
+                calls += 1
+                if calls == call:  # exactly one replacement, however many times the gate rechecks
                     admit(**kw)
                 return out
             return mock.patch.object(module, name, checked)
@@ -552,7 +551,7 @@ class TestControllingAttemptGates(_Home):
         _complete(behavior, "pass")
         self.round(workstream="t-m", verify_code_task_id=code, verify_behavior_task_id=behavior)
         gh = FakeGh()
-        with mock.patch("factonio.repos._run_gh", gh), after(pm, "land_store_refusal"):
+        with mock.patch("factonio.repos._run_gh", gh), after(pm, "land_store_refusal", call=2):
             out["merge"] = repos.merge_pr(REPO, 21, expected_head_sha=SHA), bool(lg._merges(gh))
         with isolated_hermes_home() as home, lg._git_env():
             fx = lg.PublishFixture(home)
@@ -564,9 +563,7 @@ class TestControllingAttemptGates(_Home):
             repos.add_repo("local/app", local_path=str(app))
             for repo, slug, head in ((REPO, "acme-sample", fx.sha), ("local/app", "local-app", sha)):
                 _set_repo_field(slug, specialist_reviewers=TWO)
-                code, behavior = seed_local_verification(repo, "feat/x", head, "main")
-                cards = lg._round(TWO, pr=None, branch="feat/x", head=head, slug=slug, verify_code_task_id=code,
-                                  verify_behavior_task_id=behavior, repo=repo, workstream="t-pub")
+                cards = specialist_round(TWO, pr=None, branch="feat/x", head=head, slug=slug, repo=repo, workstream="t-pub")
                 for rid in ("sdk", "api"):
                     lg._finish(cards[rid], "pass", rid, head=head)
                 at = {"repo": repo, "target": lg._local_lines("feat/x", head=head), "change_id": "feat/x",
@@ -576,7 +573,7 @@ class TestControllingAttemptGates(_Home):
                         res = repos.publish_pr(repo, "feat/x", expected_head_sha=head, title="t")
                     out["publish"] = res, fx.origin_ref("feat/x") is not None
                 else:
-                    with after(pm, "land_store_refusal", **at):
+                    with after(pm, "land_store_refusal", call=2, **at):  # the first and the last check of an authorization
                         res = repos.land_change(slug, "feat/x", expected_head_sha=head, delete_branch=False,
                                                 workstream="t-pub")
                     out["local"] = res, lg._git(app, "rev-parse", "main") != base

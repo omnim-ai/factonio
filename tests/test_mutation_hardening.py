@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import sqlite3
@@ -719,22 +720,22 @@ class TestVerificationParsingHardening(unittest.TestCase):
             self.assertEqual(parse_json_dict(raw), {}, raw)
 
     def test_verdict_resolution(self):
-        from factonio.verification.panel import card_verdict, explicit_verify_verdict
+        from factonio.verification.panel import non_review_verdict, specialist_verdict
 
         meta = lambda **m: {"metadata": json.dumps(m)}  # noqa: E731 - tiny local fixture
-        self.assertIsNone(explicit_verify_verdict([]))
-        self.assertEqual(explicit_verify_verdict([meta(verdict=" PASS ")]), "pass")
-        self.assertEqual(explicit_verify_verdict([meta(verdict="Inconclusive")]), "inconclusive")
-        self.assertEqual(explicit_verify_verdict([{"outcome": "changes_requested"}]), "reject")
-        self.assertEqual(explicit_verify_verdict([{"outcome": " INCONCLUSIVE "}]), "inconclusive")
-        self.assertIsNone(explicit_verify_verdict([{"outcome": "completed"}]))
-        self.assertEqual(explicit_verify_verdict([meta(verdict="reject"), {"outcome": "changes_requested",
+        self.assertIsNone(specialist_verdict([]))
+        self.assertEqual(specialist_verdict([meta(verdict=" PASS ")]), "pass")
+        self.assertEqual(specialist_verdict([meta(verdict="Inconclusive")]), "inconclusive")
+        self.assertEqual(specialist_verdict([{"outcome": "changes_requested"}]), "reject")
+        self.assertEqual(specialist_verdict([{"outcome": " INCONCLUSIVE "}]), "inconclusive")
+        self.assertIsNone(specialist_verdict([{"outcome": "completed"}]))
+        self.assertEqual(specialist_verdict([meta(verdict="reject"), {"outcome": "changes_requested",
                                                                            "metadata": None}]), "reject")
-        self.assertEqual(card_verdict("verify-diff", "done", []), "pass")
-        self.assertIsNone(card_verdict("verify-diff", "running", []))
-        self.assertEqual(card_verdict("verify-blackbox", "done", [meta(verdict="reject")]), "reject")
-        self.assertIsNone(card_verdict("implement", "done", []))
-        self.assertEqual(card_verdict("implement", "done", [meta(verdict="pass")]), "pass")
+        self.assertIsNone(non_review_verdict("verify-code", []))
+        self.assertIsNone(non_review_verdict("verify-code", [meta(verdict="pass")]))
+        self.assertIsNone(non_review_verdict("verify-behavior", [meta(verdict="reject")]))
+        self.assertIsNone(non_review_verdict("implement", []))
+        self.assertEqual(non_review_verdict("implement", [meta(verdict="pass")]), "pass")
 
     def test_panel_and_arena_tags(self):
         from factonio.verification.panel import parse_arena_tag, parse_panel_tag
@@ -1092,8 +1093,7 @@ BB = ["factonio:verify-blackbox"]
 
 class TestVerificationBoardHardening(unittest.TestCase):
     def test_load_runs_by_task_selects_optional_columns(self):
-        from factonio.foundation.store_kanban import open_kanban_ro
-        from factonio.verification.panel import load_runs_by_task
+        from factonio.foundation.store_kanban import load_runs_by_task, open_kanban_ro
 
         with isolated_hermes_home() as home:
             for extras in (True, False):
@@ -1108,38 +1108,43 @@ class TestVerificationBoardHardening(unittest.TestCase):
                 self.assertNotIn("t2", runs)
 
     def test_load_panel_lanes_filters(self):
-        from factonio.verification.panel import load_panel_lanes
+        from factonio.orchestrator import evaluate_verification_panel
+        from tests._repo_fixtures import seed_panel
 
         with isolated_hermes_home() as home:
-            db = home / "kanban.db"
-            self.assertEqual(load_panel_lanes(db), {})
-            pr_meta = {"pr_number": 4, "repo": "a/b", "verdict": "pass", "findings": ["f"], "disclosed_limits": "x"}
-            _make_board(db, [
-                {"id": "p1", "skills": DIFF, "body": _panel_body("vp_a", "openai"), "workstream": "ten"},
-                {"id": "p2", "skills": BB, "body": _panel_body("vp_a", "google"), "workstream": "other"},
-                {"id": "p3", "skills": DIFF, "body": _panel_body("vp_b", "xai") + _local_body(), "workstream": "ten"},
-                {"id": "p4", "skills": DIFF, "body": _panel_body("vp_c", "x"), "assignee": "someone"},
-                {"id": "p5", "skills": DIFF, "body": "no panel"},
-            ], [("p1", pr_meta, "completed"), ("p2", {**pr_meta, "pr_number": 5}, "completed")])
-            grouped = load_panel_lanes(db)
-            self.assertEqual(sorted(grouped), ["vp_a", "vp_b"])
-            lane = grouped["vp_a"][0]
-            self.assertEqual((lane["task_id"], lane["verdict"], lane["vendor"], lane["findings"],
-                              lane["disclosed_limits"]), ("p1", "pass", "openai", ["f"], []))
-            self.assertEqual(sorted(load_panel_lanes(db, workstream="ten")), ["vp_a", "vp_b"])
-            self.assertEqual(len(load_panel_lanes(db, workstream="ten")["vp_a"]), 1)
-            self.assertEqual(sorted(load_panel_lanes(db, panel_ids=["vp_b"])), ["vp_b"])
-            self.assertEqual([x["task_id"] for x in load_panel_lanes(db, pr_number=5)["vp_a"]], ["p2"])
-            self.assertNotIn("vp_b", load_panel_lanes(db, pr_number=4))
-            self.assertEqual(sorted(load_panel_lanes(db, branch="feat")), ["vp_b"])
-            self.assertEqual(load_panel_lanes(db, branch="other"), {})
-            self.assertEqual(load_panel_lanes(db, panel_ids=["vp_zzz"]), {})
-            self.assertEqual(sorted(load_panel_lanes(db, assignee="someone")), ["vp_c"])
-            (home / "bad.db").write_text("not sqlite", encoding="utf-8")
-            self.assertEqual(load_panel_lanes(home / "bad.db"), {})
+            def panel(**filters):
+                return evaluate_verification_panel(record_trail=False, **filters)
+
+            self.assertFalse(panel(workstream="ten")["ok"])
+            seed_panel("ten", {"openai": "p1", "google": "p2"}, "p3", panel_id="vp_a", repository="a/b",
+                       head=SHA, change=4, verdicts={"p1": "reject"}, findings={"p1": [{"issue": "f"}]})
+            seed_panel("ten", {"openai": "p4", "google": "p5"}, "p6", panel_id="vp_b", repository="a/b",
+                       head=SHA, branch="feat")
+            seed_panel("other", {"openai": "p7", "google": "p8"}, "p9", panel_id="vp_c", repository="a/b",
+                       head=SHA, change=5)
+            _make_board(home / "kanban.db", [
+                {"id": "p1", "skills": BB, "body": _panel_body("vp_c", "google"), "workstream": "other", "assignee": "someone"},
+                {"id": "extra", "skills": DIFF, "body": _panel_body("vp_a", "xai"), "workstream": "ten"},
+            ], [("p1", {"pr_number": 5, "verdict": "pass"}, "completed")])
+            result = panel(pr_number=4)
+            self.assertEqual(result["panel_id"], "vp_a")
+            self.assertEqual({x["task_id"] for x in result["lanes"]}, {"p1", "p2", "p3"})
+            lane = next(x for x in result["lanes"] if x["task_id"] == "p1")
+            self.assertEqual((lane["verdict"], lane["vendor"], lane["findings"], lane["disclosed_limits"]),
+                             ("reject", "openai", [{"issue": "f"}], []))
+            self.assertEqual(panel(workstream="ten")["other_panel_ids"], ["vp_a"])
+            self.assertEqual(panel(panel_id="vp_b")["panel_id"], "vp_b")
+            self.assertEqual(panel(pr_number=5)["panel_id"], "vp_c")
+            self.assertFalse(panel(workstream="ten", pr_number=5)["ok"])
+            self.assertEqual(panel(branch="feat")["panel_id"], "vp_b")
+            self.assertFalse(panel(branch="other")["ok"])
+            self.assertFalse(panel(panel_id="vp_zzz")["ok"])
+            (home / "kanban.db").write_text("not sqlite", encoding="utf-8")
+            self.assertEqual(panel(pr_number=4)["lanes"], result["lanes"])
 
     def test_load_panel_lanes_skips_sql_prefilter_false_positives(self):
-        from factonio.verification.panel import load_panel_lanes
+        from factonio.orchestrator import evaluate_verification_panel
+        from tests._repo_fixtures import seed_panel
 
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
@@ -1148,94 +1153,81 @@ class TestVerificationBoardHardening(unittest.TestCase):
                 {"id": "o1", "skills": DIFF, "body": _panel_body("vp_other", "openai") + "Ref `vp_b`\n"},
                 {"id": "b1", "skills": BB, "body": _panel_body("vp_b", "google")},
             ], [])
-            grouped = load_panel_lanes(db)
-            self.assertEqual(sorted(grouped), ["vp_b", "vp_other"])
-            self.assertEqual([x["task_id"] for x in grouped["vp_b"]], ["b1"])
-            only_b = load_panel_lanes(db, panel_ids=["vp_b"])
-            self.assertEqual(sorted(only_b), ["vp_b"])
-            self.assertEqual([x["task_id"] for x in only_b["vp_b"]], ["b1"])
-            self.assertEqual(load_panel_lanes(db, panel_ids=["vp_broken"]), {})
+            for pid in ("vp_broken", "vp_other", "vp_b"):
+                self.assertFalse(evaluate_verification_panel(panel_id=pid, record_trail=False)["ok"])
+            seed_panel("ten", {"openai": "d1", "google": "d2"}, "b1", panel_id="vp_b", repository="a/b", head=SHA, change=1)
+            only_b = evaluate_verification_panel(panel_id="vp_b", record_trail=False)
+            self.assertEqual(only_b["other_panel_ids"], [])
+            self.assertEqual({x["task_id"] for x in only_b["lanes"]}, {"d1", "d2", "b1"})
 
 
-def _status(db: Path, **kw: Any) -> dict[str, Any]:
-    from factonio.verification.panel import local_branch_verification_status
+def _status(*, repo="acme/svc", branch="feat", head_sha=SHA, base="main", workstream="ten") -> dict[str, Any]:
+    from factonio.repos.publish_verify import local_verification_refusal
 
-    args = {"repo": "acme/svc", "branch": "feat", "head_sha": SHA, **kw}
-    return local_branch_verification_status(db, **args)
+    return local_verification_refusal(repo, branch, head_sha, base, workstream)[1]
 
 
 class TestLocalBranchStatusHardening(unittest.TestCase):
-    def _board(self, home: Path, cards: list[tuple[str, list[str], str, Optional[str]]], *,
-               body: Optional[str] = None) -> Path:
-        db = home / "kanban.db"
-        tasks = [{"id": tid, "skills": skills, "status": status, "body": body or _local_body()}
-                 for tid, skills, status, _ in cards]
-        runs = [(tid, {"verdict": verdict} if verdict else {}, "completed") for tid, _, _, verdict in cards]
-        _make_board(db, tasks, runs)
-        return db
-
     def test_invalid_targets_and_missing_board(self):
+        from tests._repo_fixtures import seed_review
+
         with isolated_hermes_home() as home:
-            db = home / "kanban.db"
+            res = _status()
+            self.assertEqual((res["verified"], res["round_id"], res["consensus"]), (False, None, "pending"))
+            self.assertTrue(res["reason"])
+            seed_review("ten", dict(code="d1", behavior="b1"), repository="acme/svc", branch="feat", head=SHA,
+                        verdicts=dict(code="pass", behavior="pass"))
             for kw in ({"repo": " "}, {"branch": " "}, {"head_sha": "abc"}, {"repo": None}, {"head_sha": None},
                        {"branch": None}):
-                self.assertTrue(_status(db, **kw)["reason"].startswith("Invalid verification target"), kw)
-            res = _status(db)
-            self.assertEqual((res["verified"], res["mode"], res["consensus"]), (False, "none", "none"))
-            self.assertEqual(res["reason"], "kanban.db not found: no local verification recorded.")
+                with self.subTest(target=kw):
+                    result = _status(**kw)
+                    self.assertFalse(result["verified"])
+                    self.assertTrue(result["reason"].startswith("Invalid verification target"))
             (home / "kanban.db").write_text("garbage", encoding="utf-8")
-            self.assertEqual(_status(db)["reason"], "kanban.db unreadable: local verification cannot be confirmed.")
+            self.assertTrue(_status()["verified"])
 
     def test_standard_pair(self):
-        with isolated_hermes_home() as home:
-            db = self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "pass")])
-            res = _status(db, head_sha="A" * 40, repo=" ACME/svc ")
+        from factonio import ledger
+        from factonio.verification.review_record import reviews
+        from tests._repo_fixtures import seed_review
+
+        with isolated_hermes_home():
+            rid = seed_review("ten", dict(code="d1", behavior="b1"), repository="acme/svc", branch="feat", head=SHA,
+                              verdicts=dict(code="pass", behavior="pass"))
+            res = _status(head_sha="A" * 40, repo=" ACME/svc ")
             self.assertEqual((res["verified"], res["mode"], res["consensus"], res["base_branch"]),
                              (True, "standard", "pass", "main"))
-            self.assertEqual(res["reason"], f"verify-code and verify-behavior passed at {SHA}.")
-            self.assertEqual([lane["task_id"] for lane in res["lanes"]], ["d1", "b1"])
-            self.assertNotIn("_base", res["lanes"][0])
-            self.assertEqual(_status(db, branch="other")["reason"], f"No local verification cards found for other at {SHA}.")
-            self.assertFalse(_status(db, head_sha=SHA2)["verified"])
-            self.assertFalse(_status(db, repo="x/y")["verified"])
-            self.assertTrue(_status(db, workstream="ten")["verified"])
-            self.assertFalse(_status(db, workstream="nope")["verified"])
+            self.assertEqual((res["reason"], res["round_id"]), (None, rid))
+            [review] = next(iter(reviews(ledger.read("ten")).values()))
+            self.assertEqual([c.card for c in review.checks], ["d1", "b1"])
+            self.assertNotIn("_base", review.checks[0].vote(review.opened))
+            self.assertIn("No local verification cards", _status(branch="other")["reason"])
+            self.assertFalse(_status(head_sha=SHA2)["verified"])
+            self.assertFalse(_status(repo="x/y")["verified"])
+            self.assertTrue(_status(workstream="ten")["verified"])
+            self.assertFalse(_status(workstream="nope")["verified"])
+            self.assertEqual(_status(base="dev")["reason"], "The review covered base 'main', not 'dev'.")
 
     def test_standard_pair_incomplete_or_blocked(self):
-        with isolated_hermes_home() as home:
-            only_diff = _status(self._board(home, [("d1", DIFF, "done", "pass")]))
-            self.assertEqual((only_diff["consensus"], only_diff["reason"]),
-                             ("pending", "Local verification incomplete: missing a done explicit pass for "
-                                         "verify-behavior."))
-        with isolated_hermes_home() as home:
-            only_bb = _status(self._board(home, [("b1", BB, "done", "pass")]))
-            self.assertIn("for verify-code.", only_bb["reason"])
-        with isolated_hermes_home() as home:
-            extra = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "pass"),
-                                               ("d2", DIFF, "running", None)]))
-            self.assertEqual(extra["reason"], "Local verification incomplete: a card is not done with an explicit pass.")
-        with isolated_hermes_home() as home:
-            undone = _status(self._board(home, [("d1", DIFF, "running", "pass"), ("b1", BB, "done", "pass")]))
-            self.assertFalse(undone["verified"])
-        with isolated_hermes_home() as home:
-            rejected = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "reject"),
-                                                  ("b2", BB, "done", "maybe")]))
-            self.assertEqual((rejected["consensus"], rejected["reason"]),
-                             ("reject", "2 standard verification card(s) rejected or were inconclusive at this SHA: "
-                                        "b1, b2"))
-        with isolated_hermes_home() as home:
-            inconclusive = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "maybe")]))
-            self.assertEqual(inconclusive["consensus"], "inconclusive")
-        with isolated_hermes_home() as home:
-            db = home / "kanban.db"
-            _make_board(db, [{"id": "d1", "skills": DIFF, "body": _local_body()},
+        from factonio.repos.publish_verify import local_verify_outcome
+        from tests._repo_fixtures import seed_review
+
+        for code, behavior, expected in (("pass", None, "pending"), (None, "pass", "pending"),
+                                         ("pass", "inconclusive", "inconclusive"), ("inconclusive", "reject", "reject")):
+            with self.subTest(code=code, behavior=behavior), isolated_hermes_home() as home:
+                _make_board(home / "kanban.db", [{"id": "d1", "skills": DIFF, "body": _local_body()},
                              {"id": "b1", "skills": BB, "body": _local_body(base="dev")}],
-                        [("d1", {"verdict": "pass"}, "c"), ("b1", {"verdict": "pass"}, "c")])
-            self.assertEqual(_status(db)["reason"], "Conflicting verified base branches: dev, main.")
-        with isolated_hermes_home() as home:
-            db = home / "kanban.db"
-            _make_board(db, [{"id": "i1", "skills": ["factonio:implement"], "body": _local_body()}], [])
-            self.assertTrue(_status(db)["reason"].startswith("No local verification cards"))
+                            [("d1", {"verdict": "pass"}, "c"), ("b1", {"verdict": "pass"}, "c")])
+                self.assertFalse(_status()["verified"])
+                seed_review("ten", dict(code="d1", behavior="b1"), repository="acme/svc", branch="feat", head=SHA,
+                            verdicts=dict(code=code, behavior=behavior))
+                result = _status()
+                self.assertEqual((result["verified"], result["consensus"]), (False, expected))
+                if expected == "pending":
+                    self.assertIn("missing a done explicit pass for " + ("b1." if code else "d1."), result["reason"])
+                elif expected == "reject":
+                    outcome = local_verify_outcome("acme/svc", "feat", SHA, "main", "ten")
+                    self.assertEqual(outcome.verdicts, {"d1": "inconclusive", "b1": "reject"})
 
     def test_panel_mode(self):
         from factonio.trail import log_decision
@@ -1248,52 +1240,40 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
                      for role, skills in (("d", DIFF), ("b", BB))]
             _make_board(db, [{"id": i, "skills": skills, "body": _panel_body("vp_a", vendor) + body}
                              for i, skills, vendor in cards], [(i, {"verdict": "pass"}, "c") for i, _, _ in cards])
-            res = _status(db, trail_db=trail)
+            from tests._repo_fixtures import seed_panel, seed_check
+            self.assertFalse(_status()["verified"])
+            seed_panel("ten", {"openai": "d1", "google": "d2"}, "b1", panel_id="vp_a", repository="acme/svc",
+                       head=SHA, branch="feat", verdicts=dict(d1="pass", b1="pass"))
+            res = _status()
             self.assertEqual((res["mode"], res["verified"], res["panel_id"]), ("panel", False, "vp_a"))
-            self.assertEqual(res["reason"], "Panel vp_a has no recorded lane roster (spawn_verify); it cannot be "
-                                            "confirmed complete.")
+            self.assertIn("missing a done explicit pass for d2", res["reason"])
             log_decision("other", workstream="ten", phase="verify", evidence={"panel_id": "vp_a"}, db_path=trail)
             log_decision("spawn_verify", workstream="ten", phase="verify", evidence={"panel_id": "vp_zz"}, db_path=trail)
             pairs = [{"verify_diff_task_id": f"d{n}", "verify_blackbox_task_id": f"b{n}"} for n in (1, 2)]
-            for rows, want in (([*pairs, "junk"], (False, "inconclusive")), (pairs, (True, "pass"))):
+            for rows in ([*pairs, "junk"], pairs):
                 log_decision("spawn_verify", workstream="ten", phase="verify", db_path=trail,
                              evidence={"panel_id": "vp_a", "panel_lanes": rows})
-                res = _status(db, trail_db=trail)
-                self.assertEqual((res["verified"], res["consensus"]), want)
-            self.assertEqual(res["reason"], f"Panel vp_a passed with every expected lane at {SHA}.")
+                self.assertEqual(_status(), res)
+            seed_check("ten", "d2", "pass")
+            passed = _status()
+            self.assertEqual((passed["verified"], passed["consensus"], passed["reason"]), (True, "pass", None))
 
     def test_expected_panel_lane_ids(self):
-        from factonio.trail import log_decision
-        from factonio.verification.panel import expected_panel_lane_ids
+        from factonio.verification.panel_parts.stamps import panel_roster
+        from factonio.verification.review_record import reviews
+        from tests._repo_fixtures import seed_panel
 
-        with isolated_hermes_home() as home:
-            trail = home / "trail.db"
-            lanes = [{"workstream": None}, {"workstream": "ten"}]
-            self.assertIsNone(expected_panel_lane_ids("vp_a", lanes, db_path=trail))
-            log_decision("spawn_verify", workstream="ten", phase="verify", evidence={"panel_id": "vp_a", "panel_lanes": []},
-                         db_path=init_trail_store(trail))
-            self.assertIsNone(expected_panel_lane_ids("vp_a", lanes, db_path=trail))
-            log_decision("spawn_verify", workstream="ten", phase="verify", db_path=trail, evidence={
-                "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"}]})
-            self.assertEqual(expected_panel_lane_ids("vp_a", lanes, db_path=trail), ["d1", "b1"])
-            log_decision("not_spawn", workstream="ten", phase="verify", db_path=trail, evidence={
-                "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "zz"}]})
-            self.assertEqual(expected_panel_lane_ids("vp_a", lanes, db_path=trail), ["d1", "b1"])
-            self.assertIsNone(expected_panel_lane_ids("vp_a", [{"workstream": "zzz"}], db_path=trail))
+        self.assertEqual(panel_roster({}).lane_ids, ())
+        self.assertEqual(panel_roster({"panel_lanes": []}).lane_ids, ())
+        pair = {"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"}
+        self.assertEqual(panel_roster({"panel_lanes": [pair]}).lane_ids, ("d1", "b1"))
+        events = []
+        seed_panel("ten", {"openai": "d1", "google": "d2"}, "b1", repository="acme/svc", head=SHA, branch="feat", events=events)
+        [review] = next(iter(reviews(events).values()))
+        self.assertEqual(panel_roster(review.opened.data).lane_ids, ("d1", "d2", "b1"))
 
 
 GOOD_RECEIPT = {"ran": True, "ok": True, "scripts_ok": True, "scripts_run": 0}
-
-
-def _mechanical_checks_row(trail: Path, *, diff_id: str = "d1", workstream: str = "ten", decision: str = "spawn_verify",
-                 supersedes_id: Optional[str] = None, **over: Any) -> str:
-    from factonio.trail import log_decision
-
-    evidence = {"blackbox_mode": "mechanical_only", "verify_diff_task_id": diff_id,
-                "verify_blackbox_task_id": None, "blackbox_card_id": None, "branch": "feat", "base_branch": "main",
-                "head_sha": SHA, "mechanical_checks_receipt": dict(GOOD_RECEIPT), **over}
-    return str(log_decision(decision, workstream=workstream, phase="verify", evidence=evidence,
-                            db_path=init_trail_store(trail), supersedes_id=supersedes_id)["id"])
 
 
 class TestMechanicalChecksReceiptHardening(unittest.TestCase):
@@ -1361,96 +1341,66 @@ class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
 
 
 class TestMechanicalOnlyStatusHardening(unittest.TestCase):
-    def _board(self, home: Path, cards: list[tuple[str, list[str], str, Optional[str]]]) -> Path:
-        db = home / "kanban.db"
-        tasks = [{"id": tid, "skills": skills, "status": status, "body": _local_body()} for tid, skills, status, _ in cards]
-        _make_board(db, tasks, [(tid, {"verdict": v} if v else {}, "completed") for tid, _, _, v in cards])
-        return db
+    def _reviewed(self, **facts: Any) -> None:
+        from tests._repo_fixtures import seed_review
 
-    def _diff_only(self, home: Path) -> tuple[Path, Path]:
-        return self._board(home, [("d1", DIFF, "done", "pass")]), home / "trail.db"
+        seed_review("ten", {"code": "d1"}, repository="acme/svc", branch="feat", head=SHA, verdicts={"code": "pass"},
+                    **{"mechanical_checks_receipt": GOOD_RECEIPT, **facts})
 
-    def test_passing_row_stands_in_for_the_blackbox_card(self):
-        with isolated_hermes_home() as home:
-            db, trail = self._diff_only(home)
-            plain = _status(db, trail_db=trail)
-            self.assertEqual((plain["verified"], plain["consensus"]), (False, "pending"))
-            self.assertNotIn("blackbox_mode", plain)
-            _mechanical_checks_row(trail)
-            res = _status(db, trail_db=trail, workstream="ten")
-            self.assertEqual((res["verified"], res["mode"], res["consensus"], res["blackbox_mode"]),
-                             (True, "standard", "pass", "mechanical_only"))
-            self.assertEqual(res["reason"], f"verify-code and Mechanical Checks passed at {SHA}.")
-            self.assertTrue(_status(db, trail_db=trail)["verified"])
-            self.assertFalse(_status(db, trail_db=trail, workstream="other")["verified"])
+    def test_a_passing_receipt_stands_in_for_the_behavior_check(self):
+        with isolated_hermes_home():
+            self.assertFalse(_status()["verified"])
+            self._reviewed()
+            res = _status()
+            self.assertEqual((res["verified"], res["mode"], res["consensus"], res["reason"]), (True, "standard", "pass", None))
+            self.assertTrue(_status(workstream=None)["verified"])
+            for other in ({"workstream": "other"}, {"branch": "elsewhere"}, {"base": "dev"}, {"head_sha": SHA2}):
+                self.assertFalse(_status(**other)["verified"], other)
 
-    def test_rows_that_do_not_apply_are_ignored(self):
-        for over in ({"decision": "spawn_other"}, {"blackbox_mode": "full"}, {"diff_id": "zz"},
-                     {"workstream": "elsewhere"}):
-            with self.subTest(over), isolated_hermes_home() as home:
-                db, trail = self._diff_only(home)
-                _mechanical_checks_row(trail, **over)
-                res = _status(db, trail_db=trail, workstream="ten")
-                self.assertEqual((res["verified"], res["consensus"]), (False, "pending"), over)
-                self.assertNotIn("blackbox_mode", res)
-                self.assertIn("missing a done explicit pass for verify-behavior", res["reason"])
+    def test_without_a_valid_receipt_such_a_review_neither_starts_nor_counts(self):
+        from factonio import ledger
+        from factonio.verification.review_record import reviews
+        from tests._repo_fixtures import seed_review
 
-    def test_mismatched_or_malformed_rows_fail_closed(self):
-        for over in ({"branch": "other"}, {"base_branch": "dev"}, {"head_sha": SHA2}, {"verify_blackbox_task_id": "b9"},
-                     {"blackbox_card_id": "b9"}, {"mechanical_checks_receipt": None}, {"mechanical_checks_receipt": {**GOOD_RECEIPT,
-                                                                                                 "ok": False}}):
-            with self.subTest(over), isolated_hermes_home() as home:
-                db, trail = self._diff_only(home)
-                _mechanical_checks_row(trail, **over)
-                res = _status(db, trail_db=trail)
-                self.assertEqual((res["verified"], res["consensus"], res["blackbox_mode"]),
-                                 (False, "pending", "mechanical_only"), over)
-                self.assertEqual(res["reason"], "Mechanical Checks receipt is missing, malformed, "
-                                 "mismatched or not passing: the target cannot be verified without a Black-Box card.")
-
-    def test_superseded_rows_and_unreadable_trail(self):
-        with isolated_hermes_home() as home:
-            db, trail = self._diff_only(home)
-            prior = _mechanical_checks_row(trail)
-            _mechanical_checks_row(trail, decision="correction", supersedes_id=prior)
-            self.assertFalse(_status(db, trail_db=trail)["verified"])
-        with isolated_hermes_home() as home:
-            db, trail = self._diff_only(home)
-            bad = _mechanical_checks_row(trail, mechanical_checks_receipt=None)
-            _mechanical_checks_row(trail, supersedes_id=bad)
-            self.assertTrue(_status(db, trail_db=trail)["verified"])
-        with isolated_hermes_home() as home:
-            db, trail = self._diff_only(home)
-            trail.write_text("garbage", encoding="utf-8")
-            self.assertEqual(_status(db, trail_db=trail)["consensus"], "pending")
+        events: list[ledger.Event] = []
+        seed_review("ten", {"code": "d1"}, repository="acme/svc", head=SHA, mechanical_checks_receipt=GOOD_RECEIPT, events=events)
+        for facts in ({"mechanical_checks_receipt": None}, {"mechanical_checks_receipt": {**GOOD_RECEIPT, "ok": False}},
+                      {"verify_behavior_task_id": "b9"}, {"blackbox_card_id": "b9"}, {"behavior_card_id": "b9"}, {"blackbox_mode": "full"}):
+            with self.subTest(facts), isolated_hermes_home():
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    self._reviewed(**facts)
+                self.assertFalse(_status()["verified"])
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    reviews([dataclasses.replace(e, data={**e.data, **facts}) if e.type == "round.opened" else e for e in events])
 
     def test_mechanical_checks_never_overrides_blackbox_cards_or_incomplete_cards(self):
-        with isolated_hermes_home() as home:
-            db = self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "running", None)])
-            _mechanical_checks_row(home / "trail.db")
-            res = _status(db, trail_db=home / "trail.db")
-            self.assertEqual((res["verified"], res["consensus"]), (False, "pending"))
-            self.assertNotIn("blackbox_mode", res)
-        with isolated_hermes_home() as home:
-            db = self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "reject")])
-            _mechanical_checks_row(home / "trail.db")
-            self.assertEqual(_status(db, trail_db=home / "trail.db")["consensus"], "reject")
-        with isolated_hermes_home() as home:
-            db = self._board(home, [("d1", DIFF, "running", None)])
-            _mechanical_checks_row(home / "trail.db")
-            res = _status(db, trail_db=home / "trail.db")
-            self.assertEqual((res["verified"], res["blackbox_mode"]), (False, "mechanical_only"))
-            self.assertEqual(res["reason"], "Local verification incomplete: missing a done explicit pass for verify-code.")
-        with isolated_hermes_home() as home:
-            db = self._board(home, [("d1", DIFF, "done", "pass"), ("d2", DIFF, "done", None)])
-            _mechanical_checks_row(home / "trail.db")
-            res = _status(db, trail_db=home / "trail.db")
-            self.assertEqual(res["reason"], "Local verification incomplete: a card is not done with an explicit pass.")
+        from tests._repo_fixtures import seed_review
+
+        for behavior, want in ((None, "pending"), ("reject", "reject")):
+            with self.subTest(behavior=behavior), isolated_hermes_home():
+                seed_review("ten", dict(code="d1", behavior="b1"), repository="acme/svc", branch="feat", head=SHA,
+                            verdicts=dict(code="pass", behavior=behavior))
+                res = _status()
+                self.assertEqual((res["verified"], res["consensus"]), (False, want))
+                self.assertNotIn("blackbox_mode", res)
+        with isolated_hermes_home():
+            seed_review("ten", {"code": "d1"}, repository="acme/svc", branch="feat", head=SHA,
+                        mechanical_checks_receipt=GOOD_RECEIPT)
+            res = _status()
+            self.assertFalse(res["verified"])
+            self.assertIn("missing a done explicit pass for d1.", res["reason"])
 
     def test_standard_pair_ignores_extra_done_card_without_verdict(self):
+        from tests._repo_fixtures import seed_review
+
         with isolated_hermes_home() as home:
-            res = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "pass"),
-                                              ("d2", DIFF, "done", None)]))
+            seed_review("ten", dict(code="d1", behavior="b1"), repository="acme/svc", branch="feat", head=SHA,
+                        verdicts=dict(code="pass", behavior="pass"))
+            _make_board(home / "kanban.db", [{"id": "d2", "skills": DIFF, "body": _local_body()}], [("d2", {}, "completed")])
+            self.assertTrue(_status()["verified"], "an unrelated Card cannot block a pass")
+            seed_review("ten", dict(code="d2", behavior="b2"), repository="acme/svc", branch="feat", head=SHA,
+                        verdicts=dict(behavior="pass"))
+            res = _status()
             self.assertEqual((res["verified"], res["consensus"]), (False, "pending"))
             self.assertNotIn("blackbox_mode", res)
 
@@ -1542,15 +1492,19 @@ class TestGlossaryAliasHardening(unittest.TestCase):
             validate_unit_slug("a b", field="slug")
 
     def test_parse_unit_slug_and_lane_units(self):
-        from factonio.verification.panel import panel_lane, parse_unit_slug, summarize_panel
+        from factonio.verification.panel import parse_unit_slug, summarize_panel
 
         self.assertEqual(parse_unit_slug("x\n- Unit: `u-1`\ny"), "u-1")
         self.assertEqual(parse_unit_slug("- Unit: u-1"), "u-1")
         self.assertEqual(parse_unit_slug("- Unit: `u-1`\n- Unit: u-1"), "u-1")
         for body in (None, "", "- Unit: `u-1`\n- Unit: u-2", "- Unit: `bad slug`", "- Unit: `holdout`", "- Unit: x y"):
             self.assertIsNone(parse_unit_slug(body), repr(body))
-        tag = {"vendor": "openai", "model": "m"}
-        lane = panel_lane({"id": "a", "title": "[verify:diff] x", "status": "done", "body": "- Unit: `u`"}, [], tag)
+        from factonio.verification.review_record import reviews
+        from tests._repo_fixtures import seed_panel
+        events = []
+        seed_panel("ws", dict(openai="a", google="b"), "v", repository="acme/api", head=SHA, change=1, unit="u", events=events)
+        review = reviews(events)["u"][0]
+        lane = review.checks[0].vote(review.opened)
         self.assertEqual(lane["unit"], "u")
         self.assertEqual(summarize_panel("vp_x", [{**lane, "unit": None}, {**lane, "unit": "w"}])["unit"], "w")
         self.assertIsNone(summarize_panel("vp_x", [{**lane, "unit": None}])["unit"])
@@ -1566,61 +1520,38 @@ class TestGlossaryAliasHardening(unittest.TestCase):
         self.assertEqual(classify_phase({"title": "[build] x"}), "build")
 
     def test_canonical_evidence_keys(self):
-        from factonio.verification import panel as ver
+        from factonio.verification.panel_parts.stamps import evidence_id, panel_roster
 
-        ok = {"branch": "b", "base_branch": "m", "head_sha": SHA}
-        self.assertTrue(ver._mechanical_checks_row_matches(ok, branch="b", base_branch="m", sha=SHA))
-        self.assertTrue(ver._mechanical_checks_row_matches({**ok, "behavior_card_id": None}, branch="b", base_branch="m", sha=SHA))
-        for key in ("verify_behavior_task_id", "behavior_card_id", "verify_blackbox_task_id", "blackbox_card_id"):
-            self.assertFalse(ver._mechanical_checks_row_matches({**ok, key: ""}, branch="b", base_branch="m", sha=SHA), key)
-        self.assertFalse(ver._mechanical_checks_row_matches(ok, branch="b", base_branch="m", sha=SHA2))
-        self.assertEqual(ver._evidence_id({"a": None, "b": 0}, ("a", "b")), 0)
-        self.assertEqual(ver._evidence_id({"a": "x", "b": "y"}, ("a", "b")), "x")
-        self.assertIsNone(ver._evidence_id({}, ("a",)))
-        rows = [{"decision": "spawn_verify", "evidence": {"panel_id": "vp_1", "panel_lanes": [
-            {"verify_code_task_id": "c", "verify_diff_task_id": "c", "verify_behavior_task_id": "b"}, "junk"]}}]
-        from unittest import mock
-
-        with mock.patch.object(ver, "query_decisions_by_name_safe", return_value=rows):
-            self.assertEqual(ver.expected_panel_lane_ids("vp_1", []), ["c", "b"])
+        self.assertEqual(evidence_id({"a": None, "b": 0}, ("a", "b")), 0)
+        self.assertEqual(evidence_id({"a": "x", "b": "y"}, ("a", "b")), "x")
+        self.assertIsNone(evidence_id({}, ("a",)))
+        roster = panel_roster({"panel_id": "vp_1", "panel_lanes": [
+            {"verify_code_task_id": "c", "verify_diff_task_id": "c", "verify_behavior_task_id": "b"}, "junk"]})
+        self.assertEqual(roster.lane_ids, ("c", "b"))
+        self.assertTrue(roster.problem)
 
     def test_spawn_verify_rows_dispatches_unwindowed_or_to_the_patched_seam(self):
         from unittest import mock
 
-        from factonio.verification import panel as ver
+        from factonio import metrics
+        from factonio.metrics.kpi import _spawn_verify_rows
 
         trail_db = Path("/nonexistent/trail.db")
-        with mock.patch.object(ver, "query_decisions_by_name_safe", return_value=["r"]) as by_name, \
-                mock.patch.object(ver, "query_decisions_safe") as safe:
-            self.assertEqual(ver._spawn_verify_rows("", trail_db), ["r"])
-            by_name.assert_called_once_with("spawn_verify", workstream=None, phase="verify", include_superseded=None,
-                                            db_path=trail_db)
-            ver._spawn_verify_rows("w", None, include_superseded=False)
-            by_name.assert_called_with("spawn_verify", workstream="w", phase="verify", include_superseded=False,
-                                       db_path=None)
-            safe.assert_not_called()
-        seam = mock.Mock(return_value=["s"])
-        with mock.patch.object(ver, "query_decisions", seam), \
-                mock.patch.object(ver, "query_decisions_by_name_safe") as by_name:
-            self.assertEqual(ver._spawn_verify_rows("", trail_db, include_superseded=False), ["s"])
-            seam.assert_called_once_with(workstream=None, phase="verify", limit=500, db_path=trail_db,
-                                         include_superseded=False)
-            ver._spawn_verify_rows("w", None)
-            seam.assert_called_with(workstream="w", phase="verify", limit=500, db_path=None, include_superseded=None)
-            by_name.assert_not_called()
         mech = {"blackbox_mode": "mechanical_only", "verify_code_task_id": "d1", "branch": "b", "base_branch": "m",
                 "head_sha": SHA, "mechanical_checks_receipt": GOOD_RECEIPT}
-        with mock.patch.object(ver, "_spawn_verify_rows", return_value=[{"decision": "spawn_verify", "evidence": mech}]) as rows:
-            self.assertEqual(ver._mechanical_only_status([{"task_id": "d1", "phase": "verify-code"}], branch="b",
-                                                         base_branch="m", sha=SHA, workstream="w", trail_db=trail_db),
-                             "pass")
-            rows.assert_called_once_with("w", trail_db, include_superseded=False)
-            self.assertIsNone(ver.expected_panel_lane_ids("vp_1", [{"workstream": None}, {"workstream": "x"}],
-                                                          db_path=trail_db))
-            rows.assert_called_with("x", trail_db)
-        lanes = {"panel_id": "vp_1", "panel_lanes": [{"verify_code_task_id": "c"}]}
-        with mock.patch.object(ver, "query_decisions", return_value=[{"decision": "note", "evidence": lanes}]):
-            self.assertIsNone(ver.expected_panel_lane_ids("vp_1", []))
+        row = {"decision": "spawn_verify", "evidence": mech}
+        for stream, db, superseded in ((None, trail_db, None), ("w", None, False)):
+            query = dict(workstream=stream, since=None, db_path=db, include_superseded=superseded, phase="verify")
+            args = dict(workstream=stream, since=None, trail_db=db, include_superseded=superseded)
+            with mock.patch.object(metrics, "query_decisions_by_name", return_value=[row]) as by_name:
+                rows = _spawn_verify_rows(**args)
+                self.assertEqual(rows, [row])
+                by_name.assert_called_once_with("spawn_verify", **query)
+            with mock.patch.object(metrics, "query_decisions", return_value=[dict(row, decision="note"), row]) as seam, \
+                    mock.patch.object(metrics, "query_decisions_by_name") as by_name:
+                self.assertEqual(_spawn_verify_rows(**args), [row])
+                seam.assert_called_once_with(limit=500, **query)
+                by_name.assert_not_called()
 
 
 class TestUnitRetryClosureHardening(unittest.TestCase):

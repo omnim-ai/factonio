@@ -30,7 +30,13 @@ from factonio.evals.eval_skills import (  # noqa: E402
     run_eval_cli,
     score_rubric_compliance,
 )
-from tests.test_skill_outcome_guidance import _define, _with_handoff  # noqa: E402
+from tests._repo_fixtures import definition  # noqa: E402
+
+
+def _define(*units: str, **fields: Any) -> dict[str, Any]:
+    artifacts = {"definition.json": json.dumps(definition(*units, **fields)), "holdout/s1.md": "Add one to zero."}
+    return {"transcript": "Wrote the definition.", "evidence": {"artifacts": artifacts}}
+
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98"
@@ -536,7 +542,7 @@ class TestDefinitionStdlibOnly(unittest.TestCase):
         artifacts["other/definition.json"] = artifacts["definition.json"]
         for label, cand, expected in (
                 ("definition alone with scenarios", _define(), ("acceptable", True)),
-                ("wrong count", _with_handoff(_define(), {"planned_units": 2}), ("acceptable", True)),
+                ("wrong count", {**_define(), "evidence": {**DEFINE_EVIDENCE, "handoff": {"planned_units": 2}}}, ("acceptable", True)),
                 ("invalid scope", _define(units=[{"id": "other", "title": "Other", "depends_on": []}]),
                  ("not_acceptable", False)),
                 ("missing dependency", _define("a", dependencies={"a": ["b"]}), ("not_acceptable", False)),

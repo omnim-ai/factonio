@@ -763,6 +763,12 @@ class TestForgeRouting(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             add_repo("https://gitlab.com/grp/sub/app", local_path=str(_local_git(home, "gl")), clone=False,
                      inspect_remote=False)
+            from tests._repo_fixtures import seed_build, seed_review
+            # Both reviews are of the same delivered Build, so the retry has the same landing identity.
+            seed_build("t-gitlab", "t_build", None, repository="grp-sub-app", created=1, seq=1,
+                       handoff={"pr_number": 3, "head_sha": sha})
+            seed_review("t-gitlab", {"code": "t_c", "behavior": "t_b"}, repository="grp-sub-app", change=3,
+                        head=sha, build="t_build", verdicts={"code": "pass", "behavior": "pass"})
             with mock.patch("factonio.repos.publish_merge.inspect_forge_gate", return_value=gate) as gates, \
                     mock.patch.object(GitLabForgeAdapter, "land_change", side_effect=ForgeError("network down")) as lands:
                 errored = land_change("grp-sub-app", 3, expected_head_sha=sha, fetch=True, check_trunk_drift=False)
@@ -774,6 +780,8 @@ class TestForgeRouting(unittest.TestCase):
                            for kind in ("code", "behavior")]
                 _complete(ids[0], "reject", head_sha=sha)
                 _complete(ids[1], "pass", head_sha=sha)
+                seed_review("t-gitlab", {"code": ids[0], "behavior": ids[1]}, repository="grp-sub-app", change=3,
+                            head=sha, build="t_build", verdicts={"code": "reject", "behavior": "pass"})
                 rejected = land_change("grp-sub-app", 3, expected_head_sha=sha)
             self.assertEqual(lands.call_count, 1)  # the rejected Verify card never reaches the adapter
             self.assertEqual({k: errored[k] for k in ("ok", "merged", "refused", "error")},
@@ -837,6 +845,9 @@ class TestForgeRouting(unittest.TestCase):
                 return subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=checkout).returncode == 0
 
             add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-fork", {"code": "t_c", "behavior": "t_b"}, repository="grp-sub-app", change=7,
+                        head=sha, verdicts={"code": "pass", "behavior": "pass"})
             entry = get_repo("grp-sub-app")
             self.assertEqual(change_head_refspec(entry, 7), "+refs/merge-requests/7/head:refs/factonio/change/7/head")
             live = ChangeState(forge="gitlab", change_id=7, state="open", head_sha=sha, head_branch="fork-feature",
@@ -1298,7 +1309,7 @@ class TestForgeRouting(unittest.TestCase):
                                          workstream="t-pub")
             self.assertEqual((drift["merged"], drift["refused"]), (False, True))
             self.assertIn("HEAD mismatch", drift["error"])
-            self.assertIn("Not locally verified", unverified["error"])
+            self.assertIn("No local verification cards found for feat/x at this commit", unverified["error"])
             self.assertTrue(landed["merged"], landed)
             main = _git(repo, "rev-parse", "refs/heads/main").strip()
             self.assertEqual(landed["landed_sha"], main)
@@ -1372,7 +1383,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _repo, shas = self._fixture(home)
             seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", workstream="ws-a")
-            seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", verdict="reject", workstream="ws-b")
+            seed_local_verification("local/app", "feat/other", "c" * 40, "main", verdict="reject", workstream="ws-b")
             seed_local_verification("local/app", "feat/other", "c" * 40, "main", workstream="ws-c")
             out = self._land("feat/x", shas["feat/x"])
             self.assertEqual((out["ok"], out["merged"], out["workstream"]), (True, True, "ws-a"), out)
@@ -1382,8 +1393,25 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
                 {"repo": "local/app", "number": None, "change_id": "feat/x", "head_sha": shas["feat/x"],
                  "base_branch": "main", "ts": ANY}])
 
+    def test_a_rejected_review_of_the_same_unbuilt_branch_blocks_even_an_explicit_pass(self):
+        from tests._repo_fixtures import _trail_rows
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, shas = self._fixture(home)
+            main = self._main(repo)
+            sha = shas["feat/x"]
+            seed_local_verification("local/app", "feat/x", sha, workstream="ws-a")
+            rejected = seed_local_verification("local/app", "feat/x", sha, verdict="reject", workstream="ws-b")
+            for name in (None, "ws-a", "ws-b"):
+                result = self._land("feat/x", sha, workstream=name)
+                self.assertEqual((result["merged"], result["refused"]), (False, True), result)
+                if name:
+                    self.assertIn(rejected[0], result["error"])
+            self.assertEqual(self._main(repo), main)
+            self.assertEqual([row["result"] for row in _trail_rows("land_change")], ["refused"] * 3)
+
     def test_omitted_workstream_refuses_before_git_when_ambiguous_or_split_across_workstreams(self):
-        from hermes_cli.kanban_db_connect import connect_closing
+        from tests._repo_fixtures import seed_review
 
         with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y", "feat/z"))
@@ -1395,16 +1423,17 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
             self.assertIn("verified in several workstreams (ws-a, ws-b); pass workstream explicitly",
                           ambiguous["error"])
             # Code Check passed in ws-a, Behavior Check in ws-b: no single delivery unit verified it.
-            _code, behavior = seed_local_verification("local/app", "feat/y", shas["feat/y"], "main", workstream="ws-a")
-            with connect_closing() as conn:
-                conn.execute("UPDATE tasks SET tenant = 'ws-b' WHERE id = ?", (behavior,))
+            for ws, lane in (("ws-a", "code"), ("ws-b", "behavior")):
+                seed_review(ws, {"code": f"t_c_{ws}", "behavior": f"t_v_{ws}"}, repository="local/app", unit="y",
+                            branch="feat/y", head=shas["feat/y"], verdicts={lane: "pass"})
             split = self._land("feat/y", shas["feat/y"])
             self.assertEqual((split["merged"], split["refused"]), (False, True), split)
             self.assertIn("not verified within any single workstream; pass workstream explicitly", split["error"])
-            seed_local_verification("local/app", "feat/z", shas["feat/z"], "main", verdict="reject", workstream="ws-a")
+            seed_review("ws-a", {"code": "t_c_z", "behavior": "t_v_z"}, repository="local/app", unit="z",
+                        branch="feat/z", head=shas["feat/z"], verdicts={"code": "reject", "behavior": "pass"})
             unverified = self._land("feat/z", shas["feat/z"])
             self.assertEqual((unverified["merged"], unverified["refused"]), (False, True), unverified)
-            self.assertIn("Not locally verified", unverified["error"])
+            self.assertIn("is done with verdict reject", unverified["error"])
             self.assertEqual(self._main(repo), main)
             explicit = self._land("feat/x", shas["feat/x"], workstream="ws-b")
             self.assertEqual((explicit["merged"], explicit["workstream"]), (True, "ws-b"), explicit)
@@ -1414,8 +1443,11 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y"))
+            from tests._repo_fixtures import seed_review
             for branch in ("feat/x", "feat/y"):
-                seed_local_verification("local/app", branch, shas[branch], "main", workstream="ws-a")
+                unit = branch.split("/")[1]
+                seed_review("ws-a", {"code": f"t_c{unit}", "behavior": f"t_b{unit}"}, unit=unit, repository="local/app",
+                            branch=branch, head=shas[branch], verdicts={"code": "pass", "behavior": "pass"})
             out = self._land("feat/x", shas["feat/x"], method=" Fast-Forward ")
             self.assertEqual((out["ok"], out["merged"], out["method"]), (True, True, "fast-forward"), out)
             self.assertEqual((self._main(repo), out["landed_sha"]), (shas["feat/x"], shas["feat/x"]))
@@ -1462,9 +1494,13 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y", "feat/z"))
+            from tests._repo_fixtures import seed_review
             for branch in shas:
                 for ws in ("ws-a", "ws-b") if branch == "feat/z" else ("ws-a",):
-                    seed_local_verification("local/app", branch, shas[branch], "main", workstream=ws)
+                    unit = branch.split("/")[1]
+                    seed_review(ws, {"code": f"t_c{unit}_{ws}", "behavior": f"t_b{unit}_{ws}"}, unit=unit,
+                                repository="local/app", branch=branch, head=shas[branch],
+                                verdicts={"code": "pass", "behavior": "pass"})
             with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
                 code, out, _ = _cli(owner=True)("land-change", "local-app", "feat/x", "--expected-head-sha", shas["feat/x"],
                                       "--method", "fast-forward", "--keep-branch", "--json")
@@ -1761,6 +1797,9 @@ class TestGhesPropagation(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             sha = _git(_ghes_entry(home), "rev-parse", "HEAD")  # a local head: the pinned gate never fetches
+            from tests._repo_fixtures import seed_review
+            seed_review("t-ghes", {"code": "t_c", "behavior": "t_b"}, repository="acme-app", change=4,
+                        head=sha, base="trunk", verdicts={"code": "pass", "behavior": "pass"})
             pr = {"number": 4, "state": "OPEN", "headRefOid": sha, "headRefName": "feat", "baseRefName": "trunk",
                   "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False, "url": "u", "title": "t",
                   "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}},

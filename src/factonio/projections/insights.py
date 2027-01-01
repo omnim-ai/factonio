@@ -31,15 +31,15 @@ from ..foundation.store_kanban import (
     read_snapshot,
     resolve_kanban_db_path,
 )
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, WORKER_PROFILE, StateUnknown
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE, StateUnknown
 from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
 from ..metrics.observation import RunSummary, finite_number, summary_matches
 from ..metrics.observation_store import read_run_calls, read_run_summaries
 from ..metrics.card_scope import read_retry_records
-from ..metrics.kpi import executed_units, metric_runs, metric_tasks, percentile, phase_active_seconds, verdict_key
+from ..metrics.kpi import executed_units, metric_runs, metric_tasks, percentile, phase_active_seconds, reported_checks
 from .. import trail
 from ..trail.decisions import workstream_repos_on_conn
-from ..verification.panel import card_targets, card_verdict, classify_phase
+from ..verification.panel import card_targets, classify_phase
 from ..verification.retry_charges import NO_RECORDS, RetryRecords
 from . import memo, performance
 from .repos import read_registry
@@ -103,13 +103,6 @@ def _card_fact(task: dict[str, Any], runs: list[dict[str, Any]]) -> list[Fact]:
     out = []
     if created is not None and str(task.get("title") or "").lower().startswith("[escape]"):
         out.append(Fact("escape", created, ws, 1.0))
-    # A not-yet-done Verify card can already carry a verdict (blocked -> inconclusive, changes requested -> reject).
-    verdict_at = next((ms for ms in (completed, _ms(runs[-1].get("ended_at")) if runs else None, created)
-                       if ms is not None), None)
-    if phase in VERIFY_PHASES and verdict_at is not None:
-        key = verdict_key(card_verdict(phase, status, runs))
-        if key is not None:
-            out.append(Fact("code" if phase == "verify-code" else "behavior", verdict_at, ws, float(key == "pass")))
     at = completed if completed is not None else created
     if phase in _PHASE_KEYS and status == "done" and at is not None:
         seconds = phase_active_seconds(task, runs)
@@ -131,6 +124,8 @@ def card_facts(tasks: Iterable[dict[str, Any]], runs_by_task: Mapping[str, list[
             if ws is not None and task.get("status") != "archived":
                 started[ws] = min(started.get(ws, created), created)
         facts += _card_fact(task, runs_by_task.get(task["id"], []))
+    facts += [Fact(lane, int(at * 1000), stream, float(verdict == "pass"))
+              for stream, lane, at, verdict in reported_checks(records)]
     facts += _unit_facts(records)
     facts += [Fact("started", ms, ws, 1.0) for ws, ms in started.items()]
     facts += [Fact("first", ms, ws, 0.0) for ws, ms in first.items()]
@@ -442,6 +437,10 @@ def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[Performance
     except (sqlite3.Error, OSError, StateUnknown) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
+    for ws, units in (records.rounds or {}).items():
+        names = {review.opened.data["repo"] for history in units.values() for review in history}
+        if names:
+            workstream_repos[ws] = names.pop() if len(names) == 1 else None
     quality = (facts, workstream_repos, repos)
     if not with_performance:
         return quality, None

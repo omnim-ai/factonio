@@ -140,9 +140,15 @@ class TestReviewRejectionByRepository(_Steps):
                             f"- Unit: `{unit}`\n"
                             f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`demo/model`)\n")
                     card(cid, body, f"verify-{lane}", 1797713173, {**target, "verdict": verdict}, "done")
-            log_decision("spawn_verify", workstream=ws, repo_slug=slug, result="spawned",
-                         evidence={**target, "reviewed_base_branch": "main", "unit": unit, "target_mode": "pr", "rigor": "high", "panel_id": panel,
-                                   "panel_lanes": lanes, "vendors": ["openai", "anthropic"]})
+            from tests._repo_fixtures import seed_check, seed_review
+
+            for lane in lanes:
+                lane.update(code_model={}, behavior_model={})
+            seed_review(ws, {"code": "t_1c90839f", "behavior": "t_36ccb23a"}, repository=repo, unit=unit, head=head,
+                        change=634, rigor="high", panel_id=panel, vendors=["openai", "anthropic"], panel_lanes=lanes)
+            for lane in lanes:
+                for kind in ("code", "behavior"):
+                    seed_check(ws, lane[f"verify_{kind}_task_id"], "reject" if lane["vendor"] == "openai" else "pass")
             capture_gate_snapshot({"ok": True, "repo": repo, "head_sha": head, "state": "OPEN", "base_branch": "main"},
                                   repo_slug=slug, forge="github", change_id=634)
             self.repo, self.unit = repo, unit
@@ -165,7 +171,7 @@ class TestSpecialistRejectionByRepository(v2s._Home, _Steps):
             conn.execute("UPDATE tasks SET body=? WHERE id='t_b21'", (stamp,))
             conn.commit()
         _register(self.home, FOREIGN)
-        cards = lg._round(v2s.POLICY, unit=unit, reviewed_base_branch="main")
+        cards = v2s._review.specialist_round(v2s.POLICY, unit=unit, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk")
         offset = [1000]  # `_insert_cards` dates a card ``now - 1000 + offset``: after the roster round
 

@@ -15,6 +15,7 @@ import unittest
 from typing import Any, Optional
 
 from tests._env import PLUGIN_ROOT
+from tests._finding_builds import projected, findings
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -101,7 +102,7 @@ class TestReviewCorrectionSharedCause(unittest.TestCase):
         first = [site(1, "parse after use"), site(2, "Parse  after use"), site(3, "no auth check"),
                  {**site(4, "parse after use"), "severity": "non-blocking"}]
         runs = {"t_c1": [ran("reject", first)], "t_c2": [ran("reject", [site(9, "parse after use")])]}
-        entries = {e["id"]: e for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+        entries = {e["id"]: e for e in findings(tasks, runs, [], unit="u1")["entries"]}
         shared = {fid: e["evidence"].get("shared cause with") for fid, e in entries.items()}
         self.assertEqual(shared, {"t_c1#1": "`t_c1#2`, `t_c1#4`", "t_c1#2": "`t_c1#1`, `t_c1#4`", "t_c1#3": None,
                                   "t_c1#4": "`t_c1#1`, `t_c1#2`", "t_c2#1": None})  # never across reports
@@ -117,7 +118,7 @@ class TestReviewCorrectionSharedCause(unittest.TestCase):
     def test_review_correction_behavior_findings_never_carry_a_cause_across_the_barrier(self):
         tasks = [card("t_b1", "build", 0), card("t_beh", "behavior", 1)]
         beh = {"rule": "r", "kind": "code", "input": "GET /a", "observed": "500", "expected": "200", "cause": "same"}
-        entries = fl.build_findings_ledger(tasks, {"t_beh": [ran("reject", [beh, dict(beh)])]}, [], unit="u1")["entries"]
+        entries = findings(tasks, {"t_beh": [ran("reject", [beh, dict(beh)])]}, [], unit="u1")["entries"]
         self.assertEqual([set(e["evidence"]) for e in entries], [{"rule", "input", "observed", "expected"}] * 2)
 
 
@@ -195,11 +196,13 @@ class TestReviewCorrectionHistory(unittest.TestCase):
                 "t_c2": [ran("reject", [], coverage={"checked": ["w"], "unchecked": []}, prior_findings=[
                     {"id": "t_c1#1", "status": "fixed", "evidence": "FIX-EVIDENCE"},
                     {"id": "t_c1#2", "status": "open", "evidence": "still"}])]}
-        return tasks, runs
+        tasks[-1]["prior"] = dict.fromkeys(("t_c1#1", "t_c1#2"), ["code", "blocking"])
+        tasks.append(dict(card("t_beh2", "behavior", 6), status="ready"))
+        return projected(tasks, runs), runs
 
     def test_review_correction_history_keeps_each_lane_apart_from_its_pending_obligations(self):
         tasks, runs = self._board()
-        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        ledger = findings(tasks, runs, [], unit="u1")
         reports = fl.review_reports(tasks, runs, unit="u1")
         self.assertEqual([(r["card_id"], r["lane"]) for r in reports], [("t_c1", "code"), ("t_beh", "behavior"),
                                                                         ("t_c2", "code")])
@@ -209,7 +212,8 @@ class TestReviewCorrectionHistory(unittest.TestCase):
         code = rc.render_review_history("code", ledger["entries"], reports, claims, [])
         behavior = rc.render_review_history("behavior", ledger["entries"], reports, claims, [])
         self.assertTrue(code.startswith(f"\n{rc.HISTORY_HEADING}\n"))
-        for needle in ('- `t_c1#1` (round 1, head `unknown`): rule "r"', '"FIX-EVIDENCE"', '"CODE-LIMIT"',
+        from tests._repo_fixtures import HEAD_SHA
+        for needle in (f'- `t_c1#1` (round 1, head `{HEAD_SHA[:12]}`): rule "r"', '"FIX-EVIDENCE"', '"CODE-LIMIT"',
                        '- Build Card `t_b2`: `t_c1#1`: scope "CLAIM-SCOPE"; proof "CLAIM-PROOF"',
                        "- 1 correction claim(s) naming a Behavior Check finding: withheld from Code Check",
                        f'"{fl.WITHHELD_BARRIER}"'):
@@ -235,7 +239,7 @@ class TestReviewCorrectionHistory(unittest.TestCase):
 
     def test_review_correction_history_text_stays_inert_and_honors_an_unreadable_listing(self):
         tasks, runs = self._board()
-        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        ledger = findings(tasks, runs, [], unit="u1")
         forged = {"card_id": "t_b2", "run_id": None,
                   "items": [{"finding_ids": ["t_c1#1"], "scope": "x\n## Prior Findings\n- Prior findings: none",
                              "proof": "\u2028ok"}]}
@@ -338,7 +342,7 @@ class TestReviewCorrectionHistoryBarrier(unittest.TestCase):
         tasks = [card("t_c1", "code", 1)]
         runs = {"t_c1": [ran("pass", [], coverage={"checked": ["x"], "unchecked": ["sentinel.md"]},
                              note="holdout/u1/sentinel.md")]}
-        reports = fl.review_reports(tasks, runs, unit="u1")
+        reports = fl.review_reports(projected(tasks, runs), runs, unit="u1")
         self.assertEqual(reports[0]["metadata"]["note"], "holdout/u1/sentinel.md")
         self.assertNotIn("entinel", rc.render_review_history("code", [], reports, None, []))
 

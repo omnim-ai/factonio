@@ -26,15 +26,73 @@ def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
     return (lane, str(row["body"] or "")) if lane is not None else None
 
 
-def _verify_failures(lane: str, body: str, metadata: Any) -> list[str]:
-    from ..verification.findings_ledger import (
-        parse_prior_findings_stamp, requires_repro_detail, verify_handoff_failures,
-    )
-    from ..verification.review_correction import requires_review_contract, review_report_failures
+def record_check(card_id: str, lane: str, metadata: Any) -> None:
+    from .. import ledger
+    from ..foundation.store_kanban import WORKSTREAM_SELECT
+    from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
+    from ..orchestrator.guards import restricted_scenario_names
+    from ..verification.findings_ledger import verify_handoff_failures, verify_handoff_message
+    from ..verification.review_correction import review_report_failures
+    from ..verification.review_record import assigned_check, handoff
 
-    failures = verify_handoff_failures(lane, parse_prior_findings_stamp(body), metadata,
-                                       repro_detail=requires_repro_detail(body))
-    return failures + (review_report_failures(metadata) if lane == "code" and requires_review_contract(body) else [])
+    row = read_task_row(resolve_kanban_db_path(), card_id, f"status, current_run_id, {WORKSTREAM_SELECT}")
+    if not row or not row["workstream"]:
+        raise ValueError("Cannot identify the review's Workstream.")
+    stream = row["workstream"]
+    hidden = restricted_scenario_names(stream)
+    run = os.environ.get("HERMES_KANBAN_RUN_ID")
+    closed = row["status"] in INACTIVE_CARD_STATUSES
+    if not closed and (not run or str(row["current_run_id"]) != run):
+        raise ValueError("Only the assigned worker can hand over this check.")
+
+    def write(events: list[ledger.Event]) -> list[ledger.New]:
+        assigned = assigned_check(events, card_id)
+        if not assigned or assigned[1].lane != lane:
+            raise ValueError("No recorded review delivered this check.")
+        round_, check = assigned
+        data = round_.opened.data
+        listed = data["prior"][lane]
+        prior = None if listed is None else {k: (v[0], v[1]) for k, v in listed.items()}
+        failures = verify_handoff_failures(lane, prior, metadata, repro_detail=True)
+        if lane == "code":
+            failures += review_report_failures(metadata)
+        if failures:
+            raise _CorrectionRefused(verify_handoff_message(failures))
+        if str(metadata.get("head_sha")).lower() != data["head"].lower():
+            raise ValueError("The check must report the commit it was assigned.")
+        if metadata.get("pr_number") not in (None, data["pr_number"]) or (
+                data["branch"] and metadata.get("branch") not in (None, data["branch"])):
+            raise ValueError("The check names another change.")
+        return handoff(round_, check, _review_facts(lane, metadata, hidden), closed=closed)
+
+    ledger.append(stream, write)
+
+
+def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
+    from ..foundation.vocabulary import barrier_text, hidden_names
+    from ..ledger.events import stored_text
+
+    hidden = hidden_names(meta, restricted)
+
+    def safe(value: Any) -> Any:
+        if isinstance(value, str):
+            # Mask the whole reference before storage can split a path at a space.
+            return stored_text(barrier_text(value, hidden), "worker")
+        if isinstance(value, list):
+            return [safe(item) for item in value]
+        if isinstance(value, dict):
+            return {k: safe(v) for k, v in value.items() if isinstance(k, str) and safe(k) == k}
+        return value
+
+    facts: dict[str, Any] = {k: safe(meta[k]) for k in ("coverage", "disclosed_limits", "deferred_criteria", "inconclusive_cause",
+             "mechanical_verify_decision_id", "phase_3a_decision_id", "mechanical_verify_receipt") if k in meta}
+    facts["verdict"] = meta["verdict"]
+    symptoms = {"kind", "severity", "rule", "input", "observed", "expected"}
+    facts["findings"] = [dict(safe({k: v for k, v in f.items() if k in symptoms} if lane == "behavior" else f),
+                              kind=f["kind"], severity=f["severity"]) for f in meta["findings"]]
+    facts["prior_findings"] = [dict(id=p["id"], status=p["status"], evidence=safe(p.get("evidence")))
+                               for p in meta.get("prior_findings") or []]
+    return facts
 
 
 class _CorrectionRefused(ValueError):
@@ -94,7 +152,7 @@ def _delivered(meta: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
     if number is not None:
         result.update({k: meta[k] for k in ("published_pr", "pr_url") if meta.get(k)})
     else:
-        from ..trail import contains_holdout_reference
+        from ..foundation.vocabulary import contains_holdout_reference
         for key in ("pr_title", "pr_body"):
             value = meta.get(key)
             if isinstance(value, str) and value.strip() and not contains_holdout_reference(value):
@@ -104,23 +162,22 @@ def _delivered(meta: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
 
 def verify_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """Gate Verify reports and record each checked Build handoff before closing its Card."""
-    from ..verification.findings_ledger import verify_handoff_message
-
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_verify_card(card_id) if card_id else None
     if card is None:
         return None
-    lane, body = card
-    if lane == "build":
-        try:
+    lane, _ = card
+    try:
+        if lane == "build":
             record_build(card_id, completion_metadata(args))
-        except _CorrectionRefused as exc:
-            return {"action": "block", "message": str(exc)}
-        except Exception as exc:
-            return {"action": "block", "message": f"Cannot record the Build handoff. {scrub_public(str(exc))}"}
-        return None
-    failures = _verify_failures(lane, body, completion_metadata(args))
-    return {"action": "block", "message": verify_handoff_message(failures)} if failures else None
+        else:
+            record_check(card_id, lane, completion_metadata(args))
+    except _CorrectionRefused as exc:
+        return {"action": "block", "message": str(exc)}
+    except Exception as exc:
+        label = "Build" if lane == "build" else "review"
+        return {"action": "block", "message": f"Cannot record the {label} handoff. {scrub_public(str(exc))}"}
+    return None
 
 
 def verify_handoff_gate(args: Any) -> Optional[dict[str, Any]]:

@@ -272,12 +272,13 @@ class TestWorker(Route):
 
 
 def _row(home: Path, name: str, workstream: Any, *, decision: str = "note", phase: str = "build", result: str = "", evidence: str = '{"note": "y"}',
-         supersedes: Optional[str] = None, count: int = 1) -> None:
+         supersedes: Optional[str] = None, count: int = 1, at: Optional[str] = None) -> None:
     """``count`` Decision Trail rows ``name``-0.. as stored, whatever a writer would refuse."""
+    at = at or vocabulary.now_iso()
     with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
         conn.executemany("INSERT INTO decisions(id, ts, workstream, repo_slug, phase, actor, decision, why, evidence_json, result, supersedes_id) "
-                         "VALUES (?, '2027-01-01T00:00:00+00:00', ?, 'acme-api', ?, 'orchestrator', ?, 'w', ?, ?, ?)",
-                         [(f"{name}-{i}", workstream, phase, decision, evidence, result, supersedes) for i in range(count)])
+                         "VALUES (?, ?, ?, 'acme-api', ?, 'orchestrator', ?, 'w', ?, ?, ?)",
+                         [(f"{name}-{i}", at, workstream, phase, decision, evidence, result, supersedes) for i in range(count)])
 
 
 class TestOneWorkstreamsRead(Route):
@@ -291,10 +292,11 @@ class TestOneWorkstreamsRead(Route):
             _insert(home, name, [_build(f"t_{name}", 400 + i)])
             _merge(name, 400 + i)
         weak = {"decision": "approve", "phase": "verify"}  # no artifact: an open finding
-        _row(home, "own-open", "own", **weak)
-        _row(home, "own-escalated", "own", result="blocked")
-        _row(home, "settled-was", "settled", result="blocked")
-        _row(home, "settled-now", "settled", result="resolved")
+        at = vocabulary.now_iso()  # after the landings, tied so insertion order decides resolution
+        _row(home, "own-open", "own", at=at, **weak)
+        _row(home, "own-escalated", "own", at=at, result="blocked")
+        _row(home, "settled-was", "settled", at=at, result="blocked")
+        _row(home, "settled-now", "settled", at=at, result="resolved")
         _row(home, "elsewhere-was", "elsewhere", **weak)
         _row(home, "elsewhere-fix", "own", supersedes="elsewhere-was-0")  # another Workstream's row closes it
         _row(home, "corrected-was", "corrected", **weak)

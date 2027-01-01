@@ -537,6 +537,9 @@ class TestTrueBaseGateMergeAndPatchId(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = StackFixture(home)
             _register(fx.local)
+            from tests._repo_fixtures import seed_review
+            seed_review("t-child", {"code": "t_c", "behavior": "t_b"}, repository="acme/sample", change=7,
+                        head=fx.child_sha, base="feat/parent", verdicts={"code": "pass", "behavior": "pass"})
             # Upstream merges the child into feat/parent.
             _git(fx.seed, "checkout", "-q", "-B", "feat/parent", "origin/feat/parent")
             _git(fx.seed, "merge", "-q", "--ff-only", "origin/feat/child")
@@ -578,7 +581,15 @@ class TestTrueBaseGateMergeAndPatchId(unittest.TestCase):
     def test_merge_refuses_stacked_pr_by_default(self):
         from factonio.repos import merge_pr
 
-        with isolated_hermes_home(stores=True):
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _register
+
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, checkout=False)
+            for change, head, base in ((7, "c" * 40, "feat/parent"), (8, "d" * 40, "main")):
+                seed_review(f"t-stack-{change}", {"code": f"t_c{change}", "behavior": f"t_b{change}"},
+                            repository="acme/sample", head=head, change=change, base=base,
+                            verdicts={"code": "pass", "behavior": "pass"})
             gh = StackGh(
                 {7: _pr_node(7, "feat/child", "c" * 40, "feat/parent")},
                 views={7: {"state": "MERGED", "mergedAt": "2026-11-25T00:00:00Z", "baseRefName": "feat/parent"}},

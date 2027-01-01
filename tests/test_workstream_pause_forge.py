@@ -97,9 +97,13 @@ def _published_then_paused() -> Iterator[tuple[PublishFixture, str]]:
         _git(fx.local, "checkout", "-q", "-b", "feat/y", "main")
         sha_y = _commit(fx.local, {"y.txt": "y\n"}, "feat y")
         _git(fx.local, "checkout", "-q", "main")
-        seed_local_verification(REPO, "feat/y", sha_y, workstream=WS)
+        from tests._repo_fixtures import seed_review
         with _board() as conn:
-            _built(conn, "[build] x", branch="feat/x", head_sha=fx.sha, base_branch="main")
+            build = _built(conn, "[build] x", branch="feat/x", head_sha=fx.sha, base_branch="main")
+        seed_review(WS, {"code": "t_cx", "behavior": "t_bx"}, repository=REPO, branch="feat/x", head=fx.sha,
+                    build=build, verdicts={"code": "pass", "behavior": "pass"})
+        seed_review(WS, {"code": "t_cy", "behavior": "t_by"}, repository=REPO, branch="feat/y", head=sha_y,
+                    unit="y", verdicts={"code": "pass", "behavior": "pass"})
         for branch, sha, number, workstream in (("feat/x", fx.sha, 99, None), ("feat/y", sha_y, 100, WS)):
             with mock.patch("factonio.repos._run_gh", PublishGh(head=sha, number=number)):
                 res = repos.publish_pr(REPO, branch, expected_head_sha=sha, title="t", workstream=workstream,
@@ -197,9 +201,9 @@ class TestPausedForgeGates(unittest.TestCase):
             _git(fx.local, "checkout", "-q", "-b", "feat/y", "main")
             sha = _commit(fx.local, {"y.txt": "y\n"}, "feat y")
             _git(fx.local, "checkout", "-q", "main")
-            fx.verify(branch="feat/y", sha=sha)
             with _board() as conn:
                 _built(conn, "[build] y", ws=OTHER, branch="feat/y", head_sha=sha, base_branch="main")
+            seed_local_verification(REPO, "feat/y", sha, workstream=OTHER)
             gh = PublishGh(head=sha)
             with mock.patch("factonio.repos._run_gh", gh):
                 res = repos.publish_pr(REPO, "feat/y", expected_head_sha=sha, title="Add y", actor="cli")
@@ -311,7 +315,9 @@ class TestPausedForgeGates(unittest.TestCase):
         from factonio.orchestrator.pause_actions import pause_workstream
         from factonio.repos.pause_gate import live_source_refusal
 
-        with isolated_hermes_home(stores=True):
+        from tests.test_merge_method_and_ask_defaults import _register
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, REPO, checkout=False)
             with _board() as conn:
                 _built(conn, "[build] source", branch="feat/built", head_sha="a" * 40)
                 _create(conn, "[build] unrelated", ws=OTHER)
@@ -328,17 +334,19 @@ class TestPausedForgeGates(unittest.TestCase):
                         self.assertIn(paused["decision_id"], (blocked or {})["error"])
 
     def test_numbered_change_checks_its_verifier_without_a_build(self):
-        from factonio import trail
         from factonio.orchestrator.pause_actions import pause_workstream
         from factonio.repos.pause_gate import forge_pause_refusal
+        from tests._repo_fixtures import seed_review
+        from tests.test_merge_method_and_ask_defaults import _register
 
-        with isolated_hermes_home(stores=True):
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, REPO, checkout=False)
             with _board() as conn:
                 _create(conn, "[build] unrelated", ws=OTHER)
-                _create(conn, "[verify:code] check", skill="factonio:verify-code",
-                        body=f"- Pull Request: `{REPO}#{PR}`\n- Expected HEAD SHA: `{'a' * 40}`\n")
-            trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", result="spawned",
-                               evidence={"pr_number": PR + 1, "head_sha": "b" * 40})
+                code = _create(conn, "[verify:code] check", skill="factonio:verify-code",
+                               body=f"- Pull Request: `{REPO}#{PR}`\n- Expected HEAD SHA: `{'a' * 40}`\n")
+            seed_review(WS, {"code": code, "behavior": "t_behavior"}, repository=REPO, change=PR, head="a" * 40)
+            seed_review(WS, {"code": "t_second", "behavior": "t_other"}, repository=REPO, change=PR + 1, head="b" * 40)
             paused = pause_workstream(WS)
             self.assertTrue(paused["ok"], paused)
             for named in (None, OTHER):

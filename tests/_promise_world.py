@@ -85,7 +85,7 @@ REASONS = {
     "review unfinished": r"verification incomplete: missing a done explicit pass for",
     "rejected": r"rejected or were inconclusive at this SHA|is done with verdict reject",
     "head moved": r"HEAD mismatch: expected [0-9a-f]{40}, live|HEAD drift: \S+ is at [0-9a-f]{40}, expected",
-    "another head was reviewed": r"verdict was recorded for head [0-9a-f]{40} but the live PR head is",
+    "another head was reviewed": r"verdict was recorded for head [0-9a-f]{12,40} but the live PR head is",
     "forge checks failed": r"merge gate: Failed checks:", "forge checks running": r"merge gate: Pending checks:",
     "forge review asks for changes": r"Review decision is CHANGES_REQUESTED",
     "forge review missing": r"Review decision is REVIEW_REQUIRED", "forge thread open": r"Unresolved review threads",
@@ -250,12 +250,12 @@ def _in_terminal(argv: Sequence[str], typed: Optional[str] = None, meanwhile: Ca
 
 
 def actions(stream: str) -> list[Any]:
-    """Every action of ``stream`` that was asked for and how it ended, without the Card of each Build: that a Build starts is no
-    answer to anything."""
+    """Every action of ``stream`` that was asked for and how it ended, without the Cards of each Build and review: that one starts is
+    no answer to anything."""
     from factonio import ledger
 
     events = ledger.read(stream)
-    cards = {e.id for e in events if e.type == "action.requested" and e.data["kind"] == "build_card"}
+    cards = {e.id for e in events if e.type == "action.requested" and e.data["kind"] in ("build_card", "review_cards")}
     return [e for e in events if e.type.startswith("action.") and e.id not in cards and e.cause not in cards]
 
 

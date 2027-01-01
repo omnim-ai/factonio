@@ -4,27 +4,20 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import subprocess
 import sys
-from contextlib import closing
-from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 from .. import ledger
 from ..config.config import get_repo, resolve_land_method, resolve_merge_policy
 from ..foundation import host_bindings
 from ..foundation.ports import LandReq
-from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, chunked_in_query, open_kanban_ro, query_local_build_title,
-    query_local_verify_cards, resolve_kanban_db_path, select_list, table_columns, task_workstream,
-)
+from ..foundation.store_kanban import query_local_build_title, resolve_kanban_db_path
 from ..foundation.validators import is_full_sha, normalize_repo, validate_change_id, validate_full_sha, validate_pr_number
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
 from ..metrics import capture_metrics_snapshot
 from ..verification.decision_host import Caller, terms_digest
-from ..verification.deferred_criteria import store_loss_refusal
 from ..verification.land_gate import (
     GATE_CHECKS, UNREAD_VERIFY, VerifyOutcome as VerifyOutcome, approval_status, decision_refusal, forge_gate_facts,
     gate_refusal, held_refusal, land_authorization, merge_refusal, pr_gate_facts, stacked_refusal, verify_facts,
@@ -33,7 +26,7 @@ from .absorbed_stack import parent_landing, settle_absorbed_children
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, repo_host, sync_local_default_branch, verify_commit
 from .land_children import Inventory, list_children, local_protection, protect_children
-from .land_evidence import deferral_gate, land_store_health, land_store_refusal
+from .land_evidence import deferral_gate, land_store_refusal
 from .pause_gate import delivery_held, forge_pause_refusal, live_head_refusal, newer_plan_refusal
 from .pr_gate import (
     enqueue_gate_hold, inspect_forge_gate, inspect_pr_gate, pin_refusal, record_change_gate, report_retarget,
@@ -42,54 +35,30 @@ from .pr_gate import (
 from .publish_body import read_confined_body_file
 
 from .publish_verify import (
-    CardRuns as CardRuns, HeadBinding as HeadBinding, TaskRuns as TaskRuns, card_header,
-    exact_head_proof, infer_merge_trail_context as infer_merge_trail_context, local_gate_refusal,
+    exact_head_proof, local_gate_refusal,
     local_verification_refusal as local_verification_refusal, local_verify_gate, local_verify_outcome as local_verify_outcome,
     verify_gate, verify_state_outcome as verify_state_outcome, verify_state_refusal as verify_state_refusal,
 )
-from .round_scope import landing_claim
+from .round_scope import landing_claim, read_landing_round
 from .specialist_clearance import SpecialistClearance, changed_review
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 from .worktrees import WorktreeCleanup, guarded_cleanup, housekeep_branch, release_local_cleanup
 
 _read_confined_body_file = read_confined_body_file
-_card_header = card_header
 _facade = sys.modules[__package__]
 Row = dict[str, Any]
-_INFER_TASK_COLUMNS = ("id", "title", "workstream", "skills", "body", "result", "created_at")
-
-
-def _load_kanban_cards_for_pr_inference(db_path: Optional[Path] = None) -> list[tuple[Row, list[Row]]]:
-    try:
-        conn = open_kanban_ro(db_path if db_path is not None else resolve_kanban_db_path())
-        if conn is None:
-            return []
-        with closing(conn):
-            cols = select_list(_INFER_TASK_COLUMNS, table_columns(conn, "tasks"))
-            tasks = [dict(r) for r in conn.execute(
-                f"SELECT {cols} FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} IS NOT NULL AND TRIM({KANBAN_WORKSTREAM_COLUMN}) != ''"
-            ).fetchall()]
-            runs: dict[str, list[Row]] = {}
-            for r in chunked_in_query(
-                conn, "SELECT task_id, metadata FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id ASC",
-                [t["id"] for t in tasks],
-            ):
-                runs.setdefault(str(r["task_id"]), []).append(dict(r))
-    except (sqlite3.Error, OSError):
-        return []
-    return [(t, runs.get(str(t["id"]), [])) for t in tasks]
 
 
 def _resolve_merge_trail_context(repo_spec: str, pr_number: int, *, workstream: str | None,
                                  card_id: str | None) -> tuple[str | None, str | None]:
     if workstream and workstream.strip():
         return workstream, card_id
-    try:
-        repo = (get_repo(repo_spec) or {}).get("repo") or normalize_repo(repo_spec)[0]
-    except ValueError:
+    repo = (get_repo(repo_spec) or {}).get("repo") or normalize_repo(repo_spec)[0]
+    found = read_landing_round(repo, {"pr_number": pr_number}, landing_claim(None, card_id))
+    if not found.review or found.refusal:
         return workstream, card_id
-    ws, card = infer_merge_trail_context(repo, pr_number, _load_kanban_cards_for_pr_inference())
-    return (ws, card_id if card_id and card_id.strip() else card) if ws else (workstream, card_id)
+    review = found.review
+    return review.opened.stream, card_id or review.opened.data["parent"] or review.checks[0].card
 
 
 def inspect_change_gate(repo_spec: str, change_id: Any, *, verified_head_sha: str | None = None, fetch: bool = False,
@@ -118,8 +87,8 @@ def _bind_local_workstream(res: Row, entry: Row, gate: Row, sha: str, card_id: s
     if res.get("workstream"):
         return None
     full_repo, branch, base = str(entry["repo"]), str(gate["change_id"]), gate.get("base_branch")
-    _, tasks, _ = query_local_verify_cards(resolve_kanban_db_path(), branch=branch)
-    candidates = sorted({task_workstream(t) for t in tasks} - {""})
+    from .round_scope import reviewing_streams
+    candidates = sorted(reviewing_streams(full_repo, branch))
     verified = [ws for ws in candidates if local_gate_refusal(full_repo, branch, sha, base, ws, card_id) is None]
     if len(verified) > 1:
         return (f"{branch!r} at {sha} is verified in several workstreams ({', '.join(verified)}); "
@@ -196,7 +165,7 @@ def _check(d: Row, r: Row, entry: Row, clearance: SpecialistClearance) -> Row:
     cid = d["change_id"]
     r.pop("authorization", None)
     claim = landing_claim(d["claimed_stream"], d["claimed_card"])
-    if lost := store_loss_refusal(land_store_health()):
+    if lost := land_store_refusal(d["repo"], _target(cid), claim):
         return _refusal(r, f"Change {cid} failed the Verify gate: {lost}", check="verify_state", blocked_by="state_unknown")
     if paused := forge_pause_refusal(claim.workstream, d["repo"], cid, "landing", claim=claim):
         r.update(paused)
