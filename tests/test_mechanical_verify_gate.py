@@ -728,11 +728,15 @@ class TestRecordedChecks(unittest.TestCase):
     def test_a_run_says_which_branch_its_change_targets(self):
         """A change whose checks failed has no review yet, and the forge may be out of reach."""
         from factonio.orchestrator.finding_retry import base_records
+        from factonio.verification.review_correction import FindingFacts
         from tests._repo_fixtures import seed_checks
 
+        facts = FindingFacts(repo={"repo": "acme/sample", "slug": "acme-sample"}, workstream="t2", unit=None, tasks=[], runs={}, rounds=[],
+                             reviewers={}, identities={}, ledger={}, restricted_names=[])
         with isolated_hermes_home(stores=True):
             run = seed_checks("t1", _receipt())
-            self.assertEqual([(r["id"], r["evidence"]["pr_number"], r["evidence"]["base_branch"]) for r in base_records()], [(run["id"], 7, "main")])
+            self.assertEqual([(r["id"], r["evidence"]["pr_number"], r["evidence"]["base_branch"]) for r in base_records(facts)],
+                             [(run["id"], 7, "main")])
 
     def test_a_hidden_name_is_not_even_kept_as_a_field(self):
         from tests._repo_fixtures import seed_checks
