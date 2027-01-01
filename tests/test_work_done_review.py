@@ -7,6 +7,7 @@ import contextlib
 import json
 import sqlite3
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -23,6 +24,7 @@ from factonio.projections import memo, pins, work, work_done  # isort: skip
 
 REVIEW, DONE = f"{API}/v2/work/done-review", f"{API}/v2/work/done"
 IN_WORKER = config.in_worker_context  # the real check: `_store` answers it for an owner
+LATER = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()  # one moment, after every row a writer adds: a later merge settles an escalation
 EMPTY = "No finished Workstream waits to be marked Done."
 
 
@@ -276,8 +278,8 @@ def _row(home: Path, name: str, workstream: Any, *, decision: str = "note", phas
     """``count`` Decision Trail rows ``name``-0.. as stored, whatever a writer would refuse."""
     with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
         conn.executemany("INSERT INTO decisions(id, ts, workstream, repo_slug, phase, actor, decision, why, evidence_json, result, supersedes_id) "
-                         "VALUES (?, '2027-01-01T00:00:00+00:00', ?, 'acme-api', ?, 'orchestrator', ?, 'w', ?, ?, ?)",
-                         [(f"{name}-{i}", workstream, phase, decision, evidence, result, supersedes) for i in range(count)])
+                         "VALUES (?, ?, ?, 'acme-api', ?, 'orchestrator', ?, 'w', ?, ?, ?)",
+                         [(f"{name}-{i}", LATER, workstream, phase, decision, evidence, result, supersedes) for i in range(count)])
 
 
 class TestOneWorkstreamsRead(Route):
