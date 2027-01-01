@@ -37,12 +37,16 @@ def _ended() -> set[str]:
         return {r[0] for r in db.execute("SELECT id FROM tasks WHERE status IN ('done','archived','cancelled','failed')")}
 
 
+# The owner decides everything else also without being asked, for example `harness approve`, `land` or a pause.
+ANSWERS = frozenset({"question", "publication", "worker_question", "merge_only", "design", "review_rejected", "retry_limit",
+                     "promise_change", "plan"})
+
+
 def _orphan(event: ledger.Event, questions: dict[str, ledger.Event]) -> bool:
     data = event.data
-    if not event.cause and (data["kind"] in ("pause", "resume", "done", "policy", "new_era") or
-                            data["kind"] == "plan" and data["option"] == "change_plan"):
-        return False
-    q = questions.pop(event.cause or "", None)
+    if not event.cause:
+        return data["kind"] in ANSWERS and (data["kind"], data["option"]) != ("plan", "change_plan")
+    q = questions.pop(event.cause, None)
     return not q or any(q.data[k] != data[k] for k in ("kind", "digest")) or not any(
         option["id"] == data["option"] for option in q.data["options"])
 

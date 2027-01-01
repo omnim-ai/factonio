@@ -577,6 +577,14 @@ class TestReturn(SwitchCase):
             self.assertIn("screen: A design needs approval.", r["screen"])
             self.assertIn("other: This Workstream is not recorded as finished.", r["screen"])
 
+    def test_the_owner_reads_settings_and_no_data_format(self):
+        w = self.old(merge_policy="auto")
+        screen = w.owner_types("ledger", "switch")["screen"]
+        [line] = [x for x in screen.splitlines() if x.strip().startswith(w.name + ":")]
+        for words in ("merge policy auto", "publish policy ask", "plan approval ", "design approval ", "max retries ", "reviewers: "):
+            self.assertIn(words, line)
+        self.assertNotRegex(screen, r'[{}\[\]]|": ')
+
     def test_only_new_work_brings_a_finished_workstream_back(self):
         """A copy of a real Trail named 34 finished Workstreams: somebody had added a note, or a check ran again after the merge."""
         land = [("publish_change", "published", 81), ("land_change", "merged", 81)]

@@ -441,9 +441,15 @@ def _waiting(rows: list[Row]) -> list[str]:
     return lines
 
 
+def _settings(repo: Row) -> str:
+    facts = [f"{k.replace('_', ' ')} {v}" for k, v in sorted(repo.items()) if k not in ("repo", "slug", "policy_digest", "reviewers")]
+    reviewers = ", ".join(f"{r['id']} ({r['role']})" for r in repo["reviewers"])
+    return f"  {repo['repo']}: {', '.join(facts)}, reviewers: {reviewers or 'none'}"
+
+
 def describe(data: Row) -> str:
     if data["kind"] == "switch_back":
-        lines = [f"Restore the writable Trail and keep the {data['count']} events separately? This stops this version. "
+        lines = [f"Restore the writable Trail and keep this version's record ({data['count']} events) separately? This stops this version. "
                  "Stop workers first. Cards and Git are not rewound. Cancel to stay on the ledger.",
                  *(_card(row, True) for row in data["cards"]), *_waiting(data["waiting"])]
     else:
@@ -455,9 +461,9 @@ def describe(data: Row) -> str:
             lines.append({"missing": "The Trail is missing. Nothing can be returned.", "empty": "The Trail is empty.",
                           "damaged": "The old history is damaged. Its files are kept as they are."}[data["trail"]] + " " + _UNKNOWN)
         lines.extend(_waiting(data["waiting"]))
-        lines.append("Repositories and policies:")
-        for repo in data["repositories"]:
-            lines.append(json.dumps({k: v for k, v in repo.items() if k != "policy_digest"}, sort_keys=True))
+        if data["repositories"]:
+            lines.append("These projects and their settings stay:")
+        lines.extend(map(_settings, data["repositories"]))
     return re.sub(r"\b[0-9a-f]{40,64}\b", lambda m: m[0][:12], "\n".join(lines))
 
 

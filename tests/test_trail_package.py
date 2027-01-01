@@ -103,6 +103,23 @@ class TestLedgerScreens(unittest.TestCase):
                                                     missing_evidence=0, weak_evidence=0, unclosed_escalation=0, gate_loosening=0))
             self.assertTrue(audit_trail_evidence(card_id="running")["clean"])
 
+    def test_what_the_owner_decides_without_being_asked_is_no_orphan(self):
+        """The trial of 1 January 2027 flagged `harness approve`, which every owner runs after the switch."""
+        from factonio import ledger
+        from factonio.orchestrator import command_questions, decisions
+        from factonio.trail.audit import ANSWERS, audit_trail_evidence
+        from tests._promise_world import world
+        from tests.test_promises import _harness
+        with world() as w:
+            _harness(w, "true")
+            self.assertEqual(w.owner_types("harness", "approve", w.name)["exit"], 0)
+            made = [e for rows in ledger.histories("decision.made").values() for e in rows if not e.cause]
+            self.assertEqual([e.data["kind"] for e in made], ["commands"])
+            self.assertEqual(audit_trail_evidence()["counts"]["orphan_answer"], 0)
+        unasked = {*command_questions.KINDS, "publish", "land"}
+        self.assertEqual(ANSWERS | unasked, set(decisions._KINDS), "put a new kind of decision into one of the two groups")
+        self.assertFalse(ANSWERS & unasked)
+
     def test_unconfirmed_start_does_not_stop_a_new_workstream(self):
         from tests._promise_world import world
         from factonio import ledger
