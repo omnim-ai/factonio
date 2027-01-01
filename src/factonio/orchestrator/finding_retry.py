@@ -99,12 +99,13 @@ def _require_reviewed_tip(repo: Mapping[str, Any], target: ReviewTarget) -> None
 
 
 def base_records() -> list[dict[str, Any]]:
-    """The same Change can be reviewed or restacked in a different Workstream."""
+    """The same Change can be reviewed or restacked in a different Workstream. A review that is only being started states no base
+    yet, and stops no one here: what depends on it is stopped where its own Workstream is read."""
     from ..ledger import histories
     from ..verification.review_record import reviews
     rows = query_decisions_in_append_order(BASE_DECISIONS, workstream=None)
     return [*rows, *(r.row for events in histories("round.opened").values()
-                     for history in reviews(events).values() for r in history)]
+                     for history in reviews(events, whole=False).values() for r in history)]
 
 
 def _reviewed_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget) -> str:

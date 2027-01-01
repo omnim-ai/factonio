@@ -14,7 +14,7 @@ import subprocess
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from unittest import mock
 
 from factonio import ledger
@@ -25,6 +25,7 @@ from factonio.verification.review_record import reviews
 from tests._promise_world import REVIEWERS, Work, World, _commit, _git, finding, plan, world
 from tests._repo_fixtures import _record, seed_build, seed_review
 from tests.test_build_record import change_the_report
+from tests.test_limit_choice import LimitCase
 from tests.test_plan_record import WAYS, tamper
 from tests.test_plan_typed import TypedCase
 
@@ -99,6 +100,23 @@ class TestTheRecord(ReviewCase):
         self.assertFalse(self.lands(j))
 
 
+@contextlib.contextmanager
+def never_confirmed(name: str) -> Iterator[None]:
+    """Whatever starts in this Workstream, the record of how it ended is never written, as after a crash right there."""
+    real = ledger.append
+
+    def append(stream: str, write: Any, *args: Any, **kw: Any) -> Any:
+        def checked(events: list[ledger.Event]) -> list[ledger.New]:
+            new = list(write(events))
+            if stream == name and any(e.type == "action.settled" for e in new):
+                raise ledger.LedgerUnavailable("The record is gone.")
+            return new
+        return real(stream, checked, *args, **kw)
+
+    with mock.patch.object(ledger, "append", side_effect=append):
+        yield
+
+
 class TestAnUnconfirmedStart(unittest.TestCase):
     """Between the record of a review and the confirmation of its Cards, or after a crash there, nobody knows whether it started.
     That stops what depends on this review. It does not stop another Workstream, and no page."""
@@ -116,17 +134,7 @@ class TestAnUnconfirmedStart(unittest.TestCase):
         return w, j, k
 
     def verify_unconfirmed(self, k: Work, **args: Any) -> None:
-        real = ledger.append
-
-        def append(stream: str, write: Any, *args: Any, **kw: Any) -> Any:
-            def checked(events: list[ledger.Event]) -> list[ledger.New]:
-                new = list(write(events))
-                if stream == k.id and any(e.type == "action.settled" for e in new):
-                    raise ledger.LedgerUnavailable("The record is gone.")
-                return new
-            return real(stream, checked, *args, **kw)
-
-        with mock.patch.object(ledger, "append", side_effect=append):
+        with never_confirmed(k.id):
             self.assertFalse(k.verify(**args).get("ok"))
         self.assertEqual([e.data["kind"] for e in ledger.outstanding(ledger.read(k.id))], ["review_cards"])
 
@@ -176,6 +184,18 @@ class TestAnUnconfirmedStart(unittest.TestCase):
                 self.verify_unconfirmed(k)
                 self.assertFalse((j.agent("land") if settings else j.land()).get("merged"))
                 self.assertEqual(self.pages(w, j, k), [200] * 6)
+
+
+class TestAnAnswerWhileAReviewStartsElsewhere(LimitCase):
+    def test_it_is_taken(self) -> None:
+        for hosted in (False, True):
+            with self.subTest(hosted=hosted):
+                w, j = self.at_limit(hosted=hosted)
+                k = w.start(mode="quick", title="Elsewhere")
+                self.assertTrue(k.build(opens_pr=hosted, files={"k.py": "K = 1\n"})["ok"])
+                with never_confirmed(k.id):
+                    self.assertFalse(k.verify().get("ok"))
+                self.assertTrue(w.offers(j.id, "limit")["one more Build"].press().taken)
 
 
 class TestWhichBoard(ReviewCase):
