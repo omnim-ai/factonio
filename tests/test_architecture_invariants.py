@@ -1367,7 +1367,7 @@ def _domain(name: str, *files: str) -> dict[str, str]:
 
 TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
-    **_domain("foundation", "ledger", "ledger_storage", "ledger_backups", "owner_commands"),
+    **_domain("foundation", "ledger", "ledger_storage", "storage_edges", "ledger_backups", "owner_commands"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e", "decision_host",
               "decision_host_page", "decision_host_dashboard", "decision_host_desktop", "resource_status", "orchestrator_tool_calls"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
@@ -1409,7 +1409,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trace_record", "ledger_measurements", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
     **_domain("orchestrator", "promises", "limit_choice", "repair_questions", "repair_start", "start_repairs", "owner_questions", "question_card", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
-              "build_record", "landed_record", "private_terms", "private_addresses", "switch_list", "each_on_its_own", "board_turns", "review_record", "review_history", "checks_record", "any_finished_card", "worker_results", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",
+              "build_record", "landed_record", "private_terms", "private_addresses", "decision_edges", "switch_list", "each_on_its_own", "board_turns", "review_record", "review_history", "checks_record", "any_finished_card", "worker_results", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",
               "pause_and_done_record", "restack_record",
@@ -1425,7 +1425,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("repo-tooling", "repo_integrity", "run_tests", "direct_unittest", "timing_fallback", "journey_dogfood", "owner_release_policy", "suite_isolation", "git_maintenance_isolation",
               "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory", "sdk_inspection", "sdk_host_evidence", "sdk_host_reads", "sdk_host_observers"),
     **_domain("repos", "land_choice", "accept_choice", "specialist_choice", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
-              "landing_repairs", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
+              "landing_repairs", "landing_edges", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_asked", "publish_once", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
               "rebase_only", "merge_only_build", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
               "specialist_examples", "specialist_record", "specialist_attempts", "specialist_rerun", "specialist_rerun_api"),
