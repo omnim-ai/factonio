@@ -4,8 +4,14 @@ own recorded evidence. Each test pins one reviewed failure mode of the projectio
 
 from __future__ import annotations
 
+import builtins
+import itertools
+import operator
 import sys
 import unittest
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from typing import Any, Optional
 from unittest import mock
 
@@ -135,6 +141,82 @@ class TestGoverningChecks(unittest.TestCase):
         self.assertEqual((unit["spine"][2], unit["rounds"][0]["verdicts"], _mech(unit)["state"]),
                          ("pass", {"verify-code": "pass", "verify-behavior": "pass"}, "pass"))
         self.assertEqual(len(unit["rounds"][0]["cards"]), 5)  # every lane stays disclosed
+
+
+class _StageWork:
+    """The work of each run of the real AI stage, helpers included. A membership scan inside C shows as equality
+    ``comparisons``, an ``is`` scan in Python as bytecode ``instructions``. An ``is`` scan inside C shows as
+    ``identities`` (`operator.is_` and `is_not`) and ``iterations``: the items ``map``, ``zip``... draw from their
+    sources, whatever consumes them."""
+
+    BUILDERS = (map, filter, zip, enumerate, itertools.accumulate, itertools.chain, itertools.compress,
+                itertools.dropwhile, itertools.filterfalse, itertools.islice, itertools.starmap, itertools.takewhile)
+
+    def __init__(self, stage: Any) -> None:
+        self.stage = stage
+        self.work = {"comparisons": 0, "instructions": 0, "identities": 0, "iterations": 0}
+        self.measured: list[dict[str, int]] = []
+
+    def counted(self, base: type) -> Any:
+        """``base`` whose equality is counted."""
+        work = self.work
+
+        class Counted(base):
+            __hash__ = base.__hash__
+
+            def __eq__(self, other):
+                work["comparisons"] += 1
+                return base.__eq__(self, other)
+        return Counted
+
+    def _comparing(self, native: Any) -> Any:
+        def compare(a: Any, b: Any) -> bool:
+            self.work["identities"] += 1
+            return native(a, b)
+        return compare
+
+    def _drawing(self, native: Any) -> Any:
+        def drawn(source: Any) -> Iterator[Any]:
+            for item in source:
+                self.work["iterations"] += 1
+                yield item
+
+        class Drawing(native):
+            def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+                return super().__new__(cls, *[drawn(a) if hasattr(a, "__iter__") else a for a in args], **kwargs)
+        return Drawing
+
+    @contextmanager
+    def _counting_natives(self) -> Iterator[None]:
+        """Swap in counting equivalents, also under every name a `factonio` module imported a native as."""
+        swaps = [(native, self._comparing(native)) for native in (operator.is_, operator.is_not)]
+        swaps += [(native, self._drawing(native)) for native in self.BUILDERS]
+        modules = [builtins, itertools, operator, *(m for name, m in sys.modules.items() if name.startswith("factonio."))]
+        found = [(module, name, counting) for module in modules for name, value in vars(module).items()
+                 for native, counting in swaps if value is native]
+        with ExitStack() as patches:
+            for target in found:
+                patches.enter_context(mock.patch.object(*target))
+            yield
+
+    def _step(self, *_: Any) -> None:
+        self.work["instructions"] += 1
+
+    def run(self, *args: Any) -> Any:
+        monitoring, step = sys.monitoring, sys.monitoring.events.INSTRUCTION
+        tool = next(i for i in range(6) if monitoring.get_tool(i) is None)  # beside a coverage tracer, never over it
+        with self._counting_natives():
+            self.work.update(dict.fromkeys(self.work, 0))
+            monitoring.use_tool_id(tool, "ai-stage-work")
+            try:
+                monitoring.register_callback(tool, step, self._step)
+                monitoring.set_events(tool, step)
+                return self.stage(*args)
+            finally:
+                monitoring.set_events(tool, 0)
+                monitoring.register_callback(tool, step, None)
+                monitoring.free_tool_id(tool)
+                self.measured.append(dict(self.work))
 
 
 class TestRecordedSpecialistRounds(unittest.TestCase):
@@ -421,35 +503,41 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 self.assertEqual(detail["units"][0]["retry_summary"]["reruns"], n)
 
     def test_ai_stage_timing_avoids_quadratic_panel_lane_identity_scans(self):
-        import dis
-        import types
         from factonio.projections import workstream_units as wu, workstreams as ws
         from tests.test_v2_workstreams import PANEL, _facts
 
-        def _codes(code):
-            yield code
-            for v in code.co_consts:
-                if isinstance(v, types.CodeType):
-                    yield from _codes(v)
-
-        watched = {c for c in _codes(wu._ai_stage.__code__)
-                   if any(i.opname == "IS_OP" for i in dis.get_instructions(c))}
-        self.assertEqual(watched, set())
+        control = _StageWork(lambda lanes: None in filter(partial(operator.is_, None), lanes))
+        control.run(tuple(range(64)))
+        self.assertEqual([control.measured[0][kind] for kind in ("identities", "iterations")], [64, 64],
+                         "the observer sees a scan inside C, which the real stage has none of")
+        watch = _StageWork(wu._ai_stage)
+        key, row, name = watch.counted(int), watch.counted(dict), watch.counted(str)
         for phase, other in (("verify-code", "verify-behavior"), ("verify-behavior", "verify-code")):
-            with self.subTest(phase=phase):
-                n = 64
-                cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
-                for i in range(n):
-                    vendor = "openai" if i % 2 else "anthropic"
-                    cards.append(_card(f"t_l{i}", phase if i > 1 else other, "done", T0 + i + 10, pr=_pr(), parents=["t_b1"],
-                                       verdict="pass", panel_id=PANEL, panel_vendor=vendor, vendor=vendor))
-                attempts = ws.card_attempts(cards, {c["id"]: [(c["created_at"] + 1, c["created_at"] + 4)]
-                                                    for c in cards})
-                detail = ws.project_workstream(_facts(cards, attempts=attempts))
-                self.assertEqual(detail["units"][0]["stage_flow"][2]["status"], "pending")
-                self.assertIsNotNone(detail["units"][0]["stage_flow"][2]["started_ms"])
-                self.assertIsNotNone(detail["units"][0]["stage_flow"][2]["ended_ms"])
-                self.assertEqual(len(detail["units"][0]["rounds"][0]["cards"]), n + 1)
+            watch.measured.clear()
+            for n in (64, 128):
+                with self.subTest(phase=phase, lanes=n):
+                    cards = [row(_card(name("t_b1"), "build", "done", T0, pr=_pr()))]
+                    for i in range(n):
+                        vendor = "openai" if i % 2 else "anthropic"
+                        cards.append(row(_card(name(f"t_l{i}"), phase if i > 1 else other, "done", T0 + i + 10, pr=_pr(),
+                                               parents=["t_b1"], verdict="pass", panel_id=PANEL, panel_vendor=vendor,
+                                               vendor=vendor)))
+                    attempts = ws.card_attempts(cards, {c["id"]: [(c["created_at"] + 1, c["created_at"] + 4)]
+                                                        for c in cards})
+                    with mock.patch.object(wu, "_ai_stage", watch.run), \
+                            mock.patch.object(wu, "id", lambda o: key(id(o)), create=True):
+                        detail = ws.project_workstream(_facts(cards, attempts=attempts))
+                    ai = detail["units"][0]["stage_flow"][2]
+                    self.assertEqual((ai["status"], ai["started_ms"], ai["ended_ms"]),
+                                     ("pending", (T0 + 11) * 1000, (T0 + n + 13) * 1000))
+                    self.assertEqual(sorted(c["id"] for c in detail["units"][0]["rounds"][0]["cards"]),
+                                     sorted(c["id"] for c in cards))
+            small, large = watch.measured  # one stage run per size
+            self.assertGreater(small["instructions"], 64, "the observer saw the stage's work")
+            # Linear work at most doubles with the panel; 64 more steps forgive a shortcut. A scan per Card adds thousands.
+            for kind in small:
+                with self.subTest(phase=phase, work=kind):
+                    self.assertLessEqual(large[kind], 2 * small[kind] + 64, f"{kind} grew faster than the panel")
 
     def test_later_specialist_pass_against_different_base_does_not_repaint_earlier_round(self):
         from datetime import datetime, timezone
