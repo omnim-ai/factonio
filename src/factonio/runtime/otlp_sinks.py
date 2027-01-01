@@ -588,7 +588,7 @@ def _read_kanban(workstream: Optional[str]) -> tuple[dict[str, list[CardFacts]],
     from .. import ledger
     from ..verification.review_record import reviews
     histories = {workstream: ledger.read(workstream)} if workstream else ledger.histories(("round.opened",))
-    checks = {(ws, c.card): (r, c) for ws, events in histories.items() for history in reviews(events).values()
+    checks = {(ws, c.card): (r, c) for ws, events in histories.items() for history in reviews(events, whole=False).values()
               for r in history for c in r.checks}
     for task in tasks:
         ws = task_workstream(task)

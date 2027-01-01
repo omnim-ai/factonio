@@ -49,7 +49,9 @@ def round_matches(ev: Mapping[str, Any], target: Target, links: Links) -> bool:
     return (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")) in linked
 
 
-def round_records(repo: str, slug: str, change: int | None, *, named: str | None = None) -> tuple[list[RoundRecord], dict[str, Round]]:
+def round_records(repo: str, slug: str, change: int | None, *, named: str | None = None, branch: str | None = None
+                  ) -> tuple[list[RoundRecord], dict[str, Round]]:
+    """The Repository's reviews. One whose start is unconfirmed stops a read about its own Change or ``branch``, and no other."""
     streams = ledger.histories(("round.opened", "action.requested"))
     entry = get_repo(repo)
     names = {*repo_spellings(entry or {"repo": repo}), repo, slug} - {""}
@@ -63,13 +65,18 @@ def round_records(repo: str, slug: str, change: int | None, *, named: str | None
 
     def relevant(data: Mapping[str, Any]) -> bool:
         # A caller's explicit Card can contradict the target even when it belongs to a different Repository.
-        return belongs(data) or bool(named and (named in (data.get("panel_id"), data.get("parent"))
-                                                 or named in round_lane_ids(data)))
+        return belongs(data) or by_name(data)
 
+    def by_name(data: Mapping[str, Any]) -> bool:
+        return bool(named and (named in (data.get("panel_id"), data.get("parent")) or named in round_lane_ids(data)))
+
+    target = {"pr_number": change} if change else {"branch": branch} if branch else None
     for events in streams.values():
-        if not any(e.type == "round.opened" and relevant(e.data) for e in events):
+        opened = [e.data for e in events if e.type == "round.opened" and relevant(e.data)]
+        if not opened:
             continue
-        for history in reviews(events).values():
+        concerned = any(target is None or by_name(data) or round_matches(data, target, links) for data in opened)
+        for history in reviews(events, whole=concerned).values():
             for review in history:
                 ev = review.opened.data
                 if not relevant(ev):
@@ -87,7 +94,8 @@ def round_records(repo: str, slug: str, change: int | None, *, named: str | None
 
 
 def reviewing_streams(repo: str, change: str | int) -> set[str]:
-    records, _ = round_records(repo, resolve_repo_slug(repo), change if isinstance(change, int) else None)
+    records, _ = round_records(repo, resolve_repo_slug(repo), change if isinstance(change, int) else None,
+                               branch=change if isinstance(change, str) else None)
     return {r.workstream for r in records if (r.linked_change or r.evidence["pr_number"] or r.evidence["branch"]) == change}
 
 
@@ -114,7 +122,7 @@ def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectCl
     where = RoundTarget(slug, target.get("pr_number"), target.get("branch"))
     claim = claim or SubjectClaim()
     try:
-        records, index = round_records(full_repo, slug, where.change, named=claim.card_id or claim.panel_id)
+        records, index = round_records(full_repo, slug, where.change, named=claim.card_id or claim.panel_id, branch=where.branch)
         names = {n.lower() for n in (*repo_spellings(get_repo(full_repo) or {"repo": full_repo}), full_repo, slug)}
         built = builders(ledger.histories(CHANGE_EVENTS), names, target.get("pr_number") or target["branch"])
     except (StateUnknown, ValueError, TypeError, KeyError, OSError):

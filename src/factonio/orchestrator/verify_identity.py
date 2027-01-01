@@ -167,7 +167,7 @@ def _recorded_rounds(workstream: str, target: ReviewTarget, reruns: Sequence[Map
                      cards: dict[str, RoundCard]) -> list[RoundRecord]:
     """The Workstream's rounds in ``target``'s Repository, as the Merge Gate reads them (`round_scope.round_records`; a
     publication link may be recorded outside the Workstream), each with its reviewers' controlling Cards."""
-    records, index = round_records(target.repository.path, target.repository.slug, target.change)
+    records, index = round_records(target.repository.path, target.repository.slug, target.change, branch=target.branch)
     result = []
     for record in records:
         if record.workstream != workstream:

@@ -94,6 +94,76 @@ class TestTheRecord(ReviewCase):
         self.assertFalse(self.lands(j))
 
 
+class TestAnUnconfirmedStart(unittest.TestCase):
+    """Between the record of a review and the confirmation of its Cards, or after a crash there, nobody knows whether it started.
+    That stops what depends on this review. It does not stop another Workstream, and no page."""
+
+    def started(self, **settings: Any) -> tuple[World, Work, Work]:
+        """One Workstream passed its review, and another one has built something."""
+        w: World = self.enterContext(world(**settings))
+        hosted = bool(settings)
+        j = w.start()
+        self.assertTrue(j.build(2, opens_pr=hosted)["ok"])
+        j.review()
+        w.tick()
+        k = w.start(mode="quick", title="Elsewhere")
+        self.assertTrue(k.build(opens_pr=hosted, files={"k.py": "K = 1\n"})["ok"])
+        return w, j, k
+
+    def verify_unconfirmed(self, k: Work, **args: Any) -> None:
+        real = ledger.append
+
+        def append(stream: str, write: Any, *args: Any, **kw: Any) -> Any:
+            def checked(events: list[ledger.Event]) -> list[ledger.New]:
+                new = list(write(events))
+                if stream == k.id and any(e.type == "action.settled" for e in new):
+                    raise ledger.LedgerUnavailable("The record is gone.")
+                return new
+            return real(stream, checked, *args, **kw)
+
+        with mock.patch.object(ledger, "append", side_effect=append):
+            self.assertFalse(k.verify(**args).get("ok"))
+        self.assertEqual([e.data["kind"] for e in ledger.outstanding(ledger.read(k.id))], ["review_cards"])
+
+    def pages(self, w: World, *jobs: Work) -> list[int]:
+        paths = ("/v2/workstreams", "/v2/inbox", "/v2/insights?range=24h", "/v2/trail", *(f"/v2/workstreams/{j.id}" for j in jobs))
+        return [w.api("GET", path)[0] for path in paths]
+
+    def test_every_page_opens_and_another_workstream_lands(self) -> None:
+        for settings in ({}, AGENT_LANDS):
+            with self.subTest(hosted=bool(settings)):
+                w, j, k = self.started(**settings)
+                self.verify_unconfirmed(k)
+                self.assertEqual(self.pages(w, j, k), [200] * 6)
+                self.assertTrue((j.agent("land") if settings else j.land())["merged"])
+
+    def test_it_stops_its_own_workstream_until_it_is_confirmed(self) -> None:
+        w, _, k = self.started()
+        k.review()
+        w.tick()
+        passed, k.head = k.head, k.advance(3)
+        self.verify_unconfirmed(k, impl_card_id=k.cards("build")[0].id)
+        self.assertFalse(k.spawn_build("More", "More.", seed_branch=k.branch, base_branch="main").get("ok"), "its cost depends on that review")
+        for head in (passed, k.head):
+            self.assertFalse(k.w.tool("factonio_land_change", repo=w.name, change_id=k.branch, workstream=k.id, expected_head_sha=head).get("merged"))
+        self.assertFalse(k.land().get("merged"))
+        w.tick()
+        self.assertEqual(ledger.outstanding(ledger.read(k.id)), [])
+        for reviewer in REVIEWERS:
+            self.assertTrue(k.report(reviewer)["ok"])
+        w.tick()
+        self.assertTrue(k.land()["merged"])
+
+    def test_it_stops_the_change_it_reviews_whoever_asked_for_it(self) -> None:
+        for settings in ({}, AGENT_LANDS):
+            with self.subTest(hosted=bool(settings)):
+                w, j, k = self.started(**settings)
+                k.change, k.head, k.branch = j.change, j.head, j.branch
+                self.verify_unconfirmed(k)
+                self.assertFalse((j.agent("land") if settings else j.land()).get("merged"))
+                self.assertEqual(self.pages(w, j, k), [200] * 6)
+
+
 class TestWhoBuiltIt(unittest.TestCase):
     """`builders` alone: the Units whose work is in a change."""
 

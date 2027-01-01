@@ -62,7 +62,7 @@ def land_store_refusal(full_repo: str, target: Target, claim: Optional[SubjectCl
 def bound_deferral(full_repo: str, target: Target, head_sha: str) -> Optional[frozenset[str]]:
     """Every deferral on this exact revision, including a branch since published as a numbered Change."""
     change = target.get("pr_number")
-    records, index = round_records(full_repo, resolve_repo_slug(full_repo), change)
+    records, index = round_records(full_repo, resolve_repo_slug(full_repo), change, branch=target.get("branch"))
     kinds: set[str] = set()
     for record in records:
         ev = record.evidence

@@ -227,7 +227,7 @@ def linked_cards(db_path: Path, tasks: list[dict[str, Any]]) -> list[dict[str, A
 
 
 def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None,
-                       events: Mapping[str, list[Any]] | None = None) -> RetryRecords:
+                       events: Mapping[str, list[Any]] | None = None, deciding: str | None = None) -> RetryRecords:
     """The Decision Trail's `RetryRecords`, read on ``conn`` when lent. Unreadable reruns are ``None``: what a Unit has
     left is then unknown, never more. Any failed read leaves them not ``complete``."""
     replaced, complete = list[ReplacedReviewer](), True
@@ -238,18 +238,19 @@ def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Op
         replaced = replaced_reviewers(rounds, reruns)
     except (sqlite3.Error, OSError):
         reruns, complete = None, False
-    return recorded_attempts(events)._replace(reruns=reruns, replaced=replaced, complete=complete)
+    return recorded_attempts(events, deciding)._replace(reruns=reruns, replaced=replaced, complete=complete)
 
 
-def recorded_attempts(events: Mapping[str, list[Any]] | None = None) -> RetryRecords:
-    """The board totals need Builds and checks but never specialist reruns from the Trail."""
+def recorded_attempts(events: Mapping[str, list[Any]] | None = None, deciding: str | None = None) -> RetryRecords:
+    """The board totals need Builds and checks but never specialist reruns from the Trail. An unconfirmed start of a review is
+    left out, except for the Workstream that the caller is ``deciding`` about: it stops that decision."""
     from .. import ledger
     from ..ledger.builds import builds
     from ..verification.review_record import reviews
     if events is None:
         events = ledger.histories(("attempt.started", "round.opened"))
     histories = {name: builds(rows) for name, rows in events.items()}
-    checks = {name: reviews(rows) for name, rows in events.items()}
+    checks = {name: reviews(rows, whole=name == deciding) for name, rows in events.items()}
     merge_only = frozenset(a.card_id for groups in histories.values() for group in groups.values()
                            for a in group.attempts if a.start.data["kind"] == "merge_only")
     return RetryRecords(merge_only, histories=histories, rounds=checks)

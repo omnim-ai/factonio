@@ -64,7 +64,7 @@ def unit_retry_entry(repo: Mapping[str, Any], unit: Optional[str], tasks: list[d
 def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]],
                             runs: Mapping[str, Any]) -> RetryContext:
     """The `RetryContext` a Build and a specialist rerun of ``unit`` share. Must run under `kanban_spawn_lock`."""
-    records = read_retry_records()
+    records = read_retry_records(deciding=workstream)
     tasks = records.inputs(workstream, tasks)
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     tasks = repair_cards(tasks, records.merge_only)
@@ -282,7 +282,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
     if mode not in SPEC_MODES:
         raise ValueError(f"Workstream mode {mode!r} has no Specification to amend (only {', '.join(SPEC_MODES)})")
     digest = _spec_promise(plan, reason)
-    records = read_retry_records()
+    records = read_retry_records(deciding=workstream)
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     group = records.units(workstream).get(unit)
     change = "none recorded for this Unit"

@@ -79,7 +79,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
     run = rules.newest_run_id(runs.get(card_id))
     if run is None or rules.assessment_handoff_failures(meta, ids):
         raise Changed("The assessment no longer has a usable result.")
-    records = read_retry_records()
+    records = read_retry_records(deciding=stream)
     if records.reruns is None:
         raise StoreUnreadable("Cannot read the repair budget.")
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)

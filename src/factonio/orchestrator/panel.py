@@ -109,7 +109,7 @@ def _panel_candidates(
             continue
         mine = {e.cause for e in events if e.type == "action.requested" and e.data["kind"] == "review_cards"
                 and e.data["board"] == board_id(board)}
-        for history in reviews(events).values():
+        for history in reviews(events, whole=bool(workstream)).values():
             for review in history:
                 ev = review.opened.data
                 if review.panel and review.opened.id in mine and (not pid or ev["panel_id"] == pid) and (

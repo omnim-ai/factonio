@@ -119,7 +119,7 @@ def _members(data: dict[str, Any]) -> list[tuple[str, str, int | None, str | Non
     return result
 
 
-def _delivered(events: Sequence[Event]) -> tuple[dict[str | None, list[Event]], dict[str, Event]]:
+def _delivered(events: Sequence[Event], whole: bool) -> tuple[dict[str | None, list[Event]], dict[str, Event]]:
     actions = {e.cause: e.id for e in events if e.type == "action.requested" and e.data["kind"] == "review_cards"}
     ends = {e.cause: e.data["outcome"] for e in events if e.type == "action.settled"}
     reports: dict[str, Event] = {}
@@ -132,7 +132,7 @@ def _delivered(events: Sequence[Event]) -> tuple[dict[str | None, list[Event]], 
             reports[card] = e
         elif e.type == "round.opened":
             delivery = ends.get(actions.get(e.id, ""))
-            if delivery == "refused":
+            if delivery == "refused" or delivery is None and not whole:
                 continue
             if delivery != "done" or e.actor not in ("orchestrator", "system"):
                 raise LedgerUnavailable("Cannot confirm delivery of the review Cards.")
@@ -145,9 +145,10 @@ def _delivered(events: Sequence[Event]) -> tuple[dict[str | None, list[Event]], 
     return grouped, reports
 
 
-def reviews(events: Sequence[Event]) -> dict[str | None, tuple[Round, ...]]:
-    """The last delivered round of each Unit governs, even if unfinished. A delivery in doubt stops all use."""
-    grouped, reports = _delivered(events)
+def reviews(events: Sequence[Event], *, whole: bool = True) -> dict[str | None, tuple[Round, ...]]:
+    """The last delivered round of each Unit governs, even if unfinished. A delivery in doubt stops all use.
+    Not ``whole``: a round whose start is not confirmed yet is left out, for a read that decides nothing about this Workstream."""
+    grouped, reports = _delivered(events, whole)
     plan = plan_in_force(events)
     versions = {e.data["version"]: e for e in events if e.type == "plan.submitted"}
     starts = {unit: group.attempts for unit, group in builds(events).items()}

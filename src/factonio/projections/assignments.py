@@ -15,7 +15,7 @@ from ..verification.use_cases import ASSIGNMENT_KEY, assignment_history
 
 def recorded_rounds(histories: Iterable[list[ledger.Event]]) -> dict[tuple[str, str], Round]:
     return {(r.opened.stream, r.opened.data["round_id"]): r for history in histories
-            for rounds in reviews(history).values() for r in rounds}
+            for rounds in reviews(history, whole=False).values() for r in rounds}
 
 
 def review_rows(rounds: Iterable[Round]) -> Iterable[dict[str, Any]]:
