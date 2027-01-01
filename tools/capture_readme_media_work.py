@@ -173,10 +173,7 @@ const waChange = (n, state) => ({ forge: 'github', change_id: n, url: null, head
 const waMerged = (n, title) => railUnit(`pr:${n}`, title, 'merged', ['pass', 'pass', 'pass', 'pass'], { change: waChange(n, 'merged') });
 const waMoving = (n, title, stage) => railUnit(`pr:${n}`, title, 'running', RAIL_STAGES.map((_, s) => (s < stage ? 'pass' : s === stage ? 'running' : 'pending')), { change: waChange(n, 'open'), live: 240 + n % 900 });
 const WA_HOUR = 3600000;
-// The 50th and the 51st row stand in the middle of a week, whenever this runs: `work-all` promises that its first page ends inside one.
-const WA_WEEK = 168 * WA_HOUR;
-const WA_SHIFT = (V2_NOW - 810 * WA_HOUR - 96 * WA_HOUR + WA_WEEK / 2) % WA_WEEK;  // 1 January 1970 was a Thursday, 96 hours before a Monday
-const waAt = (i) => V2_NOW - (i < 11 ? (i + 1) * WA_HOUR : (i - 9) * 20 * WA_HOUR + WA_SHIFT);
+const waAt = (i) => V2_NOW - (i < 11 ? (i + 1) * WA_HOUR : (i - 9) * 20 * WA_HOUR);
 
 /** The question to Signal Orchard itself, and the one that belongs to no Workstream. */
 const waQuestion = (id, card, title, headline, why, options, o) => ivItem(id, card, title, { sentence: IV_SENTENCE.decision, context: headline, ...o,
