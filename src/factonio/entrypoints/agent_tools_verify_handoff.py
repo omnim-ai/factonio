@@ -6,7 +6,7 @@ its ``corrections`` account for every mandatory finding (`review_correction.corr
 from __future__ import annotations
 
 import os
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import VERIFY_HANDOFF_PREFIX, scrub_public
@@ -90,30 +90,30 @@ def _check_specialist_target(data: dict[str, Any], metadata: dict[str, Any]) -> 
 
 
 def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
-    from ..foundation.vocabulary import barrier_text, hidden_names
+    from ..foundation.vocabulary import barrier_text, hidden_names, review_text
     from ..ledger.events import stored_text
 
     hidden = hidden_names(meta, restricted)
 
-    def safe(value: Any) -> Any:
+    def safe(value: Any, mask: Callable[..., str] = barrier_text) -> Any:
         if isinstance(value, str):
             # Mask the whole reference before storage can split a path at a space.
-            return stored_text(barrier_text(value, hidden), "worker")
+            return stored_text(mask(value, hidden), "worker")
         if isinstance(value, list):
-            return [safe(item) for item in value]
+            return [safe(item, mask) for item in value]
         if isinstance(value, dict):
-            return {k: safe(v) for k, v in value.items() if isinstance(k, str) and safe(k) == k}
+            return {k: safe(v, mask) for k, v in value.items() if isinstance(k, str) and safe(k) == k}
         return value
 
     if lane == "specialist":
-        return {k: safe(meta[k]) for k in ("verdict", "reviewer_id", "head_sha", "reason", "findings")}
+        return {k: safe(meta[k], review_text) for k in ("verdict", "reviewer_id", "head_sha", "reason", "findings")}
     facts: dict[str, Any] = {k: safe(meta[k]) for k in ("coverage", "disclosed_limits", "deferred_criteria", "inconclusive_cause",
              "mechanical_verify_decision_id", "mechanical_verify_receipt") if k in meta}
     facts["verdict"] = meta["verdict"]
     symptoms = {"kind", "severity", "rule", "input", "observed", "expected"}
-    facts["findings"] = [dict(safe({k: v for k, v in f.items() if k in symptoms} if lane == "behavior" else f),
+    facts["findings"] = [dict(safe({k: v for k, v in f.items() if k in symptoms} if lane == "behavior" else f, review_text),
                               kind=f["kind"], severity=f["severity"]) for f in meta["findings"]]
-    facts["prior_findings"] = [dict(id=p["id"], status=p["status"], evidence=safe(p.get("evidence")))
+    facts["prior_findings"] = [dict(id=p["id"], status=p["status"], evidence=safe(p.get("evidence"), review_text))
                                for p in meta.get("prior_findings") or []]
     return facts
 

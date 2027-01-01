@@ -37,7 +37,7 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import WITHHELD_BARRIER
 from ..foundation.registries import (
-    RepoIdentity, barrier_text, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id,
+    RepoIdentity, barrier_text, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id, review_text,
     validate_default_branch,
 )
 # Other names come through the `panel` facade (one edge, a stable module).
@@ -470,7 +470,7 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
         raise selection_refusal(f"{fid} is not a concrete finding of a specialist `reject`")
     hidden = hidden_names([reviewer["findings"], reviewer["reason"]], facts.restricted_names)
     return {"id": fid, "by": f"{reviewer['role']} specialist `{reviewer['id']}`",
-            "evidence": {"finding": barrier_text(item, hidden)}}
+            "evidence": {"finding": review_text(item, hidden)}}
 
 
 # Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
@@ -572,9 +572,9 @@ def _where(ref: Mapping[str, Any]) -> str:
 
 def _fixed_lines(entry: Mapping[str, Any], hidden: Optional[frozenset[str]]) -> list[str]:
     evidence = entry["evidence"]
-    lines = [f"- `{entry['id']}` ({_where(entry)}): rule {_literal(_safe(evidence.get('rule'), hidden))}"]
-    lines += [f"  - {key}: {_literal(_safe(evidence[key], hidden))}" for key in _HISTORY_FIELDS if key in evidence]
-    return lines + [f"  - fixed per Card `{r['card_id']}` ({_where(r)}): evidence {_literal(_safe(r['evidence'], hidden))}"
+    lines = [f"- `{entry['id']}` ({_where(entry)}): rule {_literal(review_text(str(evidence.get('rule')), hidden))}"]
+    lines += [f"  - {key}: {_literal(review_text(str(evidence[key]), hidden))}" for key in _HISTORY_FIELDS if key in evidence]
+    return lines + [f"  - fixed per Card `{r['card_id']}` ({_where(r)}): evidence {_literal(review_text(str(r['evidence']), hidden))}"
                     for r in entry.get("status_reports") or ()
                     if r.get("status") == "fixed" and r.get("relation", "bound") == "bound"]
 

@@ -29,7 +29,7 @@ from .validators import (
 # module, so the Stable Dependencies check keeps each at a single Foundation edge: they import these names from here.
 from .vocabulary import (
     CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND, RESERVED_HOOK_KINDS,
-    barrier_text as barrier_text, hidden_names as hidden_names, names_any as names_any, scrub_public,
+    barrier_text as barrier_text, hidden_names as hidden_names, names_any as names_any, review_text as review_text, scrub_public,
 )
 
 T = TypeVar("T")

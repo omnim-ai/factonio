@@ -1700,11 +1700,21 @@ class TestRetryEvidenceSafety(unittest.TestCase):
         single = {"t_a": [run("reject", [CODE])], "t_b": [run("pass", [], prior_findings=[status("t_a#1", "fixed")])]}
         self.assertEqual(status_of(tasks, single, "t_a#1"), "fixed")  # one recorded report: nothing to confuse
 
-    def test_retry_evidence_barrier_withholds_any_rooted_path_and_whole_credentials_but_keeps_http_routes(self):
+    def test_retry_evidence_barrier_withholds_host_paths_and_whole_credentials_but_keeps_web_routes_and_tags(self):
         w = fl.WITHHELD_SENSITIVE
-        cases = [("x /data/private/S.json y\nnext", f"x {w}\nnext"), ('see "/srv2/a b" ok', f'see "{w}" ok'),
+        cases = [("x /data/private/S.json y\nnext", f"x {w}\nnext"), ('see "/srv/a b" ok', f'see "{w}" ok'),
                  ("C:/Users/p/S.json,\nC:\\x\\y and\n\\\\host\\share\\f", f"{w}\n{w}\n{w}"),
-                 ("PATH=x:/data/p", f"PATH={w}"), ("`/opt/x` (/data)", f"`{w}` ({w}"), ("route /v2/cards", f"route {w}"),
+                 ("PATH=x:/data/p", f"PATH={w}"), ("`/opt/x` (/data)", f"`{w}` (/data)"), ("route /v2/cards", "route /v2/cards"),
+                 # Owner decision of 1 January 2027: a repair reads a web route, a closing tag and a plain web address as written.
+                 ("from /admin to /login and close </script>.", "from /admin to /login and close </script>."),
+                 ("http://localhost:3000/cart?next=/admin fails", "http://localhost:3000/cart?next=/admin fails"),
+                 ("import '../utils' fails", "import '../utils' fails"),
+                 # A home path still goes to the end of its line, whatever stands before it and whatever is in its name.
+                 ("/login reads /home/ann/My Documents/plan b.txt now\nnext", f"/login reads {w}\nnext"),
+                 ("log in ~/notes/list b.txt", f"log in {w}"), ("../../home/ann/x y", w), ("file:///home/ann/a b.txt", w),
+                 ("see ~/.hermes/kanban db", f"see {w}"), ("postgres://u:p@db/x fails", f"{w} fails"),
+                 ("https://ann:pw@x.test/a fails", f"{w} fails"), ("https://x.test/a?X-Amz-Signature=abc&x=1", f"https://x.test/a?{w}&x=1"),
+                 ("/reset?code=9f8e fails", f"/reset?{w} fails"),
                  ("GET /v2/cards?x=1 then POST /login, DELETE /cards/7", "GET /v2/cards?x=1 then POST /login, DELETE "
                   "/cards/7"), ("GET /home/u/x", f"GET {w}"), ("a/b and/or 3/4 $PWD/src src/a.py:3", "a/b and/or 3/4 "
                                                                                           "$PWD/src src/a.py:3"),
@@ -1719,7 +1729,8 @@ class TestRetryEvidenceSafety(unittest.TestCase):
         for text, expected in cases:
             with self.subTest(text=text):
                 self.assertEqual(fl._barrier(text), expected)
-        for long in ("/" * 200000, "password=" + "a" * 200000 + '"', "GET " * 50000, "\\" * 100000):  # linear
+        for long in ("/" * 200000, "password=" + "a" * 200000 + '"', "GET " * 50000, "\\" * 100000, "a?" * 100000, "&a" * 100000,
+                     "?" + "key" * 60000, "../" * 70000, "https://" * 30000, "/home/" * 40000):  # linear
             self.assertLessEqual(len(fl._barrier(long)), len(long))
 
     def _legacy(self, lane: str, runs_a: list[Any], *, reporter: tuple[int, int] = (6, 7)) -> dict[str, Any]:

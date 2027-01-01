@@ -20,13 +20,13 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   `_history`: never an entry, a count or a repair), decides nothing and stays as history.
 - **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``. It may
   stay ``open`` beside a ``pass``, is listed apart from the repairs a Retry owes and never counts toward them.
-- **Barrier** (`vocabulary.barrier_text`): an entry carries explicit text fields only (Behavior Check: ``rule``,
+- **Barrier** (`vocabulary.review_text`): an entry carries explicit text fields only (Behavior Check: ``rule``,
   ``input``, ``observed``, ``expected``; else ``rule``, ``severity`` (a `SEVERITIES` value, else unavailable),
   `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's ``cause``, ``regression`` and ``repro_detail``
   fields); other fields are counted, never shown. In every lane, any text (field, status evidence, earlier run) that
   mentions a holdout is withheld, as is one containing the basename of a restricted scenario file (the shell's listing
   of the Workstream's hidden scenarios, plus every file a holdout path in the finding names; with no listing, ``None``,
-  every one); each `SENSITIVE_TEXT_RE` match is cut out. All of it precedes any preview, cut with a marker.
+  every one); each secret and host path (`PRIVATE_TEXT_RE`) is cut out. All of it precedes any preview, cut with a marker.
 - **Evidence** (`render_finding_evidence`): each entry's full barrier-checked text, its source (Card, selected Verdict
   run and finding ordinal, or receipt and error ordinal) and later same-lane status reports (Behavior: status only),
   as inert JSON string literals; a missing or malformed ``repro_detail`` is unavailable with its reason, never guessed.
@@ -40,7 +40,7 @@ import re
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import (
-    WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE, barrier_text as _barrier,
+    WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE, review_text as _barrier,
     DEFERRED_CRITERIA_CONTRACT, VERIFY_HANDOFF_PREFIX as VERIFY_HANDOFF_PREFIX, hidden_names as hidden_names,
 )
 from .deferred_criteria import deferred_kinds
